@@ -578,6 +578,60 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_mp_snd_probe (simultaneous dual-core AP VMX + VirtIO-Snd + Mixer).
+            mp_code, raw_mp = client.post_json("/vm/vtx_mp_snd_probe", {})
+            mp_resp = json.loads(raw_mp)
+            print(
+                f"POST /vm/vtx_mp_snd_probe -> HTTP {mp_code}: {json.dumps(mp_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert mp_resp["supported"] is True, mp_resp
+                assert mp_code in (200, 422), (mp_code, mp_resp)
+                if mp_code == 200:
+                    assert mp_resp["ok"] is True, mp_resp
+                    assert mp_resp["checkpoint_cpl"] == 3, mp_resp
+                    assert mp_resp["a_cpl"] == 3 and mp_resp["b_cpl"] == 3, mp_resp
+                    assert mp_resp["lapic_id_a"] != mp_resp["lapic_id_b"], mp_resp
+                    assert mp_resp["both_in_vmx_simultaneously"] is True, mp_resp
+                    assert mp_resp["virtio_snd_mmio_probed"] is True, mp_resp
+                    assert mp_resp["a_snd_status"] == 0x8000, mp_resp
+                    assert mp_resp["b_snd_status"] == 0x8000, mp_resp
+                    assert mp_resp["a_pcm_crc32"] != mp_resp["b_pcm_crc32"], mp_resp
+                    assert mp_resp["snd_a_snapshot_crc_ok"] is True, mp_resp
+                    assert mp_resp["snd_b_snapshot_crc_ok"] is True, mp_resp
+                    assert mp_resp["mixed_peak"] == 19000, mp_resp
+                    assert mp_resp["mixed_crc32"] != mp_resp["a_pcm_crc32"], mp_resp
+                    assert mp_resp["mixed_crc32"] != mp_resp["b_pcm_crc32"], mp_resp
+                    assert mp_resp["mixer_underruns"] == 0, mp_resp
+                    assert mp_resp["a_cow_pages"] >= 2 and mp_resp["b_cow_pages"] >= 2, mp_resp
+                    assert "CRANOS_VTX_MP_A_OK" in mp_resp["a_serial"], mp_resp
+                    assert "CRANOS_VTX_MP_B_OK" in mp_resp["b_serial"], mp_resp
+                    assert mp_resp["base_sentinel_preserved"] is True, mp_resp
+                    assert mp_resp["arena_bytes_after"] == 0, mp_resp
+                    print(
+                        f"PASS Intel VT-x live multi-core parallel VMX + VirtIO-Snd + Mixer: "
+                        f"dual_ap={mp_resp['dual_ap_mode']} cores=(apic {mp_resp['lapic_id_a']} || apic {mp_resp['lapic_id_b']}) "
+                        f"fork_us=(A:{mp_resp['a_fork_us']},B:{mp_resp['b_fork_us']}) "
+                        f"exec_us=(A:{mp_resp['a_exec_us']},B:{mp_resp['b_exec_us']}) "
+                        f"pcm_crc=(A:0x{mp_resp['a_pcm_crc32']:08x},B:0x{mp_resp['b_pcm_crc32']:08x},mix:0x{mp_resp['mixed_crc32']:08x}) "
+                        f"peak={mp_resp['mixed_peak']} underruns={mp_resp['mixer_underruns']} "
+                        f"vpids=(base:{mp_resp['base_vpid']},A:{mp_resp['a_vpid']},B:{mp_resp['b_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert mp_code == 501, (mp_code, mp_resp)
+                assert mp_resp["supported"] is False, mp_resp
+                assert mp_resp["ok"] is False, mp_resp
+                assert isinstance(mp_resp["error"], str) and mp_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), mp_resp
+                print(
+                    f"PASS Intel VT-x MP audio probe non-VMX graceful fallback (HTTP 501): "
+                    f"{mp_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1
@@ -601,7 +655,7 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--efi", required=True, type=Path, help="Path to built CranOS UEFI BOOTX64.EFI")
-    parser.add_argument("--cpus", type=int, default=2, help="Guest vCPU count")
+    parser.add_argument("--cpus", type=int, default=4, help="Guest vCPU count")
     parser.add_argument("--memory-mib", type=int, default=4096, help="Guest RAM in MiB")
     parser.add_argument("--force-tcg", action="store_true", help="Force QEMU TCG even when /dev/kvm is present")
     parser.add_argument(

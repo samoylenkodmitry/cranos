@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::arch::{asm, naked_asm};
 use core::mem::offset_of;
 use core::ops::Range;
-use core::sync::atomic::{AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::guest_kernel;
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
@@ -93,6 +93,14 @@ use cranos_runtime::vtx_smp::{
     VTX_SMP_BSP_MAILBOX_VAL, VTX_SMP_MAILBOX_GPA, VTX_SMP_RAM_BYTES, VTX_SMP_VMCALL_REPORT,
     VtxSmpCoordinator, VtxSmpSnapshot, VtxVcpuRunState, build_vtx_linux_probe_initramfs,
     populate_vtx_smp_probe_ram, smp_probe_bsp_state,
+};
+use cranos_runtime::vtx_snd_mp::{
+    VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000, VIRTIO_SND_S_BAD_MSG, VIRTIO_SND_S_OK,
+    VTX_MP_BASE_BANNER, VTX_MP_BASE_SENTINEL, VTX_MP_RW_BASE_VA, VTX_MP_VMCALL_CHECKPOINT,
+    VTX_MP_VMCALL_DONE, VTX_MP_VMCALL_SND_TX, VTX_SND_CHANNELS, VTX_SND_GSI, VTX_SND_MMIO_GPA,
+    VTX_SND_PROBE_BYTES, VTX_SND_QUEUE_CONTROL, VTX_SND_QUEUE_TX, VtxMpSndProbeSummary,
+    VtxParallelPlan, VtxPcmParams, VtxPcmState, VtxVirtioSnd, VtxVirtioSndSnapshot,
+    build_vtx_mp_initramfs, mix_two_virtio_snd_streams,
 };
 use cranos_runtime::vtx_virtio::{
     VIRTIO_BLK_S_OK, VIRTIO_BLK_SECTOR_BYTES, VIRTIO_DEVICE_ID_BLK, VIRTIO_MMIO_MAGIC,
@@ -9601,6 +9609,1118 @@ fn format_pool_probe_err(supported: bool, error: String) -> String {
         "b_post_teardown_fs_ok": false,
         "fs_a_snapshot_crc_ok": false,
         "fs_b_snapshot_crc_ok": false,
+        "base_sentinel_preserved": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Live Multi-Core AP Parallel Intel VT-x + VirtIO-Snd PCM Audio Proof
+// (`POST /vm/vtx_mp_snd_probe`)
+// ============================================================================
+
+const MAX_AP_VMX_SLOTS: usize = 64;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ApVmxGdtTss {
+    gdt: [u64; 7],
+    tss: [u8; 104],
+}
+
+impl ApVmxGdtTss {
+    const ZERO: Self = Self {
+        gdt: [0; 7],
+        tss: [0; 104],
+    };
+}
+
+static AP_VMX_GDT_LOCK: SpinMutex<()> = SpinMutex::new(());
+static mut AP_VMX_GDT_POOL: [ApVmxGdtTss; MAX_AP_VMX_SLOTS] = [ApVmxGdtTss::ZERO; MAX_AP_VMX_SLOTS];
+
+#[inline]
+fn current_lapic_id() -> u32 {
+    let (_, ebx, _, _) = ring0::cpuid_read(1, 0);
+    ebx >> 24
+}
+
+fn ensure_current_core_tss_for_vmx() -> Result<(), String> {
+    let tr: u16;
+    unsafe {
+        asm!("str {:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+    }
+    if tr != 0 {
+        return Ok(());
+    }
+    let slot = crate::smp::current_physical_slot();
+    if slot >= MAX_AP_VMX_SLOTS {
+        return Err(format!("AP physical slot {slot} exceeds MAX_AP_VMX_SLOTS"));
+    }
+    let _guard = AP_VMX_GDT_LOCK.lock();
+    unsafe {
+        let entry = &mut *(&raw mut AP_VMX_GDT_POOL).cast::<ApVmxGdtTss>().add(slot);
+        entry.tss.fill(0);
+        // Set 64-bit TSS iomap_base = 104 (size of TSS -> no I/O permission bitmap).
+        entry.tss[102..104].copy_from_slice(&104u16.to_le_bytes());
+
+        let tss_addr = entry.tss.as_ptr() as u64;
+        let tss_limit = 103u64;
+        let tss_low = (tss_limit & 0xFFFF)
+            | ((tss_addr & 0x00FF_FFFF) << 16)
+            | (0x89u64 << 40)
+            | (((tss_limit >> 16) & 0xF) << 48)
+            | (((tss_addr >> 24) & 0xFF) << 56);
+        let tss_high = tss_addr >> 32;
+
+        entry.gdt = [
+            0,
+            0x00AF_9A00_0000_FFFF, // 0x08: 64-bit kernel code
+            0x00CF_9200_0000_FFFF, // 0x10: 64-bit kernel data
+            tss_low,               // 0x18: per-AP 64-bit available TSS low
+            tss_high,              // 0x20: per-AP 64-bit available TSS high
+            0x00CF_F200_0000_FFFF, // 0x28: 64-bit user data
+            0x00AF_FA00_0000_FFFF, // 0x30: 64-bit user code
+        ];
+
+        let gdtr = DescriptorTableReg {
+            limit: (7 * 8 - 1) as u16,
+            base: entry.gdt.as_ptr() as u64,
+        };
+        load_gdtr(&gdtr);
+        asm!(
+            "ltr {tss:x}",
+            tss = in(reg) 0x18u16,
+            options(nostack, preserves_flags),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_ap_vmx_feature_control() -> Result<(), String> {
+    let val = idt::safe_rdmsr_local(MSR_IA32_FEATURE_CONTROL)
+        .ok_or_else(|| String::from("AP IA32_FEATURE_CONTROL MSR unreadable"))?;
+    if (val & 1) == 0 {
+        let desired = val | 0x5;
+        let lo = desired as u32;
+        let hi = (desired >> 32) as u32;
+        unsafe {
+            asm!(
+                "wrmsr",
+                in("ecx") MSR_IA32_FEATURE_CONTROL,
+                in("eax") lo,
+                in("edx") hi,
+                options(nostack, preserves_flags),
+            );
+        }
+    } else if (val & 4) == 0 {
+        return Err(String::from(
+            "AP IA32_FEATURE_CONTROL locked with VMX outside SMX disabled",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MpSndStageTelemetry {
+    exits: u32,
+    intr_exits: u32,
+    cow_faults: u32,
+    snd_mmio_accesses: u32,
+    stopped_at_vmcall: bool,
+    vmcall_cpl: u8,
+    vmcall_args: Option<VmcallArgs>,
+    vm_error: Option<u32>,
+    error: Option<String>,
+}
+
+impl VtxVcpu {
+    fn dispatch_virtio_snd_mmio(
+        &mut self,
+        snd: &mut VtxVirtioSnd,
+        bus: &mut VtxDeviceBus,
+        gpa: u64,
+        guest_rip: u64,
+    ) -> Result<bool, String> {
+        if !snd.contains_gpa(gpa) {
+            return Ok(false);
+        }
+        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let mut insn_buf = [0u8; 15];
+        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn_buf);
+        let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+            format!("VirtIO-Snd MMIO decode failed at rip={guest_rip:#x} gpa={gpa:#x}: {err:?}")
+        })?;
+        let off = gpa - snd.mmio_base();
+        let width = access.width.bytes() as u8;
+        if access.is_write {
+            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+            let written = extract_mmio_store(reg_val, &access) as u32;
+            let eff = snd.mmio_write(off, width, written);
+            bus.set_ioapic_irq(snd.gsi(), eff.irq_level);
+            match eff.notify_queue {
+                Some(VTX_SND_QUEUE_CONTROL) => {
+                    let res = snd.process_control_queue(
+                        |g, d| self.read_guest_gpa_slice(g, d),
+                        |g, s| self.write_guest_gpa_slice(g, s),
+                    );
+                    bus.set_ioapic_irq(snd.gsi(), res.irq_level || snd.irq_level());
+                }
+                Some(VTX_SND_QUEUE_TX) => {
+                    let res = snd.process_tx_queue(
+                        |g, d| self.read_guest_gpa_slice(g, d),
+                        |g, s| self.write_guest_gpa_slice(g, s),
+                    );
+                    bus.set_ioapic_irq(snd.gsi(), res.irq_level || snd.irq_level());
+                }
+                _ => {}
+            }
+        } else {
+            let val = u64::from(snd.mmio_read(off, width));
+            if let Some(reg) = access.reg {
+                let old = self.regs.read_mmio_reg(reg);
+                self.regs
+                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+            }
+        }
+        let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32).ok_or_else(|| {
+            format!(
+                "invalid decoded VirtIO-Snd MMIO insn_len={} at rip={guest_rip:#x}",
+                access.insn_len
+            )
+        })?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|err| format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"))?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linux_mp_snd_stage(
+        &mut self,
+        session: &mut VtxContainerSession,
+        snd: &mut VtxVirtioSnd,
+        syscall_msrs: &mut GuestSyscallMsrGuard,
+        shadow_msrs: &mut BTreeMap<u32, u64>,
+        stop_vmcall: u64,
+        allow_cow: bool,
+        max_exits: u32,
+    ) -> MpSndStageTelemetry {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(4096);
+        let start_ns = cpu::now_nanos();
+        let mut last_ns = start_ns;
+        let mut t = MpSndStageTelemetry::default();
+        let mut last_exit_reason: Option<u16> = None;
+
+        while t.exits < max_exits {
+            let now = cpu::now_nanos();
+            if now.saturating_sub(start_ns) >= VTX_LINUX_MAX_WALL_NS {
+                let rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                t.error = Some(format!(
+                    "VT-x MP audio stage exceeded wall timeout exits={} last_exit={last_exit_reason:?} rip={rip:#x}",
+                    t.exits
+                ));
+                break;
+            }
+            let elapsed = now.saturating_sub(last_ns);
+            last_ns = now;
+            session.bus.poll_interrupts(elapsed, &mut self.irq_injector);
+            if let Err(err) = self.prepare_irq_injection() {
+                t.error = Some(err);
+                break;
+            }
+
+            syscall_msrs.load_guest();
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            syscall_msrs.save_guest_and_restore_host();
+            if status != 0 {
+                if status == 2 {
+                    t.vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                t.error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!(
+                        "VMLAUNCH/VMRESUME failed (VMfailValid, err={:?})",
+                        t.vm_error
+                    ),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    t.error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+            last_exit_reason = Some(decoded.basic_code);
+
+            if decoded.vm_entry_failure {
+                t.error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                t.intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if t.intr_exits >= max_intr_exits {
+                    t.error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({}) at rip={guest_rip:#x}",
+                        t.intr_exits
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            t.exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => continue,
+                VmxExitReason::VmxPreemptionTimerExpired => {
+                    if self.preempt_ticks != 0 {
+                        let _ = unsafe {
+                            vmwrite(VmcsField::VmxPreemptionTimerValue, self.preempt_ticks)
+                        };
+                    }
+                    continue;
+                }
+                VmxExitReason::Cpuid => {
+                    let (eax, ebx, ecx, edx) =
+                        filter_linux_cpuid(self.regs.rax as u32, self.regs.rcx as u32);
+                    self.regs.rax = eax;
+                    self.regs.rbx = ebx;
+                    self.regs.rcx = ecx;
+                    self.regs.rdx = edx;
+                }
+                VmxExitReason::IoInstruction => {
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        t.error = Some(format!("invalid IO_INSTRUCTION qualification {qual:#x}"));
+                        break;
+                    };
+                    self.dispatch_device_pio(&mut session.bus, io);
+                    if session.bus.reset_requested() {
+                        t.error = Some(String::from("unexpected guest reset in MP audio stage"));
+                        break;
+                    }
+                }
+                VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                    let Some(msr_info) = MsrExitInfo::decode(
+                        decoded.reason,
+                        self.regs.rcx,
+                        self.regs.rax,
+                        self.regs.rdx,
+                    ) else {
+                        t.error = Some(format!("failed to decode MSR exit {decoded:?}"));
+                        break;
+                    };
+                    self.handle_linux_msr_exit(msr_info, syscall_msrs, shadow_msrs);
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                        t.error = Some(format!(
+                            "invalid VMCALL insn_len={inst_len} at rip={guest_rip:#x}"
+                        ));
+                        break;
+                    };
+                    if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                        t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                        break;
+                    }
+                    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+                    match args.nr {
+                        VTX_MP_VMCALL_SND_TX => {
+                            let len = usize::try_from(args.arg1).unwrap_or(usize::MAX);
+                            if len == VTX_SND_PROBE_BYTES {
+                                let mut pcm = [0u8; VTX_SND_PROBE_BYTES];
+                                if self.read_guest_gva_slice(guest_cr3, args.arg0, &mut pcm) {
+                                    if snd.pcm_state() == VtxPcmState::Idle {
+                                        let params = VtxPcmParams {
+                                            buffer_bytes: (VTX_SND_PROBE_BYTES * 2) as u32,
+                                            period_bytes: VTX_SND_PROBE_BYTES as u32,
+                                            features: 0,
+                                            channels: VTX_SND_CHANNELS,
+                                            format: VIRTIO_SND_PCM_FMT_S16,
+                                            rate: VIRTIO_SND_PCM_RATE_48000,
+                                        };
+                                        let _ = snd.control_pcm_set_params(0, params);
+                                        let _ = snd.control_pcm_prepare(0);
+                                        let _ = snd.control_pcm_start(0);
+                                    }
+                                    let st = snd.submit_tx_pcm(0, &pcm);
+                                    self.regs.rax = (u64::from(st) << 32)
+                                        | u64::from(if st == VIRTIO_SND_S_OK {
+                                            snd.last_tx_crc32()
+                                        } else {
+                                            0
+                                        });
+                                } else {
+                                    self.regs.rax = u64::from(VIRTIO_SND_S_BAD_MSG) << 32;
+                                }
+                            } else {
+                                self.regs.rax = u64::from(VIRTIO_SND_S_BAD_MSG) << 32;
+                            }
+                            continue;
+                        }
+                        nr if nr == stop_vmcall => {
+                            let cs = unsafe { vmread(VmcsField::GuestCsSelector) }.unwrap_or(0);
+                            t.vmcall_cpl = (cs & 3) as u8;
+                            t.vmcall_args = Some(args);
+                            t.stopped_at_vmcall = true;
+                            break;
+                        }
+                        _ => {
+                            self.regs.rax = 0;
+                            continue;
+                        }
+                    }
+                }
+                VmxExitReason::Pause | VmxExitReason::Mwait | VmxExitReason::Monitor => {}
+                VmxExitReason::Hlt => {
+                    match self.handle_interruptible_hlt(
+                        &mut session.bus,
+                        &mut last_ns,
+                        guest_rip,
+                        inst_len,
+                        VTX_HLT_TIMER_WAIT_CAP_NS,
+                    ) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            t.error = Some(String::from("MP guest halted before DONE VMCALL"));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    if allow_cow && info.is_write_protect() {
+                        if let Err(err) = self.handle_ept_cow_fault(gpa) {
+                            t.error = Some(err);
+                            break;
+                        }
+                        t.cow_faults = t.cow_faults.saturating_add(1);
+                        continue;
+                    }
+                    match self.dispatch_virtio_mmio(
+                        &mut session.blk,
+                        &mut session.bus,
+                        gpa,
+                        guest_rip,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_virtio_snd_mmio(snd, &mut session.bus, gpa, guest_rip) {
+                        Ok(true) => {
+                            t.snd_mmio_accesses = t.snd_mmio_accesses.saturating_add(1);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_device_mmio(&mut session.bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            t.error = Some(format!(
+                                "EPT violation at GPA {gpa:#x} (r={} w={} x={} not_present={} wp={})",
+                                info.read,
+                                info.write,
+                                info.execute,
+                                info.is_not_present(),
+                                info.is_write_protect()
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptMisconfiguration => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    t.error = Some(format!("EPT misconfiguration at GPA {gpa:#x}"));
+                    break;
+                }
+                other => {
+                    t.error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                t.error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
+            }
+        }
+        t
+    }
+}
+
+struct MpParallelWorkerOutcome {
+    lapic_id: u32,
+    phys_slot: usize,
+    vpid: u16,
+    cpl: u8,
+    fork_us: u64,
+    exec_us: u64,
+    exits: u32,
+    cow_pages: usize,
+    done_args: Option<VmcallArgs>,
+    serial: String,
+    snd: VtxVirtioSnd,
+    snd_snapshot_bytes: usize,
+    snd_snapshot_crc_ok: bool,
+    error: Option<String>,
+}
+
+/// Runs the live multi-core AP parallel Intel VT-x + VirtIO-Snd PCM audio end-to-end proof
+/// (`POST /vm/vtx_mp_snd_probe`):
+/// - Cold-boots Linux 6.18.65 once on BSP to Ring-3 Zygote checkpoint.
+/// - Dispatches two distinct physical Intel cores simultaneously via `smp::parallel_run` (AP Core 1
+///   + AP Core 2 when `>= 3` unreserved cores are online, or BSP + AP Core 1 on 2-core hosts).
+/// - Both cores independently enter Intel VMX root (`VMXON`), load disjoint VMCSs + EPT CoW roots
+///   + VPIDs, synchronize at an atomic VMX-root rendezvous proving simultaneous dual-core VMX root
+///   (`lapic_id_a != lapic_id_b`), and execute Container A (444 Hz tone) and Container B (889 Hz
+///   tone) in true hardware parallel.
+/// - Streams both `VtxVirtioSnd` PCM buffers through CranOS's real-time `Mixer`, verifies distinct
+///   `CRNVTXA1` snapshots, non-zero mixed stereo peak, zero underruns, untouched base RAM sentinel,
+///   clean `VMXOFF` on every core, and `arena_bytes_after == 0`.
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without `#GP`.
+pub fn run_vtx_mp_snd_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_mp_snd_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_mp_snd_probe_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    if EMBEDDED_LINUX_KERNEL.is_empty() {
+        return (
+            "422 Unprocessable Entity",
+            format_mp_snd_probe_err(true, String::from(guest_kernel::MISSING)),
+        );
+    }
+
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_mp_snd_probe_err(
+                true,
+                format!(
+                    "need >= 2 unreserved physical cores for multi-core parallel VT-x (have {})",
+                    worker_snap.unreserved_cores
+                ),
+            ),
+        );
+    };
+
+    let initrd = build_vtx_mp_initramfs();
+    let cmdline_text =
+        match guest_kernel::command_line(guest_kernel::OWN, DEFAULT_VTX_LINUX_CMDLINE) {
+            Ok(line) => line,
+            Err(err) => {
+                return (
+                    "422 Unprocessable Entity",
+                    format_mp_snd_probe_err(true, err),
+                );
+            }
+        };
+    let requested_bytes = (128usize * 1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let plan = match VtxLinuxBootPlan::plan(
+        EMBEDDED_LINUX_KERNEL,
+        initrd.len(),
+        &cmdline_text,
+        requested_bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "422 Unprocessable Entity",
+                format_mp_snd_probe_err(true, format!("invalid MP Linux boot plan: {err:?}")),
+            );
+        }
+    };
+
+    let mut arena = match VmArenaGuard::acquire(plan.ram_bytes) {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                "503 Service Unavailable",
+                format_mp_snd_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = plan.write_into_guest_ram(
+        arena.as_mut_slice(),
+        EMBEDDED_LINUX_KERNEL,
+        &initrd,
+        &cmdline_text,
+    ) {
+        drop(arena);
+        return (
+            "422 Unprocessable Entity",
+            format_mp_snd_probe_err(true, format!("populate MP Linux RAM failed: {err:?}")),
+        );
+    }
+
+    let base_ram_hpa = arena.phys_addr();
+    let base_ram_bytes = plan.ram_bytes;
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: base_ram_hpa,
+            size: base_ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, format!("build MP EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let base_ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, err),
+            );
+        }
+    };
+
+    // Stage 1: Cold-boot Linux 6.18.65 base once on BSP to Ring-3 CHECKPOINT VMCALL.
+    let boot_t0 = cpu::now_nanos();
+    let mut base_vcpu = match VtxVcpu::new_linux_with_backing(
+        caps,
+        base_ept,
+        GuestRamBacking::ExternalBorrowed,
+        &plan,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, err),
+            );
+        }
+    };
+    let mut base_session = VtxContainerSession::new(cpu::tsc_hz());
+    let mut base_snd = VtxVirtioSnd::new(VTX_SND_MMIO_GPA, VTX_SND_GSI);
+    let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+
+    let boot_stage = base_vcpu.run_linux_mp_snd_stage(
+        &mut base_session,
+        &mut base_snd,
+        &mut base_syscall_msrs,
+        &mut base_shadow_msrs,
+        VTX_MP_VMCALL_CHECKPOINT,
+        false,
+        200_000,
+    );
+    let boot_to_checkpoint_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
+    let boot_serial = String::from_utf8_lossy(base_session.bus.serial_bytes()).into_owned();
+    let virtio_snd_mmio_probed = boot_stage.snd_mmio_accesses > 0;
+
+    if let Some(err) = boot_stage.error {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(
+                true,
+                format!(
+                    "MP base boot failed ({err}); serial_tail={:?}",
+                    &boot_serial[boot_serial.len().saturating_sub(400)..]
+                ),
+            ),
+        );
+    }
+    if !boot_stage.stopped_at_vmcall {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(
+                true,
+                format!(
+                    "MP base did not reach CHECKPOINT in {} exits",
+                    boot_stage.exits
+                ),
+            ),
+        );
+    }
+    let Some(ckpt_args) = boot_stage.vmcall_args else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, String::from("missing MP CHECKPOINT args")),
+        );
+    };
+    let checkpoint_cpl = boot_stage.vmcall_cpl;
+    let state_va = ckpt_args.arg0;
+    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+    let Some(state_gpa) = base_vcpu.translate_guest_gva_to_gpa(guest_cr3, state_va) else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(
+                true,
+                format!("failed translating MP state VA {state_va:#x} under CR3 {guest_cr3:#x}"),
+            ),
+        );
+    };
+    let base_vpid = base_vcpu.vpid();
+    let base_vcpu_snap = match base_vcpu.capture_snapshot(base_ram_bytes as u64) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(base_vcpu);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, err),
+            );
+        }
+    };
+    // Exit VMX root on BSP cleanly before dispatching parallel physical cores!
+    drop(base_vcpu);
+
+    let base_sentinel_initial = read_arena_u64(&arena, state_gpa).unwrap_or(0);
+    let zygote_snap = VtxZygoteSnapshot {
+        vcpu_snapshot_blob: base_vcpu_snap.encode(),
+        device_bus_blob: base_session.bus.capture_snapshot().encode(),
+        pic_uart_ext: base_session.bus.pic_uart_extended_state(),
+        virtio_blk_blob: base_session.blk.capture_snapshot().encode(),
+        syscall_msrs: base_syscall_msrs.export_guest(),
+        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        checkpoint_buf_va: state_va,
+        checkpoint_buf_gpa: state_gpa,
+        checkpoint_sentinel: VTX_MP_BASE_SENTINEL,
+        checkpoint_cpl,
+    };
+    let encoded_zygote = zygote_snap.encode();
+    let decoded_zygote = match VtxZygoteSnapshot::decode(&encoded_zygote) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, format!("MP CRNVTXZ1 decode failed: {err:?}")),
+            );
+        }
+    };
+    let decoded_parts = match decoded_zygote.validate_sub_blobs() {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_mp_snd_probe_err(true, format!("MP CRNVTXZ1 validate failed: {err:?}")),
+            );
+        }
+    };
+
+    // Stage 2: Execute Container A & Container B SIMULTANEOUSLY on distinct physical Intel cores!
+    let in_vmx_barrier = AtomicU32::new(0);
+    let both_in_vmx = AtomicBool::new(false);
+    let abort_barrier = AtomicBool::new(false);
+    let slot_results: [SpinMutex<Option<MpParallelWorkerOutcome>>; 2] =
+        [SpinMutex::new(None), SpinMutex::new(None)];
+
+    let tsc_hz = cpu::tsc_hz();
+    let parallel_t0 = cpu::now_nanos();
+    crate::smp::parallel_run(mp_plan.parallel_workers, &|worker_id, _total| {
+        let slot_idx = if worker_id == mp_plan.worker_a {
+            0usize
+        } else if worker_id == mp_plan.worker_b {
+            1usize
+        } else {
+            return;
+        };
+
+        let lapic_id = current_lapic_id();
+        let phys_slot = crate::smp::current_physical_slot();
+        let mut snd = VtxVirtioSnd::new(VTX_SND_MMIO_GPA, VTX_SND_GSI);
+
+        let fail = |msg: String, snd_owned: VtxVirtioSnd| {
+            abort_barrier.store(true, Ordering::Release);
+            *slot_results[slot_idx].lock() = Some(MpParallelWorkerOutcome {
+                lapic_id,
+                phys_slot,
+                vpid: 0,
+                cpl: 0,
+                fork_us: 0,
+                exec_us: 0,
+                exits: 0,
+                cow_pages: 0,
+                done_args: None,
+                serial: String::new(),
+                snd: snd_owned,
+                snd_snapshot_bytes: 0,
+                snd_snapshot_crc_ok: false,
+                error: Some(msg),
+            });
+        };
+
+        if let Err(err) = ensure_current_core_tss_for_vmx() {
+            fail(err, snd);
+            return;
+        }
+        if let Err(err) = ensure_ap_vmx_feature_control() {
+            fail(err, snd);
+            return;
+        }
+
+        let fork_t0 = cpu::now_nanos();
+        let mut vcpu = match VtxVcpu::from_snapshot_cow(
+            caps,
+            &decoded_parts.vcpu,
+            base_ram_hpa,
+            base_ram_bytes,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                fail(
+                    format!("core {lapic_id} CoW VMXON/VMCS init failed: {err}"),
+                    snd,
+                );
+                return;
+            }
+        };
+        if let Err(err) = vcpu.enable_linux_preemption_timer() {
+            drop(vcpu);
+            fail(err, snd);
+            return;
+        }
+        vcpu.regs.rax = slot_idx as u64;
+        let fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+        let vpid = vcpu.vpid();
+
+        // Atomic rendezvous barrier: BOTH cores are simultaneously inside hardware Intel VMX root!
+        in_vmx_barrier.fetch_add(1, Ordering::SeqCst);
+        let barrier_t0 = cpu::now_nanos();
+        while in_vmx_barrier.load(Ordering::Acquire) < 2 {
+            if abort_barrier.load(Ordering::Acquire)
+                || cpu::now_nanos().saturating_sub(barrier_t0) > 3_000_000_000
+            {
+                drop(vcpu);
+                fail(
+                    format!("core {lapic_id} VMX rendezvous barrier timed out/aborted"),
+                    snd,
+                );
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        both_in_vmx.store(true, Ordering::Release);
+
+        let mut session = VtxContainerSession::new(tsc_hz);
+        if let Err(err) = session.bus.restore_snapshot(&decoded_parts.device_bus) {
+            drop(vcpu);
+            fail(format!("core {lapic_id} bus restore failed: {err:?}"), snd);
+            return;
+        }
+        session
+            .bus
+            .restore_pic_uart_extended_state(decoded_zygote.pic_uart_ext);
+        if let Err(err) = session.blk.restore_snapshot(&decoded_parts.virtio_blk) {
+            drop(vcpu);
+            fail(format!("core {lapic_id} blk restore failed: {err:?}"), snd);
+            return;
+        }
+        let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+        syscall_msrs.import_guest(decoded_zygote.syscall_msrs);
+        let mut shadow_msrs: BTreeMap<u32, u64> =
+            decoded_zygote.shadow_msrs.iter().copied().collect();
+
+        let exec_t0 = cpu::now_nanos();
+        let stage = vcpu.run_linux_mp_snd_stage(
+            &mut session,
+            &mut snd,
+            &mut syscall_msrs,
+            &mut shadow_msrs,
+            VTX_MP_VMCALL_DONE,
+            true,
+            50_000,
+        );
+        let exec_us = cpu::now_nanos().saturating_sub(exec_t0) / 1_000;
+        let cow_pages = vcpu.cow_pages.len();
+        let serial = String::from_utf8_lossy(session.bus.serial_bytes()).into_owned();
+        // Cleanly execute `invvpid` -> `vmclear` -> `vmxoff` on THIS physical core before returning!
+        drop(vcpu);
+
+        let snd_snap = snd.capture_snapshot();
+        let encoded_snd = snd_snap.encode();
+        let snd_snapshot_crc_ok =
+            VtxVirtioSndSnapshot::decode(&encoded_snd).is_ok_and(|dec| dec == snd_snap);
+
+        let error = stage.error.or_else(|| {
+            (!stage.stopped_at_vmcall).then(|| {
+                format!(
+                    "core {lapic_id} slot {slot_idx} did not reach DONE in {} exits; serial={serial:?}",
+                    stage.exits
+                )
+            })
+        });
+        *slot_results[slot_idx].lock() = Some(MpParallelWorkerOutcome {
+            lapic_id,
+            phys_slot,
+            vpid,
+            cpl: stage.vmcall_cpl,
+            fork_us,
+            exec_us,
+            exits: stage.exits,
+            cow_pages,
+            done_args: stage.vmcall_args,
+            serial,
+            snd,
+            snd_snapshot_bytes: encoded_snd.len(),
+            snd_snapshot_crc_ok,
+            error,
+        });
+    });
+    let parallel_wall_us = cpu::now_nanos().saturating_sub(parallel_t0) / 1_000;
+
+    let base_sentinel_after = read_arena_u64(&arena, state_gpa).unwrap_or(0);
+    let base_sentinel_preserved = base_sentinel_initial == VTX_MP_BASE_SENTINEL
+        && base_sentinel_after == VTX_MP_BASE_SENTINEL;
+    drop(arena);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    let Some(mut res_a) = slot_results[0].lock().take() else {
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, String::from("worker A produced no outcome")),
+        );
+    };
+    let Some(mut res_b) = slot_results[1].lock().take() else {
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, String::from("worker B produced no outcome")),
+        );
+    };
+    if let Some(err) = res_a.error {
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, err),
+        );
+    }
+    if let Some(err) = res_b.error {
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, err),
+        );
+    }
+    let (Some(a_args), Some(b_args)) = (res_a.done_args, res_b.done_args) else {
+        return (
+            "500 Internal Server Error",
+            format_mp_snd_probe_err(true, String::from("missing parallel DONE VMCALL args")),
+        );
+    };
+
+    // Stage 3: Mix Container A's ~444 Hz & Container B's ~889 Hz PCM through CranOS's Mixer!
+    let mix = mix_two_virtio_snd_streams(&mut res_a.snd, &mut res_b.snd, cpu::now_nanos());
+    let both_in_vmx_simultaneously = both_in_vmx.load(Ordering::Acquire);
+
+    let summary = VtxMpSndProbeSummary {
+        checkpoint_cpl,
+        base_vpid,
+        a_vpid: res_a.vpid,
+        b_vpid: res_b.vpid,
+        lapic_id_a: res_a.lapic_id,
+        lapic_id_b: res_b.lapic_id,
+        both_in_vmx_simultaneously,
+        a_cpl: res_a.cpl,
+        b_cpl: res_b.cpl,
+        a_mutated: a_args.arg1,
+        b_mutated: b_args.arg1,
+        a_cow_pages: res_a.cow_pages,
+        b_cow_pages: res_b.cow_pages,
+        a_snd_status: (a_args.arg2 >> 32) as u32,
+        b_snd_status: (b_args.arg2 >> 32) as u32,
+        a_pcm_crc32: (a_args.arg2 & 0xFFFF_FFFF) as u32,
+        b_pcm_crc32: (b_args.arg2 & 0xFFFF_FFFF) as u32,
+        snd_a_snapshot_crc_ok: res_a.snd_snapshot_crc_ok,
+        snd_b_snapshot_crc_ok: res_b.snd_snapshot_crc_ok,
+        mixed_peak: mix.mixed_peak,
+        mixed_crc32: mix.mixed_crc32,
+        mixer_underruns: mix.underruns,
+        a_serial: res_a.serial.clone(),
+        b_serial: res_b.serial.clone(),
+        base_sentinel_preserved,
+        arena_bytes_after,
+    };
+
+    let base_banner_seen = boot_serial.contains(VTX_MP_BASE_BANNER.trim_end());
+    let ok = summary.all_passed(caps.vpid_supported)
+        && state_va == VTX_MP_RW_BASE_VA
+        && base_banner_seen
+        && virtio_snd_mmio_probed
+        && a_args.arg0 == 0
+        && b_args.arg0 == 1
+        && mix.bytes_from_a == VTX_SND_PROBE_BYTES
+        && mix.bytes_from_b == VTX_SND_PROBE_BYTES;
+    let error = if ok {
+        None
+    } else {
+        Some(format!(
+            "MP audio probe assertion failed: summary={summary:?} base_banner={base_banner_seen} snd_mmio={virtio_snd_mmio_probed} mix={mix:?}"
+        ))
+    };
+
+    let mut payload = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "dual_ap_mode": mp_plan.dual_ap_mode,
+        "unreserved_cores": worker_snap.unreserved_cores,
+        "boot_to_checkpoint_us": boot_to_checkpoint_us,
+        "parallel_wall_us": parallel_wall_us,
+        "checkpoint_cpl": checkpoint_cpl,
+        "base_banner_seen": base_banner_seen,
+        "virtio_snd_mmio_probed": virtio_snd_mmio_probed,
+        "base_vpid": base_vpid,
+        "a_vpid": res_a.vpid,
+        "b_vpid": res_b.vpid,
+        "lapic_id_a": res_a.lapic_id,
+        "lapic_id_b": res_b.lapic_id,
+        "phys_slot_a": res_a.phys_slot,
+        "phys_slot_b": res_b.phys_slot,
+        "both_in_vmx_simultaneously": both_in_vmx_simultaneously,
+        "a_cpl": res_a.cpl,
+        "b_cpl": res_b.cpl,
+        "a_fork_us": res_a.fork_us,
+        "b_fork_us": res_b.fork_us,
+        "a_exec_us": res_a.exec_us,
+        "b_exec_us": res_b.exec_us,
+    });
+    let extra = serde_json::json!({
+        "a_exits": res_a.exits,
+        "b_exits": res_b.exits,
+        "a_cow_pages": res_a.cow_pages,
+        "b_cow_pages": res_b.cow_pages,
+        "a_mutated": summary.a_mutated,
+        "b_mutated": summary.b_mutated,
+        "a_snd_status": summary.a_snd_status,
+        "b_snd_status": summary.b_snd_status,
+        "a_pcm_crc32": summary.a_pcm_crc32,
+        "b_pcm_crc32": summary.b_pcm_crc32,
+        "snd_a_snapshot_bytes": res_a.snd_snapshot_bytes,
+        "snd_a_snapshot_crc_ok": res_a.snd_snapshot_crc_ok,
+        "snd_b_snapshot_bytes": res_b.snd_snapshot_bytes,
+        "snd_b_snapshot_crc_ok": res_b.snd_snapshot_crc_ok,
+        "mixed_bytes_a": mix.bytes_from_a,
+        "mixed_bytes_b": mix.bytes_from_b,
+        "mixed_frames": mix.frames_rendered,
+        "mixed_peak": mix.mixed_peak,
+        "mixed_crc32": mix.mixed_crc32,
+        "mixer_underruns": mix.underruns,
+        "a_serial": res_a.serial,
+        "b_serial": res_b.serial,
+        "base_sentinel_preserved": base_sentinel_preserved,
+        "arena_bytes_after": arena_bytes_after,
+        "error": error,
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = payload.to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_mp_snd_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "both_in_vmx_simultaneously": false,
+        "snd_a_snapshot_crc_ok": false,
+        "snd_b_snapshot_crc_ok": false,
         "base_sentinel_preserved": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,

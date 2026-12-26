@@ -14,12 +14,12 @@
 //!   copies while permitting sign-only digest operations inside the vault boundary.
 //! - Raw secret bytes are never printed in `Debug` output, audit logs, or `CRNVLT01` metadata.
 
-use alloc::{collections::VecDeque, format, string::String, vec::Vec};
-use core::fmt;
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::{crc32_ieee, crc32_ieee_update};
 
 /// Bare-metal secret vault policy ABI version (`"CRVL"` v1.0).
 pub const SECRET_VAULT_POLICY_ABI_VERSION: u64 = 0x4352_564C_0001_0000;
@@ -640,9 +640,20 @@ impl AuditRing {
         self.head_hash
     }
 
+    /// Copies retained audit entries chronologically into `out`.
+    pub fn write_entries_into(&self, out: &mut Vec<AuditEntry>) {
+        out.clear();
+        let (front, back) = self.entries.as_slices();
+        out.reserve(front.len() + back.len());
+        out.extend_from_slice(front);
+        out.extend_from_slice(back);
+    }
+
     /// Return a chronological copy of retained audit entries.
     pub fn entries(&self) -> Vec<AuditEntry> {
-        self.entries.iter().copied().collect()
+        let mut out = Vec::with_capacity(self.entries.len());
+        self.write_entries_into(&mut out);
+        out
     }
 
     /// Append one event to the hash-chained ring, evicting the oldest entry past capacity.
@@ -677,33 +688,43 @@ impl AuditRing {
         entry
     }
 
-    /// Verify cryptographic continuity and digest integrity across all retained audit entries.
+    /// Verify cryptographic continuity and digest integrity across all retained audit entries
+    /// with zero heap allocations.
     pub fn verify_chain(&self) -> bool {
-        verify_audit_slice(&self.entries())
+        let (front, back) = self.entries.as_slices();
+        verify_audit_slices(&[front, back])
     }
+}
+
+fn verify_audit_slices(slices: &[&[AuditEntry]]) -> bool {
+    let mut prev: Option<&AuditEntry> = None;
+    for &entries in slices {
+        for entry in entries {
+            if entry.seq == 0 {
+                return false;
+            }
+            if let Some(p) = prev {
+                if entry.seq != p.seq.saturating_add(1)
+                    || !ct_eq_32(&entry.prev_hash, &p.entry_hash)
+                {
+                    return false;
+                }
+            } else if entry.seq == 1 && !ct_eq_32(&entry.prev_hash, &[0u8; 32]) {
+                return false;
+            }
+            let expected = entry.recompute_hash();
+            if !ct_eq_32(&entry.entry_hash, &expected) {
+                return false;
+            }
+            prev = Some(entry);
+        }
+    }
+    true
 }
 
 /// Verify continuity and SHA-256 integrity of a contiguous audit entry slice.
 pub fn verify_audit_slice(entries: &[AuditEntry]) -> bool {
-    let mut prev: Option<&AuditEntry> = None;
-    for entry in entries {
-        if entry.seq == 0 {
-            return false;
-        }
-        if let Some(p) = prev {
-            if entry.seq != p.seq.saturating_add(1) || !ct_eq_32(&entry.prev_hash, &p.entry_hash) {
-                return false;
-            }
-        } else if entry.seq == 1 && !ct_eq_32(&entry.prev_hash, &[0u8; 32]) {
-            return false;
-        }
-        let expected = entry.recompute_hash();
-        if !ct_eq_32(&entry.entry_hash, &expected) {
-            return false;
-        }
-        prev = Some(entry);
-    }
-    true
+    verify_audit_slices(&[entries])
 }
 
 /// Fail-closed error variants returned by [`SecretVaultBroker`].
@@ -891,8 +912,7 @@ impl Default for VaultPolicyConfig {
 }
 
 impl VaultPolicyConfig {
-    /// Validate all mandatory auto-seal and timeout bounds.
-    pub fn validate(&self) -> Result<(), VaultError> {
+    fn validate_header_with_rule_count(&self, rule_count: usize) -> Result<(), VaultError> {
         if !self.auto_seal_on_lock_screen
             || !self.auto_seal_on_suspend
             || !(MIN_IDLE_SEAL_TIMEOUT_MS..=MAX_IDLE_SEAL_TIMEOUT_MS)
@@ -901,20 +921,17 @@ impl VaultPolicyConfig {
             || !(MIN_LEASE_TTL_MS..=MAX_LEASE_TTL_MS).contains(&self.default_lease_ttl_ms)
             || self.max_consecutive_failures == 0
             || self.max_consecutive_failures > MAX_ALLOWED_CONSECUTIVE_FAILURES
-            || self.rules.len() > MAX_PINNED_RULES
+            || rule_count > MAX_PINNED_RULES
         {
             return Err(VaultError::InvalidPolicyConfig);
         }
         Ok(())
     }
 
-    /// Encode this policy metadata into the CRC32-authenticated `CRNVLT01` wire format.
-    pub fn encode(&self) -> Result<Vec<u8>, VaultError> {
-        self.validate()?;
-        let mut out =
-            Vec::with_capacity(HEADER_BYTES + self.rules.len() * RULE_WIRE_BYTES + CRC_BYTES);
-        out.extend_from_slice(&VAULT_POLICY_MAGIC);
-        out.extend_from_slice(&VAULT_POLICY_VERSION.to_le_bytes());
+    fn header_wire_bytes(&self, rule_count: usize) -> [u8; HEADER_BYTES] {
+        let mut hdr = [0u8; HEADER_BYTES];
+        hdr[0..8].copy_from_slice(&VAULT_POLICY_MAGIC);
+        hdr[8..10].copy_from_slice(&VAULT_POLICY_VERSION.to_le_bytes());
         let mut flags = 0u8;
         if self.auto_seal_on_lock_screen {
             flags |= FLAG_AUTO_SEAL_ON_LOCK;
@@ -922,27 +939,32 @@ impl VaultPolicyConfig {
         if self.auto_seal_on_suspend {
             flags |= FLAG_AUTO_SEAL_ON_SUSPEND;
         }
-        out.push(flags);
-        out.push(self.max_consecutive_failures);
-        out.extend_from_slice(&(self.rules.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.idle_seal_timeout_ms.to_le_bytes());
-        out.extend_from_slice(&self.clipboard_ttl_ms.to_le_bytes());
-        out.extend_from_slice(&self.default_lease_ttl_ms.to_le_bytes());
+        hdr[10] = flags;
+        hdr[11] = self.max_consecutive_failures;
+        hdr[12..14].copy_from_slice(&(rule_count as u16).to_le_bytes());
+        hdr[16..24].copy_from_slice(&self.idle_seal_timeout_ms.to_le_bytes());
+        hdr[24..32].copy_from_slice(&self.clipboard_ttl_ms.to_le_bytes());
+        hdr[32..40].copy_from_slice(&self.default_lease_ttl_ms.to_le_bytes());
+        hdr
+    }
 
-        for rule in &self.rules {
-            out.extend_from_slice(&rule.entry_id.0.to_le_bytes());
-            out.extend_from_slice(&rule.pinned_caller.0.to_le_bytes());
-            out.push(rule.scope.kind_code());
-            out.push(rule.access_policy.to_u8());
-            out.push(u8::from(rule.exportable));
-            out.push(0u8);
-            out.extend_from_slice(&rule.scope.payload_bytes());
-            out.extend_from_slice(&[0u8; 4]);
-        }
+    /// Validate all mandatory auto-seal and timeout bounds.
+    pub fn validate(&self) -> Result<(), VaultError> {
+        self.validate_header_with_rule_count(self.rules.len())
+    }
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+    /// Encode this policy metadata into `out` in CRC32-authenticated `CRNVLT01` format.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), VaultError> {
+        self.validate()?;
+        encode_rules_with_header(self, self.rules.iter().copied(), self.rules.len(), out);
+        Ok(())
+    }
+
+    /// Encode this policy metadata into the CRC32-authenticated `CRNVLT01` wire format.
+    pub fn encode(&self) -> Result<Vec<u8>, VaultError> {
+        let mut out =
+            Vec::with_capacity(HEADER_BYTES + self.rules.len() * RULE_WIRE_BYTES + CRC_BYTES);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -1028,11 +1050,49 @@ impl VaultPolicyConfig {
         }
     }
 
-    /// Return the IEEE CRC32 checksum of this configuration's encoded `CRNVLT01` blob.
+    /// Return the IEEE CRC32 checksum of this configuration's encoded `CRNVLT01` blob
+    /// without heap allocations.
     pub fn crc32(&self) -> Result<u32, VaultError> {
-        let encoded = self.encode()?;
-        Ok(read_u32(&encoded, encoded.len() - CRC_BYTES))
+        self.validate()?;
+        let hdr = self.header_wire_bytes(self.rules.len());
+        let mut crc = crc32_ieee_update(0, &hdr);
+        let mut rule_buf = [0u8; RULE_WIRE_BYTES];
+        for rule in &self.rules {
+            write_rule_bytes(rule, &mut rule_buf);
+            crc = crc32_ieee_update(crc, &rule_buf);
+        }
+        Ok(crc)
     }
+}
+
+fn write_rule_bytes(rule: &PinnedAccessRule, dst: &mut [u8; RULE_WIRE_BYTES]) {
+    dst[0..4].copy_from_slice(&rule.entry_id.0.to_le_bytes());
+    dst[4..12].copy_from_slice(&rule.pinned_caller.0.to_le_bytes());
+    dst[12] = rule.scope.kind_code();
+    dst[13] = rule.access_policy.to_u8();
+    dst[14] = u8::from(rule.exportable);
+    dst[15] = 0;
+    dst[16..48].copy_from_slice(&rule.scope.payload_bytes());
+    dst[48..52].fill(0);
+}
+
+fn encode_rules_with_header(
+    policy: &VaultPolicyConfig,
+    rules: impl Iterator<Item = PinnedAccessRule>,
+    rule_count: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(HEADER_BYTES + rule_count * RULE_WIRE_BYTES + CRC_BYTES);
+    let hdr = policy.header_wire_bytes(rule_count);
+    out.extend_from_slice(&hdr);
+    let mut rule_buf = [0u8; RULE_WIRE_BYTES];
+    for rule in rules {
+        write_rule_bytes(&rule, &mut rule_buf);
+        out.extend_from_slice(&rule_buf);
+    }
+    let crc = crc32_ieee(out);
+    out.extend_from_slice(&crc.to_le_bytes());
 }
 
 struct StoredSecretEntry {
@@ -1097,7 +1157,9 @@ pub struct SecretVaultBroker {
     consecutive_failures: u8,
     lockout_until_ms: u64,
     entries: Vec<StoredSecretEntry>,
+    entry_index: Vec<(SecretEntryId, u8)>,
     active_leases: Vec<SecretLease>,
+    min_lease_expiry_ms: u64,
     clipboard: ClipboardSecretGuard,
     audit: AuditRing,
     leases_granted: u64,
@@ -1134,13 +1196,23 @@ impl SecretVaultBroker {
             consecutive_failures: 0,
             lockout_until_ms: 0,
             entries: Vec::new(),
+            entry_index: Vec::new(),
             active_leases: Vec::new(),
+            min_lease_expiry_ms: u64::MAX,
             clipboard: ClipboardSecretGuard::new(),
             audit: AuditRing::new(),
             leases_granted: 0,
             requests_denied: 0,
             seal_events: 0,
         })
+    }
+
+    #[inline]
+    fn find_entry(&self, entry_id: SecretEntryId) -> Option<&StoredSecretEntry> {
+        self.entry_index
+            .binary_search_by_key(&entry_id, |&(id, _)| id)
+            .ok()
+            .map(|pos| &self.entries[usize::from(self.entry_index[pos].1)])
     }
 
     /// Return the active vault policy configuration.
@@ -1177,20 +1249,34 @@ impl SecretVaultBroker {
         &self.clipboard
     }
 
-    /// Render a redacted diagnostic status line guaranteed never to emit secret bytes.
-    pub fn status_summary(&self) -> String {
-        let state_str = match self.state {
-            VaultState::Sealed(reason) => format!("sealed({})", reason.as_str()),
-            VaultState::Unlocked { unlock_gen, .. } => format!("unlocked(gen={unlock_gen})"),
-        };
-        format!(
-            "state={state_str} entries={} leases={} clipboard_armed={} denied={} audit={}",
+    /// Render a redacted diagnostic status line into `out` without secret bytes or
+    /// temporary allocations.
+    pub fn status_summary_into(&self, out: &mut String) {
+        out.clear();
+        match self.state {
+            VaultState::Sealed(reason) => {
+                let _ = write!(out, "state=sealed({})", reason.as_str());
+            }
+            VaultState::Unlocked { unlock_gen, .. } => {
+                let _ = write!(out, "state=unlocked(gen={unlock_gen})");
+            }
+        }
+        let _ = write!(
+            out,
+            " entries={} leases={} clipboard_armed={} denied={} audit={}",
             self.entries.len(),
             self.active_leases.len(),
             self.clipboard.is_armed(),
             self.requests_denied,
             self.audit.total_recorded(),
-        )
+        );
+    }
+
+    /// Render a redacted diagnostic status line guaranteed never to emit secret bytes.
+    pub fn status_summary(&self) -> String {
+        let mut out = String::with_capacity(96);
+        self.status_summary_into(&mut out);
+        out
     }
 
     /// Register a secret entry and its confinement metadata inside the vault.
@@ -1202,34 +1288,47 @@ impl SecretVaultBroker {
         if self.entries.len() >= MAX_VAULT_ENTRIES {
             return Err(VaultError::CapacityExceeded);
         }
-        if self.entries.iter().any(|e| e.meta.id == meta.id) {
+        let id = meta.id;
+        let Err(idx_pos) = self.entry_index.binary_search_by_key(&id, |&(eid, _)| eid) else {
             return Err(VaultError::DuplicateEntry);
-        }
+        };
         if secret_bytes.is_empty() {
             return Err(VaultError::InvalidCredentials);
         }
+        let slot_idx = self.entries.len() as u8;
         self.entries.push(StoredSecretEntry {
             meta,
             secret: RedactedSecret::new(secret_bytes),
         });
+        self.entry_index.insert(idx_pos, (id, slot_idx));
         Ok(())
     }
 
-    /// Export non-secret policy metadata and pinned access rules as `CRNVLT01` bytes.
-    pub fn export_policy_metadata(&self) -> Result<Vec<u8>, VaultError> {
-        let mut cfg = self.policy.clone();
-        cfg.rules = self
-            .entries
-            .iter()
-            .map(|e| PinnedAccessRule {
+    /// Export non-secret policy metadata and pinned access rules directly into `out`.
+    pub fn export_policy_metadata_into(&self, out: &mut Vec<u8>) -> Result<(), VaultError> {
+        self.policy
+            .validate_header_with_rule_count(self.entries.len())?;
+        encode_rules_with_header(
+            &self.policy,
+            self.entries.iter().map(|e| PinnedAccessRule {
                 entry_id: e.meta.id,
                 pinned_caller: e.meta.pinned_caller,
                 scope: e.meta.scope,
                 access_policy: e.meta.access_policy,
                 exportable: e.meta.exportable,
-            })
-            .collect();
-        cfg.encode()
+            }),
+            self.entries.len(),
+            out,
+        );
+        Ok(())
+    }
+
+    /// Export non-secret policy metadata and pinned access rules as `CRNVLT01` bytes.
+    pub fn export_policy_metadata(&self) -> Result<Vec<u8>, VaultError> {
+        let mut out =
+            Vec::with_capacity(HEADER_BYTES + self.entries.len() * RULE_WIRE_BYTES + CRC_BYTES);
+        self.export_policy_metadata_into(&mut out)?;
+        Ok(out)
     }
 
     /// Attempt to unlock the vault with `passphrase` at `now_ms`, enforcing exponential brute-force
@@ -1351,9 +1450,22 @@ impl SecretVaultBroker {
             cleared
         };
 
-        let before = self.active_leases.len();
-        self.active_leases.retain(|l| now_ms < l.expires_at_ms);
-        let expired_leases_purged = before - self.active_leases.len();
+        let expired_leases_purged =
+            if !self.active_leases.is_empty() && now_ms >= self.min_lease_expiry_ms {
+                let before = self.active_leases.len();
+                let mut next_min = u64::MAX;
+                self.active_leases.retain(|l| {
+                    let keep = now_ms < l.expires_at_ms;
+                    if keep {
+                        next_min = next_min.min(l.expires_at_ms);
+                    }
+                    keep
+                });
+                self.min_lease_expiry_ms = next_min;
+                before - self.active_leases.len()
+            } else {
+                0
+            };
 
         TickOutcome {
             auto_sealed,
@@ -1388,36 +1500,42 @@ impl SecretVaultBroker {
             }
         };
 
-        let entry_meta = match self.entries.iter().find(|e| e.meta.id == entry_id) {
-            Some(e) => e.meta.clone(),
-            None => {
-                let err = VaultError::EntryNotFound;
-                self.record_denied(
-                    now_ms,
-                    Some(caller_id),
-                    requested_scope.kind_code(),
-                    AuditAction::LeaseDenied,
-                    err,
-                );
-                return Err(err);
-            }
-        };
+        let (entry_scope, entry_pinned_caller, entry_access_policy, entry_exportable) =
+            match self.find_entry(entry_id) {
+                Some(e) => (
+                    e.meta.scope,
+                    e.meta.pinned_caller,
+                    e.meta.access_policy,
+                    e.meta.exportable,
+                ),
+                None => {
+                    let err = VaultError::EntryNotFound;
+                    self.record_denied(
+                        now_ms,
+                        Some(caller_id),
+                        requested_scope.kind_code(),
+                        AuditAction::LeaseDenied,
+                        err,
+                    );
+                    return Err(err);
+                }
+            };
 
-        let auth_check = match entry_meta.access_policy {
+        let auth_check = match entry_access_policy {
             AccessPolicy::Deny => Err(VaultError::AccessDeniedByPolicy),
             AccessPolicy::RequireExplicitApproval => {
                 if !explicit_user_approval {
                     Err(VaultError::ExplicitApprovalRequired)
-                } else if requested_scope != entry_meta.scope {
+                } else if requested_scope != entry_scope {
                     Err(VaultError::ScopeMismatch)
                 } else {
                     Ok(())
                 }
             }
             AccessPolicy::AllowPinnedCallerAndScope => {
-                if caller_id != entry_meta.pinned_caller {
+                if caller_id != entry_pinned_caller {
                     Err(VaultError::CallerNotPinned)
-                } else if requested_scope != entry_meta.scope {
+                } else if requested_scope != entry_scope {
                     Err(VaultError::ScopeMismatch)
                 } else {
                     Ok(())
@@ -1451,23 +1569,25 @@ impl SecretVaultBroker {
             .unwrap_or(self.policy.default_lease_ttl_ms)
             .clamp(MIN_LEASE_TTL_MS, MAX_LEASE_TTL_MS);
         self.next_lease_id = self.next_lease_id.saturating_add(1);
+        let expires_at_ms = now_ms.saturating_add(clamped_ttl);
         let lease = SecretLease {
             lease_id: LeaseId(self.next_lease_id),
             entry_id,
             caller_id,
-            scope: entry_meta.scope,
+            scope: entry_scope,
             unlock_gen,
             issued_at_ms: now_ms,
-            expires_at_ms: now_ms.saturating_add(clamped_ttl),
-            allow_raw_read: entry_meta.exportable,
+            expires_at_ms,
+            allow_raw_read: entry_exportable,
         };
         self.active_leases.push(lease);
+        self.min_lease_expiry_ms = self.min_lease_expiry_ms.min(expires_at_ms);
         self.leases_granted = self.leases_granted.saturating_add(1);
         self.touch_activity(now_ms);
         self.audit.record(
             now_ms,
             Some(caller_id),
-            entry_meta.scope.kind_code(),
+            entry_scope.kind_code(),
             AuditAction::LeaseGranted,
             true,
             0,
@@ -1549,21 +1669,18 @@ impl SecretVaultBroker {
             return Err(err);
         }
 
-        let (exportable, secret_clone) =
-            match self.entries.iter().find(|e| e.meta.id == lease.entry_id) {
-                Some(entry) => (entry.meta.exportable, entry.secret.clone()),
-                None => {
-                    let err = VaultError::EntryNotFound;
-                    self.record_denied(
-                        now_ms,
-                        Some(caller_id),
-                        lease.scope.kind_code(),
-                        AuditAction::SecretOpDenied,
-                        err,
-                    );
-                    return Err(err);
-                }
-            };
+        let Some(entry) = self.find_entry(lease.entry_id) else {
+            let err = VaultError::EntryNotFound;
+            self.record_denied(
+                now_ms,
+                Some(caller_id),
+                lease.scope.kind_code(),
+                AuditAction::SecretOpDenied,
+                err,
+            );
+            return Err(err);
+        };
+        let exportable = entry.meta.exportable;
 
         let result = match op {
             SecretOp::ReadRawSecret => {
@@ -1578,10 +1695,10 @@ impl SecretVaultBroker {
                     );
                     return Err(err);
                 }
-                SecretOpResult::RawSecret(secret_clone)
+                SecretOpResult::RawSecret(entry.secret.clone())
             }
             SecretOp::SignDigest { digest } => {
-                let sig = sha256_chunks(&[b"CRNVLT-SIGN-V1", secret_clone.as_bytes(), &digest]);
+                let sig = sha256_chunks(&[b"CRNVLT-SIGN-V1", entry.secret.as_bytes(), &digest]);
                 SecretOpResult::Signature(sig)
             }
             SecretOp::CopyToClipboard { ttl_ms } => {
@@ -1631,6 +1748,7 @@ impl SecretVaultBroker {
         self.state = VaultState::Sealed(reason);
         let invalidated_leases = self.active_leases.len();
         self.active_leases.clear();
+        self.min_lease_expiry_ms = u64::MAX;
         let clipboard_clear = self.clipboard.clear_on_seal(reason, now_ms);
         self.seal_events = self.seal_events.saturating_add(1);
         self.audit.record(
@@ -1959,7 +2077,8 @@ pub fn run_selftest() -> VaultSelftestReport {
     }
 
     // 4. Redaction check + CRNVLT01 codec round-trip + audit chain check.
-    let debug_str = format!("{broker:?}");
+    let mut debug_str = String::new();
+    let _ = write!(&mut debug_str, "{broker:?}");
     let summary_str = broker.status_summary();
     let redaction_verified = !debug_str.contains("CranosVaultMasterPass")
         && !debug_str.contains("BankPassword")

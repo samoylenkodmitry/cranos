@@ -1452,6 +1452,78 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_ipc_build_budget_probe (Phase 25: Cross-Container Capability IPC,
+            # 3-Generation CRNVTX25 Transactional Rollback, & 60 Hz / Track-F 100x Worker Cancel!).
+            p25_code, raw_p25 = client.post_json("/vm/vtx_ipc_build_budget_probe", {})
+            p25_resp = json.loads(raw_p25)
+            print(
+                f"POST /vm/vtx_ipc_build_budget_probe -> HTTP {p25_code}: {json.dumps(p25_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p25_code == 200, (p25_code, p25_resp)
+                assert p25_resp["supported"] is True, p25_resp
+                assert p25_resp["ok"] is True, p25_resp
+                assert p25_resp["arena_bytes_mid"] == 0, p25_resp
+                assert p25_resp["all_3_simultaneous"] is True, p25_resp
+                assert (
+                    len(
+                        {
+                            p25_resp["interactive_host_apic"],
+                            p25_resp["ovmf_host_apic"],
+                            p25_resp["worker_host_apic"],
+                        }
+                    )
+                    == 3
+                ), p25_resp
+                assert p25_resp["interactive_vpid"] != p25_resp["ovmf_vpid"], p25_resp
+                assert p25_resp["interactive_ok"] is True, p25_resp
+                assert p25_resp["ovmf_ok"] is True, p25_resp
+                assert p25_resp["ovmf_pid"] == 4001, p25_resp
+                assert 0 < p25_resp["interactive_p99_us"] < 16_600, p25_resp
+                assert p25_resp["interactive_budget_violations"] == 0, p25_resp
+                assert p25_resp["ipc_transfers_ok"] >= 2, p25_resp
+                assert p25_resp["ipc_artifact_receipt_ok"] is True, p25_resp
+                assert p25_resp["ipc_rogue_rejected"] >= 3, p25_resp
+                assert p25_resp["ipc_revoked_rejected"] is True, p25_resp
+                assert p25_resp["rollback_promotions_ok"] >= 1, p25_resp
+                assert p25_resp["rollback_candidate_reverted_ok"] is True, p25_resp
+                assert p25_resp["rollback_recovery_immutable_ok"] is True, p25_resp
+                assert p25_resp["rollback_anti_rollback_ok"] is True, p25_resp
+                assert p25_resp["crnvtx25_receipt_noalloc_ok"] is True, p25_resp
+                assert p25_resp["crnvtx25_tamper_rejected"] is True, p25_resp
+                assert p25_resp["worker_crash_trapped"] is True, p25_resp
+                assert p25_resp["worker_cancel_cycles_ok"] >= 100, p25_resp
+                assert p25_resp["max_worker_cancel_us"] < 100_000, p25_resp
+                assert p25_resp["starvation_blocked"] >= 2, p25_resp
+                assert p25_resp["leaked_pages"] == 0, p25_resp
+                assert p25_resp["leaked_handles"] == 0, p25_resp
+                assert p25_resp["leaked_grants"] == 0, p25_resp
+                assert p25_resp["arena_bytes_after"] == 0, p25_resp
+                print(
+                    f"PASS Intel VT-x Phase 25 Capability IPC + 3-Gen CRNVTX25 Rollback + "
+                    f"60Hz/Track-F 100x Worker Cancel: real_linux={p25_resp['real_linux_present']} "
+                    f"ovmf={p25_resp['ovmf_present']} 3x_sim=(apics:[{p25_resp['interactive_host_apic']},"
+                    f"{p25_resp['ovmf_host_apic']},{p25_resp['worker_host_apic']}]) "
+                    f"p99={p25_resp['interactive_p99_us']}us(<16.6ms) "
+                    f"ipc=(ok:{p25_resp['ipc_transfers_ok']},rogue_rej:{p25_resp['ipc_rogue_rejected']},rev_rej:True) "
+                    f"worker=(crash_trapped:True,cancels:{p25_resp['worker_cancel_cycles_ok']},max:{p25_resp['max_worker_cancel_us']}us,"
+                    f"leaks:0p/0h/0g) arena=(mid:{p25_resp['arena_bytes_mid']},after:{p25_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p25_code == 501, (p25_code, p25_resp)
+                assert p25_resp["supported"] is False, p25_resp
+                assert p25_resp["ok"] is False, p25_resp
+                assert isinstance(p25_resp["error"], str) and p25_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p25_resp
+                print(
+                    f"PASS Intel VT-x Phase 25 IPC/Rollback/Worker-Budget probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p25_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

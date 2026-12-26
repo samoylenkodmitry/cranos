@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Changes of files and folders on the volumes of `storage-service`.
 //!
 //! [`run`] does one [`Change`]. It checks the volume and every path before the first write. The
@@ -7,7 +8,8 @@
 //! granted folder, so the service follows no link. A rename never replaces an entry. A disk that
 //! rejects this mode gets no change.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
+use core::fmt;
 use core::future::Future;
 
 use crate::storage_rpc::VfsMessage;
@@ -54,18 +56,40 @@ pub enum Fault {
 }
 
 impl Fault {
-    fn text(&self, name: &str) -> String {
+    /// Writes the user-facing error text for `name` directly into `out` without extra intermediate allocations.
+    pub fn write_text(&self, name: &str, out: &mut impl fmt::Write) -> fmt::Result {
         match self {
-            Self::Status(status) => format!("{name}: {}", cause(*status)),
-            Self::Lost => format!("{name}: the disk stopped answering. Look at the folder before you try again."),
-            Self::Cancelled => String::from("Stopped"),
-            Self::Refused(why) => why.clone(),
+            Self::Status(status) => {
+                out.write_str(name)?;
+                out.write_str(": ")?;
+                write_cause(out, *status)
+            }
+            Self::Lost => {
+                out.write_str(name)?;
+                out.write_str(
+                    ": the disk stopped answering. Look at the folder before you try again.",
+                )
+            }
+            Self::Cancelled => out.write_str("Stopped"),
+            Self::Refused(why) => out.write_str(why),
         }
+    }
+
+    /// Formats the user-facing error text for `name` into a reusable `String` buffer (0 allocs when capacity fits).
+    pub fn text_into(&self, name: &str, out: &mut String) {
+        out.clear();
+        let _ = self.write_text(name, out);
+    }
+
+    fn text(&self, name: &str) -> String {
+        let mut out = String::new();
+        let _ = self.write_text(name, &mut out);
+        out
     }
 }
 
-/// Text for a status of the file system.
-pub fn cause(status: i16) -> String {
+/// Static description for a known file system status code without heap allocation.
+pub const fn cause_static(status: i16) -> Option<&'static str> {
     const EBUSY: i16 = -16;
     const EFBIG: i16 = -27;
     const ENAMETOOLONG: i16 = -36;
@@ -85,9 +109,58 @@ pub fn cause(status: i16) -> String {
         EBUSY => "the disk still uses it",
         EFBIG => "the file is too large for this disk",
         ENAMETOOLONG => "the name is too long",
-        _ => return format!("the disk reports error {}", -status),
+        _ => return None,
     };
-    String::from(text)
+    Some(text)
+}
+
+/// Writes human-readable text for a file system status directly into `out`.
+pub fn write_cause(out: &mut impl fmt::Write, status: i16) -> fmt::Result {
+    match cause_static(status) {
+        Some(text) => out.write_str(text),
+        None => write!(out, "the disk reports error {}", -status),
+    }
+}
+
+/// Text for a status of the file system.
+pub fn cause(status: i16) -> String {
+    if let Some(text) = cause_static(status) {
+        return String::from(text);
+    }
+    let mut out = String::with_capacity(32);
+    let _ = write_cause(&mut out, status);
+    out
+}
+
+/// Validates a relative path candidate on the stack without allocating or case-folding.
+///
+/// Rejects empty paths, oversized paths, control characters, backslashes, empty/`//`/`.`/`..`
+/// segments, and segments ending with ASCII whitespace.
+pub fn is_safe_relative_subpath(path: &str) -> bool {
+    if path.is_empty() || path.len() > MAX_VFS_PATH_BYTES {
+        return false;
+    }
+    let bytes = path.as_bytes();
+    if bytes[0] == b'/' || bytes[bytes.len() - 1] == b'/' {
+        return false;
+    }
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        if seg.chars().any(|c| c.is_control() || c == '\\') {
+            return false;
+        }
+        if seg.chars().next_back().is_some_and(char::is_whitespace) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` when `name` is reserved for CranOS internal copy staging or volume Trash.
+pub fn is_cranos_hidden_name(name: &str) -> bool {
+    is_unfinished(name) || name.eq_ignore_ascii_case(TRASH)
 }
 
 /// State of a running change.
@@ -143,40 +216,96 @@ pub struct Ask {
 impl Ask {
     /// `date` is the time for the Trash, like `2026-12-23T18:00:00`.
     pub fn change(&self, date: String) -> Result<Change, String> {
-        let places = self.paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>()?;
-        let one = || match places.as_slice() {
-            [place] => Ok(place.clone()),
-            _ => Err(format!("{} needs one path", self.op)),
-        };
-        let seen = || {
-            if places.is_empty() {
-                return Err(format!("{} needs a path", self.op));
+        let parse_single = || -> Result<Place, String> {
+            if self.paths.len() == 1 {
+                return Place::parse(&self.paths[0]);
             }
-            Ok(places.iter().map(|place| Seen { place: place.clone(), is_dir: None, size: None }).collect())
+            for path in &self.paths {
+                Place::parse(path)?;
+            }
+            Err(alloc::format!("{} needs one path", self.op))
+        };
+        let parse_seen = || -> Result<Vec<Seen>, String> {
+            let mut items = Vec::with_capacity(self.paths.len());
+            for path in &self.paths {
+                items.push(Seen {
+                    place: Place::parse(path)?,
+                    is_dir: None,
+                    size: None,
+                });
+            }
+            if items.is_empty() {
+                return Err(alloc::format!("{} needs a path", self.op));
+            }
+            Ok(items)
         };
         match self.op.as_str() {
-            "new_folder" => Ok(Change::NewFolder { folder: one()?, name: self.name.clone() }),
+            "new_folder" => Ok(Change::NewFolder {
+                folder: parse_single()?,
+                name: self.name.clone(),
+            }),
             "rename" => {
+                let item = Seen {
+                    place: parse_single()?,
+                    is_dir: None,
+                    size: None,
+                };
                 let name = self.name.clone().ok_or("rename needs a name")?;
-                Ok(Change::Rename { item: Seen { place: one()?, is_dir: None, size: None }, name })
+                Ok(Change::Rename { item, name })
             }
-            "trash" => Ok(Change::Trash { items: seen()?, date }),
-            "put_back" => Ok(Change::PutBack { items: seen()? }),
+            "trash" => Ok(Change::Trash {
+                items: parse_seen()?,
+                date,
+            }),
+            "put_back" => Ok(Change::PutBack {
+                items: parse_seen()?,
+            }),
             "copy" | "move" => {
-                let to = Place::parse(self.to.as_deref().ok_or_else(|| format!("{} needs the folder \"to\"", self.op))?)?;
+                let items = parse_seen()?;
+                let to_raw = self
+                    .to
+                    .as_deref()
+                    .ok_or_else(|| alloc::format!("{} needs the folder \"to\"", self.op))?;
+                let to = Place::parse(to_raw)?;
                 let clash = match self.clash.as_deref() {
                     None => None,
                     Some("keep_both") => Some(Clash::KeepBoth),
                     Some("replace") => Some(Clash::Replace),
                     Some("skip") => Some(Clash::Skip),
-                    Some(other) => return Err(format!("CranOS does not know the answer {other}")),
+                    Some(other) => {
+                        return Err(alloc::format!("CranOS does not know the answer {other}"));
+                    }
                 };
-                let way = if self.op == "copy" { Way::Copy } else { Way::Move };
-                Ok(Change::Transfer { items: seen()?, to, way, clash, date })
+                let way = if self.op == "copy" {
+                    Way::Copy
+                } else {
+                    Way::Move
+                };
+                Ok(Change::Transfer {
+                    items,
+                    to,
+                    way,
+                    clash,
+                    date,
+                })
             }
-            "empty_trash" if !self.confirm => Err("empty_trash deletes files for good. Send \"confirm\": true.".into()),
-            "empty_trash" => Ok(Change::EmptyTrash { vol: one()?.vol().into() }),
-            other => Err(format!("CranOS does not know the change {other}")),
+            "empty_trash" => {
+                let single = parse_single()?;
+                if !self.confirm {
+                    return Err(
+                        "empty_trash deletes files for good. Send \"confirm\": true.".into(),
+                    );
+                }
+                Ok(Change::EmptyTrash {
+                    vol: single.vol().into(),
+                })
+            }
+            other => {
+                for path in &self.paths {
+                    Place::parse(path)?;
+                }
+                Err(alloc::format!("CranOS does not know the change {other}"))
+            }
         }
     }
 }
@@ -185,15 +314,34 @@ impl Ask {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
     /// Creates a folder with this name, or with the next free name when it is `None`.
-    NewFolder { folder: Place, name: Option<String> },
-    Rename { item: Seen, name: String },
+    NewFolder {
+        folder: Place,
+        name: Option<String>,
+    },
+    Rename {
+        item: Seen,
+        name: String,
+    },
     /// Moves items to the Trash of their volume. `date` is `YYYY-MM-DDThh:mm:ss`.
-    Trash { items: Vec<Seen>, date: String },
-    PutBack { items: Vec<Seen> },
-    EmptyTrash { vol: String },
+    Trash {
+        items: Vec<Seen>,
+        date: String,
+    },
+    PutBack {
+        items: Vec<Seen>,
+    },
+    EmptyTrash {
+        vol: String,
+    },
     /// Copies or moves items into the folder `to`. Without an answer in `clash` a name that the
     /// folder has already changes nothing, and [`Done::asks`] holds the names.
-    Transfer { items: Vec<Seen>, to: Place, way: Way, clash: Option<Clash>, date: String },
+    Transfer {
+        items: Vec<Seen>,
+        to: Place,
+        way: Way,
+        clash: Option<Clash>,
+        date: String,
+    },
 }
 
 impl Change {
@@ -212,20 +360,43 @@ impl Change {
             Self::Transfer { to, .. } => to.vol(),
             Self::NewFolder { folder, .. } => folder.vol(),
             Self::Rename { item, .. } => item.place.vol(),
-            Self::Trash { items, .. } | Self::PutBack { items } => items.first().map_or("", |item| item.place.vol()),
+            Self::Trash { items, .. } | Self::PutBack { items } => {
+                items.first().map_or("", |item| item.place.vol())
+            }
             Self::EmptyTrash { vol } => vol,
         }
     }
 
+    /// Stack-allocated volume tuple `(volumes, count)`, source first when different, with 0 heap allocations.
+    pub fn volumes_array(&self) -> ([&str; 2], usize) {
+        let mut out = [""; 2];
+        let mut len = 0;
+        if let Self::Transfer { items, .. } = self
+            && let Some(first) = items.first()
+        {
+            out[0] = first.place.vol();
+            len = 1;
+        }
+        let target = self.vol();
+        if len == 0 || out[0] != target {
+            out[len] = target;
+            len += 1;
+        }
+        (out, len)
+    }
+
+    /// Appends the volumes needed by this change into `out` (reusing existing capacity).
+    pub fn volumes_into<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.clear();
+        let (vols, len) = self.volumes_array();
+        out.extend_from_slice(&vols[..len]);
+    }
+
     /// The volumes that the change needs, first the one that it reads.
     pub fn volumes(&self) -> Vec<&str> {
-        let mut volumes = Vec::new();
-        if let Self::Transfer { items, .. } = self {
-            volumes.extend(items.first().map(|item| item.place.vol()));
-        }
-        if volumes.first() != Some(&self.vol()) {
-            volumes.push(self.vol());
-        }
+        let (vols, len) = self.volumes_array();
+        let mut volumes = Vec::with_capacity(len);
+        volumes.extend_from_slice(&vols[..len]);
         volumes
     }
 
@@ -259,26 +430,46 @@ pub async fn run(storage: &impl Storage, change: &Change) -> Result<Done, String
     let vol = change.vol();
     let survey = look(storage, vol).await?;
     match change {
-        Change::NewFolder { folder, name } => disk.new_folder(&survey, folder, name.as_deref()).await,
+        Change::NewFolder { folder, name } => {
+            disk.new_folder(&survey, folder, name.as_deref()).await
+        }
         Change::Rename { item, name } => disk.rename_item(&survey, item, name).await,
         Change::Trash { items, date } => disk.trash(&survey, items, date).await,
         Change::PutBack { items } => disk.put_back(&survey, items).await,
         Change::EmptyTrash { vol } => disk.empty_trash(&survey, vol).await,
-        Change::Transfer { items, to, way, clash, date } => {
-            disk.transfer(&survey, &transfer::Transfer { items, to, way: *way, clash: *clash, date }).await
+        Change::Transfer {
+            items,
+            to,
+            way,
+            clash,
+            date,
+        } => {
+            disk.transfer(
+                &survey,
+                &transfer::Transfer {
+                    items,
+                    to,
+                    way: *way,
+                    clash: *clash,
+                    date,
+                },
+            )
+            .await
         }
     }
 }
 
 /// Looks at a volume without a change. The window can then disable a command and say why.
 pub async fn look(storage: &impl Storage, vol: &str) -> Result<Survey, String> {
-    rules::survey(storage, vol).await.map_err(|fault| fault.text(vol))
+    rules::survey(storage, vol)
+        .await
+        .map_err(|fault| fault.text(vol))
 }
 
-/// Requests with the types of this module.
+// Requests with the types of this module.
 struct Disk<'a, S>(&'a S);
 
-/// Facts about one entry. A link is an entry of its own.
+// Facts about one entry. A link is an entry of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Stat {
     size: u64,
@@ -298,7 +489,7 @@ impl Stat {
         self.mode & Self::KIND == 0o100000
     }
 
-    /// Nobody wrote to the entry between the two looks.
+    // Nobody wrote to the entry between the two looks.
     fn same_file(&self, before: &Self) -> bool {
         self == before
     }
@@ -308,16 +499,70 @@ const O_EXCL: u32 = 0o200;
 const RENAME_NOREPLACE: u32 = 1;
 
 impl<S: Storage> Disk<'_, S> {
-    async fn send(&self, place: &Place, write: bool, op: u16, args: (u64, u32, u32), data: &[u8]) -> Result<VfsMessage, Fault> {
-        let (mut payload, base) = place.request_path()?;
+    async fn send_path(
+        &self,
+        vol: &str,
+        write: bool,
+        op: u16,
+        args: (u64, u32, u32),
+        path: (&[u8], u32),
+        data: &[u8],
+    ) -> Result<VfsMessage, Fault> {
+        let (path_bytes, base) = path;
+        let mut payload = Vec::with_capacity(path_bytes.len() + data.len());
+        payload.extend_from_slice(path_bytes);
         payload.extend_from_slice(data);
         let (arg0, arg1, aux0) = args;
-        self.0.call(Request { vol: place.vol().into(), write, op, arg0, arg1, aux0, aux1: base, payload }).await
+        self.0
+            .call(Request {
+                vol: vol.into(),
+                write,
+                op,
+                arg0,
+                arg1,
+                aux0,
+                aux1: base,
+                payload,
+            })
+            .await
+    }
+
+    async fn send(
+        &self,
+        place: &Place,
+        write: bool,
+        op: u16,
+        args: (u64, u32, u32),
+        data: &[u8],
+    ) -> Result<VfsMessage, Fault> {
+        let (mut payload, base) = place.request_path()?;
+        if !data.is_empty() {
+            payload.reserve_exact(data.len());
+            payload.extend_from_slice(data);
+        }
+        let (arg0, arg1, aux0) = args;
+        self.0
+            .call(Request {
+                vol: place.vol().into(),
+                write,
+                op,
+                arg0,
+                arg1,
+                aux0,
+                aux1: base,
+                payload,
+            })
+            .await
     }
 
     async fn stat(&self, place: &Place) -> Result<Stat, Fault> {
         let reply = self.send(place, false, OP_STAT, (0, 0, 0), &[]).await?;
-        Ok(Stat { size: reply.arg0, is_dir: reply.arg1 & FLAG_IS_DIR != 0, mode: reply.aux0, mtime: reply.aux1 })
+        Ok(Stat {
+            size: reply.arg0,
+            is_dir: reply.arg1 & FLAG_IS_DIR != 0,
+            mode: reply.aux0,
+            mtime: reply.aux1,
+        })
     }
 
     async fn exists(&self, place: &Place) -> Result<bool, Fault> {
@@ -328,11 +573,16 @@ impl<S: Storage> Disk<'_, S> {
         }
     }
 
-    /// Returns one part of a folder and the place of the next part. Zero is the end.
+    // Returns one part of a folder and the place of the next part. Zero is the end.
     async fn page(&self, folder: &Place, cursor: u32) -> Result<(Vec<VfsDirEntry>, u32), Fault> {
         let limit = MAX_VFS_BULK_PAYLOAD_BYTES as u32;
-        let reply = self.send(folder, false, OP_READDIR, (cursor.into(), limit, 0), &[]).await?;
-        Ok((unpack_readdir_page(&reply.payload).map_err(Fault::Status)?, reply.arg1))
+        let reply = self
+            .send(folder, false, OP_READDIR, (cursor.into(), limit, 0), &[])
+            .await?;
+        Ok((
+            unpack_readdir_page(&reply.payload).map_err(Fault::Status)?,
+            reply.arg1,
+        ))
     }
 
     async fn list(&self, folder: &Place) -> Result<Vec<VfsDirEntry>, Fault> {
@@ -352,18 +602,25 @@ impl<S: Storage> Disk<'_, S> {
         self.read_at(file, 0, len).await
     }
 
-    /// Reads at most `len` bytes. The end of the file gives an empty part.
+    // Reads at most `len` bytes. The end of the file gives an empty part.
     async fn read_at(&self, file: &Place, at: u64, len: usize) -> Result<Vec<u8>, Fault> {
-        Ok(self.send(file, false, OP_READ, (at, len as u32, 0), &[]).await?.payload)
+        Ok(self
+            .send(file, false, OP_READ, (at, len as u32, 0), &[])
+            .await?
+            .payload)
     }
 
     async fn make_folder(&self, folder: &Place, mode: u32) -> Result<(), Fault> {
-        self.send(folder, true, OP_MKDIR, (0, mode, 0), &[]).await.map(drop)
+        self.send(folder, true, OP_MKDIR, (0, mode, 0), &[])
+            .await
+            .map(drop)
     }
 
-    /// Creates a file. An entry with this name is an error.
+    // Creates a file. An entry with this name is an error.
     async fn create(&self, file: &Place, mode: u32) -> Result<(), Fault> {
-        self.send(file, true, OP_CREATE, (0, mode, O_EXCL), &[]).await.map(drop)
+        self.send(file, true, OP_CREATE, (0, mode, O_EXCL), &[])
+            .await
+            .map(drop)
     }
 
     async fn write(&self, file: &Place, data: &[u8]) -> Result<(), Fault> {
@@ -371,10 +628,22 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     async fn write_at(&self, file: &Place, mut offset: u64, mut data: &[u8]) -> Result<(), Fault> {
-        let path_len = file.request_path()?.0.len();
+        let (path_bytes, base) = file.request_path()?;
+        let path_len = path_bytes.len();
+        let vol = file.vol();
         while !data.is_empty() {
             let part = &data[..data.len().min(MAX_VFS_BULK_PAYLOAD_BYTES - path_len)];
-            let wrote = self.send(file, true, OP_WRITE, (offset, 0, path_len as u32), part).await?.arg0;
+            let wrote = self
+                .send_path(
+                    vol,
+                    true,
+                    OP_WRITE,
+                    (offset, 0, path_len as u32),
+                    (&path_bytes, base),
+                    part,
+                )
+                .await?
+                .arg0;
             if wrote == 0 || wrote > part.len() as u64 {
                 return Err(Fault::Status(STATUS_EIO));
             }
@@ -384,7 +653,7 @@ impl<S: Storage> Disk<'_, S> {
         Ok(())
     }
 
-    /// Renames an entry on its volume. An entry at the new place is an error.
+    // Renames an entry on its volume. An entry at the new place is an error.
     async fn rename(&self, from: &Place, to: &Place) -> Result<(), Fault> {
         if from.vol() != to.vol() {
             return Err(Fault::Status(STATUS_EXDEV));
@@ -392,6 +661,7 @@ impl<S: Storage> Disk<'_, S> {
         let (mut payload, base) = from.request_path()?;
         let (target, target_base) = to.request_path()?;
         let aux0 = payload.len() as u32;
+        payload.reserve_exact(target.len());
         payload.extend_from_slice(&target);
         let request = Request {
             vol: from.vol().into(),
@@ -407,14 +677,18 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     async fn unlink(&self, file: &Place) -> Result<(), Fault> {
-        self.send(file, true, OP_UNLINK, (0, 0, 0), &[]).await.map(drop)
+        self.send(file, true, OP_UNLINK, (0, 0, 0), &[])
+            .await
+            .map(drop)
     }
 
     async fn remove_folder(&self, folder: &Place) -> Result<(), Fault> {
-        self.send(folder, true, OP_RMDIR, (0, 0, 0), &[]).await.map(drop)
+        self.send(folder, true, OP_RMDIR, (0, 0, 0), &[])
+            .await
+            .map(drop)
     }
 
-    /// Waits until the disk holds a file, or the entries of a folder.
+    // Waits until the disk holds a file, or the entries of a folder.
     async fn sync(&self, place: &Place) -> Result<(), Fault> {
         match self.send(place, true, OP_FSYNC, (0, 0, 0), &[]).await {
             // Some file systems have no such request for a folder.
@@ -428,19 +702,26 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     fn stopped(&self) -> Result<(), Fault> {
-        if self.0.cancelled() { Err(Fault::Cancelled) } else { Ok(()) }
+        if self.0.cancelled() {
+            Err(Fault::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
-    /// Refuses a new entry at `place`. A program that uses the folder keeps all its files.
+    // Refuses a new entry at `place`. A program that uses the folder keeps all its files.
     fn check_new(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
         // The next copy into the folder deletes an item with such a name.
         if is_unfinished(place.name()) {
-            return Err(Fault::Refused(format!("{} is the name of a copy that is not complete. Use another name.", place.name())));
+            return Err(Fault::Refused(alloc::format!(
+                "{} is the name of a copy that is not complete. Use another name.",
+                place.name()
+            )));
         }
         rules::refusal(survey, &[], place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
     }
 
-    /// Refuses a change at `place`. The claims are read now, because a program can start at any time.
+    // Refuses a change at `place`. The claims are read now, because a program can start at any time.
     fn check(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
         match rules::refusal(survey, &self.0.claims(), place) {
             Some(why) => Err(Fault::Refused(why)),
@@ -448,15 +729,27 @@ impl<S: Storage> Disk<'_, S> {
         }
     }
 
-    /// Checks that the disk holds the item from the list.
+    // Checks that the disk holds the item from the list.
     async fn check_seen(&self, item: &Seen) -> Result<(), Fault> {
         let stat = self.stat(&item.place).await?;
         let same = item.is_dir.is_none_or(|is_dir| is_dir == stat.is_dir)
             && (stat.is_dir || item.size.is_none_or(|size| size == stat.size));
-        if same { Ok(()) } else { Err(Fault::Refused(format!("{} changed. Open the folder again.", item.place.name()))) }
+        if same {
+            Ok(())
+        } else {
+            Err(Fault::Refused(alloc::format!(
+                "{} changed. Open the folder again.",
+                item.place.name()
+            )))
+        }
     }
 
-    async fn new_folder(&self, survey: &Survey, folder: &Place, name: Option<&str>) -> Result<Done, String> {
+    async fn new_folder(
+        &self,
+        survey: &Survey,
+        folder: &Place,
+        name: Option<&str>,
+    ) -> Result<Done, String> {
         let wanted = name.unwrap_or(names::NEW_FOLDER);
         let made = async {
             let wanted = names::check(wanted, survey.windows_names()).map_err(Fault::Refused)?;
@@ -466,7 +759,11 @@ impl<S: Storage> Disk<'_, S> {
                 place.check()?;
                 self.check_new(survey, &place)?;
                 match self.make_folder(&place, 0o755).await {
-                    Err(Fault::Status(STATUS_EEXIST)) if name.is_none() && number < names::MAX_NUMBER => number += 1,
+                    Err(Fault::Status(STATUS_EEXIST))
+                        if name.is_none() && number < names::MAX_NUMBER =>
+                    {
+                        number += 1
+                    }
                     Err(fault) => return Err(fault),
                     Ok(()) => {
                         self.sync(folder).await?;
@@ -476,7 +773,11 @@ impl<S: Storage> Disk<'_, S> {
             }
         };
         let place = made.await.map_err(|fault| fault.text(wanted))?;
-        Ok(Done { message: format!("Made {}", place.name()), places: vec![place], ..Done::default() })
+        Ok(Done {
+            message: alloc::format!("Made {}", place.name()),
+            places: vec![place],
+            ..Done::default()
+        })
     }
 
     async fn rename_item(&self, survey: &Survey, item: &Seen, name: &str) -> Result<Done, String> {
@@ -493,7 +794,9 @@ impl<S: Storage> Disk<'_, S> {
             }
             match self.rename(from, &to).await {
                 Err(Fault::Status(STATUS_EEXIST)) => {
-                    return Err(Fault::Refused(format!("The folder has another item with the name {name}")));
+                    return Err(Fault::Refused(alloc::format!(
+                        "The folder has another item with the name {name}"
+                    )));
                 }
                 done => done?,
             }
@@ -501,14 +804,24 @@ impl<S: Storage> Disk<'_, S> {
             Ok(to)
         };
         let place = renamed.await.map_err(|fault| fault.text(from.name()))?;
-        Ok(Done { message: format!("Renamed to {}", place.name()), places: vec![place], ..Done::default() })
+        Ok(Done {
+            message: alloc::format!("Renamed to {}", place.name()),
+            places: vec![place],
+            ..Done::default()
+        })
     }
 
-    /// Deletes an entry and everything below it. A link goes away as an entry. Its target stays.
-    ///
-    /// Each look at a folder deletes a file, finds a folder below or deletes the folder itself. The
-    /// first error ends the work. `can_stop` is false for work that has to end.
-    async fn delete(&self, top: &Place, is_dir: bool, done: &mut u64, can_stop: bool) -> Result<(), Fault> {
+    // Deletes an entry and everything below it. A link goes away as an entry. Its target stays.
+    //
+    // Each look at a folder deletes a file, finds a folder below or deletes the folder itself. The
+    // first error ends the work. `can_stop` is false for work that has to end.
+    async fn delete(
+        &self,
+        top: &Place,
+        is_dir: bool,
+        done: &mut u64,
+        can_stop: bool,
+    ) -> Result<(), Fault> {
         let stopped = || if can_stop { self.stopped() } else { Ok(()) };
         if !is_dir {
             self.unlink(top).await?;
@@ -516,15 +829,15 @@ impl<S: Storage> Disk<'_, S> {
             return Ok(());
         }
         let mut folders = vec![top.clone()];
-        while let Some(folder) = folders.last().cloned() {
+        while let Some(folder) = folders.pop() {
             stopped()?;
             let (entries, _) = self.page(&folder, 0).await?;
             if entries.is_empty() {
                 self.remove_folder(&folder).await?;
-                folders.pop();
                 *done += 1;
                 continue;
             }
+            let base = folders.len();
             for entry in entries {
                 stopped()?;
                 let place = folder.child(&entry.name);
@@ -532,10 +845,17 @@ impl<S: Storage> Disk<'_, S> {
                     folders.push(place);
                     continue;
                 }
-                self.0.progress(Progress { done: *done, name: entry.name, ..Progress::default() });
+                self.0.progress(Progress {
+                    done: *done,
+                    name: entry.name,
+                    ..Progress::default()
+                });
                 self.unlink(&place).await?;
                 *done += 1;
             }
+            // Keep `folder` below its pushed children so subtrees empty before removing `folder`.
+            folders.push(folder);
+            folders[base..].rotate_right(1);
         }
         Ok(())
     }
@@ -543,5 +863,8 @@ impl<S: Storage> Disk<'_, S> {
 
 /// Reads a folder through the service, for the window after a change.
 pub async fn list(storage: &impl Storage, folder: &Place) -> Result<Vec<VfsDirEntry>, String> {
-    Disk(storage).list(folder).await.map_err(|fault| fault.text(folder.name()))
+    Disk(storage)
+        .list(folder)
+        .await
+        .map_err(|fault| fault.text(folder.name()))
 }

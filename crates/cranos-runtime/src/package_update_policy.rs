@@ -437,6 +437,7 @@ pub struct OfflineArtifactCache {
     quota_bytes: u64,
     used_bytes: u64,
     entries: Vec<CachedArtifact>,
+    sha_index: Vec<(u64, u16)>,
     evictions: u64,
 }
 
@@ -447,6 +448,7 @@ impl OfflineArtifactCache {
             quota_bytes: quota_bytes.max(1),
             used_bytes: 0,
             entries: Vec::new(),
+            sha_index: Vec::new(),
             evictions: 0,
         }
     }
@@ -471,6 +473,23 @@ impl OfflineArtifactCache {
         &self.entries
     }
 
+    fn find_slot(&self, canonical_id: &str, version: SemVer, sha256: [u8; 32]) -> Option<usize> {
+        let key = digest_key(&sha256);
+        let mut pos = self.sha_index.partition_point(|&(k, _)| k < key);
+        while let Some(&(k, slot)) = self.sha_index.get(pos) {
+            if k != key {
+                break;
+            }
+            let idx = usize::from(slot);
+            let e = &self.entries[idx];
+            if e.version == version && e.sha256 == sha256 && e.canonical_id == canonical_id {
+                return Some(idx);
+            }
+            pos += 1;
+        }
+        None
+    }
+
     /// Look up a verified artifact by `(canonical_id, version, sha256)`, updating LRU timestamp.
     pub fn lookup_and_touch(
         &mut self,
@@ -479,9 +498,7 @@ impl OfflineArtifactCache {
         sha256: [u8; 32],
         now_ms: u64,
     ) -> Option<&CachedArtifact> {
-        let idx = self.entries.iter().position(|e| {
-            e.canonical_id == canonical_id && e.version == version && e.sha256 == sha256
-        })?;
+        let idx = self.find_slot(canonical_id, version, sha256)?;
         self.entries[idx].last_used_ms = now_ms;
         Some(&self.entries[idx])
     }
@@ -492,6 +509,14 @@ impl OfflineArtifactCache {
         &mut self,
         entry: CachedArtifact,
         protected_digests: &[[u8; 32]],
+    ) -> Result<(), PackageError> {
+        self.insert_with_guard(entry, |d| protected_digests.contains(d))
+    }
+
+    fn insert_with_guard(
+        &mut self,
+        entry: CachedArtifact,
+        mut is_protected: impl FnMut(&[u8; 32]) -> bool,
     ) -> Result<(), PackageError> {
         validate_package_name(&entry.canonical_id)?;
         if is_zero_digest(&entry.sha256) {
@@ -504,11 +529,8 @@ impl OfflineArtifactCache {
                 PackageError::CacheQuotaExceeded
             });
         }
-        if let Some(existing) = self.entries.iter_mut().find(|e| {
-            e.canonical_id == entry.canonical_id
-                && e.version == entry.version
-                && e.sha256 == entry.sha256
-        }) {
+        if let Some(idx) = self.find_slot(&entry.canonical_id, entry.version, entry.sha256) {
+            let existing = &mut self.entries[idx];
             existing.last_used_ms = entry.last_used_ms;
             existing.pinned |= entry.pinned;
             return Ok(());
@@ -517,16 +539,21 @@ impl OfflineArtifactCache {
         while self.used_bytes.saturating_add(entry.size_bytes) > self.quota_bytes
             || self.entries.len() >= MAX_OFFLINE_CACHE_ENTRIES
         {
-            let victim = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| !e.pinned && !protected_digests.contains(&e.sha256))
-                .min_by_key(|(_, e)| e.last_used_ms)
-                .map(|(i, _)| i);
-            match victim {
+            let mut victim_idx: Option<usize> = None;
+            let mut victim_ts = u64::MAX;
+            for (idx, cand) in self.entries.iter().enumerate() {
+                if !cand.pinned
+                    && (victim_idx.is_none() || cand.last_used_ms < victim_ts)
+                    && !is_protected(&cand.sha256)
+                {
+                    victim_ts = cand.last_used_ms;
+                    victim_idx = Some(idx);
+                }
+            }
+            match victim_idx {
                 Some(idx) => {
                     let removed = self.entries.remove(idx);
+                    index_remove_slot(&mut self.sha_index, digest_key(&removed.sha256), idx);
                     self.used_bytes = self.used_bytes.saturating_sub(removed.size_bytes);
                     self.evictions = self.evictions.saturating_add(1);
                 }
@@ -534,8 +561,11 @@ impl OfflineArtifactCache {
             }
         }
 
+        let slot = self.entries.len();
+        let key = digest_key(&entry.sha256);
         self.used_bytes = self.used_bytes.saturating_add(entry.size_bytes);
         self.entries.push(entry);
+        index_insert_sorted(&mut self.sha_index, key, slot as u16);
         Ok(())
     }
 
@@ -547,12 +577,8 @@ impl OfflineArtifactCache {
         sha256: [u8; 32],
         pinned: bool,
     ) -> bool {
-        if let Some(e) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.canonical_id == canonical_id && e.version == version && e.sha256 == sha256)
-        {
-            e.pinned = pinned;
+        if let Some(idx) = self.find_slot(canonical_id, version, sha256) {
+            self.entries[idx].pinned = pinned;
             true
         } else {
             false
@@ -564,12 +590,16 @@ impl OfflineArtifactCache {
 #[derive(Default)]
 pub struct LayerRegistry {
     layers: Vec<LayerRecord>,
+    layer_index: Vec<(u64, u16)>,
 }
 
 impl LayerRegistry {
     /// Create an empty container layer registry.
     pub const fn new() -> Self {
-        Self { layers: Vec::new() }
+        Self {
+            layers: Vec::new(),
+            layer_index: Vec::new(),
+        }
     }
 
     /// Return all tracked container image layers.
@@ -577,9 +607,37 @@ impl LayerRegistry {
         &self.layers
     }
 
+    fn find_slot(&self, digest: LayerDigest) -> Option<usize> {
+        let key = digest_key(&digest.0);
+        let mut pos = self.layer_index.partition_point(|&(k, _)| k < key);
+        while let Some(&(k, slot)) = self.layer_index.get(pos) {
+            if k != key {
+                break;
+            }
+            let idx = usize::from(slot);
+            if self.layers[idx].digest == digest {
+                return Some(idx);
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    fn rebuild_index(&mut self) {
+        self.layer_index.clear();
+        self.layer_index.reserve(self.layers.len());
+        for (idx, layer) in self.layers.iter().enumerate() {
+            index_insert_sorted(
+                &mut self.layer_index,
+                digest_key(&layer.digest.0),
+                idx as u16,
+            );
+        }
+    }
+
     /// Look up one layer record by digest.
     pub fn get(&self, digest: LayerDigest) -> Option<&LayerRecord> {
-        self.layers.iter().find(|l| l.digest == digest)
+        self.find_slot(digest).map(|idx| &self.layers[idx])
     }
 
     /// Register a content-addressed container layer (idempotent for identical digest).
@@ -594,17 +652,19 @@ impl LayerRegistry {
         if size_bytes == 0 {
             return Err(PackageError::InvalidSize);
         }
-        if self.layers.iter().any(|l| l.digest == digest) {
+        if self.find_slot(digest).is_some() {
             return Ok(());
         }
         if self.layers.len() >= MAX_LAYERS {
             return Err(PackageError::CapacityExceeded);
         }
+        let slot = self.layers.len();
         self.layers.push(LayerRecord {
             digest,
             size_bytes,
             pinned_containers: Vec::new(),
         });
+        index_insert_sorted(&mut self.layer_index, digest_key(&digest.0), slot as u16);
         Ok(())
     }
 
@@ -614,11 +674,8 @@ impl LayerRegistry {
         digest: LayerDigest,
         container_id: ContainerId,
     ) -> Result<(), PackageError> {
-        let layer = self
-            .layers
-            .iter_mut()
-            .find(|l| l.digest == digest)
-            .ok_or(PackageError::LayerNotFound)?;
+        let idx = self.find_slot(digest).ok_or(PackageError::LayerNotFound)?;
+        let layer = &mut self.layers[idx];
         if !layer.pinned_containers.contains(&container_id) {
             if layer.pinned_containers.len() >= MAX_CONTAINERS_PER_LAYER {
                 return Err(PackageError::CapacityExceeded);
@@ -634,12 +691,10 @@ impl LayerRegistry {
         digest: LayerDigest,
         container_id: ContainerId,
     ) -> Result<(), PackageError> {
-        let layer = self
-            .layers
-            .iter_mut()
-            .find(|l| l.digest == digest)
-            .ok_or(PackageError::LayerNotFound)?;
-        layer.pinned_containers.retain(|&c| c != container_id);
+        let idx = self.find_slot(digest).ok_or(PackageError::LayerNotFound)?;
+        self.layers[idx]
+            .pinned_containers
+            .retain(|&c| c != container_id);
         Ok(())
     }
 
@@ -649,34 +704,49 @@ impl LayerRegistry {
         digest: LayerDigest,
         protected_layers: &[LayerDigest],
     ) -> Result<u64, PackageError> {
-        let idx = self
-            .layers
-            .iter()
-            .position(|l| l.digest == digest)
-            .ok_or(PackageError::LayerNotFound)?;
+        self.delete_layer_with_guard(digest, |d| protected_layers.contains(&d))
+    }
+
+    fn delete_layer_with_guard(
+        &mut self,
+        digest: LayerDigest,
+        mut is_protected: impl FnMut(LayerDigest) -> bool,
+    ) -> Result<u64, PackageError> {
+        let idx = self.find_slot(digest).ok_or(PackageError::LayerNotFound)?;
         let ref_count = self.layers[idx].ref_count();
         if ref_count > 0 {
             return Err(PackageError::LayerInUseByContainer { ref_count });
         }
-        if protected_layers.contains(&digest) {
+        if is_protected(digest) {
             return Err(PackageError::LayerReferencedByInstalledPackage);
         }
         let removed = self.layers.remove(idx);
+        index_remove_slot(&mut self.layer_index, digest_key(&digest.0), idx);
         Ok(removed.size_bytes)
     }
 
     /// Garbage-collect all layers with `ref_count == 0` that are not in `protected_layers`.
     pub fn gc_unreferenced(&mut self, protected_layers: &[LayerDigest]) -> GcReport {
+        self.gc_unreferenced_with_guard(|d| protected_layers.contains(&d))
+    }
+
+    fn gc_unreferenced_with_guard(
+        &mut self,
+        mut is_protected: impl FnMut(LayerDigest) -> bool,
+    ) -> GcReport {
         let mut reclaimed_layers = 0usize;
         let mut reclaimed_bytes = 0u64;
         self.layers.retain(|layer| {
-            let keep = layer.ref_count() > 0 || protected_layers.contains(&layer.digest);
+            let keep = layer.ref_count() > 0 || is_protected(layer.digest);
             if !keep {
                 reclaimed_layers += 1;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(layer.size_bytes);
             }
             keep
         });
+        if reclaimed_layers > 0 {
+            self.rebuild_index();
+        }
         GcReport {
             reclaimed_layers,
             reclaimed_bytes,
@@ -763,6 +833,26 @@ pub struct PackageUpdateSelftestReport {
     pub ledger_roundtrip_verified: bool,
 }
 
+impl PackageUpdateSelftestReport {
+    /// Writes this self-test report as a compact JSON object without intermediate allocations.
+    pub fn write_json_object(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        write!(
+            out,
+            "{{\"passed\":{},\"atomic_tx_verified\":{},\"offline_cache_verified\":{},\"layer_ref_guard_verified\":{},\"adversarial_probes_tested\":{},\"adversarial_probes_denied\":{},\"unauthorized_mutations\":{},\"churn_cycles_completed\":{},\"leaked_staging_slots\":{},\"ledger_roundtrip_verified\":{}}}",
+            self.passed,
+            self.atomic_tx_verified,
+            self.offline_cache_verified,
+            self.layer_ref_guard_verified,
+            self.adversarial_probes_tested,
+            self.adversarial_probes_denied,
+            self.unauthorized_mutations,
+            self.churn_cycles_completed,
+            self.leaked_staging_slots,
+            self.ledger_roundtrip_verified,
+        )
+    }
+}
+
 struct ActiveTransaction {
     id: TxId,
     canonical_id: String,
@@ -781,6 +871,7 @@ struct ActiveTransaction {
 /// content-addressed caching, anti-downgrade rules, and layer reference-count safety.
 pub struct PackageTxManager {
     installed: Vec<InstalledPackage>,
+    installed_index: Vec<(u64, u16)>,
     active_txs: Vec<ActiveTransaction>,
     cache: OfflineArtifactCache,
     layers: LayerRegistry,
@@ -799,6 +890,7 @@ impl PackageTxManager {
     pub fn new(cache_quota_bytes: u64) -> Self {
         Self {
             installed: Vec::new(),
+            installed_index: Vec::new(),
             active_txs: Vec::new(),
             cache: OfflineArtifactCache::new(cache_quota_bytes),
             layers: LayerRegistry::new(),
@@ -816,16 +908,29 @@ impl PackageTxManager {
     /// Reconstruct a manager from a decoded `CRNPKG01` persistent ledger snapshot.
     pub fn from_snapshot(snap: PackageLedgerSnapshot) -> Result<Self, PackageError> {
         let mut mgr = Self::new(snap.cache_quota_bytes);
+        mgr.installed.reserve(snap.installed.len());
+        mgr.installed_index.reserve(snap.installed.len());
         for pkg in snap.installed {
             validate_package_name(&pkg.canonical_id)?;
             if is_zero_digest(&pkg.active.artifact_sha256) {
                 return Err(PackageError::InvalidDigest);
             }
+            let key = name_key(pkg.canonical_id.as_bytes());
+            let slot = mgr.installed.len();
+            if slot >= MAX_INSTALLED_PACKAGES {
+                return Err(PackageError::CapacityExceeded);
+            }
             mgr.installed.push(pkg);
+            index_insert_sorted(&mut mgr.installed_index, key, slot as u16);
         }
-        let protected = mgr.protected_artifact_digests();
+        let Self {
+            installed,
+            active_txs,
+            cache,
+            ..
+        } = &mut mgr;
         for cached in snap.cached_artifacts {
-            mgr.cache.insert(cached, &protected)?;
+            cache.insert_with_guard(cached, |d| is_artifact_protected(installed, active_txs, d))?;
         }
         for layer in snap.layers {
             mgr.layers.register_layer(layer.digest, layer.size_bytes)?;
@@ -834,6 +939,55 @@ impl PackageTxManager {
             }
         }
         Ok(mgr)
+    }
+
+    /// Encodes the live manager state directly into a reusable `CRNPKG01` byte buffer without
+    /// cloning installed, cache, or layer collections into an intermediate [`PackageLedgerSnapshot`].
+    pub fn encode_ledger_into(&self, out: &mut Vec<u8>) -> Result<(), PackageError> {
+        encode_ledger_parts_into(
+            self.cache.quota_bytes(),
+            &self.installed,
+            self.cache.entries(),
+            self.layers.layers(),
+            out,
+        )
+    }
+
+    /// Writes a JSON status summary for the live package manager into `out` (0 extra allocations).
+    pub fn write_status_json(
+        &self,
+        airgap_mode: bool,
+        selftest_runs: u64,
+        last_selftest: Option<&PackageUpdateSelftestReport>,
+        out: &mut impl fmt::Write,
+    ) -> fmt::Result {
+        write!(
+            out,
+            "{{\"ok\":true,\"abi_version\":\"{PACKAGE_UPDATE_POLICY_ABI_VERSION:#018x}\",\"ledger_magic\":\"CRNPKG01\",\"atomic_staging\":true,\"anti_downgrade_default\":true,\"layer_ref_guard\":true,\"airgap_mode\":{airgap_mode},\"installed_packages\":{},\"active_transactions\":{},\"active_staging_slots\":{},\"cached_artifacts\":{},\"cache_used_bytes\":{},\"tracked_layers\":{},\"limits\":{{\"max_installed_packages\":{MAX_INSTALLED_PACKAGES},\"max_concurrent_txs\":{MAX_CONCURRENT_TXS},\"max_offline_cache_entries\":{MAX_OFFLINE_CACHE_ENTRIES},\"default_cache_quota_bytes\":{DEFAULT_CACHE_QUOTA_BYTES},\"max_layers\":{MAX_LAYERS}}},\"selftest_runs\":{selftest_runs},\"last_selftest\":",
+            self.installed.len(),
+            self.active_txs.len(),
+            self.active_staging_slots,
+            self.cache.entries().len(),
+            self.cache.used_bytes(),
+            self.layers.layers().len(),
+        )?;
+        match last_selftest {
+            Some(report) => report.write_json_object(out)?,
+            None => out.write_str("null")?,
+        }
+        out.write_str("}\n")
+    }
+
+    /// Formats the JSON status summary into a reusable `String` buffer (0 allocs when capacity fits).
+    pub fn status_json_into(
+        &self,
+        airgap_mode: bool,
+        selftest_runs: u64,
+        last_selftest: Option<&PackageUpdateSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        let _ = self.write_status_json(airgap_mode, selftest_runs, last_selftest, out);
     }
 
     /// Snapshot all persistent state for `CRNPKG01` encoding.
@@ -884,11 +1038,26 @@ impl PackageTxManager {
         &mut self.layers
     }
 
+    fn find_installed_slot(&self, canonical_id: &str) -> Option<usize> {
+        let key = name_key(canonical_id.as_bytes());
+        let mut pos = self.installed_index.partition_point(|&(k, _)| k < key);
+        while let Some(&(k, slot)) = self.installed_index.get(pos) {
+            if k != key {
+                break;
+            }
+            let idx = usize::from(slot);
+            if self.installed[idx].canonical_id == canonical_id {
+                return Some(idx);
+            }
+            pos += 1;
+        }
+        None
+    }
+
     /// Look up an installed package record by canonical identifier.
     pub fn installed(&self, canonical_id: &str) -> Option<&InstalledPackage> {
-        self.installed
-            .iter()
-            .find(|p| p.canonical_id == canonical_id)
+        self.find_installed_slot(canonical_id)
+            .map(|idx| &self.installed[idx])
     }
 
     /// Return the current transaction phase for an active transaction, if present.
@@ -972,23 +1141,20 @@ impl PackageTxManager {
             return Err(PackageError::InvalidPhaseTransition);
         }
 
-        let (canonical_id, version, expected_sha256, source) = (
-            self.active_txs[idx].canonical_id.clone(),
-            self.active_txs[idx].target_version,
-            self.active_txs[idx].expected_sha256,
-            self.active_txs[idx].source,
-        );
-        if let Some(cached) =
-            self.cache
-                .lookup_and_touch(&canonical_id, version, expected_sha256, now_ms)
-        {
-            self.active_txs[idx].artifact_size_bytes = cached.size_bytes;
-            self.active_txs[idx].state = PackageTxState::Resolving;
+        let tx = &mut self.active_txs[idx];
+        if let Some(cached) = self.cache.lookup_and_touch(
+            &tx.canonical_id,
+            tx.target_version,
+            tx.expected_sha256,
+            now_ms,
+        ) {
+            tx.artifact_size_bytes = cached.size_bytes;
+            tx.state = PackageTxState::Resolving;
             self.offline_cache_hits = self.offline_cache_hits.saturating_add(1);
             return Ok(ResolveOutcome::OfflineCacheHit);
         }
 
-        if airgap_or_offline || source == PackageSource::LocalOfflineBundle {
+        if airgap_or_offline || tx.source == PackageSource::LocalOfflineBundle {
             self.rollback_tx_by_index(idx, RollbackReason::OfflineCacheMiss);
             self.policy_denials += 1;
             return Err(PackageError::OfflineCacheMiss);
@@ -998,8 +1164,8 @@ impl PackageTxManager {
             return Err(PackageError::InvalidSize);
         }
 
-        self.active_txs[idx].artifact_size_bytes = artifact_size_bytes;
-        self.active_txs[idx].state = PackageTxState::Resolving;
+        tx.artifact_size_bytes = artifact_size_bytes;
+        tx.state = PackageTxState::Resolving;
         self.network_fetches = self.network_fetches.saturating_add(1);
         Ok(ResolveOutcome::NetworkFetched)
     }
@@ -1090,9 +1256,8 @@ impl PackageTxManager {
             self.policy_denials += 1;
             return Err(PackageError::InvalidPhaseTransition);
         }
-        if self.installed(&self.active_txs[idx].canonical_id).is_none()
-            && self.installed.len() >= MAX_INSTALLED_PACKAGES
-        {
+        let existing_slot = self.find_installed_slot(&self.active_txs[idx].canonical_id);
+        if existing_slot.is_none() && self.installed.len() >= MAX_INSTALLED_PACKAGES {
             self.rollback_tx_by_index(idx, RollbackReason::StagingIoError);
             return Err(PackageError::CapacityExceeded);
         }
@@ -1111,23 +1276,10 @@ impl PackageTxManager {
             size_bytes: tx.artifact_size_bytes,
         };
 
-        if let Some(pkg) = self
-            .installed
-            .iter_mut()
-            .find(|p| p.canonical_id == tx.canonical_id)
-        {
+        let cached_entry = if let Some(slot) = existing_slot {
+            let pkg = &mut self.installed[slot];
             pkg.previous_good = Some(pkg.active);
             pkg.active = revision;
-        } else {
-            self.installed.push(InstalledPackage {
-                canonical_id: tx.canonical_id.clone(),
-                active: revision,
-                previous_good: None,
-            });
-        }
-
-        let protected = self.protected_artifact_digests();
-        let _ = self.cache.insert(
             CachedArtifact {
                 canonical_id: tx.canonical_id,
                 version: revision.version,
@@ -1136,9 +1288,37 @@ impl PackageTxManager {
                 size_bytes: revision.size_bytes,
                 pinned: false,
                 last_used_ms: revision.installed_at_ms,
-            },
-            &protected,
-        );
+            }
+        } else {
+            let slot = self.installed.len();
+            let key = name_key(tx.canonical_id.as_bytes());
+            let cached = CachedArtifact {
+                canonical_id: tx.canonical_id.clone(),
+                version: revision.version,
+                sha256: revision.artifact_sha256,
+                source: revision.source,
+                size_bytes: revision.size_bytes,
+                pinned: false,
+                last_used_ms: revision.installed_at_ms,
+            };
+            self.installed.push(InstalledPackage {
+                canonical_id: tx.canonical_id,
+                active: revision,
+                previous_good: None,
+            });
+            index_insert_sorted(&mut self.installed_index, key, slot as u16);
+            cached
+        };
+
+        let Self {
+            installed,
+            active_txs,
+            cache,
+            ..
+        } = self;
+        let _ = cache.insert_with_guard(cached_entry, |d| {
+            is_artifact_protected(installed, active_txs, d)
+        });
 
         self.committed_txs = self.committed_txs.saturating_add(1);
         Ok(revision)
@@ -1177,11 +1357,10 @@ impl PackageTxManager {
             self.policy_denials += 1;
             return Err(PackageError::OwnerApprovalRequired);
         }
-        let pkg = self
-            .installed
-            .iter_mut()
-            .find(|p| p.canonical_id == canonical_id)
+        let slot = self
+            .find_installed_slot(canonical_id)
             .ok_or(PackageError::PackageNotFound)?;
+        let pkg = &mut self.installed[slot];
         let Some(prev) = pkg.previous_good else {
             return Err(PackageError::NoRollbackRevisionAvailable);
         };
@@ -1196,11 +1375,19 @@ impl PackageTxManager {
 
     /// Delete one container layer, refusing if any container or installed package still pins it.
     pub fn delete_layer(&mut self, digest: LayerDigest) -> Result<u64, PackageError> {
-        let protected = self.protected_layer_digests();
-        match self.layers.delete_layer(digest, &protected) {
+        let Self {
+            installed,
+            active_txs,
+            layers,
+            policy_denials,
+            ..
+        } = self;
+        match layers
+            .delete_layer_with_guard(digest, |d| is_layer_protected(installed, active_txs, d))
+        {
             Ok(bytes) => Ok(bytes),
             Err(err) => {
-                self.policy_denials += 1;
+                *policy_denials += 1;
                 Err(err)
             }
         }
@@ -1208,8 +1395,13 @@ impl PackageTxManager {
 
     /// Safely garbage-collect only unreferenced layers not pinned by any container or package.
     pub fn gc_unreferenced_layers(&mut self) -> GcReport {
-        let protected = self.protected_layer_digests();
-        self.layers.gc_unreferenced(&protected)
+        let Self {
+            installed,
+            active_txs,
+            layers,
+            ..
+        } = self;
+        layers.gc_unreferenced_with_guard(|d| is_layer_protected(installed, active_txs, d))
     }
 
     fn find_tx_index(&self, tx_id: TxId) -> Result<usize, PackageError> {
@@ -1227,77 +1419,108 @@ impl PackageTxManager {
         if tx.staged_new_layer
             && let Some(layer) = tx.target_layer
         {
-            let protected = self.protected_layer_digests();
-            let _ = self.layers.delete_layer(layer, &protected);
+            let Self {
+                installed,
+                active_txs,
+                layers,
+                ..
+            } = self;
+            let _ = layers
+                .delete_layer_with_guard(layer, |d| is_layer_protected(installed, active_txs, d));
         }
         self.rolled_back_txs = self.rolled_back_txs.saturating_add(1);
     }
-
-    fn protected_artifact_digests(&self) -> Vec<[u8; 32]> {
-        let mut digests = Vec::new();
-        for pkg in &self.installed {
-            digests.push(pkg.active.artifact_sha256);
-            if let Some(prev) = pkg.previous_good {
-                digests.push(prev.artifact_sha256);
-            }
-        }
-        for tx in &self.active_txs {
-            digests.push(tx.expected_sha256);
-        }
-        digests
-    }
-
-    fn protected_layer_digests(&self) -> Vec<LayerDigest> {
-        let mut digests = Vec::new();
-        for pkg in &self.installed {
-            if let Some(l) = pkg.active.layer_digest {
-                digests.push(l);
-            }
-            if let Some(prev) = pkg.previous_good
-                && let Some(l) = prev.layer_digest
-            {
-                digests.push(l);
-            }
-        }
-        for tx in &self.active_txs {
-            if let Some(l) = tx.target_layer {
-                digests.push(l);
-            }
-        }
-        digests
-    }
 }
 
-/// Encode a [`PackageLedgerSnapshot`] into the CRC32-authenticated `CRNPKG01` binary ledger.
-pub fn encode_ledger(snap: &PackageLedgerSnapshot) -> Result<Vec<u8>, PackageError> {
-    if snap.installed.len() > MAX_INSTALLED_PACKAGES
-        || snap.cached_artifacts.len() > MAX_OFFLINE_CACHE_ENTRIES
-        || snap.layers.len() > MAX_LAYERS
+fn is_artifact_protected(
+    installed: &[InstalledPackage],
+    active_txs: &[ActiveTransaction],
+    digest: &[u8; 32],
+) -> bool {
+    for pkg in installed {
+        if pkg.active.artifact_sha256 == *digest
+            || pkg
+                .previous_good
+                .is_some_and(|prev| prev.artifact_sha256 == *digest)
+        {
+            return true;
+        }
+    }
+    active_txs.iter().any(|tx| tx.expected_sha256 == *digest)
+}
+
+fn is_layer_protected(
+    installed: &[InstalledPackage],
+    active_txs: &[ActiveTransaction],
+    layer: LayerDigest,
+) -> bool {
+    for pkg in installed {
+        if pkg.active.layer_digest == Some(layer)
+            || pkg
+                .previous_good
+                .is_some_and(|prev| prev.layer_digest == Some(layer))
+        {
+            return true;
+        }
+    }
+    active_txs.iter().any(|tx| tx.target_layer == Some(layer))
+}
+
+fn ledger_encoded_len(
+    installed: &[InstalledPackage],
+    cached_artifacts: &[CachedArtifact],
+    layers: &[LayerRecord],
+) -> usize {
+    let mut len = LEDGER_HEADER_BYTES + LEDGER_CRC_BYTES;
+    for pkg in installed {
+        len += 2 + pkg.canonical_id.len() + 94 + usize::from(pkg.previous_good.is_some()) * 94;
+    }
+    for cached in cached_artifacts {
+        len += 4 + cached.canonical_id.len() + 60;
+    }
+    for layer in layers {
+        len += 42 + layer.pinned_containers.len() * 8;
+    }
+    len
+}
+
+fn encode_ledger_parts_into(
+    cache_quota_bytes: u64,
+    installed: &[InstalledPackage],
+    cached_artifacts: &[CachedArtifact],
+    layers: &[LayerRecord],
+    out: &mut Vec<u8>,
+) -> Result<(), PackageError> {
+    if installed.len() > MAX_INSTALLED_PACKAGES
+        || cached_artifacts.len() > MAX_OFFLINE_CACHE_ENTRIES
+        || layers.len() > MAX_LAYERS
     {
         return Err(PackageError::CapacityExceeded);
     }
 
-    let mut out = Vec::with_capacity(LEDGER_HEADER_BYTES + 256);
+    let exact_len = ledger_encoded_len(installed, cached_artifacts, layers);
+    out.clear();
+    out.reserve(exact_len);
     out.extend_from_slice(&PACKAGE_LEDGER_MAGIC);
     out.extend_from_slice(&PACKAGE_LEDGER_VERSION.to_le_bytes());
-    out.extend_from_slice(&(snap.installed.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(snap.cached_artifacts.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(snap.layers.len() as u16).to_le_bytes());
-    out.extend_from_slice(&snap.cache_quota_bytes.to_le_bytes());
+    out.extend_from_slice(&(installed.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(cached_artifacts.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(layers.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cache_quota_bytes.to_le_bytes());
 
-    for pkg in &snap.installed {
+    for pkg in installed {
         validate_package_name(&pkg.canonical_id)?;
         let name_bytes = pkg.canonical_id.as_bytes();
         out.push(name_bytes.len() as u8);
         out.push(u8::from(pkg.previous_good.is_some()));
         out.extend_from_slice(name_bytes);
-        encode_revision(&mut out, &pkg.active)?;
+        encode_revision(out, &pkg.active)?;
         if let Some(prev) = &pkg.previous_good {
-            encode_revision(&mut out, prev)?;
+            encode_revision(out, prev)?;
         }
     }
 
-    for cached in &snap.cached_artifacts {
+    for cached in cached_artifacts {
         validate_package_name(&cached.canonical_id)?;
         if is_zero_digest(&cached.sha256) {
             return Err(PackageError::InvalidDigest);
@@ -1316,7 +1539,7 @@ pub fn encode_ledger(snap: &PackageLedgerSnapshot) -> Result<Vec<u8>, PackageErr
         out.extend_from_slice(&cached.last_used_ms.to_le_bytes());
     }
 
-    for layer in &snap.layers {
+    for layer in layers {
         if !layer.digest.is_valid() {
             return Err(PackageError::InvalidDigest);
         }
@@ -1331,8 +1554,30 @@ pub fn encode_ledger(snap: &PackageLedgerSnapshot) -> Result<Vec<u8>, PackageErr
         }
     }
 
-    let crc = crc32_ieee(&out);
+    let crc = crc32_ieee(out);
     out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Encode a [`PackageLedgerSnapshot`] directly into a caller-provided reusable buffer without
+/// allocating intermediate buffers (0 allocations once `out` has sufficient capacity).
+pub fn encode_ledger_into(
+    snap: &PackageLedgerSnapshot,
+    out: &mut Vec<u8>,
+) -> Result<(), PackageError> {
+    encode_ledger_parts_into(
+        snap.cache_quota_bytes,
+        &snap.installed,
+        &snap.cached_artifacts,
+        &snap.layers,
+        out,
+    )
+}
+
+/// Encode a [`PackageLedgerSnapshot`] into the CRC32-authenticated `CRNPKG01` binary ledger.
+pub fn encode_ledger(snap: &PackageLedgerSnapshot) -> Result<Vec<u8>, PackageError> {
+    let mut out = Vec::new();
+    encode_ledger_into(snap, &mut out)?;
     Ok(out)
 }
 
@@ -1857,6 +2102,38 @@ const fn is_zero_digest(d: &[u8; 32]) -> bool {
         i += 1;
     }
     true
+}
+
+fn digest_key(digest: &[u8; 32]) -> u64 {
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
+
+fn name_key(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn index_insert_sorted(index: &mut Vec<(u64, u16)>, key: u64, slot: u16) {
+    let pos = index.partition_point(|&(k, s)| k < key || (k == key && s < slot));
+    index.insert(pos, (key, slot));
+}
+
+fn index_remove_slot(index: &mut Vec<(u64, u16)>, key: u64, removed_slot: usize) {
+    let target = removed_slot as u16;
+    if let Ok(pos) = index.binary_search(&(key, target)) {
+        index.remove(pos);
+    }
+    for &mut (_, ref mut slot) in index.iter_mut() {
+        if *slot > target {
+            *slot -= 1;
+        }
+    }
 }
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {

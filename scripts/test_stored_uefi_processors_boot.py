@@ -146,7 +146,8 @@ def main() -> None:
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--only-control", action="store_true")
     args.add_argument("--only", choices=IMAGES, action="append", help="do only this kind of guest")
-    args.add_argument("--cpus", type=int, default=8)
+    args.add_argument("--cpus", type=int, default=8, help="with 2 both processors share one core, and with 1 they share the "
+                                                          "core of the desktop")
     args = args.parse_args()
     assert args.efi or args.only_control, "--efi names the CranOS under test"
     with tempfile.TemporaryDirectory(prefix="cranos-two-") as folder:
@@ -171,7 +172,7 @@ def main() -> None:
         if args.only_control:
             return
         esp, data = tmp / "esp.img", tmp / "data.img"
-        (tmp / "windows.cfg").write_text("processors=2\n")
+        (tmp / "windows.cfg").write_text("processors=2 cores=0\n")
         build_image(str(args.efi), str(esp), None, extra_esp_files=[("WINDOWS.CFG", str(tmp / "windows.cfg"))])
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
             f"cranos_root/cranos/{name}.img": image for name, image in images.items()})

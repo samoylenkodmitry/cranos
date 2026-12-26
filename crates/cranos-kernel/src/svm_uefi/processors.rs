@@ -14,12 +14,12 @@ use cranos_runtime::page_change::{Changes, Inside};
 
 use super::*;
 
-/// Windows gets more than one processor only when the computer has this many cores beside the desktop core.
-const CORES_FOR_MORE: usize = 2;
 pub(super) const MOST_PROCESSORS: usize = 2;
 
 /// What Windows containers get from now on, see [`read_setting`].
 static WANTED: AtomicU32 = AtomicU32::new(1);
+/// Windows gets more than one processor only when the computer has this many cores beside the desktop core.
+static CORES_FOR_MORE: AtomicU32 = AtomicU32::new(2);
 /// The control blocks of the other processors. Only one UEFI guest runs at a time.
 static MORE_BLOCKS: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
@@ -28,18 +28,24 @@ pub(super) static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LONGEST_LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The desktop core reads the number of processors at the start of the computer. The measurement of issue 415
-/// gives the same CranOS one processor or two of them this way.
+/// The desktop core reads the numbers at the start of the computer. The measurement of issue 415 gives the same
+/// CranOS one processor or two of them this way. A test can also ask for two on a computer with too few cores.
 pub fn read_setting() {
     let text = crate::fat32::read_file("/esp/EFI/cranos/WINDOWS.CFG", 64).unwrap_or_default();
-    let wanted = core::str::from_utf8(&text).ok().and_then(|text| text.trim().strip_prefix("processors=")?.parse().ok());
-    WANTED.store(wanted.unwrap_or(1u32).clamp(1, MOST_PROCESSORS as u32), Ordering::Relaxed);
+    for word in core::str::from_utf8(&text).unwrap_or_default().split_whitespace() {
+        match word.split_once('=').map(|(name, number)| (name, number.parse())) {
+            Some(("processors", Ok(number))) => WANTED.store(number, Ordering::Relaxed),
+            Some(("cores", Ok(number))) => CORES_FOR_MORE.store(number, Ordering::Relaxed),
+            _ => {}
+        }
+    }
 }
 
 /// The number of processors for a guest that starts its firmware.
 pub(super) fn count_for_firmware() -> usize {
-    let wanted = WANTED.load(Ordering::Relaxed) as usize;
-    if svm_smp::shared_pool_capacity_aps() >= CORES_FOR_MORE { wanted } else { 1 }
+    let wanted = (WANTED.load(Ordering::Relaxed) as usize).clamp(1, MOST_PROCESSORS);
+    let cores = CORES_FOR_MORE.load(Ordering::Relaxed) as usize;
+    if svm_smp::shared_pool_capacity_aps() >= cores { wanted } else { 1 }
 }
 
 /// The part of a guest that belongs to one processor. Its core uses it, or the holder of the lock while the

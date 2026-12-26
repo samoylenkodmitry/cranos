@@ -12,6 +12,7 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
    resets one of them and stops a guest.
 5. The disk needs four seconds for one read of the first processor. The second one goes on in this time. CranOS
    stops and stores the guest during such a read.
+6. With `--few` the computer has too few cores for two processors. The same setting gives the guest one of them.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.
@@ -198,6 +199,15 @@ def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk) -> None:
     cranos.stop()
 
 
+def with_few_cores(cranos: Cranos, image: str, count: int) -> None:
+    cranos.call("/config", {"time_zone": "UTC"})
+    run = Run(cranos, image=image)
+    state = run.until(lambda seen: seen[-1]["n"] >= 9)
+    check_steps(run.seen, f"guest with {count} of 2 wanted processors")
+    assert state["processors"]["count"] == count, state["processors"]
+    cranos.stop()
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--efi", type=Path)
@@ -207,7 +217,10 @@ def main() -> None:
     args.add_argument("--only", choices=IMAGES, action="append", help="do only this kind of guest")
     args.add_argument("--cpus", type=int, default=8, help="with 2 both processors share one core, and with 1 they share the "
                                                           "core of the desktop")
+    args.add_argument("--few", action="store_true", help="only the part with too few cores")
     args = args.parse_args()
+    if args.few:
+        args.only = ["sleeps"]
     assert args.efi or args.only_control, "--efi names the CranOS under test"
     with tempfile.TemporaryDirectory(prefix="cranos-two-") as folder:
         tmp = Path(folder)
@@ -225,13 +238,13 @@ def main() -> None:
             with open(images[name], "r+b") as file:
                 file.seek((BLOCK + 1) * 512)
                 file.write(b"".join(word.ljust(8, b"\0") for word in words))
-            if words[1] == b"TWO":
+            if words[1] == b"TWO" and not args.few:
                 control(tmp, images[name], name)
                 print(f"PASS the guest that {name} is right on two processors of QEMU", flush=True)
         if args.only_control:
             return
         esp, data = tmp / "esp.img", tmp / "data.img"
-        (tmp / "windows.cfg").write_text("processors=2 cores=0\n")
+        (tmp / "windows.cfg").write_text("processors=2" + " cores=0" * (not args.few) + "\n")
         build_image(str(args.efi), str(esp), None, extra_esp_files=[("WINDOWS.CFG", str(tmp / "windows.cfg"))])
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
             f"cranos_root/cranos/{name}.img": image for name, image in images.items() if name != "waits"})
@@ -244,7 +257,9 @@ def main() -> None:
                 place, options = f"vol1:{place}", {"volumes": [disk.uri]}
 
             def work(port: int) -> None:
-                if name == "waits":
+                if args.few:
+                    with_few_cores(Cranos(port), place, 1 if args.cpus < 3 else 2)
+                elif name == "waits":
                     beside_a_slow_disk(Cranos(port), place, disk)
                 elif IMAGES[name][1] == b"TWO":
                     exercise(Cranos(port), place, name == "works", in_time)

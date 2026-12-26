@@ -14,6 +14,16 @@ With `--limit 5` the program ends with status 1 when a median of the second EFI 
 the median of the first one. A start without a picture in 60 s ends the program too.
 
 The host needs KVM with nested AMD SVM and nothing else to do.
+
+On a real computer the program measures the CranOS that runs there:
+
+    measure_linux_starts.py --host ADDRESS --program "Shared Pages" --name old-1 --capture DIR
+    measure_linux_starts.py --old DIR/old-1.json DIR/old-2.json --new DIR/new-1.json DIR/new-2.json --limit 5
+
+It starts this program of the launcher 6 times of each kind. Two boots of one EFI differ by some percent, so
+measure each EFI in two boots: old, new, new, old. A token comes from CRANOS_TOKEN.
+"page_waits" is the state of the last start: how often a change of the page table waited for the other
+processors of the guest, the sum of these waits and the longest one in microseconds.
 """
 import argparse
 import json
@@ -47,7 +57,7 @@ def wait_for(what, ready, seconds=60, pause=0.05):
     return value
 
 
-def start(desktop, saved):
+def start(desktop, saved, index=0):
     """Return the milliseconds from the click to the first picture."""
     known = surfaces(desktop.get("/vm/window"))
     began = time.monotonic()
@@ -56,7 +66,7 @@ def start(desktop, saved):
         window = desktop.get("/vm/window")
         return window.get("presented") and window["surface_id"] not in known and window["surface_id"]
 
-    surface = start_entry(desktop, 0, saved=saved, wait=lambda: wait_for("picture", picture, pause=0.004))
+    surface = start_entry(desktop, index, saved=saved, wait=lambda: wait_for("picture", picture, pause=0.004))
     took = (time.monotonic() - began) * 1000
     # The program goes on for a moment, so the count has the same work in each session.
     time.sleep(2)
@@ -87,6 +97,35 @@ def boot(tmp, starts, keep):
         shutil.copyfile(log, keep)
 
 
+def measure_computer(args):
+    host, _, port = args.host.partition(":")
+    desktop = Desktop(CranosClient(host, int(port or 8080)), args.capture)
+    labels = [entry["label"] for entry in desktop.get("/config")["catalog"]]
+    index = labels.index(args.program)
+    found = {}
+    for kind, saved in KINDS.items():
+        if saved:
+            start(desktop, True, index)
+        times, waits = [], []
+        for _ in range(args.starts):
+            times.append(start(desktop, saved, index))
+            waits.append(desktop.get("/vm/status").get("page_waits"))
+        found[kind] = dict(ms=times, page_waits=waits)
+        print(f"{kind} {args.name}: ms {numbers(times)}; page_waits {waits}", flush=True)
+    (args.capture / f"{args.name}.json").write_text(json.dumps(found, indent=1))
+
+
+def compare(old, new, limit):
+    """Return true when a median of `new` is above the limit."""
+    slow = False
+    for kind in KINDS:
+        before, after = median(old[kind]), median(new[kind])
+        change = (after / before - 1) * 100
+        slow |= limit is not None and change > limit
+        print(f"{kind}: median {before:.0f} ms, then {after:.0f} ms, {change:+.1f} percent")
+    return slow
+
+
 def numbers(values):
     if not values:
         return "none"
@@ -96,15 +135,27 @@ def numbers(values):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--efi", required=True, type=Path, nargs="+", help="the EFI files, the old one first")
-    for option in ("app-kernel", "storage-kernel", "capture"):
-        parser.add_argument("--" + option, required=True, type=Path)
+    parser.add_argument("--efi", type=Path, nargs="+", help="the EFI files, the old one first")
+    for option in ("app-kernel", "storage-kernel"):
+        parser.add_argument("--" + option, type=Path)
+    parser.add_argument("--capture", type=Path, help="folder for the logs and the numbers")
+    parser.add_argument("--host", help="address[:port], measure the CranOS on this computer")
+    parser.add_argument("--program", help="the name of the program in its launcher")
+    parser.add_argument("--name", help="the name of the CranOS that runs there")
+    parser.add_argument("--old", type=Path, nargs="+", help="files with numbers of --host")
+    parser.add_argument("--new", type=Path, nargs="+", help="files to compare with them")
     parser.add_argument("--work", type=Path, help="folder for the temporary disks")
     parser.add_argument("--starts", type=int, default=6, help="starts of each kind in one boot")
     parser.add_argument("--rounds", type=int, default=2, help="boots of each EFI")
     parser.add_argument("--limit", type=float, help="percent that the last EFI can be slower than the first one")
     args = parser.parse_args()
+    if args.old and args.new:
+        old, new = ([json.loads(path.read_text()) for path in paths] for paths in (args.old, args.new))
+        old, new = ({kind: [ms for boot in boots for ms in boot[kind]["ms"]] for kind in KINDS} for boots in (old, new))
+        sys.exit(f"FAIL more than {args.limit:g} percent slower" if compare(old, new, args.limit) else 0)
     args.capture.mkdir(parents=True, exist_ok=True)
+    if args.host:
+        return measure_computer(args)
     times = {efi: {kind: [] for kind in KINDS} for efi in args.efi}
     copies = {efi: {kind: [] for kind in KINDS} for efi in args.efi}
     with tempfile.TemporaryDirectory(prefix="cranos-starts-", dir=args.work) as directory:
@@ -132,13 +183,7 @@ def main():
             print(f"{kind} {efi.stem}: ms {numbers(times[efi][kind])}; cow_faults {numbers(copies[efi][kind])}")
     (args.capture / "starts.json").write_text(json.dumps(
         {efi.stem: dict(ms=times[efi], cow_faults=copies[efi]) for efi in args.efi}, indent=1))
-    slow = False
-    for kind in KINDS:
-        old, new = (median(times[efi][kind]) for efi in (args.efi[0], args.efi[-1]))
-        change = (new / old - 1) * 100
-        slow |= args.limit is not None and change > args.limit
-        print(f"{kind}: the median of {args.efi[-1].stem} is {change:+.1f} percent against {args.efi[0].stem}")
-    if slow:
+    if compare(times[args.efi[0]], times[args.efi[-1]], args.limit):
         sys.exit(f"FAIL more than {args.limit:g} percent slower")
     print("PASS LINUX STARTS")
 

@@ -47,8 +47,8 @@ impl WaiterSlot {
     }
 }
 
-/// Fair FIFO ticket spinlock preventing cross-CCX/CCD starvation under heavy
-/// multi-core contention (e.g., a hot `waiting_on()` poller alongside `wait()`).
+// Fair FIFO ticket spinlock preventing cross-CCX/CCD starvation under heavy
+// multi-core contention (e.g., a hot `waiting_on()` poller alongside `wait()`).
 struct TableLock {
     next_ticket: AtomicU32,
     now_serving: AtomicU32,
@@ -81,20 +81,40 @@ impl TableLock {
 
 /// Fixed-capacity futex wait queue shared across cores.
 pub struct FutexTable<const N: usize> {
+    active_wait_ops: AtomicU32,
     lock: TableLock,
     next_seq: UnsafeCell<u64>,
+    occupied: UnsafeCell<usize>,
+    waiting_total: UnsafeCell<usize>,
+    high_water: UnsafeCell<usize>,
+    free_hint: UnsafeCell<usize>,
     slots: [WaiterSlot; N],
 }
 
-// SAFETY: All interior mutable fields (`next_seq`, `slot.addr`, `slot.seq`) are
-// accessed exclusively while holding `self.lock`, and `slot.state` is atomic.
+// SAFETY: All interior mutable fields (`next_seq`, `occupied`, `waiting_total`,
+// `high_water`, `free_hint`, `slot.addr`, `slot.seq`) are accessed exclusively
+// while holding `self.lock`, and `active_wait_ops` + `slot.state` are atomic.
 unsafe impl<const N: usize> Sync for FutexTable<N> {}
+
+struct WaitOpGuard<'a>(&'a AtomicU32);
+
+impl Drop for WaitOpGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 impl<const N: usize> FutexTable<N> {
     pub const fn new() -> Self {
         Self {
+            active_wait_ops: AtomicU32::new(0),
             lock: TableLock::new(),
             next_seq: UnsafeCell::new(1),
+            occupied: UnsafeCell::new(0),
+            waiting_total: UnsafeCell::new(0),
+            high_water: UnsafeCell::new(0),
+            free_hint: UnsafeCell::new(0),
             slots: [const { WaiterSlot::new() }; N],
         }
     }
@@ -141,6 +161,13 @@ impl<const N: usize> FutexTable<N> {
         };
 
         let word = unsafe { &*(address as *const AtomicU32) };
+        if word.load(Ordering::Acquire) != expected {
+            return 0;
+        }
+
+        // Dekker publish before re-reading `word` so a concurrent `wake` cannot miss this waiter.
+        self.active_wait_ops.fetch_add(1, Ordering::SeqCst);
+        let _wait_guard = WaitOpGuard(&self.active_wait_ops);
         let key = address as usize;
 
         // Register a slot atomically with the expected-value recheck under `self.lock`.
@@ -193,12 +220,25 @@ impl<const N: usize> FutexTable<N> {
             return 0;
         }
 
+        // Dekker check paired with `wait`'s `SeqCst` increment before its `word` recheck.
+        fence(Ordering::SeqCst);
+        if self.active_wait_ops.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
+
         let key = address as usize;
         self.lock.lock();
+        let waiting_total = unsafe { *self.waiting_total.get() };
+        if waiting_total == 0 {
+            self.lock.unlock();
+            return 0;
+        }
+        let hw = unsafe { *self.high_water.get() };
+        let limit = count as usize;
         let mut woken = 0i32;
 
-        if count as usize >= N {
-            for slot in &self.slots {
+        if limit >= hw || limit >= waiting_total {
+            for slot in &self.slots[..hw] {
                 if slot.state.load(Ordering::Relaxed) == STATE_WAITING
                     && unsafe { *slot.addr.get() } == key
                 {
@@ -206,11 +246,54 @@ impl<const N: usize> FutexTable<N> {
                     woken = woken.saturating_add(1);
                 }
             }
+        } else if limit == 1 {
+            let mut best_idx: Option<usize> = None;
+            let mut best_seq = u64::MAX;
+            for (idx, slot) in self.slots[..hw].iter().enumerate() {
+                if slot.state.load(Ordering::Relaxed) == STATE_WAITING
+                    && unsafe { *slot.addr.get() } == key
+                {
+                    let seq = unsafe { *slot.seq.get() };
+                    if seq < best_seq {
+                        best_seq = seq;
+                        best_idx = Some(idx);
+                    }
+                }
+            }
+            if let Some(idx) = best_idx {
+                self.slots[idx].state.store(STATE_WOKEN, Ordering::Release);
+                woken = 1;
+            }
+        } else if limit <= 16 {
+            let mut best = [(u64::MAX, 0usize); 16];
+            let mut best_len = 0usize;
+            for (idx, slot) in self.slots[..hw].iter().enumerate() {
+                if slot.state.load(Ordering::Relaxed) == STATE_WAITING
+                    && unsafe { *slot.addr.get() } == key
+                {
+                    let seq = unsafe { *slot.seq.get() };
+                    if best_len < limit || seq < best[best_len - 1].0 {
+                        let mut pos = best_len.min(limit - 1);
+                        if best_len < limit {
+                            best_len += 1;
+                        }
+                        while pos > 0 && seq < best[pos - 1].0 {
+                            best[pos] = best[pos - 1];
+                            pos -= 1;
+                        }
+                        best[pos] = (seq, idx);
+                    }
+                }
+            }
+            for &(_, idx) in &best[..best_len] {
+                self.slots[idx].state.store(STATE_WOKEN, Ordering::Release);
+                woken = woken.saturating_add(1);
+            }
         } else {
             while woken < count {
                 let mut best_idx: Option<usize> = None;
                 let mut best_seq = u64::MAX;
-                for (idx, slot) in self.slots.iter().enumerate() {
+                for (idx, slot) in self.slots[..hw].iter().enumerate() {
                     if slot.state.load(Ordering::Relaxed) == STATE_WAITING
                         && unsafe { *slot.addr.get() } == key
                     {
@@ -229,6 +312,9 @@ impl<const N: usize> FutexTable<N> {
             }
         }
 
+        unsafe {
+            *self.waiting_total.get() = waiting_total.saturating_sub(woken as usize);
+        }
         self.lock.unlock();
         woken
     }
@@ -236,22 +322,26 @@ impl<const N: usize> FutexTable<N> {
     /// Number of currently occupied waiter slots (for diagnostics and leak assertions).
     pub fn active_waiters(&self) -> usize {
         self.lock.lock();
-        let mut count = 0usize;
-        for slot in &self.slots {
-            if slot.state.load(Ordering::Relaxed) != STATE_FREE {
-                count += 1;
-            }
-        }
+        let count = unsafe { *self.occupied.get() };
         self.lock.unlock();
         count
     }
 
     /// Number of `STATE_WAITING` waiters currently parked on `address`.
     pub fn waiting_on(&self, address: *const u32) -> usize {
+        fence(Ordering::SeqCst);
+        if self.active_wait_ops.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
         let key = address as usize;
         self.lock.lock();
+        if unsafe { *self.waiting_total.get() } == 0 {
+            self.lock.unlock();
+            return 0;
+        }
+        let hw = unsafe { *self.high_water.get() };
         let mut count = 0usize;
-        for slot in &self.slots {
+        for slot in &self.slots[..hw] {
             if slot.state.load(Ordering::Relaxed) == STATE_WAITING
                 && unsafe { *slot.addr.get() } == key
             {
@@ -263,25 +353,35 @@ impl<const N: usize> FutexTable<N> {
     }
 
     fn alloc_slot_locked(&self, key: usize) -> Option<usize> {
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.state.load(Ordering::Relaxed) == STATE_FREE {
-                let seq = unsafe {
-                    let s = *self.next_seq.get();
-                    *self.next_seq.get() = s.wrapping_add(1).max(1);
-                    s
-                };
-                unsafe {
-                    *slot.addr.get() = key;
-                    *slot.seq.get() = seq;
-                }
-                slot.state.store(STATE_WAITING, Ordering::Release);
-                return Some(idx);
-            }
+        let occupied = unsafe { *self.occupied.get() };
+        if occupied >= N {
+            return None;
         }
-        None
+        let start = unsafe { *self.free_hint.get() }.min(N);
+        let idx = (start..N)
+            .chain(0..start)
+            .find(|&i| self.slots[i].state.load(Ordering::Relaxed) == STATE_FREE)?;
+        let slot = &self.slots[idx];
+        let seq = unsafe {
+            let s = *self.next_seq.get();
+            *self.next_seq.get() = s.wrapping_add(1).max(1);
+            s
+        };
+        unsafe {
+            *slot.addr.get() = key;
+            *slot.seq.get() = seq;
+            *self.occupied.get() = occupied + 1;
+            *self.waiting_total.get() += 1;
+            let hw = self.high_water.get();
+            if idx + 1 > *hw {
+                *hw = idx + 1;
+            }
+            *self.free_hint.get() = if idx + 1 < N { idx + 1 } else { 0 };
+        }
+        slot.state.store(STATE_WAITING, Ordering::Release);
+        Some(idx)
     }
 
-    /// Resolves timeout vs wake exactly once under `self.lock` and immediately frees the slot.
     fn finish_waiter(&self, idx: usize) -> bool {
         self.lock.lock();
         let slot = &self.slots[idx];
@@ -291,6 +391,28 @@ impl<const N: usize> FutexTable<N> {
             *slot.seq.get() = 0;
         }
         slot.state.store(STATE_FREE, Ordering::Release);
+        unsafe {
+            let occ = self.occupied.get();
+            *occ = (*occ).saturating_sub(1);
+            if !woken {
+                let wt = self.waiting_total.get();
+                *wt = (*wt).saturating_sub(1);
+            }
+            let hint = self.free_hint.get();
+            if idx < *hint {
+                *hint = idx;
+            }
+            let hw = self.high_water.get();
+            if idx + 1 == *hw {
+                let mut next_hw = *hw;
+                while next_hw > 0
+                    && self.slots[next_hw - 1].state.load(Ordering::Relaxed) == STATE_FREE
+                {
+                    next_hw -= 1;
+                }
+                *hw = next_hw;
+            }
+        }
         self.lock.unlock();
         woken
     }

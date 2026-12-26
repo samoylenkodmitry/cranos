@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Non-blocking state machine for Intel AX200 Wi-Fi initialization.
 //!
 //! Splits firmware discovery/zstd decompression, `prepare_card_hw` retries,
@@ -133,11 +135,56 @@ impl WifiInitScheduler {
     }
 
     /// Returns `true` once initialization has reached a terminal state.
+    #[inline]
     pub const fn is_done(&self) -> bool {
         matches!(self.stage, Stage::Finished { .. })
     }
 
+    /// Returns `true` once initialization succeeded and the device is ready to register.
+    #[inline]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.stage, Stage::Finished { ready: true })
+    }
+
+    /// Static telemetry label for the current stage without heap allocation.
+    #[inline]
+    pub const fn stage_name(&self) -> &'static str {
+        match self.stage {
+            Stage::Firmware => "firmware",
+            Stage::FirmwareDeferred => "firmware_deferred",
+            Stage::InitialHwReady { .. } => "initial_hw_ready",
+            Stage::PreparePwrDelay { .. } => "prepare_pwr_delay",
+            Stage::PrepareAttempt { .. } => "prepare_attempt",
+            Stage::PrepareRetryDelay { .. } => "prepare_retry_delay",
+            Stage::SwResetWait { .. } => "sw_reset_wait",
+            Stage::WaitAlive { .. } => "wait_alive",
+            Stage::WaitInitComplete { .. } => "wait_init_complete",
+            Stage::FinishMvm => "finish_mvm",
+            Stage::Finished { ready: true } => "ready",
+            Stage::Finished { ready: false } => "failed",
+        }
+    }
+
+    /// Returns the active timer deadline or settle timestamp without polling hardware callbacks.
+    #[inline]
+    pub const fn next_deadline_ns(&self) -> Option<u64> {
+        match self.stage {
+            Stage::InitialHwReady { deadline_ns }
+            | Stage::PrepareAttempt { deadline_ns, .. }
+            | Stage::WaitAlive { deadline_ns }
+            | Stage::WaitInitComplete { deadline_ns } => Some(deadline_ns),
+            Stage::PreparePwrDelay { until_ns }
+            | Stage::PrepareRetryDelay { until_ns, .. }
+            | Stage::SwResetWait { until_ns } => Some(until_ns),
+            Stage::Firmware
+            | Stage::FirmwareDeferred
+            | Stage::FinishMvm
+            | Stage::Finished { .. } => None,
+        }
+    }
+
     /// Advances initialization by one non-blocking tick at monotonic timestamp `now_ns`.
+    #[inline]
     pub fn step(
         &mut self,
         now_ns: u64,

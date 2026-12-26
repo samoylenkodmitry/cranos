@@ -15,8 +15,8 @@
 //! - Persistent `CRNNET01` binary profile encoding authenticates static and Wi-Fi profiles
 //!   with IEEE CRC32 while keeping Wi-Fi passphrases redacted from all status/debug views.
 
-use alloc::{format, string::String, vec::Vec};
-use core::fmt;
+use alloc::{string::String, vec::Vec};
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
 
@@ -806,18 +806,14 @@ impl RoutePolicyEngine {
     /// Construct an engine pre-loaded from a verified `CRNNET01` persistent profile store.
     pub fn from_profile_store(bytes: &[u8]) -> Result<Self, ProfileStoreError> {
         let snap = decode_profile_store(bytes)?;
-        let mut engine = Self::new();
-        for profile in snap.static_profiles {
-            engine
-                .add_static_profile(profile)
-                .map_err(ProfileStoreError::PolicyViolation)?;
-        }
-        for wifi in snap.wifi_profiles {
-            engine
-                .add_wifi_profile(wifi)
-                .map_err(ProfileStoreError::PolicyViolation)?;
-        }
-        Ok(engine)
+        Ok(Self {
+            static_profiles: snap.static_profiles,
+            wifi_profiles: snap.wifi_profiles,
+            interfaces: Vec::new(),
+            hijack_attempts_blocked: 0,
+            subnet_collisions_blocked: 0,
+            unauthorized_hijacks: 0,
+        })
     }
 
     /// Return live interface, profile, and hijack-prevention statistics.
@@ -842,12 +838,20 @@ impl RoutePolicyEngine {
         &self.static_profiles
     }
 
+    /// Append redacted summaries of all saved Wi-Fi profiles into `out`, reusing `out`'s buffer.
+    pub fn wifi_profile_summaries_into(&self, out: &mut Vec<WifiProfileSummary>) {
+        out.clear();
+        out.reserve(self.wifi_profiles.len());
+        for profile in &self.wifi_profiles {
+            out.push(profile.redacted_summary());
+        }
+    }
+
     /// Return redacted summaries of all saved Wi-Fi profiles (never containing raw passphrases).
     pub fn wifi_profile_summaries(&self) -> Vec<WifiProfileSummary> {
-        self.wifi_profiles
-            .iter()
-            .map(WifiNetworkProfile::redacted_summary)
-            .collect()
+        let mut out = Vec::new();
+        self.wifi_profile_summaries_into(&mut out);
+        out
     }
 
     /// Return all currently attached network interfaces.
@@ -911,12 +915,12 @@ impl RoutePolicyEngine {
         Ok(())
     }
 
-    /// Select the highest-priority saved Wi-Fi profile visible in `available_ssids` for `iface_mac`.
-    pub fn select_wifi_profile(
+    /// Zero-allocation highest-priority saved Wi-Fi profile selection returning a borrowed ref.
+    pub fn select_wifi_profile_ref(
         &self,
         available_ssids: &[&str],
         iface_mac: MacAddress,
-    ) -> Option<WifiProfileSummary> {
+    ) -> Option<&WifiNetworkProfile> {
         self.wifi_profiles
             .iter()
             .filter(|p| {
@@ -924,6 +928,15 @@ impl RoutePolicyEngine {
                     && p.bound_mac().is_none_or(|bound| bound == iface_mac)
             })
             .max_by_key(|p| p.autoconnect_priority())
+    }
+
+    /// Select the highest-priority saved Wi-Fi profile visible in `available_ssids` for `iface_mac`.
+    pub fn select_wifi_profile(
+        &self,
+        available_ssids: &[&str],
+        iface_mac: MacAddress,
+    ) -> Option<WifiProfileSummary> {
+        self.select_wifi_profile_ref(available_ssids, iface_mac)
             .map(WifiNetworkProfile::redacted_summary)
     }
 
@@ -1102,9 +1115,92 @@ impl RoutePolicyEngine {
         Ok(())
     }
 
-    /// Compute the deterministic active IPv4 routing table across all `LinkState::Up` interfaces.
-    pub fn compute_routes(&self) -> ActiveRouteTable {
-        let mut routes = Vec::new();
+    /// Select the winning default route (`0.0.0.0/0`) without allocating or sorting a route table.
+    pub fn default_route(&self) -> Option<RouteEntry> {
+        let mut best_default: Option<RouteEntry> = None;
+        for iface in &self.interfaces {
+            if iface.link != LinkState::Up || iface.assigned_cidr.is_none() {
+                continue;
+            }
+            if iface.kind.allows_default_route()
+                && !iface.never_default
+                && let Some(gw) = iface.gateway
+            {
+                let candidate = RouteEntry {
+                    destination: Ipv4Cidr::DEFAULT_ROUTE,
+                    gateway: Some(gw),
+                    interface_id: iface.id,
+                    interface_kind: iface.kind,
+                    metric: iface.metric,
+                };
+                let replace = best_default.is_none_or(|cur| {
+                    (candidate.metric, candidate.interface_id) < (cur.metric, cur.interface_id)
+                });
+                if replace {
+                    best_default = Some(candidate);
+                }
+            }
+        }
+        best_default
+    }
+
+    /// Resolve the egress route for `dst` directly with zero heap allocations, producing the
+    /// exact same [`RouteEntry`] as [`Self::compute_routes`] followed by [`ActiveRouteTable::lookup`].
+    pub fn resolve_route(&self, dst: Ipv4Addr) -> Option<RouteEntry> {
+        let mut best_direct: Option<RouteEntry> = None;
+        let mut best_default: Option<RouteEntry> = None;
+        for iface in &self.interfaces {
+            if iface.link != LinkState::Up {
+                continue;
+            }
+            let Some(cidr) = iface.assigned_cidr else {
+                continue;
+            };
+            let net = cidr.network_cidr();
+            if net.contains(dst) {
+                let candidate = RouteEntry {
+                    destination: net,
+                    gateway: None,
+                    interface_id: iface.id,
+                    interface_kind: iface.kind,
+                    metric: iface.metric,
+                };
+                let replace = best_direct.is_none_or(|cur| {
+                    net.prefix_len > cur.destination.prefix_len
+                        || (net.prefix_len == cur.destination.prefix_len
+                            && (candidate.metric, candidate.interface_id)
+                                < (cur.metric, cur.interface_id))
+                });
+                if replace {
+                    best_direct = Some(candidate);
+                }
+            }
+            if iface.kind.allows_default_route()
+                && !iface.never_default
+                && let Some(gw) = iface.gateway
+            {
+                let candidate = RouteEntry {
+                    destination: Ipv4Cidr::DEFAULT_ROUTE,
+                    gateway: Some(gw),
+                    interface_id: iface.id,
+                    interface_kind: iface.kind,
+                    metric: iface.metric,
+                };
+                let replace = best_default.is_none_or(|cur| {
+                    (candidate.metric, candidate.interface_id) < (cur.metric, cur.interface_id)
+                });
+                if replace {
+                    best_default = Some(candidate);
+                }
+            }
+        }
+        best_direct.or(best_default)
+    }
+
+    /// Populate `out` with the deterministic active IPv4 routing table, reusing `out.routes`
+    /// capacity for zero steady-state allocations.
+    pub fn compute_routes_into(&self, out: &mut ActiveRouteTable) {
+        out.routes.clear();
         let mut best_default: Option<RouteEntry> = None;
 
         for iface in &self.interfaces {
@@ -1114,7 +1210,7 @@ impl RoutePolicyEngine {
             let Some(cidr) = iface.assigned_cidr else {
                 continue;
             };
-            routes.push(RouteEntry {
+            out.routes.push(RouteEntry {
                 destination: cidr.network_cidr(),
                 gateway: None,
                 interface_id: iface.id,
@@ -1133,12 +1229,9 @@ impl RoutePolicyEngine {
                     interface_kind: iface.kind,
                     metric: iface.metric,
                 };
-                let replace = match best_default {
-                    None => true,
-                    Some(cur) => {
-                        (candidate.metric, candidate.interface_id) < (cur.metric, cur.interface_id)
-                    }
-                };
+                let replace = best_default.is_none_or(|cur| {
+                    (candidate.metric, candidate.interface_id) < (cur.metric, cur.interface_id)
+                });
                 if replace {
                     best_default = Some(candidate);
                 }
@@ -1146,10 +1239,10 @@ impl RoutePolicyEngine {
         }
 
         if let Some(def) = best_default {
-            routes.push(def);
+            out.routes.push(def);
         }
 
-        routes.sort_by(|a, b| {
+        out.routes.sort_by(|a, b| {
             b.destination
                 .prefix_len
                 .cmp(&a.destination.prefix_len)
@@ -1157,10 +1250,23 @@ impl RoutePolicyEngine {
                 .then_with(|| a.interface_id.cmp(&b.interface_id))
         });
 
-        ActiveRouteTable {
-            default_route: best_default,
-            routes,
-        }
+        out.default_route = best_default;
+    }
+
+    /// Compute the deterministic active IPv4 routing table across all `LinkState::Up` interfaces.
+    pub fn compute_routes(&self) -> ActiveRouteTable {
+        let mut table = ActiveRouteTable {
+            default_route: None,
+            routes: Vec::with_capacity(self.interfaces.len() + 1),
+        };
+        self.compute_routes_into(&mut table);
+        table
+    }
+
+    /// Encode all persisted static and Wi-Fi profiles into `out` in `CRNNET01` format, reusing
+    /// `out`'s existing buffer.
+    pub fn encode_profile_store_into(&self, out: &mut Vec<u8>) -> Result<(), RoutePolicyError> {
+        encode_profile_store_into(&self.static_profiles, &self.wifi_profiles, out)
     }
 
     /// Encode all persisted static and Wi-Fi profiles into the CRC32-verified `CRNNET01` format.
@@ -1168,41 +1274,55 @@ impl RoutePolicyEngine {
         encode_profile_store(&self.static_profiles, &self.wifi_profiles)
     }
 
-    /// Render a redacted multi-line diagnostic summary guaranteed never to leak Wi-Fi passphrases.
-    pub fn status_summary(&self) -> String {
-        let routes = self.compute_routes();
-        let default_desc = match routes.default_route {
-            Some(r) => format!(
-                "iface={} kind={} gw={} metric={}",
-                r.interface_id.0,
-                r.interface_kind.as_str(),
-                r.gateway.unwrap_or(Ipv4Addr::UNSPECIFIED),
-                r.metric.0
-            ),
-            None => String::from("none"),
-        };
-        let wifi_desc: Vec<String> = self
-            .wifi_profiles
-            .iter()
-            .map(|w| {
-                format!(
-                    "{}({},prio={},has_passphrase={})",
-                    w.ssid(),
-                    w.security().as_str(),
-                    w.autoconnect_priority(),
-                    w.has_passphrase()
-                )
-            })
-            .collect();
-        format!(
-            "interfaces={} profiles={} wifi=[{}] default=[{}] blocked_hijacks={} blocked_collisions={}",
+    /// Render the redacted multi-line diagnostic summary directly into `out` with zero
+    /// intermediate allocations.
+    pub fn status_summary_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "interfaces={} profiles={} wifi=[",
             self.interfaces.len(),
             self.static_profiles.len(),
-            wifi_desc.join(","),
-            default_desc,
-            self.hijack_attempts_blocked,
-            self.subnet_collisions_blocked,
-        )
+        );
+        for (idx, w) in self.wifi_profiles.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{}({},prio={},has_passphrase={})",
+                w.ssid(),
+                w.security().as_str(),
+                w.autoconnect_priority(),
+                w.has_passphrase()
+            );
+        }
+        out.push_str("] default=[");
+        match self.default_route() {
+            Some(r) => {
+                let _ = write!(
+                    out,
+                    "iface={} kind={} gw={} metric={}",
+                    r.interface_id.0,
+                    r.interface_kind.as_str(),
+                    r.gateway.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                    r.metric.0
+                );
+            }
+            None => out.push_str("none"),
+        }
+        let _ = write!(
+            out,
+            "] blocked_hijacks={} blocked_collisions={}",
+            self.hijack_attempts_blocked, self.subnet_collisions_blocked,
+        );
+    }
+
+    /// Render a redacted multi-line diagnostic summary guaranteed never to leak Wi-Fi passphrases.
+    pub fn status_summary(&self) -> String {
+        let mut out = String::new();
+        self.status_summary_into(&mut out);
+        out
     }
 
     fn check_subnet_collision(
@@ -1259,11 +1379,13 @@ impl RoutePolicyEngine {
     }
 }
 
-/// Encode static and Wi-Fi profiles into the `CRNNET01` binary format with trailing IEEE CRC32.
-pub fn encode_profile_store(
+/// Encode static and Wi-Fi profiles into `out` in `CRNNET01` binary format with trailing IEEE
+/// CRC32, clearing and reusing `out`'s existing allocation.
+pub fn encode_profile_store_into(
     static_profiles: &[NetworkProfile],
     wifi_profiles: &[WifiNetworkProfile],
-) -> Result<Vec<u8>, RoutePolicyError> {
+    out: &mut Vec<u8>,
+) -> Result<(), RoutePolicyError> {
     if static_profiles.len() > MAX_STATIC_PROFILES || wifi_profiles.len() > MAX_WIFI_PROFILES {
         return Err(RoutePolicyError::CapacityExceeded);
     }
@@ -1271,17 +1393,19 @@ pub fn encode_profile_store(
         profile.validate()?;
     }
 
-    let mut buf = Vec::with_capacity(
-        STORE_HEADER_BYTES
-            + static_profiles.len() * STATIC_PROFILE_WIRE_BYTES
-            + wifi_profiles.len() * 32
-            + STORE_CRC_BYTES,
-    );
-    buf.extend_from_slice(&PROFILE_STORE_MAGIC);
-    buf.extend_from_slice(&PROFILE_STORE_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(static_profiles.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&(wifi_profiles.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
+    let mut exact_len =
+        STORE_HEADER_BYTES + static_profiles.len() * STATIC_PROFILE_WIRE_BYTES + STORE_CRC_BYTES;
+    for w in wifi_profiles {
+        exact_len += 12 + w.ssid.len() + w.passphrase.len();
+    }
+
+    out.clear();
+    out.reserve(exact_len);
+    out.extend_from_slice(&PROFILE_STORE_MAGIC);
+    out.extend_from_slice(&PROFILE_STORE_VERSION.to_le_bytes());
+    out.extend_from_slice(&(static_profiles.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(wifi_profiles.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
 
     for p in static_profiles {
         let mut flags = 0u8;
@@ -1297,40 +1421,50 @@ pub fn encode_profile_store(
         if p.dns_servers[1].is_some() {
             flags |= PROFILE_FLAG_HAS_DNS1;
         }
-        buf.extend_from_slice(&p.mac.0);
-        buf.push(p.kind.to_u8());
-        buf.push(flags);
-        buf.extend_from_slice(&p.cidr.addr.0);
-        buf.push(p.cidr.prefix_len);
-        buf.extend_from_slice(&[0u8; 3]);
-        buf.extend_from_slice(&p.gateway.unwrap_or(Ipv4Addr::UNSPECIFIED).0);
-        buf.extend_from_slice(&p.dns_servers[0].unwrap_or(Ipv4Addr::UNSPECIFIED).0);
-        buf.extend_from_slice(&p.dns_servers[1].unwrap_or(Ipv4Addr::UNSPECIFIED).0);
-        buf.extend_from_slice(&p.metric.0.to_le_bytes());
+        out.extend_from_slice(&p.mac.0);
+        out.push(p.kind.to_u8());
+        out.push(flags);
+        out.extend_from_slice(&p.cidr.addr.0);
+        out.push(p.cidr.prefix_len);
+        out.extend_from_slice(&[0u8; 3]);
+        out.extend_from_slice(&p.gateway.unwrap_or(Ipv4Addr::UNSPECIFIED).0);
+        out.extend_from_slice(&p.dns_servers[0].unwrap_or(Ipv4Addr::UNSPECIFIED).0);
+        out.extend_from_slice(&p.dns_servers[1].unwrap_or(Ipv4Addr::UNSPECIFIED).0);
+        out.extend_from_slice(&p.metric.0.to_le_bytes());
     }
 
     for w in wifi_profiles {
         let ssid_bytes = w.ssid.as_bytes();
-        buf.push(ssid_bytes.len() as u8);
-        buf.push(w.security.to_u8());
-        buf.extend_from_slice(&w.autoconnect_priority.to_le_bytes());
+        out.push(ssid_bytes.len() as u8);
+        out.push(w.security.to_u8());
+        out.extend_from_slice(&w.autoconnect_priority.to_le_bytes());
         match w.bound_mac {
             Some(mac) => {
-                buf.push(1);
-                buf.extend_from_slice(&mac.0);
+                out.push(1);
+                out.extend_from_slice(&mac.0);
             }
             None => {
-                buf.push(0);
-                buf.extend_from_slice(&[0u8; 6]);
+                out.push(0);
+                out.extend_from_slice(&[0u8; 6]);
             }
         }
-        buf.push(w.passphrase.len() as u8);
-        buf.extend_from_slice(ssid_bytes);
-        buf.extend_from_slice(&w.passphrase);
+        out.push(w.passphrase.len() as u8);
+        out.extend_from_slice(ssid_bytes);
+        out.extend_from_slice(&w.passphrase);
     }
 
-    let crc = crc32_ieee(&buf);
-    buf.extend_from_slice(&crc.to_le_bytes());
+    let crc = crc32_ieee(out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Encode static and Wi-Fi profiles into the `CRNNET01` binary format with trailing IEEE CRC32.
+pub fn encode_profile_store(
+    static_profiles: &[NetworkProfile],
+    wifi_profiles: &[WifiNetworkProfile],
+) -> Result<Vec<u8>, RoutePolicyError> {
+    let mut buf = Vec::new();
+    encode_profile_store_into(static_profiles, wifi_profiles, &mut buf)?;
     Ok(buf)
 }
 
@@ -1446,23 +1580,45 @@ pub fn decode_profile_store(bytes: &[u8]) -> Result<ProfileStoreSnapshot, Profil
         return Err(ProfileStoreError::MalformedLayout);
     }
 
-    // Re-validate cross-profile duplicate/collision invariants through a fresh engine.
-    let mut verifier = RoutePolicyEngine::new();
-    for &profile in &static_profiles {
-        verifier
-            .add_static_profile(profile)
-            .map_err(ProfileStoreError::PolicyViolation)?;
-    }
-    for wifi in &wifi_profiles {
-        verifier
-            .add_wifi_profile(wifi.clone())
-            .map_err(ProfileStoreError::PolicyViolation)?;
-    }
+    // Validate cross-profile duplicate/collision invariants in-place without cloning profiles.
+    validate_store_cross_invariants(&static_profiles, &wifi_profiles)
+        .map_err(ProfileStoreError::PolicyViolation)?;
 
     Ok(ProfileStoreSnapshot {
         static_profiles,
         wifi_profiles,
     })
+}
+
+fn validate_store_cross_invariants(
+    static_profiles: &[NetworkProfile],
+    wifi_profiles: &[WifiNetworkProfile],
+) -> Result<(), RoutePolicyError> {
+    for (i, cur) in static_profiles.iter().enumerate() {
+        for prev in &static_profiles[..i] {
+            if prev.mac == cur.mac {
+                return Err(RoutePolicyError::DuplicateProfile);
+            }
+        }
+        if cur.kind != InterfaceKind::Loopback {
+            for prev in &static_profiles[..i] {
+                if prev.kind != InterfaceKind::Loopback && cur.cidr.overlaps(&prev.cidr) {
+                    if prev.kind.is_primary_lan_tier() || cur.kind.is_primary_lan_tier() {
+                        return Err(RoutePolicyError::SubnetCollisionWithPrimaryLan);
+                    }
+                    return Err(RoutePolicyError::SubnetCollision);
+                }
+            }
+        }
+    }
+    for (i, cur) in wifi_profiles.iter().enumerate() {
+        for prev in &wifi_profiles[..i] {
+            if prev.ssid() == cur.ssid() && prev.bound_mac() == cur.bound_mac() {
+                return Err(RoutePolicyError::DuplicateProfile);
+            }
+        }
+    }
+    Ok(())
 }
 
 const fn prefix_mask(prefix_len: u8) -> u32 {
@@ -1764,10 +1920,12 @@ pub fn run_selftest() -> NetRouteSelftestReport {
         let dyn_id = InterfaceId(100 + c);
         let dyn_mac = MacAddress([0x02, 0x55, (c >> 8) as u8, (c & 0xFF) as u8, 0x11, 0x22]);
         let dyn_cidr = Ipv4Cidr::new(Ipv4Addr::new(10, 251, (c % 250) as u8, 1), 30).unwrap();
+        let mut if_name = String::with_capacity(8);
+        let _ = write!(&mut if_name, "usb{c}");
         if engine
             .attach_interface(
                 dyn_id,
-                format!("usb{c}"),
+                if_name,
                 InterfaceKind::UsbPeripheralNcm,
                 dyn_mac,
                 LinkState::Up,

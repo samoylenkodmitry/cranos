@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Hardware- and service-agnostic multi-interface IPv4 L2/L3 state, neighbor caches,
 //! cross-interface duplicate broadcast suppression, and generic UDP port subscriptions.
 //!
@@ -102,7 +103,6 @@ impl Ipv4Lease {
 struct NeighborEntry {
     ip: [u8; 4],
     mac: [u8; 6],
-    valid: bool,
 }
 
 const NEIGHBOR_TABLE_SIZE: usize = 64;
@@ -111,6 +111,7 @@ const NEIGHBOR_TABLE_SIZE: usize = 64;
 #[derive(Clone, Debug)]
 pub struct NeighborTable {
     entries: [NeighborEntry; NEIGHBOR_TABLE_SIZE],
+    len: usize,
 }
 
 impl Default for NeighborTable {
@@ -125,8 +126,8 @@ impl NeighborTable {
             entries: [NeighborEntry {
                 ip: [0; 4],
                 mac: [0; 6],
-                valid: false,
             }; NEIGHBOR_TABLE_SIZE],
+            len: 0,
         }
     }
 
@@ -134,56 +135,42 @@ impl NeighborTable {
         if ip == [0; 4] || mac == [0; 6] || mac == [0xFF; 6] {
             return;
         }
-        for e in &mut self.entries {
-            if e.valid && e.ip == ip {
+        for e in &mut self.entries[..self.len] {
+            if e.ip == ip {
                 e.mac = mac;
                 return;
             }
         }
-        for e in &mut self.entries {
-            if !e.valid {
-                *e = NeighborEntry {
-                    ip,
-                    mac,
-                    valid: true,
-                };
-                return;
-            }
+        if self.len < NEIGHBOR_TABLE_SIZE {
+            self.entries[self.len] = NeighborEntry { ip, mac };
+            self.len += 1;
+            return;
         }
-        let slot = (ip[3] as usize) % self.entries.len();
-        self.entries[slot] = NeighborEntry {
-            ip,
-            mac,
-            valid: true,
-        };
+        let slot = (ip[3] as usize) % NEIGHBOR_TABLE_SIZE;
+        self.entries[slot] = NeighborEntry { ip, mac };
     }
 
     pub fn lookup(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
-        self.entries
+        self.entries[..self.len]
             .iter()
-            .find(|e| e.valid && e.ip == ip)
+            .find(|e| e.ip == ip)
             .map(|e| e.mac)
     }
 
     pub fn clear(&mut self) {
-        for e in &mut self.entries {
-            e.valid = false;
-        }
+        self.len = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.entries.iter().filter(|e| e.valid).count()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = ([u8; 4], [u8; 6])> + '_ {
-        self.entries
-            .iter()
-            .filter(|e| e.valid)
-            .map(|e| (e.ip, e.mac))
+        self.entries[..self.len].iter().map(|e| (e.ip, e.mac))
     }
 }
 
@@ -223,6 +210,31 @@ struct UdpSubscription {
     allow_broadcast: bool,
 }
 
+/// Borrowed parameters for dispatching one inbound IPv4 UDP packet on an interface.
+#[derive(Clone, Copy, Debug)]
+pub struct UdpIngress<'a> {
+    pub iface: IfaceId,
+    pub src_mac: [u8; 6],
+    pub src_ip: [u8; 4],
+    pub dst_ip: [u8; 4],
+    pub udp: &'a [u8],
+    pub now_ns: u64,
+}
+
+/// Borrowed view of an inbound UDP datagram for zero-allocation dispatch callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UdpDatagramRef<'a> {
+    pub iface: IfaceId,
+    pub local_ip: [u8; 4],
+    pub src_ip: [u8; 4],
+    pub src_mac: [u8; 6],
+    pub src_port: u16,
+    pub dst_ip: [u8; 4],
+    pub dst_port: u16,
+    pub is_broadcast: bool,
+    pub payload: &'a [u8],
+}
+
 /// Inbound UDP datagram preserving exact ingress interface and local destination IPv4.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UdpDatagram {
@@ -235,6 +247,23 @@ pub struct UdpDatagram {
     pub dst_port: u16,
     pub is_broadcast: bool,
     pub payload: Vec<u8>,
+}
+
+impl UdpDatagramRef<'_> {
+    /// Materializes an owned [`UdpDatagram`] by copying `payload`.
+    pub fn to_owned(&self) -> UdpDatagram {
+        UdpDatagram {
+            iface: self.iface,
+            local_ip: self.local_ip,
+            src_ip: self.src_ip,
+            src_mac: self.src_mac,
+            src_port: self.src_port,
+            dst_ip: self.dst_ip,
+            dst_port: self.dst_port,
+            is_broadcast: self.is_broadcast,
+            payload: self.payload.to_vec(),
+        }
+    }
 }
 
 /// Resolved outbound route for an IPv4 packet.
@@ -402,13 +431,7 @@ impl NetRouter {
 
     /// Updates link status for one interface without disturbing any other interface.
     /// Returns `true` when the interface transitioned from `up` to `down`.
-    pub fn set_link(
-        &mut self,
-        id: IfaceId,
-        up: bool,
-        speed_mbps: u32,
-        full_duplex: bool,
-    ) -> bool {
+    pub fn set_link(&mut self, id: IfaceId, up: bool, speed_mbps: u32, full_duplex: bool) -> bool {
         let Some(iface) = self.interface_mut(id) else {
             return false;
         };
@@ -519,29 +542,48 @@ impl NetRouter {
             }
             i
         } else {
-            let direct = self
-                .interfaces
-                .iter()
-                .filter(|i| i.is_routable() && i.ipv4.is_some_and(|l| l.same_subnet(dst_ip)))
-                .min_by_key(|i| {
-                    let plen = i.ipv4.map_or(0, |l| l.prefix_len());
-                    (core::cmp::Reverse(plen), i.priority, i.id)
-                });
-            match direct {
-                Some(i) => i,
-                None => self
-                    .interfaces
-                    .iter()
-                    .filter(|i| i.is_routable() && i.ipv4.is_some_and(|l| l.has_gateway()))
-                    .min_by_key(|i| (i.priority, i.id))
-                    .or_else(|| {
-                        if dst_ip == [255, 255, 255, 255] {
-                            self.primary_interface().filter(|i| i.is_routable())
-                        } else {
-                            None
-                        }
-                    })?,
+            let want_bcast = dst_ip == [255, 255, 255, 255];
+            let mut best_direct: Option<(u32, u8, IfaceId, &InterfaceState)> = None;
+            let mut best_gw: Option<(u8, IfaceId, &InterfaceState)> = None;
+            let mut best_bcast: Option<(u8, IfaceId, &InterfaceState)> = None;
+            for candidate in &self.interfaces {
+                let Some(lease) = candidate
+                    .ipv4
+                    .filter(|l| candidate.link_up && l.is_configured())
+                else {
+                    continue;
+                };
+                if lease.same_subnet(dst_ip) {
+                    let plen = lease.prefix_len();
+                    let replace = best_direct.is_none_or(|(bp, bprio, bid, _)| {
+                        plen > bp
+                            || (plen == bp && (candidate.priority, candidate.id) < (bprio, bid))
+                    });
+                    if replace {
+                        best_direct = Some((plen, candidate.priority, candidate.id, candidate));
+                    }
+                } else if best_direct.is_none() {
+                    if lease.has_gateway()
+                        && best_gw.is_none_or(|(bprio, bid, _)| {
+                            (candidate.priority, candidate.id) < (bprio, bid)
+                        })
+                    {
+                        best_gw = Some((candidate.priority, candidate.id, candidate));
+                    }
+                    if want_bcast
+                        && best_gw.is_none()
+                        && best_bcast.is_none_or(|(bprio, bid, _)| {
+                            (candidate.priority, candidate.id) < (bprio, bid)
+                        })
+                    {
+                        best_bcast = Some((candidate.priority, candidate.id, candidate));
+                    }
+                }
             }
+            best_direct
+                .map(|(_, _, _, i)| i)
+                .or_else(|| best_gw.map(|(_, _, i)| i))
+                .or_else(|| best_bcast.map(|(_, _, i)| i))?
         };
 
         let lease = iface.ipv4?;
@@ -601,6 +643,109 @@ impl NetRouter {
         false
     }
 
+    fn prepare_udp_dispatch<'a>(
+        &mut self,
+        pkt: UdpIngress<'a>,
+    ) -> Option<([UdpSubId; MAX_UDP_SUBSCRIPTIONS], usize, UdpDatagramRef<'a>)> {
+        if self.airgap || pkt.udp.len() < 8 || self.is_local_mac(pkt.src_mac) {
+            return None;
+        }
+        let lease = self
+            .interface(pkt.iface)
+            .filter(|i| i.link_up)
+            .and_then(|i| i.ipv4)?;
+        if !lease.is_configured() {
+            return None;
+        }
+        let is_broadcast = if pkt.dst_ip == lease.ip {
+            false
+        } else if lease.matches_broadcast(pkt.dst_ip) {
+            true
+        } else {
+            return None;
+        };
+
+        let src_port = u16::from_be_bytes([pkt.udp[0], pkt.udp[1]]);
+        let dst_port = u16::from_be_bytes([pkt.udp[2], pkt.udp[3]]);
+        let udp_len = u16::from_be_bytes([pkt.udp[4], pkt.udp[5]]) as usize;
+        if udp_len < 8 || udp_len > pkt.udp.len() {
+            return None;
+        }
+        let payload = &pkt.udp[8..udp_len];
+
+        let mut matching = [UdpSubId(0); MAX_UDP_SUBSCRIPTIONS];
+        let mut match_count = 0usize;
+        for s in &self.udp_subs {
+            if s.port == dst_port && (!is_broadcast || s.allow_broadcast) {
+                matching[match_count] = s.id;
+                match_count += 1;
+            }
+        }
+        if match_count == 0 {
+            return None;
+        }
+
+        if is_broadcast {
+            let key = BroadcastKey {
+                src_mac: pkt.src_mac,
+                src_ip: pkt.src_ip,
+                dst_ip: pkt.dst_ip,
+                src_port,
+                dst_port,
+                payload_len: payload.len().min(u16::MAX as usize) as u16,
+                payload_hash: fnv1a64(payload),
+            };
+            if self.is_cross_iface_duplicate_broadcast(pkt.iface, key, pkt.now_ns) {
+                return None;
+            }
+        }
+
+        let view = UdpDatagramRef {
+            iface: pkt.iface,
+            local_ip: lease.ip,
+            src_ip: pkt.src_ip,
+            src_mac: pkt.src_mac,
+            src_port,
+            dst_ip: pkt.dst_ip,
+            dst_port,
+            is_broadcast,
+            payload,
+        };
+        Some((matching, match_count, view))
+    }
+
+    /// Dispatches one validated IPv4 UDP segment with zero heap allocations, invoking
+    /// `on_deliver` once per matching subscriber with a borrowed [`UdpDatagramRef`].
+    pub fn dispatch_udp_with<'a, F>(&mut self, pkt: UdpIngress<'a>, mut on_deliver: F) -> usize
+    where
+        F: FnMut(UdpSubId, UdpDatagramRef<'a>),
+    {
+        let Some((matching, match_count, view)) = self.prepare_udp_dispatch(pkt) else {
+            return 0;
+        };
+        for &sub_id in &matching[..match_count] {
+            on_deliver(sub_id, view);
+        }
+        match_count
+    }
+
+    /// Dispatches one validated IPv4 UDP segment, appending owned deliveries into `out` while
+    /// reusing `out`'s existing vector allocation.
+    pub fn dispatch_udp_into(
+        &mut self,
+        pkt: UdpIngress<'_>,
+        out: &mut Vec<(UdpSubId, UdpDatagram)>,
+    ) {
+        out.clear();
+        let Some((matching, match_count, view)) = self.prepare_udp_dispatch(pkt) else {
+            return;
+        };
+        out.reserve(match_count);
+        for &sub_id in &matching[..match_count] {
+            out.push((sub_id, view.to_owned()));
+        }
+    }
+
     /// Dispatches one validated IPv4 UDP segment arriving on `iface` to all matching subscribers,
     /// suppressing cross-interface LAN broadcast duplicates and preserving `(iface, local_ip)`.
     pub fn dispatch_udp(
@@ -612,72 +757,19 @@ impl NetRouter {
         udp: &[u8],
         now_ns: u64,
     ) -> Vec<(UdpSubId, UdpDatagram)> {
-        if self.airgap || udp.len() < 8 || self.is_local_mac(src_mac) {
-            return Vec::new();
-        }
-        let Some(lease) = self.interface(iface).filter(|i| i.link_up).and_then(|i| i.ipv4) else {
-            return Vec::new();
-        };
-        if !lease.is_configured() {
-            return Vec::new();
-        }
-        let is_broadcast = if dst_ip == lease.ip {
-            false
-        } else if lease.matches_broadcast(dst_ip) {
-            true
-        } else {
+        let Some((matching, match_count, view)) = self.prepare_udp_dispatch(UdpIngress {
+            iface,
+            src_mac,
+            src_ip,
+            dst_ip,
+            udp,
+            now_ns,
+        }) else {
             return Vec::new();
         };
-
-        let src_port = u16::from_be_bytes([udp[0], udp[1]]);
-        let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
-        let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-        if udp_len < 8 || udp_len > udp.len() {
-            return Vec::new();
-        }
-        let payload = &udp[8..udp_len];
-
-        let matching: Vec<UdpSubId> = self
-            .udp_subs
-            .iter()
-            .filter(|s| s.port == dst_port && (!is_broadcast || s.allow_broadcast))
-            .map(|s| s.id)
-            .collect();
-        if matching.is_empty() {
-            return Vec::new();
-        }
-
-        if is_broadcast {
-            let key = BroadcastKey {
-                src_mac,
-                src_ip,
-                dst_ip,
-                src_port,
-                dst_port,
-                payload_len: payload.len().min(u16::MAX as usize) as u16,
-                payload_hash: fnv1a64(payload),
-            };
-            if self.is_cross_iface_duplicate_broadcast(iface, key, now_ns) {
-                return Vec::new();
-            }
-        }
-
-        let mut out = Vec::with_capacity(matching.len());
-        for sub_id in matching {
-            out.push((
-                sub_id,
-                UdpDatagram {
-                    iface,
-                    local_ip: lease.ip,
-                    src_ip,
-                    src_mac,
-                    src_port,
-                    dst_ip,
-                    dst_port,
-                    is_broadcast,
-                    payload: payload.to_vec(),
-                },
-            ));
+        let mut out = Vec::with_capacity(match_count);
+        for &sub_id in &matching[..match_count] {
+            out.push((sub_id, view.to_owned()));
         }
         out
     }

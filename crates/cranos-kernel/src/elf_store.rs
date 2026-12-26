@@ -6,9 +6,14 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
+    join3, write_elf_store_install_ok_json, write_elf_store_remove_ok_json,
+    write_elf_store_run_ok_json,
+};
 use cranos_runtime::xapian_hwid_hotpath::{
     ELF_STORE_MAX_BYTES, ELF_STORE_MAX_ELF_BYTES, ELF_STORE_MAX_MODULES, encode_elf_store_into,
     valid_elf_module_name, verify_elf_store_header, write_elf_store_list_json,
@@ -21,7 +26,7 @@ const STORE_PATH: &str = "/esp/CRANOS.MOD";
 
 struct VerifiedModule {
     name: String,
-    elf: Vec<u8>,
+    elf: Arc<[u8]>,
 }
 
 static REGISTRY: Mutex<Option<Vec<VerifiedModule>>> = Mutex::new(None);
@@ -46,10 +51,13 @@ fn decode(raw: &[u8]) -> Result<Vec<VerifiedModule>, String> {
         if elen > ELF_STORE_MAX_ELF_BYTES {
             return Err(String::from("stored ELF exceeds size cap"));
         }
-        let elf = payload.get(pos..pos + elen).ok_or("truncated ELF bytes")?.to_vec();
+        let raw_elf = payload.get(pos..pos + elen).ok_or("truncated ELF bytes")?;
         pos += elen;
-        elf_loader::parse_and_validate(&elf)?;
-        mods.push(VerifiedModule { name, elf });
+        elf_loader::parse_and_validate(raw_elf)?;
+        mods.push(VerifiedModule {
+            name,
+            elf: Arc::from(raw_elf),
+        });
     }
     Ok(mods)
 }
@@ -94,7 +102,7 @@ pub fn install_verified(
         let bytes = if existing_idx == Some(idx) {
             elf
         } else {
-            m.elf.as_slice()
+            &*m.elf
         };
         views[count] = (m.name.as_str(), bytes);
         count += 1;
@@ -106,23 +114,18 @@ pub fn install_verified(
     let mut blob = Vec::new();
     encode_elf_store_into(views[..count].iter().copied(), &mut blob).map_err(String::from)?;
     fat32::write_file_safe(STORE_PATH, &blob).map_err(|e| format!("ESP persist failed: {e}"))?;
+    let shared_elf: Arc<[u8]> = Arc::from(elf);
     if let Some(idx) = existing_idx {
-        mods[idx].elf.clear();
-        mods[idx].elf.extend_from_slice(elf);
+        mods[idx].elf = shared_elf;
     } else {
         mods.push(VerifiedModule {
             name: String::from(name),
-            elf: elf.to_vec(),
+            elf: shared_elf,
         });
     }
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"bytes\":{},\"verified_rax\":{},\"modules\":{},\"store_bytes\":{}}}\n",
-        name,
-        elf.len(),
-        run.rax,
-        mods.len(),
-        blob.len(),
-    ))
+    let mut out = String::new();
+    write_elf_store_install_ok_json(name, elf.len(), run.rax, mods.len(), blob.len(), &mut out);
+    Ok(out)
 }
 
 /// Runs a previously verified persisted Ring-3 `W^X` ELF64 module by name.
@@ -133,15 +136,14 @@ pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
         let mods = ensure_loaded(&mut guard);
         mods.iter()
             .find(|m| m.name == name)
-            .map(|m| m.elf.clone())
-            .ok_or_else(|| format!("module '{name}' not found"))?
+            .map(|m| Arc::clone(&m.elf))
+            .ok_or_else(|| join3("module '", name, "' not found"))?
     };
     let run = elf_loader::exec_elf64(&elf, a0, a1, 0, 0, 250)
         .map_err(|e| format!("ring-3 execution failed: {e:?}"))?;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"rax\":{},\"code_bytes\":{},\"elapsed_ns\":{}}}\n",
-        name, run.rax, run.code_bytes, run.elapsed_ns,
-    ))
+    let mut out = String::new();
+    write_elf_store_run_ok_json(name, run.rax, run.code_bytes, run.elapsed_ns, &mut out);
+    Ok(out)
 }
 
 /// Removes a persisted Ring-3 ELF64 module and commits the updated `/esp/CRANOS.MOD`.
@@ -150,13 +152,13 @@ pub fn remove_module(name: &str) -> Result<String, String> {
     let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
     let mods = ensure_loaded(&mut guard);
     if !mods.iter().any(|m| m.name == name) {
-        return Err(format!("module '{name}' not found"));
+        return Err(join3("module '", name, "' not found"));
     }
     let mut views: [(&str, &[u8]); ELF_STORE_MAX_MODULES] = [("", &[]); ELF_STORE_MAX_MODULES];
     let mut count = 0usize;
     for m in mods.iter() {
         if m.name != name {
-            views[count] = (m.name.as_str(), m.elf.as_slice());
+            views[count] = (m.name.as_str(), &*m.elf);
             count += 1;
         }
     }
@@ -164,7 +166,9 @@ pub fn remove_module(name: &str) -> Result<String, String> {
     encode_elf_store_into(views[..count].iter().copied(), &mut blob).map_err(String::from)?;
     fat32::write_file_safe(STORE_PATH, &blob).map_err(|e| format!("ESP persist failed: {e}"))?;
     mods.retain(|m| m.name != name);
-    Ok(format!("{{\"ok\":true,\"removed\":\"{}\",\"modules\":{}}}\n", name, mods.len()))
+    let mut out = String::new();
+    write_elf_store_remove_ok_json(name, mods.len(), &mut out);
+    Ok(out)
 }
 
 /// Returns JSON listing persisted verified Ring-3 ELF64 modules loaded from `/esp/CRANOS.MOD`.

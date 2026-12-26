@@ -11,8 +11,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt::Write;
 use cranos_runtime::fs_hotpath::{
-    ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, decode_utf16_units_fast,
-    exfat_find_volume_label, push_coalesced_disk_extent,
+    ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, exfat_find_volume_label,
+    push_coalesced_disk_extent,
+};
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
+    ExfatDirListScanner, ends_with_ascii_case, format_vol_prefixed, is_cranos_iso_filename,
+    write_numbered_line_into,
 };
 
 use crate::block;
@@ -56,27 +60,8 @@ struct ExfatVolume {
 static mut EXFAT_VOLUMES: Vec<ExfatVolume> = Vec::new();
 
 #[inline]
-fn le16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-#[inline]
 fn le32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn le64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
 }
 
 struct FatCache {
@@ -278,88 +263,58 @@ impl ExfatVolume {
     ) -> Result<(Vec<ExfatEntry>, String), &'static str> {
         let cs = self.cluster_size as usize;
         let cap = max_len.clamp(cs, MAX_DIR_BYTES);
-        let mut raw = Vec::new();
+        let mut scanner = ExfatDirListScanner::new();
+        let mut entries = Vec::new();
+        let mut push_entry = |name: String, is_dir: bool, size: u64, first_cluster: u32| {
+            entries.push(ExfatEntry {
+                name,
+                is_dir,
+                size,
+                first_cluster,
+            });
+        };
+
         if no_fat_chain {
-            raw.resize(cap, 0);
-            let off = self.cluster_offset(first_cluster)?;
-            block::read_bytes(self.disk_idx, off, &mut raw)?;
+            let base = self.cluster_offset(first_cluster)?;
+            let mut stack_buf = [0u8; 4096];
+            let mut pos = 0usize;
+            while pos < cap {
+                let take = (cap - pos).min(stack_buf.len());
+                block::read_bytes(self.disk_idx, base + pos as u64, &mut stack_buf[..take])?;
+                if scanner.scan_cluster(&stack_buf[..take], &mut push_entry) {
+                    break;
+                }
+                pos += take;
+            }
         } else {
             let mut cache = FatCache::new();
             let mut cur = first_cluster;
-            while raw.len() < cap {
+            let mut read_total = 0usize;
+            let mut stack_buf = [0u8; 4096];
+            let mut heap_buf = if cs > stack_buf.len() {
+                vec![0u8; cs]
+            } else {
+                Vec::new()
+            };
+            while read_total < cap {
                 let off = self.cluster_offset(cur)?;
-                let old_len = raw.len();
-                raw.resize(old_len + cs, 0);
-                let chunk = &mut raw[old_len..old_len + cs];
-                block::read_bytes(self.disk_idx, off, chunk)?;
-                let saw_end = chunk.as_chunks::<32>().0.iter().any(|e| e[0] == 0x00);
-                if saw_end {
+                let slice = if cs <= stack_buf.len() {
+                    &mut stack_buf[..cs]
+                } else {
+                    &mut heap_buf[..cs]
+                };
+                block::read_bytes(self.disk_idx, off, slice)?;
+                if scanner.scan_cluster(slice, &mut push_entry) {
                     break;
                 }
+                read_total += cs;
                 let Some(next) = cache.next_cluster(self, cur) else {
                     break;
                 };
                 cur = next;
             }
         }
-        let mut entries = Vec::new();
-        let mut label = String::new();
-        let mut units = [0u16; 255];
-        let slots = raw.len() / 32;
-        let mut i = 0usize;
-        while i < slots {
-            let e = &raw[i * 32..(i + 1) * 32];
-            let etype = e[0];
-            if etype == 0x00 {
-                break;
-            }
-            if etype == 0x83 {
-                let n = (e[1] as usize).min(11);
-                for (k, u) in units.iter_mut().take(n).enumerate() {
-                    *u = le16(e, 2 + k * 2);
-                }
-                label = decode_utf16_units_fast(&units[..n]);
-                i += 1;
-                continue;
-            }
-            if etype == 0x85 {
-                let sec = e[1] as usize;
-                if sec >= 2 && i + sec < slots {
-                    let attrs = le16(e, 4);
-                    let st = &raw[(i + 1) * 32..(i + 2) * 32];
-                    if st[0] == 0xC0 {
-                        let name_len = (st[3] as usize).min(255);
-                        let first_cl = le32(st, 20);
-                        let size = le64(st, 24);
-                        let mut ulen = 0usize;
-                        for s_idx in 2..=sec {
-                            let nm = &raw[(i + s_idx) * 32..(i + s_idx + 1) * 32];
-                            if nm[0] != 0xC1 {
-                                break;
-                            }
-                            for k in 0..15 {
-                                if ulen >= name_len {
-                                    break;
-                                }
-                                units[ulen] = le16(nm, 2 + k * 2);
-                                ulen += 1;
-                            }
-                        }
-                        if ulen > 0 {
-                            entries.push(ExfatEntry {
-                                name: decode_utf16_units_fast(&units[..ulen]),
-                                is_dir: (attrs & 0x10) != 0,
-                                size,
-                                first_cluster: first_cl,
-                            });
-                        }
-                    }
-                    i += sec + 1;
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        let label = scanner.take_label();
         entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok((entries, label))
     }
@@ -501,21 +456,7 @@ fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
     Ok((idx, if tail.is_empty() { "/" } else { tail }))
 }
 
-pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
-    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
-    let trimmed = raw_path.trim().trim_end_matches('/');
-    if trimmed == "/exfat" || trimmed == "exfat" {
-        return Ok(vols
-            .iter()
-            .map(|v| ExfatEntry {
-                name: format!("exfat{}", v.vol_idx),
-                is_dir: true,
-                size: 0,
-                first_cluster: v.root_cluster,
-            })
-            .collect());
-    }
-    let (idx, rel) = parse_vol_path(raw_path)?;
+fn list_dir_in_vol(vols: &[ExfatVolume], idx: usize, rel: &str) -> Result<Vec<ExfatEntry>, &'static str> {
     let vol = vols.get(idx).ok_or("exFAT volume not mounted")?;
     let (entries, _) = match vol.resolve(rel)? {
         None => vol.read_dir_clusters(vol.root_cluster, false, vol.cluster_size as usize)?,
@@ -525,6 +466,24 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
         Some(_) => return Err("exFAT path is not a directory"),
     };
     Ok(entries)
+}
+
+pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
+    let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed == "/exfat" || trimmed == "exfat" {
+        return Ok(vols
+            .iter()
+            .map(|v| ExfatEntry {
+                name: format_vol_prefixed("exfat", v.vol_idx),
+                is_dir: true,
+                size: 0,
+                first_cluster: v.root_cluster,
+            })
+            .collect());
+    }
+    let (idx, rel) = parse_vol_path(raw_path)?;
+    list_dir_in_vol(vols, idx, rel)
 }
 
 pub fn open_file(raw_path: &str) -> Result<ExfatFile, &'static str> {
@@ -667,7 +626,7 @@ pub(crate) fn format_text_slice(
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for (idx, line) in text.lines().skip(skip).take(max_lines).enumerate() {
         let prev_len = out.len();
-        let _ = writeln!(out, "{:>4}: {}", skip + idx + 1, line);
+        write_numbered_line_into(&mut out, skip + idx + 1, line);
         if out.len() > max_bytes && prev_len > 0 {
             out.truncate(prev_len);
             out.push_str("... (truncated)\n");
@@ -685,17 +644,11 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     for vol in vols {
         for base in ["/cranos", "/models", "/llm", "/gguf", "/"] {
-            let dir = format!("/exfat{}{}", vol.vol_idx, base);
-            let Ok(entries) = list_dir(&dir) else {
+            let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, base) else {
                 continue;
             };
             for e in entries {
-                let nb = e.name.as_bytes();
-                if e.is_dir
-                    || e.size < 1024 * 1024
-                    || nb.len() <= 5
-                    || !nb[nb.len() - 5..].eq_ignore_ascii_case(b".gguf")
-                {
+                if e.is_dir || e.size < 1024 * 1024 || e.name.len() <= 5 || !ends_with_ascii_case(&e.name, b".gguf") {
                     continue;
                 }
                 let rel = if base == "/" {
@@ -703,9 +656,14 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 } else {
                     format!("{}/{}", base, e.name)
                 };
-                let full = format!("/exfat{}{}", vol.vol_idx, rel);
-                let (title, arch) = read_file_range(&full, 0, 32 * 1024)
-                    .map(|(hdr, _)| ext4::peek_gguf_metadata_bytes(&hdr))
+                let (title, arch) = open_on_volume(vol.vol_idx, &rel)
+                    .and_then(|f| {
+                        let want = (32 * 1024).min(f.size as usize);
+                        let mut hdr = vec![0u8; want];
+                        let n = f.read_at(0, &mut hdr)?;
+                        hdr.truncate(n);
+                        Ok(ext4::peek_gguf_metadata_bytes(&hdr))
+                    })
                     .unwrap_or_default();
                 out.push(DiscoveredModel {
                     source: ModelSource::Exfat,
@@ -728,13 +686,11 @@ pub fn discover_zims() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for vol in vols {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
-            let dir = format!("/exfat{}{}", vol.vol_idx, base);
-            let Ok(entries) = list_dir(&dir) else {
+            let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, base) else {
                 continue;
             };
             for e in entries {
-                let nb = e.name.as_bytes();
-                if e.is_dir || nb.len() <= 4 || !nb[nb.len() - 4..].eq_ignore_ascii_case(b".zim") {
+                if e.is_dir || e.name.len() <= 4 || !ends_with_ascii_case(&e.name, b".zim") {
                     continue;
                 }
                 let full = if base == "/" {
@@ -754,14 +710,14 @@ pub fn find_cranos_isos() -> Vec<(String, ExfatFile)> {
     let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
     let mut out = Vec::new();
     for vol in vols {
-        let Ok(entries) = list_dir(&format!("/exfat{}/", vol.vol_idx)) else {
+        let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, "/") else {
             continue;
         };
         for e in entries {
-            let low = e.name.to_ascii_lowercase();
-            if !e.is_dir && low.starts_with("cranos") && low.ends_with(".iso") && e.size >= 65536 {
-                let full = format!("/exfat{}/{}", vol.vol_idx, e.name);
-                if let Ok(f) = open_on_volume(vol.vol_idx, &format!("/{}", e.name)) {
+            if !e.is_dir && e.size >= 65536 && is_cranos_iso_filename(&e.name) {
+                let rel = format!("/{}", e.name);
+                if let Ok(f) = open_on_volume(vol.vol_idx, &rel) {
+                    let full = format!("/exfat{}{}", vol.vol_idx, rel);
                     out.push((full, f));
                 }
             }

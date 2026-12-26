@@ -1,7 +1,10 @@
 //! Each app has two code files and two small commit records. Publish the record
 //! last. Its digest selects the exact code, including the revision for undo.
 
-use alloc::{format, string::String, vec::Vec};
+#![forbid(unsafe_code)]
+
+use alloc::{string::String, vec::Vec};
+use core::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 pub const SLOTS: usize = 4;
@@ -64,20 +67,14 @@ pub struct Loaded<T, S> {
     pub previous_state: Option<S>,
 }
 
-fn code(
+fn encode_code_into(
+    bytes: &mut Vec<u8>,
     name: &str,
     instance: u64,
     schema: u64,
     active: Image<'_>,
     undo: Option<Image<'_>>,
-) -> Result<Vec<u8>, Error> {
-    let mut bytes = CODE.to_vec();
-    bytes.extend(schema.to_le_bytes());
-    bytes.extend(instance.to_le_bytes());
-    fn field(out: &mut Vec<u8>, data: &[u8]) {
-        out.extend((data.len() as u32).to_le_bytes());
-        out.extend(data);
-    }
+) -> Result<(), Error> {
     if name.is_empty()
         || name.len() > 256
         || instance == 0
@@ -85,8 +82,8 @@ fn code(
     {
         return Err("invalid application identity");
     }
-    field(&mut bytes, name.as_bytes());
-    for entry in [Some(active), undo].into_iter().flatten() {
+    let mut est_len = 8 + 8 + 8 + 4 + name.len();
+    for entry in [Some(&active), undo.as_ref()].into_iter().flatten() {
         if entry.build < instance
             || entry.build >= u64::MAX / 2
             || entry.source.len() > 64 * 1024
@@ -96,15 +93,31 @@ fn code(
         {
             return Err("invalid app image size");
         }
-        bytes.extend(entry.build.to_le_bytes());
-        field(&mut bytes, entry.source.as_bytes());
-        field(&mut bytes, entry.metadata.as_bytes());
-        field(&mut bytes, entry.elf);
+        est_len += 8 + 12 + entry.source.len() + entry.metadata.len() + entry.elf.len();
     }
-    if bytes.len() > CODE_MAX {
+    if est_len > CODE_MAX {
         return Err("saved app too large");
     }
-    Ok(bytes)
+
+    bytes.clear();
+    if bytes.capacity() < est_len {
+        bytes.reserve(est_len);
+    }
+    bytes.extend_from_slice(CODE);
+    bytes.extend_from_slice(&schema.to_le_bytes());
+    bytes.extend_from_slice(&instance.to_le_bytes());
+    fn field(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    field(bytes, name.as_bytes());
+    for entry in [Some(&active), undo.as_ref()].into_iter().flatten() {
+        bytes.extend_from_slice(&entry.build.to_le_bytes());
+        field(bytes, entry.source.as_bytes());
+        field(bytes, entry.metadata.as_bytes());
+        field(bytes, entry.elf);
+    }
+    Ok(())
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -136,26 +149,42 @@ struct Record {
     standby: Option<Snapshot>,
 }
 
-impl Record {
-    fn encode(&self) -> Vec<u8> {
-        let mut data = if self.standby.is_some() { PAIR } else { DATA }.to_vec();
-        data.extend(self.sequence.to_le_bytes());
-        data.push(self.bank);
-        data.extend(self.digest);
-        data.extend(self.build.to_le_bytes());
-        data.extend(self.payload.schema.to_le_bytes());
-        if let Some(other) = &self.standby {
-            data.extend((self.payload.bytes.len() as u32).to_le_bytes());
-            data.extend_from_slice(&self.payload.bytes);
-            data.extend(other.schema.to_le_bytes());
-            data.extend_from_slice(&other.bytes);
-        } else {
-            data.extend_from_slice(&self.payload.bytes);
-        }
-        data.extend(Sha256::digest(&data));
-        data
-    }
+struct RecordHeaderArgs<'a> {
+    sequence: u64,
+    bank: u8,
+    digest: [u8; 32],
+    build: u64,
+    schema: u64,
+    bytes: &'a [u8],
+    standby: Option<&'a Snapshot>,
+}
 
+fn encode_record_parts_into(out: &mut Vec<u8>, args: RecordHeaderArgs<'_>) {
+    let needed =
+        HEADER + args.bytes.len() + args.standby.map_or(0, |other| 4 + 8 + other.bytes.len()) + 32;
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
+    out.extend_from_slice(if args.standby.is_some() { PAIR } else { DATA });
+    out.extend_from_slice(&args.sequence.to_le_bytes());
+    out.push(args.bank);
+    out.extend_from_slice(&args.digest);
+    out.extend_from_slice(&args.build.to_le_bytes());
+    out.extend_from_slice(&args.schema.to_le_bytes());
+    if let Some(other) = args.standby {
+        out.extend_from_slice(&(args.bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(args.bytes);
+        out.extend_from_slice(&other.schema.to_le_bytes());
+        out.extend_from_slice(&other.bytes);
+    } else {
+        out.extend_from_slice(args.bytes);
+    }
+    let hash: [u8; 32] = Sha256::digest(out.as_slice()).into();
+    out.extend_from_slice(&hash);
+}
+
+impl Record {
     fn decode(bytes: &[u8]) -> Result<Self, Error> {
         let legacy = bytes.starts_with(OLD_DATA);
         if !(if legacy {
@@ -171,6 +200,7 @@ impl Record {
             return Err("bad app checksum");
         }
         let mut r = Reader(&data[8..]);
+        let is_pair = bytes.starts_with(PAIR);
         let rec = Self {
             sequence: r.number()?,
             bank: r.take(1)?[0],
@@ -178,13 +208,13 @@ impl Record {
             build: r.number()?,
             payload: Snapshot {
                 schema: if legacy { LEGACY_SCHEMA } else { r.number()? },
-                bytes: if bytes.starts_with(PAIR) {
+                bytes: if is_pair {
                     r.field()?.to_vec()
                 } else {
                     r.0.to_vec()
                 },
             },
-            standby: if bytes.starts_with(PAIR) {
+            standby: if is_pair {
                 Some(Snapshot {
                     schema: r.number()?,
                     bytes: r.0.to_vec(),
@@ -314,12 +344,29 @@ pub struct Journal {
     slot: usize,
     record: Record,
     alternate: u64,
+    scratch_code: Vec<u8>,
+    scratch_record: Vec<u8>,
 }
 
-fn path(slot: usize, code: bool, bank: u8) -> String {
-    let prefix = if code { "CRAPP" } else { "CRDAT" };
-    let suffix = if bank == 0 { 'A' } else { 'B' };
-    format!("/esp/{prefix}{slot}{suffix}.DAT")
+const fn slot_path(slot: usize, code: bool, bank: u8) -> &'static str {
+    match (slot, code, bank) {
+        (0, true, 0) => "/esp/CRAPP0A.DAT",
+        (0, true, _) => "/esp/CRAPP0B.DAT",
+        (0, false, 0) => "/esp/CRDAT0A.DAT",
+        (0, false, _) => "/esp/CRDAT0B.DAT",
+        (1, true, 0) => "/esp/CRAPP1A.DAT",
+        (1, true, _) => "/esp/CRAPP1B.DAT",
+        (1, false, 0) => "/esp/CRDAT1A.DAT",
+        (1, false, _) => "/esp/CRDAT1B.DAT",
+        (2, true, 0) => "/esp/CRAPP2A.DAT",
+        (2, true, _) => "/esp/CRAPP2B.DAT",
+        (2, false, 0) => "/esp/CRDAT2A.DAT",
+        (2, false, _) => "/esp/CRDAT2B.DAT",
+        (3, true, 0) => "/esp/CRAPP3A.DAT",
+        (_, true, _) => "/esp/CRAPP3B.DAT",
+        (3, false, 0) => "/esp/CRDAT3A.DAT",
+        (_, false, _) => "/esp/CRDAT3B.DAT",
+    }
 }
 
 impl Journal {
@@ -334,10 +381,11 @@ impl Journal {
         if slot >= SLOTS {
             return Err("invalid app slot");
         }
-        let mut candidates = Vec::new();
+        let mut candidates: [Option<Record>; 2] = [None, None];
+        let mut count = 0usize;
         let mut present = false;
-        for bank in 0..=1 {
-            let data = match disk.read(&path(slot, false, bank), RECORD_MAX + 1) {
+        for bank in 0..=1u8 {
+            let data = match disk.read(slot_path(slot, false, bank), RECORD_MAX + 1) {
                 Ok(None) => continue,
                 Err(_) => {
                     present = true;
@@ -357,22 +405,29 @@ impl Journal {
             if let Ok(record) = Record::decode(&data)
                 && record.sequence % 2 == bank as u64
             {
-                candidates.push(record);
+                candidates[count] = Some(record);
+                count += 1;
             }
         }
-        candidates.sort_by_key(|r| core::cmp::Reverse(r.sequence));
-        for record in candidates {
+        if let [Some(r0), Some(r1)] = &candidates
+            && r1.sequence > r0.sequence
+        {
+            candidates.swap(0, 1);
+        }
+        for record in candidates.into_iter().flatten() {
             if record.build == 0 {
                 return Ok((
                     Self {
                         slot,
                         record,
                         alternate: 0,
+                        scratch_code: Vec::new(),
+                        scratch_record: Vec::new(),
                     },
                     None,
                 ));
             }
-            if let Ok(Some(bytes)) = disk.read(&path(slot, true, record.bank), CODE_MAX + 1)
+            if let Ok(Some(bytes)) = disk.read(slot_path(slot, true, record.bank), CODE_MAX + 1)
                 && let Ok((app, alternate)) = record.unpack(&bytes, &mut decode, &mut validate)
             {
                 return Ok((
@@ -380,6 +435,8 @@ impl Journal {
                         slot,
                         record,
                         alternate,
+                        scratch_code: Vec::new(),
+                        scratch_record: Vec::new(),
                     },
                     Some(app),
                 ));
@@ -393,24 +450,36 @@ impl Journal {
                     slot,
                     record: Record::default(),
                     alternate: 0,
+                    scratch_code: Vec::new(),
+                    scratch_record: Vec::new(),
                 },
                 None,
             ))
         }
     }
 
-    fn commit(&mut self, disk: &mut impl Disk, mut next: Record) -> Result<(), Error> {
-        next.sequence = self
-            .record
+    fn next_sequence(&self) -> Result<u64, Error> {
+        self.record
             .sequence
             .checked_add(1)
-            .ok_or("app sequence exhausted")?;
-        disk.write(
-            &path(self.slot, false, (next.sequence % 2) as u8),
-            &next.encode(),
-        )?;
-        self.record = next;
-        Ok(())
+            .ok_or("app sequence exhausted")
+    }
+
+    /// Writes the active build, sequence, and schema summary as compact JSON directly into `out`
+    /// with zero heap allocations when `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"slot\":{},\"sequence\":{},\"bank\":{},\"build\":{},\"alternate\":{},\"schema\":{},\"has_standby\":{}}}",
+            self.slot,
+            self.record.sequence,
+            self.record.bank,
+            self.record.build,
+            self.alternate,
+            self.record.payload.schema,
+            self.record.standby.is_some(),
+        );
     }
 
     pub fn save(
@@ -464,21 +533,142 @@ impl Journal {
         {
             return Err("incompatible application schema");
         }
+        let next_seq = self.next_sequence()?;
         let build = active.build;
         let alternate = undo.as_ref().map_or(0, |image| image.build);
-        let bytes = code(name, instance, payload.schema, active, undo)?;
+        encode_code_into(
+            &mut self.scratch_code,
+            name,
+            instance,
+            payload.schema,
+            active,
+            undo,
+        )?;
         let bank = 1 - self.record.bank;
-        let next = Record {
+        let digest: [u8; 32] = Sha256::digest(&self.scratch_code).into();
+        disk.write(slot_path(self.slot, true, bank), &self.scratch_code)?;
+        encode_record_parts_into(
+            &mut self.scratch_record,
+            RecordHeaderArgs {
+                sequence: next_seq,
+                bank,
+                digest,
+                build,
+                schema: payload.schema,
+                bytes: &payload.bytes,
+                standby: standby.as_ref(),
+            },
+        );
+        disk.write(
+            slot_path(self.slot, false, (next_seq % 2) as u8),
+            &self.scratch_record,
+        )?;
+        self.record = Record {
+            sequence: next_seq,
             bank,
-            digest: Sha256::digest(&bytes).into(),
+            digest,
             build,
             payload,
             standby,
-            sequence: 0,
         };
-        disk.write(&path(self.slot, true, bank), &bytes)?;
-        self.commit(disk, next)?;
         self.alternate = alternate;
+        Ok(())
+    }
+
+    fn prepare_checkpoint(
+        &self,
+        build: u64,
+        schema: u64,
+        bytes: &[u8],
+    ) -> Result<Option<(u64, bool)>, Error> {
+        if schema == 0 || bytes.len() > PAYLOAD_MAX {
+            return Err("invalid application payload");
+        }
+        if build == 0
+            || self.record.build == 0
+            || (build != self.record.build && build != self.alternate)
+        {
+            return Err("unknown revision or incompatible application schema");
+        }
+        let old = self.record.build;
+        if build == old
+            && self.record.payload.schema == schema
+            && self.record.payload.bytes.as_slice() == bytes
+        {
+            return Ok(None);
+        }
+        let switch_standby = if build != old {
+            match &self.record.standby {
+                Some(other) => {
+                    if other.schema != schema || other.bytes.as_slice() != bytes {
+                        return Err("invalid rollback payload");
+                    }
+                    true
+                }
+                None if self.record.payload.schema != schema => {
+                    return Err("incompatible application schema");
+                }
+                None => false,
+            }
+        } else {
+            if self.record.payload.schema != schema {
+                return Err("incompatible application schema");
+            }
+            false
+        };
+        let next_seq = self.next_sequence()?;
+        Ok(Some((next_seq, switch_standby)))
+    }
+
+    /// Commits a checkpoint from borrowed `(schema, bytes)` without allocating intermediate record
+    /// or snapshot buffers when internal capacities are warmed up.
+    pub fn checkpoint_slice(
+        &mut self,
+        disk: &mut impl Disk,
+        build: u64,
+        schema: u64,
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let Some((next_seq, switch_standby)) = self.prepare_checkpoint(build, schema, bytes)?
+        else {
+            return Ok(());
+        };
+        let old = self.record.build;
+        let standby_ref = if switch_standby {
+            Some(&self.record.payload)
+        } else {
+            self.record.standby.as_ref()
+        };
+        encode_record_parts_into(
+            &mut self.scratch_record,
+            RecordHeaderArgs {
+                sequence: next_seq,
+                bank: self.record.bank,
+                digest: self.record.digest,
+                build,
+                schema,
+                bytes,
+                standby: standby_ref,
+            },
+        );
+        disk.write(
+            slot_path(self.slot, false, (next_seq % 2) as u8),
+            &self.scratch_record,
+        )?;
+        if switch_standby {
+            if let Some(other) = self.record.standby.as_mut() {
+                core::mem::swap(&mut self.record.payload, other);
+            }
+        } else {
+            self.record.payload.schema = schema;
+            self.record.payload.bytes.clear();
+            self.record.payload.bytes.extend_from_slice(bytes);
+        }
+        self.record.sequence = next_seq;
+        self.record.build = build;
+        if build != old {
+            self.alternate = old;
+        }
         Ok(())
     }
 
@@ -488,38 +678,41 @@ impl Journal {
         build: u64,
         payload: Snapshot,
     ) -> Result<(), Error> {
-        payload.check()?;
-        if build == 0
-            || self.record.build == 0
-            || (build != self.record.build && build != self.alternate)
-        {
-            return Err("unknown revision or incompatible application schema");
-        }
-        let old = self.record.build;
-        let standby = match &self.record.standby {
-            Some(other) if build != old => {
-                if *other != payload {
-                    return Err("invalid rollback payload");
-                }
-                Some(self.record.payload.clone())
-            }
-            _ if self.record.payload.schema != payload.schema => {
-                return Err("incompatible application schema");
-            }
-            _ => self.record.standby.clone(),
-        };
-        if build == old && payload == self.record.payload {
+        let Some((next_seq, switch_standby)) =
+            self.prepare_checkpoint(build, payload.schema, &payload.bytes)?
+        else {
             return Ok(());
-        }
-        self.commit(
-            disk,
-            Record {
+        };
+        let old = self.record.build;
+        let standby_ref = if switch_standby {
+            Some(&self.record.payload)
+        } else {
+            self.record.standby.as_ref()
+        };
+        encode_record_parts_into(
+            &mut self.scratch_record,
+            RecordHeaderArgs {
+                sequence: next_seq,
+                bank: self.record.bank,
+                digest: self.record.digest,
                 build,
-                payload,
-                standby,
-                ..self.record
+                schema: payload.schema,
+                bytes: &payload.bytes,
+                standby: standby_ref,
             },
+        );
+        disk.write(
+            slot_path(self.slot, false, (next_seq % 2) as u8),
+            &self.scratch_record,
         )?;
+        if switch_standby {
+            let old_payload = core::mem::replace(&mut self.record.payload, payload);
+            self.record.standby = Some(old_payload);
+        } else {
+            self.record.payload = payload;
+        }
+        self.record.sequence = next_seq;
+        self.record.build = build;
         if build != old {
             self.alternate = old;
         }
@@ -527,7 +720,27 @@ impl Journal {
     }
 
     pub fn forget(&mut self, disk: &mut impl Disk) -> Result<(), Error> {
-        self.commit(disk, Record::default())?;
+        let next_seq = self.next_sequence()?;
+        encode_record_parts_into(
+            &mut self.scratch_record,
+            RecordHeaderArgs {
+                sequence: next_seq,
+                bank: 0,
+                digest: [0u8; 32],
+                build: 0,
+                schema: 0,
+                bytes: &[],
+                standby: None,
+            },
+        );
+        disk.write(
+            slot_path(self.slot, false, (next_seq % 2) as u8),
+            &self.scratch_record,
+        )?;
+        self.record = Record {
+            sequence: next_seq,
+            ..Record::default()
+        };
         self.alternate = 0;
         Ok(())
     }

@@ -18,11 +18,11 @@ pub(super) fn apply_e1000_irq(
     pci: &mut VirtualPciBus,
     e1000: &mut VirtualE1000,
     ioapic: &mut VirtualIoapic,
-    lapic_irr: &mut [u64; 4],
+    apics: &mut Apics,
 ) {
     let level = pci.recompute_e1000_irq(e1000.irq_line(cpu::now_nanos()));
     if let Some(deliv) = ioapic.set_irq(VIRTUAL_E1000_GSI, level) {
-        set_irr_bit(lapic_irr, deliv.vector);
+        apics.from_ioapic(deliv);
     }
 }
 #[allow(clippy::too_many_arguments)]
@@ -82,7 +82,7 @@ pub(super) fn sync_e1000_pci_write<M: NvmeGuestMem>(
     now_ns: u64,
     mem: &mut M,
     ioapic: &mut VirtualIoapic,
-    lapic_irr: &mut [u64; 4],
+    apics: &mut Apics,
 ) {
     let bm = pci.e1000_bus_master();
     let mut drop_link = false;
@@ -102,7 +102,7 @@ pub(super) fn sync_e1000_pci_write<M: NvmeGuestMem>(
     if drop_link {
         e1000.set_link_up(false);
     }
-    apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
+    apply_e1000_irq(pci, e1000, ioapic, apics);
 }
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pump_e1000_rx<M: NvmeGuestMem>(
@@ -117,7 +117,7 @@ pub(super) fn pump_e1000_rx<M: NvmeGuestMem>(
     poll_host_net: bool,
     mem: &mut M,
     ioapic: &mut VirtualIoapic,
-    lapic_irr: &mut [u64; 4],
+    apics: &mut Apics,
 ) {
     while e1000.can_receive_frame() {
         let Some(frame) = e1000.pop_loopback_rx() else {
@@ -167,23 +167,21 @@ pub(super) fn pump_e1000_rx<M: NvmeGuestMem>(
             }
         }
     }
-    apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
+    apply_e1000_irq(pci, e1000, ioapic, apics);
 }
 pub(super) struct NvmeIrqCtx<'a> {
     pub(super) pci: &'a mut VirtualPciBus,
     pub(super) nvme: &'a mut VirtualNvme,
     pub(super) xhci: &'a mut VirtualXhci,
     pub(super) ioapic: &'a mut VirtualIoapic,
-    pub(super) lapic: &'a VirtualLapic,
-    pub(super) apic_base_msr: u64,
-    pub(super) lapic_irr: &'a mut [u64; 4],
+    pub(super) apics: &'a mut Apics,
     pub(super) nvme_trace: &'a mut Vec<String>,
     pub(super) exits: u64,
 }
 impl NvmeIrqCtx<'_> {
     pub(super) fn apply_update_gsi(&mut self, gsi: u8, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
         if let Some(deliv) = self.ioapic.set_irq(gsi, upd.ioapic_level) {
-            set_irr_bit(self.lapic_irr, deliv.vector);
+            self.apics.from_ioapic(deliv);
             if gsi == 11 {
                 push_nvme_trace(
                     self.nvme_trace,
@@ -194,27 +192,20 @@ impl NvmeIrqCtx<'_> {
                 );
             }
         }
-        if let Some(msi) = upd.msi {
-            let dest = pci_msi_ipi_dest(
-                msi.dest_apic_id,
-                msi.dest_logical,
-                (self.apic_base_msr & APIC_BASE_EXTD) != 0,
+        if let Some(msi) = upd.msi
+            && self.apics.from_msi(msi)
+            && gsi == 11
+        {
+            push_nvme_trace(
+                self.nvme_trace,
+                format!(
+                    "e={} irq_msi vec={:#x} dest={} log={}",
+                    self.exits,
+                    msi.vector,
+                    msi.dest_apic_id,
+                    u8::from(msi.dest_logical)
+                ),
             );
-            if self.lapic.matches_dest(dest, 0) {
-                set_irr_bit(self.lapic_irr, msi.vector);
-                if gsi == 11 {
-                    push_nvme_trace(
-                        self.nvme_trace,
-                        format!(
-                            "e={} irq_msi vec={:#x} dest={} log={}",
-                            self.exits,
-                            msi.vector,
-                            msi.dest_apic_id,
-                            u8::from(msi.dest_logical)
-                        ),
-                    );
-                }
-            }
         }
     }
     pub(super) fn apply_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {

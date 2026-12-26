@@ -27,6 +27,7 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_acpi::{
     ACPI_ECAM_BASE, ACPI_ECAM_SIZE, ACPI_RESET_PORT, GuestAcpiConfig,
 };
+use cranos_runtime::guest_apics::{Apic, Apics, Start, topology};
 use cranos_runtime::guest_eth::{
     DEFAULT_NET_RECOVERY_INTERVAL_NS, GUEST_MAC, GuestEthBridge, GuestNetRecovery,
 };
@@ -53,8 +54,7 @@ use cranos_runtime::virtual_nvme::{
 use cranos_runtime::virtual_pci::{BOCHS_MMIO_SIZE, VirtualPciBus};
 use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use cranos_runtime::vlapic::{
-    APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VcpuEntryAction, VcpuHltController, VirtualLapic,
-    X2APIC_MSR_BASE, X2APIC_MSR_END, pci_msi_ipi_dest,
+    APIC_BASE_EN, APIC_BASE_EXTD, VcpuEntryAction, VcpuHltController, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
 use cranos_runtime::win_lifecycle::{
     ActiveWindowsBacking, TempDiskContainer, TempDiskOverlayId, TempDiskUsage, TempDiskWarning,
@@ -94,8 +94,10 @@ use crate::vm_snapshot_store::system::Missing;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem, own_core, svm_smp};
 use device_events::*;
+use processors::*;
 
 mod device_events;
+pub mod processors;
 mod settings;
 pub mod stored;
 pub mod windows_base;
@@ -125,6 +127,9 @@ const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never
 /// The guest waits long for a lock. The answer needs no work.
 const HV_CALL_NOTIFY_LONG_SPIN_WAIT: u16 = 0x0008;
 const HV_STATUS_INVALID_HYPERCALL_CODE: u64 = 2;
+const X2APIC_MSR_ICR: u32 = 0x830;
+/// An event of the type 2 with the number 2.
+const INJECT_NMI: u64 = 1 << 31 | 2 << 8 | 2;
 /// Windows knows fewer calls. A faulty guest could try all numbers.
 const MOST_HYPERCALLS: usize = 32;
 const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
@@ -507,6 +512,7 @@ struct UefiStatus {
     copy_refused: String,
     /// Why CranOS could not store this guest.
     store_error: String,
+    processors: usize,
     /// The guest stands still until another program gives memory back.
     waits_for_memory: bool,
     /// The last stop error of Windows. A restart of the guest keeps it.
@@ -617,6 +623,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     started_from: "",
     copy_refused: String::new(),
     store_error: String::new(),
+    processors: 0,
     waits_for_memory: false,
     stop_error: String::new(),
     start_us: 0,
@@ -897,6 +904,16 @@ pub fn status_json() -> String {
             serde_json::json!(st.hypercalls),
         );
         obj.insert(String::from("unseen_events"), serde_json::json!(st.unseen_events));
+        let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / (cpu::tsc_hz() / 1_000_000).max(1);
+        obj.insert(
+            String::from("processors"),
+            serde_json::json!({
+                "count": st.processors,
+                "lock_waits": LOCK_WAITS.load(Ordering::Relaxed),
+                "lock_wait_us": us(&LOCK_WAIT_TICKS),
+                "longest_lock_wait_us": us(&LONGEST_LOCK_WAIT_TICKS),
+            }),
+        );
         obj.insert(String::from("trace_tail"), serde_json::json!(st.trace_tail));
         obj.insert(String::from("debug_tail"), serde_json::json!(st.debug_tail));
         obj.insert(String::from("serial_tail"), serde_json::json!(st.serial_tail));
@@ -953,44 +970,6 @@ impl Drop for SvmEferGuard {
     }
 }
 
-/// The part of a guest that belongs to its processor. Only the core that runs the processor touches it.
-///
-/// `XSAVEOPT64` and `XSAVE64` need an address on a line of 64 bytes.
-#[repr(C, align(64))]
-struct Processor {
-    /// The last core and the number of the address space there.
-    place: Option<(u32, u32)>,
-    host_xs: XsaveState,
-    guest_xs: XsaveState,
-    regs: GuestRegs,
-    vmcb: u64,
-    lapic: VirtualLapic,
-    /// The interrupts that wait for the processor.
-    irr: [u64; 4],
-    apic_base: u64,
-    mtrrs: ShadowMtrrs,
-    xcr0: u64,
-    tsc_aux: u64,
-    spec_ctrl: u64,
-    hlt: VcpuHltController,
-    /// The moves of guest memory after which this processor forgot its old addresses.
-    flushed_moves: u64,
-}
-
-impl Processor {
-    /// Before a slice. The core can still have addresses from an earlier turn, and they can be old.
-    unsafe fn come_to(&mut self, core: &mut Turn) {
-        let place = Some((core.apic_id, core.asid));
-        if core::mem::take(&mut core.flush) || self.place != place {
-            unsafe {
-                wr_u32(self.vmcb, VMCB_GUEST_ASID, core.asid);
-                wr_u8(self.vmcb, VMCB_TLB_CONTROL, 1);
-            }
-            self.place = place;
-        }
-    }
-}
-
 /// One start of a guest, from the firmware or from the copy until a reset or the end.
 ///
 /// Rust drops the fields in this order. So the memory goes after its users. The copy goes last, because the
@@ -1014,6 +993,11 @@ struct Boot {
     logged_tablet: bool,
     logged_e1000: bool,
     looks_at_start: bool,
+    apics: Apics,
+    /// Each processor stands still at its next step, because CranOS stores the guest.
+    wants_still: bool,
+    /// One bit for each other processor that rests between two instructions. The holder of the lock can read it.
+    still: u32,
     shutdown_reason: String,
     reset_req: Option<WarmResetSource>,
     _frames: SparseVmFramesGuard,
@@ -1075,14 +1059,14 @@ struct Guest<'a> {
     rests_long: bool,
     /// Such a rest ended without a [`wake`]. An interrupt in the next step is then an unseen event.
     overslept: bool,
+    /// The first processor rests until this time. Another one that rests then looks for the devices.
+    rests_until_ns: Option<u64>,
     /// The guest found an event after a rest, but nobody called [`wake`] for it.
     unseen_events: u64,
     frames_presented: u64,
     fb_blits_skipped: u64,
     exits: u64,
-    slice_exits: u32,
-    slice_start_ns: u64,
-    /// The processor stopped at this time, for a rest or for other work of the core.
+    /// The first processor stopped at this time, for a rest or for other work of the core.
     yielded_ns: Option<u64>,
     /// The preparation stands still since this time, because a program starts.
     stood_ns: Option<u64>,
@@ -1564,20 +1548,6 @@ impl NvmeGuestMem for SharedNvmeMem<'_> {
             return false;
         }
         write_guest(self.npt, self.mem, self.vm_id, gpa, src)
-    }
-}
-
-#[inline]
-fn set_irr_bit(irr: &mut [u64; 4], vec: u8) {
-    irr[(vec >> 6) as usize] |= 1u64 << (vec & 63);
-}
-
-#[inline]
-fn deliver_self_ipi(lapic: &VirtualLapic, irr: &mut [u64; 4], action: IcrAction) {
-    if let IcrAction::Fixed { dest, vector } = action
-        && lapic.matches_dest(dest, 0)
-    {
-        set_irr_bit(irr, vector);
     }
 }
 
@@ -2727,7 +2697,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 
     let start_ns = cpu::now_nanos();
     let tsc_hz = cpu::tsc_hz().max(1_000_000_000);
-    let acpi_cfg = GuestAcpiConfig::new(1, ram_layout);
+    // The copy of Windows knows its processors.
+    let processors = copy.as_ref().map_or_else(count_for_firmware, |copy| copy.processors());
+    let processors = Processors::new(processors, pages.vmcb_pa)?;
+    let acpi_cfg = GuestAcpiConfig::new(processors.count() as u8, ram_layout);
     let deadline_ns = if max_ms > 0 {
         Some(start_ns.saturating_add(max_ms.clamp(500, 600_000) * 1_000_000))
     } else {
@@ -2811,12 +2784,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         rests_empty: false,
         rests_long: false,
         overslept: false,
+        rests_until_ns: None,
         unseen_events: 0,
         frames_presented: 0,
         fb_blits_skipped: 0,
         exits: 0,
-        slice_exits: 0,
-        slice_start_ns: start_ns,
         yielded_ns: None,
         stood_ns: None,
         hlt_count_base: 0,
@@ -2836,13 +2808,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         cfg: &cfg,
     };
 
-    let guest = PooledRun {
-        run: UnsafeCell::new(Run { guest, copy, now: None, result: None }),
-        stop: AtomicBool::new(false),
-        ended: AtomicBool::new(false),
-    };
+    let guest = PooledRun::new(Run { guest, copy, now: None, starts: 0, result: None }, processors);
     let in_pool = InPool::new(session_id);
-    match svm_smp::Attached::new(UEFI_SLOT, &[InitialVcpuState::Runnable], &guest) {
+    // The first processor starts the guest and wakes the other ones.
+    let states: Vec<_> =
+        (0..guest.count()).map(|id| if id == 0 { InitialVcpuState::Runnable } else { InitialVcpuState::Halted }).collect();
+    match svm_smp::Attached::new(UEFI_SLOT, &states, &guest) {
         Ok(place) => {
             while !guest.ended.load(Ordering::Acquire) {
                 let _ = svm_smp::reap_drained_workers();
@@ -2863,13 +2834,19 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 asid: 1,
                 flush: true,
             };
-            // SAFETY: no core of the pool has this guest.
-            while !matches!(unsafe { &mut *guest.run.get() }.step(&mut core), Slice::Ended) {
-                cranos_runtime::checkpoint().await;
+            // One core runs all processors in turns. They share the number of the address space.
+            for id in (0..guest.count()).cycle() {
+                core.flush |= guest.count() > 1;
+                if matches!(guest.step(id, &mut core), Slice::Ended) {
+                    break;
+                }
+                if id + 1 == guest.count() {
+                    cranos_runtime::checkpoint().await;
+                }
             }
         }
     }
-    guest.run.into_inner().result.expect("the guest ends with a result")
+    guest.into_result()
 }
 
 /// The pool has the guest. `/vm/uefi/status` shows it.
@@ -2888,140 +2865,64 @@ impl Drop for InPool {
     }
 }
 
-/// The whole life of a guest, from the first start to the end after its last reset.
-struct Run<'a> {
-    guest: Guest<'a>,
-    copy: Option<Arc<stored::StoredGuest>>,
-    now: Option<(Boot, Box<Processor>)>,
-    result: Option<Result<String, String>>,
-}
-
-impl Run<'_> {
-    /// Goes on with the guest. The core of the guest also starts and closes it, because this takes long.
-    /// [`Slice::Ended`] comes with the result.
-    fn step(&mut self, core: &mut Turn) -> Slice {
-        let result = match self.go_on(core) {
-            Ok(Slice::Ended) => {
-                let (boot, processor) = self.now.as_mut().expect("the end follows a start");
-                Ok(self.guest.end(boot, processor))
+impl Guest<'_> {
+    /// The step of the processor `p` up to its entry into the guest. The processor holds the lock of the guest.
+    /// `None`: it can enter.
+    fn before(&mut self, b: &mut Boot, all: &Processors, p: &mut Processor, core: &mut Turn) -> Result<Option<Slice>, String> {
+        let (s, me) = (self, p.id);
+        let cfg = s.cfg;
+        let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
+        let base_int_ctl = s.base_int_ctl;
+        let (fw_start_off, fw_varstore_len) = (s.fw_start_off, s.fw_varstore_len);
+        let (net_binding, win_binding, agent_mode) = (s.net_binding, s.win_binding, cfg.agent_mode);
+        let (overlay_id, ram_bytes, deadline_ns) = (s.overlay_id, s.ram_bytes, s.deadline_ns);
+        match b.apics[me].start {
+            Start::Runs => {}
+            Start::At(page) => {
+                // SAFETY: the processor is outside of the guest.
+                unsafe { p.start_at(page, base_int_ctl) };
+                b.apics[me].start = Start::Runs;
             }
-            Ok(slice) => return slice,
-            Err(why) => Err(why),
-        };
-        self.now = None;
-        self.result = Some(result);
-        Slice::Ended
-    }
-
-    fn go_on(&mut self, core: &mut Turn) -> Result<Slice, String> {
-        if self.now.is_none() {
-            // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
-            self.now = Some(self.guest.start(self.copy.take())?);
-        }
-        let (boot, processor) = self.now.as_mut().expect("the guest has a start");
-        let slice = run_slice(&mut self.guest, boot, processor, core)?;
-        if let (Slice::Ended, Some(source)) = (&slice, boot.reset_req) {
-            self.guest.reset(boot, processor, source);
-            // The next start takes the same amount of memory, so this one gives it back before.
-            self.now = None;
-            self.guest.yielded_ns = Some(cpu::now_nanos());
-            return Ok(Slice::Preempted);
-        }
-        Ok(slice)
-    }
-}
-
-/// A guest for the pool. The pool runs its one processor on one core at a time, so nobody else uses `run`
-/// before `ended`.
-struct PooledRun<'a> {
-    run: UnsafeCell<Run<'a>>,
-    stop: AtomicBool,
-    ended: AtomicBool,
-}
-
-// SAFETY: see the comment of the type.
-unsafe impl Sync for PooledRun<'_> {}
-
-impl PooledGuest for PooledRun<'_> {
-    fn run(&self, _vcpu_id: usize, turn: &mut Turn) -> YieldOutcome {
-        // SAFETY: see the comment of the type.
-        let run = unsafe { &mut *self.run.get() };
-        while !self.stop.load(Ordering::Acquire) {
-            match run.step(turn) {
-                Slice::Preempted if turn.must_leave(u64::MAX) => {
-                    // A preparation has a time limit. The time without a core does not count.
-                    run.guest.stood_ns = Some(cpu::now_nanos());
-                    return YieldOutcome::Preempted;
+            Start::Waits => {
+                if b.wants_still {
+                    b.apics.wake(0);
                 }
-                Slice::Preempted => {}
-                Slice::Rest { until_ns } => {
-                    let rest_ns = until_ns.saturating_sub(cpu::now_nanos()).min(LONGEST_REST_NS);
-                    let ticks = (u128::from(rest_ns) * u128::from(cpu::tsc_hz()) / 1_000_000_000) as u64;
-                    return YieldOutcome::Halted { deadline_tsc: Some(unsafe { _rdtsc() }.saturating_add(ticks)) };
-                }
-                Slice::Ended => {
-                    self.ended.store(true, Ordering::Release);
-                    crate::smp::wake_bsp();
-                    break;
-                }
+                b.still |= 1 << me;
+                return Ok(Some(Slice::Rest { until_ns: u64::MAX }));
             }
         }
-        YieldOutcome::Exited
-    }
-
-    fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-    }
-}
-
-/// Runs the processor until it rests, until other work must have a turn or until the end of this start.
-fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn) -> Result<Slice, String> {
-    let cfg = s.cfg;
-    let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
-    let base_int_ctl = s.base_int_ctl;
-    let (host_xsave, host_ucode_rev) = (s.host_xsave, s.host_ucode_rev);
-    let (flash_gpa, fw_start_off, fw_varstore_len) = (s.flash_gpa, s.fw_start_off, s.fw_varstore_len);
-    let (net_binding, win_binding, agent_mode) = (s.net_binding, s.win_binding, cfg.agent_mode);
-    let (overlay_id, ram_bytes, deadline_ns) = (s.overlay_id, s.ram_bytes, s.deadline_ns);
-    unsafe { p.come_to(core) };
-    s.go_on();
-    loop {
         let exits = s.exits;
-        s.wakes = UEFI_WAKES.load(Ordering::Acquire);
+        if me == 0 {
+            s.wakes = UEFI_WAKES.load(Ordering::Acquire);
+        }
         // Each part has a name of its own, so the code can use several of them at a time.
         let Guest {
             ref mut agent_host,
-            ref mut debug_out,
             ref mut device_places,
             ref mut disk,
             ref mut fb_publish_buf,
             ref fw_bytes,
             ref mut give_way,
             ref mut last_error,
-            ref mut memory_question,
             ref mut net_lease,
             ref mut net_recovery,
             ref mut nvme_trace,
             ref mut preparation,
             ref mut rx_ip_scratch,
-            ref mut serial_out,
-            ref mut trace_log,
-            ref mut warm_resets,
-            ref win_title,
             ref window_sess,
             ..
         } = *s;
-        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref flash_frames, ref fb_frames, ref mut fb_buf, .. } = *b;
+        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref mut apics, ref flash_frames, ref fb_frames, ref mut fb_buf, .. } = *b;
         let exec = &mut **exec;
             if UEFI_STOP_REQ.load(Ordering::Acquire) {
                 b.shutdown_reason = String::from("stopped by user");
-                break;
+                return Ok(Some(Slice::Ended));
             }
             if let Some(reject) = disk.fatal_cow_reject() {
                 let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, disk);
                 b.shutdown_reason = reason;
                 *last_error = diag;
-                break;
+                return Ok(Some(Slice::Ended));
             }
         // A program that starts needs this memory. It has no window yet, so the preparation would stand
         // still below and never see the request.
@@ -3030,25 +2931,25 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
         }
         // A program of the person starts on the same processor, so the preparation stands still.
         if cfg.role == Role::Preparation
-            && s.slice_exits == 0
+            && p.slice_exits == 0
             && crate::core_tls::is_bsp()
             && !crate::win_agent_host::is_waited_for()
             && give_way.waits(cpu::now_nanos(), live_window::is_starting())
         {
             s.stood_ns = Some(cpu::now_nanos());
             p.hlt.on_yield();
-            return Ok(Slice::Preempted);
+            return Ok(Some(Slice::Preempted));
         }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
             && exec.acpi_pm.press_power_button()
             && let Some(deliv) = exec.ioapic.pulse_irq(9)
         {
-            set_irr_bit(&mut p.irr, deliv.vector);
+            apics.from_ioapic(deliv);
         }
         let now_ns = cpu::now_nanos();
         if deadline_ns.is_some_and(|dl| now_ns >= dl) {
             b.shutdown_reason = String::from("timeout");
-            break;
+            return Ok(Some(Slice::Ended));
         }
         if b.looks_at_start && now_ns.saturating_sub(boot_start_ns) >= StartPages::LOOK_NS {
             b.looks_at_start = false;
@@ -3063,7 +2964,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             crate::guest_room::started(s.session_id);
             s.has_memory = true;
         }
-        if cfg.role == Role::Preparation {
+        if cfg.role == Role::Preparation && me == 0 {
             let (reads, writes) = disk.stats();
             // With an early copy the programs do not wait for this one.
             let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
@@ -3080,18 +2981,18 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 }
                 Next::GiveUp => {
                     b.shutdown_reason = String::from("the sign-in of Windows did not end");
-                    break;
+                    return Ok(Some(Slice::Ended));
                 }
                 Next::StandsStill => {
                     b.shutdown_reason = String::from(windows_base::STANDS_STILL);
                     let (last_exit_code, last_rip) = (s.last_exit_code, s.last_rip);
-                    let (device_uses, lapic_irr) = (s.device_uses, p.irr);
+                    let (device_uses, lapic_irr) = (s.device_uses, apics[me].irr);
                     kprintln!(
                         "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}, {device_uses} uses of devices, the last ones at {device_places:x?}, interrupt in work: {:x?}, interrupts that wait: {lapic_irr:x?}",
                         p.hlt.is_halted(),
-                        p.lapic.highest_isr()
+                        apics[me].lapic.highest_isr()
                     );
-                    break;
+                    return Ok(Some(Slice::Ended));
                 }
             }
         }
@@ -3100,7 +3001,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                 && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
             {
-                set_irr_bit(&mut p.irr, deliv.vector);
+                apics.from_ioapic(deliv);
             }
         }
 
@@ -3110,7 +3011,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                 && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
             {
-                set_irr_bit(&mut p.irr, deliv.vector);
+                apics.from_ioapic(deliv);
             }
             let fb_w = u32::from(exec.vbe.xres).clamp(320, 1920);
             let fb_h = u32::from(exec.vbe.yres).clamp(200, 1080);
@@ -3166,7 +3067,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                     && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
                 {
-                    set_irr_bit(&mut p.irr, deliv.vector);
+                    apics.from_ioapic(deliv);
                 }
             }
             if exec.xhci.tablet_active() {
@@ -3180,9 +3081,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     nvme: &mut exec.nvme,
                     xhci: &mut exec.xhci,
                     ioapic: &mut exec.ioapic,
-                    lapic: &p.lapic,
-                    apic_base_msr: p.apic_base,
-                    lapic_irr: &mut p.irr,
+                    apics,
                     nvme_trace,
                     exits,
                 }
@@ -3234,7 +3133,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             if !exec.e1000.link_up() {
                 exec.e1000.set_link_up(true);
             }
-            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut p.irr);
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
             kprintln!(
                 "[uefi] Virtual e1000 network lease recovered (#{} on binding {:?})",
                 net_recovery.recoveries(),
@@ -3247,7 +3146,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
         let e1000_rx_refilled = exec.e1000.take_rx_refilled();
         let poll_host_net = net_lease.is_some()
             && (p.hlt.is_halted()
-                || s.slice_exits == 0
+                || p.slice_exits == 0
                 || e1000_rx_refilled
                 || now_ns.saturating_sub(b.last_net_rx_poll_ns) >= NET_RX_POLL_INTERVAL_NS);
         if poll_host_net {
@@ -3278,40 +3177,64 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 poll_host_net,
                 &mut e1000_mem,
                 &mut exec.ioapic,
-                &mut p.irr,
+                apics,
             );
         }
 
         // An interrupt of the network card that had to wait for its turn.
         if exec.e1000.irq_due_ns().is_some_and(|due_ns| now_ns >= due_ns) {
-            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut p.irr);
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
         }
 
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-        let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
-        if let Some(vec) = p.lapic.poll_timer(now_tsc) {
-            set_irr_bit(&mut p.irr, vec);
+        let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
+        if let Some(vec) = apics[me].lapic.poll_timer(now_tsc) {
+            apics.raise(me, vec);
         }
         for gsi in exec.hpet.poll_irqs(now_ns).into_iter().flatten() {
             if let Some(deliv) = exec.ioapic.pulse_irq(gsi) {
-                set_irr_bit(&mut p.irr, deliv.vector);
+                apics.from_ioapic(deliv);
             }
         }
         let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
         let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
-        let eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
+        let mut eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
+        if me != 0 && b.wants_still && shadow & 1 == 0 && !eventinj_valid {
+            // The first processor stores the guest. When it cannot, this one goes on.
+            b.still |= 1 << me;
+            apics.wake(0);
+            p.hlt.on_yield();
+            return Ok(Some(Slice::Rest { until_ns: u64::MAX }));
+        }
+        let Apic { lapic, irr, nmi, .. } = &mut apics[me];
+        if *nmi && !eventinj_valid && shadow & 1 == 0 {
+            *nmi = false;
+            unsafe { wr_u64(vmcb, VMCB_EVENTINJ, INJECT_NMI) };
+            eventinj_valid = true;
+        }
         let entry = p.hlt.prepare_entry(
-            &mut p.lapic,
-            &mut p.irr,
+            lapic,
+            irr,
             rflags,
             shadow,
             eventinj_valid,
         );
         // A guest without an event on its way is between two instructions, so CranOS can store it now.
         let between = shadow & 1 == 0 && !eventinj_valid && !matches!(entry, VcpuEntryAction::Run { inject_vector: Some(_), .. });
-        if between && UEFI_STORE_REQ.swap(false, Ordering::AcqRel) {
+        if me != 0 && between && entry == VcpuEntryAction::StayHalted {
+            b.still |= 1 << me;
+        }
+        let wants_store = me == 0 && between && UEFI_STORE_REQ.load(Ordering::Acquire);
+        let others_stand = b.still.count_ones() as usize + 1 == apics.count();
+        if wants_store && !others_stand {
+            // This processor goes on until the last one of the other ones wakes it.
+            if !core::mem::replace(&mut b.wants_still, true) {
+                apics.wake_all();
+            }
+        } else if wants_store {
+            UEFI_STORE_REQ.store(false, Ordering::Release);
             let mut flash = alloc::vec![0u8; fw_bytes.len()];
             unsafe { read_flash_slice(flash_frames, fw_start_off, &mut flash) };
             let done = if s.started_from != "firmware" {
@@ -3325,7 +3248,9 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     vm_id,
                     npt,
                     exec,
-                    processor: p,
+                    first: p,
+                    all,
+                    apics,
                     picture: fb_frames,
                     picture_gpa: b.bochs_fb_gpa,
                     varstore: flash,
@@ -3340,20 +3265,32 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             match done {
                 Ok(()) => {
                     b.shutdown_reason = String::from("stored");
-                    break;
+                    return Ok(Some(Slice::Ended));
                 }
                 Err(why) => {
+                    b.wants_still = false;
+                    apics.wake_all();
                     kprintln!("[uefi] cannot store this guest: {why}");
                     UEFI_STATUS.lock().store_error = why.clone();
                     // No later moment helps. The programs that wait get this answer.
                     if cfg.role == Role::Preparation {
                         b.shutdown_reason = format!("CranOS cannot store it: {why}");
-                        break;
+                        return Ok(Some(Slice::Ended));
                     }
                 }
             }
         }
         match entry {
+            VcpuEntryAction::StayHalted if me != 0 => {
+                p.hlt.on_yield();
+                let mut until_ns = s.timer_ns(b, p, now_ns).unwrap_or(u64::MAX);
+                // The first processor does not know the work of the devices since its last look.
+                let work_ns = s.device_work_ns(b, now_ns);
+                if s.rests_until_ns.is_some_and(|known_ns| work_ns < known_ns) {
+                    until_ns = until_ns.min(work_ns);
+                }
+                return Ok(Some(Slice::Rest { until_ns }));
+            }
             VcpuEntryAction::StayHalted => {
                 s.report(b, p, now_ns, false);
                 p.hlt.on_yield();
@@ -3363,13 +3300,16 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 let until_ns = s.next_work_ns(b, p, yield_t0);
                 s.rests_long = until_ns > yield_t0 + LONGEST_REST_NS;
                 s.overslept = false;
-                return Ok(Slice::Rest { until_ns });
+                s.rests_until_ns = Some(until_ns);
+                return Ok(Some(Slice::Rest { until_ns }));
             }
             VcpuEntryAction::Run {
                 inject_vector,
                 arm_vintr,
             } => {
-                s.unseen_events += u64::from(core::mem::take(&mut s.overslept) && (inject_vector.is_some() || arm_vintr.is_some()));
+                if me == 0 {
+                    s.unseen_events += u64::from(core::mem::take(&mut s.overslept) && (inject_vector.is_some() || arm_vintr.is_some()));
+                }
                 if let Some(vec) = inject_vector {
                     unsafe {
                         wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
@@ -3412,22 +3352,48 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
             if exits == 0 {
                 UEFI_STATUS.lock().start_us = cpu::now_nanos().saturating_sub(s.called_ns) / 1000;
             }
-            run_vmrun_with_state(
-                vmcb,
-                core.host_vmcb_pa,
-                &mut p.regs,
-                &mut p.host_xs,
-                &mut p.guest_xs,
-                host_xsave,
-                p.xcr0,
-            );
-            wr_u8(vmcb, VMCB_TLB_CONTROL, 0);
+            b.still &= !(1 << me);
+            // Another processor waits from here to the end of the run, so nothing between them takes the lock.
+            if all.enters(p, core) {
+                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+            }
         }
+        Ok(None)
+    }
+
+    /// What the guest wants after it ran. The processor holds the lock of the guest again. `None`: it goes on
+    /// with [`Self::before`].
+    fn after(&mut self, b: &mut Boot, p: &mut Processor, core: &mut Turn) -> Result<Option<Slice>, String> {
+        let (s, me) = (self, p.id);
+        let cfg = s.cfg;
+        let (vmcb, vm_id) = (p.vmcb, b.vm_id);
+        let base_int_ctl = s.base_int_ctl;
+        let (host_xsave, host_ucode_rev, flash_gpa) = (s.host_xsave, s.host_ucode_rev, s.flash_gpa);
+        let (net_binding, win_binding) = (s.net_binding, s.win_binding);
+        let (overlay_id, deadline_ns) = (s.overlay_id, s.deadline_ns);
+        let Guest {
+            ref mut agent_host,
+            ref mut debug_out,
+            ref mut device_places,
+            ref mut disk,
+            ref mut last_error,
+            ref mut memory_question,
+            ref mut net_lease,
+            ref mut net_recovery,
+            ref mut nvme_trace,
+            ref mut serial_out,
+            ref mut trace_log,
+            ref mut warm_resets,
+            ref win_title,
+            ..
+        } = *s;
+        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref mut apics, ref flash_frames, ref fb_frames, .. } = *b;
+        let exec = &mut **exec;
         b.draws = true;
 
         s.exits = s.exits.saturating_add(1);
         let exits = s.exits;
-        s.slice_exits = s.slice_exits.saturating_add(1);
+        p.slice_exits = p.slice_exits.saturating_add(1);
         let exit_code = unsafe { rd_u64(vmcb, VMCB_EXITCODE) };
         let exit_info1 = unsafe { rd_u64(vmcb, VMCB_EXITINFO1) };
         let exit_info2 = unsafe { rd_u64(vmcb, VMCB_EXITINFO2) };
@@ -3453,7 +3419,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 UEFI_STATUS.lock().waits_for_memory = true;
             }
             p.hlt.on_yield();
-            return Ok(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS });
+            return Ok(Some(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS }));
         }
         if takes_memory && memory_question.take().is_some() {
             kprintln!("[uefi] the guest has memory and goes on");
@@ -3502,7 +3468,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     "guest fault exit={exit_code:#x} RIP={rip:#x} CS.base={cs_base:#x} CR0={cr0:#x} EFER={efer:#x}"
                 );
                 b.shutdown_reason = String::from("guest_fault");
-                break;
+                return Ok(Some(Slice::Ended));
             }
             VMEXIT_CPUID => {
                 let leaf = unsafe { rd_u64(vmcb, SAVE_RAX) } as u32;
@@ -3515,48 +3481,30 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     clock_page(crate::local_time::guest_ns())
                 } else {
                     let res = __cpuid_count(leaf, sub);
-                    let (mut a, mut b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
+                    let (a, b, mut c, mut d) = (res.eax, res.ebx, res.ecx, res.edx);
                     match leaf {
                         0x0000_0001 => {
                             let g_cr4 = unsafe { rd_u64(vmcb, SAVE_CR4) };
-                            // Single-vCPU UP topology: APIC ID=0, HTT=0, OSXSAVE synced to guest CR4,
+                            // OSXSAVE synced to guest CR4,
                             // mask MONITOR/MWAIT (3), VMX (5), PDCM (15), PCID (17).
-                            b &= 0x0000_FFFF;
                             c = (c | (1 << 31) | (1 << 21))
                                 & !((1 << 3) | (1 << 5) | (1 << 15) | (1 << 17) | (1 << 27));
                             if (g_cr4 & (1 << 18)) != 0 {
                                 c |= 1 << 27;
                             }
-                            d = (d | (1 << 9) | (1 << 12) | (1 << 16)) & !(1 << 28);
-                        }
-                        0x0000_0004 | 0x8000_001D => {
-                            // Clear NumSharingCache [25:14] and MaxCoresPerPkg [31:26] to 0 (1 logical CPU).
-                            a &= 0x0000_3FFF;
-                        }
-                        0x0000_000B | 0x0000_001F => {
-                            b = if sub == 0 { 1 } else { 0 };
-                            d = 0;
+                            d |= (1 << 9) | (1 << 12) | (1 << 16);
                         }
                         0x8000_0001 => {
-                            // Clear CmpLegacy (bit 1), SVM (bit 2), and TopologyExtensions (bit 22)
+                            // Clear SVM (bit 2) and TopologyExtensions (bit 22)
                             // so Windows does not hit BugCheck 0x3E (MULTIPROCESSOR_CONFIGURATION_NOT_SUPPORTED).
-                            c &= !((1 << 1) | (1 << 2) | (1 << 22));
+                            c &= !((1 << 2) | (1 << 22));
                         }
                         0x8000_0007 => {
                             d |= 1 << 8;
                         }
-                        0x8000_0008 => {
-                            c = 0;
-                        }
-                        0x8000_001E => {
-                            a = 0;
-                            b = 0;
-                            c = 0;
-                            d = 0;
-                        }
                         _ => {}
                     }
-                    (a, b, c, d)
+                    topology(leaf, sub, me, apics.count(), [a, b, c, d]).into()
                 };
                 unsafe {
                     wr_u64(vmcb, SAVE_RAX, u64::from(eax));
@@ -3581,6 +3529,8 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     None if s.hypercalls.len() < MOST_HYPERCALLS => s.hypercalls.push((call, 1)),
                     None => {}
                 }
+                // Another processor can hold the wanted lock and wait for a core. It gets this one.
+                p.gives_way = call == HV_CALL_NOTIFY_LONG_SPIN_WAIT && apics.count() > 1;
                 // CranOS offers the guest no other call. An answer "done" without the work would lose a flush
                 // or an interrupt for another processor.
                 let hv_status = if call == HV_CALL_NOTIFY_LONG_SPIN_WAIT { 0 } else { HV_STATUS_INVALID_HYPERCALL_CODE };
@@ -3623,22 +3573,22 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             p.tsc_aux = val & 0xFFFF_FFFF;
                         }
                         0x1B => {
-                            p.apic_base = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
-                            p.lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
+                            apics[me].base = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
+                            apics[me].lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
                         }
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                             if msr == 0x80B
-                                && let Some(vec) = p.lapic.highest_isr()
+                                && let Some(vec) = apics[me].lapic.highest_isr()
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
-                                set_irr_bit(&mut p.irr, deliv.vector);
+                                apics.from_ioapic(deliv);
                                 push_nvme_trace(
                                     nvme_trace,
                                     format!("e={exits} eoi_retrigger(x2) vec={:#x}", deliv.vector),
                                 );
                             }
-                            if let Some(act) = p.lapic.x2apic_write_msr(msr, val, now_tsc) {
-                                deliver_self_ipi(&p.lapic, &mut p.irr, act);
+                            if let Some(act) = apics[me].lapic.x2apic_write_msr(msr, val, now_tsc) {
+                                apics.send(act);
                             }
                             if msr == 0x808 {
                                 unsafe {
@@ -3648,28 +3598,31 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             }
                         }
                         HV_X64_MSR_EOI => {
-                            if let Some(vec) = p.lapic.highest_isr()
+                            if let Some(vec) = apics[me].lapic.highest_isr()
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
-                                set_irr_bit(&mut p.irr, deliv.vector);
+                                apics.from_ioapic(deliv);
                                 push_nvme_trace(
                                     nvme_trace,
                                     format!("e={exits} eoi_retrigger(hv) vec={:#x}", deliv.vector),
                                 );
                             }
-                            let _ = p.lapic.write32(0xB0, 0, now_tsc);
+                            let _ = apics[me].lapic.write32(0xB0, 0, now_tsc);
                         }
                         HV_X64_MSR_TPR => {
-                            let _ = p.lapic.write32(0x80, val as u32, now_tsc);
+                            let _ = apics[me].lapic.write32(0x80, val as u32, now_tsc);
                             unsafe {
                                 let cur = rd_u32(vmcb, VMCB_INT_CTL);
                                 wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
                             }
                         }
                         HV_X64_MSR_ICR => {
-                            let _ = p.lapic.write32(0x310, (val >> 32) as u32, now_tsc);
-                            let act = p.lapic.write32(0x300, val as u32, now_tsc);
-                            deliver_self_ipi(&p.lapic, &mut p.irr, act);
+                            let lapic = &mut apics[me].lapic;
+                            let act = lapic.x2apic_write_msr(X2APIC_MSR_ICR, val, now_tsc).unwrap_or_else(|| {
+                                let _ = lapic.write32(0x310, (val >> 32) as u32, now_tsc);
+                                lapic.write32(0x300, val as u32, now_tsc)
+                            });
+                            apics.send(act);
                         }
                         HV_X64_MSR_HYPERCALL => {
                             let _ = exec.hyperv.write_msr(msr, val);
@@ -3682,7 +3635,11 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             }
                         }
                         HV_X64_MSR_VP_ASSIST_PAGE => {
-                            let _ = exec.hyperv.write_msr(msr, val);
+                            // Each processor has a page of its own.
+                            match me {
+                                0 => _ = exec.hyperv.write_msr(msr, val),
+                                _ => p.assist_page = val,
+                            }
                             if (val & 1) != 0 {
                                 write_guest(npt, guest_mem, vm_id, val & !0xFFF, &[0u8; 4096]);
                             }
@@ -3703,7 +3660,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             // A new start of Windows brings no program back. The next click gets a new container.
                             if cfg.role == Role::Programs {
                                 b.shutdown_reason = String::from("stop_error");
-                                break;
+                                return Ok(Some(Slice::Ended));
                             }
                         }
                         0x0048 => p.spec_ctrl = val & 0x7,
@@ -3730,25 +3687,25 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     let val = match msr {
                         0x0010 => now_tsc.wrapping_add(unsafe { rd_u64(vmcb, VMCB_TSC_OFFSET) }),
                         0xC000_0103 => p.tsc_aux,
-                        0x1B => p.apic_base,
+                        0x1B => apics[me].base,
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                             if msr == 0x808 {
                                 let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                                let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
+                                let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
                             }
-                            p.lapic
-                                .x2apic_read_msr(msr, now_tsc, &p.irr)
+                            apics[me].lapic
+                                .x2apic_read_msr(msr, now_tsc, &apics[me].irr)
                                 .unwrap_or(0)
                         }
                         HV_X64_MSR_EOI => 0,
                         HV_X64_MSR_TPR => {
                             let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                            let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
-                            u64::from(p.lapic.read32(0x80, now_tsc, &p.irr))
+                            let _ = apics[me].lapic.write32(0x80, v_tpr << 4, now_tsc);
+                            u64::from(apics[me].lapic.read32(0x80, now_tsc, &apics[me].irr))
                         }
                         HV_X64_MSR_ICR => {
-                            let lo = u64::from(p.lapic.read32(0x300, now_tsc, &p.irr));
-                            let hi = u64::from(p.lapic.read32(0x310, now_tsc, &p.irr));
+                            let lo = u64::from(apics[me].lapic.read32(0x300, now_tsc, &apics[me].irr));
+                            let hi = u64::from(apics[me].lapic.read32(0x310, now_tsc, &apics[me].irr));
                             lo | (hi << 32)
                         }
                         0x0048 => p.spec_ctrl,
@@ -3757,9 +3714,10 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                         0x008B => host_ucode_rev,
                         0xC001_0114 => 0x0000_0010,
                         0x01A0 => 0x0000_0001,
+                        HV_X64_MSR_VP_ASSIST_PAGE if me != 0 => p.assist_page,
                         _ => match exec
                             .hyperv
-                            .read_msr(msr, 0, now_msr)
+                            .read_msr(msr, me as u32, now_msr)
                             .or_else(|| p.mtrrs.read(msr))
                         {
                             Some(v) => v,
@@ -3831,7 +3789,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                     &mut exec.pci,
                                     &mut exec.e1000,
                                     &mut exec.ioapic,
-                                    &mut p.irr,
+                                    apics,
                                 );
                                 v
                             } else {
@@ -3918,7 +3876,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                     &mut exec.pci,
                                     &mut exec.e1000,
                                     &mut exec.ioapic,
-                                    &mut p.irr,
+                                    apics,
                                 );
                             } else {
                                 if uefi_io_write(
@@ -3959,7 +3917,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         io_now,
                                         &mut e1000_mem,
                                         &mut exec.ioapic,
-                                        &mut p.irr,
+                                        apics,
                                     );
                                 } else {
                                     NvmeIrqCtx {
@@ -3967,9 +3925,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &p.lapic,
-                                        apic_base_msr: p.apic_base,
-                                        lapic_irr: &mut p.irr,
+                                        apics,
                                         nvme_trace,
                                         exits,
                                     }
@@ -4014,7 +3970,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             &mut exec.pci,
                             &mut exec.e1000,
                             &mut exec.ioapic,
-                            &mut p.irr,
+                            apics,
                         );
                         v
                     } else {
@@ -4080,7 +4036,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             &mut exec.pci,
                             &mut exec.e1000,
                             &mut exec.ioapic,
-                            &mut p.irr,
+                            apics,
                         );
                         false
                     } else {
@@ -4120,7 +4076,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                 io_now,
                                 &mut e1000_mem,
                                 &mut exec.ioapic,
-                                &mut p.irr,
+                                apics,
                             );
                         } else {
                             NvmeIrqCtx {
@@ -4128,9 +4084,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                 nvme: &mut exec.nvme,
                                 xhci: &mut exec.xhci,
                                 ioapic: &mut exec.ioapic,
-                                lapic: &p.lapic,
-                                apic_base_msr: p.apic_base,
-                                lapic_irr: &mut p.irr,
+                                apics,
                                 nvme_trace,
                                 exits,
                             }
@@ -4152,7 +4106,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     match warm_resets.decide(source, stop_req, fatal_cow.is_some(), timed_out) {
                         WarmResetOutcome::StopRequested => {
                             b.shutdown_reason = String::from("stopped by user");
-                            break;
+                            return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::FatalCow => {
                             if let Some(reject) = fatal_cow {
@@ -4163,15 +4117,15 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             } else {
                                 b.shutdown_reason = String::from("cow_overlay_full");
                             }
-                            break;
+                            return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::TimedOut => {
                             b.shutdown_reason = String::from("timeout");
-                            break;
+                            return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::ResetInPlace { .. } => {
                             b.reset_req = Some(source);
-                            break;
+                            return Ok(Some(Slice::Ended));
                         }
                         WarmResetOutcome::LimitReached { limit, source } => {
                             *last_error = format!(
@@ -4182,18 +4136,18 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                 *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
                             }
                             b.shutdown_reason = String::from("warm_reset_limit");
-                            break;
+                            return Ok(Some(Slice::Ended));
                         }
                     }
                 }
                 if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                     && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
                 {
-                    set_irr_bit(&mut p.irr, deliv.vector);
+                    apics.from_ioapic(deliv);
                 }
                 if exec.acpi_pm.shutdown_requested {
                     b.shutdown_reason = String::from("ACPI S5 shutdown");
-                    break;
+                    return Ok(Some(Slice::Ended));
                 }
             }
             VMEXIT_NPF => {
@@ -4206,12 +4160,13 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 } else if (exit_info1 & 1) == 0 {
                     npt.fault_demand_ram_with(gpa, frame)
                 } else {
-                    Ok(false)
+                    // Another processor can have made the page private since the fault.
+                    Ok(npt.is_private_ram(gpa))
                 };
                 if let Err(why) = &handled {
                     *last_error = format!("no memory for the guest at {gpa:#x}: {why}");
                     b.shutdown_reason = String::from("guest_memory");
-                    break;
+                    return Ok(Some(Slice::Ended));
                 }
                 if handled == Ok(true) {
                     unsafe {
@@ -4224,7 +4179,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                         "NPF exec fault at RIP={rip:#x} CS.base={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
                     );
                     b.shutdown_reason = String::from("npf_exec_fault");
-                    break;
+                    return Ok(Some(Slice::Ended));
                 } else {
                     device_places[s.device_uses % device_places.len()] = gpa;
                     s.device_uses += 1;
@@ -4256,7 +4211,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             "NPF insn fetch failed at RIP={rip:#x} CS={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
                         );
                         b.shutdown_reason = String::from("npf_fetch_error");
-                        break;
+                        return Ok(Some(Slice::Ended));
                     };
 
                     let mut rax = unsafe { rd_u64(vmcb, SAVE_RAX) };
@@ -4332,7 +4287,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut p.irr,
+                                        apics,
                                     );
                                     Some((hi << 32) | lo)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
@@ -4365,9 +4320,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &p.lapic,
-                                        apic_base_msr: p.apic_base,
-                                        lapic_irr: &mut p.irr,
+                                        apics,
                                         nvme_trace,
                                         exits,
                                     }
@@ -4388,9 +4341,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &p.lapic,
-                                        apic_base_msr: p.apic_base,
-                                        lapic_irr: &mut p.irr,
+                                        apics,
                                         nvme_trace,
                                         exits,
                                     }
@@ -4434,7 +4385,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut p.irr,
+                                        apics,
                                     );
                                     Some(0)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
@@ -4462,7 +4413,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                             mmio_now,
                                             &mut e1000_mem,
                                             &mut exec.ioapic,
-                                            &mut p.irr,
+                                            apics,
                                         );
                                     } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
@@ -4470,9 +4421,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
                                             ioapic: &mut exec.ioapic,
-                                            lapic: &p.lapic,
-                                            apic_base_msr: p.apic_base,
-                                            lapic_irr: &mut p.irr,
+                                            apics,
                                             nvme_trace,
                                             exits,
                                         };
@@ -4525,7 +4474,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut p.irr,
+                                        apics,
                                     );
                                     v
                                 } else if bochs_mmio_bar != 0
@@ -4558,9 +4507,9 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                     let off = (addr - LAPIC_BASE) as u32;
                                     if off == 0x80 {
                                         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                                        let _ = p.lapic.write32(0x80, v_tpr << 4, mmio_tsc);
+                                        let _ = apics[me].lapic.write32(0x80, v_tpr << 4, mmio_tsc);
                                     }
-                                    p.lapic.read32(off, mmio_tsc, &p.irr)
+                                    apics[me].lapic.read32(off, mmio_tsc, &apics[me].irr)
                                 } else if (0x000A_0000..0x000C_0000).contains(&addr) {
                                     0
                                 } else {
@@ -4598,7 +4547,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                             mmio_now,
                                             &mut e1000_mem,
                                             &mut exec.ioapic,
-                                            &mut p.irr,
+                                            apics,
                                         );
                                     } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
@@ -4606,9 +4555,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
                                             ioapic: &mut exec.ioapic,
-                                            lapic: &p.lapic,
-                                            apic_base_msr: p.apic_base,
-                                            lapic_irr: &mut p.irr,
+                                            apics,
                                             nvme_trace,
                                             exits,
                                         };
@@ -4639,9 +4586,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &p.lapic,
-                                        apic_base_msr: p.apic_base,
-                                        lapic_irr: &mut p.irr,
+                                        apics,
                                         nvme_trace,
                                         exits,
                                     }
@@ -4662,9 +4607,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &p.lapic,
-                                        apic_base_msr: p.apic_base,
-                                        lapic_irr: &mut p.irr,
+                                        apics,
                                         nvme_trace,
                                         exits,
                                     }
@@ -4728,7 +4671,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut p.irr,
+                                        apics,
                                     );
                                     Some(0)
                                 } else if bochs_mmio_bar != 0
@@ -4748,7 +4691,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                     if let Some(deliv) =
                                         exec.ioapic.write32(addr - IOAPIC_MMIO_BASE, val)
                                     {
-                                        set_irr_bit(&mut p.irr, deliv.vector);
+                                        apics.from_ioapic(deliv);
                                     }
                                     Some(0)
                                 } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
@@ -4760,17 +4703,17 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                                 } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
                                     let off = (addr - LAPIC_BASE) as u32;
                                     if off == 0xB0
-                                        && let Some(vec) = p.lapic.highest_isr()
+                                        && let Some(vec) = apics[me].lapic.highest_isr()
                                         && let Some(deliv) = exec.ioapic.eoi(vec)
                                     {
-                                        set_irr_bit(&mut p.irr, deliv.vector);
+                                        apics.from_ioapic(deliv);
                                         push_nvme_trace(
                                             nvme_trace,
                                             format!("e={exits} eoi_retrigger(mmio) vec={:#x}", deliv.vector),
                                         );
                                     }
-                                    let act = p.lapic.write32(off, val, mmio_tsc);
-                                    deliver_self_ipi(&p.lapic, &mut p.irr, act);
+                                    let act = apics[me].lapic.write32(off, val, mmio_tsc);
+                                    apics.send(act);
                                     if off == 0x80 {
                                         unsafe {
                                             let cur = rd_u32(vmcb, VMCB_INT_CTL);
@@ -4831,7 +4774,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                             code[0], code[1], code[2], code[3]
                         );
                         b.shutdown_reason = String::from("unsupported_mmio_insn");
-                        break;
+                        return Ok(Some(Slice::Ended));
                     }
                 }
             }
@@ -4840,7 +4783,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     "unexpected SVM exit {other:#x} info1={exit_info1:#x} info2={exit_info2:#x} RIP={rip:#x}"
                 );
                 b.shutdown_reason = format!("vmexit_{other:#x}");
-                break;
+                return Ok(Some(Slice::Ended));
             }
         }
 
@@ -4893,30 +4836,33 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
         // Cooperative yield every 4 ms OR 2,048 exits so CranOS UI, networking, audio, and CranVR
         // stay responsive even under tight guest spin/MMIO loops.
         let post_ns = cpu::now_nanos();
-        let ran_ns = post_ns.saturating_sub(s.slice_start_ns);
-        if s.slice_exits >= SLICE_MAX_EXITS || ran_ns >= SLICE_BUDGET_NS || core.must_leave(ran_ns) {
+        let ran_ns = post_ns.saturating_sub(p.slice_start_ns);
+        if p.slice_exits >= SLICE_MAX_EXITS || ran_ns >= SLICE_BUDGET_NS || core.must_leave(ran_ns) || p.gives_way {
+            p.gives_way = false;
+            if me != 0 {
+                p.hlt.on_yield();
+                return Ok(Some(Slice::Preempted));
+            }
             s.report(b, p, post_ns, false);
-            if s.slice_exits > 0 {
+            if p.slice_exits > 0 {
                 crate::power::note_guest_activity(false);
             }
             p.hlt.on_yield();
             s.yielded_ns = Some(cpu::now_nanos());
-            return Ok(Slice::Preempted);
+            return Ok(Some(Slice::Preempted));
         }
+        Ok(None)
     }
-    Ok(Slice::Ended)
-}
 
-impl Guest<'_> {
     /// Builds the computer of the guest. With a copy the guest goes on where the copy stopped. Without one its
-    /// processor stands at the reset vector.
-    fn start(&mut self, copy: Option<Arc<stored::StoredGuest>>) -> Result<(Boot, Box<Processor>), String> {
+    /// first processor stands at the reset vector, and the other ones wait for a message.
+    fn start(&mut self, copy: Option<Arc<stored::StoredGuest>>, all: &Processors) -> Result<Boot, String> {
         // Fresh sparse VM ID per boot generation. An error below frees the frames last, because the guard is
         // the first one here.
         let vm_id = mem::next_sparse_vm_id();
         let frames_guard = SparseVmFramesGuard(vm_id);
         let pages = self.pages;
-        let (vmcb, host_vmcb, hsave) = (pages.vmcb_pa, pages.host_vmcb_pa, pages.hsave_pa);
+        let (host_vmcb, hsave) = (pages.host_vmcb_pa, pages.hsave_pa);
         let (cfg, flash_gpa, fw_start_off, started_from) =
             (self.cfg, self.flash_gpa, self.fw_start_off, self.started_from);
 
@@ -5013,25 +4959,9 @@ impl Guest<'_> {
         let mut fw_cfg_init = FwCfg::new(&self.acpi_cfg);
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
         fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
-        let mut p = Box::new(Processor {
-            place: None,
-            host_xs: XsaveState::reset_default(),
-            guest_xs: XsaveState::reset_default(),
-            regs: GuestRegs {
-                rdx: 0x0000_0600,
-                ..Default::default()
-            },
-            vmcb,
-            lapic: VirtualLapic::for_pc_firmware(0, self.tsc_hz),
-            irr: [0; 4],
-            apic_base: LAPIC_BASE | APIC_BASE_EN | (1 << 8),
-            mtrrs: ShadowMtrrs::new(),
-            xcr0: 1,
-            tsc_aux: 0,
-            spec_ctrl: 0,
-            hlt: VcpuHltController::new(),
-            flushed_moves: 0,
-        });
+        // SAFETY: this processor holds the lock of the guest, and no processor is inside of it.
+        unsafe { all.power_on() };
+        let mut apics = Apics::new(all.count(), self.tsc_hz);
         let mut exec = Box::new(UefiExecBox {
             pci: VirtualPciBus::new(),
             vbe: BochsVbe::new(),
@@ -5043,7 +4973,7 @@ impl Guest<'_> {
             ioapic: VirtualIoapic::new(0),
             hpet: VirtualHpet::new(boot_start_ns),
             acpi_pm: AcpiPm::new(boot_start_ns),
-            cmos: VirtualCmos::new(self.ram_layout, 1),
+            cmos: VirtualCmos::new(self.ram_layout, all.count() as u8),
             hyperv: HyperVState::new(boot_start_ns, self.tsc_hz),
             legacy: LegacyPcState::new(),
             uart: Uart16550::default(),
@@ -5053,14 +4983,9 @@ impl Guest<'_> {
             exec.pci.remove_network_card();
         }
         if let Some(copy) = &copy {
-            copy.load_devices(&mut exec, &mut p, start)?;
+            copy.load_devices(&mut exec, start)?;
         }
         UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
-        if !((&p.host_xs as *const XsaveState) as usize).is_multiple_of(64)
-            || !((&p.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
-        {
-            return Err(String::from("internal error: XSAVE state buffer not 64-byte aligned"));
-        }
         if self.warm_resets.count() == 0 {
             {
                 let mut st = UEFI_STATUS.lock();
@@ -5079,6 +5004,7 @@ impl Guest<'_> {
                     net_lease_recoveries: self.net_recovery.recoveries(),
                     cow_cap_pages: self.disk.cow_cap_pages(),
                     started_from,
+                    processors: all.count(),
                     copy_refused: self.copy_refused.clone(),
                     ..UefiStatus::default()
                 };
@@ -5127,7 +5053,6 @@ impl Guest<'_> {
         // 5. Initialize IOPM (intercept all ports), MSRPM (intercept everything except fast syscall/FS/GS),
         //    and VMCB at x86 16-bit hardware reset vector (`VMCB_CLEAN=0`, `VMCB_TLB_CONTROL=1`).
         unsafe {
-            core::ptr::write_bytes(vmcb as *mut u8, 0, 4096);
             core::ptr::write_bytes(host_vmcb as *mut u8, 0, 4096);
             core::ptr::write_bytes(hsave as *mut u8, 0, 4096);
             core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 3 * 4096);
@@ -5137,54 +5062,48 @@ impl Guest<'_> {
             let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
             cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
 
-            // Control Area (match svm.rs: intercept #DF, ASID=1, 1-byte TLB_CONTROL, VMCB_CLEAN=0).
-            wr_u32(vmcb, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
-            wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-            wr_u32(
-                vmcb,
-                VMCB_INTERCEPT_MISC2,
-                (1 << 0) | (1 << 1) | if self.host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
-            );
-            wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
-            wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
-            wr_u64(vmcb, VMCB_TSC_OFFSET, 0u64.wrapping_sub(_rdtsc()));
-            wr_u32(vmcb, VMCB_GUEST_ASID, 1);
-            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
-            wr_u32(vmcb, VMCB_INT_CTL, self.base_int_ctl);
-            wr_u64(vmcb, VMCB_NP_ENABLE, 1);
-            wr_u64(vmcb, VMCB_N_CR3, npt.root_pa());
-
-            // x86 16-bit Hardware Reset Vector -> OVMF SEC at 0xFFFF_FFF0
-            write_seg(vmcb, SAVE_CS, 0xF000, 0x009B, 0xFFFF, 0xFFFF_0000);
-            write_seg(vmcb, SAVE_DS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_ES, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_FS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_GS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_SS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_LDTR, 0x0000, 0x0082, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_TR, 0x0000, 0x008B, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_GDTR, 0, 0, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_IDTR, 0, 0, 0xFFFF, 0);
-            wr_u8(vmcb, SAVE_CPL, 0);
-            wr_u64(vmcb, SAVE_EFER, EFER_SVME);
-            wr_u64(vmcb, SAVE_CR0, 0x0000_0010); // ET=1 (cached WB for fast SEC/PEI)
-            wr_u64(vmcb, SAVE_CR3, 0);
-            wr_u64(vmcb, SAVE_CR4, 0);
-            wr_u64(vmcb, SAVE_DR6, 0xFFFF_0FF0);
-            wr_u64(vmcb, SAVE_DR7, 0x0400);
-            wr_u64(vmcb, SAVE_RFLAGS, 0x2);
-            wr_u64(vmcb, SAVE_RIP, 0xFFF0);
-            wr_u64(vmcb, SAVE_RSP, 0);
-            wr_u64(vmcb, SAVE_RAX, 0);
-            wr_u64(vmcb, SAVE_G_PAT, 0x0007_0406_0007_0406);
         }
-
-        if let Some(copy) = &copy {
-            unsafe { copy.load_processor(&mut p, start) };
+        // All processors have the same clock.
+        let tsc_offset = 0u64.wrapping_sub(unsafe { _rdtsc() });
+        for id in 0..all.count() {
+            // SAFETY: see above.
+            let p = unsafe { all.at(id) };
+            let vmcb = p.vmcb;
+            unsafe {
+                core::ptr::write_bytes(vmcb as *mut u8, 0, 4096);
+                // Control Area (match svm.rs: intercept #DF, ASID=1, 1-byte TLB_CONTROL, VMCB_CLEAN=0).
+                wr_u32(vmcb, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
+                wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+                wr_u32(
+                    vmcb,
+                    VMCB_INTERCEPT_MISC2,
+                    (1 << 0) | (1 << 1) | if self.host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+                );
+                wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
+                wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
+                wr_u64(vmcb, VMCB_TSC_OFFSET, tsc_offset);
+                wr_u32(vmcb, VMCB_GUEST_ASID, 1);
+                wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+                wr_u32(vmcb, VMCB_INT_CTL, self.base_int_ctl);
+                wr_u64(vmcb, VMCB_NP_ENABLE, 1);
+                wr_u64(vmcb, VMCB_N_CR3, npt.root_pa());
+                // x86 16-bit Hardware Reset Vector -> OVMF SEC at 0xFFFF_FFF0
+                p.stand_at(0xF000, 0xFFFF_0000, 0xFFF0);
+                wr_u64(vmcb, SAVE_G_PAT, 0x0007_0406_0007_0406);
+            }
+            if let Some(copy) = &copy {
+                unsafe { copy.load_processor(p, &mut apics[id], start)? };
+                if apics[id].start != Start::Waits {
+                    apics.wake(id);
+                }
+            }
         }
-        let boot = Boot {
+        Ok(Boot {
             exec,
-            npt,
+            npt: all.guard(npt),
+            apics,
+            wants_still: false,
+            still: (1 << all.count()) - 2,
             guest_mem,
             flash_frames,
             fb_frames,
@@ -5204,13 +5123,17 @@ impl Guest<'_> {
             reset_req: None,
             _frames: frames_guard,
             copy,
-        };
-        Ok((boot, p))
+        })
     }
 
     /// The processor goes on after a rest or after other work of the core.
-    fn go_on(&mut self) {
+    fn go_on(&mut self, p: &mut Processor) {
         let now_ns = cpu::now_nanos();
+        (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
+        if p.id != 0 {
+            return;
+        }
+        self.rests_until_ns = None;
         if let Some(since) = self.yielded_ns.take() {
             let gap_ns = now_ns.saturating_sub(since);
             self.yield_count = self.yield_count.saturating_add(1);
@@ -5226,8 +5149,6 @@ impl Guest<'_> {
             self.unseen_events += u64::from(empty && has_event);
             self.overslept = long && !has_event;
         }
-        self.slice_start_ns = now_ns;
-        self.slice_exits = 0;
     }
 
     fn has_event(&self) -> bool {
@@ -5237,10 +5158,18 @@ impl Guest<'_> {
 
     /// The time at which a halted guest or one of its devices has work without a [`wake`].
     fn next_work_ns(&self, b: &Boot, p: &Processor, now_ns: u64) -> u64 {
-        let timer = p.lapic.next_timer_deadline().map(|tsc| {
+        self.timer_ns(b, p, now_ns).unwrap_or(u64::MAX).min(self.device_work_ns(b, now_ns))
+    }
+
+    /// The timer of one processor.
+    fn timer_ns(&self, b: &Boot, p: &Processor, now_ns: u64) -> Option<u64> {
+        b.apics[p.id].lapic.next_timer_deadline().map(|tsc| {
             let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
             now_ns.saturating_add((ticks * 1_000_000_000 / u128::from(self.tsc_hz)) as u64)
-        });
+        })
+    }
+
+    fn device_work_ns(&self, b: &Boot, now_ns: u64) -> u64 {
         let waits = b.exec.eth_bridge.has_local_rx() || self.agent_host.has_pending_work() || !self.rests_empty;
         let shows_screen = self.window_sess.is_some()
             && (b.exec.vbe.enable & 1) != 0
@@ -5250,7 +5179,6 @@ impl Guest<'_> {
             None => self.may_leave.then(|| self.net_recovery.next_retry_ns()),
         };
         let times = [
-            timer,
             b.exec.hpet.next_irq_ns(),
             b.exec.e1000.irq_due_ns(),
             network,

@@ -22,6 +22,7 @@ use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::page_copies::PageSet;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
+use cranos_runtime::vlapic::VlapicState;
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
 use cranos_runtime::win_snapshot::{
     BinReader, BinWriter, TemplateOrigin, WIN_GUEST_LAYOUT_VERSION, WIN_VMCB_SAVE_BYTES, WinChunkDesc,
@@ -41,6 +42,8 @@ static LEAVING: SpinMutex<Weak<StoredGuest>> = SpinMutex::new(Weak::new());
 
 pub(super) struct StoredGuest {
     manifest: WinSnapshotManifest,
+    /// The processors after the first one, which lies in `manifest`.
+    others: Vec<StoredProcessor>,
     ram: Vec<(usize, u64)>,
     picture: Vec<(usize, u64)>,
     disks: Vec<Arc<FrozenCowLayer>>,
@@ -65,12 +68,25 @@ impl Drop for StoredGuest {
     }
 }
 
+/// One processor after the first one. A processor that waits for its start message has no registers of worth.
+struct StoredProcessor {
+    registers: WinVcpuState,
+    lapic: VlapicState,
+    mtrrs: Vec<u8>,
+    start: Start,
+    nmi: bool,
+    assist_page: u64,
+}
+
 /// The parts of a stopped guest that its loop owns.
 pub(super) struct Stopped<'a> {
     pub vm_id: SparseVmId,
     pub npt: &'a NptTable,
     pub exec: &'a UefiExecBox,
-    pub processor: &'a Processor,
+    pub first: &'a Processor,
+    /// The other ones stand still between two instructions.
+    pub all: &'a Processors,
+    pub apics: &'a Apics,
     pub picture: &'a [u64; BOCHS_FB_FRAMES],
     pub picture_gpa: u64,
     pub varstore: Vec<u8>,
@@ -183,17 +199,16 @@ pub(super) fn keep(
     source: WinSourceFingerprint,
     quiet: bool,
 ) -> Result<(), String> {
-    let Stopped { exec, processor, now, .. } = guest;
-    let vmcb = processor.vmcb;
+    let Stopped { exec, first, apics, now, .. } = guest;
+    let vmcb = first.vmcb;
     let kernel_devices = {
         let mut blob = BinWriter::new();
         exec.legacy.save(&mut blob);
-        processor.mtrrs.save(&mut blob);
+        first.mtrrs.save(&mut blob);
         let (ier, lcr, mcr, scr) = exec.uart.snapshot_state();
         blob.put_raw(&[ier, lcr, mcr, scr]);
         blob.into_vec()
     };
-    let regs = &processor.regs;
     let mapped = guest.npt.mapped_chunks();
     let ram: Vec<_> = mapped.iter().map(|&(index, _, hpa)| (index, hpa)).collect();
     let picture: Vec<_> = guest.picture.iter().copied().enumerate().collect();
@@ -210,33 +225,8 @@ pub(super) fn keep(
             guest_elapsed_ns: exec.hyperv.elapsed_ns(now.ns),
             tsc_hz: unsafe { crate::guest_clock::guest_hz(vmcb) },
         },
-        vcpu: WinVcpuState {
-            rax: unsafe { rd_u64(vmcb, SAVE_RAX) },
-            rbx: regs.rbx,
-            rcx: regs.rcx,
-            rdx: regs.rdx,
-            rsi: regs.rsi,
-            rdi: regs.rdi,
-            rbp: regs.rbp,
-            rsp: unsafe { rd_u64(vmcb, SAVE_RSP) },
-            r8: regs.r8,
-            r9: regs.r9,
-            r10: regs.r10,
-            r11: regs.r11,
-            r12: regs.r12,
-            r13: regs.r13,
-            r14: regs.r14,
-            r15: regs.r15,
-            vmcb_save: unsafe { save_area(vmcb) }.to_vec(),
-            xcr0: processor.xcr0,
-            xsave: processor.guest_xs.as_bytes().to_vec(),
-            tsc_aux: processor.tsc_aux,
-            spec_ctrl: processor.spec_ctrl,
-            apic_base_msr: processor.apic_base,
-            lapic_irr: processor.irr,
-            halted: processor.hlt.is_halted(),
-        },
-        lapic: processor.lapic.snapshot_state(now.tsc),
+        vcpu: unsafe { registers(first, &apics[0]) },
+        lapic: apics[0].lapic.snapshot_state(now.tsc),
         bochs_fb_gpa: guest.picture_gpa,
         fw_varstore: guest.varstore,
         pci_blob: exec.pci.encode_snapshot(),
@@ -263,8 +253,23 @@ pub(super) fn keep(
     if !mem::keep_guest_frames(guest.vm_id, &frames) {
         return Err(String::from("a part of the memory belongs to somebody else"));
     }
+    let others = (1..apics.count()).map(|id| {
+        // SAFETY: see `Stopped::all`. The caller holds the lock of the guest.
+        let (p, apic) = (unsafe { &*guest.all.at(id) }, &apics[id]);
+        let mut mtrrs = BinWriter::new();
+        p.mtrrs.save(&mut mtrrs);
+        StoredProcessor {
+            registers: unsafe { registers(p, apic) },
+            lapic: apic.lapic.snapshot_state(now.tsc),
+            mtrrs: mtrrs.into_vec(),
+            start: apic.start,
+            nmi: apic.nmi,
+            assist_page: p.assist_page,
+        }
+    });
     let copy = Arc::new(StoredGuest {
         manifest,
+        others: others.collect(),
         ram,
         picture,
         disks: disk.take_changes(),
@@ -283,7 +288,42 @@ pub(super) fn keep(
     Ok(())
 }
 
+/// The registers of a processor between two instructions.
+unsafe fn registers(p: &Processor, apic: &Apic) -> WinVcpuState {
+    let (vmcb, regs) = (p.vmcb, &p.regs);
+    WinVcpuState {
+        rax: unsafe { rd_u64(vmcb, SAVE_RAX) },
+        rbx: regs.rbx,
+        rcx: regs.rcx,
+        rdx: regs.rdx,
+        rsi: regs.rsi,
+        rdi: regs.rdi,
+        rbp: regs.rbp,
+        rsp: unsafe { rd_u64(vmcb, SAVE_RSP) },
+        r8: regs.r8,
+        r9: regs.r9,
+        r10: regs.r10,
+        r11: regs.r11,
+        r12: regs.r12,
+        r13: regs.r13,
+        r14: regs.r14,
+        r15: regs.r15,
+        vmcb_save: unsafe { save_area(vmcb) }.to_vec(),
+        xcr0: p.xcr0,
+        xsave: p.guest_xs.as_bytes().to_vec(),
+        tsc_aux: p.tsc_aux,
+        spec_ctrl: p.spec_ctrl,
+        apic_base_msr: apic.base,
+        lapic_irr: apic.irr,
+        halted: p.hlt.is_halted(),
+    }
+}
+
 impl StoredGuest {
+    pub(super) fn processors(&self) -> usize {
+        1 + self.others.len()
+    }
+
     /// The changed blocks of the stored guest, for each disk. A container writes above them.
     pub(super) fn disks(&self) -> &[Arc<FrozenCowLayer>] {
         &self.disks
@@ -338,17 +378,14 @@ impl StoredGuest {
     pub(super) fn load_devices(
         &self,
         exec: &mut UefiExecBox,
-        processor: &mut Processor,
         now: Moment,
     ) -> Result<(), String> {
-        self.try_load_devices(exec, processor, now)
-            .map_err(|why| format!("the stored guest is damaged: {why}"))
+        self.try_load_devices(exec, now).map_err(damaged)
     }
 
     fn try_load_devices(
         &self,
         exec: &mut UefiExecBox,
-        processor: &mut Processor,
         now: Moment,
     ) -> Result<(), &'static str> {
         let copy = &self.manifest;
@@ -358,7 +395,6 @@ impl StoredGuest {
         exec.xhci = VirtualXhci::decode_snapshot(&copy.xhci_blob)?;
         exec.eth_bridge = GuestEthBridge::decode_snapshot(&copy.eth_bridge_blob)?;
         exec.ioapic = VirtualIoapic::decode_snapshot(&copy.ioapic_blob)?;
-        processor.lapic.restore_state(&copy.lapic, now.tsc);
         exec.hpet = VirtualHpet::decode_snapshot(&copy.hpet_blob, now.ns)?;
         exec.acpi_pm = AcpiPm::decode_snapshot(&copy.acpi_pm_blob, now.ns)?;
         exec.cmos = VirtualCmos::decode_snapshot(&copy.cmos_blob)?;
@@ -368,7 +404,8 @@ impl StoredGuest {
         let mut blob = BinReader::new(&copy.legacy_misc_blob);
         exec.legacy.load(&mut blob)?;
         exec.legacy.ps2 = Ps2Controller::decode_snapshot(&copy.ps2_blob)?;
-        processor.mtrrs.load(&mut blob)?;
+        // `load_processor` reads this part again.
+        ShadowMtrrs::new().load(&mut blob)?;
         let [ier, lcr, mcr, scr] = blob.take_array()?;
         exec.uart.restore_state(ier, lcr, mcr, scr);
         blob.finish()?;
@@ -385,10 +422,29 @@ impl StoredGuest {
     ///
     /// # Safety
     /// The control block of `processor` is the one of a guest that has not run yet. Its control fields are set.
-    pub(super) unsafe fn load_processor(&self, processor: &mut Processor, now: Moment) {
+    pub(super) unsafe fn load_processor(
+        &self,
+        processor: &mut Processor,
+        apic: &mut Apic,
+        now: Moment,
+    ) -> Result<(), String> {
         let vmcb = processor.vmcb;
-        let cpu = &self.manifest.vcpu;
         let clock = &self.manifest.clock;
+        let (cpu, lapic) = match processor.id {
+            0 => {
+                let mut blob = BinReader::new(&self.manifest.legacy_misc_blob);
+                LegacyPcState::new().load(&mut blob).and_then(|()| processor.mtrrs.load(&mut blob)).map_err(damaged)?;
+                (&self.manifest.vcpu, &self.manifest.lapic)
+            }
+            id => {
+                let other = &self.others[id - 1];
+                processor.mtrrs.load(&mut BinReader::new(&other.mtrrs)).map_err(damaged)?;
+                processor.assist_page = other.assist_page;
+                (apic.start, apic.nmi) = (other.start, other.nmi);
+                (&other.registers, &other.lapic)
+            }
+        };
+        apic.lapic.restore_state(lapic, now.tsc);
         processor.regs = GuestRegs {
             rbx: cpu.rbx,
             rcx: cpu.rcx,
@@ -409,23 +465,26 @@ impl StoredGuest {
         unsafe {
             save_area(vmcb).copy_from_slice(&cpu.vmcb_save);
             // The loop takes the task priority from the control block before each entry.
-            let priority = (self.manifest.lapic.tpr >> 4) & 0xF;
+            let priority = (lapic.tpr >> 4) & 0xF;
             wr_u32(vmcb, VMCB_INT_CTL, (rd_u32(vmcb, VMCB_INT_CTL) & !0xFF) | priority);
+            // One moment and one clock for all processors.
             crate::guest_clock::resume(vmcb, clock.guest_tsc, clock.tsc_hz, now.tsc);
         }
         processor.xcr0 = cpu.xcr0;
         processor.tsc_aux = cpu.tsc_aux;
         processor.spec_ctrl = cpu.spec_ctrl;
-        processor.apic_base = cpu.apic_base_msr;
-        processor.irr = cpu.lapic_irr;
+        apic.base = cpu.apic_base_msr;
+        apic.irr = cpu.lapic_irr;
         if cpu.halted {
             processor.hlt.on_vmexit_hlt();
         }
+        Ok(())
     }
 
     fn describe(&self) -> String {
         format!(
-            "{} MiB of {} MiB RAM, {} MiB changed on the disk {}",
+            "{} processors, {} MiB of {} MiB RAM, {} MiB changed on the disk {}",
+            self.processors(),
             self.ram.len() * 2,
             self.manifest.source.mem_mib,
             self.changed_pages() / 256,
@@ -446,6 +505,10 @@ impl StoredGuest {
         }
         sha256_bytes(&sums)
     }
+}
+
+fn damaged(why: &'static str) -> String {
+    format!("the stored guest is damaged: {why}")
 }
 
 /// The part of a control block that holds the registers of the guest.

@@ -2419,6 +2419,7 @@ fn kernel_main(
     // configured boot, an external app or diagnostics need other devices
     // before the first desktop pass. Apply a requested air gap immediately.
     let model_cfg = fat32::read_file("/esp/EFI/cranos/MODEL.CFG", 1025).ok();
+    svm_uefi::processors::read_setting();
     let scan_models_at_boot = diagnostics || model_cfg.is_some();
     let mut startup = startup::Startup::new(scan_models_at_boot);
     if diagnostics

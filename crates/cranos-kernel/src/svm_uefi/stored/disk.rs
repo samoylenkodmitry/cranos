@@ -89,7 +89,8 @@ pub(in crate::svm_uefi) fn waits_for_key() -> bool {
 
 /// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
-    let Some(copy) = current().filter(|copy| copy.quiet) else { return };
+    // The record of the disk knows one processor.
+    let Some(copy) = current().filter(|copy| copy.quiet && copy.processors() == 1) else { return };
     if !may_save() || copy.saved.swap(true, Ordering::Relaxed) {
         return;
     }
@@ -223,6 +224,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
     let picture = ram.split_off(manifest.ram_chunks.len());
     Ok(StoredGuest {
         manifest,
+        others: Vec::new(),
         ram,
         picture,
         disks,

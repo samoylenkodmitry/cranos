@@ -104,18 +104,24 @@ def exercise(cranos: Cranos, image: str, works: bool) -> None:
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--efi", type=Path)
+    args.add_argument("--probe-efi", type=Path, help="the built guest, without it the test builds the guest")
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--only-control", action="store_true")
+    args.add_argument("--only", choices=IMAGES, action="append", help="do only this kind of guest")
+    args.add_argument("--cpus", type=int, default=8)
     args = args.parse_args()
     assert args.efi or args.only_control, "--efi names the CranOS under test"
     with tempfile.TemporaryDirectory(prefix="cranos-two-") as folder:
         tmp = Path(folder)
-        guest = tmp / "probe.efi"
-        subprocess.run(["rustc", "+nightly", "--edition", "2024", "--target", "x86_64-unknown-uefi",
-                        "-C", "opt-level=s", "-C", "panic=abort",
-                        str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
+        guest = args.probe_efi or tmp / "probe.efi"
+        if not args.probe_efi:
+            subprocess.run(["rustc", "+nightly", "--edition", "2024", "--target", "x86_64-unknown-uefi",
+                            "-C", "opt-level=s", "-C", "panic=abort",
+                            str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         images = {}
         for name, first in IMAGES.items():
+            if name not in (args.only or IMAGES):
+                continue
             images[name] = tmp / f"{name}.img"
             build_image(str(guest), str(images[name]), None)
             with open(images[name], "r+b") as file:
@@ -126,11 +132,12 @@ def main() -> None:
         if args.only_control:
             return
         esp, data = tmp / "esp.img", tmp / "data.img"
-        build_image(str(args.efi), str(esp), None)
+        (tmp / "windows.cfg").write_text("processors=2\n")
+        build_image(str(args.efi), str(esp), None, extra_esp_files=[("WINDOWS.CFG", str(tmp / "windows.cfg"))])
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
             f"cranos_root/cranos/{name}.img": image for name, image in images.items()})
         for name in images:
-            probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=8,
+            probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=args.cpus,
                   exercise=lambda port: exercise(Cranos(port), f"/cranos/{name}.img", name == "works"))
     print("PASS a stored UEFI guest with two processors")
 

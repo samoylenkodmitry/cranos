@@ -10,12 +10,13 @@
 //! - Event-driven 6-byte HID absolute report (`buttons`, `x: 0..=32767`, `y: 0..=32767`, `wheel`)
 //!   that latches the pointer route across idle gaps between EP1 IN buffers.
 
-use alloc::collections::VecDeque;
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 
 use crate::virtual_nvme::NvmeGuestMem;
-use crate::win_snapshot::bin::{BinReader, BinWriter};
 use crate::win_platform::map_guest_to_hid_abs;
+use crate::win_snapshot::bin::{BinReader, BinWriter};
 
 /// Default 64-bit MMIO BAR0 base for `00:04.0` Virtual xHCI (inside `PCI0._CRS` 32-bit window,
 /// disjoint from Bochs MMIO `0xC100_0000`, NVMe `0xC101_0000`, and ECAM `0xE000_0000`).
@@ -182,7 +183,8 @@ const TABLET_HID_REPORT_DESC: [u8; 74] = [
 const TABLET_HID_DESC: [u8; 9] = [
     9,    // bLength
     0x21, // bDescriptorType (HID)
-    0x11, 0x01, // bcdHID 1.11
+    0x11,
+    0x01, // bcdHID 1.11
     0x00, // bCountryCode
     0x01, // bNumDescriptors
     0x22, // bDescriptorType (Report)
@@ -194,7 +196,8 @@ const TABLET_CONFIG_DESC: [u8; 34] = [
     // Configuration Descriptor (9 bytes)
     9,    // bLength
     0x02, // bDescriptorType (Configuration)
-    34, 0x00, // wTotalLength
+    34,
+    0x00, // wTotalLength
     1,    // bNumInterfaces
     1,    // bConfigurationValue
     0,    // iConfiguration
@@ -225,19 +228,46 @@ const TABLET_CONFIG_DESC: [u8; 34] = [
     0x05, // bDescriptorType (Endpoint)
     0x81, // bEndpointAddress (EP1 IN)
     0x03, // bmAttributes (Interrupt)
-    8, 0x00, // wMaxPacketSize (8 bytes)
+    8,
+    0x00, // wMaxPacketSize (8 bytes)
     4,    // bInterval (4 ms)
 ];
 
-fn encode_usb_string_desc(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 + s.len() * 2);
-    out.push(0);
-    out.push(0x03);
-    for ch in s.encode_utf16() {
-        out.extend_from_slice(&ch.to_le_bytes());
+struct ControlInData {
+    buf: [u8; 80],
+    len: usize,
+}
+
+impl ControlInData {
+    fn from_slice(src: &[u8]) -> Self {
+        let mut buf = [0u8; 80];
+        let len = src.len().min(buf.len());
+        buf[..len].copy_from_slice(&src[..len]);
+        Self { buf, len }
     }
-    out[0] = out.len() as u8;
-    out
+
+    fn from_usb_string(s: &str) -> Self {
+        let mut buf = [0u8; 80];
+        buf[1] = 0x03;
+        let mut pos = 2;
+        for ch in s.encode_utf16() {
+            if pos + 2 > buf.len() {
+                break;
+            }
+            buf[pos..pos + 2].copy_from_slice(&ch.to_le_bytes());
+            pos += 2;
+        }
+        buf[0] = pos as u8;
+        Self { buf, len: pos }
+    }
+
+    fn truncate(&mut self, max_len: usize) {
+        self.len = self.len.min(max_len);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -277,6 +307,104 @@ impl Trb {
 struct ErstSegment {
     base: u64,
     size: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ErstTable {
+    entries: [ErstSegment; MAX_ERST_SEGMENTS],
+    len: usize,
+}
+
+impl Default for ErstTable {
+    fn default() -> Self {
+        Self {
+            entries: [ErstSegment::default(); MAX_ERST_SEGMENTS],
+            len: 0,
+        }
+    }
+}
+
+impl ErstTable {
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, idx: usize) -> Option<&ErstSegment> {
+        (idx < self.len).then(|| &self.entries[idx])
+    }
+
+    fn as_slice(&self) -> &[ErstSegment] {
+        &self.entries[..self.len]
+    }
+
+    fn push(&mut self, seg: ErstSegment) {
+        if self.len < MAX_ERST_SEGMENTS {
+            self.entries[self.len] = seg;
+            self.len += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ButtonEdgeRing {
+    entries: [(u8, u16, u16); MAX_PENDING_TABLET_BUTTONS],
+    head: usize,
+    len: usize,
+}
+
+impl Default for ButtonEdgeRing {
+    fn default() -> Self {
+        Self {
+            entries: [(0, 0, 0); MAX_PENDING_TABLET_BUTTONS],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl ButtonEdgeRing {
+    fn clear(&mut self) {
+        self.head = 0;
+        self.len = 0;
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn back(&self) -> Option<(u8, u16, u16)> {
+        (self.len > 0)
+            .then(|| self.entries[(self.head + self.len - 1) % MAX_PENDING_TABLET_BUTTONS])
+    }
+
+    fn push_or_overwrite_back(&mut self, edge: (u8, u16, u16)) {
+        if self.len >= MAX_PENDING_TABLET_BUTTONS {
+            let back_idx = (self.head + self.len - 1) % MAX_PENDING_TABLET_BUTTONS;
+            self.entries[back_idx] = edge;
+        } else {
+            let tail = (self.head + self.len) % MAX_PENDING_TABLET_BUTTONS;
+            self.entries[tail] = edge;
+            self.len += 1;
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<(u8, u16, u16)> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.entries[self.head];
+        self.head = (self.head + 1) % MAX_PENDING_TABLET_BUTTONS;
+        self.len -= 1;
+        Some(item)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -347,7 +475,7 @@ pub struct VirtualXhci {
     erstsz: u32,
     erstba: u64,
     erdp: u64,
-    erst: Vec<ErstSegment>,
+    erst: ErstTable,
     er_seg: usize,
     er_idx: u32,
     er_pcs: bool,
@@ -359,7 +487,7 @@ pub struct VirtualXhci {
     wire_y: u16,
     buttons: u8,
     wire_buttons: u8,
-    pending_buttons: VecDeque<(u8, u16, u16)>,
+    pending_buttons: ButtonEdgeRing,
     pending_wheel: i32,
     motion_dirty: bool,
     position_sent: bool,
@@ -389,7 +517,7 @@ impl VirtualXhci {
             erstsz: 0,
             erstba: 0,
             erdp: 0,
-            erst: Vec::new(),
+            erst: ErstTable::default(),
             er_seg: 0,
             er_idx: 0,
             er_pcs: true,
@@ -400,7 +528,7 @@ impl VirtualXhci {
             wire_y: 16384,
             buttons: 0,
             wire_buttons: 0,
-            pending_buttons: VecDeque::new(),
+            pending_buttons: ButtonEdgeRing::default(),
             pending_wheel: 0,
             motion_dirty: false,
             position_sent: false,
@@ -528,13 +656,7 @@ impl VirtualXhci {
         }
         self.buttons = next;
         let edge = (next, self.abs_x, self.abs_y);
-        if self.pending_buttons.len() >= MAX_PENDING_TABLET_BUTTONS {
-            if let Some(last) = self.pending_buttons.back_mut() {
-                *last = edge;
-            }
-        } else {
-            self.pending_buttons.push_back(edge);
-        }
+        self.pending_buttons.push_or_overwrite_back(edge);
     }
 
     /// Records an X11 vertical wheel event (`4`=scroll up -> `+count`, `5`=scroll down -> `-count`).
@@ -566,21 +688,9 @@ impl VirtualXhci {
         }
         self.buttons = 0;
         let edge = (0u8, self.abs_x, self.abs_y);
-        let last_nonzero = self
-            .pending_buttons
-            .back()
-            .copied()
-            .is_some_and(|(b, _, _)| b != 0);
-        if last_nonzero {
-            if self.pending_buttons.len() >= MAX_PENDING_TABLET_BUTTONS {
-                if let Some(last) = self.pending_buttons.back_mut() {
-                    *last = edge;
-                }
-            } else {
-                self.pending_buttons.push_back(edge);
-            }
-        } else if self.pending_buttons.is_empty() && self.wire_buttons != 0 {
-            self.pending_buttons.push_back(edge);
+        let last_nonzero = self.pending_buttons.back().is_some_and(|(b, _, _)| b != 0);
+        if last_nonzero || (self.pending_buttons.is_empty() && self.wire_buttons != 0) {
+            self.pending_buttons.push_or_overwrite_back(edge);
         }
     }
 
@@ -603,7 +713,14 @@ impl VirtualXhci {
         self.pending_wheel -= i32::from(wheel);
         let xb = rx.to_le_bytes();
         let yb = ry.to_le_bytes();
-        [self.wire_buttons & 0x07, xb[0], xb[1], yb[0], yb[1], wheel as u8]
+        [
+            self.wire_buttons & 0x07,
+            xb[0],
+            xb[1],
+            yb[0],
+            yb[1],
+            wheel as u8,
+        ]
     }
 
     fn current_hid_report(&self) -> [u8; 6] {
@@ -614,7 +731,7 @@ impl VirtualXhci {
 
     /// Delivers any queued HID absolute pointer reports into waiting EP1 IN `NORMAL` TRBs.
     pub fn flush_pending_reports<M: NvmeGuestMem>(&mut self, mem: &mut M) {
-        if !self.tablet_active() || !self.slot1.ep1_in_running {
+        if !self.tablet_active() || !self.slot1.ep1_in_running || !self.has_pending_report() {
             return;
         }
         self.drain_ep1_in(mem);
@@ -781,8 +898,8 @@ impl VirtualXhci {
                     );
                 } else if !running {
                     self.crcr_lo_pending = val;
-                    self.cmd_ring.ptr = (self.cmd_ring.ptr & 0xFFFF_FFFF_0000_0000)
-                        | u64::from(val & !0x3F);
+                    self.cmd_ring.ptr =
+                        (self.cmd_ring.ptr & 0xFFFF_FFFF_0000_0000) | u64::from(val & !0x3F);
                     self.cmd_ring.ccs = (val & 1) != 0;
                 }
             }
@@ -826,9 +943,8 @@ impl VirtualXhci {
                 let cleared_ehb = (val & (1 << 3)) != 0;
                 let prev_ehb = self.erdp & (1 << 3);
                 let next_ehb = if cleared_ehb { 0 } else { prev_ehb };
-                self.erdp = (self.erdp & 0xFFFF_FFFF_0000_0000)
-                    | u64::from(val & !(1 << 3))
-                    | next_ehb;
+                self.erdp =
+                    (self.erdp & 0xFFFF_FFFF_0000_0000) | u64::from(val & !(1 << 3)) | next_ehb;
                 if cleared_ehb && (self.erdp >> 32) == 0 {
                     self.rearm_if_events_pending();
                 }
@@ -924,10 +1040,9 @@ impl VirtualXhci {
     }
 
     fn post_event<M: NvmeGuestMem>(&mut self, mut trb: Trb, mem: &mut M) {
-        if self.erst.is_empty() {
+        let Some(&seg) = self.erst.get(self.er_seg) else {
             return;
-        }
-        let seg = self.erst[self.er_seg];
+        };
         if seg.size == 0 {
             return;
         }
@@ -1029,14 +1144,12 @@ impl VirtualXhci {
         } else if db_slot == 1 && self.slot1.enabled {
             match target {
                 1 => self.process_ep0(mem),
-                3 => {
-                    if self.slot1.ep1_in_configured {
-                        if !self.slot1.ep1_in_running {
-                            self.slot1.ep1_in_running = true;
-                            self.set_output_ep_state(1, 3, 1, None, mem);
-                        }
-                        self.drain_ep1_in(mem);
+                3 if self.slot1.ep1_in_configured => {
+                    if !self.slot1.ep1_in_running {
+                        self.slot1.ep1_in_running = true;
+                        self.set_output_ep_state(1, 3, 1, None, mem);
                     }
+                    self.drain_ep1_in(mem);
                 }
                 _ => {}
             }
@@ -1270,7 +1383,8 @@ impl VirtualXhci {
         let input_ctx = trb.param & !0xF;
         let mut icc = [0u8; 32];
         let mut in_slot = [0u8; 32];
-        if !mem.read_gpa(input_ctx, &mut icc) || !mem.read_gpa(input_ctx.wrapping_add(32), &mut in_slot)
+        if !mem.read_gpa(input_ctx, &mut icc)
+            || !mem.read_gpa(input_ctx.wrapping_add(32), &mut in_slot)
         {
             self.post_cmd_completion(cmd_gpa, CC_CONTEXT_STATE_ERROR, 1, mem);
             return;
@@ -1395,14 +1509,19 @@ impl VirtualXhci {
                     let trb_len = trb.status & 0x1FFFF;
                     if dir_in {
                         if let Some(payload) = self.handle_control_in(setup) {
-                            let take = payload.len().min(trb_len as usize);
+                            let bytes = payload.as_slice();
+                            let take = bytes.len().min(trb_len as usize);
                             if take > 0 && (trb.control & TRB_IDT) == 0 {
-                                let _ = mem.write_gpa(trb.param, &payload[..take]);
+                                let _ = mem.write_gpa(trb.param, &bytes[..take]);
                             }
                             let residual = trb_len.saturating_sub(take as u32);
                             last_transferred = take as u32;
                             last_short = residual != 0;
-                            let cc = if last_short { CC_SHORT_PACKET } else { CC_SUCCESS };
+                            let cc = if last_short {
+                                CC_SHORT_PACKET
+                            } else {
+                                CC_SUCCESS
+                            };
                             if (trb.control & TRB_IOC) != 0
                                 || (last_short && (trb.control & TRB_ISP) != 0)
                             {
@@ -1442,28 +1561,30 @@ impl VirtualXhci {
                         self.post_transfer_event(gpa, CC_SUCCESS, 0, 1, 1, mem);
                     }
                 }
-                TRB_EVENT_DATA => {
-                    if !stalled && (trb.control & TRB_IOC) != 0 {
-                        let cc = if last_short { CC_SHORT_PACKET } else { CC_SUCCESS };
-                        self.post_event(
-                            Trb {
-                                param: trb.param,
-                                status: (cc << 24) | (last_transferred & 0x00FF_FFFF),
-                                control: (1u32 << 24)
-                                    | (1u32 << 16)
-                                    | (1u32 << 2) // Event Data (ED=1)
-                                    | (TRB_TRANSFER_EVENT << 10),
-                            },
-                            mem,
-                        );
-                    }
+                TRB_EVENT_DATA if !stalled && (trb.control & TRB_IOC) != 0 => {
+                    let cc = if last_short {
+                        CC_SHORT_PACKET
+                    } else {
+                        CC_SUCCESS
+                    };
+                    self.post_event(
+                        Trb {
+                            param: trb.param,
+                            status: (cc << 24) | (last_transferred & 0x00FF_FFFF),
+                            control: (1u32 << 24)
+                                | (1u32 << 16)
+                                | (1u32 << 2) // Event Data (ED=1)
+                                | (TRB_TRANSFER_EVENT << 10),
+                        },
+                        mem,
+                    );
                 }
                 _ => {}
             }
         }
     }
 
-    fn handle_control_in(&self, setup: [u8; 8]) -> Option<Vec<u8>> {
+    fn handle_control_in(&self, setup: [u8; 8]) -> Option<ControlInData> {
         let bm_req = setup[0];
         let b_req = setup[1];
         let w_val = u16::from_le_bytes([setup[2], setup[3]]);
@@ -1472,34 +1593,34 @@ impl VirtualXhci {
 
         let mut data = match (bm_req, b_req) {
             // Standard GET_STATUS (Device / Interface / Endpoint)
-            (0x80 | 0x81 | 0x82, 0x00) => alloc::vec![0x00, 0x00],
+            (0x80..=0x82, 0x00) => ControlInData::from_slice(&[0x00, 0x00]),
             // Standard GET_DESCRIPTOR (Device or Interface/HID)
             (0x80 | 0x81, 0x06) => {
                 let desc_type = (w_val >> 8) as u8;
                 let desc_idx = (w_val & 0xFF) as u8;
                 match desc_type {
-                    0x01 => TABLET_DEVICE_DESC.to_vec(),
-                    0x02 => TABLET_CONFIG_DESC.to_vec(),
+                    0x01 => ControlInData::from_slice(&TABLET_DEVICE_DESC),
+                    0x02 => ControlInData::from_slice(&TABLET_CONFIG_DESC),
                     0x03 => match desc_idx {
-                        0 => alloc::vec![4, 0x03, 0x09, 0x04], // English (US)
-                        1 => encode_usb_string_desc("CranOS"),
-                        2 => encode_usb_string_desc("CranOS USB HID Tablet"),
-                        3 => encode_usb_string_desc("0001"),
+                        0 => ControlInData::from_slice(&[4, 0x03, 0x09, 0x04]), // English (US)
+                        1 => ControlInData::from_usb_string("CranOS"),
+                        2 => ControlInData::from_usb_string("CranOS USB HID Tablet"),
+                        3 => ControlInData::from_usb_string("0001"),
                         _ => return None,
                     },
-                    0x21 => TABLET_HID_DESC.to_vec(),
-                    0x22 => TABLET_HID_REPORT_DESC.to_vec(),
+                    0x21 => ControlInData::from_slice(&TABLET_HID_DESC),
+                    0x22 => ControlInData::from_slice(&TABLET_HID_REPORT_DESC),
                     _ => return None, // STALL BOS (0x0F), Device Qualifier (0x06), etc.
                 }
             }
             // Standard GET_CONFIGURATION
-            (0x80, 0x08) => alloc::vec![self.slot1.usb_config_val],
+            (0x80, 0x08) => ControlInData::from_slice(&[self.slot1.usb_config_val]),
             // Standard GET_INTERFACE
-            (0x81, 0x0A) => alloc::vec![0x00],
+            (0x81, 0x0A) => ControlInData::from_slice(&[0x00]),
             // HID Class GET_REPORT
-            (0xA1, 0x01) => self.current_hid_report().to_vec(),
+            (0xA1, 0x01) => ControlInData::from_slice(&self.current_hid_report()),
             // HID Class GET_PROTOCOL
-            (0xA1, 0x03) => alloc::vec![0x01], // Report Protocol
+            (0xA1, 0x03) => ControlInData::from_slice(&[0x01]), // Report Protocol
             _ => return None,
         };
         data.truncate(w_len);
@@ -1512,13 +1633,13 @@ impl VirtualXhci {
         let w_val = u16::from_le_bytes([setup[2], setup[3]]);
         match (bm_req, b_req) {
             // Standard CLEAR_FEATURE / SET_FEATURE / SET_ADDRESS / SET_CONFIGURATION / SET_INTERFACE
-            (0x00 | 0x01 | 0x02, 0x01 | 0x03 | 0x05 | 0x0B) => true,
+            (0x00..=0x02, 0x01 | 0x03 | 0x05 | 0x0B) => true,
             (0x00, 0x09) => {
                 self.slot1.usb_config_val = (w_val & 0xFF) as u8;
                 true
             }
             // HID Class SET_REPORT / SET_IDLE / SET_PROTOCOL
-            (0x21, 0x09 | 0x0A | 0x0B) => true,
+            (0x21, 0x09..=0x0B) => true,
             _ => false,
         }
     }
@@ -1611,7 +1732,7 @@ impl VirtualXhci {
         w.put_u64(self.erstba);
         w.put_u64(self.erdp);
         w.put_u32(self.erst.len() as u32);
-        for seg in &self.erst {
+        for seg in self.erst.as_slice() {
             w.put_u64(seg.base);
             w.put_u32(seg.size);
         }
@@ -1646,7 +1767,10 @@ impl VirtualXhci {
         let usbsts = r.take_u32()?;
         let dnctrl = r.take_u32()?;
         let crcr_lo_pending = r.take_u32()?;
-        let cmd_ring = TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? };
+        let cmd_ring = TrbRing {
+            ptr: r.take_u64()?,
+            ccs: r.take_bool()?,
+        };
         let dcbaap = r.take_u64()?;
         let config = r.take_u32()?;
         let mut portsc = [0u32; MAX_PORTS as usize];
@@ -1662,9 +1786,12 @@ impl VirtualXhci {
         if erst_len > 64 {
             return Err("invalid xHCI ERST count in snapshot");
         }
-        let mut erst = Vec::with_capacity(erst_len);
+        let mut erst = ErstTable::default();
         for _ in 0..erst_len {
-            erst.push(ErstSegment { base: r.take_u64()?, size: r.take_u32()? });
+            erst.push(ErstSegment {
+                base: r.take_u64()?,
+                size: r.take_u32()?,
+            });
         }
         let er_seg = r.take_u32()? as usize;
         if (erst.is_empty() && er_seg != 0) || (!erst.is_empty() && er_seg >= erst.len()) {
@@ -1676,8 +1803,14 @@ impl VirtualXhci {
             enabled: r.take_bool()?,
             addressed: r.take_bool()?,
             configured: r.take_bool()?,
-            ep0: TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? },
-            ep1_in: TrbRing { ptr: r.take_u64()?, ccs: r.take_bool()? },
+            ep0: TrbRing {
+                ptr: r.take_u64()?,
+                ccs: r.take_bool()?,
+            },
+            ep1_in: TrbRing {
+                ptr: r.take_u64()?,
+                ccs: r.take_bool()?,
+            },
             ep1_in_configured: r.take_bool()?,
             ep1_in_running: r.take_bool()?,
             usb_config_val: r.take_u8()?,
@@ -1716,7 +1849,7 @@ impl VirtualXhci {
             wire_y: abs_y,
             buttons: 0,
             wire_buttons: 0,
-            pending_buttons: VecDeque::new(),
+            pending_buttons: ButtonEdgeRing::default(),
             pending_wheel: 0,
             motion_dirty: false,
             position_sent,

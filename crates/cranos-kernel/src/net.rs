@@ -12,19 +12,30 @@
 //! - Always-on bare-metal HTTP/1.1 + OpenAI-compatible LAN API server on port `8080`
 //!   (`/health`, `/sys`, `/v1/models`, `POST /v1/chat/completions`).
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::http_wire::{
+    ApiNetIrqSummary, InterfaceJsonRow, MAX_ETH_FRAME, MAX_ICMP_PAYLOAD, StackStr, UdpFrameSpec,
+    append_chunked_frame, append_http_response_head, build_icmp_echo_reply_into,
+    build_udp_ipv4_eth_frame_into, check_bearer_auth as wire_check_bearer_auth,
+    extract_json_object_field_ref, format_ipv4_buf, format_mac_buf, parse_http_request_line,
+    query_param_cow, url_decode_cow, write_interface_json, write_ipv4, write_json_escaped,
+    write_mac,
+};
 use cranos_runtime::net_irq::{
     ArmOutcome, E1000_IMS_MASK_RX, E1000_ITR_250US, E1000_REG_ICR, E1000_REG_IMC, E1000_REG_IMS,
     E1000_REG_ITR, E1000_REG_RADV, E1000_REG_RDTR, IrqMode, NicIrqOps, NicIrqState, NicIrqStats,
     RTL8168_INTR_MASK_RX, RTL8168_INTR_MITIGATE_IMMEDIATE, RTL8168_REG_INTR_MASK,
-    RTL8168_REG_INTR_MITIGATE, RTL8168_REG_INTR_STATUS,
+    RTL8168_REG_INTR_MITIGATE, RTL8168_REG_INTR_STATUS, e1000_status_has_rx_irq,
+    rtl8168_status_has_rx_irq,
 };
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::session_end::Goal;
@@ -275,6 +286,24 @@ impl NicIrqOps for NicHwRegView {
                 let desc = unsafe { (self.rx_ring as *const E1000RxDesc).add(self.rx_cur) };
                 let status = unsafe { core::ptr::read_volatile(&(*desc).status) };
                 (status & 0x01) != 0
+            }
+        }
+    }
+
+    fn mask_and_check_rx_irq_cause(&self) -> bool {
+        match self.kind {
+            NicKind::Rtl8168 => {
+                w16(self.mmio, RTL8168_REG_INTR_MASK, 0x0000);
+                let _ = r16(self.mmio, RTL8168_REG_INTR_MASK);
+                let isr = r16(self.mmio, RTL8168_REG_INTR_STATUS);
+                w16(self.mmio, RTL8168_REG_INTR_STATUS, 0xFFFF);
+                rtl8168_status_has_rx_irq(isr) || self.has_pending_rx_descriptor()
+            }
+            NicKind::E1000 => {
+                w32(self.mmio, E1000_REG_IMC, u32::MAX);
+                let _ = r32(self.mmio, E1000_REG_IMS);
+                let icr = r32(self.mmio, E1000_REG_ICR);
+                e1000_status_has_rx_irq(icr) || self.has_pending_rx_descriptor()
             }
         }
     }
@@ -637,7 +666,7 @@ impl NetDevice for NicHw {
 
     fn disarm_rx_irq_on_wake(&mut self, irq_fired: bool) -> bool {
         let view = self.irq_reg_view();
-        self.irq.disarm_on_wake(&view, irq_fired)
+        self.irq.disarm_on_shared_wake(&view, irq_fired)
     }
 
     fn suspend_rx_irq(&mut self) {
@@ -1652,14 +1681,15 @@ pub fn set_watchdog_left_s(secs: u32) {
 }
 
 pub fn format_ip(ip: [u8; 4]) -> String {
-    format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
+    let mut buf = [0u8; 15];
+    let n = format_ipv4_buf(ip, &mut buf);
+    String::from(core::str::from_utf8(&buf[..n]).unwrap_or("0.0.0.0"))
 }
 
 pub fn format_mac(mac: [u8; 6]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
+    let mut buf = [0u8; 17];
+    format_mac_buf(mac, &mut buf);
+    String::from(core::str::from_utf8(&buf).unwrap_or("00:00:00:00:00:00"))
 }
 
 pub fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
@@ -1689,17 +1719,7 @@ pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
 
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => {}
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
+    let _ = write_json_escaped(&mut out, s);
     out
 }
 
@@ -1717,39 +1737,11 @@ pub(crate) fn dev_http_status(code: u16) -> &'static str {
 }
 
 fn url_decode(raw: &str) -> String {
-    let b = raw.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0usize;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(hs) = core::str::from_utf8(&b[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hs, 16)
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        if b[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(b[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    url_decode_cow(raw).into_owned()
 }
 
 fn query_param(path: &str, key: &str) -> Option<String> {
-    let (_, query) = path.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(url_decode(v));
-        }
-    }
-    None
+    query_param_cow(path, key).map(Cow::into_owned)
 }
 
 fn parse_hex_u16(raw: &str) -> Option<u16> {
@@ -1766,42 +1758,7 @@ fn parse_hex_u16(raw: &str) -> Option<u16> {
 }
 
 fn extract_json_object_field(body: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let pos = body.find(&pat)?;
-    let tail = &body[pos + pat.len()..];
-    let colon = tail.find(':')?;
-    let rest = tail[colon + 1..].trim_start();
-    if !rest.starts_with('{') {
-        return None;
-    }
-    let bytes = rest.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(String::from(&rest[..=i]));
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    extract_json_object_field_ref(body, key).map(String::from)
 }
 
 #[inline]
@@ -2025,18 +1982,28 @@ impl NetStack {
         dst_port: u16,
         data: &[u8],
     ) -> bool {
-        let udp_len = 8 + data.len();
-        if udp_len > 1480 {
+        let Some(idx) = self.iface_idx(iface) else {
             return false;
-        }
-        let mut udp = [0u8; 1480];
-        udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-        udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-        udp[8..udp_len].copy_from_slice(data);
-        let csum = l4_checksum(src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len]);
-        udp[6..8].copy_from_slice(&if csum == 0 { 0xFFFF } else { csum }.to_be_bytes());
-        self.send_ipv4_raw_on(iface, dst_mac, src_ip, dst_ip, IP_PROTO_UDP, &udp[..udp_len])
+        };
+        let src_mac = self.ifaces[idx].hw.mac();
+        self.ip_id = self.ip_id.wrapping_add(1);
+        let mut frame = [0u8; MAX_ETH_FRAME];
+        let Some(frame_len) = build_udp_ipv4_eth_frame_into(
+            UdpFrameSpec {
+                src_mac,
+                dst_mac,
+                src_ip,
+                dst_ip,
+                ip_id: self.ip_id,
+                src_port,
+                dst_port,
+            },
+            data,
+            &mut frame,
+        ) else {
+            return false;
+        };
+        self.ifaces[idx].hw.send_frame(&frame[..frame_len])
     }
 
     fn flush_tx_on(&mut self, iface: IfaceId) {
@@ -2224,117 +2191,70 @@ impl NetStack {
         }
     }
 
-    fn interfaces_json(&self) -> String {
-        let rx_irqs_total = crate::idt::net_rx_irq_total();
-        let mut out = String::from("[");
+    fn write_interfaces_json_into(&self, out: &mut String) {
+        out.push('[');
         for (idx, iface) in self.router.interfaces().iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let (driver, tx, rx, irq) = self.iface_by_id(iface.id).map_or(
+            let (driver, tx_packets, rx_packets, irq) = self.iface_by_id(iface.id).map_or(
                 ("none", 0, 0, NicIrqStats::default()),
                 |k| {
                     let (t, r) = k.hw.counters();
                     (k.hw.driver_name(), t, r, k.hw.irq_stats())
                 },
             );
-            let rx_irqs = if irq.mode == IrqMode::Msi {
-                if iface.kind == LinkKind::Wifi {
-                    irq.wakes
-                } else {
-                    rx_irqs_total
-                }
-            } else {
-                0
-            };
             let lease = iface.ipv4;
-            let ip = lease.map_or([0; 4], |l| l.ip);
-            let mask = lease.map_or([0; 4], |l| l.mask);
-            let gw = lease.map_or([0; 4], |l| l.gw);
-            let dns = lease.map_or([0; 4], |l| l.dns);
-            out.push_str(&format!(
-                "{{\"id\":{},\"name\":\"{}\",\"kind\":\"{}\",\"driver\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mask\":\"{}\",\"gw\":\"{}\",\"dns\":\"{}\",\"mac\":\"{}\",\"tx_packets\":{},\"rx_packets\":{},\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{}}}",
-                iface.id.0,
-                json_escape(&iface.name),
-                iface.kind.as_str(),
-                json_escape(driver),
-                iface.link_up,
-                iface.speed_mbps,
-                format_ip(ip),
-                format_ip(mask),
-                format_ip(gw),
-                format_ip(dns),
-                format_mac(iface.mac),
-                tx,
-                rx,
-                irq.mode.as_str(),
-                irq.vector,
-                rx_irqs,
-                irq.arms,
-                irq.wakes,
-            ));
+            let row = InterfaceJsonRow {
+                id: iface.id.0,
+                name: &iface.name,
+                kind: iface.kind.as_str(),
+                driver,
+                link_up: iface.link_up,
+                speed_mbps: iface.speed_mbps,
+                ip: lease.map_or([0; 4], |l| l.ip),
+                mask: lease.map_or([0; 4], |l| l.mask),
+                gw: lease.map_or([0; 4], |l| l.gw),
+                dns: lease.map_or([0; 4], |l| l.dns),
+                mac: iface.mac,
+                tx_packets,
+                rx_packets,
+                irq,
+            };
+            let _ = write_interface_json(out, &row);
         }
         out.push(']');
-        out
     }
 
     fn api_net_json(&self) -> String {
-        let mut mode = IrqMode::None;
-        let mut vector = 0u8;
-        let mut arms = 0u64;
-        let mut wakes = 0u64;
-        let mut races_caught = 0u64;
-        let mut wifi_mode = IrqMode::None;
-        let mut wifi_vector = 0u8;
-        let mut wifi_arms = 0u64;
-        let mut wifi_wakes = 0u64;
-        let mut wifi_races_caught = 0u64;
+        let mut summary = ApiNetIrqSummary::default();
         for ki in &self.ifaces {
-            let st = ki.hw.irq_stats();
-            if st.mode == IrqMode::Msi {
-                mode = IrqMode::Msi;
-                vector = st.vector;
-            }
-            arms = arms.saturating_add(st.arms);
-            wakes = wakes.saturating_add(st.wakes);
-            races_caught = races_caught.saturating_add(st.races_caught);
-            if ki.hw.link_kind() == LinkKind::Wifi {
-                if st.mode == IrqMode::Msi {
-                    wifi_mode = IrqMode::Msi;
-                    wifi_vector = st.vector;
-                }
-                wifi_arms = wifi_arms.saturating_add(st.arms);
-                wifi_wakes = wifi_wakes.saturating_add(st.wakes);
-                wifi_races_caught = wifi_races_caught.saturating_add(st.races_caught);
-            }
+            summary.record_interface(ki.hw.link_kind() == LinkKind::Wifi, ki.hw.irq_stats());
         }
-        let rx_irqs_total = crate::idt::net_rx_irq_total();
-        let rx_irqs = if mode == IrqMode::Msi {
-            rx_irqs_total
-        } else {
-            0
-        };
-        let wifi_rx_irqs = if wifi_mode == IrqMode::Msi {
-            wifi_wakes
-        } else {
-            0
-        };
-        format!(
-            "{{\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"wifi_irq_mode\":\"{}\",\"wifi_irq_vector\":{},\"wifi_rx_irqs\":{},\"wifi_irq_arms\":{},\"wifi_irq_wakes\":{},\"wifi_irq_races_caught\":{},\"interfaces\":{}}}\n",
-            mode.as_str(),
-            vector,
-            rx_irqs,
-            arms,
-            wakes,
-            races_caught,
-            wifi_mode.as_str(),
-            wifi_vector,
-            wifi_rx_irqs,
-            wifi_arms,
-            wifi_wakes,
-            wifi_races_caught,
-            self.interfaces_json(),
-        )
+        let vector_rx_irqs = crate::idt::net_rx_irq_total();
+        if summary.mode == IrqMode::Msi {
+            summary.rx_irqs = summary.wakes.max(vector_rx_irqs);
+        }
+        let mut out = String::with_capacity(280 + self.router.interfaces().len() * 256);
+        let _ = write!(
+            out,
+            "{{\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"wifi_irq_mode\":\"{}\",\"wifi_irq_vector\":{},\"wifi_rx_irqs\":{},\"wifi_irq_arms\":{},\"wifi_irq_wakes\":{},\"wifi_irq_races_caught\":{},\"interfaces\":",
+            summary.mode.as_str(),
+            summary.vector,
+            summary.rx_irqs,
+            summary.arms,
+            summary.wakes,
+            summary.races_caught,
+            summary.wifi_mode.as_str(),
+            summary.wifi_vector,
+            summary.wifi_rx_irqs,
+            summary.wifi_arms,
+            summary.wifi_wakes,
+            summary.wifi_races_caught,
+        );
+        self.write_interfaces_json_into(&mut out);
+        out.push_str("}\n");
+        out
     }
 
     /// The desktop knows the programs, so it writes the answer.
@@ -2368,19 +2288,16 @@ impl NetStack {
         body: &[u8],
     ) {
         let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], status);
-        let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-        let hdr = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\n{}Connection: {}\r\n\r\n",
-            status,
-            content_type,
-            body.len(),
-            extra_hdrs,
-            conn_hdr
-        );
         let c = &mut self.api_conns[conn_idx];
         c.state = ApiConnState::Established;
-        c.tx_buf.reserve(hdr.len() + body.len());
-        c.tx_buf.extend_from_slice(hdr.as_bytes());
+        append_http_response_head(
+            &mut c.tx_buf,
+            status,
+            content_type,
+            extra_hdrs,
+            body.len(),
+            keep_alive,
+        );
         c.tx_buf.extend_from_slice(body);
         c.close_after_tx = !keep_alive;
         if !keep_alive {
@@ -2448,27 +2365,7 @@ impl NetStack {
     }
 
     fn check_bearer_auth(&self, req_headers: &str, path: &str) -> bool {
-        if self.auth_token.is_empty() {
-            return true;
-        }
-        for line in req_headers.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':')
-                && k.trim().eq_ignore_ascii_case("authorization")
-            {
-                let v = v.trim();
-                if let Some(tok) = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer "))
-                    && tok.trim() == self.auth_token
-                {
-                    return true;
-                }
-            }
-        }
-        if let Some(tok) = query_param(path, "token")
-            && tok == self.auth_token
-        {
-            return true;
-        }
-        false
+        wire_check_bearer_auth(req_headers, path, &self.auth_token)
     }
 
     fn pump_tx(&mut self, conn_idx: usize) {
@@ -2556,11 +2453,7 @@ impl NetStack {
         let (hdr_part, body_part) = req.split_once("\r\n\r\n").unwrap_or((req.as_str(), ""));
         self.api_conns[conn_idx].keep_alive = !self.api_conns[conn_idx].peer_fin_recvd
             && listener::http_request_wants_keep_alive(hdr_part);
-        let first_line = hdr_part.lines().next().unwrap_or("");
-        let mut parts = first_line.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("/");
-        let path_base = path.split('?').next().unwrap_or(path);
+        let (method, path, path_base) = parse_http_request_line(hdr_part);
         // A question changes nothing. Its answer waits for no disk.
         let is_question = matches!(method, "GET" | "HEAD" | "OPTIONS");
         self.api_conns[conn_idx].changes_before = if is_question { u64::MAX } else { crate::fat32::number() };
@@ -2607,7 +2500,6 @@ impl NetStack {
                 }
                 None => ("none", false, 0, [0; 4], [0; 6]),
             };
-            let ifaces_json = self.interfaces_json();
             let (sw, sh) = fb::screen_dims();
             let esp_info = crate::fat32::summary_line();
             let ntfs_info = crate::ntfs::summary_line();
@@ -2615,35 +2507,63 @@ impl NetStack {
             let ventoy_info = crate::iso9660::ventoy_status();
             let fan_cpu_pct = pwr.fan_duty.map_or(0, |d| (d as u32 * 100) / 255);
             let fan_gpu_pct = pwr.gpu_fan_duty.map_or(0, |d| (d as u32 * 100) / 255);
-            let milestones_json = milestones_json(self.pending_api_prompt.is_some());
             let loading = MODEL_LOADING_ACTIVE.load(Ordering::Acquire);
-            let body = format!(
-                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mac\":\"{}\",\"interfaces\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"cpu_w\":{},\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":{},\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"{}\",\"loading\":{},\"inference\":{},\"milestones\":{},\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"exfat\":\"{}\",\"ventoy\":\"{}\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
+            let mut body = String::with_capacity(1536 + self.router.interfaces().len() * 256);
+            let _ = write!(
+                body,
+                "{{\"status\":\"ok\",\"os\":\"{}\",\"nic\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"",
                 crate::RELEASE,
                 nic_name,
                 up,
                 mbps,
-                format_ip(ip),
-                format_mac(mac),
-                ifaces_json,
+            );
+            let _ = write_ipv4(&mut body, ip);
+            body.push_str("\",\"mac\":\"");
+            let _ = write_mac(&mut body, mac);
+            body.push_str("\",\"interfaces\":");
+            self.write_interfaces_json_into(&mut body);
+            let _ = write!(
+                body,
+                ",\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"cpu_w\":",
                 pwr.temp_c.unwrap_or(0),
                 pwr.gpu_temp_c.unwrap_or(0),
                 pwr.pstate_mhz,
-                pwr.cpu_w.map_or(String::from("null"), |watts| format!("{watts}")),
+            );
+            match pwr.cpu_w {
+                Some(watts) => {
+                    let _ = write!(body, "{watts}");
+                }
+                None => body.push_str("null"),
+            }
+            let _ = write!(
+                body,
+                ",\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":",
                 pwr.pstate,
                 pwr.boost_enabled,
                 power::thermal_tier(),
                 fan_cpu_pct,
                 fan_gpu_pct,
-                crate::battery::supply().map_or(String::from("null"), cranos_runtime::battery::json),
+            );
+            match crate::battery::supply() {
+                Some(s) => body.push_str(&cranos_runtime::battery::json(s)),
+                None => body.push_str("null"),
+            }
+            let _ = write!(
+                body,
+                ",\"ram_mib\":{},\"screen\":\"{}x{}\",\"vnc_port\":{},\"model\":\"",
                 mst.total_bytes / (1024 * 1024),
                 sw,
                 sh,
                 self.vnc_port(),
-                json_escape(&self.active_model_name),
-                loading,
-                inference_json(self.inference),
-                milestones_json,
+            );
+            let _ = write_json_escaped(&mut body, &self.active_model_name);
+            let _ = write!(body, "\",\"loading\":{},\"inference\":", loading);
+            write_inference_json_into(&mut body, self.inference);
+            body.push_str(",\"milestones\":");
+            write_milestones_json_into(&mut body, self.pending_api_prompt.is_some());
+            let _ = write!(
+                body,
+                ",\"clock\":{},\"gpu\":{},\"gpu_llm\":{},\"sata_disks\":{},\"usb_disks\":{},\"exfat_vols\":{},\"iso_vols\":{},\"zim_archives\":{},\"esp\":\"",
                 cpu::clock_json(),
                 crate::nvgpu::is_ready(),
                 crate::nvgpu_llm::is_active(),
@@ -2652,10 +2572,17 @@ impl NetStack {
                 crate::exfat::volume_count(),
                 crate::iso9660::volume_count(),
                 crate::zim::archive_count(),
-                json_escape(&esp_info),
-                json_escape(&ntfs_info),
-                json_escape(&exfat_info),
-                json_escape(&ventoy_info),
+            );
+            let _ = write_json_escaped(&mut body, &esp_info);
+            body.push_str("\",\"ntfs\":\"");
+            let _ = write_json_escaped(&mut body, &ntfs_info);
+            body.push_str("\",\"exfat\":\"");
+            let _ = write_json_escaped(&mut body, &exfat_info);
+            body.push_str("\",\"ventoy\":\"");
+            let _ = write_json_escaped(&mut body, &ventoy_info);
+            let _ = write!(
+                body,
+                "\",\"sandbox\":{},\"auth_required\":{},\"airgap\":{},\"uptime_s\":{},\"watchdog_left_s\":{},\"api_served\":{},\"tcp_rx\":{{\"syn_retries\":{},\"late_syns\":{},\"overlaps\":{},\"gaps\":{},\"full\":{}}},\"memory_check\":{}}}\n",
                 crate::sandbox::is_ready(),
                 !self.auth_token.is_empty(),
                 is_airgap(),
@@ -3326,25 +3253,26 @@ impl NetStack {
                 }
             }
         } else if method == "GET" && path_base == "/bench.bin" {
-            let mb = query_param(path, "mb")
+            let mb = query_param_cow(path, "mb")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(2)
                 .clamp(1, 8);
             let total = mb * 1024 * 1024;
             let keep_alive = Self::http_response_keep_alive(&self.api_conns[conn_idx], "200 OK");
-            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nCache-Control: no-store\r\nConnection: {}\r\n\r\n",
-                total, conn_hdr
-            );
             let mut pattern = [0u8; 256];
             for (i, b) in pattern.iter_mut().enumerate() {
                 *b = ((i as u32).wrapping_mul(31) ^ 0xA5) as u8;
             }
             let c = &mut self.api_conns[conn_idx];
             c.state = ApiConnState::Established;
-            c.tx_buf.reserve(hdr.len() + total);
-            c.tx_buf.extend_from_slice(hdr.as_bytes());
+            append_http_response_head(
+                &mut c.tx_buf,
+                "200 OK",
+                "application/octet-stream",
+                "",
+                total,
+                keep_alive,
+            );
             let body_start = c.tx_buf.len();
             c.tx_buf.resize(body_start + total, 0);
             for chunk in c.tx_buf[body_start..].chunks_exact_mut(256) {
@@ -6591,14 +6519,18 @@ impl NetStack {
                 return;
             }
             let l4 = &payload[ihl..total_len];
-            if proto == IP_PROTO_ICMP && l4.len() >= 8 && l4[0] == 8 && l4[1] == 0 {
-                let mut reply = l4.to_vec();
-                reply[0] = 0; // Echo Reply
-                reply[2] = 0;
-                reply[3] = 0;
-                let csum = inet_checksum(&reply);
-                reply[2..4].copy_from_slice(&csum.to_be_bytes());
-                self.send_ipv4_raw_on(iface, src_mac, lease.ip, src_ip, IP_PROTO_ICMP, &reply);
+            if proto == IP_PROTO_ICMP {
+                let mut reply = [0u8; MAX_ICMP_PAYLOAD];
+                if let Some(reply_len) = build_icmp_echo_reply_into(l4, &mut reply) {
+                    self.send_ipv4_raw_on(
+                        iface,
+                        src_mac,
+                        lease.ip,
+                        src_ip,
+                        IP_PROTO_ICMP,
+                        &reply[..reply_len],
+                    );
+                }
             } else if proto == IP_PROTO_TCP {
                 if !self.handle_client_tcp(iface, src_ip, l4) {
                     self.handle_api_tcp(iface, lease.ip, src_mac, src_ip, l4);
@@ -6865,12 +6797,14 @@ impl NetStack {
                 continue;
             };
             self.ifaces[idx].last_beacon_ns = now;
-            let msg = format!(
-                "CRANOS v0.10 ip={} http={} vnc={} mac={} link={}({}) nic={}\n",
-                format_ip(ip),
-                API_PORT,
-                self.vnc_port(),
-                format_mac(mac),
+            let mut msg = StackStr::<160>::new();
+            let _ = write!(msg, "CRANOS v0.10 ip=");
+            let _ = write_ipv4(&mut msg, ip);
+            let _ = write!(msg, " http={} vnc={} mac=", API_PORT, self.vnc_port());
+            let _ = write_mac(&mut msg, mac);
+            let _ = write!(
+                msg,
+                " link={}({}) nic={}\n",
                 if up { "UP" } else { "DOWN" },
                 mbps,
                 drv
@@ -7161,45 +7095,74 @@ pub fn record_boot_recovery(reason: &str, cancelled: bool) {
         .mark_recovery(reason, cancelled);
 }
 
-fn opt_u64_json(v: Option<u64>) -> String {
-    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+fn write_opt_u64_json(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
 }
 
-fn milestones_json(queued_api_prompt: bool) -> String {
+fn write_milestones_json_into(out: &mut String, queued_api_prompt: bool) {
     let m = BOOT_MILESTONES.lock().unwrap_or_else(|e| e.into_inner());
-    let reason = m.recovery_reason.as_deref().map_or_else(
-        || String::from("null"),
-        |r| format!("\"{}\"", json_escape(r)),
-    );
-    format!(
-        "{{\"desktop_interactive_ms\":{},\"model_ready_ms\":{},\"tools_ready_ms\":{},\"first_token_ms\":{},\"load_cancelled\":{},\"queued_prompt\":{},\"queued_api_prompt\":{},\"recovery_reason\":{}}}",
-        opt_u64_json(m.desktop_interactive_ms),
-        opt_u64_json(m.model_ready_ms),
-        opt_u64_json(m.tools_ready_ms),
-        opt_u64_json(m.first_token_ms),
+    out.push_str("{\"desktop_interactive_ms\":");
+    write_opt_u64_json(out, m.desktop_interactive_ms);
+    out.push_str(",\"model_ready_ms\":");
+    write_opt_u64_json(out, m.model_ready_ms);
+    out.push_str(",\"tools_ready_ms\":");
+    write_opt_u64_json(out, m.tools_ready_ms);
+    out.push_str(",\"first_token_ms\":");
+    write_opt_u64_json(out, m.first_token_ms);
+    let _ = write!(
+        out,
+        ",\"load_cancelled\":{},\"queued_prompt\":{},\"queued_api_prompt\":{},\"recovery_reason\":",
         m.load_cancelled,
         QUEUED_PROMPT_PENDING.load(Ordering::Acquire),
         queued_api_prompt,
-        reason,
-    )
+    );
+    match m.recovery_reason.as_deref() {
+        Some(r) => {
+            out.push('"');
+            let _ = write_json_escaped(out, r);
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    out.push('}');
 }
 
-pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String {
+fn write_inference_json_into(out: &mut String, info: Option<crate::llm_session::InferenceInfo>) {
     let Some(info) = info else {
-        return String::from("null");
+        out.push_str("null");
+        return;
     };
     let (backend, reason) = info.current();
-    let reason = reason.map_or_else(|| String::from("null"), |r| format!("\"{r}\""));
     // CPU clients expect the original model descriptor, including after a GPU fallback.
     let cooling = match backend {
         "gpu" | "hybrid" if info.gpu_cooling() => ",\"gpu_cooling\":true",
         "gpu" | "hybrid" => ",\"gpu_cooling\":false",
         _ => "",
     };
-    format!(
-        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":{reason}{cooling}}}",
+    let _ = write!(
+        out,
+        "{{\"backend\":\"{backend}\",\"supports_tools\":{},\"fallback_reason\":",
         info.supports_tools
-    )
+    );
+    match reason {
+        Some(r) => {
+            let _ = write!(out, "\"{r}\"");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(cooling);
+    out.push('}');
+}
+
+pub fn inference_json(info: Option<crate::llm_session::InferenceInfo>) -> String {
+    let mut out = String::with_capacity(96);
+    write_inference_json_into(&mut out, info);
+    out
 }
 
 pub fn set_active_model(session: Option<&crate::llm_session::LlmSession>) {
@@ -7941,11 +7904,7 @@ pub fn push_api_sse_chunk(conn_idx: usize, data: &[u8]) -> bool {
         c.tx_acked = 0;
         c.tx_sent = 0;
     }
-    let prefix = format!("{:x}\r\n", data.len());
-    c.tx_buf.reserve(prefix.len() + data.len() + 2);
-    c.tx_buf.extend_from_slice(prefix.as_bytes());
-    c.tx_buf.extend_from_slice(data);
-    c.tx_buf.extend_from_slice(b"\r\n");
+    append_chunked_frame(&mut c.tx_buf, data);
     st.pump_tx(conn_idx);
     true
 }

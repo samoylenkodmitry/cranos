@@ -145,6 +145,7 @@ pub mod hid_mouse;
 pub mod home_mark;
 pub mod home_volume;
 pub mod hotkeys;
+pub mod http_wire;
 pub mod idle;
 pub mod image_lease;
 pub mod input_device_policy;

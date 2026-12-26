@@ -23,31 +23,33 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::guest_kernel;
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
+use cranos_runtime::virtual_nvme::NvmeGuestMem;
 use cranos_runtime::vtx_devices::{
     VTX_DEV_BAR0_EXPECTED_XOR, VTX_DEV_RAM_BYTES, VTX_DEV_SCRATCH_GPA, VTX_DEV_VMCALL_REPORT,
     VTX_PCI_PROBE_BAR0_DEFAULT, VTX_PCI_PROBE_VENDOR_DEVICE, VtxDeviceBus, VtxDeviceBusSnapshot,
     device_probe_guest_state, populate_vtx_device_probe_ram,
 };
 use cranos_runtime::vtx_ept::{
-    CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, EPT_ACCESSED_BIT, EPT_ADDR_MASK_2M,
-    EPT_ADDR_MASK_4K, EPT_DIRTY_BIT, EPT_PRESENT_MASK, EPT_PS_2M_BIT, EPTP_ENABLE_AD_BITS,
-    EptDirtySummary, EptMemoryType, EptPageSize, EptPermissions, EptPlan, EptRangeRequest, EptSpan,
-    EptViolationInfo, GuestMode, IoAccessSize, IoDirection, IoExitInfo, MSR_IA32_APIC_BASE,
-    MSR_IA32_CSTAR, MSR_IA32_EFER, MSR_IA32_FEATURE_CONTROL, MSR_IA32_FMASK, MSR_IA32_FS_BASE,
-    MSR_IA32_GS_BASE, MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR, MSR_IA32_MISC_ENABLE, MSR_IA32_PAT,
-    MSR_IA32_STAR, MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_EIP, MSR_IA32_SYSENTER_ESP,
-    MSR_IA32_TSC, MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1,
-    MSR_IA32_VMX_CR4_FIXED0, MSR_IA32_VMX_CR4_FIXED1, MSR_IA32_VMX_ENTRY_CTLS,
-    MSR_IA32_VMX_EPT_VPID_CAP, MSR_IA32_VMX_EXIT_CTLS, MSR_IA32_VMX_MISC,
-    MSR_IA32_VMX_PINBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS2,
-    MSR_IA32_VMX_TRUE_ENTRY_CTLS, MSR_IA32_VMX_TRUE_EXIT_CTLS, MSR_IA32_VMX_TRUE_PINBASED_CTLS,
-    MSR_IA32_VMX_TRUE_PROCBASED_CTLS, MsrAccessKind, MsrExitInfo, PIN_VMX_PREEMPTION_TIMER,
-    PROC_ACTIVATE_SECONDARY_CONTROLS, PROC_PAUSE_EXITING, PROC2_ENABLE_EPT, PROC2_ENABLE_VPID,
-    VTX_LINUX_MAX_RAM_BYTES, VTX_LINUX_MIN_RAM_BYTES, VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO,
-    VTX_PROBE_GDT_GPA, VTX_PROBE_PML4_GPA, VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT,
-    VTX_PROBE_STACK_TOP_GPA, VTX_PROBE_TSS_GPA, VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR,
-    VmcallArgs, VmcsField, VmcsGuestSegment, VmcsGuestState, VmcsHostState, VmcsPlanParams,
-    VmcsRunConfig, VmxCapabilities, VmxControlMask, VmxExitReason, VmxMsrSnapshot, VpidAllocator,
+    CR0_PG, CR4_VMXE, DEFAULT_GUEST_PAT, EFER_LMA, EFER_LME, ENTRY_IA32E_MODE_GUEST,
+    EPT_ACCESSED_BIT, EPT_ADDR_MASK_2M, EPT_ADDR_MASK_4K, EPT_DIRTY_BIT, EPT_PRESENT_MASK,
+    EPT_PS_2M_BIT, EPTP_ENABLE_AD_BITS, EptDirtySummary, EptMemoryType, EptPageSize,
+    EptPermissions, EptPlan, EptRangeRequest, EptSpan, EptViolationInfo, GuestMode, IoAccessSize,
+    IoDirection, IoExitInfo, MSR_IA32_APIC_BASE, MSR_IA32_CSTAR, MSR_IA32_EFER,
+    MSR_IA32_FEATURE_CONTROL, MSR_IA32_FMASK, MSR_IA32_FS_BASE, MSR_IA32_GS_BASE,
+    MSR_IA32_KERNEL_GS_BASE, MSR_IA32_LSTAR, MSR_IA32_MISC_ENABLE, MSR_IA32_PAT, MSR_IA32_STAR,
+    MSR_IA32_SYSENTER_CS, MSR_IA32_SYSENTER_EIP, MSR_IA32_SYSENTER_ESP, MSR_IA32_TSC,
+    MSR_IA32_VMX_BASIC, MSR_IA32_VMX_CR0_FIXED0, MSR_IA32_VMX_CR0_FIXED1, MSR_IA32_VMX_CR4_FIXED0,
+    MSR_IA32_VMX_CR4_FIXED1, MSR_IA32_VMX_ENTRY_CTLS, MSR_IA32_VMX_EPT_VPID_CAP,
+    MSR_IA32_VMX_EXIT_CTLS, MSR_IA32_VMX_MISC, MSR_IA32_VMX_PINBASED_CTLS,
+    MSR_IA32_VMX_PROCBASED_CTLS, MSR_IA32_VMX_PROCBASED_CTLS2, MSR_IA32_VMX_TRUE_ENTRY_CTLS,
+    MSR_IA32_VMX_TRUE_EXIT_CTLS, MSR_IA32_VMX_TRUE_PINBASED_CTLS, MSR_IA32_VMX_TRUE_PROCBASED_CTLS,
+    MsrAccessKind, MsrExitInfo, PIN_VMX_PREEMPTION_TIMER, PROC_ACTIVATE_SECONDARY_CONTROLS,
+    PROC_PAUSE_EXITING, PROC2_ENABLE_EPT, PROC2_ENABLE_VPID, VTX_LINUX_MAX_RAM_BYTES,
+    VTX_LINUX_MIN_RAM_BYTES, VTX_PROBE_CODE_GPA, VTX_PROBE_EXPECTED_IO, VTX_PROBE_GDT_GPA,
+    VTX_PROBE_PML4_GPA, VTX_PROBE_RAM_BYTES, VTX_PROBE_SERIAL_PORT, VTX_PROBE_STACK_TOP_GPA,
+    VTX_PROBE_TSS_GPA, VTX_PROBE_VMCALL_ARG, VTX_PROBE_VMCALL_NR, VmcallArgs, VmcsField,
+    VmcsGuestSegment, VmcsGuestState, VmcsHostState, VmcsPlanParams, VmcsRunConfig,
+    VmxCapabilities, VmxControlMask, VmxExitReason, VmxMsrSnapshot, VpidAllocator,
     VtxLinuxBootPlan, VtxSupportError, adjust_vmx_fixed_cr, advance_guest_rip, build_eptp,
     encode_ept_table_entry, ept_entry_is_accessed, ept_entry_is_dirty, ept_entry_make_read_only,
     populate_vtx_probe_guest_ram, split_ept_2m_leaf_into_4k,
@@ -58,8 +60,9 @@ use cranos_runtime::vtx_mmio::{
     VTX_SNAP_FORK_MARKER, VTX_SNAP_IRQ_VECTOR, VTX_SNAP_MMIO_EXPECTED_READ, VTX_SNAP_MMIO_GPA,
     VTX_SNAP_MMIO_READ_XOR, VTX_SNAP_RAM_BYTES, VTX_SNAP_SCRATCH_GPA, VTX_SNAP_VMCALL_ENQUEUE_IRQ,
     VTX_SNAP_VMCALL_REPORT, VTX_SNAP_VMCALL_SNAPSHOT, VmEntryIntrInfo, VtxArchRegs,
-    VtxGuestSnapshot, VtxIrqInjector, VtxSnapshotGuestState, apply_mmio_load, decode_mmio_insn,
-    extract_mmio_store, populate_vtx_snapshot_probe_ram, snapshot_probe_guest_state,
+    VtxGuestSnapshot, VtxIrqInjector, VtxSnapshotGuestState, apply_mmio_load, crc32_ieee,
+    decode_mmio_insn, extract_mmio_store, populate_vtx_snapshot_probe_ram,
+    snapshot_probe_guest_state,
 };
 
 use cranos_runtime::vtx_fs_pool::{
@@ -123,6 +126,17 @@ use cranos_runtime::vtx_snd_mp::{
     VtxParallelPlan, VtxPcmParams, VtxPcmState, VtxVirtioSnd, VtxVirtioSndSnapshot,
     build_vtx_mp_initramfs, mix_two_virtio_snd_streams,
 };
+use cranos_runtime::vtx_uefi_ovmf::{
+    VBE_DISPI_ID5, VTX_UEFI_BOCHS_DEVICE_ID, VTX_UEFI_BOCHS_LFB_GPA, VTX_UEFI_BOCHS_LFB_SIZE,
+    VTX_UEFI_BOCHS_VENDOR_ID, VTX_UEFI_BOOT_LBA, VTX_UEFI_BOOT_SECTOR_MAGIC, VTX_UEFI_CLONE_LBA,
+    VTX_UEFI_CLONE_SECTOR_MAGIC, VTX_UEFI_CLONE_TAG, VTX_UEFI_GUEST_RAM_BYTES,
+    VTX_UEFI_MAILBOX_GPA, VTX_UEFI_NVME_BAR0_GPA, VTX_UEFI_NVME_CLASS_REV, VTX_UEFI_NVME_DEVICE_ID,
+    VTX_UEFI_NVME_LBA2_GPA, VTX_UEFI_NVME_LBA4_GPA, VTX_UEFI_NVME_VENDOR_ID,
+    VTX_UEFI_RESET_CS_BASE, VTX_UEFI_RESET_RIP, VTX_UEFI_ROM_GPA, VTX_UEFI_ROM_SIZE,
+    VTX_UEFI_STAGE32_MARKER, VTX_UEFI_STAGE64_MARKER, VTX_UEFI_VMCALL_CHECKPOINT,
+    VTX_UEFI_VMCALL_DONE, VtxUefiMailbox, VtxUefiPlatform, VtxUefiProbeSummary, VtxUefiSnapshot,
+    build_vtx_uefi_rom, uefi_reset_vector_guest_state,
+};
 use cranos_runtime::vtx_virtio::{
     VIRTIO_BLK_S_OK, VIRTIO_BLK_SECTOR_BYTES, VIRTIO_DEVICE_ID_BLK, VIRTIO_MMIO_MAGIC,
     VIRTIO_MMIO_VERSION_MODERN, VTX_VIO_PROBE_DISK_SECTORS, VTX_VIO_RAM_BYTES,
@@ -137,6 +151,7 @@ use cranos_runtime::vtx_zygote::{
     VtxZygoteCloneOutcome, VtxZygoteDecodedParts, VtxZygoteIsolationVerdict, VtxZygoteSnapshot,
     build_vtx_zygote_initramfs,
 };
+use cranos_runtime::win_platform::RtcUtc;
 
 use crate::sync::SpinMutex;
 use crate::{core_tls, cpu, idt, mem, ring0, svm};
@@ -2336,10 +2351,16 @@ impl VtxVcpu {
         };
 
         let dirty = self.harvest_dirty_pages(true)?;
+        let ia32_efer = rd(VmcsField::GuestIa32Efer)?;
+        let live_mode = if (ia32_efer & EFER_LMA) != 0 {
+            GuestMode::LongMode64
+        } else {
+            self.guest_mode
+        };
         Ok(VtxGuestSnapshot {
             guest_ram_bytes,
             state: VtxSnapshotGuestState {
-                mode: self.guest_mode,
+                mode: live_mode,
                 regs: self.regs.to_arch_regs(),
                 rip: rd(VmcsField::GuestRip)?,
                 rsp: rd(VmcsField::GuestRsp)?,
@@ -2350,7 +2371,7 @@ impl VtxVcpu {
                 dr7: rd(VmcsField::GuestDr7)?,
                 ia32_debugctl: rd(VmcsField::GuestIa32Debugctl)?,
                 ia32_pat: rd(VmcsField::GuestIa32Pat)?,
-                ia32_efer: rd(VmcsField::GuestIa32Efer)?,
+                ia32_efer,
                 sysenter_cs: rd(VmcsField::GuestSysenterCs)? as u32,
                 sysenter_esp: rd(VmcsField::GuestSysenterEsp)?,
                 sysenter_eip: rd(VmcsField::GuestSysenterEip)?,
@@ -14656,6 +14677,864 @@ fn format_pci_smp_probe_err(supported: bool, error: String) -> String {
         "balloon_mmio_probed": false,
         "balloon_snapshot_crc_ok": false,
         "deflate_writeback_ok": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Intel VT-x Phase 16: Unrestricted-Guest 16->32->64-Bit UEFI Reset Vector,
+// `fw_cfg`, CMOS/RTC, ACPI PM Timer, PCIe NVMe + MSI, Bochs VBE GOP & CoW Fork
+// ============================================================================
+
+const VTX_UEFI_RAM_CHUNKS: usize = VTX_UEFI_GUEST_RAM_BYTES / (PAGE_2M as usize); // 16 x 2 MiB
+const VTX_UEFI_LFB_CHUNKS: usize = VTX_UEFI_BOCHS_LFB_SIZE / (PAGE_2M as usize); // 2 x 2 MiB
+const VTX_UEFI_ROM_CHUNK_IDX: usize = VTX_UEFI_RAM_CHUNKS + VTX_UEFI_LFB_CHUNKS; // chunk 18
+const VTX_UEFI_TOTAL_CHUNKS: usize = VTX_UEFI_ROM_CHUNK_IDX + 1; // 19 x 2 MiB = 38 MiB
+
+struct VtxVcpuNvmeMem<'a> {
+    vcpu: &'a mut VtxVcpu,
+    allow_cow: bool,
+}
+
+impl NvmeGuestMem for VtxVcpuNvmeMem<'_> {
+    fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        self.vcpu.read_guest_gpa_slice(gpa, dst)
+    }
+
+    fn write_gpa(&mut self, gpa: u64, src: &[u8]) -> bool {
+        self.vcpu
+            .write_guest_gpa_slice_cow(gpa, src, self.allow_cow)
+    }
+}
+
+enum UefiLoopStop {
+    Checkpoint {
+        exits: u32,
+        guest_efer: u64,
+        guest_cs_ar: u32,
+    },
+    Done {
+        exits: u32,
+        clone_tag: u64,
+        lba4_magic: u64,
+    },
+}
+
+impl VtxVcpu {
+    fn write_guest_gpa_slice_cow(&mut self, gpa: u64, src: &[u8], allow_cow: bool) -> bool {
+        let mut done = 0usize;
+        while done < src.len() {
+            let Some(cur_gpa) = gpa.checked_add(done as u64) else {
+                return false;
+            };
+            let page_gpa = cur_gpa & !(PAGE_4K - 1);
+            if allow_cow {
+                let Some((entry, _)) = self.ept.lookup_leaf(page_gpa) else {
+                    return false;
+                };
+                if (entry & 0x2) == 0 && self.handle_ept_cow_fault(page_gpa).is_err() {
+                    return false;
+                }
+            }
+            let Some(hpa) = self.ept_translate_gpa(cur_gpa) else {
+                return false;
+            };
+            let page_rem = (PAGE_4K as usize) - ((cur_gpa as usize) & ((PAGE_4K as usize) - 1));
+            let take = (src.len() - done).min(page_rem);
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(done), hpa as *mut u8, take);
+            }
+            done += take;
+        }
+        true
+    }
+
+    fn uefi_read_gpr_by_index(&self, idx: u8) -> u64 {
+        match idx & 0xF {
+            0 => self.regs.rax,
+            1 => self.regs.rcx,
+            2 => self.regs.rdx,
+            3 => self.regs.rbx,
+            4 => unsafe { vmread(VmcsField::GuestRsp) }.unwrap_or(0),
+            5 => self.regs.rbp,
+            6 => self.regs.rsi,
+            7 => self.regs.rdi,
+            8 => self.regs.r8,
+            9 => self.regs.r9,
+            10 => self.regs.r10,
+            11 => self.regs.r11,
+            12 => self.regs.r12,
+            13 => self.regs.r13,
+            14 => self.regs.r14,
+            15 => self.regs.r15,
+            _ => 0,
+        }
+    }
+
+    fn uefi_write_gpr_by_index(&mut self, idx: u8, val: u64) {
+        match idx & 0xF {
+            0 => self.regs.rax = val,
+            1 => self.regs.rcx = val,
+            2 => self.regs.rdx = val,
+            3 => self.regs.rbx = val,
+            4 => {
+                let _ = unsafe { vmwrite(VmcsField::GuestRsp, val) };
+            }
+            5 => self.regs.rbp = val,
+            6 => self.regs.rsi = val,
+            7 => self.regs.rdi = val,
+            8 => self.regs.r8 = val,
+            9 => self.regs.r9 = val,
+            10 => self.regs.r10 = val,
+            11 => self.regs.r11 = val,
+            12 => self.regs.r12 = val,
+            13 => self.regs.r13 = val,
+            14 => self.regs.r14 = val,
+            15 => self.regs.r15 = val,
+            _ => {}
+        }
+    }
+
+    fn sync_ia32e_entry_control(&self) {
+        let efer = unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0);
+        let entry_ctls = unsafe { vmread(VmcsField::VmEntryControls) }.unwrap_or(0) as u32;
+        let want = (efer & EFER_LMA) != 0;
+        let has = (entry_ctls & ENTRY_IA32E_MODE_GUEST) != 0;
+        if want != has {
+            let next = if want {
+                entry_ctls | ENTRY_IA32E_MODE_GUEST
+            } else {
+                entry_ctls & !ENTRY_IA32E_MODE_GUEST
+            };
+            let _ = unsafe { vmwrite(VmcsField::VmEntryControls, u64::from(next)) };
+        }
+    }
+
+    fn run_uefi_stage_loop(
+        &mut self,
+        plat: &mut VtxUefiPlatform,
+        allow_cow: bool,
+        max_exits: u32,
+    ) -> Result<UefiLoopStop, String> {
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(4096);
+        let mut exits = 0u32;
+        let mut intr_exits = 0u32;
+
+        while exits < max_exits {
+            self.sync_ia32e_entry_control();
+            let _ = self.prepare_irq_injection()?;
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            if status != 0 {
+                let vm_err = if status == 2 {
+                    unsafe { vmread(VmcsField::VmInstructionError) }.ok()
+                } else {
+                    None
+                };
+                return Err(format!(
+                    "UEFI VMLAUNCH/VMRESUME failed status={status} vm_err={vm_err:?} exits={exits}"
+                ));
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }
+                .map_err(|err| format!("VMREAD(VmExitReason) failed: {err:?}"))?
+                as u32;
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+
+            if decoded.vm_entry_failure {
+                let efer = unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0);
+                let cr0 = unsafe { vmread(VmcsField::GuestCr0) }.unwrap_or(0);
+                let cs_ar = unsafe { vmread(VmcsField::GuestCsAccessRights) }.unwrap_or(0);
+                return Err(format!(
+                    "UEFI VM-entry failure reason={:?} code={} qual={qual:#x} rip={guest_rip:#x} cr0={cr0:#x} efer={efer:#x} cs_ar={cs_ar:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if intr_exits >= max_intr_exits {
+                    return Err(format!(
+                        "UEFI excessive host ExternalInterrupt exits ({intr_exits}) at rip={guest_rip:#x}"
+                    ));
+                }
+                continue;
+            }
+
+            exits += 1;
+            let mut advance_rip = true;
+            let mut custom_next_rip: Option<u64> = None;
+
+            match decoded.reason {
+                VmxExitReason::IoInstruction => {
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        return Err(format!(
+                            "UEFI unsupported I/O exit qualification={qual:#x} rip={guest_rip:#x}"
+                        ));
+                    };
+                    let width = match io.size {
+                        IoAccessSize::Byte1 => 1,
+                        IoAccessSize::Word2 => 2,
+                        IoAccessSize::Dword4 => 4,
+                    };
+                    match io.direction {
+                        IoDirection::In => {
+                            let val = plat.pio_in(io.port, width, cpu::now_nanos());
+                            self.regs.rax = match io.size {
+                                IoAccessSize::Byte1 => {
+                                    (self.regs.rax & !0xFF) | u64::from(val & 0xFF)
+                                }
+                                IoAccessSize::Word2 => {
+                                    (self.regs.rax & !0xFFFF) | u64::from(val & 0xFFFF)
+                                }
+                                IoAccessSize::Dword4 => u64::from(val),
+                            };
+                        }
+                        IoDirection::Out => {
+                            let out_val = self.regs.rax as u32;
+                            plat.pio_out(
+                                io.port,
+                                out_val,
+                                |g, d| self.read_guest_gpa_slice(g, d),
+                                |g, s| self.write_guest_gpa_slice(g, s),
+                            );
+                        }
+                    }
+                }
+                VmxExitReason::Rdmsr => {
+                    let msr = self.regs.rcx as u32;
+                    let val = match msr {
+                        MSR_IA32_EFER => unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0),
+                        MSR_IA32_PAT => {
+                            unsafe { vmread(VmcsField::GuestIa32Pat) }.unwrap_or(DEFAULT_GUEST_PAT)
+                        }
+                        MSR_IA32_APIC_BASE => VTX_LAPIC_MMIO_BASE | 0x900,
+                        MSR_IA32_TSC => unsafe { core::arch::x86_64::_rdtsc() },
+                        _ => 0,
+                    };
+                    self.regs.rax = val & 0xFFFF_FFFF;
+                    self.regs.rdx = val >> 32;
+                }
+                VmxExitReason::Wrmsr => {
+                    let msr = self.regs.rcx as u32;
+                    let val = (self.regs.rax & 0xFFFF_FFFF) | ((self.regs.rdx & 0xFFFF_FFFF) << 32);
+                    if msr == MSR_IA32_EFER {
+                        let guest_cr0 = unsafe { vmread(VmcsField::GuestCr0) }.unwrap_or(0);
+                        let eff = if (guest_cr0 & CR0_PG) != 0 && (val & EFER_LME) != 0 {
+                            val | EFER_LMA
+                        } else {
+                            val & !EFER_LMA
+                        };
+                        let _ = unsafe { vmwrite(VmcsField::GuestIa32Efer, eff) };
+                    } else if msr == MSR_IA32_PAT {
+                        let _ = unsafe { vmwrite(VmcsField::GuestIa32Pat, val) };
+                    }
+                }
+                VmxExitReason::CrAccess => {
+                    let cr_num = (qual & 0xF) as u8;
+                    let access_type = ((qual >> 4) & 0x3) as u8;
+                    let gpr = ((qual >> 8) & 0xF) as u8;
+                    if cr_num == 4 && access_type == 0 {
+                        let raw_val = self.uefi_read_gpr_by_index(gpr);
+                        let hw_cr4 = (raw_val | CR4_VMXE) & self.caps.cr4_fixed1;
+                        unsafe {
+                            let _ = vmwrite(VmcsField::GuestCr4, hw_cr4);
+                            let _ = vmwrite(VmcsField::Cr4ReadShadow, raw_val & !CR4_VMXE);
+                        }
+                    } else if cr_num == 4 && access_type == 1 {
+                        let shadow = unsafe { vmread(VmcsField::Cr4ReadShadow) }.unwrap_or(0);
+                        self.uefi_write_gpr_by_index(gpr, shadow);
+                    } else {
+                        return Err(format!(
+                            "UEFI unsupported CR access qual={qual:#x} rip={guest_rip:#x}"
+                        ));
+                    }
+                }
+                VmxExitReason::EptViolation => {
+                    let info = EptViolationInfo::from_qualification(qual);
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    if allow_cow && info.is_write_protect() {
+                        self.handle_ept_cow_fault(gpa)?;
+                        advance_rip = false;
+                    } else {
+                        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+                        let mut insn = [0u8; 15];
+                        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn);
+                        let access = decode_mmio_insn(&insn[..n]).map_err(|err| {
+                            format!(
+                                "UEFI MMIO decode failed rip={guest_rip:#x} gpa={gpa:#x} n={n}: {err:?}"
+                            )
+                        })?;
+                        let width = access.width.bytes() as u8;
+                        if access.is_write {
+                            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+                            let val = extract_mmio_store(reg_val, &access) as u32;
+                            let msi_res = {
+                                let mut nvme_mem = VtxVcpuNvmeMem {
+                                    vcpu: self,
+                                    allow_cow,
+                                };
+                                plat.mmio_write(gpa, width, val, &mut nvme_mem)
+                            };
+                            match msi_res {
+                                Some(Some(target)) => {
+                                    let _ = self.irq_injector.enqueue_external_irq(target.vector);
+                                }
+                                Some(None) => {}
+                                None => {
+                                    return Err(format!(
+                                        "UEFI unmapped MMIO write gpa={gpa:#x} val={val:#x} rip={guest_rip:#x}"
+                                    ));
+                                }
+                            }
+                        } else {
+                            let val = plat.mmio_read(gpa, width).ok_or_else(|| {
+                                format!("UEFI unmapped MMIO read gpa={gpa:#x} rip={guest_rip:#x}")
+                            })?;
+                            if let Some(reg) = access.reg {
+                                let old = self.regs.read_mmio_reg(reg);
+                                self.regs.write_mmio_reg(
+                                    reg,
+                                    apply_mmio_load(old, u64::from(val), &access),
+                                );
+                            }
+                        }
+                        advance_rip = false;
+                        custom_next_rip = Some(guest_rip.wrapping_add(u64::from(access.insn_len)));
+                    }
+                }
+                VmxExitReason::Hlt => {
+                    if !self.irq_injector.has_pending() {
+                        return Err(format!(
+                            "UEFI unexpected HLT with no pending MSI at rip={guest_rip:#x} exits={exits}"
+                        ));
+                    }
+                    let intr_state =
+                        unsafe { vmread(VmcsField::GuestInterruptibilityState) }.unwrap_or(0);
+                    if (intr_state & u64::from(INTR_BLOCK_STI)) != 0 {
+                        let _ = unsafe {
+                            vmwrite(
+                                VmcsField::GuestInterruptibilityState,
+                                intr_state & !u64::from(INTR_BLOCK_STI),
+                            )
+                        };
+                    }
+                    advance_rip = true;
+                }
+                VmxExitReason::InterruptWindow => {
+                    self.set_window_exiting_bits(0)?;
+                    advance_rip = false;
+                }
+                VmxExitReason::Vmcall => {
+                    let next_rip = advance_guest_rip(guest_rip, inst_len)
+                        .ok_or_else(|| format!("invalid VMCALL insn len={inst_len}"))?;
+                    let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                    if self.regs.rax == VTX_UEFI_VMCALL_CHECKPOINT {
+                        let guest_efer = unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0);
+                        let guest_cs_ar =
+                            unsafe { vmread(VmcsField::GuestCsAccessRights) }.unwrap_or(0) as u32;
+                        if (guest_efer & EFER_LMA) != 0 {
+                            self.guest_mode = GuestMode::LongMode64;
+                        }
+                        return Ok(UefiLoopStop::Checkpoint {
+                            exits,
+                            guest_efer,
+                            guest_cs_ar,
+                        });
+                    }
+                    if self.regs.rax == VTX_UEFI_VMCALL_DONE {
+                        return Ok(UefiLoopStop::Done {
+                            exits,
+                            clone_tag: self.regs.rdi,
+                            lba4_magic: self.regs.rsi,
+                        });
+                    }
+                    return Err(format!(
+                        "UEFI unexpected VMCALL rax={:#x} rip={guest_rip:#x}",
+                        self.regs.rax
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "UEFI unexpected VM-exit {other:?} (code={}) qual={qual:#x} rip={guest_rip:#x} exits={exits}",
+                        decoded.basic_code
+                    ));
+                }
+            }
+
+            if let Some(next_rip) = custom_next_rip {
+                unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                    .map_err(|err| format!("VMWRITE(GuestRip) failed: {err:?}"))?;
+            } else if advance_rip {
+                let next_rip = advance_guest_rip(guest_rip, inst_len)
+                    .ok_or_else(|| format!("invalid VM-exit insn len={inst_len}"))?;
+                unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                    .map_err(|err| format!("VMWRITE(GuestRip) failed: {err:?}"))?;
+            }
+        }
+        Err(format!("UEFI stage exceeded max_exits ({max_exits})"))
+    }
+}
+
+fn build_uefi_ept(
+    caps: &VmxCapabilities,
+    frames: &SparseVmFramesGuard,
+    read_only_cow: bool,
+) -> Result<EptTable, String> {
+    let rw_perms = if read_only_cow {
+        EptPermissions::RX
+    } else {
+        EptPermissions::RWX
+    };
+    let mut ranges = Vec::with_capacity(VTX_UEFI_TOTAL_CHUNKS);
+    // 1. 32 MiB Guest RAM (`0x0000_0000..0x0200_0000`, 16 x 2 MiB EPT hugepages).
+    for idx in 0..VTX_UEFI_RAM_CHUNKS {
+        let hpa = frames
+            .frames
+            .get(idx)
+            .and_then(|x| *x)
+            .ok_or_else(|| format!("missing UEFI RAM frame {idx}"))?;
+        ranges.push(EptRangeRequest {
+            guest_gpa: (idx as u64) * PAGE_2M,
+            host_hpa: hpa,
+            size: PAGE_2M,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: rw_perms,
+            ignore_pat: false,
+        });
+    }
+    // 2. 4 MiB Bochs VBE GOP LFB (`0xC000_0000..0xC040_0000`, 2 x 2 MiB EPT hugepages).
+    for i in 0..VTX_UEFI_LFB_CHUNKS {
+        let idx = VTX_UEFI_RAM_CHUNKS + i;
+        let hpa = frames
+            .frames
+            .get(idx)
+            .and_then(|x| *x)
+            .ok_or_else(|| format!("missing UEFI LFB frame {i}"))?;
+        ranges.push(EptRangeRequest {
+            guest_gpa: VTX_UEFI_BOCHS_LFB_GPA + (i as u64) * PAGE_2M,
+            host_hpa: hpa,
+            size: PAGE_2M,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: rw_perms,
+            ignore_pat: false,
+        });
+    }
+    // 3. 64 KiB UEFI Reset-Vector Flash ROM (`0xFFFF_0000..0x1_0000_0000`, 16 x 4 KiB RX leaves).
+    let rom_hpa = frames
+        .frames
+        .get(VTX_UEFI_ROM_CHUNK_IDX)
+        .and_then(|x| *x)
+        .ok_or_else(|| String::from("missing UEFI ROM frame"))?;
+    ranges.push(EptRangeRequest {
+        guest_gpa: VTX_UEFI_ROM_GPA,
+        host_hpa: rom_hpa,
+        size: VTX_UEFI_ROM_SIZE as u64,
+        memory_type: EptMemoryType::WriteBack,
+        permissions: EptPermissions::RX,
+        ignore_pat: false,
+    });
+
+    let plan = EptPlan::from_ranges(&ranges, caps.ept_2m_pages, caps.ept_execute_only)
+        .map_err(|err| format!("failed to build UEFI EPT plan: {err:?}"))?;
+    let mut ept = EptTable::from_plan(caps, &plan)?;
+    let _ = ept.enable_ad_bits()?;
+    Ok(ept)
+}
+
+fn read_lfb_from_sparse_frames(frames: &SparseVmFramesGuard, gpa: u64, dst: &mut [u8]) -> bool {
+    let Some(off_in_lfb) = gpa.checked_sub(VTX_UEFI_BOCHS_LFB_GPA) else {
+        return false;
+    };
+    let mut done = 0usize;
+    while done < dst.len() {
+        let cur = off_in_lfb + (done as u64);
+        let lfb_chunk = (cur / PAGE_2M) as usize;
+        if lfb_chunk >= VTX_UEFI_LFB_CHUNKS {
+            return false;
+        }
+        let Some(Some(hpa)) = frames.frames.get(VTX_UEFI_RAM_CHUNKS + lfb_chunk) else {
+            return false;
+        };
+        let off = (cur & (PAGE_2M - 1)) as usize;
+        let take = (dst.len() - done).min((PAGE_2M as usize) - off);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (*hpa as *const u8).add(off),
+                dst.as_mut_ptr().add(done),
+                take,
+            );
+        }
+        done += take;
+    }
+    true
+}
+
+/// Runs the Intel VT-x Phase 16 UEFI/OVMF reset-vector, `fw_cfg`, CMOS/RTC, ACPI PM Timer,
+/// PCIe NVMe + MSI, Bochs VBE GOP, and sub-millisecond `CRNVTXU1` CoW fork probe
+/// (`POST /vm/vtx_uefi_ovmf_probe`).
+pub fn run_vtx_uefi_ovmf_probe() -> (&'static str, String) {
+    let vtx_probe = probe();
+    let Some(caps) = vtx_probe.caps else {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_uefi_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    };
+    if !vtx_probe.is_ready() || !caps.unrestricted_guest {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("unrestricted guest unsupported");
+        return (
+            "501 Not Implemented",
+            format_uefi_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 8,
+        minute: 15,
+        second: 42,
+    };
+
+    let run_res: Result<(VtxUefiProbeSummary, serde_json::Value), String> = (|| {
+        let frames = SparseVmFramesGuard::acquire(VTX_UEFI_TOTAL_CHUNKS)?;
+        // Copy 64 KiB UEFI flash ROM into chunk 18.
+        let rom = build_vtx_uefi_rom();
+        let rom_hpa = frames.frames[VTX_UEFI_ROM_CHUNK_IDX]
+            .ok_or_else(|| String::from("missing UEFI ROM HPA"))?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(rom.as_ptr(), rom_hpa as *mut u8, rom.len());
+        }
+
+        let vmx_root = VmxRootGuard::enter(caps)?;
+        let start_ns = cpu::now_nanos();
+        let mut base_plat = VtxUefiPlatform::new(VTX_UEFI_GUEST_RAM_BYTES, start_ns, utc);
+        let reset_guest = uefi_reset_vector_guest_state(&caps)
+            .map_err(|err| format!("reset vector VMCS build failed: {err:?}"))?;
+        let base_ept = build_uefi_ept(&caps, &frames, false)?;
+        let mut base_vcpu = VtxVcpu::new_configured_inner(
+            caps,
+            base_ept,
+            GuestRamBacking::ExternalBorrowed,
+            reset_guest,
+            VtxGuestRegs::default(),
+            VtxIrqInjector::new(),
+            Some(&vmx_root),
+        )?;
+        let base_vpid = base_vcpu.vpid;
+
+        let boot_t0 = cpu::now_nanos();
+        let (base_exits, guest_efer, guest_cs_ar) =
+            match base_vcpu.run_uefi_stage_loop(&mut base_plat, false, 4096)? {
+                UefiLoopStop::Checkpoint {
+                    exits,
+                    guest_efer,
+                    guest_cs_ar,
+                } => (exits, guest_efer, guest_cs_ar),
+                UefiLoopStop::Done { .. } => {
+                    return Err(String::from("base UEFI VM hit DONE before CHECKPOINT"));
+                }
+            };
+        let uefi_boot_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
+
+        let mut mb_bytes = [0u8; 128];
+        if !base_vcpu.read_guest_gpa_slice(VTX_UEFI_MAILBOX_GPA, &mut mb_bytes) {
+            return Err(String::from("failed reading base UEFI mailbox"));
+        }
+        let base_mb = VtxUefiMailbox::decode(&mb_bytes);
+
+        let transitioned_16_to_32_to_64 = (guest_efer & EFER_LMA) != 0
+            && (guest_cs_ar & (1 << 13)) != 0
+            && base_mb.stage32_marker == VTX_UEFI_STAGE32_MARKER
+            && base_mb.stage64_marker == VTX_UEFI_STAGE64_MARKER;
+
+        let fw_cfg_verified = base_mb.fw_cfg_sig == u32::from_le_bytes(*b"QEMU")
+            && base_mb.fw_cfg_dma_hi_sig == u32::from_le_bytes(*b"QEMU")
+            && base_mb.fw_cfg_dma_lo_sig == u32::from_le_bytes(*b" CFG")
+            && base_mb.fw_cfg_dma_status == 0
+            && base_mb.fw_cfg_e820_len == (VTX_UEFI_GUEST_RAM_BYTES as u64)
+            && base_plat.fw_cfg.dma_ops() >= 1;
+
+        let cmos_rtc_verified = base_mb.cmos_packed == 0x2601_0080;
+        let pm_timer_monotonic = base_mb.pm_timer_t1 > base_mb.pm_timer_t0;
+
+        let expected_nvme_id =
+            u32::from(VTX_UEFI_NVME_VENDOR_ID) | (u32::from(VTX_UEFI_NVME_DEVICE_ID) << 16);
+        let expected_bochs_id =
+            u32::from(VTX_UEFI_BOCHS_VENDOR_ID) | (u32::from(VTX_UEFI_BOCHS_DEVICE_ID) << 16);
+        let pcie_nvme_probed = base_mb.nvme_pci_id == expected_nvme_id
+            && base_mb.nvme_pci_class == VTX_UEFI_NVME_CLASS_REV
+            && (base_mb.nvme_bar0 & !0xF) == (VTX_UEFI_NVME_BAR0_GPA as u32)
+            && base_mb.bochs_pci_id == expected_bochs_id
+            && (base_mb.bochs_bar0 & !0xF) == (VTX_UEFI_BOCHS_LFB_GPA as u32)
+            && base_mb.nvme_vs == 0x0001_0400
+            && (base_mb.nvme_csts & 1) == 1;
+
+        let nvme_msi_count_base = base_mb.nvme_msi_count;
+        let nvme_msi_delivered = nvme_msi_count_base >= 4 && base_plat.nvme.msi_deliveries() >= 4;
+
+        let mut sec2 = [0u8; 512];
+        if !base_vcpu.read_guest_gpa_slice(VTX_UEFI_NVME_LBA2_GPA, &mut sec2) {
+            return Err(String::from("failed reading LBA 2 DMA buffer from base VM"));
+        }
+        let lba2_crc = crc32_ieee(&sec2);
+        let expected_lba2_crc = base_plat
+            .disk
+            .sector_crc32(VTX_UEFI_BOOT_LBA)
+            .ok_or_else(|| String::from("missing expected LBA 2 CRC"))?;
+        let nvme_sector_crc_ok =
+            lba2_crc == expected_lba2_crc && base_mb.nvme_lba2_magic == VTX_UEFI_BOOT_SECTOR_MAGIC;
+
+        let bochs_gop_enabled =
+            base_mb.vbe_id == u32::from(VBE_DISPI_ID5) && base_plat.gop.is_lfb_enabled();
+        let frame1 = base_plat
+            .gop
+            .scan_lfb_digest(|g, d| base_vcpu.read_guest_gpa_slice(g, d))
+            .ok_or_else(|| String::from("failed computing Bochs GOP Frame 1 digest"))?;
+
+        // Capture, encode, verify, and decode `CRNVTXU1` authenticated UEFI snapshot!
+        let vcpu_snap = base_vcpu.capture_snapshot(VTX_UEFI_GUEST_RAM_BYTES as u64)?;
+        let uefi_snap = base_plat.capture_uefi_snapshot(vcpu_snap, frame1.crc32, lba2_crc);
+        let encoded_snap = uefi_snap.encode();
+        let snapshot_bytes = encoded_snap.len();
+        let decoded_snap = VtxUefiSnapshot::decode(&encoded_snap)
+            .map_err(|err| format!("CRNVTXU1 decode failed: {err:?}"))?;
+        let snapshot_crc_ok = decoded_snap == uefi_snap;
+        let decoded_vcpu = decoded_snap
+            .decode_vcpu()
+            .map_err(|err| format!("CRNVTXU1 vCPU decode failed: {err:?}"))?;
+
+        // Release Base VMCS cleanly before launching CoW Clone directly in 64-bit Long Mode.
+        drop(base_vcpu);
+
+        // Pre-instantiate the static platform scaffold (disk + ACPI fw_cfg blobs) once, then
+        // time the live sub-millisecond CoW fork: CoW EPT + snapshot restore + VMCS + clone run!
+        let mut clone_plat = VtxUefiPlatform::new(VTX_UEFI_GUEST_RAM_BYTES, start_ns, utc);
+        let fork_t0 = cpu::now_nanos();
+        clone_plat
+            .restore_uefi_snapshot(&decoded_snap)
+            .map_err(|err| format!("restore_uefi_snapshot failed: {err}"))?;
+        let clone_ept = build_uefi_ept(&caps, &frames, true)?;
+        let mut clone_regs = VtxGuestRegs::from_arch_regs(decoded_vcpu.state.regs);
+        clone_regs.rax = VTX_UEFI_CLONE_TAG;
+        let clone_guest = decoded_vcpu.state.to_vmcs_guest_state();
+        let clone_irq = VtxIrqInjector::from_raw(
+            decoded_vcpu.state.pending_irqs,
+            decoded_vcpu.state.pending_nmi,
+        );
+        let mut clone_vcpu = VtxVcpu::new_configured_inner(
+            caps,
+            clone_ept,
+            GuestRamBacking::ExternalBorrowed,
+            clone_guest,
+            clone_regs,
+            clone_irq,
+            Some(&vmx_root),
+        )?;
+        let clone_vpid = clone_vcpu.vpid;
+
+        let (clone_exits, clone_tag_out, clone_lba4_out) =
+            match clone_vcpu.run_uefi_stage_loop(&mut clone_plat, true, 4096)? {
+                UefiLoopStop::Done {
+                    exits,
+                    clone_tag,
+                    lba4_magic,
+                } => (exits, clone_tag, lba4_magic),
+                UefiLoopStop::Checkpoint { .. } => {
+                    return Err(String::from("clone UEFI VM unexpectedly hit CHECKPOINT"));
+                }
+            };
+        let uefi_cow_fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+
+        let mut clone_mb_bytes = [0u8; 128];
+        if !clone_vcpu.read_guest_gpa_slice(VTX_UEFI_MAILBOX_GPA, &mut clone_mb_bytes) {
+            return Err(String::from("failed reading clone UEFI mailbox"));
+        }
+        let clone_mb = VtxUefiMailbox::decode(&clone_mb_bytes);
+
+        let mut sec4 = [0u8; 512];
+        if !clone_vcpu.read_guest_gpa_slice(VTX_UEFI_NVME_LBA4_GPA, &mut sec4) {
+            return Err(String::from(
+                "failed reading LBA 4 DMA buffer from clone VM",
+            ));
+        }
+        let lba4_crc = crc32_ieee(&sec4);
+        let expected_lba4_crc = clone_plat
+            .disk
+            .sector_crc32(VTX_UEFI_CLONE_LBA)
+            .ok_or_else(|| String::from("missing expected LBA 4 CRC"))?;
+        let nvme_clone_sector_crc_ok = lba4_crc == expected_lba4_crc
+            && clone_mb.nvme_lba4_magic == VTX_UEFI_CLONE_SECTOR_MAGIC
+            && clone_lba4_out == VTX_UEFI_CLONE_SECTOR_MAGIC;
+
+        let frame2 = clone_plat
+            .gop
+            .scan_lfb_digest(|g, d| clone_vcpu.read_guest_gpa_slice(g, d))
+            .ok_or_else(|| String::from("failed computing Bochs GOP Frame 2 digest"))?;
+
+        // Verify strict physical CoW isolation directly on Base backing frames!
+        let base_frame1_after = base_plat
+            .gop
+            .scan_lfb_digest(|g, d| read_lfb_from_sparse_frames(&frames, g, d))
+            .ok_or_else(|| String::from("failed verifying base LFB preservation"))?;
+        let base_frame1_preserved = base_frame1_after.crc32 == frame1.crc32;
+
+        let mut base_tag_after = [0u8; 8];
+        let mut base_lba4_after = [0u8; 8];
+        let _ = frames.read_gpa(VTX_UEFI_MAILBOX_GPA + 0x50, &mut base_tag_after);
+        let _ = frames.read_gpa(VTX_UEFI_NVME_LBA4_GPA, &mut base_lba4_after);
+        let clone_isolated = base_frame1_preserved
+            && clone_tag_out == VTX_UEFI_CLONE_TAG
+            && clone_mb.clone_tag == VTX_UEFI_CLONE_TAG
+            && u64::from_le_bytes(base_tag_after) == 0
+            && u64::from_le_bytes(base_lba4_after) == 0;
+
+        let clone_cow_4k_pages = clone_vcpu.cow_pages.len();
+        let clone_ept_stats = clone_vcpu
+            .ept
+            .hugepage_stats(VTX_UEFI_GUEST_RAM_BYTES as u64, clone_cow_4k_pages);
+
+        drop(clone_vcpu);
+        drop(vmx_root);
+        drop(frames);
+
+        let summary = VtxUefiProbeSummary {
+            reset_cs_base: VTX_UEFI_RESET_CS_BASE,
+            reset_rip: VTX_UEFI_RESET_RIP,
+            unrestricted_guest: caps.unrestricted_guest,
+            transitioned_16_to_32_to_64,
+            fw_cfg_verified,
+            cmos_rtc_verified,
+            pm_timer_monotonic,
+            pcie_nvme_probed,
+            nvme_msi_delivered,
+            nvme_msi_count_base,
+            nvme_msi_count_clone: clone_mb.nvme_msi_count,
+            nvme_sector_crc_ok,
+            nvme_clone_sector_crc_ok,
+            bochs_gop_enabled,
+            gop_frame1_crc: frame1.crc32,
+            gop_frame2_crc: frame2.crc32,
+            base_frame1_preserved,
+            snapshot_bytes,
+            snapshot_crc_ok,
+            uefi_cow_fork_us,
+            clone_cow_4k_pages,
+            clone_isolated,
+            arena_bytes_after: 0, // filled right after outer scope
+        };
+        let extra = serde_json::json!({
+            "uefi_boot_us": uefi_boot_us,
+            "base_exits": base_exits,
+            "clone_exits": clone_exits,
+            "base_vpid": base_vpid,
+            "clone_vpid": clone_vpid,
+            "pm_timer_t0": base_mb.pm_timer_t0,
+            "pm_timer_t1": base_mb.pm_timer_t1,
+            "lba2_crc32": lba2_crc,
+            "lba4_crc32": lba4_crc,
+            "gop_width": frame1.width,
+            "gop_height": frame1.height,
+            "gop_frame1_nonzero_px": frame1.non_zero_pixels,
+            "gop_frame2_nonzero_px": frame2.non_zero_pixels,
+            "clone_lazy_splits_2m_to_4k": clone_ept_stats.lazy_splits_2m_to_4k,
+            "clone_untouched_huge_2m": clone_ept_stats.huge_2m_leaves,
+        });
+        Ok((summary, extra))
+    })();
+
+    let (mut summary, extra) = match run_res {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_uefi_probe_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes();
+    let ok = summary.all_passed();
+    let mut payload = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "reset_cs_base": summary.reset_cs_base,
+        "reset_rip": summary.reset_rip,
+        "unrestricted_guest": summary.unrestricted_guest,
+        "transitioned_16_to_32_to_64": summary.transitioned_16_to_32_to_64,
+        "fw_cfg_verified": summary.fw_cfg_verified,
+        "cmos_rtc_verified": summary.cmos_rtc_verified,
+        "pm_timer_monotonic": summary.pm_timer_monotonic,
+        "pcie_nvme_probed": summary.pcie_nvme_probed,
+        "nvme_msi_delivered": summary.nvme_msi_delivered,
+        "nvme_msi_count_base": summary.nvme_msi_count_base,
+        "nvme_msi_count_clone": summary.nvme_msi_count_clone,
+        "nvme_sector_crc_ok": summary.nvme_sector_crc_ok,
+        "nvme_clone_sector_crc_ok": summary.nvme_clone_sector_crc_ok,
+        "bochs_gop_enabled": summary.bochs_gop_enabled,
+        "gop_frame1_crc": summary.gop_frame1_crc,
+        "gop_frame2_crc": summary.gop_frame2_crc,
+        "base_frame1_preserved": summary.base_frame1_preserved,
+        "snapshot_bytes": summary.snapshot_bytes,
+        "snapshot_crc_ok": summary.snapshot_crc_ok,
+        "uefi_cow_fork_us": summary.uefi_cow_fork_us,
+        "clone_cow_4k_pages": summary.clone_cow_4k_pages,
+        "clone_isolated": summary.clone_isolated,
+        "arena_bytes_after": summary.arena_bytes_after,
+        "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(String::from("UEFI Phase 16 invariant failed")) },
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = payload.to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_uefi_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "unrestricted_guest": false,
+        "transitioned_16_to_32_to_64": false,
+        "fw_cfg_verified": false,
+        "cmos_rtc_verified": false,
+        "pm_timer_monotonic": false,
+        "pcie_nvme_probed": false,
+        "nvme_msi_delivered": false,
+        "nvme_sector_crc_ok": false,
+        "bochs_gop_enabled": false,
+        "clone_isolated": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Single-owner multi-filesystem storage lease table and filesystem signature prober.
 //!
 //! Guarantees that no physical disk partition is ever mounted read-write by two kernels
@@ -5,9 +6,9 @@
 //! `exfat`, `vfat`, `f2fs`, and `iso9660`) while allowing arbitrary concurrent containers
 //! and CranOS native apps to share files safely through one isolated `storage-service` VM.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::block_volume::PhysicalExtent;
 use crate::disk_look::{DiskPartition, Look};
@@ -208,23 +209,42 @@ impl PartitionDesc {
         file.overlaps(self.disk_idx, self.byte_start, self.byte_end())
     }
 
-    /// Formats the compact VirtIO-blk serial (`<= 20` bytes): `"p{slot}:{vol}:{fs}:{rw|rc|ro}"`.
-    /// `rc` is a writable volume with a claimed file. A service that knows no claims reads it as `ro`.
-    pub fn virtio_serial(&self, slot: usize, rw: bool, claimed: bool) -> String {
+    /// Formats the compact VirtIO-blk serial (`<= 20` bytes) into `out` without extra allocations.
+    pub fn write_virtio_serial(&self, slot: usize, rw: bool, claimed: bool, out: &mut String) {
         let mode = match (rw, claimed) {
             (false, _) => "ro",
             (true, false) => "rw",
             (true, true) => "rc",
         };
         let fs = self.fs_kind.linux_mount_type().unwrap_or("auto");
-        let full = format!("p{slot}:{}:{fs}:{mode}", self.vol_name);
-        if full.len() <= VIRTIO_BLK_ID_BYTES {
-            full
-        } else {
-            // Preserve slot, vol_name, and mode within 20 bytes if a future label is long.
-            let short = format!("p{slot}:{}:{mode}", self.vol_name);
-            short.chars().take(VIRTIO_BLK_ID_BYTES).collect()
+        let slot_digits = decimal_len(slot);
+        let full_len = 1 + slot_digits + 1 + self.vol_name.len() + 1 + fs.len() + 1 + 2;
+        out.clear();
+        if full_len <= VIRTIO_BLK_ID_BYTES {
+            out.reserve(full_len);
+            let _ = write!(out, "p{slot}:{}:{fs}:{mode}", self.vol_name);
+            return;
         }
+        // Preserve slot, vol_name, and mode within 20 bytes if a future label is long.
+        let mut slot_buf = [0u8; 20];
+        let slot_str = format_decimal_usize(slot, &mut slot_buf);
+        let short_len = 1 + slot_str.len() + 1 + self.vol_name.len() + 1 + 2;
+        out.reserve(short_len.min(VIRTIO_BLK_ID_BYTES));
+        let mut rem = VIRTIO_BLK_ID_BYTES;
+        push_limited_chars(out, &mut rem, "p");
+        push_limited_chars(out, &mut rem, slot_str);
+        push_limited_chars(out, &mut rem, ":");
+        push_limited_chars(out, &mut rem, &self.vol_name);
+        push_limited_chars(out, &mut rem, ":");
+        push_limited_chars(out, &mut rem, mode);
+    }
+
+    /// Formats the compact VirtIO-blk serial (`<= 20` bytes): `"p{slot}:{vol}:{fs}:{rw|rc|ro}"`.
+    /// `rc` is a writable volume with a claimed file. A service that knows no claims reads it as `ro`.
+    pub fn virtio_serial(&self, slot: usize, rw: bool, claimed: bool) -> String {
+        let mut out = String::new();
+        self.write_virtio_serial(slot, rw, claimed, &mut out);
+        out
     }
 }
 
@@ -319,12 +339,18 @@ struct FileClaim {
     extents: Vec<PhysicalExtent>,
     /// The start and the end of the parts in the order of the disk.
     spans: Vec<(u64, u64)>,
+    min_start: u64,
+    max_end: u64,
 }
 
 impl FileClaim {
+    #[inline]
     fn overlaps(&self, disk_idx: usize, start: u64, end: u64) -> bool {
+        if self.disk_idx != disk_idx || start >= self.max_end || end <= self.min_start {
+            return false;
+        }
         let next = self.spans.partition_point(|span| span.1 <= start);
-        self.disk_idx == disk_idx && self.spans.get(next).is_some_and(|span| span.0 < end)
+        self.spans.get(next).is_some_and(|span| span.0 < end)
     }
 }
 
@@ -381,32 +407,83 @@ pub fn ext4_is_settled(superblock: &[u8; 1024]) -> bool {
         && first_orphan == 0
 }
 
+/// Encodes the parts of a file for the storage service into caller-owned `out` without reallocating.
+pub fn parts_to_bytes_into(
+    partition: &PartitionDesc,
+    extents: &[PhysicalExtent],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(extents.len().saturating_mul(PART_BYTES));
+    for extent in extents {
+        let rel = extent.phys_start.wrapping_sub(partition.byte_start);
+        out.extend_from_slice(&rel.to_le_bytes());
+        out.extend_from_slice(&extent.len.to_le_bytes());
+    }
+}
+
 /// Writes the parts of a file for the storage service. It counts from the start of the partition.
 pub fn parts_to_bytes(partition: &PartitionDesc, extents: &[PhysicalExtent]) -> Vec<u8> {
-    let place = |extent: &PhysicalExtent| extent.phys_start.wrapping_sub(partition.byte_start).to_le_bytes();
-    extents.iter().flat_map(|extent| [place(extent), extent.len.to_le_bytes()]).flatten().collect()
+    let mut out = Vec::new();
+    parts_to_bytes_into(partition, extents, &mut out);
+    out
+}
+
+/// Decodes and validates the parts of the first `bytes` of a file into `out` without reallocating.
+pub fn parts_from_bytes_into(
+    partition: &PartitionDesc,
+    bytes: u64,
+    reply: &[u8],
+    out: &mut Vec<PhysicalExtent>,
+) -> bool {
+    out.clear();
+    if !reply.len().is_multiple_of(PART_BYTES) || reply.len() / PART_BYTES > MAX_PARTS {
+        return false;
+    }
+    let count = reply.len() / PART_BYTES;
+    out.reserve(count);
+    let mut done = 0u64;
+    let (chunks, _) = reply.as_chunks::<PART_BYTES>();
+    for part in chunks {
+        let at = u64::from_le_bytes([
+            part[0], part[1], part[2], part[3], part[4], part[5], part[6], part[7],
+        ]);
+        let len = u64::from_le_bytes([
+            part[8], part[9], part[10], part[11], part[12], part[13], part[14], part[15],
+        ]);
+        let whole = len != 0 && at.is_multiple_of(4096) && len.is_multiple_of(4096);
+        let Some(end) = at.checked_add(len) else {
+            out.clear();
+            return false;
+        };
+        if !whole || end > partition.byte_len {
+            out.clear();
+            return false;
+        }
+        out.push(PhysicalExtent {
+            log_start: done,
+            phys_start: partition.byte_start + at,
+            len,
+        });
+        let Some(next_done) = done.checked_add(len) else {
+            out.clear();
+            return false;
+        };
+        done = next_done;
+    }
+    if done == bytes && done != 0 {
+        true
+    } else {
+        out.clear();
+        false
+    }
 }
 
 /// Reads the parts of the first `bytes` of a file. The storage service reads disks that nobody
 /// checked, so its reply is checked here.
 pub fn parts_from_bytes(partition: &PartitionDesc, bytes: u64, reply: &[u8]) -> Option<Vec<PhysicalExtent>> {
     let mut extents = Vec::new();
-    let mut done = 0u64;
-    if !reply.len().is_multiple_of(PART_BYTES) || reply.len() / PART_BYTES > MAX_PARTS {
-        return None;
-    }
-    for part in reply.chunks_exact(PART_BYTES) {
-        let (at, len) = part.split_at(8);
-        let at = u64::from_le_bytes(at.try_into().ok()?);
-        let len = u64::from_le_bytes(len.try_into().ok()?);
-        let whole = len != 0 && at.is_multiple_of(4096) && len.is_multiple_of(4096);
-        if !whole || at.checked_add(len)? > partition.byte_len {
-            return None;
-        }
-        extents.push(PhysicalExtent { log_start: done, phys_start: partition.byte_start + at, len });
-        done = done.checked_add(len)?;
-    }
-    (done == bytes && done != 0).then_some(extents)
+    parts_from_bytes_into(partition, bytes, reply, &mut extents).then_some(extents)
 }
 
 /// An ext4 volume with the name `vol<number>`.
@@ -419,7 +496,6 @@ pub struct Ext4Part {
 
 /// Single-owner partition lease table preventing dual-mount corruption between CranOS,
 /// legacy `CRANVOL1` volumes, and the isolated multi-FS `storage-service` VM.
-#[derive(Default)]
 pub struct StorageLeaseTable {
     entries: Vec<PartitionEntry>,
     legacy_ranges: Vec<LegacyRange>,
@@ -438,6 +514,12 @@ pub struct StorageLeaseTable {
     pub windows: Vec<(String, WindowsDisk)>,
 }
 
+impl Default for StorageLeaseTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StorageLeaseTable {
     pub const fn new() -> Self {
         Self {
@@ -454,10 +536,15 @@ impl StorageLeaseTable {
         }
     }
 
+    #[inline]
+    fn windows_close_reason(windows: &[(String, WindowsDisk)], desc: &PartitionDesc) -> Option<&'static str> {
+        windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, *name == desc.vol_name))
+    }
+
     /// Reason why Windows closes this volume for changes.
     pub fn closed_by_windows(&self, vol: &str) -> Option<&'static str> {
         let desc = &self.entries.iter().find(|entry| entry.desc.vol_name == vol)?.desc;
-        self.windows.iter().find_map(|(name, state)| state.closes(desc.fs_kind, name == vol))
+        Self::windows_close_reason(&self.windows, desc)
     }
 
     /// Keeps what a look at a disk found: the memory of a sleeping Linux and the state of each NTFS volume by
@@ -511,9 +598,15 @@ impl StorageLeaseTable {
     /// Gives the new volumes of a disk their names after a look. Returns the ext4 volumes with the numbers in their
     /// names, so the reader of the kernel and the service mean the same volume.
     pub fn name_volumes(&mut self, disk: usize, found: &Look, sector_size: usize, is_writable: bool) -> Vec<Ext4Part> {
-        let named = found.parts.iter().filter(|(part, _)| !part.is_esp);
-        let kinds: Vec<_> = named.map(|(part, probe)| (part.part_num, probe.kind())).collect();
-        if self.answers_too_late(disk, &kinds) {
+        let was_read = self.memory.get(disk).is_some_and(Option::is_some);
+        if !was_read
+            && found
+                .parts
+                .iter()
+                .filter(|(part, _)| !part.is_esp)
+                .any(|(part, probe)| self.check_late_part(disk, part.part_num, probe.kind()))
+        {
+            self.renamed = Some(disk);
             return Vec::new();
         }
         let mut ext4 = Vec::new();
@@ -583,28 +676,44 @@ impl StorageLeaseTable {
     pub fn answers_too_late(&mut self, disk: usize, parts: &[(usize, FsKind)]) -> bool {
         // A partition that comes after a whole look is a new one, so it takes the next name.
         let was_read = self.memory.get(disk).is_some_and(Option::is_some);
-        let took_name = |desc: &PartitionDesc, part: usize, kind: FsKind| {
-            (desc.disk_idx, desc.part_num) > (disk, part)
-                && desc.fs_kind == kind
-                && desc.vol_name.starts_with(kind.vol_prefix())
-        };
-        let is_late = !was_read
-            && parts.iter().any(|&(part, kind)| {
-                let is_known = |desc: &PartitionDesc| (desc.disk_idx, desc.part_num) == (disk, part);
-                self.entries.iter().all(|entry| !is_known(&entry.desc))
-                    && self.entries.iter().any(|entry| took_name(&entry.desc, part, kind))
-            });
+        let is_late = !was_read && parts.iter().any(|&(part, kind)| self.check_late_part(disk, part, kind));
         if is_late {
             self.renamed = Some(disk);
         }
         is_late
     }
 
+    fn check_late_part(&self, disk: usize, part: usize, kind: FsKind) -> bool {
+        let is_known = |desc: &PartitionDesc| (desc.disk_idx, desc.part_num) == (disk, part);
+        let took_name = |desc: &PartitionDesc| {
+            (desc.disk_idx, desc.part_num) > (disk, part)
+                && desc.fs_kind == kind
+                && desc.vol_name.starts_with(kind.vol_prefix())
+        };
+        self.entries.iter().all(|entry| !is_known(&entry.desc))
+            && self.entries.iter().any(|entry| took_name(&entry.desc))
+    }
+
     /// The first name that no volume of this file system has.
     pub fn free_name(&self, kind: FsKind) -> String {
-        let name = |number: usize| format!("{}{number}", kind.vol_prefix());
-        let is_free = |name: &String| self.entries.iter().all(|entry| entry.desc.vol_name != *name);
-        (0..).map(name).find(is_free).unwrap_or_default()
+        let prefix = kind.vol_prefix();
+        let mut stack = [0u8; 32];
+        let p_len = prefix.len().min(stack.len());
+        stack[..p_len].copy_from_slice(&prefix.as_bytes()[..p_len]);
+        let mut num_buf = [0u8; 20];
+        for number in 0.. {
+            let digits = format_decimal_usize(number, &mut num_buf);
+            let total = p_len + digits.len();
+            if total <= stack.len() {
+                stack[p_len..total].copy_from_slice(digits.as_bytes());
+                if let Ok(candidate) = core::str::from_utf8(&stack[..total])
+                    && self.entries.iter().all(|entry| entry.desc.vol_name != candidate)
+                {
+                    return String::from(candidate);
+                }
+            }
+        }
+        String::new()
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -696,7 +805,17 @@ impl StorageLeaseTable {
         }
         self.last_file += 1;
         let id = self.last_file;
-        self.files.push(FileClaim { id, disk_idx, path: String::from(path), extents, spans });
+        let min_start = spans[0].0;
+        let max_end = spans[spans.len() - 1].1;
+        self.files.push(FileClaim {
+            id,
+            disk_idx,
+            path: String::from(path),
+            extents,
+            spans,
+            min_start,
+            max_end,
+        });
         Ok(id)
     }
 
@@ -840,10 +959,10 @@ impl StorageLeaseTable {
     pub fn claim_partitions_for_service(&mut self, takes: impl Fn(usize) -> bool) -> (u64, Vec<LeasedPartitionSlot>) {
         self.last_generation = self.last_generation.wrapping_add(1).max(1);
         let generation = self.last_generation;
-        let mut slots = Vec::new();
-        let by_windows: Vec<bool> =
-            self.entries.iter().map(|entry| self.closed_by_windows(&entry.desc.vol_name).is_some()).collect();
-        for (entry, by_windows) in self.entries.iter_mut().zip(by_windows) {
+        let max_slots = self.entries.len().min(MAX_STORAGE_PARTITIONS);
+        let mut slots = Vec::with_capacity(max_slots);
+        let closed = self.closed.is_closed();
+        for entry in &mut self.entries {
             if slots.len() >= MAX_STORAGE_PARTITIONS {
                 break;
             }
@@ -857,7 +976,8 @@ impl StorageLeaseTable {
             if entry.desc.is_esp {
                 continue;
             }
-            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !self.closed.is_closed() && !by_windows;
+            let by_windows = Self::windows_close_reason(&self.windows, &entry.desc).is_some();
+            let rw = entry.desc.writable_backing && entry.desc.fs_kind.supports_rw() && !closed && !by_windows;
             let slot = slots.len();
             let claimed = self.files.iter().any(|file| entry.desc.holds(file));
             let serial = entry.desc.virtio_serial(slot, rw, claimed);
@@ -1088,5 +1208,41 @@ impl StorageLeaseTable {
             .iter()
             .map(|e| (e.desc.clone(), e.owner))
             .collect()
+    }
+}
+
+#[inline]
+const fn decimal_len(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+#[inline]
+fn format_decimal_usize(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY-free ASCII digits always valid UTF-8.
+    core::str::from_utf8(&buf[idx..]).unwrap_or("0")
+}
+
+#[inline]
+fn push_limited_chars(out: &mut String, rem: &mut usize, s: &str) {
+    for ch in s.chars() {
+        if *rem == 0 {
+            break;
+        }
+        out.push(ch);
+        *rem -= 1;
     }
 }

@@ -1,4 +1,5 @@
-use alloc::format;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use core::fmt::{Display, Formatter};
 
@@ -138,6 +139,20 @@ pub struct CalibrationUpdateResult {
     pub error: Option<CalibrationError>,
 }
 
+/// Zero-allocation outcome returned by [`VrPlayspaceCalibration::apply_head_floor_reading_into`]
+/// and [`VrPlayspaceCalibration::apply_float_pose_reading_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalibrationOutcome {
+    /// Validated effective eye height above floor always guaranteed `>= 700 mm`.
+    pub effective_eye_height_mm: u16,
+    /// Validated effective floor coordinate in millimeters.
+    pub floor_y_mm: i32,
+    /// `true` when invalid input was intercepted and substituted with last valid calibration.
+    pub guard_triggered: bool,
+    /// Detailed calibration error variant when `guard_triggered == true`.
+    pub error: Option<CalibrationError>,
+}
+
 /// Playspace calibration guard ensuring a game launch never places the player's head on the floor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VrPlayspaceCalibration {
@@ -239,16 +254,16 @@ impl VrPlayspaceCalibration {
         };
     }
 
-    /// Applies an incoming `(head_y_mm, floor_y_mm)` tracking measurement under `mode`.
-    ///
-    /// Rejects zero/negative/floor-collapsed eye heights and non-physiological extremes while
-    /// substituting the last valid calibrated eye height and recording a diagnostic warning.
-    pub fn apply_head_floor_reading(
+    /// Applies an incoming `(head_y_mm, floor_y_mm)` tracking measurement into caller-supplied
+    /// optional warning buffer `warning_out` with zero heap allocations when `warning_out` is
+    /// `None` (or already holds capacity).
+    pub fn apply_head_floor_reading_into(
         &mut self,
         mode: PlayspaceMode,
         head_y_mm: i32,
         floor_y_mm: i32,
-    ) -> CalibrationUpdateResult {
+        warning_out: Option<&mut String>,
+    ) -> CalibrationOutcome {
         self.mode = mode;
         let fallback_eye = match mode {
             PlayspaceMode::Standing => self.last_valid_standing_mm,
@@ -258,16 +273,18 @@ impl VrPlayspaceCalibration {
         if !(MIN_FLOOR_OFFSET_MM..=MAX_FLOOR_OFFSET_MM).contains(&floor_y_mm) {
             self.eye_height_mm = fallback_eye;
             self.guard_triggers = self.guard_triggers.saturating_add(1);
-            let msg = format!(
-                "floor offset {floor_y_mm} mm out of range; keeping floor {} mm and eye {fallback_eye} mm",
-                self.floor_y_mm
+            record_warning(
+                &mut self.last_warning,
+                warning_out,
+                format_args!(
+                    "floor offset {floor_y_mm} mm out of range; keeping floor {} mm and eye {fallback_eye} mm",
+                    self.floor_y_mm
+                ),
             );
-            self.last_warning = Some(msg.clone());
-            return CalibrationUpdateResult {
+            return CalibrationOutcome {
                 effective_eye_height_mm: fallback_eye,
                 floor_y_mm: self.floor_y_mm,
                 guard_triggered: true,
-                warning: Some(msg),
                 error: Some(CalibrationError::InvalidFloorOffset(floor_y_mm)),
             };
         }
@@ -281,13 +298,15 @@ impl VrPlayspaceCalibration {
                 raw_eye_mm,
                 applied_floor_y_mm: floor_y_mm,
             };
-            let msg = format!("{err}; substituted calibrated eye height {fallback_eye} mm");
-            self.last_warning = Some(msg.clone());
-            return CalibrationUpdateResult {
+            record_warning(
+                &mut self.last_warning,
+                warning_out,
+                format_args!("{err}; substituted calibrated eye height {fallback_eye} mm"),
+            );
+            return CalibrationOutcome {
                 effective_eye_height_mm: fallback_eye,
                 floor_y_mm: self.floor_y_mm,
                 guard_triggered: true,
-                warning: Some(msg),
                 error: Some(err),
             };
         }
@@ -296,13 +315,15 @@ impl VrPlayspaceCalibration {
             self.eye_height_mm = fallback_eye;
             self.guard_triggers = self.guard_triggers.saturating_add(1);
             let err = CalibrationError::EyeHeightOutOfBounds { mode, raw_eye_mm };
-            let msg = format!("{err}; keeping calibrated eye height {fallback_eye} mm");
-            self.last_warning = Some(msg.clone());
-            return CalibrationUpdateResult {
+            record_warning(
+                &mut self.last_warning,
+                warning_out,
+                format_args!("{err}; keeping calibrated eye height {fallback_eye} mm"),
+            );
+            return CalibrationOutcome {
                 effective_eye_height_mm: fallback_eye,
                 floor_y_mm: self.floor_y_mm,
                 guard_triggered: true,
-                warning: Some(msg),
                 error: Some(err),
             };
         };
@@ -311,13 +332,15 @@ impl VrPlayspaceCalibration {
             self.eye_height_mm = fallback_eye;
             self.guard_triggers = self.guard_triggers.saturating_add(1);
             let err = CalibrationError::EyeHeightOutOfBounds { mode, raw_eye_mm };
-            let msg = format!("{err}; keeping calibrated eye height {fallback_eye} mm");
-            self.last_warning = Some(msg.clone());
-            return CalibrationUpdateResult {
+            record_warning(
+                &mut self.last_warning,
+                warning_out,
+                format_args!("{err}; keeping calibrated eye height {fallback_eye} mm"),
+            );
+            return CalibrationOutcome {
                 effective_eye_height_mm: fallback_eye,
                 floor_y_mm: self.floor_y_mm,
                 guard_triggered: true,
-                warning: Some(msg),
                 error: Some(err),
             };
         }
@@ -328,12 +351,69 @@ impl VrPlayspaceCalibration {
             PlayspaceMode::Standing => self.last_valid_standing_mm = eye_u16,
             PlayspaceMode::Seated => self.last_valid_seated_mm = eye_u16,
         }
-        CalibrationUpdateResult {
+        CalibrationOutcome {
             effective_eye_height_mm: eye_u16,
             floor_y_mm,
             guard_triggered: false,
-            warning: None,
             error: None,
+        }
+    }
+
+    /// Zero-allocation float-meter pose calibration guard updating state cleanly against NaN/Inf.
+    pub fn apply_float_pose_reading_into(
+        &mut self,
+        mode: PlayspaceMode,
+        head_y_m: f32,
+        floor_y_m: f32,
+        warning_out: Option<&mut String>,
+    ) -> CalibrationOutcome {
+        if !head_y_m.is_finite() || !floor_y_m.is_finite() {
+            let fallback_eye = match mode {
+                PlayspaceMode::Standing => self.last_valid_standing_mm,
+                PlayspaceMode::Seated => self.last_valid_seated_mm,
+            };
+            self.mode = mode;
+            self.eye_height_mm = fallback_eye;
+            self.guard_triggers = self.guard_triggers.saturating_add(1);
+            record_warning(
+                &mut self.last_warning,
+                warning_out,
+                format_args!("non-finite head/floor pose; kept last calibrated eye height"),
+            );
+            return CalibrationOutcome {
+                effective_eye_height_mm: fallback_eye,
+                floor_y_mm: self.floor_y_mm,
+                guard_triggered: true,
+                error: Some(CalibrationError::EyeHeightCollapsedToFloor {
+                    mode,
+                    raw_eye_mm: 0,
+                    applied_floor_y_mm: self.floor_y_mm,
+                }),
+            };
+        }
+        let head_mm = libm::roundf((head_y_m * 1000.0).clamp(-100_000.0, 100_000.0)) as i32;
+        let floor_mm = libm::roundf((floor_y_m * 1000.0).clamp(-100_000.0, 100_000.0)) as i32;
+        self.apply_head_floor_reading_into(mode, head_mm, floor_mm, warning_out)
+    }
+
+    /// Applies an incoming `(head_y_mm, floor_y_mm)` tracking measurement under `mode`.
+    ///
+    /// Rejects zero/negative/floor-collapsed eye heights and non-physiological extremes while
+    /// substituting the last valid calibrated eye height and recording a diagnostic warning.
+    pub fn apply_head_floor_reading(
+        &mut self,
+        mode: PlayspaceMode,
+        head_y_mm: i32,
+        floor_y_mm: i32,
+    ) -> CalibrationUpdateResult {
+        let mut msg = String::new();
+        let res = self.apply_head_floor_reading_into(mode, head_y_mm, floor_y_mm, Some(&mut msg));
+        CalibrationUpdateResult {
+            effective_eye_height_mm: res.effective_eye_height_mm,
+            floor_y_mm: res.floor_y_mm,
+            guard_triggered: res.guard_triggered,
+            warning: if res.guard_triggered { Some(msg) } else { None },
+            error: res.error,
         }
     }
 
@@ -344,30 +424,44 @@ impl VrPlayspaceCalibration {
         head_y_m: f32,
         floor_y_m: f32,
     ) -> CalibrationUpdateResult {
-        if !head_y_m.is_finite() || !floor_y_m.is_finite() {
-            let fallback_eye = match mode {
-                PlayspaceMode::Standing => self.last_valid_standing_mm,
-                PlayspaceMode::Seated => self.last_valid_seated_mm,
-            };
-            self.mode = mode;
-            self.eye_height_mm = fallback_eye;
-            self.guard_triggers = self.guard_triggers.saturating_add(1);
-            let msg = String::from("non-finite head/floor pose; kept last calibrated eye height");
-            self.last_warning = Some(msg.clone());
-            return CalibrationUpdateResult {
-                effective_eye_height_mm: fallback_eye,
-                floor_y_mm: self.floor_y_mm,
-                guard_triggered: true,
-                warning: Some(msg),
-                error: Some(CalibrationError::EyeHeightCollapsedToFloor {
-                    mode,
-                    raw_eye_mm: 0,
-                    applied_floor_y_mm: self.floor_y_mm,
-                }),
-            };
+        let mut msg = String::new();
+        let res = self.apply_float_pose_reading_into(mode, head_y_m, floor_y_m, Some(&mut msg));
+        CalibrationUpdateResult {
+            effective_eye_height_mm: res.effective_eye_height_mm,
+            floor_y_mm: res.floor_y_mm,
+            guard_triggered: res.guard_triggered,
+            warning: if res.guard_triggered { Some(msg) } else { None },
+            error: res.error,
         }
-        let head_mm = libm::roundf((head_y_m * 1000.0).clamp(-100_000.0, 100_000.0)) as i32;
-        let floor_mm = libm::roundf((floor_y_m * 1000.0).clamp(-100_000.0, 100_000.0)) as i32;
-        self.apply_head_floor_reading(mode, head_mm, floor_mm)
+    }
+}
+
+fn record_warning(
+    slot: &mut Option<String>,
+    warning_out: Option<&mut String>,
+    args: core::fmt::Arguments<'_>,
+) {
+    let Some(out) = warning_out else {
+        return;
+    };
+    out.clear();
+    if out.capacity() < 128 {
+        out.reserve(128);
+    }
+    let _ = core::fmt::write(out, args);
+    assign_opt_str(slot, out);
+}
+
+fn assign_opt_str(slot: &mut Option<String>, val: &str) {
+    match slot {
+        Some(existing) => {
+            existing.clear();
+            existing.push_str(val);
+        }
+        None => {
+            let mut s = String::with_capacity(val.len().max(128));
+            s.push_str(val);
+            *slot = Some(s);
+        }
     }
 }

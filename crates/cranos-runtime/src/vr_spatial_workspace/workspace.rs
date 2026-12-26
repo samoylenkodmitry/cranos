@@ -1,4 +1,5 @@
-use alloc::format;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter};
@@ -296,15 +297,23 @@ impl VrSpatialWorkspace {
             .map(|s| s.pose)
     }
 
-    pub(crate) fn upsert_saved_layout(&mut self, entry: SavedPanelLayout) {
-        if let Some(existing) = self
-            .saved_layouts
+    fn upsert_saved_layout_borrowed(
+        saved_layouts: &mut Vec<SavedPanelLayout>,
+        host_key: &str,
+        panel_key: &str,
+        pose: SpatialPose,
+    ) {
+        if let Some(existing) = saved_layouts
             .iter_mut()
-            .find(|s| s.host_key == entry.host_key && s.panel_key == entry.panel_key)
+            .find(|s| s.host_key == host_key && s.panel_key == panel_key)
         {
-            *existing = entry;
-        } else if self.saved_layouts.len() < super::persistence::MAX_SAVED_PANELS {
-            self.saved_layouts.push(entry);
+            existing.pose = pose;
+        } else if saved_layouts.len() < super::persistence::MAX_SAVED_PANELS {
+            saved_layouts.push(SavedPanelLayout {
+                host_key: String::from(host_key),
+                panel_key: String::from(panel_key),
+                pose,
+            });
         }
     }
 
@@ -316,8 +325,32 @@ impl VrSpatialWorkspace {
 
     fn next_arc_pose(&self, phys_w: f32, curvature_rad: f32) -> SpatialPose {
         let half_w = 0.5 * phys_w;
-        // Try primary eye-level arc (radius 2.0m), then upper outer shelf if full.
+        // Precompute visible panel arc intervals once per shelf (<=32 panels) instead of calling
+        // sqrtf/atan2f inside the candidate angle loop (~180x fewer trig operations).
+        let mut occupied = [(0.0f32, 0.0f32); MAX_SPATIAL_PANELS];
         for &(radius, y_off) in &[(DEFAULT_ARC_RADIUS_M, 0.0f32), (2.30, 0.58)] {
+            let mut occ_len = 0usize;
+            for existing in &self.panels {
+                if !existing.visible {
+                    continue;
+                }
+                if (existing.pose.position.y - (self.eye_height_m + y_off)).abs() > 0.35 {
+                    continue;
+                }
+                let ex = existing.pose.position.x;
+                let ez = existing.pose.position.z;
+                let er = libm::sqrtf(ex * ex + ez * ez);
+                if (er - radius).abs() > 0.35 {
+                    continue;
+                }
+                let e_theta = libm::atan2f(ex, -ez);
+                let e_half = (0.5 * existing.physical_size_m[0] * existing.pose.scale
+                    + 0.5 * ARC_PANEL_GAP_M)
+                    / radius;
+                occupied[occ_len] = (e_theta - e_half, e_theta + e_half);
+                occ_len += 1;
+            }
+
             let half_span = (half_w + 0.5 * ARC_PANEL_GAP_M) / radius;
             let step = 0.05f32;
             let max_steps = (2.35 / step) as i32;
@@ -332,25 +365,9 @@ impl VrSpatialWorkspace {
                 for &theta in &angles[..limit] {
                     let c_min = theta - half_span;
                     let c_max = theta + half_span;
-                    let overlaps = self.panels.iter().any(|existing| {
-                        if !existing.visible {
-                            return false;
-                        }
-                        if (existing.pose.position.y - (self.eye_height_m + y_off)).abs() > 0.35 {
-                            return false;
-                        }
-                        let ex = existing.pose.position.x;
-                        let ez = existing.pose.position.z;
-                        let er = libm::sqrtf(ex * ex + ez * ez);
-                        if (er - radius).abs() > 0.35 {
-                            return false;
-                        }
-                        let e_theta = libm::atan2f(ex, -ez);
-                        let e_half = (0.5 * existing.physical_size_m[0] * existing.pose.scale
-                            + 0.5 * ARC_PANEL_GAP_M)
-                            / radius;
-                        !(c_max <= e_theta - e_half || c_min >= e_theta + e_half)
-                    });
+                    let overlaps = occupied[..occ_len]
+                        .iter()
+                        .any(|&(e_min, e_max)| !(c_max <= e_min || c_min >= e_max));
                     if !overlaps {
                         return curved_arc_pose(
                             theta,
@@ -396,13 +413,15 @@ impl VrSpatialWorkspace {
         }
         let phys = physical_size_from_px(desktop_size_px, 1.50)?;
 
-        let (host_id, is_new_host) =
-            if let Some(existing) = self.hosts.iter_mut().find(|h| h.host_key == host_key) {
-                existing.label = label.clone();
+        let (host_id, is_new_host, host_idx) =
+            if let Some(pos) = self.hosts.iter().position(|h| h.host_key == host_key) {
+                let existing = &mut self.hosts[pos];
+                existing.label.clear();
+                existing.label.push_str(&label);
                 existing.transport = transport;
                 existing.connected = true;
                 existing.desktop_size_px = desktop_size_px;
-                (existing.id, false)
+                (existing.id, false, pos)
             } else {
                 let connected_count = self.hosts.iter().filter(|h| h.connected).count();
                 if connected_count >= MAX_SPATIAL_HOSTS {
@@ -417,22 +436,32 @@ impl VrSpatialWorkspace {
                 }
                 let id = SpatialHostId(self.next_host_id);
                 self.next_host_id = self.next_host_id.wrapping_add(1).max(1);
+                let pos = self.hosts.len();
                 self.hosts.push(SpatialHostInfo {
                     id,
-                    host_key: host_key.clone(),
-                    label: label.clone(),
+                    host_key,
+                    label,
                     transport,
                     connected: true,
                     desktop_size_px,
                 });
-                (id, true)
+                (id, true, pos)
             };
 
-        let has_desktop = self
+        let existing_desktop_pos = self
             .panels
             .iter()
-            .any(|p| p.host_id == host_id && matches!(p.source, PanelSource::HostDesktop));
-        if !has_desktop {
+            .position(|p| p.host_id == host_id && matches!(p.source, PanelSource::HostDesktop));
+        if let Some(dpos) = existing_desktop_pos {
+            let new_title = self.hosts[host_idx].label.as_str();
+            let p = &mut self.panels[dpos];
+            p.title.clear();
+            p.title.push_str(new_title);
+            p.size_px = desktop_size_px;
+            p.physical_size_m = phys;
+            p.visible = true;
+            self.bump_revision();
+        } else {
             if self.panels.len() >= MAX_SPATIAL_PANELS {
                 if is_new_host {
                     self.hosts.pop();
@@ -442,17 +471,18 @@ impl VrSpatialWorkspace {
                 ));
             }
             let pose = self
-                .saved_pose_for(&host_key, "desktop")
+                .saved_pose_for(&self.hosts[host_idx].host_key, "desktop")
                 .unwrap_or_else(|| self.next_arc_pose(phys[0], DEFAULT_DESKTOP_CURVATURE_RAD));
             let pid = SpatialPanelId(self.next_panel_id);
             self.next_panel_id = self.next_panel_id.wrapping_add(1).max(1);
             let rev = self.bump_revision();
             let focus_this = self.focused_panel().is_none();
+            let title = self.hosts[host_idx].label.clone();
             self.panels.push(SpatialPanel {
                 id: pid,
                 host_id,
                 panel_key: String::from("desktop"),
-                title: label,
+                title,
                 source: PanelSource::HostDesktop,
                 size_px: desktop_size_px,
                 physical_size_m: phys,
@@ -461,16 +491,6 @@ impl VrSpatialWorkspace {
                 focused: focus_this,
                 revision: rev,
             });
-        } else if let Some(p) = self
-            .panels
-            .iter_mut()
-            .find(|p| p.host_id == host_id && matches!(p.source, PanelSource::HostDesktop))
-        {
-            p.title = label;
-            p.size_px = desktop_size_px;
-            p.physical_size_m = phys;
-            p.visible = true;
-            self.bump_revision();
         }
 
         Ok(host_id)
@@ -501,10 +521,10 @@ impl VrSpatialWorkspace {
         {
             return Err(WorkspaceError::InvalidIdentifier("invalid container_key"));
         }
-        let Some(host) = self.hosts.iter().find(|h| h.id == host_id).cloned() else {
+        let Some(host_idx) = self.hosts.iter().position(|h| h.id == host_id) else {
             return Err(WorkspaceError::HostNotFound(host_id));
         };
-        if !host.connected {
+        if !self.hosts[host_idx].connected {
             return Err(WorkspaceError::HostDisconnected(host_id));
         }
 
@@ -529,10 +549,12 @@ impl VrSpatialWorkspace {
 
         let scale_w = ((size_px[0] as f32) / 1400.0).clamp(0.55, 1.35);
         let phys = physical_size_from_px(size_px, scale_w)?;
-        let panel_key = format!("win:{window_id}");
+        let mut key_buf = [0u8; 16];
+        let panel_key_str = format_win_panel_key_buf(window_id, &mut key_buf);
         let pose = self
-            .saved_pose_for(&host.host_key, &panel_key)
+            .saved_pose_for(&self.hosts[host_idx].host_key, panel_key_str)
             .unwrap_or_else(|| self.next_arc_pose(phys[0], DEFAULT_WINDOW_CURVATURE_RAD));
+        let panel_key = String::from(panel_key_str);
 
         let pid = SpatialPanelId(self.next_panel_id);
         self.next_panel_id = self.next_panel_id.wrapping_add(1).max(1);
@@ -614,7 +636,8 @@ impl VrSpatialWorkspace {
         self.dock_window(host_id, window_id).is_ok()
     }
 
-    /// Moves or resizes a spatial panel to a validated [`SpatialPose`] and records it for persistence.
+    /// Moves or resizes a spatial panel to a validated [`SpatialPose`] and records it for persistence
+    /// with zero heap allocations once the panel already has a layout slot.
     pub fn reposition_panel(
         &mut self,
         panel_id: SpatialPanelId,
@@ -628,18 +651,15 @@ impl VrSpatialWorkspace {
         self.panels[pos].pose = validated;
         self.panels[pos].revision = rev;
         let host_id = self.panels[pos].host_id;
-        let panel_key = self.panels[pos].panel_key.clone();
-        if let Some(host_key) = self
-            .hosts
-            .iter()
-            .find(|h| h.id == host_id)
-            .map(|h| h.host_key.clone())
-        {
-            self.upsert_saved_layout(SavedPanelLayout {
+        if let Some(host_idx) = self.hosts.iter().position(|h| h.id == host_id) {
+            let host_key = self.hosts[host_idx].host_key.as_str();
+            let panel_key = self.panels[pos].panel_key.as_str();
+            Self::upsert_saved_layout_borrowed(
+                &mut self.saved_layouts,
                 host_key,
                 panel_key,
-                pose: validated,
-            });
+                validated,
+            );
         }
         Ok(())
     }
@@ -744,4 +764,23 @@ impl VrSpatialWorkspace {
         }
         best
     }
+}
+
+fn format_win_panel_key_buf(window_id: u32, buf: &mut [u8; 16]) -> &str {
+    buf[..4].copy_from_slice(b"win:");
+    let mut digits = [0u8; 10];
+    let mut n = window_id;
+    let mut d = 0usize;
+    loop {
+        digits[d] = b'0' + (n % 10) as u8;
+        d += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in 0..d {
+        buf[4 + i] = digits[d - 1 - i];
+    }
+    core::str::from_utf8(&buf[..4 + d]).unwrap_or("win:0")
 }

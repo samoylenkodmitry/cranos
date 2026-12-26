@@ -2,7 +2,7 @@
 //! Per-volume safe-trash retention, collision-safe undelete restore, protected system-path shield,
 //! cross-container isolation, and `CRNTRH01` CRC32 policy persistence (`#7`, `#274`, `#1`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
@@ -122,6 +122,16 @@ pub struct PrunePlan {
     pub explicit_purged: Vec<TrashEntryId>,
     /// Total bytes reclaimed across all pruned/purged entries.
     pub freed_bytes: u64,
+}
+
+impl PrunePlan {
+    /// Clears all recorded IDs and counters while preserving vector heap capacities.
+    pub fn clear_keep_capacity(&mut self) {
+        self.expired_pruned.clear();
+        self.quota_pruned.clear();
+        self.explicit_purged.clear();
+        self.freed_bytes = 0;
+    }
 }
 
 /// Persistent policy configuration encoded as CRC32-authenticated `CRNTRH01`.
@@ -437,9 +447,10 @@ impl TrashEngine {
         Ok(())
     }
 
-    /// Moves a file onto its origin volume's safe-trash ledger, applying retention/quota auto-prune
-    /// when configured and enforcing protected-path and quota invariants.
-    pub fn move_to_trash(
+    /// Moves a file onto its origin volume's safe-trash ledger into a caller-reusable `plan`
+    /// with zero plan-vector reallocations once `plan` has capacity.
+    #[expect(clippy::too_many_arguments)]
+    pub fn move_to_trash_into(
         &mut self,
         owner: TrashPrincipal,
         volume_id: VolumeId,
@@ -447,9 +458,10 @@ impl TrashEngine {
         size_bytes: u64,
         deleted_at_secs: u64,
         content_sha256: [u8; 32],
-    ) -> Result<(TrashEntryId, PrunePlan), TrashError> {
+        plan: &mut PrunePlan,
+    ) -> Result<TrashEntryId, TrashError> {
         self.authorize_trash_op(owner, volume_id, raw_path, size_bytes)?;
-        let mut plan = self.prune_expired(deleted_at_secs);
+        self.prune_expired_into(deleted_at_secs, plan);
         let vol = self
             .volumes
             .iter()
@@ -457,17 +469,19 @@ impl TrashEngine {
             .ok_or(TrashError::VolumeNotFound)?;
         let max_bytes = self.volume_quota_bytes(vol);
 
-        while self.volume_used_bytes(volume_id).saturating_add(size_bytes) > max_bytes {
+        let mut used = self.volume_used_bytes(volume_id);
+        while used.saturating_add(size_bytes) > max_bytes {
             if !self.policy.auto_prune_on_quota {
                 return Err(TrashError::ExceedsTrashQuota);
             }
-            if !self.evict_oldest_on_volume(volume_id, &mut plan) {
+            let Some(freed) = self.evict_oldest_on_volume(volume_id, plan) else {
                 return Err(TrashError::ExceedsTrashQuota);
-            }
+            };
+            used -= freed;
         }
         if self.entries.len() >= MAX_TRASH_ENTRIES
             && (!self.policy.auto_prune_on_quota
-                || !self.evict_oldest_on_volume(volume_id, &mut plan))
+                || self.evict_oldest_on_volume(volume_id, plan).is_none())
         {
             return Err(TrashError::CapacityExceeded);
         }
@@ -484,25 +498,82 @@ impl TrashEngine {
             deleted_at_secs,
             content_sha256,
         });
+        Ok(id)
+    }
+
+    /// Moves a file onto its origin volume's safe-trash ledger, applying retention/quota auto-prune
+    /// when configured and enforcing protected-path and quota invariants.
+    pub fn move_to_trash(
+        &mut self,
+        owner: TrashPrincipal,
+        volume_id: VolumeId,
+        raw_path: &str,
+        size_bytes: u64,
+        deleted_at_secs: u64,
+        content_sha256: [u8; 32],
+    ) -> Result<(TrashEntryId, PrunePlan), TrashError> {
+        let mut plan = PrunePlan::default();
+        let id = self.move_to_trash_into(
+            owner,
+            volume_id,
+            raw_path,
+            size_bytes,
+            deleted_at_secs,
+            content_sha256,
+            &mut plan,
+        )?;
         Ok((id, plan))
+    }
+
+    /// Visits visible entries for `caller` with zero heap allocations and without retaining any
+    /// lifetime borrow across iterations.
+    pub fn visit_entries(&self, caller: TrashPrincipal, mut on_entry: impl FnMut(&TrashEntry)) {
+        for entry in &self.entries {
+            if principal_can_access(caller, entry.owner) {
+                on_entry(entry);
+            }
+        }
+    }
+
+    /// Appends visible entry IDs for `caller` directly into `out` with zero heap allocations once
+    /// `out` has capacity.
+    pub fn list_entry_ids_into(&self, caller: TrashPrincipal, out: &mut Vec<TrashEntryId>) {
+        out.clear();
+        for entry in &self.entries {
+            if principal_can_access(caller, entry.owner) {
+                out.push(entry.id);
+            }
+        }
+    }
+
+    /// Appends visible entries for `caller` directly into `out` with zero heap allocations once
+    /// `out` has capacity.
+    pub fn list_entries_into<'a>(&'a self, caller: TrashPrincipal, out: &mut Vec<&'a TrashEntry>) {
+        out.clear();
+        for entry in &self.entries {
+            if principal_can_access(caller, entry.owner) {
+                out.push(entry);
+            }
+        }
     }
 
     /// Lists trashed entries visible to `caller`, enforcing strict cross-principal isolation.
     pub fn list_entries(&self, caller: TrashPrincipal) -> Vec<&TrashEntry> {
-        self.entries
-            .iter()
-            .filter(|e| principal_can_access(caller, e.owner))
-            .collect()
+        let mut out = Vec::with_capacity(self.entries.len());
+        self.list_entries_into(caller, &mut out);
+        out
     }
 
-    /// Plans a collision-safe same-volume restore without modifying the trash ledger.
-    pub fn plan_restore(
+    /// Plans a collision-safe same-volume restore into `out_path` without allocating when
+    /// `out_path` has capacity, returning `(volume_id, used_suffix)`.
+    pub fn plan_restore_into(
         &self,
         caller: TrashPrincipal,
         entry_id: TrashEntryId,
         target_volume: VolumeId,
         original_path_exists: bool,
-    ) -> Result<RestoreDecision, TrashError> {
+        out_path: &mut String,
+    ) -> Result<(VolumeId, bool), TrashError> {
         let entry = self
             .entries
             .iter()
@@ -522,15 +593,41 @@ impl TrashEngine {
         if vol.read_only {
             return Err(TrashError::ReadOnlyVolume);
         }
-        Ok(if original_path_exists {
+        out_path.clear();
+        if original_path_exists {
+            write_suffixed_restore_path_into(&entry.original_path, entry.id, out_path);
+            Ok((entry.volume_id, true))
+        } else {
+            out_path.push_str(&entry.original_path);
+            Ok((entry.volume_id, false))
+        }
+    }
+
+    /// Plans a collision-safe same-volume restore without modifying the trash ledger.
+    pub fn plan_restore(
+        &self,
+        caller: TrashPrincipal,
+        entry_id: TrashEntryId,
+        target_volume: VolumeId,
+        original_path_exists: bool,
+    ) -> Result<RestoreDecision, TrashError> {
+        let mut path = String::new();
+        let (volume_id, suffixed) = self.plan_restore_into(
+            caller,
+            entry_id,
+            target_volume,
+            original_path_exists,
+            &mut path,
+        )?;
+        Ok(if suffixed {
             RestoreDecision::RestoreWithSuffix {
-                volume_id: entry.volume_id,
-                restored_path: suffixed_restore_path(&entry.original_path, entry.id),
+                volume_id,
+                restored_path: path,
             }
         } else {
             RestoreDecision::RestoreToOriginal {
-                volume_id: entry.volume_id,
-                target_path: entry.original_path.clone(),
+                volume_id,
+                target_path: path,
             }
         })
     }
@@ -568,28 +665,41 @@ impl TrashEngine {
         Ok(())
     }
 
-    /// Runs retention-day expiry and per-volume quota pruning across all volumes.
-    pub fn apply_retention_and_quota_prune(&mut self, now_secs: u64) -> PrunePlan {
-        let mut plan = self.prune_expired(now_secs);
-        for vol in self.volumes.clone() {
-            let max_bytes = self.volume_quota_bytes(&vol);
-            while self.volume_used_bytes(vol.id) > max_bytes {
-                if !self.evict_oldest_on_volume(vol.id, &mut plan) {
+    /// Runs retention-day expiry and per-volume quota pruning across all volumes into `plan` with
+    /// zero heap allocations once `plan` has capacity.
+    pub fn apply_retention_and_quota_prune_into(&mut self, now_secs: u64, plan: &mut PrunePlan) {
+        self.prune_expired_into(now_secs, plan);
+        let mut vols = [VolumePolicySpec::writable(VolumeId(1)); MAX_TRASH_VOLUMES];
+        let vol_len = self.volumes.len().min(MAX_TRASH_VOLUMES);
+        vols[..vol_len].copy_from_slice(&self.volumes[..vol_len]);
+        for vol in &vols[..vol_len] {
+            let max_bytes = self.volume_quota_bytes(vol);
+            let mut used = self.volume_used_bytes(vol.id);
+            while used > max_bytes {
+                let Some(freed) = self.evict_oldest_on_volume(vol.id, plan) else {
                     break;
-                }
+                };
+                used -= freed;
             }
         }
+    }
+
+    /// Runs retention-day expiry and per-volume quota pruning across all volumes.
+    pub fn apply_retention_and_quota_prune(&mut self, now_secs: u64) -> PrunePlan {
+        let mut plan = PrunePlan::default();
+        self.apply_retention_and_quota_prune_into(now_secs, &mut plan);
         plan
     }
 
-    /// Permanently purges trash entries; strictly restricted to `HostOwner` with explicit
-    /// confirmation and blocked while desktop lock screen is active.
-    pub fn empty_all_trash(
+    /// Permanently purges trash entries into `plan` with zero allocations once `plan` has capacity;
+    /// strictly restricted to `HostOwner` with explicit confirmation and lock-screen guard.
+    pub fn empty_all_trash_into(
         &mut self,
         caller: TrashPrincipal,
         volume_filter: Option<VolumeId>,
         confirmed: bool,
-    ) -> Result<PrunePlan, TrashError> {
+        plan: &mut PrunePlan,
+    ) -> Result<(), TrashError> {
         if !matches!(caller, TrashPrincipal::HostOwner) {
             return Err(TrashError::CrossPrincipalAccessDenied);
         }
@@ -600,35 +710,57 @@ impl TrashEngine {
             return Err(TrashError::OwnerConfirmationRequired);
         }
 
-        let mut plan = PrunePlan::default();
-        let mut kept = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            let matches_vol = volume_filter.is_none_or(|v| v == entry.volume_id);
+        plan.clear_keep_capacity();
+        let mut write_idx = 0usize;
+        let len = self.entries.len();
+        for read_idx in 0..len {
+            let matches_vol = volume_filter.is_none_or(|v| v == self.entries[read_idx].volume_id);
             if matches_vol {
-                plan.explicit_purged.push(entry.id);
-                plan.freed_bytes = plan.freed_bytes.saturating_add(entry.size_bytes);
+                plan.explicit_purged.push(self.entries[read_idx].id);
+                plan.freed_bytes = plan
+                    .freed_bytes
+                    .saturating_add(self.entries[read_idx].size_bytes);
             } else {
-                kept.push(entry);
+                if write_idx != read_idx {
+                    self.entries.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
         }
-        self.entries = kept;
+        self.entries.truncate(write_idx);
+        Ok(())
+    }
+
+    /// Permanently purges trash entries; strictly restricted to `HostOwner` with explicit
+    /// confirmation and blocked while desktop lock screen is active.
+    pub fn empty_all_trash(
+        &mut self,
+        caller: TrashPrincipal,
+        volume_filter: Option<VolumeId>,
+        confirmed: bool,
+    ) -> Result<PrunePlan, TrashError> {
+        let mut plan = PrunePlan::default();
+        self.empty_all_trash_into(caller, volume_filter, confirmed, &mut plan)?;
         Ok(plan)
     }
 
     /// Current trash bytes occupied on `volume_id`.
     pub fn volume_used_bytes(&self, volume_id: VolumeId) -> u64 {
-        self.entries
-            .iter()
-            .filter(|e| e.volume_id == volume_id)
-            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes))
+        let mut acc = 0u64;
+        for e in &self.entries {
+            if e.volume_id == volume_id {
+                acc = acc.saturating_add(e.size_bytes);
+            }
+        }
+        acc
     }
 
     /// Point-in-time [`TrashEngineSnapshot`].
     pub fn snapshot(&self) -> TrashEngineSnapshot {
-        let total_bytes = self
-            .entries
-            .iter()
-            .fold(0u64, |acc, e| acc.saturating_add(e.size_bytes));
+        let mut total_bytes = 0u64;
+        for e in &self.entries {
+            total_bytes = total_bytes.saturating_add(e.size_bytes);
+        }
         TrashEngineSnapshot {
             registered_volumes: self.volumes.len(),
             total_entries: self.entries.len(),
@@ -643,37 +775,41 @@ impl TrashEngine {
             .unwrap_or_else(|| u64::from(self.policy.max_trash_mib_per_volume) * 1024 * 1024)
     }
 
-    fn prune_expired(&mut self, now_secs: u64) -> PrunePlan {
+    fn prune_expired_into(&mut self, now_secs: u64, plan: &mut PrunePlan) {
+        plan.clear_keep_capacity();
         let ttl = u64::from(self.policy.retention_days).saturating_mul(SECS_PER_DAY);
-        let mut plan = PrunePlan::default();
-        let mut kept = Vec::with_capacity(self.entries.len());
-        for entry in self.entries.drain(..) {
-            if now_secs.saturating_sub(entry.deleted_at_secs) >= ttl {
-                plan.expired_pruned.push(entry.id);
-                plan.freed_bytes = plan.freed_bytes.saturating_add(entry.size_bytes);
+        let mut write_idx = 0usize;
+        let len = self.entries.len();
+        for read_idx in 0..len {
+            if now_secs.saturating_sub(self.entries[read_idx].deleted_at_secs) >= ttl {
+                plan.expired_pruned.push(self.entries[read_idx].id);
+                plan.freed_bytes = plan
+                    .freed_bytes
+                    .saturating_add(self.entries[read_idx].size_bytes);
             } else {
-                kept.push(entry);
+                if write_idx != read_idx {
+                    self.entries.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
             }
         }
-        self.entries = kept;
-        plan
+        self.entries.truncate(write_idx);
     }
 
-    fn evict_oldest_on_volume(&mut self, volume_id: VolumeId, plan: &mut PrunePlan) -> bool {
-        let oldest = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.volume_id == volume_id)
-            .min_by_key(|(_, e)| (e.deleted_at_secs, e.id.0))
-            .map(|(idx, _)| idx);
-        let Some(idx) = oldest else {
-            return false;
-        };
+    fn evict_oldest_on_volume(&mut self, volume_id: VolumeId, plan: &mut PrunePlan) -> Option<u64> {
+        let mut oldest: Option<(usize, u64, u64)> = None;
+        for (idx, e) in self.entries.iter().enumerate() {
+            if e.volume_id == volume_id
+                && oldest.is_none_or(|(_, t, id)| (e.deleted_at_secs, e.id.0) < (t, id))
+            {
+                oldest = Some((idx, e.deleted_at_secs, e.id.0));
+            }
+        }
+        let (idx, _, _) = oldest?;
         let evicted = self.entries.swap_remove(idx);
         plan.quota_pruned.push(evicted.id);
         plan.freed_bytes = plan.freed_bytes.saturating_add(evicted.size_bytes);
-        true
+        Some(evicted.size_bytes)
     }
 }
 
@@ -699,16 +835,30 @@ pub struct TrashSelftestReport {
 }
 
 impl TrashSelftestReport {
+    /// Writes this report as compact JSON directly into caller buffer `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        let bstr = |v: bool| if v { "true" } else { "false" };
+        out.clear();
+        out.reserve(140);
+        out.push_str("{\"ok\":");
+        out.push_str(bstr(self.ok));
+        out.push_str(",\"system_shield_ok\":");
+        out.push_str(bstr(self.system_shield_ok));
+        out.push_str(",\"collision_restore_ok\":");
+        out.push_str(bstr(self.collision_restore_ok));
+        out.push_str(",\"isolation_and_locks_ok\":");
+        out.push_str(bstr(self.isolation_and_locks_ok));
+        out.push_str(",\"retention_and_codec_ok\":");
+        out.push_str(bstr(self.retention_and_codec_ok));
+        out.push_str("}\n");
+    }
+
     /// Serializes this report as compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"system_shield_ok\":{},\"collision_restore_ok\":{},\"isolation_and_locks_ok\":{},\"retention_and_codec_ok\":{}}}\n",
-            self.ok,
-            self.system_shield_ok,
-            self.collision_restore_ok,
-            self.isolation_and_locks_ok,
-            self.retention_and_codec_ok,
-        )
+        let mut out = String::with_capacity(140);
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -822,9 +972,17 @@ fn validate_and_strip_scheme(raw: &str) -> Result<&str, TrashError> {
     if raw.is_empty() || raw.len() > MAX_TRASH_PATH_BYTES || raw.trim().is_empty() {
         return Err(TrashError::InvalidPath);
     }
-    for ch in raw.chars() {
-        if ch == '\0' || ch.is_control() || is_bidi_format_char(ch) || ch == '\\' {
-            return Err(TrashError::InvalidPath);
+    if raw.is_ascii() {
+        for &b in raw.as_bytes() {
+            if b < 0x20 || b == 0x7F || b == b'\\' {
+                return Err(TrashError::InvalidPath);
+            }
+        }
+    } else {
+        for ch in raw.chars() {
+            if ch == '\0' || ch.is_control() || is_bidi_format_char(ch) || ch == '\\' {
+                return Err(TrashError::InvalidPath);
+            }
         }
     }
     let after_scheme = match raw.find(':') {
@@ -910,26 +1068,25 @@ fn is_trash_dir_segment(seg: &str) -> bool {
 }
 
 fn is_protected_filename(name: &str) -> bool {
-    [
-        "storage.cpo",
-        "cranos.efi",
-        "bootx64.efi",
-        "snapshots.img",
-        "lock.key",
-        "lock.bak",
-        "locktry.dat",
-        "store.key",
-        "linux.cfg",
-        "crancfg.dat",
-        "cranpkg.dat",
-    ]
-    .iter()
-    .any(|p| name.eq_ignore_ascii_case(p))
+    match name.len() {
+        8 => name.eq_ignore_ascii_case("lock.key") || name.eq_ignore_ascii_case("lock.bak"),
+        9 => name.eq_ignore_ascii_case("store.key") || name.eq_ignore_ascii_case("linux.cfg"),
+        10 => name.eq_ignore_ascii_case("cranos.efi"),
+        11 => {
+            name.eq_ignore_ascii_case("storage.cpo")
+                || name.eq_ignore_ascii_case("bootx64.efi")
+                || name.eq_ignore_ascii_case("locktry.dat")
+                || name.eq_ignore_ascii_case("crancfg.dat")
+                || name.eq_ignore_ascii_case("cranpkg.dat")
+        }
+        13 => name.eq_ignore_ascii_case("snapshots.img"),
+        _ => false,
+    }
 }
 
 fn normalize_volume_path(raw: &str) -> Result<String, TrashError> {
     let stripped = validate_and_strip_scheme(raw)?;
-    let mut out = String::new();
+    let mut out = String::with_capacity(stripped.len() + 1);
     for seg in stripped.split('/').filter(|s| !s.is_empty()) {
         out.push('/');
         out.push_str(seg);
@@ -940,14 +1097,43 @@ fn normalize_volume_path(raw: &str) -> Result<String, TrashError> {
     Ok(out)
 }
 
-fn suffixed_restore_path(orig: &str, entry_id: TrashEntryId) -> String {
+fn push_u64_dec(out: &mut String, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut ordered = [0u8; 20];
+    for i in 0..len {
+        ordered[i] = digits[len - 1 - i];
+    }
+    if let Ok(s) = core::str::from_utf8(&ordered[..len]) {
+        out.push_str(s);
+    }
+}
+
+fn write_suffixed_restore_path_into(orig: &str, entry_id: TrashEntryId, out: &mut String) {
     let slash_pos = orig.rfind('/').map_or(0, |p| p + 1);
     let (dir_prefix, file_name) = orig.split_at(slash_pos);
+    out.reserve(orig.len() + 30);
+    out.push_str(dir_prefix);
     match file_name.rfind('.') {
         Some(dot) if dot > 0 => {
             let (stem, ext) = file_name.split_at(dot);
-            format!("{dir_prefix}{stem}.restored-{}{ext}", entry_id.0)
+            out.push_str(stem);
+            out.push_str(".restored-");
+            push_u64_dec(out, entry_id.0);
+            out.push_str(ext);
         }
-        _ => format!("{dir_prefix}{file_name}.restored-{}", entry_id.0),
+        _ => {
+            out.push_str(file_name);
+            out.push_str(".restored-");
+            push_u64_dec(out, entry_id.0);
+        }
     }
 }

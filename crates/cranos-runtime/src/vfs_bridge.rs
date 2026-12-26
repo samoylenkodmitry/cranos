@@ -116,12 +116,20 @@ pub struct UsedPlace<'a> {
 
 /// Tells if a guest is the only one that can change its home. `others` has the places of all running guests
 /// without the home itself. A second folder of the same guest does not see writes that wait in the first one.
-pub fn has_one_writer<'a>(vol: &str, home: &str, others: impl IntoIterator<Item = UsedPlace<'a>>) -> bool {
+pub fn has_one_writer<'a>(
+    vol: &str,
+    home: &str,
+    others: impl IntoIterator<Item = UsedPlace<'a>>,
+) -> bool {
     let holds = |outer: &str, inner: &str| {
-        inner.strip_prefix(outer.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        inner
+            .strip_prefix(outer.trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     };
     !others.into_iter().any(|place| {
-        place.vol == vol && (place.writable || place.own) && (holds(place.path, home) || holds(home, place.path))
+        place.vol == vol
+            && (place.writable || place.own)
+            && (holds(place.path, home) || holds(home, place.path))
     })
 }
 
@@ -178,12 +186,14 @@ impl ContainerMount {
         {
             return Err("invalid container mount host path");
         }
-        let segs = split_host_path_segments(&self.host_path).map_err(|_| "invalid container mount host path")?;
+        let segs = split_host_path_segments(&self.host_path)
+            .map_err(|_| "invalid container mount host path")?;
         if segs.as_slice().is_empty() {
             return Err("container mount must select a specific host volume or directory");
         }
         let parts = segs.as_slice();
-        validate_mount_parts(parts[0], &parts[1..]).map_err(|_| "invalid container mount host path")?;
+        validate_mount_parts(parts[0], &parts[1..])
+            .map_err(|_| "invalid container mount host path")?;
         Ok(())
     }
 }
@@ -209,32 +219,100 @@ pub struct DynamicGrant {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VfsRequest {
-    Stat { path: String },
-    ReadDir { path: String, cursor: u64 },
-    Read { path: String, offset: u64, max_len: u32 },
+    Stat {
+        path: String,
+    },
+    ReadDir {
+        path: String,
+        cursor: u64,
+    },
+    Read {
+        path: String,
+        offset: u64,
+        max_len: u32,
+    },
 }
 
 /// Full POSIX RO+RW request decoded from a `VFS2` (or legacy `VFS1`) shared-memory RPC buffer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vfs2Request {
     /// `can_save` tells if the bridge can save a document.
-    Stat { path: String, can_save: bool },
-    ReadDir { path: String, cursor: u64 },
-    Read { path: String, offset: u64, max_len: u32, unsaved: Unsaved },
-    Write { path: String, offset: u64, flags: u32, data: Vec<u8>, unsaved: Unsaved },
-    Create { path: String, mode: u32, flags: u32 },
-    Mkdir { path: String, mode: u32 },
-    Unlink { path: String },
-    Rmdir { path: String },
-    Rename { old_path: String, new_path: String, flags: u32 },
-    Truncate { path: String, size: u64, unsaved: Unsaved },
-    Chmod { path: String, mode: u32 },
-    Symlink { link_path: String, target: String },
-    Readlink { path: String },
-    StatFs { path: String },
-    Fsync { path: String, unsaved: Unsaved },
-    Utimens { path: String, mtime_sec: u64, mtime_nsec: u32 },
-    Fallocate { path: String, offset: u64, len: u64, mode: u32, unsaved: Unsaved },
+    Stat {
+        path: String,
+        can_save: bool,
+    },
+    ReadDir {
+        path: String,
+        cursor: u64,
+    },
+    Read {
+        path: String,
+        offset: u64,
+        max_len: u32,
+        unsaved: Unsaved,
+    },
+    Write {
+        path: String,
+        offset: u64,
+        flags: u32,
+        data: Vec<u8>,
+        unsaved: Unsaved,
+    },
+    Create {
+        path: String,
+        mode: u32,
+        flags: u32,
+    },
+    Mkdir {
+        path: String,
+        mode: u32,
+    },
+    Unlink {
+        path: String,
+    },
+    Rmdir {
+        path: String,
+    },
+    Rename {
+        old_path: String,
+        new_path: String,
+        flags: u32,
+    },
+    Truncate {
+        path: String,
+        size: u64,
+        unsaved: Unsaved,
+    },
+    Chmod {
+        path: String,
+        mode: u32,
+    },
+    Symlink {
+        link_path: String,
+        target: String,
+    },
+    Readlink {
+        path: String,
+    },
+    StatFs {
+        path: String,
+    },
+    Fsync {
+        path: String,
+        unsaved: Unsaved,
+    },
+    Utimens {
+        path: String,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    },
+    Fallocate {
+        path: String,
+        offset: u64,
+        len: u64,
+        mode: u32,
+        unsaved: Unsaved,
+    },
 }
 
 impl Vfs2Request {
@@ -290,23 +368,82 @@ impl Vfs2Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vfs2RequestRef<'a> {
     /// `can_save` tells if the bridge can save a document.
-    Stat { path: &'a str, can_save: bool },
-    ReadDir { path: &'a str, cursor: u64 },
-    Read { path: &'a str, offset: u64, max_len: u32, unsaved: Unsaved },
-    Write { path: &'a str, offset: u64, flags: u32, data: &'a [u8], unsaved: Unsaved },
-    Create { path: &'a str, mode: u32, flags: u32 },
-    Mkdir { path: &'a str, mode: u32 },
-    Unlink { path: &'a str },
-    Rmdir { path: &'a str },
-    Rename { old_path: &'a str, new_path: &'a str, flags: u32 },
-    Truncate { path: &'a str, size: u64, unsaved: Unsaved },
-    Chmod { path: &'a str, mode: u32 },
-    Symlink { link_path: &'a str, target: &'a str },
-    Readlink { path: &'a str },
-    StatFs { path: &'a str },
-    Fsync { path: &'a str, unsaved: Unsaved },
-    Utimens { path: &'a str, mtime_sec: u64, mtime_nsec: u32 },
-    Fallocate { path: &'a str, offset: u64, len: u64, mode: u32, unsaved: Unsaved },
+    Stat {
+        path: &'a str,
+        can_save: bool,
+    },
+    ReadDir {
+        path: &'a str,
+        cursor: u64,
+    },
+    Read {
+        path: &'a str,
+        offset: u64,
+        max_len: u32,
+        unsaved: Unsaved,
+    },
+    Write {
+        path: &'a str,
+        offset: u64,
+        flags: u32,
+        data: &'a [u8],
+        unsaved: Unsaved,
+    },
+    Create {
+        path: &'a str,
+        mode: u32,
+        flags: u32,
+    },
+    Mkdir {
+        path: &'a str,
+        mode: u32,
+    },
+    Unlink {
+        path: &'a str,
+    },
+    Rmdir {
+        path: &'a str,
+    },
+    Rename {
+        old_path: &'a str,
+        new_path: &'a str,
+        flags: u32,
+    },
+    Truncate {
+        path: &'a str,
+        size: u64,
+        unsaved: Unsaved,
+    },
+    Chmod {
+        path: &'a str,
+        mode: u32,
+    },
+    Symlink {
+        link_path: &'a str,
+        target: &'a str,
+    },
+    Readlink {
+        path: &'a str,
+    },
+    StatFs {
+        path: &'a str,
+    },
+    Fsync {
+        path: &'a str,
+        unsaved: Unsaved,
+    },
+    Utimens {
+        path: &'a str,
+        mtime_sec: u64,
+        mtime_nsec: u32,
+    },
+    Fallocate {
+        path: &'a str,
+        offset: u64,
+        len: u64,
+        mode: u32,
+        unsaved: Unsaved,
+    },
 }
 
 impl<'a> Vfs2RequestRef<'a> {
@@ -358,35 +495,111 @@ impl<'a> Vfs2RequestRef<'a> {
     /// Converts this borrowed request into an owned [`Vfs2Request`].
     pub fn to_owned(&self) -> Vfs2Request {
         match *self {
-            Self::Stat { path, can_save } => Vfs2Request::Stat { path: String::from(path), can_save },
-            Self::ReadDir { path, cursor } => Vfs2Request::ReadDir { path: String::from(path), cursor },
-            Self::Read { path, offset, max_len, unsaved } => {
-                Vfs2Request::Read { path: String::from(path), offset, max_len, unsaved }
-            }
-            Self::Write { path, offset, flags, data, unsaved } => {
-                Vfs2Request::Write { path: String::from(path), offset, flags, data: data.to_vec(), unsaved }
-            }
-            Self::Create { path, mode, flags } => Vfs2Request::Create { path: String::from(path), mode, flags },
-            Self::Mkdir { path, mode } => Vfs2Request::Mkdir { path: String::from(path), mode },
-            Self::Unlink { path } => Vfs2Request::Unlink { path: String::from(path) },
-            Self::Rmdir { path } => Vfs2Request::Rmdir { path: String::from(path) },
-            Self::Rename { old_path, new_path, flags } => {
-                Vfs2Request::Rename { old_path: String::from(old_path), new_path: String::from(new_path), flags }
-            }
-            Self::Truncate { path, size, unsaved } => Vfs2Request::Truncate { path: String::from(path), size, unsaved },
-            Self::Chmod { path, mode } => Vfs2Request::Chmod { path: String::from(path), mode },
-            Self::Symlink { link_path, target } => {
-                Vfs2Request::Symlink { link_path: String::from(link_path), target: String::from(target) }
-            }
-            Self::Readlink { path } => Vfs2Request::Readlink { path: String::from(path) },
-            Self::StatFs { path } => Vfs2Request::StatFs { path: String::from(path) },
-            Self::Fsync { path, unsaved } => Vfs2Request::Fsync { path: String::from(path), unsaved },
-            Self::Utimens { path, mtime_sec, mtime_nsec } => {
-                Vfs2Request::Utimens { path: String::from(path), mtime_sec, mtime_nsec }
-            }
-            Self::Fallocate { path, offset, len, mode, unsaved } => {
-                Vfs2Request::Fallocate { path: String::from(path), offset, len, mode, unsaved }
-            }
+            Self::Stat { path, can_save } => Vfs2Request::Stat {
+                path: String::from(path),
+                can_save,
+            },
+            Self::ReadDir { path, cursor } => Vfs2Request::ReadDir {
+                path: String::from(path),
+                cursor,
+            },
+            Self::Read {
+                path,
+                offset,
+                max_len,
+                unsaved,
+            } => Vfs2Request::Read {
+                path: String::from(path),
+                offset,
+                max_len,
+                unsaved,
+            },
+            Self::Write {
+                path,
+                offset,
+                flags,
+                data,
+                unsaved,
+            } => Vfs2Request::Write {
+                path: String::from(path),
+                offset,
+                flags,
+                data: data.to_vec(),
+                unsaved,
+            },
+            Self::Create { path, mode, flags } => Vfs2Request::Create {
+                path: String::from(path),
+                mode,
+                flags,
+            },
+            Self::Mkdir { path, mode } => Vfs2Request::Mkdir {
+                path: String::from(path),
+                mode,
+            },
+            Self::Unlink { path } => Vfs2Request::Unlink {
+                path: String::from(path),
+            },
+            Self::Rmdir { path } => Vfs2Request::Rmdir {
+                path: String::from(path),
+            },
+            Self::Rename {
+                old_path,
+                new_path,
+                flags,
+            } => Vfs2Request::Rename {
+                old_path: String::from(old_path),
+                new_path: String::from(new_path),
+                flags,
+            },
+            Self::Truncate {
+                path,
+                size,
+                unsaved,
+            } => Vfs2Request::Truncate {
+                path: String::from(path),
+                size,
+                unsaved,
+            },
+            Self::Chmod { path, mode } => Vfs2Request::Chmod {
+                path: String::from(path),
+                mode,
+            },
+            Self::Symlink { link_path, target } => Vfs2Request::Symlink {
+                link_path: String::from(link_path),
+                target: String::from(target),
+            },
+            Self::Readlink { path } => Vfs2Request::Readlink {
+                path: String::from(path),
+            },
+            Self::StatFs { path } => Vfs2Request::StatFs {
+                path: String::from(path),
+            },
+            Self::Fsync { path, unsaved } => Vfs2Request::Fsync {
+                path: String::from(path),
+                unsaved,
+            },
+            Self::Utimens {
+                path,
+                mtime_sec,
+                mtime_nsec,
+            } => Vfs2Request::Utimens {
+                path: String::from(path),
+                mtime_sec,
+                mtime_nsec,
+            },
+            Self::Fallocate {
+                path,
+                offset,
+                len,
+                mode,
+                unsaved,
+            } => Vfs2Request::Fallocate {
+                path: String::from(path),
+                offset,
+                len,
+                mode,
+                unsaved,
+            },
         }
     }
 }
@@ -436,22 +649,66 @@ pub struct VfsDirEntry {
     pub size: u64,
 }
 
+/// Zero-copy borrowed directory entry decoded from a packed `OP_READDIR` buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsDirEntryRef<'a> {
+    pub name: &'a str,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostVfsTarget {
     VirtualRoot,
-    Ext4 { path: String, is_root: bool },
-    Ntfs { path: String, is_root: bool },
-    Btrfs { path: String, is_root: bool },
-    Xfs { path: String, is_root: bool },
-    Vfat { path: String, is_root: bool },
-    F2fs { path: String, is_root: bool },
-    Esp { rel: String, is_root: bool },
-    Data { rel: String, is_root: bool },
-    Exfat { path: String, is_root: bool },
-    Iso { path: String, is_root: bool },
+    Ext4 {
+        path: String,
+        is_root: bool,
+    },
+    Ntfs {
+        path: String,
+        is_root: bool,
+    },
+    Btrfs {
+        path: String,
+        is_root: bool,
+    },
+    Xfs {
+        path: String,
+        is_root: bool,
+    },
+    Vfat {
+        path: String,
+        is_root: bool,
+    },
+    F2fs {
+        path: String,
+        is_root: bool,
+    },
+    Esp {
+        rel: String,
+        is_root: bool,
+    },
+    Data {
+        rel: String,
+        is_root: bool,
+    },
+    Exfat {
+        path: String,
+        is_root: bool,
+    },
+    Iso {
+        path: String,
+        is_root: bool,
+    },
     /// A volume of a USB stick. Only its storage service can read it. See [`crate::sticks`].
-    Usb { path: String, is_root: bool },
-    Ram { path: String, is_root: bool },
+    Usb {
+        path: String,
+        is_root: bool,
+    },
+    Ram {
+        path: String,
+        is_root: bool,
+    },
 }
 
 impl HostVfsTarget {
@@ -481,14 +738,23 @@ pub enum HostLocalKind {
 pub enum ScopedTargetMeta {
     ScopedRoot,
     GrantsRoot,
-    GrantIdDir { id: u64 },
+    GrantIdDir {
+        id: u64,
+    },
     MountsRoot,
     /// Target on a `storage-service` volume written into the caller buffer as `/{vol}{rel}`.
     ///
     /// `vol_len` is the byte length of `vol`, and `base` matches [`ServicePath::base`].
-    HostService { vol_len: u32, base: u32, is_root: bool },
+    HostService {
+        vol_len: u32,
+        base: u32,
+        is_root: bool,
+    },
     /// Virtual or host-local target (`VirtualRoot`, `Esp`, `Data`, `Ram`).
-    HostLocal { kind: HostLocalKind, is_root: bool },
+    HostLocal {
+        kind: HostLocalKind,
+        is_root: bool,
+    },
 }
 
 /// Borrowed `storage-service` path referencing a caller-owned path buffer, matching [`ServicePath`].
@@ -534,7 +800,11 @@ impl ScopedAccessMeta {
     /// Returns a [`ServiceSlice`] for entry-mutating operations below a grant root.
     pub fn entry_slices<'a>(&self, buf: &'a str) -> Result<ServiceSlice<'a>, i16> {
         let slices = self.writable_slices(buf)?;
-        if self.below == 0 { Err(STATUS_EACCES) } else { Ok(slices) }
+        if self.below == 0 {
+            Err(STATUS_EACCES)
+        } else {
+            Ok(slices)
+        }
     }
 }
 
@@ -586,7 +856,11 @@ impl ScopedAccess {
         path.push('/');
         path.push_str(tail);
         let base = (0..self.below).try_fold(path.len(), |end, _| path[..end].rfind('/'))?;
-        Some(ServicePath { vol, path, base: base as u32 })
+        Some(ServicePath {
+            vol,
+            path,
+            base: base as u32,
+        })
     }
 
     /// Returns the path for a request that writes.
@@ -601,11 +875,15 @@ impl ScopedAccess {
     /// belongs to the host. A guest that replaces it by a link could leave it.
     pub fn entry_path(&self) -> Result<ServicePath, i16> {
         let path = self.writable_path()?;
-        if self.below == 0 { Err(STATUS_EACCES) } else { Ok(path) }
+        if self.below == 0 {
+            Err(STATUS_EACCES)
+        } else {
+            Ok(path)
+        }
     }
 }
 
-const MAX_INLINE_SEGMENTS: usize = 32;
+const MAX_INLINE_SEGMENTS: usize = 16;
 
 struct CleanSegments<'a> {
     inline: [&'a str; MAX_INLINE_SEGMENTS],
@@ -860,8 +1138,31 @@ fn validate_mount_parts(mount: &str, tail: &[&str]) -> Result<FsKind, i16> {
     check_secret_segments(tail)?;
     let kind = classify_mount(mount).ok_or(STATUS_ENOENT)?;
     if matches!(kind, FsKind::Esp | FsKind::Data) && !tail.is_empty() {
-        let mut buf = String::new();
-        write_mount_and_sub_into(mount, tail, &[], &mut buf)?;
+        let mut stack = [0u8; MAX_VFS_PATH_BYTES];
+        let mut pos = 0usize;
+        if kind == FsKind::Data {
+            let prefix = b"/data";
+            stack[..prefix.len()].copy_from_slice(prefix);
+            pos = prefix.len();
+        }
+        let need = pos + tail.iter().map(|s| 1 + s.len()).sum::<usize>();
+        if need <= stack.len() {
+            for seg in tail {
+                stack[pos] = b'/';
+                pos += 1;
+                let sb = seg.as_bytes();
+                stack[pos..pos + sb.len()].copy_from_slice(sb);
+                pos += sb.len();
+            }
+            if let Ok(path) = core::str::from_utf8(&stack[..pos])
+                && is_restricted_secret_path(path)
+            {
+                return Err(STATUS_EACCES);
+            }
+        } else {
+            let mut buf = String::new();
+            write_mount_and_sub_into(mount, tail, &[], &mut buf)?;
+        }
     }
     Ok(kind)
 }
@@ -1367,7 +1668,10 @@ fn resolve_scoped_branch<'a>(
                 return Ok(ScopedBranch::Root(ScopedVfsTarget::MountsRoot));
             }
             let alias = segs[1];
-            let m = mounts.iter().find(|m| m.alias == alias).ok_or(STATUS_ENOENT)?;
+            let m = mounts
+                .iter()
+                .find(|m| m.alias == alias)
+                .ok_or(STATUS_ENOENT)?;
             Ok(ScopedBranch::HostMount {
                 host_path: &m.host_path,
                 sub_start: 2,
@@ -1522,9 +1826,25 @@ pub fn resolve_scoped_rename_into<'a>(
     old_out: &'a mut String,
     new_out: &'a mut String,
 ) -> Result<(ServiceSlice<'a>, ServiceSlice<'a>), i16> {
-    let old_meta = resolve_scoped_access_into(old_raw, full_ro, allow_grants, mounts, grants, dir_home, old_out)?;
+    let old_meta = resolve_scoped_access_into(
+        old_raw,
+        full_ro,
+        allow_grants,
+        mounts,
+        grants,
+        dir_home,
+        old_out,
+    )?;
     let old = old_meta.entry_slices(old_out)?;
-    let new_meta = resolve_scoped_access_into(new_raw, full_ro, allow_grants, mounts, grants, dir_home, new_out)?;
+    let new_meta = resolve_scoped_access_into(
+        new_raw,
+        full_ro,
+        allow_grants,
+        mounts,
+        grants,
+        dir_home,
+        new_out,
+    )?;
     let new = new_meta.entry_slices(new_out)?;
     if old.vol != new.vol {
         return Err(STATUS_EXDEV);
@@ -1543,23 +1863,23 @@ pub fn resolve_scoped_rename(
     grants: &[DynamicGrant],
     dir_home: Option<&HostVfsTarget>,
 ) -> Result<(ServicePath, ServicePath), i16> {
-    let old = resolve_scoped_access(old_raw, full_ro, allow_grants, mounts, grants, dir_home)?.entry_path()?;
-    let new = resolve_scoped_access(new_raw, full_ro, allow_grants, mounts, grants, dir_home)?.entry_path()?;
+    let old = resolve_scoped_access(old_raw, full_ro, allow_grants, mounts, grants, dir_home)?
+        .entry_path()?;
+    let new = resolve_scoped_access(new_raw, full_ro, allow_grants, mounts, grants, dir_home)?
+        .entry_path()?;
     if old.vol != new.vol {
         return Err(STATUS_EXDEV);
     }
     Ok((old, new))
 }
 
-/// Sanitizes a file or directory basename for use as a live `/grants/<id>/<name>` entry.
-pub fn sanitize_grant_display_name(host_path: &str, is_dir: bool) -> String {
+/// Sanitizes a file or directory basename directly into caller buffer `out` with zero heap
+/// allocations once `out` has sufficient capacity (`>= 96` bytes).
+pub fn sanitize_grant_display_name_into(host_path: &str, is_dir: bool, out: &mut String) {
+    out.clear();
     let trimmed = host_path.trim().trim_end_matches('/');
-    let raw_base = trimmed
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or("")
-        .trim();
-    let mut out = String::new();
+    let raw_base = trimmed.rsplit(['/', ':']).next().unwrap_or("").trim();
+    out.reserve(96);
     for ch in raw_base.chars() {
         if out.len() >= 96 {
             break;
@@ -1570,16 +1890,24 @@ pub fn sanitize_grant_display_name(host_path: &str, is_dir: bool) -> String {
             out.push('_');
         }
     }
-    let clean = out.trim().trim_matches('.');
-    if clean.is_empty() || clean == "." || clean == ".." {
-        if is_dir {
-            String::from("folder")
-        } else {
-            String::from("file")
-        }
-    } else {
-        String::from(clean)
+    let trimmed_end = out.trim_end().trim_end_matches('.').len();
+    out.truncate(trimmed_end);
+    let stripped = out.trim_start().trim_start_matches('.');
+    let leading_trim = out.len() - stripped.len();
+    if leading_trim > 0 {
+        out.drain(..leading_trim);
     }
+    if out.is_empty() || out == "." || out == ".." {
+        out.clear();
+        out.push_str(if is_dir { "folder" } else { "file" });
+    }
+}
+
+/// Sanitizes a file or directory basename for use as a live `/grants/<id>/<name>` entry.
+pub fn sanitize_grant_display_name(host_path: &str, is_dir: bool) -> String {
+    let mut out = String::with_capacity(96);
+    sanitize_grant_display_name_into(host_path, is_dir, &mut out);
+    out
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -1587,9 +1915,18 @@ fn is_ascii_digits(s: &str) -> bool {
 }
 
 enum VfsRequestRef<'a> {
-    Stat { path: &'a str },
-    ReadDir { path: &'a str, cursor: u64 },
-    Read { path: &'a str, offset: u64, max_len: u32 },
+    Stat {
+        path: &'a str,
+    },
+    ReadDir {
+        path: &'a str,
+        cursor: u64,
+    },
+    Read {
+        path: &'a str,
+        offset: u64,
+        max_len: u32,
+    },
 }
 
 fn decode_request_v1_ref(buf: &[u8], max_payload: usize) -> Result<VfsRequestRef<'_>, i16> {
@@ -1655,7 +1992,10 @@ pub fn decode_request_with_max(buf: &[u8], max_payload: usize) -> Result<VfsRequ
 
 /// Decodes a `VFS2` (or backward-compatible `VFS1`) request up to `max_payload` bytes, borrowing
 /// path strings and write payloads directly from `buf` with zero heap allocations.
-pub fn decode_request_v2_ref(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs2RequestRef<'_>), i16> {
+pub fn decode_request_v2_ref(
+    buf: &[u8],
+    max_payload: usize,
+) -> Result<(u32, Vfs2RequestRef<'_>), i16> {
     if buf.len() < HEADER_BYTES {
         return Err(STATUS_EINVAL);
     }
@@ -1666,7 +2006,10 @@ pub fn decode_request_v2_ref(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs
         return Ok((
             VFS_MAGIC,
             match req {
-                VfsRequestRef::Stat { path } => Vfs2RequestRef::Stat { path, can_save: false },
+                VfsRequestRef::Stat { path } => Vfs2RequestRef::Stat {
+                    path,
+                    can_save: false,
+                },
                 VfsRequestRef::ReadDir { path, cursor } => Vfs2RequestRef::ReadDir { path, cursor },
                 VfsRequestRef::Read {
                     path,
@@ -1792,7 +2135,10 @@ pub fn decode_request_v2_ref(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs
         },
         OP_FSYNC => Vfs2RequestRef::Fsync {
             path: single_path()?,
-            unsaved: Unsaved { first: aux0 as u32, ..unsaved },
+            unsaved: Unsaved {
+                first: aux0 as u32,
+                ..unsaved
+            },
         },
         OP_UTIMENS => Vfs2RequestRef::Utimens {
             path: single_path()?,
@@ -1804,8 +2150,11 @@ pub fn decode_request_v2_ref(buf: &[u8], max_payload: usize) -> Result<(u32, Vfs
                 return Err(STATUS_EINVAL);
             }
             let path = core::str::from_utf8(&payload[..aux0]).map_err(|_| STATUS_EINVAL)?;
-            let len =
-                u64::from_le_bytes(payload[aux0..aux0 + 8].try_into().map_err(|_| STATUS_EINVAL)?);
+            let len = u64::from_le_bytes(
+                payload[aux0..aux0 + 8]
+                    .try_into()
+                    .map_err(|_| STATUS_EINVAL)?,
+            );
             Vfs2RequestRef::Fallocate {
                 path,
                 offset: arg0,
@@ -1928,10 +2277,12 @@ pub fn pack_readdir_page_into(
             next_cursor = u32::try_from(idx).unwrap_or(0);
             break;
         }
-        out.push(u8::from(entry.is_dir));
-        out.push(0);
-        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        out.extend_from_slice(&entry.size.to_le_bytes());
+        let mut rec_hdr = [0u8; 12];
+        rec_hdr[0] = u8::from(entry.is_dir);
+        rec_hdr[2..4].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        rec_hdr[4..12].copy_from_slice(&entry.size.to_le_bytes());
+        out.reserve(rec_len);
+        out.extend_from_slice(&rec_hdr);
         out.extend_from_slice(name_bytes);
     }
 
@@ -1942,21 +2293,100 @@ pub fn pack_readdir_page_into(
 /// filtering restricted secret names and returning `(packed_bytes, next_cursor)`.
 /// `next_cursor == 0` indicates end of directory.
 pub fn pack_readdir_page(entries: &[VfsDirEntry], cursor: u64, cap: usize) -> (Vec<u8>, u32) {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(
+        cap.min(MAX_VFS_BULK_PAYLOAD_BYTES)
+            .min(entries.len() * 40 + 16),
+    );
     let next_cursor = pack_readdir_page_into(entries, cursor, cap, &mut out);
     (out, next_cursor)
 }
 
-/// Decodes packed dirent records produced by [`pack_readdir_page`].
-pub fn unpack_readdir_page(mut bytes: &[u8]) -> Result<Vec<VfsDirEntry>, i16> {
-    let mut out = Vec::new();
+/// Zero-allocation streaming directory decoder yielding borrowed [`VfsDirEntryRef`] slices to
+/// `on_entry` without retaining an invariant lifetime across calls.
+pub fn visit_readdir_page_refs<'a>(
+    mut bytes: &'a [u8],
+    mut on_entry: impl FnMut(VfsDirEntryRef<'a>),
+) -> Result<(), i16> {
     while !bytes.is_empty() {
         if bytes.len() < 12 {
             return Err(STATUS_EINVAL);
         }
         let is_dir = bytes[0] != 0;
         let name_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-        let size = u64::from_le_bytes(bytes[4..12].try_into().map_err(|_| STATUS_EINVAL)?);
+        let size = u64::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+        ]);
+        if bytes.len() < 12 + name_len {
+            return Err(STATUS_EINVAL);
+        }
+        let name = core::str::from_utf8(&bytes[12..12 + name_len]).map_err(|_| STATUS_EINVAL)?;
+        on_entry(VfsDirEntryRef { name, is_dir, size });
+        bytes = &bytes[12 + name_len..];
+    }
+    Ok(())
+}
+
+/// Zero-allocation directory stream decoder pushing borrowed [`VfsDirEntryRef`] slices into
+/// caller buffer `out` once `out` has capacity.
+pub fn unpack_readdir_page_refs_into<'a>(
+    bytes: &'a [u8],
+    out: &mut Vec<VfsDirEntryRef<'a>>,
+) -> Result<(), i16> {
+    out.clear();
+    visit_readdir_page_refs(bytes, |entry| out.push(entry))
+}
+
+/// Decodes packed dirent records directly into caller vector `out`, recycling existing
+/// `VfsDirEntry` name buffers via `spare` for zero steady-state allocations.
+pub fn unpack_readdir_page_into(
+    mut bytes: &[u8],
+    out: &mut Vec<VfsDirEntry>,
+    spare: &mut Vec<VfsDirEntry>,
+) -> Result<(), i16> {
+    spare.append(out);
+    while !bytes.is_empty() {
+        if bytes.len() < 12 {
+            return Err(STATUS_EINVAL);
+        }
+        let is_dir = bytes[0] != 0;
+        let name_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        let size = u64::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+        ]);
+        if bytes.len() < 12 + name_len {
+            return Err(STATUS_EINVAL);
+        }
+        let name = core::str::from_utf8(&bytes[12..12 + name_len]).map_err(|_| STATUS_EINVAL)?;
+        if let Some(mut reused) = spare.pop() {
+            reused.name.clear();
+            reused.name.push_str(name);
+            reused.is_dir = is_dir;
+            reused.size = size;
+            out.push(reused);
+        } else {
+            out.push(VfsDirEntry {
+                name: String::from(name),
+                is_dir,
+                size,
+            });
+        }
+        bytes = &bytes[12 + name_len..];
+    }
+    Ok(())
+}
+
+/// Decodes packed dirent records produced by [`pack_readdir_page`].
+pub fn unpack_readdir_page(mut bytes: &[u8]) -> Result<Vec<VfsDirEntry>, i16> {
+    let mut out = Vec::with_capacity(bytes.len() / 24);
+    while !bytes.is_empty() {
+        if bytes.len() < 12 {
+            return Err(STATUS_EINVAL);
+        }
+        let is_dir = bytes[0] != 0;
+        let name_len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
+        let size = u64::from_le_bytes([
+            bytes[4], bytes[5], bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11],
+        ]);
         if bytes.len() < 12 + name_len {
             return Err(STATUS_EINVAL);
         }

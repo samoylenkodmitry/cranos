@@ -206,8 +206,21 @@ fn extra_work_waits_only_for_loud_fans() {
     assert!(is_too_warm_for_extra_work(false, 95));
     // It goes on after a real pause, so the fans do not follow each program.
     assert!(is_too_warm_for_extra_work(true, 94));
-    assert!(is_too_warm_for_extra_work(true, 92));
-    assert!(!is_too_warm_for_extra_work(true, 91));
+    // A resting computer can have 93 C, so the work must go on there.
+    assert!(!is_too_warm_for_extra_work(true, 93));
+}
+
+/// A start gets the base speed on a computer that rests at 93 C, and the fans stay quiet.
+#[test]
+fn a_start_has_the_base_speed_with_quiet_fans() {
+    let click = 5_000_000_000;
+    let start = evaluate_workload(click + 1_000_000, false, false, click, 0);
+    for profile in [PowerProfile::Auto, PowerProfile::Quiet] {
+        assert_eq!(select_fan_curves(profile, start), (FanCurve::Quiet, FanCurve::Quiet));
+    }
+    assert_eq!(select_pstate(PowerProfile::Auto, start, speed_tier(3, 93, true), 2), (0, false));
+    let rest = evaluate_workload(click + 1_000_000, false, false, 0, 0);
+    assert_eq!(select_pstate(PowerProfile::Auto, rest, speed_tier(3, 93, true), 2), (2, false));
 }
 
 #[test]

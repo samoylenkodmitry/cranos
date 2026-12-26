@@ -288,6 +288,11 @@ impl LocalTcpServer {
         Ok(tcp)
     }
 
+    /// The time at which [`Self::poll_timers`] has work.
+    pub fn next_timer_ns(&self) -> Option<u64> {
+        (self.rto_deadline_ns != 0).then_some(self.rto_deadline_ns)
+    }
+
     /// Handles retransmit timer expiry. Returns `true` if the connection timed out and closed.
     pub fn poll_timers(&mut self, now_ns: u64) -> bool {
         if self.rto_deadline_ns == 0 || now_ns < self.rto_deadline_ns {

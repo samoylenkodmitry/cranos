@@ -39,7 +39,10 @@ use cranos_runtime::vm_snapshot::{
     SmpVcpuSnapshot, SnapshotCookie, VcpuSnapshot,
 };
 
-pub(crate) use pool::{ensure_pool_workers_for_demand, vcpu_pool_stats_json};
+pub(crate) use pool::{
+    Attached, PooledGuest, Turn, core_waits_json, ensure_pool_workers_for_demand, reap_drained_workers,
+    vcpu_pool_stats_json, wake_sleeper,
+};
 pub use pool::{
     LlmComputePoolClaim, guests_run, reclaim_idle_pool_aps_nonblocking,
     reclaim_pool_aps_for_dedicated, shared_pool_capacity_aps,
@@ -107,7 +110,7 @@ struct VcpuDmaPages {
 
 /// Maximum concurrent multi-vCPU Linux application VMs running simultaneously across the
 /// shared preemptive AP vCPU pool (matching `APP_SLOTS`).
-pub const MAX_SMP_APP_SLOTS: usize = cranos_runtime::vcpu_sched::MAX_POOL_SLOTS;
+pub const MAX_SMP_APP_SLOTS: usize = cranos_runtime::vcpu_sched::MAX_APP_SLOTS;
 
 /// Independent SMP VM slot ownership so the shared GPU-service micro-VM and up to
 /// [`MAX_SMP_APP_SLOTS`] multi-vCPU app guests (e.g. Chrome + Steam VR simultaneously)

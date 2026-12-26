@@ -159,8 +159,9 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
           console_token=None, no_vnc=False, nvme_monitor=None, netdev=None,
           before_start=None, first_devices=(), extra_devices=(), esp_device="nvme", vga="std", esp_readonly=False,
           allow_reboot=False, fast_forward_idle=True, split_irqchip=False, force_tcg=False, remote_screen=None,
-          keep_variables=False):
-    """`keep_variables`: the firmware of this start has the variables of the last one."""
+          keep_variables=False, card="e1000"):
+    """`keep_variables`: the firmware of this start has the variables of the last one. `card`: the network card. An
+    e1000e has an interrupt for CranOS and an e1000 has none."""
     code, template = ovmf_paths()
     variables = tmp / "vars.fd"
     if not (keep_variables and variables.exists()):
@@ -207,7 +208,7 @@ def probe(tmp, image, second=False, model_disk=None, preloaded=False, tool=False
         "-device", f"{esp_device},drive=esp,serial=TASKTEST",
         *extra_devices,
         "-netdev", netdev or f"user,id=n,restrict={'off' if allow_web else 'on'},hostfwd=tcp:127.0.0.1:{port}-:8080{extra}",
-        "-device", "e1000,netdev=n,id=ethernet,bus=pcie.0", "-vga", vga, "-display", "none",
+        "-device", f"{card},netdev=n,id=ethernet,bus=pcie.0", "-vga", vga, "-display", "none",
         "-serial", f"file:{log}", "-monitor", "none",
     ]
     if not allow_reboot:

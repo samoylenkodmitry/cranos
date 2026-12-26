@@ -93,6 +93,11 @@ impl Preparation {
         self.ready_ns = self.ready_ns.map(|since| since + passed_ns);
     }
 
+    /// Before this time only the guest or a waiting program changes the answer of [`Self::look`].
+    pub fn next_look_ns(&self) -> u64 {
+        self.last.0 + Self::LOOK_NS
+    }
+
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
     /// time, 0 before the first question. `wanted`: a program waits for the copy.
     pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, requests: u64, halts: u64) -> Next {

@@ -1803,3 +1803,27 @@ fn a_connection_from_the_disk_ends_with_the_right_numbers() {
     closed.force_reset();
     assert!(!closed.has_out_ipv4());
 }
+
+#[test]
+fn a_connection_names_the_time_of_its_next_repeat() {
+    let mut bridge = GuestEthBridge::new(GUEST_MAC);
+    let mut srv = LocalTcpServer::new(WIN_AGENT_TCP_PORT);
+    assert_eq!(srv.next_timer_ns(), None);
+    let (cseq, sseq) = handshake_guest(&mut bridge, &mut srv, 50_100, 1_000, 10_000);
+    assert_eq!(srv.next_timer_ns(), None, "the guest has everything");
+
+    assert!(srv.send_urgent(b"four", 20_000));
+    let mut last = 20_000;
+    for repeats in 1..=3 {
+        let due = srv.next_timer_ns().expect("the guest did not answer");
+        assert!(due > last);
+        assert!(!srv.poll_timers(due - 1));
+        assert_eq!(srv.stats().retransmits, repeats - 1);
+        assert!(!srv.poll_timers(due));
+        assert_eq!(srv.stats().retransmits, repeats);
+        last = due;
+    }
+    let ack = build_guest_tcp_eth(50_100, WIN_AGENT_TCP_PORT, cseq, sseq + 4, TCP_ACK, 65535, &[], &[]);
+    bridge.handle_tx_frame_with_tcp(&ack, Some(&mut srv), last + 1, |_| false);
+    assert_eq!(srv.next_timer_ns(), None);
+}

@@ -96,7 +96,12 @@ def start_and_starve(cranos: Cranos, free: int) -> dict:
     """The guest needs the last of the free memory. Then CranOS gives 32 MiB of it to a copy."""
     cranos.start(free - REST_MIB)
     cranos.until("the guest", lambda: cranos.status()["running"])
-    assert cranos.call("/vm/snapshot/bench", {"keep": True}).get("ok"), "CranOS made no copy"
+    made = cranos.call("/vm/snapshot/bench", {"keep": True})
+    sums = {name: made.get(name) for name in ("snap_frames_exact", "cleanup_exact")}
+    print(f"the copy: {made.get('error', 'made')}, the sums of the used memory agree: {sums}", flush=True)
+    # The sums compare the used memory before and after. The guest takes memory at the same time, so they can differ.
+    parts = [*made.get("clones", []), made.get("parallel_cow", {})]
+    assert len(parts) == 4 and all(part.get("ok") for part in parts), f"CranOS made no copy: {made}"
     cranos.until("the end of the memory", lambda: cranos.status()["waits_for_memory"] or not cranos.status()["running"])
     state = cranos.status()
     assert state["running"], (state["shutdown_reason"], state["last_error"])

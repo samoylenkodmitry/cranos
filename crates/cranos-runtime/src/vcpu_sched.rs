@@ -19,8 +19,13 @@ use alloc::vec::Vec;
 use crate::guest_memory::SLOTS;
 use crate::mp_table::MAX_VM_VCPUS;
 
-/// Maximum concurrent application VMs multiplexed on the shared AP vCPU pool (`APP_SLOTS`).
-pub const MAX_POOL_SLOTS: usize = SLOTS - 2;
+/// Maximum concurrent Linux application VMs multiplexed on the shared AP vCPU pool.
+pub const MAX_APP_SLOTS: usize = SLOTS - 2;
+/// The slot after them belongs to the guest with the firmware of a computer. Only one runs at a time.
+pub const UEFI_SLOT: usize = MAX_APP_SLOTS;
+/// Maximum concurrent guests on the shared AP vCPU pool.
+pub const MAX_POOL_SLOTS: usize = UEFI_SLOT + 1;
+const _: () = assert!(MAX_POOL_SLOTS <= u64::BITS as usize, "one bit for each guest");
 /// Maximum physical AP worker threads managed by the shared pool.
 pub const MAX_POOL_APS: usize = 32;
 /// Default preemptive time-slice duration in microseconds when another vCPU is runnable.
@@ -123,6 +128,14 @@ pub struct PoolStats {
     pub sleeps: u64,
 }
 
+/// How long the sleeping vCPUs of a guest waited for a core after a timer or another event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreWaits {
+    pub count: u64,
+    pub sum_tsc: u64,
+    pub longest_tsc: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingSlice {
     key: VcpuKey,
@@ -183,6 +196,8 @@ struct VcpuSlot {
     last_ap_idx: u8,
     vruntime: u64,
     halted_at_turn: u64,
+    /// An event ended the sleep at this time. The vCPU has no core yet.
+    woken_tsc: Option<u64>,
 }
 
 impl VcpuSlot {
@@ -196,6 +211,7 @@ impl VcpuSlot {
             last_ap_idx: u8::MAX,
             vruntime: 0,
             halted_at_turn: 0,
+            woken_tsc: None,
         }
     }
 }
@@ -210,6 +226,7 @@ pub struct PoolScheduler {
     /// The processors of these guests run only when no other one waits.
     vm_background: [bool; MAX_POOL_SLOTS],
     vm_vcpu_counts: [u8; MAX_POOL_SLOTS],
+    vm_waits: [CoreWaits; MAX_POOL_SLOTS],
     runq: VecDeque<VcpuKey>,
     /// The queue head that already waited for a vCPU with a warm cache.
     passed_over: Option<VcpuKey>,
@@ -248,6 +265,7 @@ impl PoolScheduler {
             vm_frozen: [false; MAX_POOL_SLOTS],
             vm_background: [false; MAX_POOL_SLOTS],
             vm_vcpu_counts: [0; MAX_POOL_SLOTS],
+            vm_waits: [CoreWaits::default(); MAX_POOL_SLOTS],
             runq: VecDeque::with_capacity(MAX_POOL_SLOTS * MAX_VM_VCPUS),
             passed_over: None,
             next_deadline: None,
@@ -651,6 +669,7 @@ impl PoolScheduler {
         self.vm_frozen[slot] = false;
         self.vm_background[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        self.vm_waits[slot] = CoreWaits::default();
         let mut first_asid = 1u32;
         let mut runnable_added = 0usize;
         for v in 0..MAX_VM_VCPUS {
@@ -677,6 +696,7 @@ impl PoolScheduler {
                     last_ap_idx: u8::MAX,
                     vruntime: self.fair_vtime,
                     halted_at_turn: self.fg_turns,
+                    woken_tsc: None,
                 }
             } else {
                 VcpuSlot::empty()
@@ -746,6 +766,7 @@ impl PoolScheduler {
         self.vm_frozen[slot] = false;
         self.vm_background[slot] = false;
         self.vm_vcpu_counts[slot] = vcpu_count as u8;
+        self.vm_waits[slot] = CoreWaits::default();
         let mut first_asid = 1u32;
         for v in 0..MAX_VM_VCPUS {
             self.vcpus[slot][v] = if v < vcpu_count {
@@ -768,6 +789,7 @@ impl PoolScheduler {
                     last_ap_idx: u8::MAX,
                     vruntime: self.fair_vtime,
                     halted_at_turn: self.fg_turns,
+                    woken_tsc: None,
                 }
             } else {
                 VcpuSlot::empty()
@@ -842,6 +864,33 @@ impl PoolScheduler {
             }
             VcpuRunState::Empty | VcpuRunState::WaitingSipi | VcpuRunState::Exited => None,
         }
+    }
+
+    /// [`Self::wake_vcpu`] at a known time, so [`Self::core_waits`] counts the way to the core.
+    pub fn wake_vcpu_at(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        let sleeps = |sched: &Self| {
+            let vcpu = sched.vcpus.get(slot).and_then(|vcpus| vcpus.get(vcpu_id));
+            vcpu.is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Halted { .. }))
+        };
+        let slept = sleeps(self);
+        let wake = self.wake_vcpu(slot, vcpu_id);
+        if slept && !sleeps(self) {
+            self.vcpus[slot][vcpu_id].woken_tsc = Some(now_tsc);
+        }
+        wake
+    }
+
+    /// [`Self::wake_vcpu_at`] for a vCPU that looks for its events between two steps. One that runs needs no
+    /// interrupt for an event, and it does not sleep before it looked again.
+    pub fn wake_sleeper(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        let vcpu = self.vcpus.get(slot).and_then(|vcpus| vcpus.get(vcpu_id));
+        let runs = vcpu.is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Running { .. }));
+        self.wake_vcpu_at(slot, vcpu_id, now_tsc).filter(|_| !runs)
+    }
+
+    /// The waits of a guest since its start. A vCPU that lost its core to another one does not count.
+    pub fn core_waits(&self, slot: usize) -> CoreWaits {
+        self.vm_waits.get(slot).copied().unwrap_or_default()
     }
 
     /// Collects physical APIC IDs currently running vCPUs of `slot` (excluding `except_vcpu`)
@@ -965,6 +1014,7 @@ impl PoolScheduler {
                     let due = vc.wake_pending || deadline_tsc.is_some_and(|d| now_tsc >= d);
                     if due {
                         self.promote_halted_to_runnable(slot, v);
+                        self.vcpus[slot][v].woken_tsc = deadline_tsc.filter(|&deadline| now_tsc >= deadline);
                     } else {
                         earliest_deadline = earlier(earliest_deadline, deadline_tsc);
                         if vc.last_ap_idx as usize == ap_idx {
@@ -996,6 +1046,13 @@ impl PoolScheduler {
             };
             vc.wake_pending = false;
             vc.boosted = false;
+            if let Some(since) = vc.woken_tsc.take() {
+                let wait = now_tsc.saturating_sub(since);
+                let waits = &mut self.vm_waits[key.slot as usize];
+                waits.count += 1;
+                waits.sum_tsc = waits.sum_tsc.saturating_add(wait);
+                waits.longest_tsc = waits.longest_tsc.max(wait);
+            }
             let asid = vc.asid;
             let w = &mut self.workers[ap_idx];
             w.sleeping = false;

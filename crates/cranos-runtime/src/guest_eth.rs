@@ -101,6 +101,11 @@ impl GuestNetRecovery {
         due
     }
 
+    /// The time from which [`Self::should_retry`] is true for a guest without a lease.
+    pub fn next_retry_ns(&self) -> u64 {
+        self.last_attempt_ns.map_or(0, |prev| prev.saturating_add(self.interval_ns))
+    }
+
     /// Records a successful lease recovery on the existing guest binding.
     pub fn note_recovered(&mut self) {
         self.last_attempt_ns = None;

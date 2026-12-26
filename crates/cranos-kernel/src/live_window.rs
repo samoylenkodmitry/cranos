@@ -310,6 +310,12 @@ pub fn containers_of(id: Binding, launch_id: u32) -> Vec<String> {
     entries.filter_map(|(_, _, entry)| catalog.get((*entry)?)).map(key).collect()
 }
 
+/// An event for a guest waits. A guest without work finds it now.
+fn wake_guests() {
+    crate::gpu_bridge::wake_smp_client_vcpu();
+    crate::svm_uefi::wake();
+}
+
 pub fn is_running(id: Binding) -> bool {
     windows().items.iter().any(|w| w.channel.id == id)
 }
@@ -323,7 +329,7 @@ pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
     {
         w.open_inbox.push_back(OpenInboxItem::Notice(format!("{number}")));
     }
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
     let own = {
         let st = V2_HOST_WINDOWS.lock();
         let of_guest = |w: &&V2HostWindow| w.binding == id && matches!(w.kind, WindowKind::Normal);
@@ -501,7 +507,7 @@ fn push_inbox_item(
         slot.bring_to_front(pos);
         binding
     };
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
     Ok(binding)
 }
 
@@ -1045,6 +1051,11 @@ pub fn retire_v2_resize_request(id: Binding, host_id: HostWindowId, request: u32
         .is_some_and(|w| w.v2.retire_resize_request(host_id, request))
 }
 
+/// An event waits for this guest.
+pub fn has_events(id: Binding) -> bool {
+    windows().find(id).is_some_and(|w| w.channel.queued() > 0 || w.v2.has_pending_events())
+}
+
 /// Pops the next targeted `HC_WINDOW_POLL_V2 (0xC4A0_0023)` event for session `id`.
 /// Returns `None` if the session has been retired so the guest exits cleanly.
 pub fn poll_event_v2(id: Binding) -> Option<PollEventV2> {
@@ -1167,7 +1178,7 @@ pub fn focus_v2_window(host_id: HostWindowId) -> bool {
     });
     drop(slot);
     if ok {
-        crate::gpu_bridge::wake_smp_client_vcpu();
+        wake_guests();
     }
     ok
 }
@@ -1192,7 +1203,7 @@ pub fn push_v2_event_by_host_id(
             let ok = w.v2.push_event(host_id, kind, a, b, SCALE_1X_MILLI, state_flags);
             drop(slot);
             if ok {
-                crate::gpu_bridge::wake_smp_client_vcpu();
+                wake_guests();
             }
             return ok;
         }
@@ -2252,7 +2263,7 @@ fn v2_key(host_id: HostWindowId, pressed: bool, change: impl FnOnce(&mut GuestKe
     w.push_v2_keys(host_id, events);
     drop(slot);
     if wake {
-        crate::gpu_bridge::wake_smp_client_vcpu();
+        wake_guests();
     }
     true
 }
@@ -2270,7 +2281,7 @@ pub fn change_modifiers(drag: bool) {
         wake |= w.hold_modifiers(drag && w.focused && focused.is_none());
     }
     if wake {
-        crate::gpu_bridge::wake_smp_client_vcpu();
+        wake_guests();
     }
 }
 
@@ -3248,7 +3259,7 @@ pub fn ask_to_close(id: Binding) {
         w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
     }
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
 }
 
 /// The display program of the guest ends at its next poll. The guest then ends its programs and saves.
@@ -3264,7 +3275,7 @@ pub fn end_display(id: Binding) -> bool {
         }
     }
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
     true
 }
 
@@ -3498,7 +3509,7 @@ pub fn show_in_guest(binding: Binding, launch: u32) {
     if let Some(w) = windows().find(binding) {
         w.channel.push(binding, SHOW, process, launch, cpu::now_nanos());
     }
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
 }
 
 /// Shows the guest of this surface. See [`focus_live_surface`].
@@ -4057,7 +4068,7 @@ fn ping(id: Binding) {
         w.v2.push_event(window, PING, 0, 0, SCALE_1X_MILLI, 0);
     }
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
 }
 
 /// Returns true after a person closed the window of this guest.
@@ -4438,7 +4449,7 @@ pub fn send_container_ctl(binding: Binding, app_idx_1based: u32, cycle_window: b
     w.channel
         .push(binding, CTL, app_idx_1based, u32::from(cycle_window), now);
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
 }
 
 /// Sends the press of a key to the guest in front.
@@ -4468,7 +4479,7 @@ fn guest_key(pressed: bool, change: impl FnOnce(&mut GuestKeyboard) -> Vec<Event
         w.channel.push(id, kind, a, b, now);
     }
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
     true
 }
 
@@ -4577,7 +4588,7 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point, scroll: Point) {
         w.channel.push(id, BUTTON, btn_code, pressed, now);
     }
     drop(slot);
-    crate::gpu_bridge::wake_smp_client_vcpu();
+    wake_guests();
 }
 
 fn pointer_button_linux_code(btn: cranpose_foundation::PointerButton) -> u32 {

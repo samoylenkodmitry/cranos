@@ -181,6 +181,16 @@ impl VirtualHpet {
         self.write64(base, next, now_ns);
     }
 
+    /// The time at which [`Self::poll_irqs`] gives the next interrupt.
+    pub fn next_irq_ns(&self) -> Option<u64> {
+        if (self.config & 1) == 0 {
+            return None;
+        }
+        let with_irq = (0..3).filter(|&i| self.timer_armed[i] && (self.timer_cfg[i] & (1 << 2)) != 0);
+        let ticks = with_irq.map(|i| self.timer_next_match[i]).min()?.saturating_sub(self.frozen_counter);
+        Some(self.base_ns.saturating_add(ticks.saturating_mul(100)))
+    }
+
     /// Polls all three HPET comparators at `now_ns`, returning any fired IOAPIC GSIs.
     pub fn poll_irqs(&mut self, now_ns: u64) -> [Option<u8>; 3] {
         let mut fired = [None; 3];

@@ -89,6 +89,7 @@ pub mod kept_close;
 pub mod nvenc_bridge;
 pub mod openai_sse;
 pub mod uefi_mmio;
+pub mod ui_frame_hotpath;
 pub mod venus_bridge;
 pub mod vfs_bridge;
 pub mod video_meter;

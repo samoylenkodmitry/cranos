@@ -9,7 +9,6 @@
 //! A package can run foreign code in the builder. The builder reaches the internet and one empty
 //! folder. The kernel checks the result, moves the image into place and registers it.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -37,6 +36,17 @@ use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
     InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
     pack_progress, package_list_has_aur, parse_builder_progress_line, unpack_progress,
+};
+use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
+    BuilderReceiptOutcome, is_valid_arch_package_name, parse_builder_receipt_json,
+    scan_arch_official_results, scan_aur_rpc_results, write_installer_added_no_app_ok_into,
+    write_installer_already_installing_err_into, write_installer_builder_missing_disk_err_into,
+    write_installer_builder_row_into, write_installer_cannot_install_err_into,
+    write_installer_cfg_reject_err_into, write_installer_cfg_update_failed_err_into,
+    write_installer_containers_changed_err_into, write_installer_invalid_pkg_err_into,
+    write_installer_no_result_err_into, write_installer_not_built_err_into,
+    write_installer_not_in_container_err_into, write_installer_starting_storage_status_into,
+    write_installer_stopping_err_into,
 };
 use cranos_runtime::linux_app::{
     ImageUse, InstalledEntry, format_catalog, install_folder, is_install_folder, package_app, package_image,
@@ -481,15 +491,7 @@ pub fn featured_packages() -> Vec<PackageSearchHit> {
 }
 
 pub fn valid_package_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'@'))
+    is_valid_arch_package_name(name)
 }
 
 fn percent_encode(s: &str) -> String {
@@ -699,18 +701,24 @@ fn cached_target_probe(
     if !in_use {
         return Some(TargetProbeResult::default());
     }
-    let key = TargetProbeKey {
-        image: String::from(image),
-        has_explicit_target,
-        storage_ready: crate::storage_bridge::is_service_ready(),
-        catalog: Arc::clone(catalog),
-        probe_epoch,
-    };
+    let storage_ready = crate::storage_bridge::is_service_ready();
     let mut st = STATE.lock();
-    if let Some((_, result)) = st.target_cache.as_ref().filter(|(known, _)| *known == key) {
+    if let Some((_, result)) = st.target_cache.as_ref().filter(|(known, _)| {
+        known.image == image
+            && known.has_explicit_target == has_explicit_target
+            && known.storage_ready == storage_ready
+            && known.probe_epoch == probe_epoch
+            && known.catalog == *catalog
+    }) {
         return Some(*result);
     }
-    st.wanted.target = Some(key);
+    st.wanted.target = Some(TargetProbeKey {
+        image: String::from(image),
+        has_explicit_target,
+        storage_ready,
+        catalog: Arc::clone(catalog),
+        probe_epoch,
+    });
     None
 }
 
@@ -923,8 +931,28 @@ pub fn toggle_option(opt: &str) {
 /// The question about a package from the AUR that joins the container `target`.
 pub fn target_question(package: &str, target: &ContainerProfile) -> String {
     let catalog = live_window::catalog();
-    let programs: Vec<&str> = catalog.iter().filter(|e| e.image() == target.image).map(|e| e.label.as_str()).collect();
-    aur_question(package, &programs, &target.label)
+    let mut inline = [""; 16];
+    let mut n = 0usize;
+    let mut spill: Option<Vec<&str>> = None;
+    for entry in catalog.iter().filter(|e| e.image() == target.image) {
+        let label = entry.label.as_str();
+        if let Some(ref mut v) = spill {
+            v.push(label);
+        } else if n < inline.len() {
+            inline[n] = label;
+            n += 1;
+        } else {
+            let mut v = Vec::with_capacity(inline.len() * 2);
+            v.extend_from_slice(&inline);
+            v.push(label);
+            spill = Some(v);
+        }
+    }
+    let programs: &[&str] = match &spill {
+        Some(v) => v.as_slice(),
+        None => &inline[..n],
+    };
+    aur_question(package, programs, &target.label)
 }
 
 /// Installs the selected package. Returns the message for the person. There is none when the page asks
@@ -994,38 +1022,19 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
 
     match official_res {
         Ok(resp) if resp.status == 200 => {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
-                && let Some(arr) = val.get("results").and_then(|v| v.as_array())
-            {
-                for item in arr.iter().take(24) {
-                    let Some(name) = item.get("pkgname").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if hits.iter().any(|h| h.name == name) {
-                        continue;
-                    }
-                    let repo = item
-                        .get("repo")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("extra");
-                    let ver = item
-                        .get("pkgver")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let desc = item
-                        .get("pkgdesc")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    hits.push(PackageSearchHit {
-                        name: String::from(name),
-                        version: String::from(ver),
-                        repo: String::from(repo),
-                        source: PackageSource::Official,
-                        description: String::from(desc),
-                        votes: 0,
-                    });
+            scan_arch_official_results(&resp.body, 24, |name, repo, ver, desc| {
+                if hits.iter().any(|h| h.name == name) {
+                    return;
                 }
-            }
+                hits.push(PackageSearchHit {
+                    name: String::from(name),
+                    version: String::from(ver),
+                    repo: String::from(repo),
+                    source: PackageSource::Official,
+                    description: String::from(desc),
+                    votes: 0,
+                });
+            });
         }
         Ok(resp) => {
             let mut err = String::with_capacity(20);
@@ -1041,41 +1050,22 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
 
     match aur_res {
         Ok(resp) if resp.status == 200 => {
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&resp.body)
-                && let Some(arr) = val.get("results").and_then(|v| v.as_array())
-            {
-                let mut aur_hits: Vec<PackageSearchHit> = Vec::new();
-                for item in arr.iter().take(48) {
-                    let Some(name) = item.get("Name").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if hits.iter().any(|h| h.name == name) {
-                        continue;
-                    }
-                    let ver = item
-                        .get("Version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let desc = item
-                        .get("Description")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let votes = item
-                        .get("NumVotes")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as u32;
-                    aur_hits.push(PackageSearchHit {
-                        name: String::from(name),
-                        version: String::from(ver),
-                        repo: String::from("aur"),
-                        source: PackageSource::Aur,
-                        description: String::from(desc),
-                        votes,
-                    });
+            let mut aur_hits: Vec<PackageSearchHit> = Vec::new();
+            scan_aur_rpc_results(&resp.body, 48, |name, ver, desc, votes| {
+                if hits.iter().any(|h| h.name == name) {
+                    return;
                 }
-                aur_hits.sort_by(|a, b| b.votes.cmp(&a.votes));
-                hits.extend(aur_hits.into_iter().take(12));
-            }
+                aur_hits.push(PackageSearchHit {
+                    name: String::from(name),
+                    version: String::from(ver),
+                    repo: String::from("aur"),
+                    source: PackageSource::Aur,
+                    description: String::from(desc),
+                    votes,
+                });
+            });
+            aur_hits.sort_by(|a, b| b.votes.cmp(&a.votes));
+            hits.extend(aur_hits.into_iter().take(12));
         }
         Ok(resp) => {
             let mut err = String::with_capacity(20);
@@ -1132,22 +1122,27 @@ fn find_pkgbuilder_entry() -> Option<cranos_runtime::linux_app::Entry> {
 /// gives it, or the client gets it.
 fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Option<String>, String> {
     if !valid_package_name(&opts.package) {
-        return Err(format!("Invalid Arch/AUR package name '{}'", opts.package));
+        let mut err = String::with_capacity(32 + opts.package.len());
+        write_installer_invalid_pkg_err_into(&mut err, &opts.package);
+        return Err(err);
     }
     {
         let st = STATE.lock();
         let waits = st.storage_wait.as_ref().map(|wait| &wait.package);
         if let Some(package) = waits.or(st.reads.as_ref().map(|reads| &reads.package)) {
-            return Err(format!("Already installing '{package}'."));
+            let mut err = String::with_capacity(24 + package.len());
+            write_installer_already_installing_err_into(&mut err, package);
+            return Err(err);
         }
         if let Some(cur) = st.lifecycle.active() {
             if cur.stage == InstallStage::Cancelling {
-                return Err(format!(
-                    "Previous install of '{}' is still stopping. Try again in a moment.",
-                    cur.package
-                ));
+                let mut err = String::with_capacity(72 + cur.package.len());
+                write_installer_stopping_err_into(&mut err, &cur.package);
+                return Err(err);
             }
-            return Err(format!("Already installing '{}'.", cur.package));
+            let mut err = String::with_capacity(24 + cur.package.len());
+            write_installer_already_installing_err_into(&mut err, &cur.package);
+            return Err(err);
         }
     }
     let plan = Plan::new(&opts)?;
@@ -1157,7 +1152,8 @@ fn start_install(opts: InstallOptions, client: Option<HttpClient>) -> Result<Opt
         && !crate::storage_bridge::is_service_ready()
     {
         crate::tools::start_storage_service_vm()?;
-        let status = format!("Starting the storage service for the install of '{package}'.");
+        let mut status = String::with_capacity(56 + package.len());
+        write_installer_starting_storage_status_into(&mut status, &package);
         let mut st = STATE.lock();
         st.search.status = status.clone();
         st.search.error = None;
@@ -1182,7 +1178,11 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
             if in_use { ext4::read_container_root_file(&disk, PACKAGE_LIST)? } else { None }
         }
         // A guest prefers an image from a host build. The installer writes to one folder only.
-        Ok(_) => return Err(format!("The installer did not build {image}.img. Add the package on a host.")),
+        Ok(_) => {
+            let mut err = String::with_capacity(64 + image.len());
+            write_installer_not_built_err_into(&mut err, image);
+            return Err(err);
+        }
         Err(error) if target.is_some() => return Err(error),
         Err(_) => None,
     };
@@ -1191,10 +1191,10 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
         .ok_or("Package builder (pkgbuilder.img) is not installed on this device.")?;
     let builder_disk = builder.disk();
     if GuestDiskFile::open(&builder_disk).is_err() {
-        return Err(format!(
-            "LINUX.CFG lists pkgbuilder, but {} was not found on disk.",
-            display_disk_path(Some(&builder_disk))
-        ));
+        let shown = display_disk_path(Some(&builder_disk));
+        let mut err = String::with_capacity(56 + shown.len());
+        write_installer_builder_missing_disk_err_into(&mut err, &shown);
+        return Err(err);
     }
     if (opts.persistent_home || target.is_none())
         && let Some(ref home_error) = plan.home_error
@@ -1225,15 +1225,20 @@ fn read_images(opts: &InstallOptions, plan: &Plan) -> Result<Images, String> {
 /// Starts the builder guest for a package. [`poll_install_completion`] finishes the install.
 fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result<String, String> {
     if Plan::new(&opts)? != plan {
-        return Err(format!("The containers changed at the start of the install. Install '{}' again.", opts.package));
+        let mut err = String::with_capacity(72 + opts.package.len());
+        write_installer_containers_changed_err_into(&mut err, &opts.package);
+        return Err(err);
     }
     let in_use = plan.in_use();
     let Plan { out_vol, image, target, used, .. } = plan;
     let Images { builder, packages, aur, without_gpu } = images;
     opts.gpu &= !without_gpu;
 
-    let replaces = ImageReplacement::new(&image_path(&out_vol, &image))
-        .map_err(|e| format!("Cannot install '{}': {e}", opts.package))?;
+    let replaces = ImageReplacement::new(&image_path(&out_vol, &image)).map_err(|e| {
+        let mut err = String::with_capacity(20 + opts.package.len() + e.len());
+        write_installer_cannot_install_err_into(&mut err, &opts.package, &e);
+        err
+    })?;
     // The builder repeats this number in its result.
     let job_id = replaces.id();
     // The settings of an existing container replace the choices for a new one.
@@ -1257,7 +1262,10 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
     );
 
     // The guest gets no other right from its row in the catalog.
-    let row = format!("{} {}+web {}", builder.image(), builder.program(), builder.label);
+    let mut row = String::with_capacity(
+        builder.image().len() + builder.program().len() + builder.label.len() + 8,
+    );
+    write_installer_builder_row_into(&mut row, builder.image(), builder.program(), &builder.label);
     let mut guest = cranos_runtime::linux_app::parse(row.as_bytes())?
         .pop()
         .ok_or("the pkgbuilder row is empty")?;
@@ -1407,22 +1415,35 @@ fn image_path(out_vol: &str, image: &str) -> String {
     out
 }
 
+struct ParsedReceipt {
+    program: Option<String>,
+    label: Option<String>,
+}
+
 /// Reads what the builder left. The error says why there is no usable result.
-async fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<serde_json::Value, String> {
-    let raw = folder
-        .read_text("CRANINST.OK", 4096)
-        .await
-        .map_err(|e| format!("the builder ended without a result ({e})"))?;
-    let val: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|_| String::from("the builder left a broken result"))?;
-    if val["package"].as_str() != Some(package) || val["job_id"].as_u64() != Some(job_id) {
-        return Err(String::from("the builder left the result of another install"));
+async fn read_receipt(folder: &GuestFolder, package: &str, job_id: u64) -> Result<ParsedReceipt, String> {
+    let raw = folder.read_text("CRANINST.OK", 4096).await.map_err(|e| {
+        let mut err = String::with_capacity(40 + e.len());
+        write_installer_no_result_err_into(&mut err, &e);
+        err
+    })?;
+    let mut program = String::new();
+    let mut label = String::new();
+    let mut err_buf = String::new();
+    match parse_builder_receipt_json(&raw, package, job_id, &mut program, &mut label, &mut err_buf) {
+        BuilderReceiptOutcome::Ok {
+            has_program,
+            has_label,
+        } => Ok(ParsedReceipt {
+            program: has_program.then_some(program),
+            label: has_label.then_some(label),
+        }),
+        BuilderReceiptOutcome::BrokenJson => Err(String::from("the builder left a broken result")),
+        BuilderReceiptOutcome::WrongInstall => {
+            Err(String::from("the builder left the result of another install"))
+        }
+        BuilderReceiptOutcome::BuildFailed => Err(err_buf),
     }
-    if val["ok"].as_bool() != Some(true) {
-        let error = val["error"].as_str().unwrap_or("package build failed");
-        return Err(error.chars().filter(|c| !c.is_control()).take(400).collect());
-    }
-    Ok(val)
 }
 
 /// Returns `true` when an active install's displayed stage, count, or elapsed second changed.
@@ -1556,10 +1577,10 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
     let folder = GuestFolder::new(out_vol, path);
     let receipt = read_receipt(&folder, &opts.package, replaces.id()).await?;
     // A dictionary has no application, so the catalog gets no entry.
-    let app = match receipt["program"].as_str().unwrap_or(&opts.package) {
+    let app = match receipt.program.as_deref().unwrap_or(&opts.package) {
         "" => None,
         program => {
-            let label = receipt["label"].as_str().unwrap_or(&opts.package);
+            let label = receipt.label.as_deref().unwrap_or(&opts.package);
             let (program, label) = package_app(&opts.package, program, label)?;
             let new_container_entry = match target {
                 Some(target) => {
@@ -1585,7 +1606,11 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
                 }
             }
         }
-        format_catalog(&next).map_err(|e| format!("LINUX.CFG cannot take the new entry: {e}"))?;
+        format_catalog(&next).map_err(|e| {
+            let mut err = String::with_capacity(40 + e.len());
+            write_installer_cfg_reject_err_into(&mut err, &e);
+            err
+        })?;
     }
     // The new image has the programs of all entries that use the old one. The entries work before
     // and after the move, so a power loss needs no repair.
@@ -1593,12 +1618,18 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
     write_suffixed_str_into(&mut img_file, image, ".img");
     folder.publish(&img_file, &image_path(out_vol, image)).await?;
     let Some((program, label, entry)) = app else {
-        return Ok(format!("Added '{}' to {image}.img. It has no application of its own.", opts.package));
+        let mut ok = String::with_capacity(56 + opts.package.len() + image.len());
+        write_installer_added_no_app_ok_into(&mut ok, &opts.package, image);
+        return Ok(ok);
     };
     let done = match target {
         Some(target) => {
             let added = system_config::register_installed_in_container(target, &program, &label)
-                .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?;
+                .map_err(|e| {
+                    let mut err = String::with_capacity(48 + image.len() + e.len());
+                    write_installer_cfg_update_failed_err_into(&mut err, image, &e);
+                    err
+                })?;
             join_container_profile(
                 &added.profile_id,
                 &target.image,
@@ -1606,17 +1637,21 @@ async fn finish_install(active: &ActiveInstall) -> Result<String, String> {
                 matches!(added.installed, InstalledEntry::Added(_)),
             )
             .map_err(|e| {
-                format!(
-                    "'{program}' is not in the container '{}' yet: {e}. Install again.",
-                    target.label
-                )
+                let mut err =
+                    String::with_capacity(52 + program.len() + target.label.len() + e.len());
+                write_installer_not_in_container_err_into(&mut err, &program, &target.label, &e);
+                err
             })?;
             added.installed
         }
         None => system_config::register_installed_entry(
             entry.expect("new container install must construct a catalog entry"),
         )
-        .map_err(|e| format!("Built '{image}.img' but LINUX.CFG update failed: {e}"))?,
+        .map_err(|e| {
+            let mut err = String::with_capacity(48 + image.len() + e.len());
+            write_installer_cfg_update_failed_err_into(&mut err, image, &e);
+            err
+        })?,
     };
     // The author of an AUR package chooses the label.
     let aur_pkg = matches!(opts.source, PackageSource::Aur).then_some(opts.package.as_str());

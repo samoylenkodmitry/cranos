@@ -2,7 +2,6 @@
 //! `crate::file_ops` changes the disks.
 
 use alloc::borrow::Cow;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -23,6 +22,10 @@ use cranos_runtime::file_ops::downloads::{self, DOWNLOADS, Home, Program, Row as
 use cranos_runtime::file_ops::select::{Pick, Selection};
 use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_unfinished, names, trash_files};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
+use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
+    SidebarRootsCursor, files_last_name, first_sidebar_volume_root,
+    write_block_volume_id_debug_into, write_files_place_tag_into,
+};
 use cranos_runtime::sticks::{Row as StickRow, is_stick};
 use cranos_runtime::text_edit::TextEdit;
 use cranos_runtime::ui_frame_hotpath::{
@@ -205,13 +208,17 @@ impl FilesUiState {
     /// Shows a folder and remembers the last one.
     pub fn enter(&mut self, path: String, entries: Vec<FsDirEntry>) {
         if path != self.current_path {
-            self.back.push(self.current_path.clone());
+            let prev = core::mem::replace(&mut self.current_path, path);
+            self.back.push(prev);
             if self.back.len() > HISTORY {
                 self.back.remove(0);
             }
             self.forward.clear();
+            let current = core::mem::take(&mut self.current_path);
+            self.show(current, entries);
+        } else {
+            self.show(path, entries);
         }
-        self.show(path, entries);
     }
 
     fn show(&mut self, path: String, entries: Vec<FsDirEntry>) {
@@ -369,12 +376,12 @@ impl FilesUiState {
 
     /// Moves through the history after the folder at `step_target` was read.
     pub fn step(&mut self, step: Step, entries: Vec<FsDirEntry>) {
-        let here = self.current_path.clone();
         let (from, to) = match step {
             Step::Back => (&mut self.back, &mut self.forward),
             Step::Forward => (&mut self.forward, &mut self.back),
         };
         if let Some(path) = from.pop() {
+            let here = core::mem::take(&mut self.current_path);
             to.push(here);
             self.show(path, entries);
         }
@@ -409,7 +416,15 @@ impl FilesUiState {
     /// True when this click is the second one on the row.
     fn second_click(&mut self, path: &str, now: u64) -> bool {
         let second = self.last_click.as_ref().is_some_and(|(last, at)| last == path && now.saturating_sub(*at) < DOUBLE_CLICK_NS);
-        self.last_click = (!second).then(|| (String::from(path), now));
+        if second {
+            self.last_click = None;
+        } else if let Some((buf, at)) = self.last_click.as_mut() {
+            buf.clear();
+            buf.push_str(path);
+            *at = now;
+        } else {
+            self.last_click = Some((String::from(path), now));
+        }
         second
     }
 }
@@ -495,9 +510,18 @@ pub fn load_first(s: &mut UiShared) {
         return;
     }
     // A stick opens only for a person who asks for it.
-    let volumes = volumes(disks(s), Vec::new());
+    let inside = disks(s).inside;
     ask(s, async move {
-        let first = || volumes.iter().find_map(|volume| Some((volume.root.clone(), crate::desktop::list_any_dir(&volume.root).ok()?)));
+        let first = || {
+            let mut cursor = SidebarRootsCursor::new(inside);
+            let mut buf = [0u8; 24];
+            while let Some(root) = cursor.next_into(&mut buf) {
+                if let Ok(entries) = crate::desktop::list_any_dir(root) {
+                    return Some((String::from(root), entries));
+                }
+            }
+            None
+        };
         Found::First(read_later(first).await)
     });
 }
@@ -526,7 +550,11 @@ fn programs() -> Vec<Program> {
         .filter_map(|entry| {
             let home = match (&entry.home_dir, &entry.home) {
                 (Some(path), _) => Home::Folder(path.clone()),
-                (None, Some(id)) => Home::Volume(format!("{id:?}")),
+                (None, Some(id)) => {
+                    let mut text = String::with_capacity(72);
+                    write_block_volume_id_debug_into(*id, &mut text);
+                    Home::Volume(text)
+                }
                 (None, None) => return None,
             };
             Some(Program { label: entry.label.clone(), home })
@@ -558,7 +586,7 @@ fn media_of(entry: &FsDirEntry) -> MediaType {
 }
 
 fn last_name(path: &str) -> &str {
-    path.rsplit(['/', ':']).find(|part| !part.is_empty()).unwrap_or(path)
+    files_last_name(path)
 }
 
 /// Callback that changes the state of the window.
@@ -1010,10 +1038,8 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
     let in_downloads = downloads.iter().any(|place| place.selected);
     let mut places: Vec<Place> = Vec::with_capacity(volumes.len() + 1);
     for v in &volumes {
-        let trimmed = v.root.trim_matches(['/', ':']);
-        let mut tag = String::with_capacity(12 + trimmed.len());
-        tag.push_str("files:place:");
-        tag.push_str(trimmed);
+        let mut tag = String::with_capacity(12 + v.root.len());
+        write_files_place_tag_into(&mut tag, &v.root);
         places.push(Place {
             tag,
             name: v.name.clone(),
@@ -1295,14 +1321,13 @@ pub fn sticks_changed(shared: &UiHandle) {
     if !DiskPlace::parse(&full_path(&s.files.current_path)).is_ok_and(|place| gone(place.vol())) {
         return;
     }
-    if let Some(first) = volumes(disks(&s), Vec::new()).into_iter().next() {
-        s.files.bar = None;
-        s.files.search = None;
-        s.files.reading = false;
-        s.files.enter(first.root.clone(), Vec::new());
-        s.files.status = "The USB stick is not there any more.".into();
-        s.actions.push(UiAction::FilesNavigate(first.root));
-    }
+    let first_root = first_sidebar_volume_root(disks(&s).inside);
+    s.files.bar = None;
+    s.files.search = None;
+    s.files.reading = false;
+    s.files.enter(String::from(first_root), Vec::new());
+    s.files.status = "The USB stick is not there any more.".into();
+    s.actions.push(UiAction::FilesNavigate(String::from(first_root)));
 }
 
 /// Reads a folder. The Trash is empty before its first item, and a program without a download has no

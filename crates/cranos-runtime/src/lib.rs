@@ -53,6 +53,7 @@ pub mod document;
 pub mod driver_sdk;
 pub mod driver_service;
 pub mod elf;
+pub mod elf_archive;
 pub mod elf_link;
 pub mod elf_loader_policy;
 pub mod ended_program;

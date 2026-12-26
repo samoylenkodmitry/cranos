@@ -41,6 +41,7 @@ pub mod container_net_firewall;
 pub mod controller_input_policy;
 pub mod cow_snapshot_pool;
 pub mod cpu_topology_policy;
+pub mod crandesk_wire;
 pub mod ddc_bootstrap;
 pub mod desktop_look;
 pub mod display_text_policy;

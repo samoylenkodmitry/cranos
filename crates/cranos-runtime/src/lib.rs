@@ -121,6 +121,7 @@ pub mod warm_handoff;
 pub mod warm_handoff_quiesce;
 pub mod guest;
 pub mod guest_acpi;
+pub mod guest_apics;
 pub mod guest_eth;
 pub mod guest_bell;
 pub mod guest_kernel;

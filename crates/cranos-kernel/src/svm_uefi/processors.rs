@@ -43,14 +43,7 @@ pub fn setting() -> Setting {
 /// The number of processors for a guest that starts its firmware. A test asks for a number of its own, also on a
 /// computer with too few cores.
 pub(super) fn count_for_firmware(own: Option<usize>) -> usize {
-    if let Some(count) = own {
-        return count.clamp(1, MOST_PROCESSORS);
-    }
-    let Setting { next, too_few, .. } = setting();
-    if let Some(why) = too_few {
-        kprintln!("[uefi] {why}");
-    }
-    next
+    own.map_or_else(|| setting().next, |count| count.clamp(1, MOST_PROCESSORS))
 }
 
 /// `running`: the number of the guest that runs now.

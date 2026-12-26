@@ -48,6 +48,8 @@ struct Base {
     prepared_for: usize,
     /// How this preparation ended.
     last_end: String,
+    /// The reason of the log for fewer processors than the person chose.
+    too_few: Option<String>,
     /// Why Windows programs cannot open.
     problem: String,
 }
@@ -65,6 +67,7 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     empty_since_ns: None,
     prepared_for: 0,
     last_end: String::new(),
+    too_few: None,
     problem: String::new(),
 });
 
@@ -192,7 +195,13 @@ pub fn poll() {
         // A program can need the memory of the copy. Its start comes before the next load.
         base.next_load_ns = now + FIRST_NS;
     }
-    let count = processors::setting().next;
+    let processors::Setting { next: count, too_few, .. } = processors::setting();
+    if base.too_few != too_few {
+        if let Some(why) = &too_few {
+            kprintln!("[windows-base] {why}");
+        }
+        base.too_few = too_few;
+    }
     if is_running() {
         let role = *UEFI_ROLE.lock();
         let ends = || crate::win_agent_host::is_waited_for() || base.prepared_for != count;

@@ -761,6 +761,11 @@ def run(args: argparse.Namespace) -> None:
                     case = "stays until the new one is complete" if args.store >= ROOM_FOR_TWO else "left first"
                     log = (tmp / "serial.log").read_text(errors="replace")
                     assert f"the older copy of 'base:@windows' {case}" in log, f"the log does not say that the older copy {case}"
+                    saved = re.findall(r"persisted 'base:@windows' .*vcpus=(\d)", log)
+                    assert saved == ["1", "2"], f"CranOS saved copies with {saved} processors"
+                if args.two and args.cpus < 5:
+                    few = f"[windows-base] this computer has {args.cpus - 1} cores for containers, so Windows gets one processor and not 2"
+                    assert few in (tmp / "serial.log").read_text(errors="replace"), "the log does not name the number of cores"
         except AssertionError as err:
             say(f"FAIL {err}")
             raise

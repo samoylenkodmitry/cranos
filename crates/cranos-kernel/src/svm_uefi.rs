@@ -427,7 +427,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             kprintln!("[uefi] background VM error: {err}");
         }
     });
-    *UEFI_BG_TASK.lock() = Some(fut);
+    cranos_runtime::guest_start::queue(&mut *UEFI_STATUS.lock(), &mut *UEFI_BG_TASK.lock(), fut);
     Ok(String::from(
         "{\"ok\":true,\"started\":true,\"background\":true,\"status\":\"/vm/uefi/status\"}\n",
     ))

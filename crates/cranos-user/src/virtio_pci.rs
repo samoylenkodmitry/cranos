@@ -1,18 +1,18 @@
-//! Shared isolated Ring-3 Modern VirtIO 1.0 PCI transport helper (`virtio-blk`, `virtio-gpu`).
+//! Shared isolated Ring-3 Modern VirtIO 1.0 PCI transport helper (`virtio-blk`, `virtio-gpu`)
+//! and zero-allocation Ring-3 DMA / service-IPC syscall framing helpers.
 //!
 //! Mediates PCI capability scanning (`DRV_OP_PCI_CFG_READ`), strict reset and feature negotiation
 //! (`VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM`), checked doorbell bounds, 4 KiB-isolated split
 //! virtqueue ring setup, and MSI-X completion waits without exposing any host physical addresses.
 
-use cranos_runtime::driver_sdk::{DRV_OP_IRQ_POLL, GrantInfoEntry, PciDmaInfo};
+use cranos_runtime::driver_sdk::{
+    DRV_OP_IRQ_POLL, GrantInfoEntry, MAX_PCI_DMA_COPY_LEN, PCI_DMA_BUF_HDR_LEN, PciDmaBufHeader,
+    PciDmaInfo, VIRTQ_DESC_WIRE_LEN, VirtioDesc, VirtioPciCapError, VirtioPciLayout,
+    VirtioUsedElem,
+};
+use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceIpcHeader};
 
-use crate::{pci_dma_info, pci_dma_read, pci_dma_write, pci_mmio_read, pci_mmio_write, sys};
-
-const PCI_CAP_ID_VNDR: u8 = 0x09;
-const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
-const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
-const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
-const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+use crate::{pci_dma_info, pci_mmio_read, pci_mmio_write, sys};
 
 pub(crate) const COMMON_DEV_FEAT_SEL: u32 = 0x00;
 pub(crate) const COMMON_DEV_FEAT: u32 = 0x04;
@@ -49,13 +49,130 @@ pub(crate) const DESC_RING_OFF: u32 = 0x0000;
 pub(crate) const AVAIL_RING_OFF: u32 = 0x1000;
 pub(crate) const USED_RING_OFF: u32 = 0x2000;
 
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct VirtioPciLayout {
-    pub(crate) common_off: u32,
-    pub(crate) notify_off: u32,
-    pub(crate) notify_len: u32,
-    pub(crate) notify_mul: u32,
-    pub(crate) device_off: u32,
+// Zero-allocation Ring-3 PCI DMA write helper using a tight stack scratch buffer
+// (fast path avoids touching a full 4 KiB frame for small descriptor/ring updates).
+pub(crate) fn dma_write_inline(handle: u64, offset: u32, payload: &[u8]) -> i64 {
+    if payload.is_empty() || payload.len() > MAX_PCI_DMA_COPY_LEN {
+        return sys::EINVAL;
+    }
+    if payload.len() <= 64 {
+        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 64];
+        let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame)
+        else {
+            return sys::EINVAL;
+        };
+        return sys::drv_pci_dma_write(handle, &frame[..total]);
+    }
+    if payload.len() <= 512 {
+        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 512];
+        let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame)
+        else {
+            return sys::EINVAL;
+        };
+        return sys::drv_pci_dma_write(handle, &frame[..total]);
+    }
+    let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN];
+    let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame) else {
+        return sys::EINVAL;
+    };
+    sys::drv_pci_dma_write(handle, &frame[..total])
+}
+
+// Zero-allocation Ring-3 PCI DMA read helper using a tight stack scratch buffer
+// (64-byte fast path keeps inner virtqueue/NIC descriptor polling on a single cache line).
+pub(crate) fn dma_read_inline(handle: u64, offset: u32, out: &mut [u8]) -> i64 {
+    if out.is_empty() || out.len() > MAX_PCI_DMA_COPY_LEN {
+        return sys::EINVAL;
+    }
+    let hdr = PciDmaBufHeader {
+        offset,
+        len: out.len() as u32,
+    }
+    .encode();
+    let total = PCI_DMA_BUF_HDR_LEN + out.len();
+    if out.len() <= 64 {
+        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 64];
+        frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
+        let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
+        if ret > 0 {
+            let n = (ret as usize).min(out.len());
+            out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
+        }
+        return ret;
+    }
+    if out.len() <= 512 {
+        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 512];
+        frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
+        let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
+        if ret > 0 {
+            let n = (ret as usize).min(out.len());
+            out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
+        }
+        return ret;
+    }
+    let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN];
+    frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
+    let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
+    if ret > 0 {
+        let n = (ret as usize).min(out.len());
+        out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
+    }
+    ret
+}
+
+// Zero-allocation Ring-3 service IPC poll returning `(req_id, payload_len)` with payload stored
+// in-place at `&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len]`.
+pub(crate) fn svc_poll_into(buf: &mut [u8]) -> Result<(u64, usize), i32> {
+    loop {
+        let got = sys::drv_svc_poll_req(buf);
+        if got == sys::EAGAIN {
+            continue;
+        }
+        if got < SVC_IPC_HDR_LEN as i64 {
+            eprintln!("drv_svc_poll_req failed: {got}");
+            return Err(151);
+        }
+        let n = got as usize;
+        let Some(hdr) = ServiceIpcHeader::decode(&buf[..SVC_IPC_HDR_LEN]) else {
+            return Err(152);
+        };
+        let payload_len = hdr.payload_len as usize;
+        let end = SVC_IPC_HDR_LEN.saturating_add(payload_len);
+        if end != n || end > buf.len() {
+            return Err(153);
+        }
+        return Ok((hdr.req_id, payload_len));
+    }
+}
+
+// Zero-allocation Ring-3 service IPC reply framer using a stack scratch buffer.
+pub(crate) fn svc_reply_inline(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
+    if payload.len() > SVC_MAX_PAYLOAD_LEN {
+        return Err(150);
+    }
+    let hdr = ServiceIpcHeader {
+        req_id,
+        status,
+        payload_len: payload.len() as u32,
+    }
+    .encode();
+    let total = SVC_IPC_HDR_LEN + payload.len();
+    let rc = if payload.len() <= 256 {
+        let mut frame = [0u8; SVC_IPC_HDR_LEN + 256];
+        frame[..SVC_IPC_HDR_LEN].copy_from_slice(&hdr);
+        frame[SVC_IPC_HDR_LEN..total].copy_from_slice(payload);
+        sys::drv_svc_reply(&frame[..total])
+    } else {
+        let mut frame = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+        frame[..SVC_IPC_HDR_LEN].copy_from_slice(&hdr);
+        frame[SVC_IPC_HDR_LEN..total].copy_from_slice(payload);
+        sys::drv_svc_reply(&frame[..total])
+    };
+    if rc != 0 {
+        eprintln!("drv_svc_reply failed: {rc}");
+        return Err(150);
+    }
+    Ok(())
 }
 
 fn cfg_read32(mmio_h: u64, offset: u32) -> Result<u32, i32> {
@@ -76,93 +193,33 @@ pub(crate) fn discover_virtio_layout(
     let granted_bar = mmio.param1 as u8;
     let granted_len = mmio.param2;
 
-    let id = cfg_read32(mmio_h, 0x00)?;
-    let vendor = (id & 0xFFFF) as u16;
-    let device = ((id >> 16) & 0xFFFF) as u16;
-    if vendor != 0x1AF4 || device != expected_device_id {
-        eprintln!("{tag} unexpected PCI ID {vendor:#06x}:{device:#06x}");
-        return Err(206);
-    }
-    let cmd_st = cfg_read32(mmio_h, 0x04)?;
-    if (cmd_st & (1 << 20)) == 0 {
-        eprintln!("{tag} missing PCI capabilities list");
-        return Err(207);
-    }
-    let mut ptr = cfg_read32(mmio_h, 0x34)? & 0xFC;
-    let mut visited = [false; 64];
-
-    let mut common_off = None;
-    let mut notify_cfg = None;
-    let mut isr_seen = false;
-    let mut device_off = None;
-
-    for _ in 0..48 {
-        if ptr == 0 {
-            break;
+    VirtioPciLayout::discover(
+        granted_bar,
+        granted_len,
+        expected_device_id,
+        min_device_cfg_len,
+        |offset| cfg_read32(mmio_h, offset),
+    )
+    .map_err(|err| match err {
+        VirtioPciCapError::CfgRead(code) => code,
+        VirtioPciCapError::UnexpectedPciId { vendor, device } => {
+            eprintln!("{tag} unexpected PCI ID {vendor:#06x}:{device:#06x}");
+            206
         }
-        if !(0x40..=0xF0).contains(&ptr) || (ptr & 3) != 0 {
-            return Err(208);
+        VirtioPciCapError::MissingCapabilitiesList => {
+            eprintln!("{tag} missing PCI capabilities list");
+            207
         }
-        let slot = (ptr >> 2) as usize;
-        if visited[slot] {
-            return Err(208);
+        VirtioPciCapError::MalformedCapList => 208,
+        VirtioPciCapError::IncompleteCapabilities => {
+            eprintln!("{tag} incomplete VirtIO 1.0 PCI capability set on BAR{granted_bar}");
+            209
         }
-        visited[slot] = true;
-
-        let w0 = cfg_read32(mmio_h, ptr)?;
-        let cap_id = (w0 & 0xFF) as u8;
-        let next = (w0 >> 8) & 0xFC;
-        let cap_len = ((w0 >> 16) & 0xFF) as u8;
-        let cfg_type = ((w0 >> 24) & 0xFF) as u8;
-
-        if cap_id == PCI_CAP_ID_VNDR && cap_len >= 16 && ptr + 16 <= 256 {
-            let bar = (cfg_read32(mmio_h, ptr + 4)? & 0xFF) as u8;
-            let off = cfg_read32(mmio_h, ptr + 8)?;
-            let len = cfg_read32(mmio_h, ptr + 12)?;
-            if bar == granted_bar
-                && u64::from(off)
-                    .checked_add(u64::from(len))
-                    .is_some_and(|end| end <= granted_len)
-            {
-                match cfg_type {
-                    VIRTIO_PCI_CAP_COMMON_CFG if len >= 56 => common_off = Some(off),
-                    VIRTIO_PCI_CAP_NOTIFY_CFG if cap_len >= 20 && ptr + 20 <= 256 && len >= 2 => {
-                        let mul = cfg_read32(mmio_h, ptr + 16)?;
-                        notify_cfg = Some((off, len, mul));
-                    }
-                    VIRTIO_PCI_CAP_ISR_CFG if len >= 1 => isr_seen = true,
-                    VIRTIO_PCI_CAP_DEVICE_CFG if len >= min_device_cfg_len => {
-                        device_off = Some(off);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        ptr = next;
-    }
-
-    let (Some(common_off), Some((notify_off, notify_len, notify_mul)), true, Some(device_off)) =
-        (common_off, notify_cfg, isr_seen, device_off)
-    else {
-        eprintln!("{tag} incomplete VirtIO 1.0 PCI capability set on BAR{granted_bar}");
-        return Err(209);
-    };
-    Ok(VirtioPciLayout {
-        common_off,
-        notify_off,
-        notify_len,
-        notify_mul,
-        device_off,
     })
 }
 
-pub(crate) fn encode_desc(addr: u64, len: u32, flags: u16, next: u16) -> [u8; 16] {
-    let mut d = [0u8; 16];
-    d[0..8].copy_from_slice(&addr.to_le_bytes());
-    d[8..12].copy_from_slice(&len.to_le_bytes());
-    d[12..14].copy_from_slice(&flags.to_le_bytes());
-    d[14..16].copy_from_slice(&next.to_le_bytes());
-    d
+pub(crate) fn encode_desc(addr: u64, len: u32, flags: u16, next: u16) -> [u8; VIRTQ_DESC_WIRE_LEN] {
+    VirtioDesc::encode(addr, len, flags, next)
 }
 
 pub(crate) struct VirtioModernQueue {
@@ -194,8 +251,13 @@ impl VirtioModernQueue {
 
         let layout = discover_virtio_layout(mmio, expected_device_id, min_device_cfg_len, tag)?;
         let info = pci_dma_info(dma_h).map_err(|_| 210)?;
-        if info.mapped_bytes < MIN_VIRTIO_DMA_BYTES {
-            eprintln!("{tag} DMA window {} B < {MIN_VIRTIO_DMA_BYTES} B", info.mapped_bytes);
+        if info.mapped_bytes < MIN_VIRTIO_DMA_BYTES
+            || info.iova_base.checked_add(info.mapped_bytes).is_none()
+        {
+            eprintln!(
+                "{tag} invalid DMA window iova={:#x} bytes={}",
+                info.iova_base, info.mapped_bytes
+            );
             return Err(210);
         }
 
@@ -271,8 +333,12 @@ impl VirtioModernQueue {
         let cfg = read_device_cfg(mmio_h, layout.device_off)?;
 
         // 4. Configure Virtqueue 0 over 4 KiB-isolated IOVAs + physical MSI-X vector 0.
-        if pci_mmio_write(mmio_h, layout.common_off + COMMON_MSIX_CONFIG, 2, VIRTIO_MSI_NO_VECTOR)
-            != 0
+        if pci_mmio_write(
+            mmio_h,
+            layout.common_off + COMMON_MSIX_CONFIG,
+            2,
+            VIRTIO_MSI_NO_VECTOR,
+        ) != 0
             || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_SELECT, 2, 0) != 0
         {
             return Err(213);
@@ -296,39 +362,31 @@ impl VirtioModernQueue {
         }
         let q_notify_off =
             pci_mmio_read(mmio_h, layout.common_off + COMMON_Q_NOTIFY_OFF, 2).map_err(|_| 213)?
-                as u32;
-        let notify_rel = q_notify_off.checked_mul(layout.notify_mul).ok_or(213)?;
-        if notify_rel
-            .checked_add(2)
-            .is_none_or(|end| end > layout.notify_len)
-        {
+                as u16;
+        let Some(doorbell_off) = layout.doorbell_offset(q_notify_off, mmio.param2) else {
             eprintln!(
-                "{tag} doorbell relative offset {notify_rel:#x}+2 exceeds notify cap len {:#x}",
+                "{tag} doorbell offset out of bounds (q_notify_off={q_notify_off} notify_len={:#x})",
                 layout.notify_len
             );
             return Err(213);
-        }
-        let doorbell_off = layout.notify_off.checked_add(notify_rel).ok_or(213)?;
-        if u64::from(doorbell_off)
-            .checked_add(2)
-            .is_none_or(|end| end > mmio.param2)
-        {
-            eprintln!("{tag} doorbell offset {doorbell_off:#x}+2 exceeds granted BAR len");
-            return Err(213);
-        }
+        };
 
         let zero_page = [0u8; 256];
-        if pci_dma_write(dma_h, DESC_RING_OFF, &zero_page) != 256
-            || pci_dma_write(dma_h, AVAIL_RING_OFF, &zero_page) != 256
-            || pci_dma_write(dma_h, USED_RING_OFF, &zero_page) != 256
+        if dma_write_inline(dma_h, DESC_RING_OFF, &zero_page) != 256
+            || dma_write_inline(dma_h, AVAIL_RING_OFF, &zero_page) != 256
+            || dma_write_inline(dma_h, USED_RING_OFF, &zero_page) != 256
         {
             return Err(213);
         }
         let desc_iova = info.iova_base + u64::from(DESC_RING_OFF);
         let avail_iova = info.iova_base + u64::from(AVAIL_RING_OFF);
         let used_iova = info.iova_base + u64::from(USED_RING_OFF);
-        if pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_DESC_LO, 4, desc_iova & 0xFFFF_FFFF)
-            != 0
+        if pci_mmio_write(
+            mmio_h,
+            layout.common_off + COMMON_Q_DESC_LO,
+            4,
+            desc_iova & 0xFFFF_FFFF,
+        ) != 0
             || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_DESC_HI, 4, desc_iova >> 32)
                 != 0
             || pci_mmio_write(
@@ -337,8 +395,12 @@ impl VirtioModernQueue {
                 4,
                 avail_iova & 0xFFFF_FFFF,
             ) != 0
-            || pci_mmio_write(mmio_h, layout.common_off + COMMON_Q_AVAIL_HI, 4, avail_iova >> 32)
-                != 0
+            || pci_mmio_write(
+                mmio_h,
+                layout.common_off + COMMON_Q_AVAIL_HI,
+                4,
+                avail_iova >> 32,
+            ) != 0
             || pci_mmio_write(
                 mmio_h,
                 layout.common_off + COMMON_Q_USED_LO,
@@ -408,17 +470,24 @@ impl VirtioModernQueue {
         timeout_ns: u64,
         tag: &str,
     ) -> Result<(u32, u32), i32> {
-        if pci_dma_write(self.dma_h, DESC_RING_OFF, chain_bytes) != chain_bytes.len() as i64 {
+        let max_chain = usize::from(Q_SIZE) * VIRTQ_DESC_WIRE_LEN;
+        if chain_bytes.is_empty()
+            || chain_bytes.len() > max_chain
+            || !chain_bytes.len().is_multiple_of(VIRTQ_DESC_WIRE_LEN)
+        {
+            return Err(215);
+        }
+        if dma_write_inline(self.dma_h, DESC_RING_OFF, chain_bytes) != chain_bytes.len() as i64 {
             return Err(215);
         }
         let avail_slot = u32::from(self.avail_idx % Q_SIZE);
         let next_avail = self.avail_idx.wrapping_add(1);
-        if pci_dma_write(
+        if dma_write_inline(
             self.dma_h,
             AVAIL_RING_OFF + 4 + avail_slot * 2,
             &0u16.to_le_bytes(),
         ) != 2
-            || pci_dma_write(self.dma_h, AVAIL_RING_OFF + 2, &next_avail.to_le_bytes()) != 2
+            || dma_write_inline(self.dma_h, AVAIL_RING_OFF + 2, &next_avail.to_le_bytes()) != 2
         {
             return Err(215);
         }
@@ -435,7 +504,7 @@ impl VirtioModernQueue {
             irqs = irqs.saturating_add(self.drain_msix());
             if !used_seen {
                 let mut hdr_used = [0u8; 4];
-                if pci_dma_read(self.dma_h, USED_RING_OFF, &mut hdr_used) != 4 {
+                if dma_read_inline(self.dma_h, USED_RING_OFF, &mut hdr_used) != 4 {
                     return Err(216);
                 }
                 let cur_used = u16::from_le_bytes([hdr_used[2], hdr_used[3]]);
@@ -454,38 +523,41 @@ impl VirtioModernQueue {
             core::hint::spin_loop();
         }
         if !used_seen {
-            eprintln!("{tag} used ring timed out (expected={expected_used} irqs={irqs}); forcing FLR");
+            eprintln!(
+                "{tag} used ring timed out (expected={expected_used} irqs={irqs}); forcing FLR"
+            );
             return Err(217);
         }
         let used_slot = u32::from(self.used_idx % Q_SIZE);
-        let mut elem = [0u8; 8];
-        if pci_dma_read(self.dma_h, USED_RING_OFF + 4 + used_slot * 8, &mut elem) != 8 {
+        let mut elem_raw = [0u8; 8];
+        if dma_read_inline(self.dma_h, USED_RING_OFF + 4 + used_slot * 8, &mut elem_raw) != 8 {
             return Err(216);
         }
-        let used_id = u32::from_le_bytes([elem[0], elem[1], elem[2], elem[3]]);
-        let used_len = u32::from_le_bytes([elem[4], elem[5], elem[6], elem[7]]);
+        let Some(elem) = VirtioUsedElem::decode(&elem_raw) else {
+            return Err(216);
+        };
         self.used_idx = expected_used;
-        if used_id != 0 {
-            eprintln!("{tag} unexpected used descriptor id={used_id}; forcing FLR");
+        if elem.id != 0 {
+            eprintln!("{tag} unexpected used descriptor id={}; forcing FLR", elem.id);
             return Err(217);
         }
         if irqs == 0 {
             eprintln!("{tag} I/O completed (used={expected_used}) but MSI-X missing; forcing FLR");
             return Err(219);
         }
-        Ok((used_len, irqs))
+        Ok((elem.len, irqs))
     }
 
     pub(crate) fn kick_raw_chain_and_spin(&mut self, chain_bytes: &[u8]) -> ! {
-        let _ = pci_dma_write(self.dma_h, DESC_RING_OFF, chain_bytes);
+        let _ = dma_write_inline(self.dma_h, DESC_RING_OFF, chain_bytes);
         let avail_slot = u32::from(self.avail_idx % Q_SIZE);
         let next_avail = self.avail_idx.wrapping_add(1);
-        let _ = pci_dma_write(
+        let _ = dma_write_inline(
             self.dma_h,
             AVAIL_RING_OFF + 4 + avail_slot * 2,
             &0u16.to_le_bytes(),
         );
-        let _ = pci_dma_write(self.dma_h, AVAIL_RING_OFF + 2, &next_avail.to_le_bytes());
+        let _ = dma_write_inline(self.dma_h, AVAIL_RING_OFF + 2, &next_avail.to_le_bytes());
         let _ = pci_mmio_write(self.mmio_h, self.doorbell_off, 2, 0);
         let mut acc = 0u64;
         loop {

@@ -1069,6 +1069,18 @@ pub(super) struct SmpShared<'a> {
 }
 
 impl<'a> SmpShared<'a> {
+    /// The guest gave a picture to CranOS. The first one ends its start.
+    fn has_picture(&self, surface: u64) {
+        crate::boot_trace::maybe_record_first_app_pixel(surface);
+        // Nobody waits for a program that CranOS prepares.
+        if self.start.mark(Step::Picture, crate::cpu::now_nanos)
+            && !crate::live_window::is_hidden(surface)
+            && let Some(line) = self.start.line()
+        {
+            crate::kprintln!("[start] {line}");
+        }
+    }
+
     #[inline]
     fn is_stopping_or_frozen(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire)
@@ -3367,11 +3379,8 @@ pub(super) unsafe fn run_vcpu_slice(
                             {
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
-                                let got = handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize);
-                                if got.is_some_and(|bytes| bytes > 0) {
-                                    shared.start.mark(Step::Command, crate::cpu::now_nanos);
-                                }
-                                got.unwrap_or(u64::MAX)
+                                handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize)
+                                    .unwrap_or(u64::MAX)
                             } else {
                                 u64::MAX
                             };
@@ -3583,7 +3592,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                     regs.rcx as usize,
                                 );
                                 if res == 0 {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                 }
                                 res
                             } else {
@@ -3671,7 +3680,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if accepted {
                                 if let Some(Window::Application(id, ..)) = shared.window {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                 }
                                 let mut dev = shared.devices.lock();
                                 dev.window_w = w;
@@ -3755,7 +3764,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if ok_copy {
                                 if let Some(id) = shared.surface {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                     if hc != HC_WINDOW_XRGB_GVA {
                                         if crate::live_window::publish(id, w, h, present_buf) {
                                             crate::smp::wake_bsp();
@@ -4708,9 +4717,7 @@ pub(crate) async fn run_smp_guest<'a>(
             }
             crate::gpu_bridge::drain_pending_fb_updates();
             let _ = pool::reap_drained_workers();
-            if memory.look() && args.asked_ns != 0 {
-                crate::kprintln!("[start] {}", shared.start.line(crate::cpu::now_nanos()));
-            }
+            memory.look();
             cranos_runtime::checkpoint().await;
         }
 

@@ -37,7 +37,7 @@ from build import Image
 KEY = "base:@linux"
 NAMES = ("first", "second", "wine")
 COLORS = ((255, 0, 135), (0, 224, 118))
-RECORD = re.compile(r"\[start\] first picture after (\d+) ms: guest runs (\d+), command [-\d]+, first read (\d+), "
+RECORD = re.compile(r"\[start\] first picture after (\d+) ms: guest runs (\d+), first read (\d+), "
                     r"window [-\d]+, (\d+) reads with (\d+) KiB took (\d+) ms, processors worked (\d+) ms")
 
 

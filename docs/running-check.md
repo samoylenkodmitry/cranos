@@ -27,7 +27,7 @@ The script leaves out a part without its argument. `--need` makes a part that di
 
 The model waits while the graphics card is too hot. The script names this pause and leaves its numbers out. A pause without this reason is a failure.
 
-Each start of a Linux program has a line with its steps: when the guest ran, when it got the command, its first read and its first window. The line also has the time of all reads from the image and the work of the processors until the first picture. The reads happen one after another. Two processors at work count twice. All times begin when CranOS starts to build the guest, so the start in the table is longer.
+Each start of a Linux program has a line with its steps: when the guest ran, its first read and its first window. A picture of a whole X11 display has no step for the window. The line also has the time of all reads from the image and the work of the processors until the first picture. The reads happen one after another. Two processors at work count twice. All times begin when CranOS starts to build the guest, so the start in the table is longer.
 
 The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts.
 

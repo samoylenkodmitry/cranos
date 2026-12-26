@@ -8,10 +8,13 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use cranos_runtime::kernel_zim_config_hotpath::{
+    ZimCatalogEntry, ZimQueryScratch, ZimSearchMode, is_zim_filename, resolve_zim_archive_index_by,
+    select_top_zim_archives_by,
+};
 use cranos_runtime::zim_core::{
     self, DirEntryKind, HtmlMarkdownScratch, MAX_DIR_ENTRY_READ, ZimHeader, ZimHeaderError, le32,
     le64,
@@ -170,6 +173,7 @@ struct OpenZim {
     blob_scratch: Vec<u8>,
     text_scratch: String,
     slug_scratch: String,
+    query_scratch: ZimQueryScratch,
     md_scratch: HtmlMarkdownScratch,
 }
 
@@ -266,9 +270,16 @@ impl OpenZim {
         let hdr = parse_header(&raw_hdr)?;
 
         let mime_cap = hdr.url_ptr_pos.saturating_sub(hdr.mime_list_pos).min(65536) as usize;
-        let mut mime_buf = vec![0u8; mime_cap];
+        let mut mime_stack = [0u8; 2048];
+        let mut mime_heap = Vec::new();
+        let mime_buf: &mut [u8] = if mime_cap <= mime_stack.len() {
+            &mut mime_stack[..mime_cap]
+        } else {
+            mime_heap.resize(mime_cap, 0);
+            &mut mime_heap
+        };
         if mime_cap > 0 {
-            file.read_exact_at(hdr.mime_list_pos, &mut mime_buf)?;
+            file.read_exact_at(hdr.mime_list_pos, mime_buf)?;
         }
         let mut mimes = Vec::new();
         let mut p = 0usize;
@@ -307,6 +318,7 @@ impl OpenZim {
             blob_scratch: Vec::new(),
             text_scratch: String::new(),
             slug_scratch: String::new(),
+            query_scratch: ZimQueryScratch::new(),
             md_scratch: HtmlMarkdownScratch::new(),
         };
         zim.title_listing_blob = zim.find_uncompressed_blob('X', "listing/titleOrdered/v1");
@@ -483,6 +495,7 @@ impl OpenZim {
     fn load_cluster_into_cache(
         &mut self,
         cluster_idx: u32,
+        comp: u8,
         extended: bool,
         span: u64,
         co: u64,
@@ -491,9 +504,6 @@ impl OpenZim {
         if comp_len > MAX_COMPRESSED_CLUSTER {
             return Err(format!("compressed cluster too large ({} B)", comp_len));
         }
-        let mut info = [0u8; 1];
-        self.file.read_exact_at(co, &mut info)?;
-        let comp = info[0] & 0x0F;
         self.comp_scratch.resize(comp_len, 0);
         self.file.read_exact_at(co + 1, &mut self.comp_scratch)?;
 
@@ -558,7 +568,7 @@ impl OpenZim {
             return Ok(());
         }
 
-        let idx = self.load_cluster_into_cache(cluster_idx, extended, span, co)?;
+        let idx = self.load_cluster_into_cache(cluster_idx, comp, extended, span, co)?;
         let c = &self.cluster_cache[idx];
         let sl = slice_cluster_blob(&c.data, c.extended, blob_idx)?;
         let take = sl.len().min(max_bytes);
@@ -664,26 +674,10 @@ impl OpenZim {
         if q.is_empty() {
             return Vec::new();
         }
-        let q_lower = q.to_ascii_lowercase();
-        let mut variants: [String; 3] = [String::from(q), String::new(), String::new()];
-        let mut v_count = 1usize;
-        let mut chars = q.chars();
-        if let Some(first) = chars.next() {
-            let rest = chars.as_str();
-            let mut tc = String::with_capacity(q.len());
-            for uc in first.to_uppercase() {
-                tc.push(uc);
-            }
-            tc.push_str(rest);
-            if tc != variants[0] {
-                variants[v_count] = tc;
-                v_count += 1;
-            }
-        }
-        if variants[..v_count].iter().all(|v| v != &q_lower) {
-            variants[v_count] = q_lower.clone();
-            v_count += 1;
-        }
+        let mut query_scratch = core::mem::take(&mut self.query_scratch);
+        let qv = query_scratch.prepare(q);
+        let q_lower = qv.lower();
+        let variants = qv.variants();
 
         let has_v1 = self.title_listing_blob.is_some();
         let total = self.title_entry_count();
@@ -693,12 +687,12 @@ impl OpenZim {
         let mut slug_buf = core::mem::take(&mut self.slug_scratch);
 
         // Direct slug check on urlPtrPos (handles "Rust (programming language)" -> "Rust_(programming_language)").
-        for v in &variants[..v_count] {
+        for &v in variants {
             let slug: &str = if v.as_bytes().contains(&b' ') {
                 zim_core::replace_spaces_into(v, &mut slug_buf);
                 &slug_buf
             } else {
-                v.as_str()
+                v
             };
             if let Some(uidx) = self.find_url_exact_with_buf(cns, slug, &mut raw_buf)
                 && let Ok(len) = self.read_entry_raw(uidx, &mut raw_buf)
@@ -723,12 +717,12 @@ impl OpenZim {
         self.slug_scratch = slug_buf;
 
         // When titleOrdered/v1 is present, all variants fold to `q_lower`, so one binary search suffices.
-        let search_count = if has_v1 { 1 } else { v_count };
-        for v in &variants[..search_count] {
+        let search_count = if has_v1 { 1 } else { variants.len() };
+        for &v in &variants[..search_count] {
             if hits.len() >= limit {
                 break;
             }
-            let target = if has_v1 { q_lower.as_str() } else { v.as_str() };
+            let target = if has_v1 { q_lower } else { v };
             let mut lo = 0u32;
             let mut hi = total;
             while lo < hi {
@@ -803,6 +797,7 @@ impl OpenZim {
                 });
             }
         }
+        self.query_scratch = query_scratch;
         hits.truncate(limit);
         hits
     }
@@ -854,10 +849,18 @@ impl OpenZim {
             } else {
                 title.push_str(url);
             }
-            let mut norm_path = String::with_capacity(2 + url.len());
-            norm_path.push(ns);
-            norm_path.push('/');
-            norm_path.push_str(url);
+            let already_norm = path.len() == 2 + url.len()
+                && path.as_bytes()[0] == ns as u8
+                && path.as_bytes()[1] == b'/';
+            let norm_path = if already_norm {
+                path
+            } else {
+                let mut norm = String::with_capacity(2 + url.len());
+                norm.push(ns);
+                norm.push('/');
+                norm.push_str(url);
+                norm
+            };
             out.push(ZimSearchHit {
                 archive: self.filename.clone(),
                 path: norm_path,
@@ -869,11 +872,11 @@ impl OpenZim {
         out
     }
 
-    fn search(&mut self, query: &str, mode: &str, limit: usize) -> Vec<ZimSearchHit> {
+    fn search(&mut self, query: &str, mode: ZimSearchMode, limit: usize) -> Vec<ZimSearchHit> {
         let lim = limit.clamp(1, 25);
         match mode {
-            "prefix" => self.search_title_prefix(query, lim),
-            "fulltext" => {
+            ZimSearchMode::Prefix => self.search_title_prefix(query, lim),
+            ZimSearchMode::Fulltext => {
                 let mut h = self.search_xapian(query, true, lim);
                 if h.is_empty() {
                     h = self.search_xapian(query, false, lim);
@@ -883,7 +886,10 @@ impl OpenZim {
                 }
                 h
             }
-            _ => {
+            ZimSearchMode::Auto => {
+                if self.title_xapian_loc.is_none() {
+                    return self.search_title_prefix(query, lim);
+                }
                 // "auto" / "title": combine exact/prefix title lookup with Xapian title B-tree.
                 let mut out = self.search_title_prefix(query, lim.min(4));
                 let x_hits = self.search_xapian(query, false, lim);
@@ -893,16 +899,6 @@ impl OpenZim {
                     }
                     if out.len() >= lim {
                         break;
-                    }
-                }
-                if out.len() < lim && self.title_xapian_loc.is_none() {
-                    for ph in self.search_title_prefix(query, lim) {
-                        if !out.iter().any(|o| o.path == ph.path) {
-                            out.push(ph);
-                        }
-                        if out.len() >= lim {
-                            break;
-                        }
                     }
                 }
                 out.truncate(lim);
@@ -1015,50 +1011,54 @@ static mut ZIM_CATALOG: Vec<ZimArchiveInfo> = Vec::new();
 static mut ZIM_SCANNED: bool = false;
 static mut ZIM_ACTIVE: Vec<OpenZim> = Vec::new(); // up to 3 kept open (cached extent + Xapian + clusters)
 
-fn scan_ext4_dir_for_zim(vol_idx: usize, rel_dir: &str, out: &mut Vec<ZimArchiveInfo>) {
-    let full_dir = format!("vol{}:{}", vol_idx, rel_dir);
-    let Ok(entries) = ext4::list_dir(&full_dir) else {
+fn scan_ext4_dir_for_zim(
+    vol_idx: usize,
+    rel_dir: &str,
+    dir_buf: &mut String,
+    path_buf: &mut String,
+    out: &mut Vec<ZimArchiveInfo>,
+) {
+    dir_buf.clear();
+    let _ = write!(dir_buf, "vol{vol_idx}:{rel_dir}");
+    let Ok(entries) = ext4::list_dir(dir_buf) else {
         return;
     };
     for e in entries {
-        if e.is_dir {
+        if e.is_dir || !is_zim_filename(&e.name) {
             continue;
         }
-        let nb = e.name.as_bytes();
-        if nb.len() <= 4 || !nb[nb.len() - 4..].eq_ignore_ascii_case(b".zim") {
-            continue;
-        }
-        let full_path = if rel_dir == "/" {
-            format!("vol{}:/{}", vol_idx, e.name)
+        path_buf.clear();
+        if rel_dir == "/" {
+            let _ = write!(path_buf, "vol{vol_idx}:/{}", e.name);
         } else {
-            format!("vol{}:{}/{}", vol_idx, rel_dir, e.name)
-        };
-        if out.iter().any(|z| z.path == full_path) {
+            let _ = write!(path_buf, "vol{vol_idx}:{rel_dir}/{}", e.name);
+        }
+        if out.iter().any(|z| z.path == *path_buf) {
             continue;
         }
-        if let Ok(mut oz) = OpenZim::open(&full_path, &e.name) {
+        if let Ok(mut oz) = OpenZim::open(path_buf, &e.name) {
             out.push(oz.info());
         }
     }
 }
 
-fn scan_ntfs_dir_for_zim(dir: &str, out: &mut Vec<ZimArchiveInfo>) {
+fn scan_ntfs_dir_for_zim(dir: &str, path_buf: &mut String, out: &mut Vec<ZimArchiveInfo>) {
     let Ok(entries) = ntfs::list_dir(dir) else {
         return;
     };
+    let trimmed_dir = dir.trim_end_matches('/');
     for e in entries {
-        if e.is_dir {
+        if e.is_dir || !is_zim_filename(&e.name) {
             continue;
         }
-        let nb = e.name.as_bytes();
-        if nb.len() <= 4 || !nb[nb.len() - 4..].eq_ignore_ascii_case(b".zim") {
+        path_buf.clear();
+        path_buf.push_str(trimmed_dir);
+        path_buf.push('/');
+        path_buf.push_str(&e.name);
+        if out.iter().any(|z| z.path == *path_buf) {
             continue;
         }
-        let full_path = format!("{}/{}", dir.trim_end_matches('/'), e.name);
-        if out.iter().any(|z| z.path == full_path) {
-            continue;
-        }
-        if let Ok(mut oz) = OpenZim::open(&full_path, &e.name) {
+        if let Ok(mut oz) = OpenZim::open(path_buf, &e.name) {
             out.push(oz.info());
         }
     }
@@ -1066,17 +1066,23 @@ fn scan_ntfs_dir_for_zim(dir: &str, out: &mut Vec<ZimArchiveInfo>) {
 
 fn scan_catalog() -> Vec<ZimArchiveInfo> {
     let mut found = Vec::new();
+    let mut dir_buf = String::with_capacity(64);
+    let mut path_buf = String::with_capacity(128);
+    let mut sub_buf = String::with_capacity(64);
     let n_ext4 = ext4::volume_count();
     for vi in 0..n_ext4 {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
-            scan_ext4_dir_for_zim(vi, base, &mut found);
+            scan_ext4_dir_for_zim(vi, base, &mut dir_buf, &mut path_buf, &mut found);
         }
-        if let Ok(users) = ext4::list_dir(&format!("vol{}:/home", vi)) {
+        dir_buf.clear();
+        let _ = write!(dir_buf, "vol{vi}:/home");
+        if let Ok(users) = ext4::list_dir(&dir_buf) {
             for u in users {
                 if u.is_dir && !u.name.starts_with('.') {
                     for sub in ["/kiwix", "/zim", "/Downloads"] {
-                        let p = format!("/home/{}{}", u.name, sub);
-                        scan_ext4_dir_for_zim(vi, &p, &mut found);
+                        sub_buf.clear();
+                        let _ = write!(sub_buf, "/home/{}{}", u.name, sub);
+                        scan_ext4_dir_for_zim(vi, &sub_buf, &mut dir_buf, &mut path_buf, &mut found);
                     }
                 }
             }
@@ -1085,8 +1091,9 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
     let n_ntfs = ntfs::volume_count();
     for ni in 0..n_ntfs {
         for sub in ["/kiwix", "/zim"] {
-            let p = format!("/ntfs{}{}", ni, sub);
-            scan_ntfs_dir_for_zim(&p, &mut found);
+            dir_buf.clear();
+            let _ = write!(dir_buf, "/ntfs{ni}{sub}");
+            scan_ntfs_dir_for_zim(&dir_buf, &mut path_buf, &mut found);
         }
     }
     for (full_path, name) in crate::exfat::discover_zims()
@@ -1158,44 +1165,26 @@ pub fn archive_count() -> usize {
     unsafe { (*(&raw const ZIM_CATALOG)).len() }
 }
 
+#[inline]
+fn catalog_entry_view(z: &ZimArchiveInfo) -> ZimCatalogEntry<'_> {
+    ZimCatalogEntry {
+        path: &z.path,
+        filename: &z.filename,
+        title: &z.title,
+        date: &z.date,
+        size_bytes: z.size_bytes,
+        has_title_xapian: z.has_title_xapian,
+    }
+}
+
 fn resolve_in_catalog(cat: &[ZimArchiveInfo], selector: &str) -> Result<ZimArchiveInfo, String> {
     if cat.is_empty() {
         return Err(String::from("no .zim Kiwix archives discovered"));
     }
     let sel = selector.trim();
-    if sel.is_empty() {
-        return Ok(cat[0].clone());
-    }
-    if let Some(exact) = cat
-        .iter()
-        .find(|z| z.path.eq_ignore_ascii_case(sel) || z.filename.eq_ignore_ascii_case(sel))
-    {
-        return Ok(exact.clone());
-    }
-    let low = sel.to_ascii_lowercase();
-    let mut matches: Vec<&ZimArchiveInfo> = cat
-        .iter()
-        .filter(|z| {
-            zim_core::contains_ascii_ignore_case(&z.filename, &low)
-                || zim_core::contains_ascii_ignore_case(&z.title, &low)
-        })
-        .collect();
-    if matches.is_empty() {
-        return Err(format!("no Kiwix archive matches '{}'", sel));
-    }
-    // Prefer full edition (`_all_`) and newest date, then Xapian-indexed and larger archives.
-    matches.sort_by(|a, b| {
-        let a_all = a.filename.contains("_all_");
-        let b_all = b.filename.contains("_all_");
-        let a_x = a.has_title_xapian;
-        let b_x = b.has_title_xapian;
-        b_all
-            .cmp(&a_all)
-            .then_with(|| b.date.cmp(&a.date))
-            .then_with(|| b_x.cmp(&a_x))
-            .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-    });
-    Ok(matches[0].clone())
+    resolve_zim_archive_index_by(cat, sel, catalog_entry_view)
+        .map(|idx| cat[idx].clone())
+        .ok_or_else(|| format!("no Kiwix archive matches '{}'", sel))
 }
 
 fn with_open_zim<T>(
@@ -1239,7 +1228,7 @@ fn search_in_catalog(
     if q.is_empty() {
         return Err(String::from("empty ZIM search query"));
     }
-    let m = mode.unwrap_or("auto").trim().to_ascii_lowercase();
+    let m = ZimSearchMode::parse(mode);
     let lim = limit.clamp(1, 25);
 
     let sel = archive.unwrap_or("").trim();
@@ -1247,38 +1236,13 @@ fn search_in_catalog(
         if cat.is_empty() {
             return Err(String::from("no .zim Kiwix archives discovered"));
         }
-        let mut order: Vec<usize> = (0..cat.len()).collect();
-        order.sort_by(|&ai, &bi| {
-            let a = &cat[ai];
-            let b = &cat[bi];
-            b.date
-                .cmp(&a.date)
-                .then_with(|| b.size_bytes.cmp(&a.size_bytes))
-        });
-        let mut picked: Vec<&ZimArchiveInfo> = Vec::with_capacity(5);
-        let mut stems: Vec<String> = Vec::with_capacity(5);
-        for idx in order {
-            let z = &cat[idx];
-            let stem = z
-                .filename
-                .rsplit_once('_')
-                .map(|(a, _)| a)
-                .unwrap_or(&z.filename);
-            if !stems
-                .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(stem))
-            {
-                stems.push(String::from(stem));
-                picked.push(z);
-                if picked.len() >= 5 {
-                    break;
-                }
-            }
-        }
-        let per = (lim / picked.len().max(1)).max(2);
+        let mut top = [0usize; 5];
+        let picked_len = select_top_zim_archives_by(cat, &mut top, catalog_entry_view);
+        let per = (lim / picked_len.max(1)).max(2);
         let mut all_hits = Vec::with_capacity(lim);
-        for z in picked {
-            if let Ok(mut h) = with_open_zim(z, |oz| Ok(oz.search(q, &m, per))) {
+        for &idx in &top[..picked_len] {
+            let z = &cat[idx];
+            if let Ok(mut h) = with_open_zim(z, |oz| Ok(oz.search(q, m, per))) {
                 all_hits.append(&mut h);
             }
         }
@@ -1293,7 +1257,7 @@ fn search_in_catalog(
     }
 
     let target = resolve_in_catalog(cat, sel)?;
-    let hits = with_open_zim(&target, |oz| Ok(oz.search(q, &m, lim)))?;
+    let hits = with_open_zim(&target, |oz| Ok(oz.search(q, m, lim)))?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
     Ok((hits, target.filename, us))
 }

@@ -3,10 +3,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    for_each_iwl_tlv, format_fw_candidate_path_into, validate_iwl_tlv_header, write_fw_version_into,
+};
+
 use crate::{ext4, fat32};
 
-const IWL_TLV_UCODE_MAGIC: [u8; 4] = *b"IWL\n";
-const TLV_HEADER_LEN: usize = 88;
 const MAX_FIRMWARE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 
@@ -38,6 +40,7 @@ pub const FW_CMD_VER_UNKNOWN: u8 = 99;
 
 #[derive(Clone)]
 pub struct FwSection {
+    #[expect(dead_code)]
     pub offset: u32,
     pub data: Vec<u8>,
 }
@@ -81,17 +84,23 @@ const EXT4_FIRMWARE_DIRS: &[&str] = &[
 ];
 
 fn read_candidate_source() -> Option<CandidateFirmware> {
+    let mut path_buf = [0u8; 128];
     for base in AX200_CANDIDATE_NAMES {
         for dir in EXT4_FIRMWARE_DIRS {
-            let ext4_zst = format!("{dir}/{base}.zst");
-            if let Ok(compressed) = ext4::read_file_all(&ext4_zst, MAX_FIRMWARE_FILE_BYTES) {
+            if let Some(ext4_zst) = format_fw_candidate_path_into(dir, base, true, &mut path_buf)
+                && let Ok(compressed) = ext4::read_file_all(ext4_zst, MAX_FIRMWARE_FILE_BYTES)
+            {
+                let mut source_name = String::with_capacity(base.len() + 4);
+                source_name.push_str(base);
+                source_name.push_str(".zst");
                 return Some(CandidateFirmware::Compressed {
-                    source_name: format!("{base}.zst"),
+                    source_name,
                     data: compressed,
                 });
             }
-            let ext4_raw = format!("{dir}/{base}");
-            if let Ok(plain) = ext4::read_file_all(&ext4_raw, MAX_FIRMWARE_FILE_BYTES) {
+            if let Some(ext4_raw) = format_fw_candidate_path_into(dir, base, false, &mut path_buf)
+                && let Ok(plain) = ext4::read_file_all(ext4_raw, MAX_FIRMWARE_FILE_BYTES)
+            {
                 return Some(CandidateFirmware::Plain {
                     source_name: String::from(*base),
                     data: plain,
@@ -100,17 +109,24 @@ fn read_candidate_source() -> Option<CandidateFirmware> {
         }
     }
     for base in AX200_CANDIDATE_NAMES {
-        let esp_raw = format!("/esp/EFI/cranos/{base}");
-        if let Ok(plain) = fat32::read_file(&esp_raw, MAX_FIRMWARE_FILE_BYTES) {
+        if let Some(esp_raw) =
+            format_fw_candidate_path_into("/esp/EFI/cranos", base, false, &mut path_buf)
+            && let Ok(plain) = fat32::read_file(esp_raw, MAX_FIRMWARE_FILE_BYTES)
+        {
             return Some(CandidateFirmware::Plain {
                 source_name: String::from(*base),
                 data: plain,
             });
         }
-        let esp_zst = format!("/esp/EFI/cranos/{base}.zst");
-        if let Ok(compressed) = fat32::read_file(&esp_zst, MAX_FIRMWARE_FILE_BYTES) {
+        if let Some(esp_zst) =
+            format_fw_candidate_path_into("/esp/EFI/cranos", base, true, &mut path_buf)
+            && let Ok(compressed) = fat32::read_file(esp_zst, MAX_FIRMWARE_FILE_BYTES)
+        {
+            let mut source_name = String::with_capacity(base.len() + 4);
+            source_name.push_str(base);
+            source_name.push_str(".zst");
             return Some(CandidateFirmware::Compressed {
-                source_name: format!("{base}.zst"),
+                source_name,
                 data: compressed,
             });
         }
@@ -260,118 +276,96 @@ impl IncrementalFirmwareLoader {
 }
 
 pub fn parse_tlv_firmware(source_name: String, raw: &[u8]) -> Result<ParsedFirmware, String> {
-    if raw.len() < TLV_HEADER_LEN {
-        return Err(String::from("firmware image truncated before TLV header"));
-    }
-    let zero = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if zero != 0 || raw[4..8] != IWL_TLV_UCODE_MAGIC {
-        return Err(String::from("invalid Intel TLV firmware magic"));
-    }
-    let human_bytes = &raw[8..72];
-    let human_len = human_bytes
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(human_bytes.len());
-    let human = String::from_utf8_lossy(&human_bytes[..human_len]);
+    let human_bytes = validate_iwl_tlv_header(raw).map_err(String::from)?;
 
     let mut phy_sku = 0u32;
     let mut n_scan_channels = 67u32;
     let mut ucode_api = [0u32; 4];
     let mut enabled_capa = [0u32; 4];
     let mut cmd_versions = Vec::new();
-    let mut fw_version_str = String::from(human.as_ref());
-    let mut all_rt = Vec::new();
-
-    let mut off = TLV_HEADER_LEN;
-    while off + 8 <= raw.len() {
-        let tlv_type = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-        let tlv_len =
-            u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]) as usize;
-        off += 8;
-        if off.saturating_add(tlv_len) > raw.len() {
-            return Err(format!("truncated TLV type={tlv_type} len={tlv_len}"));
-        }
-        let body = &raw[off..off + tlv_len];
-        let padded = (tlv_len + 3) & !3;
-        off = off.saturating_add(padded);
-
-        match tlv_type {
-            TLV_SEC_RT if body.len() >= 4 => {
-                let sec_off = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                all_rt.push(FwSection {
-                    offset: sec_off,
-                    data: body[4..].to_vec(),
-                });
-            }
-            TLV_PHY_SKU if body.len() >= 4 => {
-                phy_sku = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-            }
-            TLV_FW_VERSION if body.len() >= 12 => {
-                let maj = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                let min = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                let api = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
-                if maj != 0 {
-                    fw_version_str = format!("{maj}.{min:08x}.{api}");
-                }
-            }
-            TLV_N_SCAN_CHANNELS if body.len() >= 4 => {
-                let n = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                if (1..=67).contains(&n) {
-                    n_scan_channels = n;
-                }
-            }
-            TLV_API_CHANGES_SET if body.len() >= 8 => {
-                let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-                let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                if idx < ucode_api.len() {
-                    ucode_api[idx] |= bits;
-                }
-            }
-            TLV_ENABLED_CAPABILITIES if body.len() >= 8 => {
-                let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-                let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-                if idx < enabled_capa.len() {
-                    enabled_capa[idx] |= bits;
-                }
-            }
-            TLV_CMD_VERSIONS => {
-                for chunk in body.chunks_exact(4) {
-                    cmd_versions.push(FwCmdVersion {
-                        cmd: chunk[0],
-                        group: chunk[1],
-                        cmd_ver: chunk[2],
-                        notif_ver: chunk[3],
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Split RT sections into LMAC, UMAC, and Paging using Intel separator sentinels.
+    let mut fw_version_triplet: Option<(u32, u32, u32)> = None;
     let mut lmac_sections = Vec::new();
     let mut umac_sections = Vec::new();
     let mut paging_sections = Vec::new();
     let mut phase = 0u8;
-    for sec in all_rt {
-        if sec.offset == CPU1_CPU2_SEPARATOR_SECTION {
-            phase = 1;
-            continue;
+
+    for_each_iwl_tlv(raw, |tlv_type, body| match tlv_type {
+        TLV_SEC_RT if body.len() >= 4 => {
+            let sec_off = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            if sec_off == CPU1_CPU2_SEPARATOR_SECTION {
+                phase = 1;
+            } else if sec_off == PAGING_SEPARATOR_SECTION {
+                phase = 2;
+            } else {
+                let sec = FwSection {
+                    offset: sec_off,
+                    data: body[4..].to_vec(),
+                };
+                match phase {
+                    0 => lmac_sections.push(sec),
+                    1 => umac_sections.push(sec),
+                    _ => paging_sections.push(sec),
+                }
+            }
         }
-        if sec.offset == PAGING_SEPARATOR_SECTION {
-            phase = 2;
-            continue;
+        TLV_PHY_SKU if body.len() >= 4 => {
+            phy_sku = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
         }
-        match phase {
-            0 => lmac_sections.push(sec),
-            1 => umac_sections.push(sec),
-            _ => paging_sections.push(sec),
+        TLV_FW_VERSION if body.len() >= 12 => {
+            let maj = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            let min = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            let api = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
+            if maj != 0 {
+                fw_version_triplet = Some((maj, min, api));
+            }
         }
-    }
+        TLV_N_SCAN_CHANNELS if body.len() >= 4 => {
+            let n = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+            if (1..=67).contains(&n) {
+                n_scan_channels = n;
+            }
+        }
+        TLV_API_CHANGES_SET if body.len() >= 8 => {
+            let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            if idx < ucode_api.len() {
+                ucode_api[idx] |= bits;
+            }
+        }
+        TLV_ENABLED_CAPABILITIES if body.len() >= 8 => {
+            let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
+            let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+            if idx < enabled_capa.len() {
+                enabled_capa[idx] |= bits;
+            }
+        }
+        TLV_CMD_VERSIONS => {
+            let (chunks, _) = body.as_chunks::<4>();
+            cmd_versions.reserve(chunks.len());
+            for chunk in chunks {
+                cmd_versions.push(FwCmdVersion {
+                    cmd: chunk[0],
+                    group: chunk[1],
+                    cmd_ver: chunk[2],
+                    notif_ver: chunk[3],
+                });
+            }
+        }
+        _ => {}
+    })
+    .map_err(|(tlv_type, tlv_len)| format!("truncated TLV type={tlv_type} len={tlv_len}"))?;
 
     if lmac_sections.is_empty() || umac_sections.is_empty() {
         return Err(String::from("firmware missing LMAC or UMAC image sections"));
     }
+
+    let fw_version_str = if let Some((maj, min, api)) = fw_version_triplet {
+        let mut s = String::with_capacity(32);
+        let _ = write_fw_version_into(&mut s, maj, min, api);
+        s
+    } else {
+        String::from(String::from_utf8_lossy(human_bytes).as_ref())
+    };
 
     Ok(ParsedFirmware {
         source_name,

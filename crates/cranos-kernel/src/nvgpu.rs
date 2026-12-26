@@ -11,6 +11,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
+use core::fmt::Write as _;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering, fence};
 
@@ -19,6 +20,10 @@ use crate::ext4;
 use crate::kprintln;
 use crate::mem;
 use crate::ring0::{self, GpuDeviceInfo};
+use cranos_runtime::nvgpu_host_hotpath::{
+    NvGpuDiagSnapshot, encode_gsp_registry_table_into, write_nvgpu_diag_into,
+    write_nvgpu_summary_idle_into, write_nvgpu_summary_ready_into,
+};
 use cranos_runtime::vram_layout::encode_gsp_rpc_record;
 
 const NVIDIA_VENDOR_ID: u16 = 0x10DE;
@@ -729,7 +734,7 @@ fn parse_vbios_from_prom_inner(bar0: u64) -> Result<VbiosImage, String> {
     let mut base_len = 0usize;
     let mut ext_off = 0usize;
     let mut total_rom_len = 0usize;
-    let mut img_log = String::new();
+    let mut img_log = String::with_capacity(256);
 
     for idx in 0..16 {
         if off + 0x20 > max_len {
@@ -738,18 +743,18 @@ fn parse_vbios_from_prom_inner(bar0: u64) -> Result<VbiosImage, String> {
         let base = pci_rom_offset + off as u32;
         let sig = prom_rd16(bar0, base);
         if !matches!(sig, 0xAA55 | 0xBB77 | 0x4E56) {
-            img_log.push_str(&format!("[stop@{:#x}:sig={:#06x}]", off, sig));
+            let _ = write!(img_log, "[stop@{off:#x}:sig={sig:#06x}]");
             break;
         }
         let pcir_rel = prom_rd16(bar0, base + 0x18) as usize;
         if pcir_rel == 0 || off + pcir_rel + 0x18 > max_len {
-            img_log.push_str(&format!("[stop@{:#x}:pcir_rel={:#x}]", off, pcir_rel));
+            let _ = write!(img_log, "[stop@{off:#x}:pcir_rel={pcir_rel:#x}]");
             break;
         }
         let pcir = base + pcir_rel as u32;
         let pcir_sig = prom_rd32(bar0, pcir);
         if !matches!(pcir_sig, 0x5249_4350 | 0x5349_4752 | 0x5344_504E) {
-            img_log.push_str(&format!("[stop@{:#x}:pcir={:#010x}]", off, pcir_sig));
+            let _ = write!(img_log, "[stop@{off:#x}:pcir={pcir_sig:#010x}]");
             break;
         }
         let pcir_hdr = prom_rd16(bar0, pcir + 0x0A) as usize;
@@ -771,10 +776,11 @@ fn parse_vbios_from_prom_inner(bar0: u64) -> Result<VbiosImage, String> {
                 is_last = (prom_rd8(bar0, npde + 0x0A) & 0x80) != 0;
             }
         }
-        img_log.push_str(&format!(
-            "#{}:{:#x}+{:#x}(sig={:#x},t={:#x},last={}) ",
-            idx, off, img_len, sig, code_type, is_last as u8
-        ));
+        let _ = write!(
+            img_log,
+            "#{idx}:{off:#x}+{img_len:#x}(sig={sig:#x},t={code_type:#x},last={}) ",
+            is_last as u8
+        );
         if img_len == 0 || off + img_len > max_len {
             break;
         }
@@ -1842,7 +1848,7 @@ impl NvGpuState {
     }
 
     fn enqueue_system_info(&mut self) -> Result<(), String> {
-        let mut buf = vec![0u8; 928]; // sizeof(GspSystemInfo) for r570
+        let mut buf = [0u8; 928]; // sizeof(GspSystemInfo) for r570
         let d = &self.pci;
         let bdf = ((d.bus as u64) << 8) | ((d.dev as u64) << 3) | (d.func as u64);
         let pci_dev_id = ring0::pci_read32(d.bus, d.dev, d.func, 0x00);
@@ -1870,32 +1876,14 @@ impl NvGpuState {
             ("RMForcePcieConfigSave", 1),
             ("RMDevidCheckIgnore", 1),
         ];
-        let hdr_sz = 8usize;
-        let ent_sz = 16usize * kvs.len();
-        let mut names = Vec::new();
-        let mut entries = Vec::with_capacity(ent_sz);
-        for (k, v) in kvs {
-            let name_off = (hdr_sz + ent_sz + names.len()) as u32;
-            let mut e = [0u8; 16];
-            wr_u32_le(&mut e, 0, name_off);
-            e[4] = 1; // REGISTRY_TABLE_ENTRY_TYPE_DWORD
-            wr_u32_le(&mut e, 8, v);
-            wr_u32_le(&mut e, 12, 4);
-            entries.extend_from_slice(&e);
-            names.extend_from_slice(k.as_bytes());
-            names.push(0);
-        }
-        let total = hdr_sz + entries.len() + names.len();
-        let mut buf = Vec::with_capacity(total);
-        buf.extend_from_slice(&(total as u32).to_le_bytes());
-        buf.extend_from_slice(&(kvs.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&entries);
-        buf.extend_from_slice(&names);
-        self.send_rpc(RPC_FN_SET_REGISTRY, &buf)
+        let mut buf = [0u8; 256];
+        let total = encode_gsp_registry_table_into(&kvs, &mut buf)
+            .ok_or_else(|| String::from("GSP registry table encode overflow"))?;
+        self.send_rpc(RPC_FN_SET_REGISTRY, &buf[..total])
     }
 
     fn fetch_static_info(&mut self) -> Result<(), String> {
-        let req = vec![0u8; 1656];
+        let req = [0u8; 1656];
         self.send_rpc(RPC_FN_GET_GSP_STATIC_INFO, &req)?;
         let resp = self.wait_rpc(RPC_FN_GET_GSP_STATIC_INFO, 1612, 5000)?;
         self.fb_bus_width = rd_u32_le(&resp, 1240).unwrap_or(0);
@@ -1913,31 +1901,28 @@ impl NvGpuState {
     }
 
     fn diag_string(&self) -> String {
-        let msgq_entry_off = unsafe { read_volatile((self.msgq_phys + 28) as *const u32) };
-        let meta_verified = unsafe { read_volatile((self.wpr_meta_phys + 248) as *const u64) };
-        let loginit_pp = unsafe { read_volatile(self.loginit_phys as *const u64) };
-        let logintr_pp = unsafe { read_volatile(self.logintr_phys as *const u64) };
-        let logrm_pp = unsafe { read_volatile(self.logrm_phys as *const u64) };
-        format!(
-            "riscv={} gsp_cpuctl={:#x} gsp_mb0={:#x} gsp_mb1={:#x} sec2_mb0={:#x} wpr2={:#x}..{:#x} meta_ver={:#x} cmdq={}/{} msgq={}/{} entryOff={:#x} logs=({},{},{}) seq={}",
-            gsp_riscv_active(self.bar0),
-            rd32(self.bar0, NV_PGSP_BASE + FLCN_CPUCTL),
-            rd32(self.bar0, NV_PGSP_BASE + FLCN_MAILBOX0),
-            rd32(self.bar0, NV_PGSP_BASE + FLCN_MAILBOX1),
-            rd32(self.bar0, NV_PSEC_BASE + FLCN_MAILBOX0),
-            rd32(self.bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO),
-            rd32(self.bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI),
-            meta_verified,
-            self.cmdq_wptr(),
-            self.cmdq_rptr(),
-            self.msgq_wptr(),
-            self.msgq_rptr(),
-            msgq_entry_off,
-            loginit_pp,
-            logintr_pp,
-            logrm_pp,
-            self.seq_count,
-        )
+        let snap = NvGpuDiagSnapshot {
+            riscv_active: gsp_riscv_active(self.bar0),
+            gsp_cpuctl: rd32(self.bar0, NV_PGSP_BASE + FLCN_CPUCTL),
+            gsp_mb0: rd32(self.bar0, NV_PGSP_BASE + FLCN_MAILBOX0),
+            gsp_mb1: rd32(self.bar0, NV_PGSP_BASE + FLCN_MAILBOX1),
+            sec2_mb0: rd32(self.bar0, NV_PSEC_BASE + FLCN_MAILBOX0),
+            wpr2_lo: rd32(self.bar0, NV_PFB_PRI_MMU_WPR2_ADDR_LO),
+            wpr2_hi: rd32(self.bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI),
+            meta_verified: unsafe { read_volatile((self.wpr_meta_phys + 248) as *const u64) },
+            cmdq_wptr: self.cmdq_wptr(),
+            cmdq_rptr: self.cmdq_rptr(),
+            msgq_wptr: self.msgq_wptr(),
+            msgq_rptr: self.msgq_rptr(),
+            msgq_entry_off: unsafe { read_volatile((self.msgq_phys + 28) as *const u32) },
+            loginit_pp: unsafe { read_volatile(self.loginit_phys as *const u64) },
+            logintr_pp: unsafe { read_volatile(self.logintr_phys as *const u64) },
+            logrm_pp: unsafe { read_volatile(self.logrm_phys as *const u64) },
+            seq_count: self.seq_count,
+        };
+        let mut out = String::with_capacity(256);
+        write_nvgpu_diag_into(&mut out, &snap);
+        out
     }
 }
 
@@ -2144,32 +2129,39 @@ pub fn is_ready() -> bool {
 pub fn summary_line() -> String {
     if is_ready() {
         if let Some(st) = unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref() } {
-            return format!(
-                "{} ready ({} MiB GDDR6, {}C, GSP 570.144)",
-                st.gpu_name,
+            let mut out = String::with_capacity(st.gpu_name.len() + 48);
+            write_nvgpu_summary_ready_into(
+                &mut out,
+                &st.gpu_name,
                 st.layout.fb_size >> 20,
-                gpu_temp_c()
+                gpu_temp_c(),
             );
+            return out;
         }
     }
     match find_tu106m() {
-        Ok(d) => format!(
-            "TU106M {:02x}:{:02x}.{} detected (idle, POST /gpu/init)",
-            d.bus, d.dev, d.func
-        ),
+        Ok(d) => {
+            let mut out = String::with_capacity(64);
+            write_nvgpu_summary_idle_into(&mut out, d.bus, d.dev, d.func);
+            out
+        }
         Err(_) => String::from("none (CPU mode)"),
     }
 }
 
 /// Safe read-only hardware, firmware staging, and VBIOS FWSEC probe (`GET /gpu/probe`).
 pub fn probe_report() -> String {
-    let mut out = String::new();
     let d = match find_tu106m() {
         Ok(d) => d,
         Err(e) => {
-            return format!("ok=false\nerror={}\n", e);
+            let mut out = String::with_capacity(20 + e.len());
+            out.push_str("ok=false\nerror=");
+            out.push_str(&e);
+            out.push('\n');
+            return out;
         }
     };
+    let mut out = String::with_capacity(2048);
     let bar0 = d.bar0;
     let boot0 = rd32(bar0, NV_PMC_BOOT_0);
     let pmc_en = rd32(bar0, NV_PMC_ENABLE);
@@ -2190,61 +2182,70 @@ pub fn probe_report() -> String {
     let temp_c = gpu_temp_c();
 
     out.push_str("ok=true\n");
-    out.push_str(&format!("ready={}\n", is_ready()));
+    let _ = writeln!(out, "ready={}", is_ready());
     if let Some(pstate) = crate::nvgpu_exec::native_pstate() {
-        out.push_str(&format!(
-            "pstate={:#x} boost={}\n",
+        let _ = writeln!(
+            out,
+            "pstate={:#x} boost={}",
             pstate,
             crate::nvgpu_exec::is_compute_boost_active()
-        ));
+        );
     }
-    out.push_str(&format!(
-        "pci={:02x}:{:02x}.{} id={:04x}:{:04x} sub={:#010x} cmd={:#06x}\n",
+    let _ = writeln!(
+        out,
+        "pci={:02x}:{:02x}.{} id={:04x}:{:04x} sub={:#010x} cmd={:#06x}",
         d.bus, d.dev, d.func, d.vendor, d.device, pci_sub, pci_cmd
-    ));
-    out.push_str(&format!(
-        "bars=BAR0:{:#x} BAR1:{:#x} BAR3:{:#x}\n",
+    );
+    let _ = writeln!(
+        out,
+        "bars=BAR0:{:#x} BAR1:{:#x} BAR3:{:#x}",
         d.bar0, d.bar1, d.bar3
-    ));
-    out.push_str(&format!(
-        "boot0={:#010x} chip_id={:#x} pmc_enable={:#010x} temp_c={}\n",
+    );
+    let _ = writeln!(
+        out,
+        "boot0={:#010x} chip_id={:#x} pmc_enable={:#010x} temp_c={}",
         boot0,
         chip_id_from_boot0(boot0),
         pmc_en,
         temp_c
-    ));
-    out.push_str(&format!(
-        "vram_mib={} (reg={:#010x}) vga_reg={:#010x} vga_addr={:#x} bar1_block={:#010x}\n",
+    );
+    let _ = writeln!(
+        out,
+        "vram_mib={} (reg={:#010x}) vga_reg={:#010x} vga_addr={:#x} bar1_block={:#010x}",
         fb_size >> 20,
         rd32(bar0, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE),
         vga_reg,
         vga_addr,
         bar1_blk
-    ));
-    out.push_str(&format!(
-        "wpr2_lo={:#010x} wpr2_hi={:#010x} frts_scratch={:#010x} bsi_scratch14={:#010x}\n",
+    );
+    let _ = writeln!(
+        out,
+        "wpr2_lo={:#010x} wpr2_hi={:#010x} frts_scratch={:#010x} bsi_scratch14={:#010x}",
         wpr2_lo, wpr2_hi, scratch_e, scratch_14
-    ));
-    out.push_str(&format!(
-        "gsp_imem={:#x} gsp_dmem={:#x} gsp_cpuctl={:#010x} gsp_riscv={}\n",
+    );
+    let _ = writeln!(
+        out,
+        "gsp_imem={:#x} gsp_dmem={:#x} gsp_cpuctl={:#010x} gsp_riscv={}",
         (gsp_hwcfg & 0x1FF) << 8,
         (gsp_hwcfg & 0x3_FE00) >> 1,
         gsp_cpuctl,
         gsp_riscv_active(bar0)
-    ));
-    out.push_str(&format!(
-        "sec2_imem={:#x} sec2_dmem={:#x} sec2_cpuctl={:#010x} sec2_dbg={:#010x}\n",
+    );
+    let _ = writeln!(
+        out,
+        "sec2_imem={:#x} sec2_dmem={:#x} sec2_cpuctl={:#010x} sec2_dbg={:#010x}",
         (sec_hwcfg & 0x1FF) << 8,
         (sec_hwcfg & 0x3_FE00) >> 1,
         sec_cpuctl,
         rd32(bar0, NV_PSEC_BASE + 0x408)
-    ));
+    );
 
     match parse_vbios_from_prom(bar0) {
         Ok(vb) => {
             let f = &vb.fwsec;
-            out.push_str(&format!(
-                "vbios=ok rom_off={:#x} rom_len={:#x} base_len={:#x} ext_off={:#x} bit={:#x} pmu_tbl={:#x} pmu_cnt={}\n",
+            let _ = writeln!(
+                out,
+                "vbios=ok rom_off={:#x} rom_len={:#x} base_len={:#x} ext_off={:#x} bit={:#x} pmu_tbl={:#x} pmu_cnt={}",
                 vb.pci_rom_offset,
                 vb.raw.len(),
                 vb.base_len,
@@ -2252,9 +2253,10 @@ pub fn probe_report() -> String {
                 vb.bit_offset,
                 vb.pmu_table_off,
                 vb.pmu_entries
-            ));
-            out.push_str(&format!(
-                "fwsec_v{}=off:{:#x} hdr_sz:{:#x} stored:{:#x} if_off:{:#x} imem:{:#x}+{:#x} sec:{:#x}+{:#x} dmem_off:{:#x} dmem:{:#x}+{:#x}\n",
+            );
+            let _ = writeln!(
+                out,
+                "fwsec_v{}=off:{:#x} hdr_sz:{:#x} stored:{:#x} if_off:{:#x} imem:{:#x}+{:#x} sec:{:#x}+{:#x} dmem_off:{:#x} dmem:{:#x}+{:#x}",
                 f.version,
                 vb.desc_offset,
                 f.hdr_size,
@@ -2267,10 +2269,10 @@ pub fn probe_report() -> String {
                 f.dmem_offset,
                 f.dmem_phys_base,
                 f.dmem_load_size
-            ));
+            );
         }
         Err(e) => {
-            out.push_str(&format!("vbios=err ({})\n", e));
+            let _ = writeln!(out, "vbios=err ({e})");
         }
     }
 
@@ -2281,18 +2283,19 @@ pub fn probe_report() -> String {
                 if i > 0 {
                     out.push(',');
                 }
-                out.push_str(&format!("{}:{}", e.name, e.size));
+                let _ = write!(out, "{}:{}", e.name, e.size);
             }
             out.push('\n');
         }
         Err(e) => {
-            out.push_str(&format!("nvfw=err ({})\n", e));
+            let _ = writeln!(out, "nvfw=err ({e})");
         }
     }
 
     if let Some(st) = unsafe { (*core::ptr::addr_of!(GPU_STATE)).as_ref() } {
-        out.push_str(&format!(
-            "state=name:'{}' bus_w={} l2={}KiB wpr2={:#x}..{:#x} rsvd_start={:#x} init_ms={} seq={}\n",
+        let _ = writeln!(
+            out,
+            "state=name:'{}' bus_w={} l2={}KiB wpr2={:#x}..{:#x} rsvd_start={:#x} init_ms={} seq={}",
             st.gpu_name,
             st.fb_bus_width,
             st.l2_cache_size >> 10,
@@ -2301,21 +2304,24 @@ pub fn probe_report() -> String {
             st.layout.non_wpr_addr,
             st.init_ms,
             st.seq_count
-        ));
-        out.push_str(&format!(
-            "handles=client:{:#x} dev:{:#x} subdev:{:#x} bar1_pdb:{:#x} bar2_pdb:{:#x}\n",
+        );
+        let _ = writeln!(
+            out,
+            "handles=client:{:#x} dev:{:#x} subdev:{:#x} bar1_pdb:{:#x} bar2_pdb:{:#x}",
             st.h_internal_client,
             st.h_internal_device,
             st.h_internal_subdevice,
             st.bar1_pde_base,
             st.bar2_pde_base
-        ));
-        out.push_str(&format!("diag={}\n", st.diag_string()));
+        );
+        let _ = writeln!(out, "diag={}", st.diag_string());
     }
     let svc_lines = crate::gpu_bridge::recent_service_serial_lines();
     let skip = svc_lines.len().saturating_sub(12);
     for line in &svc_lines[skip..] {
-        out.push_str(&format!("svc_dmesg={line}\n"));
+        out.push_str("svc_dmesg=");
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -2547,7 +2553,6 @@ impl GspInitJob {
         match &mut self.phase {
             GspInitPhase::Done(res) => res.take(),
             GspInitPhase::LoadingFirmware { pci, look } => {
-                let pci = pci.clone();
                 let blobs = match look.poll()? {
                     Ok(b) => b,
                     Err(e) => {
@@ -2556,6 +2561,7 @@ impl GspInitJob {
                         return Some(Err(e));
                     }
                 };
+                let pci = pci.clone();
                 if crate::smp::physical_cores() >= 2 && crate::smp::lapic_timer_ready() {
                     let mut ap_look = start_reclaim_one_ap();
                     if let Some(handle) = ap_look.poll() {
@@ -3157,15 +3163,15 @@ fn unload_gsp_inner() -> Result<String, String> {
         None => return Ok(String::from("not initialized")),
     };
     let bar0 = st.bar0;
-    let mut notes = String::new();
+    let mut notes = String::with_capacity(128);
 
     if st.gsp_running {
         // rpc_unloading_guest_driver_v1F_07: bInPMTransition=0, bGc6Entering=0, newLevel=0
         let req = [0u8; 8];
         if let Err(e) = st.send_rpc(RPC_FN_UNLOADING_GUEST_DRIVER, &req) {
-            notes.push_str(&format!("unload_send_err={} ", e));
+            let _ = write!(notes, "unload_send_err={e} ");
         } else if let Err(e) = st.wait_rpc(RPC_FN_UNLOADING_GUEST_DRIVER, 0, 3000) {
-            notes.push_str(&format!("unload_wait_err={} ", e));
+            let _ = write!(notes, "unload_wait_err={e} ");
         } else {
             notes.push_str("rpc_unload=ok ");
         }
@@ -3185,9 +3191,11 @@ fn unload_gsp_inner() -> Result<String, String> {
     ) {
         Ok(()) => {
             let sb_err = rd32(bar0, NV_PBUS_SW_SCRATCH_BASE + 0x15 * 4) & 0xFFFF;
-            notes.push_str(&format!("fwsec_sb={:#06x} ", sb_err));
+            let _ = write!(notes, "fwsec_sb={sb_err:#06x} ");
         }
-        Err(e) => notes.push_str(&format!("fwsec_sb_err={} ", e)),
+        Err(e) => {
+            let _ = write!(notes, "fwsec_sb_err={e} ");
+        }
     }
 
     if rd32(bar0, NV_PFB_PRI_MMU_WPR2_ADDR_HI) != 0 {
@@ -3200,7 +3208,9 @@ fn unload_gsp_inner() -> Result<String, String> {
             "booter-unload",
         ) {
             Ok(()) => notes.push_str("booter_unload=ok "),
-            Err(e) => notes.push_str(&format!("booter_unload_err={} ", e)),
+            Err(e) => {
+                let _ = write!(notes, "booter_unload_err={e} ");
+            }
         }
     }
 
@@ -3210,9 +3220,9 @@ fn unload_gsp_inner() -> Result<String, String> {
     unsafe {
         GPU_STATE = None;
     }
-    let summary = format!("{}wpr2_hi={:#010x}", notes, wpr2_hi);
-    kprintln!("[nvgpu] unload done: {}", summary);
-    Ok(summary)
+    let _ = write!(notes, "wpr2_hi={wpr2_hi:#010x}");
+    kprintln!("[nvgpu] unload done: {}", notes);
+    Ok(notes)
 }
 
 pub fn shutdown_if_active() {

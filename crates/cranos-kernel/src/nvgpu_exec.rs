@@ -23,6 +23,9 @@ use crate::nvgpu::{
 use crate::nvgpu_card::{GpuSysBuf, SharedCardLeaveJob, SharedCardState};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
 use crate::sync::SpinMutex;
+use cranos_runtime::nvgpu_host_hotpath::{
+    PteDiagKind, push_fifo_engine_entry_into, write_pte_diag_into,
+};
 use cranos_runtime::gpu_vas::{
     GpuClientId, GpuMapFlags, GpuMapRequest, GpuMemAperture, GpuPageSize, GpuPhysSpan, GpuVasId,
     GpuVasManager, TURING_MMU_INVALIDATE_ALL_PDB_CMD, TuringPte, encode_instance_block_pdb,
@@ -1926,8 +1929,10 @@ impl ComputeState {
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
     #[cold]
     pub fn dump_pte(&self, va: u64) -> String {
+        let mut out = String::with_capacity(48);
         let Ok(n) = self.native() else {
-            return format!("{va:#x}:shared");
+            write_pte_diag_into(&mut out, va, PteDiagKind::Shared);
+            return out;
         };
         let rd64 = |pa: u64| {
             let mut b = [0u8; 8];
@@ -1941,26 +1946,32 @@ impl ComputeState {
         let i4 = ((va >> 12) & 0x1FF) as u64;
         let p0 = rd64(n.mmu.root.vram_paddr + i0 * 8);
         if ((p0 >> 1) & 3) != 1 {
-            return format!("{va:#x}:L0={p0:#x}");
+            write_pte_diag_into(&mut out, va, PteDiagKind::MissingL0(p0));
+            return out;
         }
         let p1 = rd64(((p0 & !0xFFu64) << 4) + i1 * 8);
         if ((p1 >> 1) & 3) != 1 {
-            return format!("{va:#x}:L1={p1:#x}");
+            write_pte_diag_into(&mut out, va, PteDiagKind::MissingL1(p1));
+            return out;
         }
         let p2 = rd64(((p1 & !0xFFu64) << 4) + i2 * 8);
         if ((p2 >> 1) & 3) != 1 {
-            return format!("{va:#x}:L2={p2:#x}");
+            write_pte_diag_into(&mut out, va, PteDiagKind::MissingL2(p2));
+            return out;
         }
         let d_lo = rd64(((p2 & !0xFFu64) << 4) + i3 * 16);
         let d_hi = rd64(((p2 & !0xFFu64) << 4) + i3 * 16 + 8);
         if (d_lo & 1) != 0 {
-            return format!("{va:#x}:2M={d_lo:#x}");
+            write_pte_diag_into(&mut out, va, PteDiagKind::Leaf2M(d_lo));
+            return out;
         }
         if ((d_hi >> 1) & 3) != 1 {
-            return format!("{va:#x}:L3=({d_lo:#x},{d_hi:#x})");
+            write_pte_diag_into(&mut out, va, PteDiagKind::MissingL3(d_lo, d_hi));
+            return out;
         }
         let pte = rd64(((d_hi & !0xFFu64) << 4) + i4 * 8);
-        format!("{va:#x}:4K={pte:#x}")
+        write_pte_diag_into(&mut out, va, PteDiagKind::Leaf4K(pte));
+        out
     }
 
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
@@ -2544,20 +2555,18 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_vas, FERMI_VASPACE_A, &[0u8; 48])?;
 
     // Fetch engine/runlist table.
-    let di_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_FIFO_GET_DEVICE_INFO_TABLE, &vec![0u8; 3212])?;
+    let di_req = [0u8; 3212];
+    let di_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_FIFO_GET_DEVICE_INFO_TABLE, &di_req)?;
     let di_cnt = rd32_le(&di_resp, 4).min(32) as usize;
     let mut gr_runlist: u32 = 0;
     let mut ce_eng: Option<(u32, u32)> = None;
     let mut ce_async: Option<(u32, u32)> = None;
-    let mut di_summary = String::new();
+    let mut di_summary = String::with_capacity(di_cnt * 6);
     for i in 0..di_cnt {
         let e = 12 + i * 100;
         let eng_type = rd32_le(&di_resp, e + 8); // engineData[2]
         let rl_id = rd32_le(&di_resp, e + 12); // engineData[3]
-        if !di_summary.is_empty() {
-            di_summary.push(' ');
-        }
-        di_summary.push_str(&format!("{}:r{}", eng_type, rl_id));
+        push_fifo_engine_entry_into(&mut di_summary, eng_type, rl_id);
         if eng_type == 1 {
             gr_runlist = rl_id;
         } else if (9..=18).contains(&eng_type) {
@@ -2618,7 +2627,8 @@ fn init_compute_inner(cl: &mut InitCleanup) -> Result<String, String> {
     nvgpu::rpc_rm_alloc(PRIV_ROOT, p_dev, p_ch, TURING_CHANNEL_GPFIFO_A, &gg_p)?;
 
     // Query GR context buffer sizes from GSP (matches nouveau r535_gr_get_ctxbuf_info).
-    let ctx_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_KGR_GET_CONTEXT_BUFFERS_INFO, &vec![0u8; 1664])?;
+    let ctx_req = [0u8; 1664];
+    let ctx_resp = nvgpu::rpc_rm_control(PRIV_ROOT, p_sub, CMD_KGR_GET_CONTEXT_BUFFERS_INFO, &ctx_req)?;
     let ctx_info = |idx: usize, add: u64, force_align: Option<u64>| -> u64 {
         let sz = rd32_le(&ctx_resp, idx * 8) as u64;
         let al = rd32_le(&ctx_resp, idx * 8 + 4) as u64;

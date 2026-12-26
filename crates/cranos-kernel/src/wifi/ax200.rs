@@ -6,6 +6,10 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    Ax200CcmpCheck, Ax200RxMpduFlags, copy_normalized_ax200_mpdu_into, encap_eapol_to_80211_into,
+    encap_eth_to_80211_into, for_each_decap_80211_eth, inspect_ax200_rx_mpdu,
+};
 use cranos_runtime::net_irq::{
     AX200_CSR_INT_ACK_RX, AX200_CSR_INT_MASK_RX, AX200_INT_COALESCING_64US, ArmOutcome,
     Ax200IrqGate, NicIrqOps, NicIrqStats, ax200_status_has_rx_irq,
@@ -13,10 +17,9 @@ use cranos_runtime::net_irq::{
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::wifi::controller::{WifiHardware, WifiRxEvent};
 use cranos_runtime::wifi::frame::{
-    AssocLinkConfig, ChannelWidth, ETH_TYPE_EAPOL, FC_FROM_DS, FC_ORDER, FC_PROTECTED, FC_RETRY,
-    FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP, FC_SUBTYPE_QOS_DATA, FC_TO_DS, FC_TYPE_DATA,
-    FC_TYPE_MGMT, SecondaryChannel, WifiMode, channel_to_freq_mhz, decap_80211_data_to_eth_frames,
-    encap_eth_to_80211_data, encap_eth_to_80211_qos_data,
+    AssocLinkConfig, ChannelWidth, ETH_TYPE_EAPOL, FC_SUBTYPE_BEACON, FC_SUBTYPE_PROBE_RESP,
+    FC_SUBTYPE_QOS_DATA, FC_TYPE_DATA, FC_TYPE_MGMT, SecondaryChannel, WifiMode,
+    channel_to_freq_mhz,
 };
 
 use crate::wifi::firmware::{
@@ -28,8 +31,7 @@ use crate::wifi::firmware::{
 use crate::wifi::regs::*;
 use crate::wifi::rings::{
     CcmpReplayError, CcmpReplayState, CmdComplete, CmdRingState, NON_QOS_TID, RxRingState,
-    TxRingState, decode_iwl_rate_mbps, qos_control_offset, vht_ctrl_pos_for_center,
-    vht_mcs_mask_for_nss,
+    TxRingState, decode_iwl_rate_mbps, vht_ctrl_pos_for_center, vht_mcs_mask_for_nss,
 };
 use crate::{cpu, kprintln, mem, pci};
 
@@ -235,6 +237,9 @@ pub struct Ax200Hw {
     pending_cmd: Option<(u8, u8, u8)>,
     pending_cmd_reply: Option<(bool, Vec<u8>)>,
     deferred_events: VecDeque<WifiRxEvent>,
+    rx_pkt_scratch: Vec<u8>,
+    rx_mpdu_scratch: Vec<u8>,
+    tx_frame_scratch: Vec<u8>,
 
     tx_packets: u64,
     rx_packets: u64,
@@ -437,6 +442,9 @@ impl Ax200Hw {
             pending_cmd: None,
             pending_cmd_reply: None,
             deferred_events: VecDeque::new(),
+            rx_pkt_scratch: vec![0u8; RX_BUF_SIZE],
+            rx_mpdu_scratch: Vec::with_capacity(RX_BUF_SIZE),
+            tx_frame_scratch: vec![0u8; TX_SLOT_SIZE],
 
             tx_packets: 0,
             rx_packets: 0,
@@ -2278,24 +2286,36 @@ impl Ax200Hw {
         if protected && !self.ccmp_replay.is_ptk_installed() {
             return Err(String::from("AX200 refused protected EAPOL TX without PTK"));
         }
-        let mut eth = Vec::with_capacity(14 + payload.len());
-        eth.extend_from_slice(&dst_mac);
-        eth.extend_from_slice(&self.mac);
-        eth.extend_from_slice(&ETH_TYPE_EAPOL.to_be_bytes());
-        eth.extend_from_slice(payload);
         let seq = self.next_tx_seq();
-        let frame = encap_eth_to_80211_data(self.active_bssid, &eth, seq, protected)
-            .ok_or_else(|| String::from("AX200 EAPOL 802.11 encapsulation failed"))?;
-        let rate = self.legacy_basic_rate();
-        let mut flags = TX_FLAGS_HIGH_PRI | TX_FLAGS_CMD_RATE;
-        if !protected {
-            flags |= TX_FLAGS_ENCRYPT_DIS;
+        let mut scratch = core::mem::take(&mut self.tx_frame_scratch);
+        if scratch.len() < TX_SLOT_SIZE {
+            scratch.resize(TX_SLOT_SIZE, 0);
         }
-        if self.send_80211_frame(&frame, flags, rate) {
-            Ok(())
+        let enc_len = encap_eapol_to_80211_into(
+            self.active_bssid,
+            dst_mac,
+            self.mac,
+            payload,
+            seq,
+            protected,
+            &mut scratch,
+        );
+        let res = if let Some(frame_len) = enc_len {
+            let rate = self.legacy_basic_rate();
+            let mut flags = TX_FLAGS_HIGH_PRI | TX_FLAGS_CMD_RATE;
+            if !protected {
+                flags |= TX_FLAGS_ENCRYPT_DIS;
+            }
+            if self.send_80211_frame(&scratch[..frame_len], flags, rate) {
+                Ok(())
+            } else {
+                Err(String::from("AX200 EAPOL frame transmit failed"))
+            }
         } else {
-            Err(String::from("AX200 EAPOL frame transmit failed"))
-        }
+            Err(String::from("AX200 EAPOL 802.11 encapsulation failed"))
+        };
+        self.tx_frame_scratch = scratch;
+        res
     }
 
     pub fn send_eth_frame(&mut self, eth_frame: &[u8], protected: bool) -> bool {
@@ -2306,16 +2326,26 @@ impl Ax200Hw {
             return false;
         }
         let seq = self.next_tx_seq();
-        let frame = if self.link_config.qos {
-            encap_eth_to_80211_qos_data(self.active_bssid, eth_frame, seq, 0, protected)
+        let qos_tid = self.link_config.qos.then_some(0u8);
+        let mut scratch = core::mem::take(&mut self.tx_frame_scratch);
+        if scratch.len() < TX_SLOT_SIZE {
+            scratch.resize(TX_SLOT_SIZE, 0);
+        }
+        let sent = if let Some(frame_len) = encap_eth_to_80211_into(
+            self.active_bssid,
+            eth_frame,
+            seq,
+            qos_tid,
+            protected,
+            &mut scratch,
+        ) {
+            let flags = if protected { 0 } else { TX_FLAGS_ENCRYPT_DIS };
+            self.send_80211_frame(&scratch[..frame_len], flags, 0)
         } else {
-            encap_eth_to_80211_data(self.active_bssid, eth_frame, seq, protected)
+            false
         };
-        let Some(frame) = frame else {
-            return false;
-        };
-        let flags = if protected { 0 } else { TX_FLAGS_ENCRYPT_DIS };
-        self.send_80211_frame(&frame, flags, 0)
+        self.tx_frame_scratch = scratch;
+        sent
     }
 
     fn next_tx_seq(&mut self) -> u16 {
@@ -2408,6 +2438,10 @@ impl Ax200Hw {
 
     fn process_rx_buffer(&mut self, slot: usize) {
         let buf_phys = self.rx_buf_phys(slot);
+        let mut payload = core::mem::take(&mut self.rx_pkt_scratch);
+        if payload.len() < RX_BUF_SIZE {
+            payload.resize(RX_BUF_SIZE, 0);
+        }
         let mut offset = 0usize;
         while offset + 8 <= RX_BUF_SIZE {
             let (len_n_flags, code, flags, idx, qid) = unsafe {
@@ -2433,7 +2467,6 @@ impl Ax200Hw {
             }
 
             let payload_len = total_len - 8;
-            let mut payload = vec![0u8; payload_len];
             if payload_len > 0 {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
@@ -2444,11 +2477,12 @@ impl Ax200Hw {
                 }
             }
 
-            self.dispatch_rx_packet(qid, idx, flags, code, &payload);
+            self.dispatch_rx_packet(qid, idx, flags, code, &payload[..payload_len]);
 
             let step = (total_len + (FH_RSCSR_FRAME_ALIGN - 1)) & !(FH_RSCSR_FRAME_ALIGN - 1);
             offset = offset.saturating_add(step);
         }
+        self.rx_pkt_scratch = payload;
     }
 
     fn dispatch_rx_packet(&mut self, raw_qid: u8, idx: u8, flags: u8, code: u8, payload: &[u8]) {
@@ -2583,74 +2617,40 @@ impl Ax200Hw {
             return;
         }
 
-        let mut mpdu = payload[desc_len..desc_len + mpdu_len].to_vec();
-        let fc = u16::from_le_bytes([mpdu[0], mpdu[1]]);
-        let ftype = fc & 0x000C;
-        let subtype = fc & 0x00F0;
-
-        let hdr_len = match ftype {
-            FC_TYPE_MGMT => 24usize,
-            FC_TYPE_DATA => {
-                let mut h = 24usize;
-                if (fc & (FC_TO_DS | FC_FROM_DS)) == (FC_TO_DS | FC_FROM_DS) {
-                    h += 6;
-                }
-                if (subtype & FC_SUBTYPE_QOS_DATA) != 0 {
-                    h += 2;
-                    if (fc & FC_ORDER) != 0 {
-                        h += 4;
-                    }
-                }
-                h
-            }
-            _ => return,
-        };
-        if mpdu.len() < hdr_len {
+        let raw_mpdu = &payload[desc_len..desc_len + mpdu_len];
+        let is_amsdu = (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0;
+        let amsdu_subframe =
+            is_amsdu.then_some(desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK);
+        let Some(plan) = inspect_ax200_rx_mpdu(
+            raw_mpdu,
+            Ax200RxMpduFlags {
+                has_hw_pad: (desc.mac_flags2 & RX_MPDU_MFLG2_PAD) != 0,
+                sec_ccm_enc: (status & RX_MPDU_STATUS_SEC_ENC_MSK) == RX_MPDU_STATUS_SEC_CCM_ENC,
+                dec_and_mic_ok: (status & (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK))
+                    == (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK),
+                is_amsdu,
+                non_qos_tid: NON_QOS_TID,
+            },
+        ) else {
             return;
-        }
-
-        // Remove hardware 2-byte alignment padding inserted after the MAC header (or after CCMP IV).
-        if (desc.mac_flags2 & RX_MPDU_MFLG2_PAD) != 0 {
-            let pad_pos = hdr_len
-                + if (status & RX_MPDU_STATUS_SEC_ENC_MSK) == RX_MPDU_STATUS_SEC_CCM_ENC {
-                    8
-                } else {
-                    0
-                };
-            if pad_pos + 2 > mpdu.len() {
-                return;
-            }
-            mpdu.drain(pad_pos..pad_pos + 2);
-        }
-
-        // Compute QoS Control offset once and reuse consistently for A-MSDU bit clearing and TID.
-        let is_qos = ftype == FC_TYPE_DATA && (subtype & FC_SUBTYPE_QOS_DATA) != 0;
-        let qos_off = qos_control_offset(fc);
-        let amsdu_subframe = if (desc.mac_flags2 & RX_MPDU_MFLG2_AMSDU) != 0 {
-            if is_qos && qos_off + 2 <= mpdu.len() {
-                mpdu[qos_off] &= !0x80;
-            }
-            Some(desc.amsdu_info & RX_MPDU_AMSDU_SUBFRAME_IDX_MASK)
-        } else {
-            None
         };
 
-        // Compute signal strength in dBm from energy_a / energy_b.
-        let rssi_a = if desc.energy_a != 0 {
-            -(desc.energy_a as i16)
-        } else {
-            -127
-        };
-        let rssi_b = if desc.energy_b != 0 {
-            -(desc.energy_b as i16)
-        } else {
-            -127
-        };
-        let rssi_dbm = rssi_a.max(rssi_b).clamp(-127, 0) as i8;
-        let freq_mhz = channel_to_freq_mhz(desc.channel).unwrap_or(self.active_freq_mhz);
-
-        if ftype == FC_TYPE_MGMT {
-            if subtype == FC_SUBTYPE_BEACON || subtype == FC_SUBTYPE_PROBE_RESP {
+        if plan.ftype == FC_TYPE_MGMT {
+            let rssi_a = if desc.energy_a != 0 {
+                -(desc.energy_a as i16)
+            } else {
+                -127
+            };
+            let rssi_b = if desc.energy_b != 0 {
+                -(desc.energy_b as i16)
+            } else {
+                -127
+            };
+            let rssi_dbm = rssi_a.max(rssi_b).clamp(-127, 0) as i8;
+            let freq_mhz = channel_to_freq_mhz(desc.channel).unwrap_or(self.active_freq_mhz);
+            let mut mpdu = Vec::new();
+            copy_normalized_ax200_mpdu_into(raw_mpdu, plan, false, &mut mpdu);
+            if plan.subtype == FC_SUBTYPE_BEACON || plan.subtype == FC_SUBTYPE_PROBE_RESP {
                 self.push_event(WifiRxEvent::BeaconOrProbe {
                     frame: mpdu,
                     freq_mhz,
@@ -2662,105 +2662,79 @@ impl Ax200Hw {
             return;
         }
 
-        // Ignore Null Data frames.
-        if (subtype & 0x0040) != 0 {
+        // Ignore Null Data frames before any copy or allocation.
+        if plan.is_null_data {
             return;
         }
 
         // Verify hardware CCMP-128 decryption and enforce per-key-ID, per-TID 48-bit PN replay
         // protection (allowing repeated PN strictly for verified A-MSDU continuations).
-        let was_protected = (fc & FC_PROTECTED) != 0;
-        if was_protected {
-            if (status & RX_MPDU_STATUS_SEC_ENC_MSK) != RX_MPDU_STATUS_SEC_CCM_ENC
-                || (status & (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK))
-                    != (RX_MPDU_STATUS_DEC_DONE | RX_MPDU_STATUS_MIC_OK)
-            {
+        let was_protected = plan.was_protected;
+        match plan.ccmp {
+            Ax200CcmpCheck::Unprotected => {
+                self.ccmp_replay.break_amsdu_chain();
+            }
+            Ax200CcmpCheck::Error => {
                 self.ccmp_replay.break_amsdu_chain();
                 self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
                 return;
             }
-            if mpdu.len() < hdr_len + 8 {
-                self.ccmp_replay.break_amsdu_chain();
-                self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
-                return;
-            }
-            let iv = &mpdu[hdr_len..hdr_len + 8];
-            if (iv[3] & 0x20) == 0 {
-                // ExtIV bit must be set for CCMP.
-                self.ccmp_replay.break_amsdu_chain();
-                self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
-                return;
-            }
-            let is_mcast = (mpdu[4] & 1) != 0;
-            let kid = (iv[3] >> 6) & 3;
-            let tid = if is_qos && qos_off < mpdu.len() {
-                mpdu[qos_off] & 0x0F
-            } else {
-                NON_QOS_TID
-            };
-            let seq_num = u16::from_le_bytes([mpdu[22], mpdu[23]]) >> 4;
-            let pn: u64 = (iv[0] as u64)
-                | ((iv[1] as u64) << 8)
-                | ((iv[4] as u64) << 16)
-                | ((iv[5] as u64) << 24)
-                | ((iv[6] as u64) << 32)
-                | ((iv[7] as u64) << 40);
-            match self.ccmp_replay.check_and_advance(
-                is_mcast,
-                kid,
-                tid,
-                pn,
-                seq_num,
-                amsdu_subframe,
-            ) {
-                Ok(()) => {}
-                Err(CcmpReplayError::UninstalledKey) => {
-                    self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
-                    return;
-                }
-                Err(CcmpReplayError::Replay) => {
-                    self.rx_replays = self.rx_replays.saturating_add(1);
-                    if let Some((last_pn, last_seq)) =
-                        self.ccmp_replay.last_accepted(is_mcast, kid, tid)
-                    {
-                        if (fc & FC_RETRY) != 0 && pn == last_pn && seq_num == last_seq {
-                            self.rx_duplicates = self.rx_duplicates.saturating_add(1);
-                        } else if pn < last_pn {
-                            self.rx_replays_ooo = self.rx_replays_ooo.saturating_add(1);
-                        }
+            Ax200CcmpCheck::Valid(meta) => {
+                match self.ccmp_replay.check_and_advance(
+                    meta.is_mcast,
+                    meta.kid,
+                    meta.tid,
+                    meta.pn,
+                    meta.seq_num,
+                    amsdu_subframe,
+                ) {
+                    Ok(()) => {}
+                    Err(CcmpReplayError::UninstalledKey) => {
+                        self.rx_ccmp_errors = self.rx_ccmp_errors.saturating_add(1);
+                        return;
                     }
-                    return;
+                    Err(CcmpReplayError::Replay) => {
+                        self.rx_replays = self.rx_replays.saturating_add(1);
+                        if let Some((last_pn, last_seq)) =
+                            self.ccmp_replay
+                                .last_accepted(meta.is_mcast, meta.kid, meta.tid)
+                        {
+                            if meta.is_retry && meta.pn == last_pn && meta.seq_num == last_seq {
+                                self.rx_duplicates = self.rx_duplicates.saturating_add(1);
+                            } else if meta.pn < last_pn {
+                                self.rx_replays_ooo = self.rx_replays_ooo.saturating_add(1);
+                            }
+                        }
+                        return;
+                    }
                 }
             }
-
-            // Strip the 8-byte CCMP IV header and clear the Protected bit.
-            mpdu.drain(hdr_len..hdr_len + 8);
-            mpdu[1] &= !0x40;
-        } else {
-            self.ccmp_replay.break_amsdu_chain();
         }
 
-        for eth in decap_80211_data_to_eth_frames(&mpdu) {
-            if eth.len() < 14 {
-                continue;
-            }
-            let eth_type = u16::from_be_bytes([eth[12], eth[13]]);
+        let mut mpdu = core::mem::take(&mut self.rx_mpdu_scratch);
+        copy_normalized_ax200_mpdu_into(raw_mpdu, plan, was_protected, &mut mpdu);
+
+        for_each_decap_80211_eth(&mpdu, |dst_mac, src_mac, type_and_payload| {
+            let eth_type = u16::from_be_bytes([type_and_payload[0], type_and_payload[1]]);
             if eth_type == ETH_TYPE_EAPOL {
-                let mut src_mac = [0u8; 6];
-                src_mac.copy_from_slice(&eth[6..12]);
                 self.push_event(WifiRxEvent::Eapol {
                     src_mac,
-                    payload: eth[14..].to_vec(),
+                    payload: type_and_payload[2..].to_vec(),
                     was_protected,
                 });
             } else {
+                let mut frame = Vec::with_capacity(12 + type_and_payload.len());
+                frame.extend_from_slice(&dst_mac);
+                frame.extend_from_slice(&src_mac);
+                frame.extend_from_slice(type_and_payload);
                 self.rx_packets = self.rx_packets.saturating_add(1);
                 self.push_event(WifiRxEvent::EthData {
-                    frame: eth,
+                    frame,
                     was_protected,
                 });
             }
-        }
+        });
+        self.rx_mpdu_scratch = mpdu;
     }
 
     // ========================================================================

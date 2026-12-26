@@ -1,10 +1,13 @@
 //! Explicit, cancellable scans of a pinned offline build volume. The desktop
 //! polls one read at a time. Neither the ESP nor a Linux guest is involved.
 use crate::{build_job::Slot, cpu, nvme};
+use cranos_runtime::kernel_zim_config_hotpath::{
+    SysrootLibKind, ToolchainScanView, VerifiedToolchainCatalog, classify_sysroot_lib_path,
+    parse_toolchain_scan_request_into, write_toolchain_scan_status_json,
+};
 use cranos_runtime::source_store::frozen::{ClosureReport, LoadedFrozen, Plan, Volume};
 use cranos_runtime::toolchain::{Catalog, Id, Source, TARGET, digest};
 use cranos_runtime::worker::Workspace;
-use serde_json::json;
 use std::sync::Mutex;
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -221,47 +224,67 @@ async fn load_native_assets(
     if catalog.find("bin/rustc").is_none() || catalog.find("bin/ld").is_none() {
         return Err("native compiler or linker missing from toolchain volume");
     }
-    let lib_prefix = alloc::format!("lib/rustlib/{TARGET}/lib/");
-    let core_prefix = alloc::format!("{lib_prefix}libcore-");
-    let builtins_prefix = alloc::format!("{lib_prefix}libcompiler_builtins-");
-    let hosted_prefix = alloc::format!("{lib_prefix}libcranos_hosted-");
-    let runtime_prefix = alloc::format!("{lib_prefix}libcranos_runtime-");
     let core_rlib = catalog
         .files
         .iter()
-        .find(|f| f.path.starts_with(&core_prefix) && f.path.ends_with(".rlib"))
+        .find(|f| {
+            matches!(
+                classify_sysroot_lib_path(&f.path, TARGET),
+                Some(SysrootLibKind::Core { is_rlib: true })
+            )
+        })
         .map(|f| f.path.clone())
         .ok_or("missing libcore archive")?;
     let builtins_rlib = catalog
         .files
         .iter()
-        .find(|f| f.path.starts_with(&builtins_prefix) && f.path.ends_with(".rlib"))
+        .find(|f| {
+            matches!(
+                classify_sysroot_lib_path(&f.path, TARGET),
+                Some(SysrootLibKind::CompilerBuiltins { is_rlib: true })
+            )
+        })
         .map(|f| f.path.clone())
         .ok_or("missing libcompiler_builtins archive")?;
 
-    let mut selected = Vec::new();
+    let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
+    let est_selected = usize::from(executable.is_some())
+        + if !mount_sysroot {
+            0
+        } else if grant == SysrootGrant::TargetSpecOnly {
+            1
+        } else {
+            1 + catalog.files.len()
+        };
+    let mut selected = Vec::with_capacity(est_selected);
     if let Some(exec_path) = executable {
         selected.push(String::from(exec_path));
     }
-    let mount_sysroot = grant != SysrootGrant::ExecutableOnly;
     if mount_sysroot {
-        let spec_name = alloc::format!("{TARGET}.json");
+        let mut spec_name = String::with_capacity(TARGET.len() + 5);
+        spec_name.push_str(TARGET);
+        spec_name.push_str(".json");
         selected.push(spec_name);
         if grant != SysrootGrant::TargetSpecOnly {
             for entry in &catalog.files {
-                if !entry.path.starts_with(&lib_prefix) {
+                let Some(kind) = classify_sysroot_lib_path(&entry.path, TARGET) else {
                     continue;
-                }
+                };
                 match grant {
                     SysrootGrant::SandboxOnly
-                        if !entry.path.starts_with(&core_prefix)
-                            && !entry.path.starts_with(&builtins_prefix) =>
+                        if !matches!(
+                            kind,
+                            SysrootLibKind::Core { .. }
+                                | SysrootLibKind::CompilerBuiltins { .. }
+                        ) =>
                     {
                         continue;
                     }
                     SysrootGrant::WithoutHostedRuntime
-                        if entry.path.starts_with(&hosted_prefix)
-                            || entry.path.starts_with(&runtime_prefix) =>
+                        if matches!(
+                            kind,
+                            SysrootLibKind::CranosHosted | SysrootLibKind::CranosRuntime
+                        ) =>
                     {
                         continue;
                     }
@@ -296,7 +319,7 @@ async fn load_native_assets(
     ))
 }
 
-async fn verify(pin: Id, expected: Option<String>) -> Result<serde_json::Value> {
+async fn verify(pin: Id, expected: Option<String>) -> Result<VerifiedToolchainCatalog> {
     let res = async {
         let (mut disk, catalog) = open(pin).await?;
         if expected.is_some_and(|revision| revision != catalog.commit) {
@@ -315,12 +338,14 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<serde_json::Value> 
                 commit: catalog.commit.clone(),
             });
         }
-        Ok(json!({
-            "target": TARGET, "rustc": catalog.release, "commit": catalog.commit,
-            "verified_bytes": bytes, "files": catalog.files.len(),
-            "compiler_present": compiler_present,
-            "linker_present": linker_present,
-        }))
+        Ok(VerifiedToolchainCatalog {
+            release: catalog.release,
+            commit: catalog.commit,
+            verified_bytes: bytes,
+            files: catalog.files.len(),
+            compiler_present,
+            linker_present,
+        })
     }
     .await;
     if res.is_err() {
@@ -334,7 +359,7 @@ async fn verify(pin: Id, expected: Option<String>) -> Result<serde_json::Value> 
 
 struct Scan {
     last: u64,
-    slot: Slot<Result<serde_json::Value>>,
+    slot: Slot<Result<VerifiedToolchainCatalog>>,
 }
 
 static SCAN: Mutex<Scan> = Mutex::new(Scan {
@@ -349,7 +374,7 @@ pub fn poll() {
 
 pub fn terminal(args: &str) -> Result<String> {
     let mut fields = args.split_ascii_whitespace();
-    let reply = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+    let (id, state, body) = match (fields.next(), fields.next(), fields.next(), fields.next()) {
         (Some("verify"), Some(pin), commit, None) => {
             start_scan(digest(pin)?, commit.map(String::from))?
         }
@@ -358,54 +383,50 @@ pub fn terminal(args: &str) -> Result<String> {
         }
         _ => return Err("toolchain verify <sha256> [commit] | toolchain status/cancel <id>"),
     };
-    crate::kprintln!(
-        "[terminal] toolchain {} {}",
-        reply["id"],
-        reply["state"].as_str().unwrap_or("unknown")
-    );
-    Ok(reply.to_string())
+    crate::kprintln!("[terminal] toolchain {} {}", id, state);
+    Ok(body)
 }
 
 pub fn start(body: &str) -> Result<String> {
-    let body: serde_json::Value = serde_json::from_str(body).map_err(|_| "invalid scan request")?;
-    let pin = manifest_id(&body)?;
-    let commit = body
-        .get("commit")
-        .map(|value| {
-            value
-                .as_str()
-                .map(String::from)
-                .ok_or("invalid rustc commit")
-        })
-        .transpose()?;
-    Ok(start_scan(pin, commit)?.to_string())
+    let mut sha = String::with_capacity(64);
+    let mut commit_buf = String::new();
+    let has_commit = parse_toolchain_scan_request_into(body, &mut sha, &mut commit_buf)?;
+    let pin = digest(&sha)?;
+    let (_, _, reply) = start_scan(pin, has_commit.then_some(commit_buf))?;
+    Ok(reply)
 }
 
-fn start_scan(pin: Id, commit: Option<String>) -> Result<serde_json::Value> {
+fn start_scan(pin: Id, commit: Option<String>) -> Result<(u64, &'static str, String)> {
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     let id = scan.last.checked_add(1).ok_or("scan IDs exhausted")?;
     scan.slot
         .start(|| (id, verify(pin, commit)))
         .map_err(|_| "toolchain scan busy")?;
     scan.last = id;
-    Ok(json!({"id": id, "state":"running"}))
+    let view = ToolchainScanView::Running;
+    let mut out = String::with_capacity(36);
+    write_toolchain_scan_status_json(&mut out, id, TARGET, view);
+    Ok((id, view.state_str(), out))
 }
 
 pub fn status(id: u64, cancel: bool) -> Result<String> {
-    Ok(scan_status(id, cancel)?.to_string())
+    let (_, _, reply) = scan_status(id, cancel)?;
+    Ok(reply)
 }
 
-fn scan_status(id: u64, cancel: bool) -> Result<serde_json::Value> {
+fn scan_status(id: u64, cancel: bool) -> Result<(u64, &'static str, String)> {
     let mut scan = SCAN.lock().unwrap_or_else(|e| e.into_inner());
     if cancel {
         scan.slot.cancel(id, || Err("cancelled"));
     }
     let ticket = scan.slot.lookup(id).ok_or("unknown toolchain scan")?;
-    let body = match ticket.result() {
-        None => json!({"id":id, "state":"running"}),
-        Some(Ok(result)) => json!({"id":id, "state":"verified", "result":result}),
-        Some(Err("cancelled")) => json!({"id":id, "state":"cancelled"}),
-        Some(Err(reason)) => json!({"id":id, "state":"failed", "error":reason}),
+    let view = match ticket.result() {
+        None => ToolchainScanView::Running,
+        Some(Ok(result)) => ToolchainScanView::Verified(result),
+        Some(Err("cancelled")) => ToolchainScanView::Cancelled,
+        Some(Err(reason)) => ToolchainScanView::Failed(reason),
     };
-    Ok(body)
+    let mut out = String::new();
+    write_toolchain_scan_status_json(&mut out, id, TARGET, view);
+    Ok((id, view.state_str(), out))
 }

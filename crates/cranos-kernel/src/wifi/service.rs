@@ -1,12 +1,14 @@
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    WifiProfileView, WifiScanView, WifiStatusView, write_wifi_status_json_into,
+};
 use cranos_runtime::net_iface::LinkKind;
-use cranos_runtime::net_irq::{ArmOutcome, IrqMode, NicIrqStats};
+use cranos_runtime::net_irq::{ArmOutcome, NicIrqStats};
 use cranos_runtime::wifi::controller::WifiController;
 use cranos_runtime::wifi::crypto::hmac_sha1;
 use cranos_runtime::wifi::init::{FirmwareStep, WifiInitOps, WifiInitOutcome, WifiInitScheduler};
@@ -23,6 +25,7 @@ use crate::{cpu, kprintln};
 #[derive(Clone, Debug)]
 pub struct WifiScanEntry {
     pub ssid: String,
+    #[expect(dead_code)]
     pub bssid: [u8; 6],
     pub channel: u8,
     pub freq_mhz: u16,
@@ -47,11 +50,13 @@ pub struct WifiInterfaceInfo {
     pub mac: [u8; 6],
     pub fw_version: String,
     pub ssid: Option<String>,
+    #[expect(dead_code)]
     pub bssid: Option<[u8; 6]>,
     pub channel: u8,
     pub freq_mhz: u16,
     pub rssi_dbm: i8,
     pub security: Option<&'static str>,
+    #[expect(dead_code)]
     pub retry_attempts: u32,
     pub last_error: Option<String>,
     pub tx_packets: u64,
@@ -59,10 +64,15 @@ pub struct WifiInterfaceInfo {
     pub tx_errors: u64,
     pub rx_ccmp_errors: u64,
     pub rx_replays: u64,
+    #[expect(dead_code)]
     pub rx_duplicates: u64,
+    #[expect(dead_code)]
     pub rx_replays_ooo: u64,
+    #[expect(dead_code)]
     pub link_mode: &'static str,
+    #[expect(dead_code)]
     pub channel_width_mhz: u16,
+    #[expect(dead_code)]
     pub link_speed_mbps: u32,
 }
 
@@ -926,11 +936,10 @@ pub fn scan_results() -> Vec<WifiScanEntry> {
     let Some(svc) = guard.as_ref() else {
         return Vec::new();
     };
-    svc.ctrl
-        .mlme()
-        .scan_results()
-        .iter()
-        .map(|b| WifiScanEntry {
+    let entries = svc.ctrl.mlme().scan_results();
+    let mut out = Vec::with_capacity(entries.len());
+    for b in entries {
+        out.push(WifiScanEntry {
             ssid: b.ssid.clone(),
             bssid: b.bssid,
             channel: b.channel,
@@ -939,8 +948,9 @@ pub fn scan_results() -> Vec<WifiScanEntry> {
             security: b.security.as_str(),
             joinable: b.security.supports_wpa2_psk()
                 || b.security == cranos_runtime::wifi::frame::SecurityKind::Open,
-        })
-        .collect()
+        });
+    }
+    out
 }
 
 pub fn saved_profiles() -> Vec<WifiSavedProfileSummary> {
@@ -951,39 +961,19 @@ pub fn saved_profiles() -> Vec<WifiSavedProfileSummary> {
     let Some(svc) = guard.as_ref() else {
         return Vec::new();
     };
-    store::redacted_summaries(&svc.store)
-        .into_iter()
-        .map(|(ssid, security, auto_connect)| WifiSavedProfileSummary {
+    let summaries = store::redacted_summaries(&svc.store);
+    let mut out = Vec::with_capacity(summaries.len());
+    for (ssid, security, auto_connect) in summaries {
+        out.push(WifiSavedProfileSummary {
             ssid,
             security,
             auto_connect,
-        })
-        .collect()
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {}
-            c => out.push(c),
-        }
+        });
     }
     out
 }
 
-fn fmt_mac(mac: [u8; 6]) -> String {
-    format!(
-        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
-}
-
+#[expect(dead_code)]
 pub fn irq_stats() -> NicIrqStats {
     if WIFI_STOPPED.load(Ordering::Acquire) {
         return NicIrqStats::default();
@@ -995,98 +985,140 @@ pub fn irq_stats() -> NicIrqStats {
 }
 
 pub fn status_json() -> String {
-    let info = status_info();
-    let irq = irq_stats();
-    let rx_irqs = if irq.mode == IrqMode::Msi {
-        irq.wakes
-    } else {
-        0
+    if WIFI_STOPPED.load(Ordering::Acquire) {
+        let view = WifiStatusView {
+            available: false,
+            airgap_blocked: false,
+            state: "unavailable",
+            data_port_open: false,
+            mac: [0; 6],
+            fw_version: "",
+            ssid: None,
+            bssid: None,
+            channel: 0,
+            freq_mhz: 0,
+            rssi_dbm: 0,
+            security: None,
+            link_mode: "legacy",
+            channel_width_mhz: 20,
+            link_speed_mbps: 0,
+            retry_attempts: 0,
+            last_error: Some("Wi-Fi device stopped"),
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_errors: 0,
+            rx_ccmp_errors: 0,
+            rx_replays: 0,
+            rx_duplicates: 0,
+            rx_replays_ooo: 0,
+            irq: NicIrqStats::default(),
+        };
+        let mut out = String::with_capacity(512);
+        let _ = write_wifi_status_json_into(
+            &mut out,
+            &view,
+            core::iter::empty(),
+            core::iter::empty(),
+        );
+        return out;
+    }
+
+    let guard = WIFI_STATE.lock();
+    let Some(svc) = guard.as_ref() else {
+        let airgap = WIFI_AIRGAP_BLOCKED.load(Ordering::Acquire);
+        let init_err_guard = WIFI_INIT_ERROR.lock();
+        let view = WifiStatusView {
+            available: false,
+            airgap_blocked: airgap,
+            state: "unavailable",
+            data_port_open: false,
+            mac: [0; 6],
+            fw_version: "",
+            ssid: None,
+            bssid: None,
+            channel: 0,
+            freq_mhz: 0,
+            rssi_dbm: 0,
+            security: None,
+            link_mode: "legacy",
+            channel_width_mhz: 20,
+            link_speed_mbps: 0,
+            retry_attempts: 0,
+            last_error: init_err_guard.as_deref(),
+            tx_packets: 0,
+            rx_packets: 0,
+            tx_errors: 0,
+            rx_ccmp_errors: 0,
+            rx_replays: 0,
+            rx_duplicates: 0,
+            rx_replays_ooo: 0,
+            irq: NicIrqStats::default(),
+        };
+        let mut out = String::with_capacity(512);
+        let _ = write_wifi_status_json_into(
+            &mut out,
+            &view,
+            core::iter::empty(),
+            core::iter::empty(),
+        );
+        return out;
     };
-    let scans = scan_results();
-    let profiles = saved_profiles();
 
-    let ssid_json = info.ssid.as_deref().map_or_else(
-        || String::from("null"),
-        |s| format!("\"{}\"", json_escape(s)),
+    let snap = svc.ctrl.status();
+    let hw = svc.ctrl.hw();
+    let (tx_packets, rx_packets) = hw.counters();
+    let (tx_errors, rx_ccmp_errors, rx_replays) = hw.error_counters();
+    let (rx_duplicates, rx_replays_ooo) = hw.replay_diagnostics();
+    let view = WifiStatusView {
+        available: true,
+        airgap_blocked: false,
+        state: snap.state.as_str(),
+        data_port_open: snap.data_port_open,
+        mac: hw.mac(),
+        fw_version: hw.firmware_version(),
+        ssid: snap.ssid.as_deref(),
+        bssid: snap.bssid,
+        channel: snap.channel,
+        freq_mhz: snap.freq_mhz,
+        rssi_dbm: snap.rssi_dbm,
+        security: snap.security.map(|s| s.as_str()),
+        link_mode: hw.link_mode().as_str(),
+        channel_width_mhz: hw.channel_width_mhz(),
+        link_speed_mbps: hw.link_speed_mbps(),
+        retry_attempts: snap.retry_attempts,
+        last_error: snap.last_error.as_deref(),
+        tx_packets,
+        rx_packets,
+        tx_errors,
+        rx_ccmp_errors,
+        rx_replays,
+        rx_duplicates,
+        rx_replays_ooo,
+        irq: hw.irq_stats(),
+    };
+    let raw_scans = svc.ctrl.mlme().scan_results();
+    let raw_profiles = svc.store.profiles();
+    let mut out = String::with_capacity(512 + raw_scans.len() * 144 + raw_profiles.len() * 64);
+    let _ = write_wifi_status_json_into(
+        &mut out,
+        &view,
+        raw_scans.iter().map(|b| WifiScanView {
+            ssid: &b.ssid,
+            bssid: b.bssid,
+            channel: b.channel,
+            freq_mhz: b.freq_mhz,
+            rssi_dbm: b.rssi_dbm,
+            security: b.security.as_str(),
+            joinable: b.security.supports_wpa2_psk()
+                || b.security == cranos_runtime::wifi::frame::SecurityKind::Open,
+        }),
+        raw_profiles.iter().map(|p| WifiProfileView {
+            ssid: &p.ssid,
+            security: p.credentials.kind_str(),
+            auto_connect: p.auto_connect,
+        }),
     );
-    let bssid_json = info
-        .bssid
-        .map_or_else(|| String::from("null"), |b| format!("\"{}\"", fmt_mac(b)));
-    let sec_json = info
-        .security
-        .map_or_else(|| String::from("null"), |s| format!("\"{s}\""));
-    let err_json = info.last_error.as_deref().map_or_else(
-        || String::from("null"),
-        |e| format!("\"{}\"", json_escape(e)),
-    );
-
-    let mut scan_arr = String::from("[");
-    for (i, e) in scans.iter().enumerate() {
-        if i > 0 {
-            scan_arr.push(',');
-        }
-        scan_arr.push_str(&format!(
-            "{{\"ssid\":\"{}\",\"bssid\":\"{}\",\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":\"{}\",\"joinable\":{}}}",
-            json_escape(&e.ssid),
-            fmt_mac(e.bssid),
-            e.channel,
-            e.freq_mhz,
-            e.rssi_dbm,
-            e.security,
-            e.joinable
-        ));
-    }
-    scan_arr.push(']');
-
-    let mut prof_arr = String::from("[");
-    for (i, p) in profiles.iter().enumerate() {
-        if i > 0 {
-            prof_arr.push(',');
-        }
-        prof_arr.push_str(&format!(
-            "{{\"ssid\":\"{}\",\"security\":\"{}\",\"auto_connect\":{}}}",
-            json_escape(&p.ssid),
-            p.security,
-            p.auto_connect
-        ));
-    }
-    prof_arr.push(']');
-
-    format!(
-        "{{\"available\":{},\"airgap_blocked\":{},\"state\":\"{}\",\"data_port_open\":{},\"mac\":\"{}\",\"fw_version\":\"{}\",\"ssid\":{},\"bssid\":{},\"channel\":{},\"freq_mhz\":{},\"rssi_dbm\":{},\"security\":{},\"link_mode\":\"{}\",\"channel_width_mhz\":{},\"link_speed_mbps\":{},\"retry_attempts\":{},\"last_error\":{},\"tx_packets\":{},\"rx_packets\":{},\"tx_errors\":{},\"rx_ccmp_errors\":{},\"rx_replays\":{},\"rx_duplicates\":{},\"rx_replays_ooo\":{},\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"scan_results\":{},\"saved_profiles\":{}}}",
-        info.available,
-        info.airgap_blocked,
-        info.state,
-        info.data_port_open,
-        fmt_mac(info.mac),
-        json_escape(&info.fw_version),
-        ssid_json,
-        bssid_json,
-        info.channel,
-        info.freq_mhz,
-        info.rssi_dbm,
-        sec_json,
-        info.link_mode,
-        info.channel_width_mhz,
-        info.link_speed_mbps,
-        info.retry_attempts,
-        err_json,
-        info.tx_packets,
-        info.rx_packets,
-        info.tx_errors,
-        info.rx_ccmp_errors,
-        info.rx_replays,
-        info.rx_duplicates,
-        info.rx_replays_ooo,
-        irq.mode.as_str(),
-        irq.vector,
-        rx_irqs,
-        irq.arms,
-        irq.wakes,
-        irq.races_caught,
-        scan_arr,
-        prof_arr,
-    )
+    out
 }
 
 /// Single idempotent, bounded, non-blocking shutdown path for AX200 DMA quiesce.

@@ -16,6 +16,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use core::task::Poll;
 use cranos_llm::Model;
+use cranos_runtime::nvgpu_host_hotpath::write_dense_llm_status_line_into;
 
 mod forward;
 pub use forward::Output;
@@ -122,10 +123,9 @@ pub fn status_line() -> String {
         return crate::nvgpu_qwen4::status_line();
     }
     if let Some(m) = unsafe { (*core::ptr::addr_of!(ACTIVE_LLM)).as_ref() } {
-        format!(
-            "active ({}L, {}MiB VRAM, upload={}ms)",
-            m.n_layers, m.vram_used_mib, m.upload_ms
-        )
+        let mut out = String::with_capacity(64);
+        write_dense_llm_status_line_into(&mut out, m.n_layers, m.vram_used_mib, m.upload_ms);
+        out
     } else {
         String::from("inactive")
     }

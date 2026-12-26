@@ -22,6 +22,10 @@ use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use cranos_llm::quant::{
     SimdCaps, dequantize_row, f32_slice_to_bf16_le, quantize_f32_row_to_raw_q8_0,
 };
+use cranos_runtime::nvgpu_host_hotpath::{
+    QmdProfKernel, Qwen4DrafterProf, Qwen4ProfSnapshot, Qwen4StatusSnapshot,
+    write_qmd_prof_json_into, write_qwen4_prof_line_into, write_qwen4_status_line_into,
+};
 use cranos_llm::{
     GgmlType, MoeDispatchScratch, ParallelRunner, Qwen4ExpModel, Qwen4ExpState,
     Qwen4GroupedMoeScratch, Qwen4Mat, Qwen4Mixer, Qwen4MoeScratch,
@@ -1529,44 +1533,52 @@ pub fn reset_prof() {
 pub fn qmd_prof_json() -> String {
     let enabled = CFG_QMD_PROF.load(Ordering::Relaxed);
     let Some(g) = (unsafe { (*core::ptr::addr_of!(ACTIVE_Q4)).as_ref() }) else {
-        return format!(
-            "{{\"ok\":true,\"enabled\":{},\"active\":false,\"batches\":0,\"tokens\":0,\"total_us\":0,\"kernels\":[]}}\n",
-            enabled
-        );
+        let mut out = String::with_capacity(96);
+        write_qmd_prof_json_into(&mut out, enabled, false, 0, 0, &[]);
+        return out;
     };
-    let mut rows = g.qmd_prof_stats.clone();
-    rows.sort_by(|a, b| b.2.cmp(&a.2));
-    let total_ns: u64 = rows.iter().map(|r| r.2).sum();
-    let mut out = format!(
-        "{{\"ok\":true,\"enabled\":{},\"active\":true,\"batches\":{},\"tokens\":{},\"total_us\":{},\"kernels\":[",
-        enabled,
-        g.qmd_prof_batches,
-        g.qmd_prof_tokens,
-        total_ns / 1000
-    );
-    for (i, (name, calls, ns)) in rows.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+    let n = g.qmd_prof_stats.len();
+    let mut out = String::with_capacity(128 + n * 96);
+    if n <= 64 {
+        let mut rows = [QmdProfKernel {
+            name: "",
+            calls: 0,
+            total_ns: 0,
+        }; 64];
+        for (dst, &(name, calls, total_ns)) in rows.iter_mut().zip(g.qmd_prof_stats.iter()) {
+            *dst = QmdProfKernel {
+                name,
+                calls,
+                total_ns,
+            };
         }
-        let c = (*calls).max(1);
-        let pct_x10 = if total_ns > 0 {
-            (*ns as u128 * 1000 / total_ns as u128) as u64
-        } else {
-            0
-        };
-        let avg_x10 = (*ns as u128 / (c as u128 * 100)) as u64;
-        out.push_str(&format!(
-            "{{\"name\":\"{}\",\"calls\":{},\"total_us\":{},\"avg_us\":{}.{},\"pct\":{}.{}}}",
-            name,
-            calls,
-            ns / 1000,
-            avg_x10 / 10,
-            avg_x10 % 10,
-            pct_x10 / 10,
-            pct_x10 % 10
-        ));
+        write_qmd_prof_json_into(
+            &mut out,
+            enabled,
+            true,
+            g.qmd_prof_batches,
+            g.qmd_prof_tokens,
+            &rows[..n],
+        );
+    } else {
+        let rows: Vec<QmdProfKernel<'_>> = g
+            .qmd_prof_stats
+            .iter()
+            .map(|&(name, calls, total_ns)| QmdProfKernel {
+                name,
+                calls,
+                total_ns,
+            })
+            .collect();
+        write_qmd_prof_json_into(
+            &mut out,
+            enabled,
+            true,
+            g.qmd_prof_batches,
+            g.qmd_prof_tokens,
+            &rows,
+        );
     }
-    out.push_str("]}\n");
     out
 }
 
@@ -1579,80 +1591,71 @@ pub fn prof_line() -> Option<String> {
     } else {
         0
     };
-    let df_str = if let Some(df) = g.dflash.as_ref() {
+    let drafter = if let Some(df) = g.dflash.as_ref() {
         let dc = df.draft_calls.max(1);
-        format!(
-            " df2[{} inj={}us dft={}us/c calls={}]",
-            if df.is_q4 { "Q4" } else { "Q8" },
-            df.inject_ns / (t * 1000),
-            df.draft_ns / (dc * 1000),
-            df.draft_calls
-        )
+        Qwen4DrafterProf::DFlash2 {
+            is_q4: df.is_q4,
+            inj_us: df.inject_ns / (t * 1000),
+            dft_us: df.draft_ns / (dc * 1000),
+            calls: df.draft_calls,
+        }
     } else if let Some(mtp) = g.mtp.as_ref()
         && (mtp.draft_calls > 0 || mtp.observe_ns > 0)
     {
         let dc = mtp.draft_calls.max(1);
-        format!(
-            " mtp[k={} obs={}us dft={}us/c calls={}]",
-            CFG_MTP_DRAFT_MAX.load(Ordering::Relaxed),
-            mtp.observe_ns / (t * 1000),
-            mtp.draft_ns / (dc * 1000),
-            mtp.draft_calls
-        )
+        Qwen4DrafterProf::Mtp {
+            k: CFG_MTP_DRAFT_MAX.load(Ordering::Relaxed),
+            obs_us: mtp.observe_ns / (t * 1000),
+            dft_us: mtp.draft_ns / (dc * 1000),
+            calls: mtp.draft_calls,
+        }
     } else {
-        String::new()
+        Qwen4DrafterProf::None
     };
-    Some(format!(
-        "dense={} cache={}/{} ({}.{}% hit, prom={}, inflight={}, allgpu={}% | {} slots {}MiB) us/tok[emb={} dma={} pre={} cpu={} wait={} tail={} cmt={}] b={} rb={} sparse={}{}",
-        if g.dense_q4 { "Q4_0" } else { "Q8_0" },
-        g.cache.stats.hits,
-        g.cache.stats.hits + g.cache.stats.misses,
-        hit_x10 / 10,
-        hit_x10 % 10,
-        g.cache.stats.promotions,
-        g.cache.stats.inflight_misses,
+    let snap = Qwen4ProfSnapshot {
+        dense_q4: g.dense_q4,
+        hits: g.cache.stats.hits,
+        misses: g.cache.stats.misses,
+        hit_x10,
+        promotions: g.cache.stats.promotions,
+        inflight_misses: g.cache.stats.inflight_misses,
         all_gpu_pct,
-        g.cache.stats.total_slots,
-        g.cache.stats.total_mib,
-        g.prof.emb_ns / (t * 1000),
-        g.prof.patch_dma_ns / (t * 1000),
-        g.prof.gpu_pre_ns / (t * 1000),
-        g.prof.overlap_cpu_ns / (t * 1000),
-        g.prof.overlap_wait_ns / (t * 1000),
-        g.prof.tail_ns / (t * 1000),
-        g.prof.commit_ns / (t * 1000),
-        g.prof.batches,
-        g.prof.rebuilds,
-        g.prof.sparse_tokens,
-        df_str,
-    ))
+        total_slots: g.cache.stats.total_slots,
+        total_mib: g.cache.stats.total_mib,
+        emb_us: g.prof.emb_ns / (t * 1000),
+        dma_us: g.prof.patch_dma_ns / (t * 1000),
+        pre_us: g.prof.gpu_pre_ns / (t * 1000),
+        cpu_us: g.prof.overlap_cpu_ns / (t * 1000),
+        wait_us: g.prof.overlap_wait_ns / (t * 1000),
+        tail_us: g.prof.tail_ns / (t * 1000),
+        commit_us: g.prof.commit_ns / (t * 1000),
+        batches: g.prof.batches,
+        rebuilds: g.prof.rebuilds,
+        sparse_tokens: g.prof.sparse_tokens,
+        drafter,
+    };
+    let mut out = String::with_capacity(280);
+    write_qwen4_prof_line_into(&mut out, &snap);
+    Some(out)
 }
 
 pub fn status_line() -> String {
     if let Some(m) = unsafe { (*core::ptr::addr_of!(ACTIVE_Q4)).as_ref() } {
         let hit_x10 = (m.cache.stats.hit_rate_pct() * 10.0) as u32;
-        let df_tag = if let Some(df) = m.dflash.as_ref() {
-            format!(
-                ", dflash2={}/{}MiB",
-                if df.is_q4 { "Q4_0" } else { "Q8_0" },
-                df.vram_mib
-            )
-        } else {
-            String::new()
+        let snap = Qwen4StatusSnapshot {
+            n_layers: m.n_layers,
+            dense_q4: m.dense_q4,
+            total_slots: m.cache.stats.total_slots,
+            total_mib: m.cache.stats.total_mib,
+            hit_x10,
+            dflash2: m.dflash.as_ref().map(|df| (df.is_q4, df.vram_mib)),
+            max_seq_len: m.max_seq_len,
+            vram_used_mib: m.vram_used_mib,
+            upload_ms: m.upload_ms,
         };
-        format!(
-            "active hybrid qwen4exp ({}L, dense={}, {} cached exp slots [{}MiB, {}.{}% hit]{}, ctx={}, {}MiB VRAM, upload={}ms)",
-            m.n_layers,
-            if m.dense_q4 { "Q4_0" } else { "Q8_0" },
-            m.cache.stats.total_slots,
-            m.cache.stats.total_mib,
-            hit_x10 / 10,
-            hit_x10 % 10,
-            df_tag,
-            m.max_seq_len,
-            m.vram_used_mib,
-            m.upload_ms
-        )
+        let mut out = String::with_capacity(144);
+        write_qwen4_status_line_into(&mut out, &snap);
+        out
     } else {
         String::from("inactive")
     }

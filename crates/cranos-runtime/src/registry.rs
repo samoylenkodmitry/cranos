@@ -172,7 +172,13 @@ impl FreeBins {
             }
             let start = self.bins[idx].start;
             let bsize = self.bins[idx].size;
-            read_into_raw(file, self.total_size, start, bsize as usize, &mut self.bin_buf)?;
+            read_into_raw(
+                file,
+                self.total_size,
+                start,
+                bsize as usize,
+                &mut self.bin_buf,
+            )?;
             let (placed, new_max) = Self::try_alloc_in_bin(
                 file,
                 start,
@@ -182,7 +188,9 @@ impl FreeBins {
                 bytes,
             )?;
             self.bins[idx].max_free = new_max;
-            while self.first_free_bin < self.bins.len() && self.bins[self.first_free_bin].max_free < 8 {
+            while self.first_free_bin < self.bins.len()
+                && self.bins[self.first_free_bin].max_free < 8
+            {
                 self.first_free_bin += 1;
             }
             if let Some(place) = placed {
@@ -197,7 +205,13 @@ impl FreeBins {
             if &head[..4] != b"hbin" || bsize < 4096 || !bsize.is_multiple_of(4096) {
                 return Err(DAMAGED);
             }
-            read_into_raw(file, self.total_size, bin_start, bsize as usize, &mut self.bin_buf)?;
+            read_into_raw(
+                file,
+                self.total_size,
+                bin_start,
+                bsize as usize,
+                &mut self.bin_buf,
+            )?;
             let (placed, new_max) = Self::try_alloc_in_bin(
                 file,
                 bin_start,
@@ -206,9 +220,15 @@ impl FreeBins {
                 &mut self.write_buf,
                 bytes,
             )?;
-            self.bins.push(BinFree { start: bin_start, size: bsize, max_free: new_max });
+            self.bins.push(BinFree {
+                start: bin_start,
+                size: bsize,
+                max_free: new_max,
+            });
             self.bins_end = bin_start + bsize;
-            while self.first_free_bin < self.bins.len() && self.bins[self.first_free_bin].max_free < 8 {
+            while self.first_free_bin < self.bins.len()
+                && self.bins[self.first_free_bin].max_free < 8
+            {
                 self.first_free_bin += 1;
             }
             if let Some(place) = placed {
@@ -266,20 +286,66 @@ pub struct Registry<F> {
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    bytes.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+    bytes
+        .get(at..at + 2)
+        .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    bytes
+        .get(at..at + 4)
+        .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn name_into(bytes: &[u8], plain: bool, out: &mut String) {
+    out.clear();
+    if plain {
+        if let Ok(ascii) = core::str::from_utf8(bytes)
+            && ascii.is_ascii()
+        {
+            out.push_str(ascii);
+        } else {
+            out.reserve(bytes.len());
+            for &b in bytes {
+                out.push(char::from(b));
+            }
+        }
+        return;
+    }
+    out.reserve(bytes.len() / 2);
+    for c in char::decode_utf16(
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b)),
+    ) {
+        out.push(c.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
 }
 
 fn name_of(bytes: &[u8], plain: bool) -> String {
-    if plain {
-        return bytes.iter().map(|&b| char::from(b)).collect();
+    let mut out = String::new();
+    name_into(bytes, plain, &mut out);
+    out
+}
+
+fn regf_name_hash_str(name: &str) -> u32 {
+    let mut hash = 0u32;
+    if name.is_ascii() {
+        for &b in name.as_bytes() {
+            let u = u32::from(b.to_ascii_uppercase());
+            hash = hash.wrapping_mul(37).wrapping_add(u);
+        }
+        return hash;
     }
-    char::decode_utf16(bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)))
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+    let mut enc = [0u16; 2];
+    for ch in name.chars().flat_map(char::to_uppercase) {
+        for &mut u in ch.encode_utf16(&mut enc) {
+            hash = hash.wrapping_mul(37).wrapping_add(u32::from(u));
+        }
+    }
+    hash
 }
 
 fn regf_name_eq(raw: &[u8], plain: bool, target: &str) -> bool {
@@ -309,10 +375,15 @@ fn regf_name_eq(raw: &[u8], plain: bool, target: &str) -> bool {
             return true;
         }
     }
-    char::decode_utf16(raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)))
-        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .flat_map(char::to_uppercase)
-        .eq(target.chars().flat_map(char::to_uppercase))
+    char::decode_utf16(
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b)),
+    )
+    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .flat_map(char::to_uppercase)
+    .eq(target.chars().flat_map(char::to_uppercase))
 }
 
 fn push_upper_utf16_and_hash_raw(raw: &[u8], plain: bool, out: &mut Vec<u16>) -> (u32, u32, u32) {
@@ -339,9 +410,14 @@ fn push_upper_utf16_and_hash_raw(raw: &[u8], plain: bool, out: &mut Vec<u16>) ->
         }
     } else {
         let mut enc = [0u16; 2];
-        for ch in char::decode_utf16(raw.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)))
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .flat_map(char::to_uppercase)
+        for ch in char::decode_utf16(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| u16::from_le_bytes(*b)),
+        )
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .flat_map(char::to_uppercase)
         {
             for &mut u in ch.encode_utf16(&mut enc) {
                 out.push(u);
@@ -402,7 +478,11 @@ impl<F: File> Registry<F> {
     pub fn open(mut file: F) -> Result<Self, &'static str> {
         let mut head = [0; 512];
         file.read(0, &mut head)?;
-        let sum = head[..508].as_chunks::<4>().0.iter().fold(0, |sum, word| sum ^ u32::from_le_bytes(*word));
+        let sum = head[..508]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0, |sum, word| sum ^ u32::from_le_bytes(*word));
         let sum = match sum {
             0 => 1,
             NONE => NONE - 1,
@@ -465,9 +545,12 @@ impl<F: File> Registry<F> {
     }
 
     fn list_step(list: &[u8]) -> Result<(usize, usize), &'static str> {
-        let step = match list.get(..2) {
-            Some(b"lf" | b"lh") => 8,
-            Some(b"li" | b"ri") => 4,
+        if list.len() < 4 {
+            return Err(DAMAGED);
+        }
+        let step = match &list[..2] {
+            b"lf" | b"lh" => 8,
+            b"li" | b"ri" => 4,
             _ => return Err(DAMAGED),
         };
         let count = usize::from(u16_at(list, 2));
@@ -483,9 +566,14 @@ impl<F: File> Registry<F> {
         list: &[u8],
         key_buf: &mut Vec<u8>,
         name: &str,
+        target_hash: u32,
     ) -> Result<Option<u32>, &'static str> {
         let (step, count) = Self::list_step(list)?;
+        let is_lh = list.get(..2) == Some(b"lh") && name.is_ascii();
         for i in 0..count {
+            if is_lh && u32_at(list, 4 + i * step + 4) != target_hash {
+                continue;
+            }
             let at = u32_at(list, 4 + i * step);
             Self::key_into(file, total_size, at, key_buf)?;
             let nlen = usize::from(u16_at(key_buf, 72));
@@ -502,6 +590,7 @@ impl<F: File> Registry<F> {
         if u32_at(&self.key_buf, 20) == 0 {
             return Ok(None);
         }
+        let target_hash = regf_name_hash_str(name);
         let list_at = u32_at(&self.key_buf, 28);
         Self::cell_into(&mut self.file, self.size, list_at, &mut self.list_buf)?;
         if self.list_buf.get(..2) != Some(b"ri") {
@@ -511,6 +600,7 @@ impl<F: File> Registry<F> {
                 &self.list_buf,
                 &mut self.key_buf,
                 name,
+                target_hash,
             );
         }
         let (_, ri_count) = Self::list_step(&self.list_buf)?;
@@ -527,6 +617,7 @@ impl<F: File> Registry<F> {
                 &self.list_buf,
                 &mut self.key_buf,
                 name,
+                target_hash,
             )? {
                 return Ok(Some(found));
             }
@@ -575,7 +666,12 @@ impl<F: File> Registry<F> {
             let plain = u16_at(key_buf, 2) & PLAIN_KEY != 0;
             let (start, len, hash) =
                 push_upper_utf16_and_hash_raw(&key_buf[76..76 + nlen], plain, utf16_buf);
-            sort_entries.push(SortKey { at, hash, start, len });
+            sort_entries.push(SortKey {
+                at,
+                hash,
+                start,
+                len,
+            });
         }
         Ok(())
     }
@@ -633,7 +729,12 @@ impl<F: File> Registry<F> {
         write_key_record(&mut self.value_buf, name, parent, security, &above_time);
         let new = self.free.add(&mut self.file, &self.value_buf)?;
         let (start, len, hash) = push_upper_utf16_and_hash_str(name, &mut self.utf16_buf);
-        self.sort_entries.push(SortKey { at: new, hash, start, len });
+        self.sort_entries.push(SortKey {
+            at: new,
+            hash,
+            start,
+            len,
+        });
         let utf16 = &self.utf16_buf;
         self.sort_entries.sort_by(|one, two| {
             utf16[one.start as usize..(one.start + one.len) as usize]
@@ -704,8 +805,11 @@ impl<F: File> Registry<F> {
                 self.val_offsets.push(at);
             }
             Self::cell_into(&mut self.file, self.size, at, &mut self.value_buf)?;
+            if self.value_buf.len() < 20 || &self.value_buf[..2] != b"vk" {
+                return Err(DAMAGED);
+            }
             let end = 20 + usize::from(u16_at(&self.value_buf, 2));
-            if self.value_buf.len() < end || &self.value_buf[..2] != b"vk" {
+            if self.value_buf.len() < end {
                 return Err(DAMAGED);
             }
             let plain = u16_at(&self.value_buf, 16) & PLAIN_VALUE != 0;
@@ -756,28 +860,47 @@ impl<F: File> Registry<F> {
         Ok(Some((kind, out)))
     }
 
-    pub fn names(&mut self, key: u32) -> Result<Vec<String>, &'static str> {
+    /// Writes all value names of `key` into `out`, reusing existing element `String` buffers
+    /// for zero-allocation steady-state calls.
+    pub fn names_into(&mut self, key: u32, out: &mut Vec<String>) -> Result<(), &'static str> {
         Self::key_into(&mut self.file, self.size, key, &mut self.key_buf)?;
         let count = u32_at(&self.key_buf, 36) as usize;
         if count == 0 {
-            return Ok(Vec::new());
+            out.clear();
+            return Ok(());
         }
         let val_list_at = u32_at(&self.key_buf, 40);
         Self::cell_into(&mut self.file, self.size, val_list_at, &mut self.list_buf)?;
         if self.list_buf.len() < count * 4 {
             return Err(DAMAGED);
         }
-        let mut out = Vec::with_capacity(count);
+        if out.capacity() < count {
+            out.reserve(count - out.len());
+        }
         for i in 0..count {
             let at = u32_at(&self.list_buf, i * 4);
             Self::cell_into(&mut self.file, self.size, at, &mut self.value_buf)?;
+            if self.value_buf.len() < 20 || &self.value_buf[..2] != b"vk" {
+                return Err(DAMAGED);
+            }
             let end = 20 + usize::from(u16_at(&self.value_buf, 2));
-            if self.value_buf.len() < end || &self.value_buf[..2] != b"vk" {
+            if self.value_buf.len() < end {
                 return Err(DAMAGED);
             }
             let plain = u16_at(&self.value_buf, 16) & PLAIN_VALUE != 0;
-            out.push(name_of(&self.value_buf[20..end], plain));
+            if i < out.len() {
+                name_into(&self.value_buf[20..end], plain, &mut out[i]);
+            } else {
+                out.push(name_of(&self.value_buf[20..end], plain));
+            }
         }
+        out.truncate(count);
+        Ok(())
+    }
+
+    pub fn names(&mut self, key: u32) -> Result<Vec<String>, &'static str> {
+        let mut out = Vec::new();
+        self.names_into(key, &mut out)?;
         Ok(out)
     }
 
@@ -821,9 +944,14 @@ impl<F: File> Registry<F> {
 
         let names = old_names.max(name.len() as u32 * 2);
         let longest = old_longest.max(bytes_len as u32);
-        for (field, val) in [(36, val_count + 1), (40, list), (60, names), (64, longest)] {
-            self.write(key + 4 + field, &val.to_le_bytes())?;
-        }
+        let mut count_list = [0u8; 8];
+        count_list[..4].copy_from_slice(&(val_count + 1).to_le_bytes());
+        count_list[4..8].copy_from_slice(&list.to_le_bytes());
+        self.write(key + 4 + 36, &count_list)?;
+        let mut max_sizes = [0u8; 8];
+        max_sizes[..4].copy_from_slice(&names.to_le_bytes());
+        max_sizes[4..8].copy_from_slice(&longest.to_le_bytes());
+        self.write(key + 4 + 60, &max_sizes)?;
         Ok(())
     }
 }
@@ -843,7 +971,9 @@ pub(crate) mod tests {
 
         fn write(&mut self, at: u64, from: &[u8]) -> Result<(), &'static str> {
             let at = at as usize;
-            self.get_mut(at..at + from.len()).ok_or("outside")?.copy_from_slice(from);
+            self.get_mut(at..at + from.len())
+                .ok_or("outside")?
+                .copy_from_slice(from);
             Ok(())
         }
     }
@@ -869,12 +999,20 @@ pub(crate) mod tests {
         registry.free.add(&mut registry.file, bytes)
     }
 
-    fn children_test<F: File>(registry: &mut Registry<F>, key: &[u8]) -> Result<Vec<u32>, &'static str> {
+    fn children_test<F: File>(
+        registry: &mut Registry<F>,
+        key: &[u8],
+    ) -> Result<Vec<u32>, &'static str> {
         if u32_at(key, 20) == 0 {
             return Ok(Vec::new());
         }
         let mut list = Vec::new();
-        Registry::cell_into(&mut registry.file, registry.size, u32_at(key, 28), &mut list)?;
+        Registry::cell_into(
+            &mut registry.file,
+            registry.size,
+            u32_at(key, 28),
+            &mut list,
+        )?;
         let (step, count) = Registry::<F>::list_step(&list)?;
         let entries: Vec<u32> = (0..count).map(|i| u32_at(&list, 4 + i * step)).collect();
         if &list[..2] != b"ri" {
@@ -897,7 +1035,16 @@ pub(crate) mod tests {
         let size = bins * 4096;
         let mut file = vec![0; 4096 + size as usize];
         file[..4].copy_from_slice(b"regf");
-        for (at, value) in [(4, 7u32), (8, 7), (20, 1), (24, 5), (32, 1), (36, 32), (40, size), (44, 1)] {
+        for (at, value) in [
+            (4, 7u32),
+            (8, 7),
+            (20, 1),
+            (24, 5),
+            (32, 1),
+            (36, 32),
+            (40, size),
+            (44, 1),
+        ] {
             file[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         for bin in (0..size).step_by(4096) {
@@ -907,7 +1054,9 @@ pub(crate) mod tests {
             file[at + 8..at + 12].copy_from_slice(&4096u32.to_le_bytes());
             file[at + 32..at + 36].copy_from_slice(&(4096u32 - 32).to_le_bytes());
         }
-        let sum = file[..508].chunks_exact(4).fold(0, |sum, word| sum ^ u32_at(word, 0));
+        let sum = file[..508]
+            .chunks_exact(4)
+            .fold(0, |sum, word| sum ^ u32_at(word, 0));
         file[508..512].copy_from_slice(&sum.to_le_bytes());
         let mut registry = Registry::open(&mut file).unwrap();
         let root = add_test(&mut registry, &key_record("ROOT", 0, 0, &[9; 8])).unwrap();
@@ -916,7 +1065,9 @@ pub(crate) mod tests {
         rights[..2].copy_from_slice(b"sk");
         rights[12] = 1;
         let rights = add_test(&mut registry, &rights).unwrap();
-        registry.write(root + 4 + 44, &rights.to_le_bytes()).unwrap();
+        registry
+            .write(root + 4 + 44, &rights.to_le_bytes())
+            .unwrap();
         file
     }
 
@@ -937,28 +1088,68 @@ pub(crate) mod tests {
     fn a_container_gets_its_settings() {
         let mut file = empty();
         let mut registry = Registry::open(&mut file).unwrap();
-        let key = registry.find_or_create(r"Microsoft\Windows NT\CurrentVersion\Winlogon").unwrap();
-        registry.set(key, "Shell", &Value::Text("explorer.exe")).unwrap();
-        registry.set(key, "Userinit", &Value::Text(r"C:\Windows\system32\userinit.exe,")).unwrap();
-        registry.set(key, "shell", &Value::Text(r"Q:\cranos-win-agent.exe")).unwrap();
-        let update = registry.find_or_create(r"Policies\Microsoft\Windows\WindowsUpdate\AU").unwrap();
-        registry.set(update, "NoAutoUpdate", &Value::Number(1)).unwrap();
-        registry.set(update, r"\DosDevices\Q:", &Value::Bytes(b"DMIO:ID:0123456789abcdef")).unwrap();
+        let key = registry
+            .find_or_create(r"Microsoft\Windows NT\CurrentVersion\Winlogon")
+            .unwrap();
+        registry
+            .set(key, "Shell", &Value::Text("explorer.exe"))
+            .unwrap();
+        registry
+            .set(
+                key,
+                "Userinit",
+                &Value::Text(r"C:\Windows\system32\userinit.exe,"),
+            )
+            .unwrap();
+        registry
+            .set(key, "shell", &Value::Text(r"Q:\cranos-win-agent.exe"))
+            .unwrap();
+        let update = registry
+            .find_or_create(r"Policies\Microsoft\Windows\WindowsUpdate\AU")
+            .unwrap();
+        registry
+            .set(update, "NoAutoUpdate", &Value::Number(1))
+            .unwrap();
+        registry
+            .set(
+                update,
+                r"\DosDevices\Q:",
+                &Value::Bytes(b"DMIO:ID:0123456789abcdef"),
+            )
+            .unwrap();
 
         let mut registry = Registry::open(&mut file).unwrap();
-        assert_eq!(registry.find(r"microsoft\WINDOWS nt\currentversion\winlogon"), Ok(Some(key)));
+        assert_eq!(
+            registry.find(r"microsoft\WINDOWS nt\currentversion\winlogon"),
+            Ok(Some(key))
+        );
         assert_eq!(registry.find(r"Microsoft\Windows"), Ok(None));
         assert_eq!(registry.names(key).unwrap(), ["Shell", "Userinit"]);
         let (kind, shell) = registry.get(key, "Shell").unwrap().unwrap();
-        assert_eq!((kind, name_of(&shell, false).as_str()), (1, "Q:\\cranos-win-agent.exe\0"));
-        assert_eq!(registry.get(update, "noautoupdate"), Ok(Some((4, vec![1, 0, 0, 0]))));
-        assert_eq!(registry.get(update, r"\dosdevices\q:").unwrap().unwrap().1, b"DMIO:ID:0123456789abcdef");
+        assert_eq!(
+            (kind, name_of(&shell, false).as_str()),
+            (1, "Q:\\cranos-win-agent.exe\0")
+        );
+        assert_eq!(
+            registry.get(update, "noautoupdate"),
+            Ok(Some((4, vec![1, 0, 0, 0])))
+        );
+        assert_eq!(
+            registry.get(update, r"\dosdevices\q:").unwrap().unwrap().1,
+            b"DMIO:ID:0123456789abcdef"
+        );
         assert_eq!(registry.get(update, "other"), Ok(None));
         // The root and the 9 new keys share one record of rights.
         let mut root = Vec::new();
         Registry::key_into(&mut registry.file, registry.size, 32, &mut root).unwrap();
         let mut rights = Vec::new();
-        Registry::cell_into(&mut registry.file, registry.size, u32_at(&root, 44), &mut rights).unwrap();
+        Registry::cell_into(
+            &mut registry.file,
+            registry.size,
+            u32_at(&root, 44),
+            &mut rights,
+        )
+        .unwrap();
         assert_eq!(u32_at(&rights, 12), 10);
         check(&file);
     }
@@ -979,7 +1170,10 @@ pub(crate) mod tests {
             list.extend(entries.iter().flat_map(|at| at.to_le_bytes()));
             list
         };
-        let parts = [add_test(&mut registry, &part(&all[..1])).unwrap(), add_test(&mut registry, &part(&all[1..])).unwrap()];
+        let parts = [
+            add_test(&mut registry, &part(&all[..1])).unwrap(),
+            add_test(&mut registry, &part(&all[1..])).unwrap(),
+        ];
         let mut index = part(&parts);
         index[..2].copy_from_slice(b"ri");
         let index = add_test(&mut registry, &index).unwrap();
@@ -991,7 +1185,10 @@ pub(crate) mod tests {
         for at in children_test(&mut registry, &root).unwrap() {
             Registry::key_into(&mut registry.file, registry.size, at, &mut child_key).unwrap();
             let plain = u16_at(&child_key, 2) & PLAIN_KEY != 0;
-            names.push(name_of(&child_key[76..76 + usize::from(u16_at(&child_key, 72))], plain));
+            names.push(name_of(
+                &child_key[76..76 + usize::from(u16_at(&child_key, 72))],
+                plain,
+            ));
         }
         assert_eq!(names, ["apple", "banana", "cherry", "Mango", "Zebra"]);
         check(&file);
@@ -1019,8 +1216,12 @@ pub(crate) mod tests {
         let mut index = list_head(b"ri", 2);
         index.extend(lists.iter().flat_map(|at| at.to_le_bytes()));
         let index = add_test(&mut registry, &index).unwrap();
-        registry.write(services + 4 + 20, &1000u32.to_le_bytes()).unwrap();
-        registry.write(services + 4 + 28, &index.to_le_bytes()).unwrap();
+        registry
+            .write(services + 4 + 20, &1000u32.to_le_bytes())
+            .unwrap();
+        registry
+            .write(services + 4 + 28, &index.to_le_bytes())
+            .unwrap();
 
         let new = registry.find_or_create(r"Services\Service5005").unwrap();
         assert_eq!(registry.find(r"Services\service5005"), Ok(Some(new)));
@@ -1033,7 +1234,10 @@ pub(crate) mod tests {
         for at in children_test(&mut registry, &key).unwrap() {
             Registry::key_into(&mut registry.file, registry.size, at, &mut child_key).unwrap();
             let plain = u16_at(&child_key, 2) & PLAIN_KEY != 0;
-            names.push(name_of(&child_key[76..76 + usize::from(u16_at(&child_key, 72))], plain));
+            names.push(name_of(
+                &child_key[76..76 + usize::from(u16_at(&child_key, 72))],
+                plain,
+            ));
         }
         assert!(names.len() == 1001 && names.is_sorted());
         check(&file);
@@ -1044,9 +1248,14 @@ pub(crate) mod tests {
         let mut file = empty();
         file[4] = 8;
         assert!(Registry::open(&mut file).is_err());
-        let sum = file[..508].chunks_exact(4).fold(0, |sum, word| sum ^ u32_at(word, 0));
+        let sum = file[..508]
+            .chunks_exact(4)
+            .fold(0, |sum, word| sum ^ u32_at(word, 0));
         file[508..512].copy_from_slice(&sum.to_le_bytes());
-        assert_eq!(Registry::open(&mut file).err(), Some("Windows did not write all its settings"));
+        assert_eq!(
+            Registry::open(&mut file).err(),
+            Some("Windows did not write all its settings")
+        );
         let mut file = empty();
         let mut registry = Registry::open(&mut file).unwrap();
         let long = "x".repeat(5000);

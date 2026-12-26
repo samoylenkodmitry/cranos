@@ -212,7 +212,9 @@ impl AutonomyPolicy {
                 if !self.allow_llm_driver_install {
                     Err("autonomy policy requires user authorization for LLM driver installation")
                 } else if is_pci_driver && !self.allow_llm_pci_driver_install {
-                    Err("autonomy policy forbids LLM PCI driver installation without explicit PCI grant")
+                    Err(
+                        "autonomy policy forbids LLM PCI driver installation without explicit PCI grant",
+                    )
                 } else {
                     Ok(())
                 }
@@ -290,6 +292,18 @@ impl AutonomyPolicy {
             allow_llm_rollback: (bits & (1 << 6)) != 0,
             revision,
         })
+    }
+
+    /// Appends compact JSON representation of this policy directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        crate::tool_json_hotpath::write_autonomy_policy_json_into(out, *self);
+    }
+
+    /// Formats this policy as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -436,7 +450,8 @@ impl SourceSnapshotStore {
         parent_id: Option<u64>,
         patches: &[(String, Option<Vec<u8>>)],
     ) -> Result<SourceSnapshot, String> {
-        let idx = self.create_snapshot_inner(parent_id, patches)?;
+        let iter = patches.iter().map(|(p, b)| (p.as_str(), b.as_deref()));
+        let idx = self.create_snapshot_iter(parent_id, iter)?;
         Ok(self.snapshots[idx].clone())
     }
 
@@ -446,20 +461,35 @@ impl SourceSnapshotStore {
         parent_id: Option<u64>,
         patches: &[(String, Option<Vec<u8>>)],
     ) -> Result<(u64, [u8; 32]), String> {
-        let idx = self.create_snapshot_inner(parent_id, patches)?;
+        let iter = patches.iter().map(|(p, b)| (p.as_str(), b.as_deref()));
+        let idx = self.create_snapshot_iter(parent_id, iter)?;
         let snap = &self.snapshots[idx];
         Ok((snap.id, snap.sha256))
     }
 
-    fn create_snapshot_inner(
+    /// Creates a new immutable snapshot from borrowed `(&str, Option<&[u8]>)` slices, avoiding
+    /// temporary caller `String`/`Vec` allocations for patch entries.
+    pub fn create_snapshot_borrowed_id(
         &mut self,
         parent_id: Option<u64>,
-        patches: &[(String, Option<Vec<u8>>)],
-    ) -> Result<usize, String> {
-        if patches.is_empty() {
-            return Err(String::from("source.patch requires at least one file entry"));
-        }
-        for (path, content) in patches {
+        patches: &[(&str, Option<&[u8]>)],
+    ) -> Result<(u64, [u8; 32]), String> {
+        let idx = self.create_snapshot_iter(parent_id, patches.iter().copied())?;
+        let snap = &self.snapshots[idx];
+        Ok((snap.id, snap.sha256))
+    }
+
+    fn create_snapshot_iter<'a, I>(
+        &mut self,
+        parent_id: Option<u64>,
+        patches: I,
+    ) -> Result<usize, String>
+    where
+        I: Iterator<Item = (&'a str, Option<&'a [u8]>)> + Clone,
+    {
+        let mut patch_count = 0usize;
+        for (path, content) in patches.clone() {
+            patch_count += 1;
             validate_snapshot_path(path).map_err(|e| format!("{path}: {e}"))?;
             if let Some(bytes) = content
                 && bytes.len() > MAX_SNAPSHOT_FILE_BYTES
@@ -470,6 +500,11 @@ impl SourceSnapshotStore {
                     MAX_SNAPSHOT_FILE_BYTES
                 ));
             }
+        }
+        if patch_count == 0 {
+            return Err(String::from(
+                "source.patch requires at least one file entry",
+            ));
         }
         let mut files = match parent_id {
             Some(pid) => self
@@ -486,7 +521,7 @@ impl SourceSnapshotStore {
                         existing.clear();
                         existing.extend_from_slice(bytes);
                     } else {
-                        files.insert(path.clone(), bytes.clone());
+                        files.insert(String::from(path), bytes.to_vec());
                     }
                 }
                 None => {
@@ -538,6 +573,37 @@ impl SourceSnapshotStore {
         Ok(self.snapshots.len() - 1)
     }
 
+    /// Appends deterministic JSON summary of stored snapshots into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"count\":");
+        crate::notices::push_u64_dec(out, self.snapshots.len() as u64);
+        out.push_str(",\"capacity\":");
+        crate::notices::push_u64_dec(out, MAX_SOURCE_SNAPSHOTS as u64);
+        out.push_str(",\"next_id\":");
+        crate::notices::push_u64_dec(out, self.next_id);
+        out.push_str(",\"latest\":");
+        match self.latest() {
+            None => out.push_str("null"),
+            Some(snap) => {
+                out.push_str("{\"id\":");
+                crate::notices::push_u64_dec(out, snap.id);
+                out.push_str(",\"file_count\":");
+                crate::notices::push_u64_dec(out, snap.files.len() as u64);
+                out.push_str(",\"sha256\":\"");
+                crate::tool_json_hotpath::write_hex32_lower_into(out, &snap.sha256);
+                out.push_str("\"}");
+            }
+        }
+        out.push('}');
+    }
+
+    /// Formats deterministic JSON summary of stored snapshots.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        self.write_status_json_into(&mut out);
+        out
+    }
+
     /// Searches UTF-8 files in the latest snapshot (or specified `snapshot_id`) case-insensitively.
     pub fn search(
         &self,
@@ -582,7 +648,8 @@ impl SourceSnapshotStore {
         slots: &mut Vec<SourceSearchHit>,
     ) -> usize {
         let needle = query.trim();
-        if needle.is_empty() || max_hits == 0 {
+        let needle_bytes = needle.as_bytes();
+        if needle_bytes.is_empty() || max_hits == 0 || needle_bytes.contains(&b'\n') {
             return 0;
         }
         let snap = match snapshot_id {
@@ -592,37 +659,88 @@ impl SourceSnapshotStore {
         let Some(snap) = snap else {
             return 0;
         };
-        let matcher = AsciiCaseMatcher::new(needle.as_bytes());
+        let matcher = AsciiCaseMatcher::new(needle_bytes);
+        let use_whole_file = !needle_bytes.contains(&b'\r');
         let mut hit_count = 0usize;
         for (path, bytes) in &snap.files {
             let Ok(text) = core::str::from_utf8(bytes) else {
                 continue;
             };
-            for (idx, line) in text.lines().enumerate() {
-                if matcher.contains(line.as_bytes()) {
-                    if hit_count < slots.len() {
-                        let slot = &mut slots[hit_count];
-                        slot.snapshot_id = snap.id;
-                        slot.path.clear();
-                        slot.path.push_str(path);
-                        slot.line = idx + 1;
-                        sanitize_bounded_utf8_into(line.trim(), 160, &mut slot.excerpt);
+            if use_whole_file {
+                let raw = text.as_bytes();
+                let mut pos = 0usize;
+                let mut line_num = 1usize;
+                let mut counted_pos = 0usize;
+                while let Some(m) = matcher.find_pos(raw, pos) {
+                    let line_start = raw[..m]
+                        .iter()
+                        .rposition(|&b| b == b'\n')
+                        .map_or(0, |nl| nl + 1);
+                    let raw_line_end = raw[m..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(raw.len(), |off| m + off);
+                    let line_end = if raw_line_end > line_start && raw[raw_line_end - 1] == b'\r' {
+                        raw_line_end - 1
                     } else {
-                        slots.push(SourceSearchHit {
-                            snapshot_id: snap.id,
-                            path: path.clone(),
-                            line: idx + 1,
-                            excerpt: sanitize_bounded_utf8(line.trim(), 160),
-                        });
+                        raw_line_end
+                    };
+                    if line_start > counted_pos {
+                        line_num += raw[counted_pos..line_start]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count();
+                        counted_pos = line_start;
                     }
+                    let line = &text[line_start..line_end];
+                    push_search_hit_slot(slots, hit_count, snap.id, path, line_num, line.trim());
                     hit_count += 1;
                     if hit_count >= max_hits {
                         return hit_count;
+                    }
+                    if raw_line_end >= raw.len() {
+                        break;
+                    }
+                    pos = raw_line_end + 1;
+                }
+            } else {
+                for (idx, line) in text.lines().enumerate() {
+                    if matcher.contains(line.as_bytes()) {
+                        push_search_hit_slot(slots, hit_count, snap.id, path, idx + 1, line.trim());
+                        hit_count += 1;
+                        if hit_count >= max_hits {
+                            return hit_count;
+                        }
                     }
                 }
             }
         }
         hit_count
+    }
+}
+
+fn push_search_hit_slot(
+    slots: &mut Vec<SourceSearchHit>,
+    hit_count: usize,
+    snapshot_id: u64,
+    path: &str,
+    line: usize,
+    trimmed_line: &str,
+) {
+    if hit_count < slots.len() {
+        let slot = &mut slots[hit_count];
+        slot.snapshot_id = snapshot_id;
+        slot.path.clear();
+        slot.path.push_str(path);
+        slot.line = line;
+        sanitize_bounded_utf8_into(trimmed_line, 160, &mut slot.excerpt);
+    } else {
+        slots.push(SourceSearchHit {
+            snapshot_id,
+            path: String::from(path),
+            line,
+            excerpt: sanitize_bounded_utf8(trimmed_line, 160),
+        });
     }
 }
 
@@ -670,27 +788,37 @@ impl<'a> AsciiCaseMatcher<'a> {
     }
 
     fn contains(&self, haystack: &[u8]) -> bool {
+        self.find_pos(haystack, 0).is_some()
+    }
+
+    fn find_pos(&self, haystack: &[u8], start: usize) -> Option<usize> {
         if self.first_only {
             let lo = self.last_lo;
             let up = self.last_up;
-            return haystack.iter().any(|&b| b == lo || b == up);
+            return haystack
+                .get(start..)?
+                .iter()
+                .position(|&b| b == lo || b == up)
+                .map(|off| start + off);
         }
         let m = self.prefix.len() + 1;
-        if m > haystack.len() {
-            return false;
+        if start.checked_add(m).is_none_or(|end| end > haystack.len()) {
+            return None;
         }
         let last_idx = self.prefix.len();
         let lo = self.last_lo;
         let up = self.last_up;
-        let mut i = 0usize;
+        let mut i = start;
         while i + m <= haystack.len() {
             let tail = haystack[i + last_idx];
-            if (tail == lo || tail == up) && haystack[i..i + last_idx].eq_ignore_ascii_case(self.prefix) {
-                return true;
+            if (tail == lo || tail == up)
+                && haystack[i..i + last_idx].eq_ignore_ascii_case(self.prefix)
+            {
+                return Some(i);
             }
             i += self.skip[tail as usize] as usize;
         }
-        false
+        None
     }
 }
 
@@ -729,6 +857,10 @@ pub struct NewReceipt<'a> {
 
 fn sanitize_bounded_utf8_into(raw: &str, max_bytes: usize, out: &mut String) {
     out.clear();
+    if raw.len() <= max_bytes && raw.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+        out.push_str(raw);
+        return;
+    }
     out.reserve(raw.len().min(max_bytes));
     for ch in raw.chars() {
         let mapped = match ch {
@@ -890,7 +1022,11 @@ impl DevLedger {
             reused.caller = input.caller;
             reused.ok = input.ok;
             reused.policy_denied = input.policy_denied;
-            sanitize_bounded_utf8_into(input.subject, MAX_RECEIPT_SUBJECT_BYTES, &mut reused.subject);
+            sanitize_bounded_utf8_into(
+                input.subject,
+                MAX_RECEIPT_SUBJECT_BYTES,
+                &mut reused.subject,
+            );
             reused.input_sha256 = input.input_sha256;
             reused.artifact_sha256 = input.artifact_sha256;
             reused.parent_receipt_id = input.parent_receipt_id;
@@ -982,10 +1118,9 @@ impl DevLedger {
                 return Err(format!("dev receipt id={} entry_hash mismatch", r.id));
             }
             expected_prev = r.entry_hash;
-            expected_id = r
-                .id
-                .checked_add(1)
-                .ok_or_else(|| String::from("dev receipt id overflow"))?;
+            expected_id =
+                r.id.checked_add(1)
+                    .ok_or_else(|| String::from("dev receipt id overflow"))?;
         }
         if expected_id != self.next_receipt_id {
             return Err(format!(
@@ -1059,7 +1194,11 @@ impl DevLedger {
         self.encode_with_generation_into(self.generation, out)
     }
 
-    fn encode_with_generation_into(&self, generation: u64, out: &mut Vec<u8>) -> Result<(), String> {
+    fn encode_with_generation_into(
+        &self,
+        generation: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         self.verify_chain()?;
         let exact_len = self.encoded_byte_len();
         if exact_len > MAX_DEV_STORE_BYTES {
@@ -1154,7 +1293,9 @@ impl DevLedger {
             .ok_or_else(|| String::from("invalid reserved autonomy policy flag bit"))?;
         let count = cur.u32()? as usize;
         if count > MAX_DEV_RECEIPTS {
-            return Err(format!("dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"));
+            return Err(format!(
+                "dev receipt count {count} exceeds {MAX_DEV_RECEIPTS}"
+            ));
         }
         self.generation = generation;
         self.next_receipt_id = next_receipt_id;
@@ -1239,6 +1380,54 @@ impl DevLedger {
         let mut ledger = Self::new();
         ledger.decode_into(raw)?;
         Ok(ledger)
+    }
+
+    /// Appends deterministic compact status JSON for this ledger directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        let head_hash = self.chain_head_hash();
+        out.push_str("{\"generation\":");
+        crate::notices::push_u64_dec(out, self.generation);
+        out.push_str(",\"next_receipt_id\":");
+        crate::notices::push_u64_dec(out, self.next_receipt_id);
+        out.push_str(",\"chain_anchor_id\":");
+        crate::notices::push_u64_dec(out, self.chain_anchor_id);
+        out.push_str(",\"chain_anchor_hash\":\"");
+        crate::tool_json_hotpath::write_hex32_lower_into(out, &self.chain_anchor_hash);
+        out.push_str("\",\"chain_head_hash\":\"");
+        crate::tool_json_hotpath::write_hex32_lower_into(out, &head_hash);
+        out.push_str("\",\"receipts_len\":");
+        crate::notices::push_u64_dec(out, self.receipts.len() as u64);
+        out.push_str(",\"receipts_capacity\":");
+        crate::notices::push_u64_dec(out, MAX_DEV_RECEIPTS as u64);
+        out.push_str(",\"policy\":");
+        crate::tool_json_hotpath::write_autonomy_policy_json_into(out, self.policy);
+        out.push_str(",\"last_receipt\":");
+        match self.receipts.last() {
+            None => out.push_str("null"),
+            Some(r) => crate::tool_json_hotpath::write_dev_receipt_json_into(out, r),
+        }
+        out.push('}');
+    }
+
+    /// Formats deterministic compact status JSON for this ledger.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        self.write_status_json_into(&mut out);
+        out
+    }
+}
+
+impl DevReceipt {
+    /// Appends compact JSON representation of this receipt directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        crate::tool_json_hotpath::write_dev_receipt_json_into(out, self);
+    }
+
+    /// Formats this receipt as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(384);
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -1562,9 +1751,9 @@ pub fn commit_ledger_into<IO: DevStoreIo>(
         }
     }
 
-    let next_gen = expected_prev_gen
-        .checked_add(1)
-        .ok_or_else(|| DevPersistError::AbortedClean(String::from("dev ledger generation overflow")))?;
+    let next_gen = expected_prev_gen.checked_add(1).ok_or_else(|| {
+        DevPersistError::AbortedClean(String::from("dev ledger generation overflow"))
+    })?;
     staged
         .encode_with_generation_into(next_gen, encoded_buf)
         .map_err(DevPersistError::AbortedClean)?;

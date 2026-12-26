@@ -23,6 +23,9 @@ use crate::nvgpu;
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
+use cranos_runtime::nvgpu_host_hotpath::{
+    UiBenchSnapshot, VsyncStatusSnapshot, write_ui_bench_json_into, write_vsync_status_json_into,
+};
 use cranos_runtime::vram_layout::{VramLayout, pack_rgb_tint};
 
 /// Dirty rectangles below 32 KiB stay on CPU AVX2 WC to avoid doorbell + fence overhead.
@@ -182,18 +185,30 @@ pub fn vsync_status_json() -> String {
         } else if let Some(pos) = probe_pci_display_head() {
             ("pci_bar0", pos, probe_pci_display_head)
         } else {
-            return format!(
-                "{{\"ok\":false,\"hw_head\":false,\"source\":\"none\",\"presents\":{},\"vsync_deferred\":{}}}\n",
-                presents, deferred
-            );
+            let mut out = String::with_capacity(96);
+            write_vsync_status_json_into(&mut out, None, presents, deferred);
+            return out;
         };
     cpu::busy_wait_us(2000);
     let b = read_b().unwrap_or(a);
     let moving = a.vline != b.vline || a.hline != b.hline;
-    format!(
-        "{{\"ok\":true,\"hw_head\":true,\"source\":\"{}\",\"head\":{},\"vline_a\":{},\"hline_a\":{},\"vline_b\":{},\"hline_b\":{},\"moving\":{},\"vtotal\":{},\"vblanks\":{},\"vblanke\":{},\"pixel_clock_hz\":{},\"in_vblank\":{},\"presents\":{},\"vsync_deferred\":{}}}\n",
-        source, a.head, a.vline, a.hline, b.vline, b.hline, moving, a.vtotal, a.vblanks, a.vblanke, a.pixel_clock_hz, b.in_vblank, presents, deferred
-    )
+    let snap = VsyncStatusSnapshot {
+        source,
+        head: a.head,
+        vline_a: u32::from(a.vline),
+        hline_a: u32::from(a.hline),
+        vline_b: u32::from(b.vline),
+        hline_b: u32::from(b.hline),
+        moving,
+        vtotal: u32::from(a.vtotal),
+        vblanks: u32::from(a.vblanks),
+        vblanke: u32::from(a.vblanke),
+        pixel_clock_hz: u64::from(a.pixel_clock_hz),
+        in_vblank: b.in_vblank,
+    };
+    let mut out = String::with_capacity(288);
+    write_vsync_status_json_into(&mut out, Some(&snap), presents, deferred);
+    out
 }
 
 /// Outcome of presenting a completed offscreen VRAM render target to UEFI GOP scanout.
@@ -996,33 +1011,31 @@ pub fn run_ui_bench() -> Result<String, String> {
     }
 
     let st_now = fb::ui_present_stats();
-    let json = format!(
-        "{{\"ok\":true,\"mode\":\"{}\",\"gpu_attached\":{},\"avx2\":{},\"width\":{},\"height\":{},\"bytes\":{},\"scalar_us\":{},\"scalar_mbs\":{},\"avx2_us\":{},\"avx2_mbs\":{},\"speedup_avx2\":{}.{},\"gpu_dma_us\":{},\"gpu_dma_mbs\":{},\"speedup_dma\":{}.{},\"aurora_us\":{},\"aurora_fps\":{},\"aurora_gbs\":{}.{},\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{}}}\n",
-        st_now.mode,
+    let snap = UiBenchSnapshot {
+        mode: st_now.mode,
         gpu_attached,
-        fb::has_avx2(),
-        info.width,
-        info.height,
+        avx2: fb::has_avx2(),
+        width: info.width,
+        height: info.height,
         bytes,
         scalar_us,
-        sc_mbs,
+        scalar_mbs: sc_mbs,
         avx2_us,
-        av_mbs,
-        sp_avx2_x10 / 10,
-        sp_avx2_x10 % 10,
+        avx2_mbs: av_mbs,
+        speedup_avx2_x10: sp_avx2_x10,
         gpu_dma_us,
         gpu_dma_mbs,
-        sp_dma_x10 / 10,
-        sp_dma_x10 % 10,
+        speedup_dma_x10: sp_dma_x10,
         aurora_us,
         aurora_fps,
-        aurora_gbs_x10 / 10,
-        aurora_gbs_x10 % 10,
-        st_now.last_us,
-        st_now.avg_us,
-        st_now.gpu_blits,
-        st_now.cpu_blits,
-    );
+        aurora_gbs_x10,
+        last_us: st_now.last_us,
+        avg_us: st_now.avg_us,
+        gpu_blits: st_now.gpu_blits,
+        cpu_blits: st_now.cpu_blits,
+    };
+    let mut json = String::with_capacity(448);
+    write_ui_bench_json_into(&mut json, &snap);
     kprintln!(
         "[nvgpu-ui-bench] {}x{} ({}B): scalar={}us ({}MB/s) avx2={}us ({}MB/s) dma={}us ({}MB/s) aurora={}us ({} FPS, {}.{}GB/s)",
         info.width,

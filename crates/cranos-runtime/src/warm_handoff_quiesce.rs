@@ -15,6 +15,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::notices::push_u64_dec;
+use crate::tool_json_hotpath::write_hex32_lower_into;
 use crate::warm_handoff::{PhysRange, format_sha256_hex};
 use crate::wgsl_pipeline::json_escape_into;
 
@@ -529,15 +531,58 @@ impl fmt::Display for QuiesceError {
 }
 
 /// Exact trace of subsystems restored during pre-IOMMU-teardown abort rollback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RollbackReport {
     pub restored_devices_bdf_order: Vec<(u8, u8, u8)>,
     pub resumed_guest_ids: Vec<u32>,
     pub phases_reverted: Vec<QuiescePhase>,
 }
 
+impl RollbackReport {
+    /// Appends deterministic JSON summary of this rollback report directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"restored_devices\":[");
+        for (idx, &(b, d, f)) in self.restored_devices_bdf_order.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            crate::tool_json_hotpath::push_hex_u8(out, b);
+            out.push(':');
+            crate::tool_json_hotpath::push_hex_u8(out, d);
+            out.push('.');
+            push_u64_dec(out, u64::from(f));
+            out.push('"');
+        }
+        out.push_str("],\"resumed_guest_ids\":[");
+        for (idx, &gid) in self.resumed_guest_ids.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_u64_dec(out, u64::from(gid));
+        }
+        out.push_str("],\"phases_reverted\":[");
+        for (idx, &p) in self.phases_reverted.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(p.as_str());
+            out.push('"');
+        }
+        out.push_str("]}");
+    }
+
+    /// Formats this rollback report as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        self.write_json_into(&mut out);
+        out
+    }
+}
+
 /// Audited completion record emitted when all 6 bare-metal phases verify cleanly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuiesceCompletionReport {
     pub handoff_id: u64,
     pub completed_phases: Vec<QuiescePhase>,
@@ -549,6 +594,47 @@ pub struct QuiesceCompletionReport {
     pub watchdog_armed: bool,
     pub durable_flush_epoch: u64,
     pub receipt_generation: u64,
+}
+
+impl QuiesceCompletionReport {
+    /// Appends deterministic JSON summary of this completion report directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"handoff_id\":");
+        push_u64_dec(out, self.handoff_id);
+        out.push_str(",\"guests_drained\":");
+        push_u64_dec(out, self.guests_drained as u64);
+        out.push_str(",\"pci_devices_halted\":");
+        push_u64_dec(out, self.pci_devices_halted as u64);
+        out.push_str(",\"iommu_torn_down\":");
+        push_bool(out, self.iommu_torn_down);
+        out.push_str(",\"expected_aps\":");
+        push_u64_dec(out, self.expected_aps as u64);
+        out.push_str(",\"parked_aps\":");
+        push_u64_dec(out, self.parked_aps as u64);
+        out.push_str(",\"watchdog_armed\":");
+        push_bool(out, self.watchdog_armed);
+        out.push_str(",\"durable_flush_epoch\":");
+        push_u64_dec(out, self.durable_flush_epoch);
+        out.push_str(",\"receipt_generation\":");
+        push_u64_dec(out, self.receipt_generation);
+        out.push_str(",\"completed_phases\":[");
+        for (idx, &p) in self.completed_phases.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            out.push_str(p.as_str());
+            out.push('"');
+        }
+        out.push_str("]}");
+    }
+
+    /// Formats this completion report as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        self.write_json_into(&mut out);
+        out
+    }
 }
 
 /// Lifecycle state of an individual `CRNWRM01` warm-handoff receipt.
@@ -594,6 +680,18 @@ pub struct WarmHandoffReceipt {
     pub trampoline_to_entry_us: u64,
     pub watchdog_armed: bool,
     pub outcome: WarmHandoffOutcome,
+}
+
+/// Borrowed inputs used to record a warm-handoff receipt without cloning `target_slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BorrowedWarmReceipt<'a> {
+    pub handoff_id: u64,
+    pub source_kernel_sha256: [u8; 32],
+    pub target_kernel_sha256: [u8; 32],
+    pub target_slot: &'a str,
+    pub quiesce_us: u64,
+    pub trampoline_to_entry_us: u64,
+    pub watchdog_armed: bool,
 }
 
 impl WarmHandoffReceipt {
@@ -660,10 +758,39 @@ impl WarmHandoffLedger {
             self.history.reserve_exact(WARM_LEDGER_RING_CAPACITY);
         }
         if self.history.len() >= WARM_LEDGER_RING_CAPACITY {
-            let overflow = self.history.len() + 1 - WARM_LEDGER_RING_CAPACITY;
-            self.history.drain(0..overflow);
+            let overflow = self.history.len() - WARM_LEDGER_RING_CAPACITY;
+            if overflow > 0 {
+                self.history.drain(0..overflow);
+            }
+            self.history.rotate_left(1);
+            *self.history.last_mut().unwrap() = receipt;
+        } else {
+            self.history.push(receipt);
         }
-        self.history.push(receipt);
+    }
+
+    fn validate_receipt_fields(
+        handoff_id: u64,
+        target_kernel_sha256: &[u8; 32],
+        target_slot: &str,
+    ) -> Result<(), QuiesceError> {
+        if handoff_id == 0 {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "handoff_id == 0",
+            )));
+        }
+        if *target_kernel_sha256 == [0u8; 32] {
+            return Err(QuiesceError::InvalidReceipt(String::from(
+                "target_kernel_sha256 is zero",
+            )));
+        }
+        if target_slot.is_empty() || target_slot.len() > MAX_TARGET_SLOT_LEN {
+            return Err(QuiesceError::InvalidReceipt(format!(
+                "target_slot len {} outside 1..={MAX_TARGET_SLOT_LEN}",
+                target_slot.len()
+            )));
+        }
+        Ok(())
     }
 
     /// Commits a `Pending` receipt cleanly prior to trampoline entry.
@@ -685,6 +812,123 @@ impl WarmHandoffLedger {
             .saturating_add(1);
         self.pending_receipt = Some(receipt);
         Ok(())
+    }
+
+    /// Commits a `Pending` receipt from borrowed fields cleanly without cloning `WarmHandoffReceipt`.
+    pub fn commit_pending_borrowed(
+        &mut self,
+        rec: BorrowedWarmReceipt<'_>,
+    ) -> Result<(), QuiesceError> {
+        Self::validate_receipt_fields(rec.handoff_id, &rec.target_kernel_sha256, rec.target_slot)?;
+        if let Some(existing) = &self.pending_receipt {
+            return Err(QuiesceError::ReceiptAlreadyPending(existing.handoff_id));
+        }
+        self.generation = self.generation.saturating_add(1);
+        self.next_handoff_id = self.next_handoff_id.max(rec.handoff_id).saturating_add(1);
+        self.pending_receipt = Some(WarmHandoffReceipt {
+            handoff_id: rec.handoff_id,
+            source_kernel_sha256: rec.source_kernel_sha256,
+            target_kernel_sha256: rec.target_kernel_sha256,
+            target_slot: String::from(rec.target_slot),
+            quiesce_us: rec.quiesce_us,
+            trampoline_to_entry_us: 0,
+            watchdog_armed: rec.watchdog_armed,
+            outcome: WarmHandoffOutcome::Pending,
+        });
+        Ok(())
+    }
+
+    /// Records a cleanly aborted warm-handoff receipt from borrowed fields directly into the
+    /// 16-entry ring, reusing the oldest slot's `target_slot` buffer with zero heap allocations
+    /// once the ring is full.
+    pub fn record_aborted_borrowed(
+        &mut self,
+        rec: BorrowedWarmReceipt<'_>,
+    ) -> Result<(), QuiesceError> {
+        Self::validate_receipt_fields(rec.handoff_id, &rec.target_kernel_sha256, rec.target_slot)?;
+        if let Some(pending) = &self.pending_receipt
+            && pending.handoff_id == rec.handoff_id
+        {
+            self.pending_receipt = None;
+        }
+        self.next_handoff_id = self.next_handoff_id.max(rec.handoff_id).saturating_add(1);
+        self.generation = self.generation.saturating_add(1);
+        if self.history.is_empty() {
+            self.history.reserve_exact(WARM_LEDGER_RING_CAPACITY);
+        }
+        if self.history.len() >= WARM_LEDGER_RING_CAPACITY {
+            let overflow = self.history.len() - WARM_LEDGER_RING_CAPACITY;
+            if overflow > 0 {
+                self.history.drain(0..overflow);
+            }
+            self.history.rotate_left(1);
+            let slot = self.history.last_mut().unwrap();
+            slot.handoff_id = rec.handoff_id;
+            slot.source_kernel_sha256 = rec.source_kernel_sha256;
+            slot.target_kernel_sha256 = rec.target_kernel_sha256;
+            slot.target_slot.clear();
+            slot.target_slot.push_str(rec.target_slot);
+            slot.quiesce_us = rec.quiesce_us;
+            slot.trampoline_to_entry_us = rec.trampoline_to_entry_us;
+            slot.watchdog_armed = rec.watchdog_armed;
+            slot.outcome = WarmHandoffOutcome::Aborted;
+        } else {
+            self.history.push(WarmHandoffReceipt {
+                handoff_id: rec.handoff_id,
+                source_kernel_sha256: rec.source_kernel_sha256,
+                target_kernel_sha256: rec.target_kernel_sha256,
+                target_slot: String::from(rec.target_slot),
+                quiesce_us: rec.quiesce_us,
+                trampoline_to_entry_us: rec.trampoline_to_entry_us,
+                watchdog_armed: rec.watchdog_armed,
+                outcome: WarmHandoffOutcome::Aborted,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reconciles an outstanding `Pending` receipt at kernel boot into the history ring without
+    /// cloning the receipt; writes any rollback diagnostic into `diag_out`. Returns `None` when
+    /// no receipt was pending.
+    pub fn reconcile_on_boot_into(
+        &mut self,
+        running_kernel_sha256: [u8; 32],
+        trampoline_to_entry_us: u64,
+        cold_reboot_or_watchdog_fired: bool,
+        diag_out: &mut String,
+    ) -> Option<WarmHandoffOutcome> {
+        let mut receipt = self.pending_receipt.take()?;
+        diag_out.clear();
+        if !cold_reboot_or_watchdog_fired && running_kernel_sha256 == receipt.target_kernel_sha256 {
+            receipt.outcome = WarmHandoffOutcome::Completed;
+            receipt.trampoline_to_entry_us = trampoline_to_entry_us;
+            self.generation = self.generation.saturating_add(1);
+            self.push_ring(receipt);
+            Some(WarmHandoffOutcome::Completed)
+        } else {
+            if cold_reboot_or_watchdog_fired {
+                diag_out.push_str("warm handoff_id=");
+                push_u64_dec(diag_out, receipt.handoff_id);
+                diag_out
+                    .push_str(" interrupted by cold reboot or hardware watchdog rollback (slot='");
+                diag_out.push_str(&receipt.target_slot);
+                diag_out.push_str("', watchdog_armed=");
+                push_bool(diag_out, receipt.watchdog_armed);
+                diag_out.push(')');
+            } else {
+                diag_out.push_str("warm handoff_id=");
+                push_u64_dec(diag_out, receipt.handoff_id);
+                diag_out.push_str(" booted unexpected kernel ");
+                write_hex32_lower_into(diag_out, &running_kernel_sha256);
+                diag_out.push_str(" != target ");
+                write_hex32_lower_into(diag_out, &receipt.target_kernel_sha256);
+            }
+            receipt.outcome = WarmHandoffOutcome::WatchdogRolledBack;
+            receipt.trampoline_to_entry_us = 0;
+            self.generation = self.generation.saturating_add(1);
+            self.push_ring(receipt);
+            Some(WarmHandoffOutcome::WatchdogRolledBack)
+        }
     }
 
     /// Records a cleanly aborted warm-handoff receipt directly into the 16-entry ring.
@@ -880,17 +1124,17 @@ impl WarmHandoffLedger {
     /// Appends deterministic JSON status summary into `out` with zero temporary `String` allocs.
     pub fn write_status_json_into(&self, out: &mut String) {
         out.push_str("{\"magic\":\"CRNWRM01\",\"version\":");
-        push_u64(out, WARM_RECEIPT_VERSION as u64);
+        push_u64_dec(out, WARM_RECEIPT_VERSION as u64);
         out.push_str(",\"generation\":");
-        push_u64(out, self.generation);
+        push_u64_dec(out, self.generation);
         out.push_str(",\"next_handoff_id\":");
-        push_u64(out, self.next_handoff_id);
+        push_u64_dec(out, self.next_handoff_id);
         out.push_str(",\"history_len\":");
-        push_u64(out, self.history.len() as u64);
+        push_u64_dec(out, self.history.len() as u64);
         out.push_str(",\"history_capacity\":");
-        push_u64(out, WARM_LEDGER_RING_CAPACITY as u64);
+        push_u64_dec(out, WARM_LEDGER_RING_CAPACITY as u64);
         out.push_str(",\"silent_failures\":");
-        push_u64(out, self.silent_failure_count() as u64);
+        push_u64_dec(out, self.silent_failure_count() as u64);
         out.push_str(",\"pending_receipt\":");
         match &self.pending_receipt {
             None => out.push_str("null"),
@@ -925,52 +1169,24 @@ fn empty_receipt() -> WarmHandoffReceipt {
     }
 }
 
-fn push_u64(out: &mut String, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut pos = buf.len();
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
-        out.push_str(s);
-    }
-}
-
 #[inline]
 fn push_bool(out: &mut String, b: bool) {
     out.push_str(if b { "true" } else { "false" });
 }
 
-fn write_sha256_hex_into(digest: &[u8; 32], out: &mut String) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 64];
-    for (i, &b) in digest.iter().enumerate() {
-        buf[i * 2] = HEX[(b >> 4) as usize];
-        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
-    }
-    if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(s);
-    }
-}
-
 fn write_receipt_json_into(r: &WarmHandoffReceipt, out: &mut String) {
     out.push_str("{\"handoff_id\":");
-    push_u64(out, r.handoff_id);
+    push_u64_dec(out, r.handoff_id);
     out.push_str(",\"target_slot\":\"");
     json_escape_into(&r.target_slot, out);
     out.push_str("\",\"source_sha256\":\"");
-    write_sha256_hex_into(&r.source_kernel_sha256, out);
+    write_hex32_lower_into(out, &r.source_kernel_sha256);
     out.push_str("\",\"target_sha256\":\"");
-    write_sha256_hex_into(&r.target_kernel_sha256, out);
+    write_hex32_lower_into(out, &r.target_kernel_sha256);
     out.push_str("\",\"quiesce_us\":");
-    push_u64(out, r.quiesce_us);
+    push_u64_dec(out, r.quiesce_us);
     out.push_str(",\"trampoline_to_entry_us\":");
-    push_u64(out, r.trampoline_to_entry_us);
+    push_u64_dec(out, r.trampoline_to_entry_us);
     out.push_str(",\"watchdog_armed\":");
     push_bool(out, r.watchdog_armed);
     out.push_str(",\"outcome\":\"");
@@ -1125,6 +1341,40 @@ impl WarmHandoffQuiescePlan {
             watchdog_armed: false,
             receipt_committed: false,
         })
+    }
+
+    /// Resets `self` back to initial pre-quiesce state while retaining all internal buffer
+    /// capacities (zero heap allocations).
+    pub fn reset_in_place(&mut self) {
+        self.completed_phases.clear();
+        let shared = self.guests.len().min(self.spec.guests.len());
+        for i in 0..shared {
+            let src = &self.spec.guests[i];
+            let dst = &mut self.guests[i];
+            dst.guest_id = src.guest_id;
+            dst.label.clone_from(&src.label);
+            dst.is_gpu_service = src.is_gpu_service;
+            dst.dma_in_flight = src.dma_in_flight;
+            dst.dirty_writes_pending = src.dirty_writes_pending;
+            dst.paused = src.paused;
+        }
+        if self.spec.guests.len() > self.guests.len() {
+            self.guests
+                .extend(self.spec.guests[shared..].iter().cloned());
+        } else {
+            self.guests.truncate(self.spec.guests.len());
+        }
+        self.guests_paused = false;
+        self.flush_receipt = None;
+        self.devices.clone_from(&self.spec.devices);
+        self.halted_device_indices.clear();
+        self.iommu_torn_down = false;
+        let expected_aps = self.spec.online_cpus.saturating_sub(1);
+        self.ap_states.resize(expected_aps, ApParkState::Running);
+        self.ap_states.fill(ApParkState::Running);
+        self.aps_parked_verified = expected_aps == 0;
+        self.watchdog_armed = false;
+        self.receipt_committed = false;
     }
 
     /// Returns the next expected [`QuiescePhase`], or `None` once all 6 phases completed.
@@ -1350,14 +1600,14 @@ impl WarmHandoffQuiescePlan {
         Ok(expected_aps)
     }
 
-    /// Phase 5 reusing `encode_buf` without cloning `ledger.history` on commit/persist.
-    pub fn step_arm_watchdog_and_commit_receipt_with_buf<B: QuiesceBackend>(
+    /// Phase 5 committing into `ledger` without cloning `WarmHandoffReceipt` or `target_slot` twice.
+    pub fn step_arm_watchdog_and_commit_receipt_in_place<'l, B: QuiesceBackend>(
         &mut self,
         backend: &mut B,
-        ledger: &mut WarmHandoffLedger,
+        ledger: &'l mut WarmHandoffLedger,
         quiesce_us: u64,
         encode_buf: &mut Vec<u8>,
-    ) -> Result<WarmHandoffReceipt, QuiesceError> {
+    ) -> Result<&'l WarmHandoffReceipt, QuiesceError> {
         self.verify_ready_for_watchdog_and_receipt()?;
         self.require_next_phase(QuiescePhase::ArmWatchdogAndCommitReceipt)?;
 
@@ -1370,19 +1620,17 @@ impl WarmHandoffQuiescePlan {
             )));
         }
 
-        let receipt = WarmHandoffReceipt {
+        let prev_gen = ledger.generation;
+        let prev_next_id = ledger.next_handoff_id;
+        ledger.commit_pending_borrowed(BorrowedWarmReceipt {
             handoff_id: self.spec.handoff_id,
             source_kernel_sha256: self.spec.source_kernel_sha256,
             target_kernel_sha256: self.spec.target_kernel_sha256,
-            target_slot: self.spec.target_slot.clone(),
+            target_slot: &self.spec.target_slot,
             quiesce_us,
             trampoline_to_entry_us: 0,
             watchdog_armed: armed,
-            outcome: WarmHandoffOutcome::Pending,
-        };
-        let prev_gen = ledger.generation;
-        let prev_next_id = ledger.next_handoff_id;
-        ledger.commit_pending(receipt.clone())?;
+        })?;
         if let Err(err) = ledger.encode_into(encode_buf) {
             ledger.pending_receipt = None;
             ledger.generation = prev_gen;
@@ -1399,7 +1647,21 @@ impl WarmHandoffQuiescePlan {
         self.receipt_committed = true;
         self.completed_phases
             .push(QuiescePhase::ArmWatchdogAndCommitReceipt);
-        Ok(receipt)
+        Ok(ledger.pending_receipt.as_ref().unwrap())
+    }
+
+    /// Phase 5 reusing `encode_buf` without cloning `ledger.history` on commit/persist.
+    pub fn step_arm_watchdog_and_commit_receipt_with_buf<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+        ledger: &mut WarmHandoffLedger,
+        quiesce_us: u64,
+        encode_buf: &mut Vec<u8>,
+    ) -> Result<WarmHandoffReceipt, QuiesceError> {
+        let receipt = self.step_arm_watchdog_and_commit_receipt_in_place(
+            backend, ledger, quiesce_us, encode_buf,
+        )?;
+        Ok(receipt.clone())
     }
 
     /// Phase 5: checks handoff region disjointness & AP park state, arms hardware watchdog, and
@@ -1479,19 +1741,22 @@ impl WarmHandoffQuiescePlan {
         Ok(())
     }
 
-    /// Restores paused/quiesced subsystems in exact reverse order after a pre-IOMMU-teardown abort.
-    pub fn rollback_aborted_quiesce<B: QuiesceBackend>(
+    /// Restores paused/quiesced subsystems in exact reverse order after a pre-IOMMU-teardown abort
+    /// into caller-supplied `out`, reusing its internal vectors cleanly.
+    pub fn rollback_aborted_quiesce_into<B: QuiesceBackend>(
         &mut self,
         backend: &mut B,
-    ) -> Result<RollbackReport, QuiesceError> {
+        out: &mut RollbackReport,
+    ) -> Result<(), QuiesceError> {
         if self.iommu_torn_down {
             return Err(QuiesceError::PastPointOfNoReturn {
                 reason: "IOMMU already torn down; cold reboot required",
             });
         }
 
-        let mut phases_reverted = Vec::new();
-        let mut restored_devices_bdf_order = Vec::new();
+        out.phases_reverted.clear();
+        out.restored_devices_bdf_order.clear();
+        out.resumed_guest_ids.clear();
 
         if !self.halted_device_indices.is_empty() {
             while let Some(idx) = self.halted_device_indices.pop() {
@@ -1503,34 +1768,87 @@ impl WarmHandoffQuiescePlan {
                     ))
                 })?;
                 self.devices[idx] = restored;
-                restored_devices_bdf_order.push((restored.bus, restored.dev, restored.func));
+                out.restored_devices_bdf_order
+                    .push((restored.bus, restored.dev, restored.func));
             }
-            phases_reverted.push(QuiescePhase::HaltPciBusMasters);
+            out.phases_reverted.push(QuiescePhase::HaltPciBusMasters);
         }
 
         if self.flush_receipt.take().is_some() {
-            phases_reverted.push(QuiescePhase::FlushPersistentState);
+            out.phases_reverted.push(QuiescePhase::FlushPersistentState);
         }
 
-        let mut resumed_guest_ids = Vec::new();
         if self.guests_paused {
             backend
                 .resume_guests(&self.guests)
                 .map_err(QuiesceError::RollbackFailed)?;
             for g in &mut self.guests {
                 g.paused = false;
-                resumed_guest_ids.push(g.guest_id);
+                out.resumed_guest_ids.push(g.guest_id);
             }
             self.guests_paused = false;
-            phases_reverted.push(QuiescePhase::DrainGuestsAndGpuService);
+            out.phases_reverted
+                .push(QuiescePhase::DrainGuestsAndGpuService);
         }
 
         self.completed_phases.clear();
-        Ok(RollbackReport {
-            restored_devices_bdf_order,
-            resumed_guest_ids,
-            phases_reverted,
-        })
+        Ok(())
+    }
+
+    /// Restores paused/quiesced subsystems in exact reverse order after a pre-IOMMU-teardown abort.
+    pub fn rollback_aborted_quiesce<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+    ) -> Result<RollbackReport, QuiesceError> {
+        let mut report = RollbackReport::default();
+        self.rollback_aborted_quiesce_into(backend, &mut report)?;
+        Ok(report)
+    }
+
+    /// Executes all 6 quiesce phases in-place using caller-provided buffers (`encode_buf`,
+    /// `report_out`, `rollback_out`), avoiding per-cycle report and receipt-clone allocations.
+    pub fn execute_in_place<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+        ledger: &mut WarmHandoffLedger,
+        quiesce_us: u64,
+        encode_buf: &mut Vec<u8>,
+        report_out: &mut QuiesceCompletionReport,
+        rollback_out: &mut RollbackReport,
+    ) -> Result<(), QuiesceError> {
+        let run = (|| -> Result<(), QuiesceError> {
+            let guests_drained = self.step_drain_guests(backend)?;
+            let flush = self.step_flush_persistent_state(backend)?;
+            let pci_devices_halted = self.step_halt_pci_bus_masters(backend)?;
+            self.step_teardown_iommu(backend)?;
+            let parked_aps = self.step_park_aps(backend)?;
+            let _ = self.step_arm_watchdog_and_commit_receipt_in_place(
+                backend, ledger, quiesce_us, encode_buf,
+            )?;
+            self.verify_ready_for_trampoline_jump()?;
+
+            report_out.handoff_id = self.spec.handoff_id;
+            report_out
+                .completed_phases
+                .clone_from(&self.completed_phases);
+            report_out.guests_drained = guests_drained;
+            report_out.pci_devices_halted = pci_devices_halted;
+            report_out.iommu_torn_down = self.iommu_torn_down;
+            report_out.expected_aps = self.spec.online_cpus.saturating_sub(1);
+            report_out.parked_aps = parked_aps;
+            report_out.watchdog_armed = self.watchdog_armed;
+            report_out.durable_flush_epoch = flush.durable_epoch;
+            report_out.receipt_generation = ledger.generation;
+            Ok(())
+        })();
+
+        if let Err(err) = run {
+            if !self.is_past_point_of_no_return() {
+                self.rollback_aborted_quiesce_into(backend, rollback_out)?;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -1543,37 +1861,18 @@ pub fn execute_quiesce_sequence<B: QuiesceBackend>(
     quiesce_us: u64,
 ) -> Result<QuiesceCompletionReport, QuiesceError> {
     let mut plan = WarmHandoffQuiescePlan::new(spec)?;
-
-    let run = (|| -> Result<QuiesceCompletionReport, QuiesceError> {
-        let guests_drained = plan.step_drain_guests(backend)?;
-        let flush = plan.step_flush_persistent_state(backend)?;
-        let pci_devices_halted = plan.step_halt_pci_bus_masters(backend)?;
-        plan.step_teardown_iommu(backend)?;
-        let parked_aps = plan.step_park_aps(backend)?;
-        let _receipt = plan.step_arm_watchdog_and_commit_receipt(backend, ledger, quiesce_us)?;
-        plan.verify_ready_for_trampoline_jump()?;
-
-        Ok(QuiesceCompletionReport {
-            handoff_id: plan.spec.handoff_id,
-            completed_phases: plan.completed_phases.clone(),
-            guests_drained,
-            pci_devices_halted,
-            iommu_torn_down: plan.iommu_torn_down,
-            expected_aps: plan.spec.online_cpus.saturating_sub(1),
-            parked_aps,
-            watchdog_armed: plan.watchdog_armed,
-            durable_flush_epoch: flush.durable_epoch,
-            receipt_generation: ledger.generation,
-        })
-    })();
-
-    if let Err(err) = run {
-        if !plan.is_past_point_of_no_return() {
-            let _ = plan.rollback_aborted_quiesce(backend)?;
-        }
-        return Err(err);
-    }
-    run
+    let mut encode_buf = Vec::with_capacity(256);
+    let mut report = QuiesceCompletionReport::default();
+    let mut rollback = RollbackReport::default();
+    plan.execute_in_place(
+        backend,
+        ledger,
+        quiesce_us,
+        &mut encode_buf,
+        &mut report,
+        &mut rollback,
+    )?;
+    Ok(report)
 }
 
 /// Deterministic built-in self-test summary returned by [`run_selftest`].
@@ -1598,19 +1897,19 @@ impl WarmQuiesceSelftestReport {
         out.push_str(",\"passed\":");
         push_bool(out, self.passed);
         out.push_str(",\"phases_verified\":");
-        push_u64(out, self.phases_verified as u64);
+        push_u64_dec(out, self.phases_verified as u64);
         out.push_str(",\"expected_aps\":");
-        push_u64(out, self.expected_aps as u64);
+        push_u64_dec(out, self.expected_aps as u64);
         out.push_str(",\"parked_aps\":");
-        push_u64(out, self.parked_aps as u64);
+        push_u64_dec(out, self.parked_aps as u64);
         out.push_str(",\"pci_devices_halted\":");
-        push_u64(out, self.pci_devices_halted as u64);
+        push_u64_dec(out, self.pci_devices_halted as u64);
         out.push_str(",\"receipt_crc_verified\":");
         push_bool(out, self.receipt_crc_verified);
         out.push_str(",\"rollback_verified\":");
         push_bool(out, self.rollback_verified);
         out.push_str(",\"negative_checks_passed\":");
-        push_u64(out, self.negative_checks_passed as u64);
+        push_u64_dec(out, self.negative_checks_passed as u64);
         out.push_str(",\"detail\":\"");
         json_escape_into(&self.detail, out);
         out.push_str("\"}");

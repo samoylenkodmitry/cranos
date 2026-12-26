@@ -8,10 +8,22 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write;
 
-use crate::gguf::{GgmlType, GgufFile};
+use crate::gguf::{GgmlType, GgufFile, GgufValue};
 use crate::math::exp_sub_sum_in_place;
 use crate::quant::{SimdCaps, dequantize_row, dot_row_f32};
+
+/// Zero-allocation query parameters for [`DFlash2Model::select_greedy_draft_into`].
+#[derive(Clone, Copy)]
+pub struct DFlash2DraftQuery<'a> {
+    pub anchor_token: u32,
+    pub n_draft: usize,
+    pub cand_ids: &'a [u32],
+    pub cand_unary: &'a [f32],
+    pub gates: &'a [f32],
+    pub p_min: f32,
+}
 
 #[derive(Clone, Copy)]
 pub struct DFlash2Mat<'a> {
@@ -108,6 +120,36 @@ fn load_f32<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<&'a [f32], String> {
     Ok(unsafe { core::slice::from_raw_parts(data.as_ptr() as *const f32, count) })
 }
 
+fn layer_tensor_name<'b>(buf: &'b mut String, il: usize, suffix: &str) -> &'b str {
+    buf.clear();
+    let _ = write!(buf, "blk.{il}.{suffix}");
+    buf.as_str()
+}
+
+fn load_target_layers(gguf: &GgufFile<'_>) -> Result<Vec<usize>, String> {
+    if let Some(arr) = gguf.get_u64_slice("dflash.target_layers") {
+        return Ok(arr.iter().map(|&v| v as usize).collect());
+    }
+    if let Some(arr) = gguf.get_i64_slice("dflash.target_layers") {
+        return Ok(arr.iter().map(|&v| (v as u64) as usize).collect());
+    }
+    if let Some(arr) = gguf.get_u32_slice("dflash.target_layers") {
+        return Ok(arr.iter().map(|&v| v as usize).collect());
+    }
+    if let Some(arr) = gguf.get_i32_slice("dflash.target_layers") {
+        return Ok(arr.iter().map(|&v| (v as u64) as usize).collect());
+    }
+    if let Some(GgufValue::BoolArray(_)) | None = gguf.kv.get("dflash.target_layers") {
+        return Err(String::from("dflash2: missing dflash.target_layers"));
+    }
+    let val = gguf
+        .kv
+        .get("dflash.target_layers")
+        .and_then(GgufValue::as_u64)
+        .ok_or_else(|| String::from("dflash2: missing dflash.target_layers"))?;
+    Ok(alloc::vec![(val as u32) as usize; 5])
+}
+
 impl<'a> DFlash2Model<'a> {
     pub fn from_gguf(gguf: &GgufFile<'a>) -> Result<Self, String> {
         let arch = gguf.get_str("general.architecture").unwrap_or("");
@@ -140,14 +182,13 @@ impl<'a> DFlash2Model<'a> {
             .get_u64("tokenizer.ggml.mask_token_id")
             .unwrap_or(248077) as u32;
 
-        let target_layers: Vec<usize> = gguf
-            .get_u64_array("dflash.target_layers")
-            .map(|a| a.into_iter().map(|v| v as usize).collect())
-            .or_else(|| {
-                gguf.get_u32_or_array("dflash.target_layers", 5)
-                    .map(|a| a.into_iter().map(|v| v as usize).collect())
-            })
-            .ok_or_else(|| String::from("dflash2: missing dflash.target_layers"))?;
+        let target_layers = load_target_layers(gguf)?;
+        if n_layers > gguf.tensors.len() / 15 {
+            return Err(format!(
+                "dflash2: block_count {n_layers} exceeds GGUF tensor count {}",
+                gguf.tensors.len()
+            ));
+        }
 
         let selector_hidden = load_mat(gguf, "selector_hidden.weight")?;
         let selector_prev = load_mat(gguf, "selector_predecessor.weight")?;
@@ -157,23 +198,48 @@ impl<'a> DFlash2Model<'a> {
         let output_norm = load_f32(gguf, "output_norm.weight")?;
 
         let mut layers = Vec::with_capacity(n_layers);
+        let mut key_buf = String::with_capacity(48);
         for il in 0..n_layers {
             layers.push(DFlash2Layer {
-                attn_norm: load_f32(gguf, &format!("blk.{il}.attn_norm.weight"))?,
-                attn_conv_base: load_f32(gguf, &format!("blk.{il}.attn_conv_base"))?,
-                attn_conv_proj: load_mat(gguf, &format!("blk.{il}.attn_conv_proj.weight"))?,
-                wq: load_mat(gguf, &format!("blk.{il}.attn_q.weight"))?,
-                wk: load_mat(gguf, &format!("blk.{il}.attn_k.weight"))?,
-                wv: load_mat(gguf, &format!("blk.{il}.attn_v.weight"))?,
-                wo: load_mat(gguf, &format!("blk.{il}.attn_output.weight"))?,
-                q_norm: load_f32(gguf, &format!("blk.{il}.attn_q_norm.weight"))?,
-                k_norm: load_f32(gguf, &format!("blk.{il}.attn_k_norm.weight"))?,
-                ffn_norm: load_f32(gguf, &format!("blk.{il}.ffn_norm.weight"))?,
-                ffn_conv_base: load_f32(gguf, &format!("blk.{il}.ffn_conv_base"))?,
-                ffn_conv_proj: load_mat(gguf, &format!("blk.{il}.ffn_conv_proj.weight"))?,
-                ffn_gate: load_mat(gguf, &format!("blk.{il}.ffn_gate.weight"))?,
-                ffn_up: load_mat(gguf, &format!("blk.{il}.ffn_up.weight"))?,
-                ffn_down: load_mat(gguf, &format!("blk.{il}.ffn_down.weight"))?,
+                attn_norm: load_f32(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_norm.weight"),
+                )?,
+                attn_conv_base: load_f32(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_conv_base"),
+                )?,
+                attn_conv_proj: load_mat(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_conv_proj.weight"),
+                )?,
+                wq: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "attn_q.weight"))?,
+                wk: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "attn_k.weight"))?,
+                wv: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "attn_v.weight"))?,
+                wo: load_mat(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_output.weight"),
+                )?,
+                q_norm: load_f32(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_q_norm.weight"),
+                )?,
+                k_norm: load_f32(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "attn_k_norm.weight"),
+                )?,
+                ffn_norm: load_f32(gguf, layer_tensor_name(&mut key_buf, il, "ffn_norm.weight"))?,
+                ffn_conv_base: load_f32(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "ffn_conv_base"),
+                )?,
+                ffn_conv_proj: load_mat(
+                    gguf,
+                    layer_tensor_name(&mut key_buf, il, "ffn_conv_proj.weight"),
+                )?,
+                ffn_gate: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "ffn_gate.weight"))?,
+                ffn_up: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "ffn_up.weight"))?,
+                ffn_down: load_mat(gguf, layer_tensor_name(&mut key_buf, il, "ffn_down.weight"))?,
             });
         }
 
@@ -227,6 +293,44 @@ impl<'a> DFlash2Model<'a> {
         out_tokens: &mut Vec<u32>,
     ) {
         out_tokens.clear();
+        let query = DFlash2DraftQuery {
+            anchor_token,
+            n_draft,
+            cand_ids,
+            cand_unary,
+            gates,
+            p_min,
+        };
+        self.select_greedy_draft_with(&query, |tok| out_tokens.push(tok));
+    }
+
+    /// Zero-allocation slice variant of [`DFlash2Model::select_greedy_draft`].
+    /// Writes up to `out_tokens.len()` tokens and returns the number written.
+    pub fn select_greedy_draft_into(
+        &self,
+        query: &DFlash2DraftQuery<'_>,
+        out_tokens: &mut [u32],
+    ) -> usize {
+        let mut written = 0usize;
+        let max_out = out_tokens.len();
+        if max_out == 0 {
+            return 0;
+        }
+        let limited = DFlash2DraftQuery {
+            n_draft: query.n_draft.min(max_out),
+            ..*query
+        };
+        self.select_greedy_draft_with(&limited, |tok| {
+            if written < max_out {
+                out_tokens[written] = tok;
+                written += 1;
+            }
+        });
+        written
+    }
+
+    fn select_greedy_draft_with(&self, query: &DFlash2DraftQuery<'_>, mut emit: impl FnMut(u32)) {
+        let n_draft = query.n_draft;
         let rank = self.config.selector_rank;
         let top_k = self.config.selector_top_k;
         if n_draft == 0 || rank == 0 || rank > 512 || top_k == 0 || top_k > 32 {
@@ -238,7 +342,9 @@ impl<'a> DFlash2Model<'a> {
         let Some(need_gates) = n_draft.checked_mul(rank) else {
             return;
         };
-        if cand_ids.len() < need_cands || cand_unary.len() < need_cands || gates.len() < need_gates
+        if query.cand_ids.len() < need_cands
+            || query.cand_unary.len() < need_cands
+            || query.gates.len() < need_gates
         {
             return;
         }
@@ -248,44 +354,42 @@ impl<'a> DFlash2Model<'a> {
         let next_ty = self.selector_next.ty;
         let prev_data = self.selector_prev.data;
         let next_data = self.selector_next.data;
+        let valid_prev_rows = prev_data
+            .len()
+            .checked_div(prev_rb)
+            .map_or(self.config.vocab_size, |r| r.min(self.config.vocab_size));
+        let valid_next_rows = next_data
+            .len()
+            .checked_div(next_rb)
+            .map_or(0, |r| r.min(self.config.vocab_size));
         let caps = self.caps;
 
         let mut cond_buf = [0.0f32; 512];
         let mut scores = [0.0f32; 32];
 
-        let mut prev_tok = anchor_token as usize;
+        let mut prev_tok = query.anchor_token as usize;
         for p in 0..n_draft {
-            let Some(prev_end) = prev_tok.checked_add(1).and_then(|v| v.checked_mul(prev_rb))
-            else {
-                break;
-            };
-            if prev_tok >= self.config.vocab_size || prev_end > prev_data.len() {
+            if prev_tok >= valid_prev_rows {
                 break;
             }
-            let pr = &prev_data[prev_tok * prev_rb..prev_end];
+            let prev_off = prev_tok * prev_rb;
+            let pr = &prev_data[prev_off..prev_off + prev_rb];
             let cond = &mut cond_buf[..rank];
             dequantize_row(prev_ty, pr, cond);
-            let g = &gates[p * rank..(p + 1) * rank];
+            let g = &query.gates[p * rank..(p + 1) * rank];
             for (dst, &gv) in cond.iter_mut().zip(g) {
                 *dst *= gv;
             }
 
-            let c_ids = &cand_ids[p * top_k..(p + 1) * top_k];
-            let c_uni = &cand_unary[p * top_k..(p + 1) * top_k];
+            let c_ids = &query.cand_ids[p * top_k..(p + 1) * top_k];
+            let c_uni = &query.cand_unary[p * top_k..(p + 1) * top_k];
             let mut best_k = 0usize;
             let mut best_s = f32::NEG_INFINITY;
             for k in 0..top_k {
                 let cid = c_ids[k] as usize;
-                let dot = if cid < self.config.vocab_size {
-                    match cid
-                        .checked_mul(next_rb)
-                        .and_then(|off| off.checked_add(next_rb).map(|end| (off, end)))
-                    {
-                        Some((off, end)) if end <= next_data.len() => {
-                            dot_row_f32(next_ty, &next_data[off..end], cond, caps)
-                        }
-                        _ => 0.0,
-                    }
+                let dot = if cid < valid_next_rows {
+                    let off = cid * next_rb;
+                    dot_row_f32(next_ty, &next_data[off..off + next_rb], cond, caps)
                 } else {
                     0.0
                 };
@@ -296,14 +400,14 @@ impl<'a> DFlash2Model<'a> {
                     best_k = k;
                 }
             }
-            if p_min > 0.0 {
+            if query.p_min > 0.0 {
                 let sum_e = exp_sub_sum_in_place(&mut scores[..top_k], best_s, caps);
-                if sum_e <= 0.0 || 1.0 / sum_e < p_min {
+                if sum_e <= 0.0 || 1.0 / sum_e < query.p_min {
                     break;
                 }
             }
             let picked = c_ids[best_k];
-            out_tokens.push(picked);
+            emit(picked);
             prev_tok = picked as usize;
         }
     }

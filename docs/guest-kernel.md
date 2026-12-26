@@ -84,6 +84,7 @@ python3 -B scripts/guest_kernel/test_builder.py
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" --invalid
 python3 -B scripts/guest_kernel/test_late_disks.py --kernel "$out/bzImage"
+python3 -B scripts/guest_kernel/test_old_page.py --kernel "$out/bzImage"
 ```
 
 The probe checks block read-only status and writes through a temporary overlay.
@@ -94,6 +95,9 @@ A kernel panic or timeout fails the test.
 The third test stores a running guest without a disk and wakes copies of it with their own disks.
 It uses one, two and three processors. A sleep from before the wake must end after it. The guest must
 keep the TSC as its clock, and an idle processor must have less than 50 ticks in a second.
+
+The fourth test holds a write in a file server of its own until a second program has read the old text.
+The first program must then see the write in its open file. The kernel without the patch fails here each time.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

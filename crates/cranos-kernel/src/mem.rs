@@ -282,7 +282,6 @@ unsafe impl GlobalAlloc for KernelAllocator {
 pub struct MemoryStats {
     pub total_bytes: usize,
     pub allocated_bytes: usize,
-    pub region_count: usize,
     pub model_arena_cap: usize,
     pub model_arena_used: usize,
 }
@@ -456,7 +455,6 @@ pub fn init(boot_info: &BootInfo) -> MemoryStats {
     let stats = MemoryStats {
         total_bytes: inner.total_bytes,
         allocated_bytes: inner.allocated_bytes,
-        region_count: inner.region_count,
         model_arena_cap: arena_cap,
         model_arena_used: 0,
     };
@@ -481,7 +479,6 @@ pub fn stats() -> MemoryStats {
     let stats = MemoryStats {
         total_bytes: inner.total_bytes,
         allocated_bytes: inner.allocated_bytes,
-        region_count: inner.region_count,
         model_arena_cap: MODEL_ARENA_CAP.load(Ordering::Acquire),
         model_arena_used: MODEL_ARENA_USED.load(Ordering::Acquire),
     };

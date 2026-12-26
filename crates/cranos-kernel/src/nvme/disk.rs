@@ -104,11 +104,6 @@ impl OpenDisk {
         read_bytes(self.index, offset, dst)
     }
 
-    pub fn read_phys(&self, offset: u64, dst_phys: u64, len: usize) -> Result<()> {
-        self.check()?;
-        read_bytes_phys(self.index, offset, dst_phys, len)
-    }
-
     /// Partial sectors keep their other bytes. The data can stay in the write cache of the drive
     /// until `flush`.
     pub fn write(&mut self, offset: u64, src: &[u8]) -> Result<()> {

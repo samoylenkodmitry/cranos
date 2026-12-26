@@ -8,17 +8,27 @@
 use core::arch::x86_64::{
     __m256i, _mm256_add_epi16, _mm256_and_si256, _mm256_blendv_epi8, _mm256_cmpeq_epi8,
     _mm256_loadu_si256, _mm256_movemask_epi8, _mm256_mullo_epi16, _mm256_packus_epi16,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
-    _mm256_setr_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16,
-    _mm256_storeu_si256, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi16,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+    _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
 };
 
+#[cfg(any(feature = "avx2", test))]
 #[inline]
 pub fn pack_rgba_px(src: &[u8], bgrx: bool) -> u32 {
     if bgrx {
         (src[2] as u32) | ((src[1] as u32) << 8) | ((src[0] as u32) << 16)
     } else {
         (src[0] as u32) | ((src[1] as u32) << 8) | ((src[2] as u32) << 16)
+    }
+}
+
+#[inline]
+const fn pack_rgb_const<const BGRX: bool>(r: u8, g: u8, b: u8) -> u32 {
+    if BGRX {
+        (b as u32) | ((g as u32) << 8) | ((r as u32) << 16)
+    } else {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 }
 
@@ -39,6 +49,7 @@ pub fn unpack_rgb_px(px: u32, bgrx: bool) -> (u8, u8, u8) {
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub fn exact_div255(x: u32) -> u8 {
     let t = x + 128;
@@ -46,55 +57,97 @@ pub fn exact_div255(x: u32) -> u8 {
 }
 
 #[inline]
-pub fn blend_solid_px(dst: u32, sr: u32, sg: u32, sb: u32, inv: u32, bgrx: bool) -> u32 {
-    let (dr, dg, db) = unpack_rgb_px(dst, bgrx);
-    let or = exact_div255(sr + dr as u32 * inv);
-    let og = exact_div255(sg + dg as u32 * inv);
-    let ob = exact_div255(sb + db as u32 * inv);
-    if bgrx {
-        (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
-    } else {
-        (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
-    }
+const fn swar_blend_solid_px(dst: u32, bias_rb: u32, bias_g: u32, inv: u32) -> u32 {
+    // Each 16-bit lane holds at most `255 * (255 - a) + 255 * a + 128 = 65_153`,
+    // and `t + (t >> 8) <= 65_407 < 65_536`, so lanes never carry into one another.
+    let t_rb = (dst & 0x00FF_00FF) * inv + bias_rb;
+    let o_rb = ((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+    let t_g = ((dst >> 8) & 0xFF) * inv + bias_g;
+    let o_g = (t_g + (t_g >> 8)) & 0x0000_FF00;
+    o_rb | o_g
 }
 
-#[inline]
-pub fn blend_rgba_px(src: &[u8], dst: u32, bgrx: bool) -> u32 {
-    let a = src[3];
-    if a == 0 {
-        return dst;
+/// Blends constant `(r, g, b, a)` over `dst` using branchless SWAR RB+G arithmetic.
+pub fn blend_solid_row_scalar(dst: &mut [u32], r: u8, g: u8, b: u8, a: u8, bgrx: bool) {
+    if a == 0 || dst.is_empty() {
+        return;
     }
     if a == 255 {
-        return pack_rgba_px(src, bgrx);
+        let packed = if bgrx {
+            pack_rgb_const::<true>(r, g, b)
+        } else {
+            pack_rgb_const::<false>(r, g, b)
+        };
+        dst.fill(packed);
+        return;
     }
-    let sa = a as u32;
+    let sa = u32::from(a);
     let inv = 255 - sa;
-    let (dr, dg, db) = unpack_rgb_px(dst, bgrx);
-    let or = exact_div255(src[0] as u32 * sa + dr as u32 * inv);
-    let og = exact_div255(src[1] as u32 * sa + dg as u32 * inv);
-    let ob = exact_div255(src[2] as u32 * sa + db as u32 * inv);
-    if bgrx {
-        (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
+    let sr = u32::from(r) * sa;
+    let sg = u32::from(g) * sa;
+    let sb = u32::from(b) * sa;
+    let bias_rb = if bgrx {
+        ((sr + 128) << 16) | (sb + 128)
     } else {
-        (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
-    }
-}
-
-pub fn blend_solid_row_scalar(dst: &mut [u32], r: u8, g: u8, b: u8, a: u8, bgrx: bool) {
-    let sa = a as u32;
-    let inv = 255 - sa;
-    let sr = r as u32 * sa;
-    let sg = g as u32 * sa;
-    let sb = b as u32 * sa;
+        ((sb + 128) << 16) | (sr + 128)
+    };
+    let bias_g = sg + 128;
     for px in dst.iter_mut() {
-        *px = blend_solid_px(*px, sr, sg, sb, inv, bgrx);
+        *px = swar_blend_solid_px(*px, bias_rb, bias_g, inv);
     }
 }
 
+fn composite_rgba_row_opaque_scalar_fmt<const BGRX: bool>(src: &[u8], dst: &mut [u32]) {
+    let (src_px, _) = src.as_chunks::<4>();
+    let count = dst.len().min(src_px.len());
+    for (&s, px) in src_px[..count].iter().zip(dst[..count].iter_mut()) {
+        *px = pack_rgb_const::<BGRX>(s[0], s[1], s[2]);
+    }
+}
+
+/// Converts opaque RGBA8 pixels in `src` into packed `BGRX8`/`RGBX8` pixels in `dst`.
+pub fn composite_rgba_row_opaque_scalar(src: &[u8], dst: &mut [u32], bgrx: bool) {
+    if bgrx {
+        composite_rgba_row_opaque_scalar_fmt::<true>(src, dst);
+    } else {
+        composite_rgba_row_opaque_scalar_fmt::<false>(src, dst);
+    }
+}
+
+fn composite_rgba_row_transparent_scalar_fmt<const BGRX: bool>(src: &[u8], dst: &mut [u32]) {
+    let (src_px, _) = src.as_chunks::<4>();
+    let count = dst.len().min(src_px.len());
+    for (&s, px) in src_px[..count].iter().zip(dst[..count].iter_mut()) {
+        let a = s[3];
+        if a == 0 {
+            continue;
+        }
+        if a == 255 {
+            *px = pack_rgb_const::<BGRX>(s[0], s[1], s[2]);
+            continue;
+        }
+        let sa = u32::from(a);
+        let inv = 255 - sa;
+        let d = *px;
+        let s_rb = if BGRX {
+            (u32::from(s[0]) << 16) | u32::from(s[2])
+        } else {
+            (u32::from(s[2]) << 16) | u32::from(s[0])
+        };
+        let t_rb = s_rb * sa + (d & 0x00FF_00FF) * inv + 0x0080_0080;
+        let o_rb = ((t_rb + ((t_rb >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF;
+        let t_g = u32::from(s[1]) * sa + ((d >> 8) & 0xFF) * inv + 128;
+        let o_g = (t_g + (t_g >> 8)) & 0x0000_FF00;
+        *px = o_rb | o_g;
+    }
+}
+
+/// Composites straight-alpha RGBA8 pixels in `src` over packed `dst` pixels.
 pub fn composite_rgba_row_transparent_scalar(src: &[u8], dst: &mut [u32], bgrx: bool) {
-    let count = dst.len().min(src.len() / 4);
-    for col in 0..count {
-        dst[col] = blend_rgba_px(&src[col * 4..col * 4 + 4], dst[col], bgrx);
+    if bgrx {
+        composite_rgba_row_transparent_scalar_fmt::<true>(src, dst);
+    } else {
+        composite_rgba_row_transparent_scalar_fmt::<false>(src, dst);
     }
 }
 
@@ -113,11 +166,32 @@ pub unsafe fn blend_solid_row_avx2(
     a: u8,
     bgrx: bool,
 ) {
-    let sa = a as u32;
+    if a == 0 || count == 0 {
+        return;
+    }
+    if a == 255 {
+        let packed = if bgrx {
+            pack_rgb_const::<true>(r, g, b)
+        } else {
+            pack_rgb_const::<false>(r, g, b)
+        };
+        let fill = _mm256_set1_epi32(packed as i32);
+        let mut i = 0usize;
+        while i + 8 <= count {
+            unsafe { _mm256_storeu_si256(dst.add(i) as *mut __m256i, fill) };
+            i += 8;
+        }
+        while i < count {
+            unsafe { dst.add(i).write(packed) };
+            i += 1;
+        }
+        return;
+    }
+    let sa = u32::from(a);
     let inv = 255 - sa;
-    let sr = r as u32 * sa;
-    let sg = g as u32 * sa;
-    let sb = b as u32 * sa;
+    let sr = u32::from(r) * sa;
+    let sg = u32::from(g) * sa;
+    let sb = u32::from(b) * sa;
     let (c0, c1, c2) = if bgrx {
         ((sb + 128) as i16, (sg + 128) as i16, (sr + 128) as i16)
     } else {
@@ -125,9 +199,7 @@ pub unsafe fn blend_solid_row_avx2(
     };
     let zero = _mm256_setzero_si256();
     let inv16 = _mm256_set1_epi16(inv as i16);
-    let bias16 = _mm256_setr_epi16(
-        c0, c1, c2, 0, c0, c1, c2, 0, c0, c1, c2, 0, c0, c1, c2, 0,
-    );
+    let bias16 = _mm256_setr_epi16(c0, c1, c2, 0, c0, c1, c2, 0, c0, c1, c2, 0, c0, c1, c2, 0);
     let rgb_mask = _mm256_set1_epi32(0x00FF_FFFFu32 as i32);
 
     let mut i = 0usize;
@@ -143,12 +215,20 @@ pub unsafe fn blend_solid_row_avx2(
         unsafe { _mm256_storeu_si256(dst.add(i) as *mut __m256i, out) };
         i += 8;
     }
-    while i < count {
-        unsafe {
-            let p = dst.add(i);
-            p.write(blend_solid_px(*p, sr, sg, sb, inv, bgrx));
+    if i < count {
+        let bias_rb = if bgrx {
+            ((sr + 128) << 16) | (sb + 128)
+        } else {
+            ((sb + 128) << 16) | (sr + 128)
+        };
+        let bias_g = sg + 128;
+        while i < count {
+            unsafe {
+                let p = dst.add(i);
+                p.write(swar_blend_solid_px(*p, bias_rb, bias_g, inv));
+            }
+            i += 1;
         }
-        i += 1;
     }
 }
 
@@ -166,20 +246,23 @@ pub unsafe fn composite_rgba_row_transparent_avx2(
     count: usize,
     bgrx: bool,
 ) {
+    if count == 0 {
+        return;
+    }
     let shuf_opaque: __m256i = if bgrx {
         _mm256_setr_epi8(
-            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
-            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128,
+            2, 1, 0, -128, 6, 5, 4, -128, 10, 9, 8, -128, 14, 13, 12, -128, 2, 1, 0, -128, 6, 5, 4,
+            -128, 10, 9, 8, -128, 14, 13, 12, -128,
         )
     } else {
         _mm256_setr_epi8(
-            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
-            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128,
+            0, 1, 2, -128, 4, 5, 6, -128, 8, 9, 10, -128, 12, 13, 14, -128, 0, 1, 2, -128, 4, 5, 6,
+            -128, 8, 9, 10, -128, 12, 13, 14, -128,
         )
     };
     let alpha_bcast = _mm256_setr_epi8(
-        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
-        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15,
+        3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15, 3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11,
+        11, 15, 15, 15, 15,
     );
     let zero = _mm256_setzero_si256();
     let all_ff = _mm256_set1_epi8(-1);
@@ -217,11 +300,17 @@ pub unsafe fn composite_rgba_row_transparent_avx2(
         let inv_hi = _mm256_sub_epi16(v255, a_hi);
 
         let t_lo = _mm256_add_epi16(
-            _mm256_add_epi16(_mm256_mullo_epi16(s_lo, a_lo), _mm256_mullo_epi16(d_lo, inv_lo)),
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(s_lo, a_lo),
+                _mm256_mullo_epi16(d_lo, inv_lo),
+            ),
             v128,
         );
         let t_hi = _mm256_add_epi16(
-            _mm256_add_epi16(_mm256_mullo_epi16(s_hi, a_hi), _mm256_mullo_epi16(d_hi, inv_hi)),
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(s_hi, a_hi),
+                _mm256_mullo_epi16(d_hi, inv_hi),
+            ),
             v128,
         );
         let o_lo = _mm256_srli_epi16(_mm256_add_epi16(t_lo, _mm256_srli_epi16(t_lo, 8)), 8);
@@ -231,139 +320,14 @@ pub unsafe fn composite_rgba_row_transparent_avx2(
         unsafe { _mm256_storeu_si256(dst.add(i) as *mut __m256i, out) };
         i += 8;
     }
-    while i < count {
-        let s = unsafe { core::slice::from_raw_parts(src.add(i * 4), 4) };
-        unsafe {
-            let p = dst.add(i);
-            p.write(blend_rgba_px(s, *p, bgrx));
-        }
-        i += 1;
+    if i < count {
+        let rem = count - i;
+        let tail_src = unsafe { core::slice::from_raw_parts(src.add(i * 4), rem * 4) };
+        let tail_dst = unsafe { core::slice::from_raw_parts_mut(dst.add(i), rem) };
+        composite_rgba_row_transparent_scalar(tail_src, tail_dst, bgrx);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ref_blend_px(r: u8, g: u8, b: u8, a: u8, dst: u32, bgrx: bool) -> u32 {
-        if a == 0 {
-            return dst;
-        }
-        if a == 255 {
-            return pack_rgba_px(&[r, g, b, 255], bgrx);
-        }
-        let sa = a as u32;
-        let inv = 255 - sa;
-        let (dr, dg, db) = unpack_rgb_px(dst, bgrx);
-        let or = ((r as u32 * sa + dr as u32 * inv + 127) / 255) as u8;
-        let og = ((g as u32 * sa + dg as u32 * inv + 127) / 255) as u8;
-        let ob = ((b as u32 * sa + db as u32 * inv + 127) / 255) as u8;
-        if bgrx {
-            (ob as u32) | ((og as u32) << 8) | ((or as u32) << 16)
-        } else {
-            (or as u32) | ((og as u32) << 8) | ((ob as u32) << 16)
-        }
-    }
-
-    #[test]
-    fn exact_div255_matches_integer_division_for_full_domain() {
-        for x in 0u32..=255 * 255 {
-            assert_eq!(exact_div255(x), ((x + 127) / 255) as u8, "x={x}");
-        }
-    }
-
-    #[test]
-    fn scalar_and_avx2_blend_match_reference_across_formats_and_lengths() {
-        for bgrx in [false, true] {
-            for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 33] {
-                let base_dst: Vec<u32> = (0..len)
-                    .map(|i| {
-                        let r = ((i * 53 + 17) & 0xFF) as u8;
-                        let g = ((i * 97 + 41) & 0xFF) as u8;
-                        let b = ((i * 193 + 73) & 0xFF) as u8;
-                        let hi = if i % 2 == 0 { 0xFF00_0000 } else { 0xA500_0000 };
-                        pack_rgba_px(&[r, g, b, 255], bgrx) | hi
-                    })
-                    .collect();
-
-                // 1. Solid alpha fill (shadows + translucent overlays).
-                for &(r, g, b, a) in &[
-                    (0u8, 0, 0, 44),
-                    (0, 0, 0, 88),
-                    (56, 189, 248, 36),
-                    (255, 128, 1, 254),
-                ] {
-                    let expected: Vec<u32> = base_dst
-                        .iter()
-                        .map(|&d| ref_blend_px(r, g, b, a, d, bgrx))
-                        .collect();
-                    let mut scalar = base_dst.clone();
-                    blend_solid_row_scalar(&mut scalar, r, g, b, a, bgrx);
-                    assert_eq!(scalar, expected);
-
-                    #[cfg(target_arch = "x86_64")]
-                    if std::arch::is_x86_feature_detected!("avx2") {
-                        let mut avx = base_dst.clone();
-                        unsafe {
-                            blend_solid_row_avx2(avx.as_mut_ptr(), avx.len(), r, g, b, a, bgrx);
-                        }
-                        assert_eq!(avx, expected);
-                    }
-                }
-
-                // 2. Transparent RGBA composite: all-opaque, all-transparent, and mixed edge spans.
-                let patterns: [Vec<u8>; 3] = [
-                    // All opaque
-                    (0..len)
-                        .flat_map(|i| [((i * 29) & 255) as u8, ((i * 71) & 255) as u8, 200, 255])
-                        .collect(),
-                    // All transparent
-                    (0..len).flat_map(|_| [12u8, 34, 56, 0]).collect(),
-                    // Mixed: opaque, transparent, AA corners, frosted 0.97
-                    (0..len)
-                        .flat_map(|i| {
-                            let a = [0u8, 1, 44, 127, 128, 247, 254, 255][i % 8];
-                            [
-                                ((i * 37 + 11) & 255) as u8,
-                                ((i * 83 + 23) & 255) as u8,
-                                ((i * 149 + 5) & 255) as u8,
-                                a,
-                            ]
-                        })
-                        .collect(),
-                ];
-                for src in &patterns {
-                    let expected: Vec<u32> = (0..len)
-                        .map(|i| {
-                            ref_blend_px(
-                                src[i * 4],
-                                src[i * 4 + 1],
-                                src[i * 4 + 2],
-                                src[i * 4 + 3],
-                                base_dst[i],
-                                bgrx,
-                            )
-                        })
-                        .collect();
-                    let mut scalar = base_dst.clone();
-                    composite_rgba_row_transparent_scalar(src, &mut scalar, bgrx);
-                    assert_eq!(scalar, expected);
-
-                    #[cfg(target_arch = "x86_64")]
-                    if std::arch::is_x86_feature_detected!("avx2") {
-                        let mut avx = base_dst.clone();
-                        unsafe {
-                            composite_rgba_row_transparent_avx2(
-                                src.as_ptr(),
-                                avx.as_mut_ptr(),
-                                avx.len(),
-                                bgrx,
-                            );
-                        }
-                        assert_eq!(avx, expected);
-                    }
-                }
-            }
-        }
-    }
-}
+#[path = "tests/blend.rs"]
+mod tests;

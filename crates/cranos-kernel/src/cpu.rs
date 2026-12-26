@@ -23,9 +23,7 @@ pub struct CpuFeatures {
     pub fma: bool,
     pub f16c: bool,
     pub avx_vnni: bool,
-    pub x2apic: bool,
     pub pat: bool,
-    pub pdpe1gb: bool,
 }
 
 impl CpuFeatures {
@@ -60,16 +58,6 @@ pub fn detect_features() -> CpuFeatures {
         }
     };
     let max_ext = __cpuid(0x8000_0000).eax;
-    let ext1 = if max_ext >= 0x8000_0001 {
-        __cpuid(0x8000_0001)
-    } else {
-        core::arch::x86_64::CpuidResult {
-            eax: 0,
-            ebx: 0,
-            ecx: 0,
-            edx: 0,
-        }
-    };
 
     let mut brand = [0u8; 48];
     let mut brand_len = 0usize;
@@ -105,9 +93,7 @@ pub fn detect_features() -> CpuFeatures {
         fma: xcr0_avx && ((leaf1.ecx & (1 << 12)) != 0),
         f16c: xcr0_avx && ((leaf1.ecx & (1 << 29)) != 0),
         avx_vnni: xcr0_avx && ((leaf7_1.eax & (1 << 4)) != 0),
-        x2apic: (leaf1.ecx & (1 << 21)) != 0,
         pat: (leaf1.edx & (1 << 16)) != 0,
-        pdpe1gb: (ext1.edx & (1 << 26)) != 0,
     }
 }
 

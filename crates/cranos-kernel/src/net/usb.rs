@@ -1,9 +1,9 @@
 //! Single-owner L2 Ethernet frame bridge between the bare-metal xHCI USB CDC-NCM
 //! driver and one scoped VR guest (`usb0` TAP interface).
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_runtime::{
+    kernel_tail_apps_pol_hotpath::write_usb_net_status_json,
     surface::Binding,
     usb_ipv6::UsbIpv6Stack,
     usb_ncm::{NtbParams, UsbNetBridge},
@@ -98,24 +98,7 @@ pub fn flush_tx(stack: &mut UsbIpv6Stack) {
 
 pub fn status_json() -> String {
     let s = bridge().stats();
-    format!(
-        r#"{{"link_up":{},"vendor":"{:04x}","product":"{:04x}","mac":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","leased":{},"rx_frames":{},"tx_frames":{},"rx_dropped":{},"tx_dropped":{},"tx_queue_drops":{},"tx_peak_queued":{},"rx_errors":{}}}"#,
-        s.link_up,
-        s.vendor,
-        s.product,
-        s.mac[0],
-        s.mac[1],
-        s.mac[2],
-        s.mac[3],
-        s.mac[4],
-        s.mac[5],
-        s.leased,
-        s.rx_frames,
-        s.tx_frames,
-        s.rx_dropped,
-        s.tx_dropped,
-        s.tx_queue_drops,
-        s.tx_peak_queued,
-        s.rx_errors,
-    )
+    let mut out = String::new();
+    write_usb_net_status_json(&mut out, &s);
+    out
 }

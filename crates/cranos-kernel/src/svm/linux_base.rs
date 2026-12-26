@@ -7,7 +7,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use cranos_runtime::guest_kernel;
-use cranos_runtime::linux_base::{self, BootIdentity, KEY};
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    compute_linux_base_identity_async, populate_linux_base_cookie, validate_linux_base_checkpoint,
+};
+use cranos_runtime::linux_base::{self, KEY};
 use cranos_runtime::vm_snapshot::{SnapshotCookie, SnapshotImage};
 
 const INITRD: &str = "/EFI/cranos/CRANOSBL.CPO";
@@ -79,11 +82,14 @@ impl Preparation {
         let Some(snap) = snapshots::get_snapshot(KEY) else {
             return Err(String::from("guest ended without a Linux checkpoint"));
         };
-        if !snap
-            .manifest
-            .matches_guest(KEY, image, None, mem_mib, vcpus)
-            || !linux_base::ready(&snap.manifest, snap.cookie_version())
-        {
+        if !validate_linux_base_checkpoint(
+            &snap.manifest,
+            snap.cookie_version(),
+            KEY,
+            image,
+            mem_mib,
+            vcpus,
+        ) {
             return Err(String::from("invalid Linux checkpoint"));
         }
         crate::kprintln!("[linux-base] ready in RAM, disk save queued");
@@ -106,14 +112,9 @@ pub(super) async fn identity(initrd: &Arc<Vec<u8>>) -> SnapshotImage {
     {
         return hit.image;
     }
-    let mut id = BootIdentity::start(OWN_KERNEL_ID.len(), initrd.len(), GUEST_TOOLS.len());
-    for bytes in [OWN_KERNEL_ID.as_bytes(), initrd.as_slice(), GUEST_TOOLS.bytes()] {
-        for chunk in bytes.chunks(4 << 20) {
-            id.add(chunk);
-            cranos_runtime::checkpoint().await;
-        }
-    }
-    let image = id.finish();
+    let image =
+        compute_linux_base_identity_async(OWN_KERNEL_ID.as_bytes(), initrd, GUEST_TOOLS.bytes())
+            .await;
     *IDENTITY.lock() = Some(CachedIdentity {
         initrd: Arc::downgrade(initrd),
         image,
@@ -145,9 +146,6 @@ pub(super) async fn restore(
     };
     let generation = snap.clones_spawned.load(Ordering::Relaxed) + 1;
     let mut cookie = snapshots::make_fresh_cookie(generation, "", "");
-    cookie.flags = linux_base::affinity(vcpus, allowed).ok_or("invalid Linux CPU count")?;
-    for word in &mut cookie.rng64 {
-        *word = crate::pal::try_rdrand_u64().ok_or("no fresh entropy for Linux")?;
-    }
+    populate_linux_base_cookie(&mut cookie, vcpus, allowed, crate::pal::try_rdrand_u64)?;
     Ok((snap, cookie))
 }

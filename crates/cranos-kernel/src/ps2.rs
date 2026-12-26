@@ -1,4 +1,6 @@
-use cranos_runtime::keyboard::{Ps2Light, ps2_usage};
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    Ps2ControllerDecoder, Ps2DecodeEvent, ps2_resume_ctrl_byte,
+};
 
 use crate::serial::{inb, outb};
 use crate::{cpu, input};
@@ -7,15 +9,10 @@ const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
 const CMD_READ_CTR: u8 = 0x20;
 const CMD_WRITE_CTR: u8 = 0x60;
-const CTR_KBDDIS: u8 = 0x10;
-const CTR_XLATE: u8 = 0x40;
 const CTRL_WAIT_SPINS: usize = 4096;
 
 static mut PRESENT: bool = false;
-/// The held modifier keys, as in the first byte of a USB keyboard report.
-static mut MODIFIERS: u8 = 0;
-static mut EXTENDED: bool = false;
-static mut LIGHT: Ps2Light = Ps2Light::new();
+static mut DECODER: Ps2ControllerDecoder = Ps2ControllerDecoder::new();
 
 unsafe fn wait_ibf_clear() -> bool {
     for _ in 0..CTRL_WAIT_SPINS {
@@ -69,9 +66,7 @@ pub fn init() {
 pub fn resume_after_s3() {
     init();
     unsafe {
-        MODIFIERS = 0;
-        EXTENDED = false;
-        LIGHT = Ps2Light::new();
+        (*(&raw mut DECODER)).reset();
     }
     input::push_modifiers(0);
     input::keys_lost();
@@ -88,8 +83,9 @@ pub fn resume_after_s3() {
             return;
         }
         let cmd = inb(DATA_PORT);
-        let desired = (cmd | CTR_XLATE) & !CTR_KBDDIS;
-        if desired != cmd && wait_ibf_clear() {
+        if let Some(desired) = ps2_resume_ctrl_byte(cmd)
+            && wait_ibf_clear()
+        {
             outb(STATUS_PORT, CMD_WRITE_CTR);
             if wait_ibf_clear() {
                 outb(DATA_PORT, desired);
@@ -104,51 +100,23 @@ pub fn poll() {
         if !PRESENT {
             return;
         }
+        let decoder = &mut *(&raw mut DECODER);
         for _ in 0..32 {
             let st = inb(STATUS_PORT);
             if (st & 0x01) == 0 {
                 break;
             }
             let byte = inb(DATA_PORT);
-            if (st & 0x20) != 0 {
-                // Ignore any stray AUX byte (mouse input comes over USB xHCI).
-                continue;
-            }
-
-            if (*(&raw mut LIGHT)).answer(byte) {
-                continue;
-            }
-            // The keyboard had no more room for its codes.
-            if byte == 0x00 || byte == 0xFF {
-                EXTENDED = false;
-                input::keys_lost();
-                continue;
-            }
-            if byte == 0xE0 {
-                EXTENDED = true;
-                continue;
-            }
-            let ext = EXTENDED;
-            EXTENDED = false;
-
-            let released = (byte & 0x80) != 0;
-            let code = byte & 0x7F;
-            match ps2_usage(code, ext) {
-                Some(usage @ 0xE0..=0xE7) => {
-                    let bit = 1 << (usage - 0xE0);
-                    let next = if released { MODIFIERS & !bit } else { MODIFIERS | bit };
-                    if next != MODIFIERS {
-                        MODIFIERS = next;
-                        input::push_modifiers(next);
-                    }
-                }
-                Some(usage) => input::push_key(usage, !released),
-                None => {}
+            match decoder.process_byte((st & 0x20) != 0, byte) {
+                Ps2DecodeEvent::Ignored | Ps2DecodeEvent::LightAck => {}
+                Ps2DecodeEvent::KeysLost => input::keys_lost(),
+                Ps2DecodeEvent::Modifiers(next) => input::push_modifiers(next),
+                Ps2DecodeEvent::Key { usage, pressed } => input::push_key(usage, pressed),
             }
         }
         // The controller takes a byte when it passed on the last one.
         if (inb(STATUS_PORT) & 0x02) == 0
-            && let Some(byte) = (*(&raw mut LIGHT)).next(input::caps_lock(), cpu::now_nanos())
+            && let Some(byte) = decoder.next_led_byte(input::caps_lock(), cpu::now_nanos())
         {
             outb(DATA_PORT, byte);
         }

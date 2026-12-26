@@ -4,10 +4,12 @@
 //! name until then, and also without a picture.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    sorted_keys_contains, write_icon_filename_into, write_program_icon_name_into,
+};
 use cranos_runtime::linux_app::{Entry, image_disk};
 use cranos_shell::icons::AppIcon;
 use cranos_shell::picture::Picture;
@@ -72,14 +74,19 @@ pub fn step() -> bool {
         }
         let mut shelf = SHELF.lock();
         let Some(key) = shelf.wanted.pop() else {
-            if shelf.looks.first().is_some_and(|&at| at <= crate::cpu::now_nanos()) {
+            if shelf
+                .looks
+                .first()
+                .is_some_and(|&at| at <= crate::cpu::now_nanos())
+            {
                 shelf.looks.remove(0);
-                let mut keys: Vec<Key> =
-                    live_window::catalog().iter().map(key_of).collect();
+                let mut keys: Vec<Key> = live_window::catalog().iter().map(key_of).collect();
                 keys.sort();
                 keys.dedup();
                 let before = shelf.pictures.len();
-                shelf.pictures.retain(|key, _| keys.contains(key));
+                shelf
+                    .pictures
+                    .retain(|key, _| sorted_keys_contains(&keys, key));
                 shelf.changed |= shelf.pictures.len() != before;
                 shelf.wanted = keys;
                 shelf.failed = false;
@@ -87,7 +94,9 @@ pub fn step() -> bool {
             return core::mem::take(&mut shelf.changed);
         };
         look.start(async move {
-            let (disk, name) = (image_disk(&key.0), format!("{}.icon", key.1));
+            let disk = image_disk(&key.0);
+            let mut name = String::new();
+            write_icon_filename_into(&key.1, &mut name);
             let file = read_later(|| crate::ext4::read_container_app_file(&disk, &name)).await;
             (key, file)
         });
@@ -101,7 +110,11 @@ pub fn step() -> bool {
     let mut shelf = SHELF.lock();
     match picture {
         Ok(Some(new)) => {
-            if !shelf.pictures.get(&key).is_some_and(|old| old.is_same(&new)) {
+            if !shelf
+                .pictures
+                .get(&key)
+                .is_some_and(|old| old.is_same(&new))
+            {
                 shelf.pictures.insert(key, new);
                 shelf.changed = true;
             }
@@ -124,5 +137,12 @@ pub fn icon(entry: Option<usize>, label: &str) -> AppIcon {
 
 /// Programs with a picture as `image/program`, for `/desktop`.
 pub fn names() -> Vec<String> {
-    SHELF.lock().pictures.keys().map(|(image, program)| format!("{image}/{program}")).collect()
+    let shelf = SHELF.lock();
+    let mut out = Vec::with_capacity(shelf.pictures.len());
+    for (image, program) in shelf.pictures.keys() {
+        let mut s = String::new();
+        write_program_icon_name_into(image, program, &mut s);
+        out.push(s);
+    }
+    out
 }

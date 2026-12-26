@@ -1,5 +1,9 @@
 //! The menu and the application tool share boot-local addresses. Display names
 //! can coincide. Each provider resolves the address under its own lock.
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    AppEntryJsonView, write_app_entries_list_json, write_app_entry_json,
+    write_missing_key_error_into,
+};
 use cranos_runtime::lifecycle::{Command, Status};
 
 pub struct Entry {
@@ -11,23 +15,23 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn json(&self) -> String {
+    fn as_json_view(&self) -> AppEntryJsonView<'_> {
         let status = self.status;
-        let controls = self
-            .controls
-            .iter()
-            .map(|name| format!(r#""{}""#, crate::tools::json_escape(name)))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            r#"{{"handle":{},"run":{},"surface":{},"name":"{}","kind":"{}","pinned":{},"controls":[{controls}]}}"#,
-            status.handle,
-            status.run.unwrap_or(0),
-            status.surface.unwrap_or(0),
-            crate::tools::json_escape(&self.name),
-            self.kind,
-            self.pinned
-        )
+        AppEntryJsonView {
+            handle: status.handle,
+            run: status.run.unwrap_or(0),
+            surface: status.surface.unwrap_or(0),
+            name: &self.name,
+            kind: self.kind,
+            pinned: self.pinned,
+            controls: &self.controls,
+        }
+    }
+
+    fn json(&self) -> String {
+        let mut out = String::new();
+        write_app_entry_json(&mut out, &self.as_json_view());
+        out
     }
 }
 
@@ -80,20 +84,20 @@ pub fn tool(json: &str) -> Result<String, String> {
     let number = |key| {
         extract_json_u64(json, key)
             .filter(|&n| n != 0)
-            .ok_or_else(|| format!("missing {key}"))
+            .ok_or_else(|| {
+                let mut msg = String::new();
+                write_missing_key_error_into(key, &mut msg);
+                msg
+            })
     };
     let control;
     let input;
     let command = match extract_json_str(json, "action").as_deref() {
         Some("list") => {
-            return Ok(format!(
-                "[{}]",
-                entries()
-                    .iter()
-                    .map(Entry::json)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ));
+            let list = entries();
+            let mut out = String::new();
+            write_app_entries_list_json(&mut out, list.iter().map(Entry::as_json_view));
+            return Ok(out);
         }
         Some("metrics") => return crate::native::metrics(number("handle")?, number("run")?),
         Some("open") => Command::Open,

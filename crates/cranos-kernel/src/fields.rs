@@ -2,6 +2,9 @@
 
 use alloc::string::String;
 
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    is_field_reply_changed, next_terminal_overflow, press_field_key,
+};
 use cranos_runtime::text_edit::{EditKey, History, Reply, Rules, TextEdit};
 
 use crate::desktop::InputTarget;
@@ -10,11 +13,19 @@ use crate::ui::UiShared;
 use crate::ui_kit::Shared;
 
 /// Text of a field with one line.
-pub const LINE: Rules = Rules { lines: 1, max: 512, secret: false };
+pub const LINE: Rules = Rules {
+    lines: 1,
+    max: 512,
+    secret: false,
+};
 const FILE_NAME: Rules = Rules { max: 255, ..LINE };
 const COMMAND: Rules = Rules { max: 2048, ..LINE };
 /// Text of the editor.
-pub const PAGE: Rules = Rules { lines: 240, max: 240 * 160, secret: false };
+pub const PAGE: Rules = Rules {
+    lines: 240,
+    max: 240 * 160,
+    secret: false,
+};
 
 impl UiShared {
     fn field_text(&mut self) -> Option<(&mut String, Rules)> {
@@ -28,7 +39,13 @@ impl UiShared {
             InputTarget::WebQuery => (&mut self.web.query, LINE),
             InputTarget::TerminalCmd => (&mut self.terminal.input, COMMAND),
             InputTarget::WifiSsid => (&mut self.wifi.ssid_input, LINE),
-            InputTarget::WifiPassphrase => (&mut self.wifi.passphrase_input, Rules { secret: true, ..LINE }),
+            InputTarget::WifiPassphrase => (
+                &mut self.wifi.passphrase_input,
+                Rules {
+                    secret: true,
+                    ..LINE
+                },
+            ),
             InputTarget::ContainerLabel => (&mut self.container_editor.as_mut()?.label, LINE),
             InputTarget::InstallerQuery => (&mut self.installer_query, LINE),
             InputTarget::None => return None,
@@ -38,7 +55,11 @@ impl UiShared {
     /// Cursor of the field that gets the keys. A field without a key before has its cursor at the end.
     pub fn cursor(&self) -> TextEdit {
         let (field, edit) = self.field;
-        let edit = if field == self.desktop.active_input { edit } else { TextEdit::default() };
+        let edit = if field == self.desktop.active_input {
+            edit
+        } else {
+            TextEdit::default()
+        };
         match self.desktop.active_input {
             // The screen shows dots.
             InputTarget::WifiPassphrase => edit.hidden(&self.wifi.passphrase_input).1,
@@ -56,7 +77,14 @@ impl UiShared {
         if let Some(edit) = edit {
             // The mouse selects between the dots of a password.
             let secret = field == InputTarget::WifiPassphrase;
-            self.field = (field, if secret { edit.revealed(&self.wifi.passphrase_input) } else { edit });
+            self.field = (
+                field,
+                if secret {
+                    edit.revealed(&self.wifi.passphrase_input)
+                } else {
+                    edit
+                },
+            );
             self.caret_visible = true;
         }
     }
@@ -64,17 +92,21 @@ impl UiShared {
     /// Opens a text in the editor. The cursor stands at its start, where the page also starts.
     pub fn open_in_editor(&mut self, name: &str, source: &str, is_asm: bool) {
         self.editor.load_source(name, source, is_asm);
-        self.field = (InputTarget::EditorBody, TextEdit::at(&self.editor.source, 0));
+        self.field = (
+            InputTarget::EditorBody,
+            TextEdit::at(&self.editor.source, 0),
+        );
     }
 
-    /// Changes of the text in a field for Ctrl+Z.
-    fn history(&mut self, field: InputTarget) -> &mut History {
-        let known = self.histories.iter().position(|(of, _)| *of == field);
-        let at = known.unwrap_or_else(|| {
-            self.histories.push((field, History::default()));
-            self.histories.len() - 1
-        });
-        &mut self.histories[at].1
+    /// Returns the `histories` index for `field`, creating an empty slot once if absent.
+    fn history_index(&mut self, field: InputTarget) -> usize {
+        self.histories
+            .iter()
+            .position(|(of, _)| *of == field)
+            .unwrap_or_else(|| {
+                self.histories.push((field, History::default()));
+                self.histories.len() - 1
+            })
     }
 }
 
@@ -103,16 +135,21 @@ pub fn press(
     ctrl: bool,
     rules: Rules,
 ) -> Reply {
-    match history.key(edit, text, key, shift, ctrl, rules) {
-        Reply::Paste => history.paste(edit, text, &crate::clipboard::current_text().unwrap_or_default(), rules),
-        reply => {
-            if let Reply::Copy(part) | Reply::Cut(part) = &reply {
-                // A text that is too long for the clipboard leaves the older one there.
-                let _ = crate::clipboard::set_host_text("CranOS", part);
-            }
-            reply
-        }
-    }
+    press_field_key(
+        text,
+        edit,
+        history,
+        Some(key),
+        false,
+        shift,
+        ctrl,
+        rules,
+        crate::clipboard::current_text,
+        |part| {
+            // A text that is too long for the clipboard leaves the older one there.
+            let _ = crate::clipboard::set_host_text("CranOS", part);
+        },
+    )
 }
 
 /// Gives a key to the field that has the focus. Returns false when the field does not use it.
@@ -124,22 +161,37 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
     let s = &mut *guard;
     let target = s.desktop.active_input;
     let tab = key == KeyCode::Tab && target == InputTarget::EditorBody;
-    let mut edit = if s.field.0 == target { s.field.1 } else { TextEdit::default() };
+    let mut edit = if s.field.0 == target {
+        s.field.1
+    } else {
+        TextEdit::default()
+    };
     let edit_key = edit_key(key);
     if edit_key.is_none() && !tab {
         return false;
     }
-    let mut history = core::mem::take(s.history(target));
+    let hist_idx = s.history_index(target);
+    let mut history = core::mem::take(&mut s.histories[hist_idx].1);
     let Some((text, rules)) = s.field_text() else {
         return false;
     };
-    let reply = match edit_key {
-        Some(key) => press((text, &mut edit, &mut history), key, shift, ctrl, rules),
-        None => history.paste(&mut edit, text, "  ", rules),
-    };
+    let reply = press_field_key(
+        text,
+        &mut edit,
+        &mut history,
+        edit_key,
+        tab,
+        shift,
+        ctrl,
+        rules,
+        crate::clipboard::current_text,
+        |part| {
+            let _ = crate::clipboard::set_host_text("CranOS", part);
+        },
+    );
     let empty = text.is_empty();
-    *s.history(target) = history;
-    let changed = matches!(reply, Reply::Changed | Reply::Cut(_) | Reply::Full);
+    s.histories[hist_idx].1 = history;
+    let changed = is_field_reply_changed(&reply);
     match target {
         _ if reply == Reply::Ignored => return false,
         InputTarget::EditorBody => {
@@ -149,7 +201,10 @@ pub fn key(shared: &Shared, key: KeyCode, shift: bool, ctrl: bool, alt: bool) ->
             }
         }
         // The terminal runs no command that lost its end.
-        InputTarget::TerminalCmd => s.terminal.input_overflow = !empty && (s.terminal.input_overflow || reply == Reply::Full),
+        InputTarget::TerminalCmd => {
+            s.terminal.input_overflow =
+                next_terminal_overflow(s.terminal.input_overflow, empty, &reply);
+        }
         _ => {}
     }
     s.field = (target, edit);

@@ -1,14 +1,14 @@
 //! Kernel status and self-test diagnostics wrapper for
 //! [`cranos_runtime::print_spool_policy`].
 
-use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::print_spool_policy::{
-    MAX_COPIES_PER_JOB, MAX_SPOOL_JOBS, PRINT_POLICY_VERSION, PrintSpoolPolicyConfig,
-    PrintSpoolSelftestReport, run_selftest,
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    PrintSpoolKernelView, write_print_spool_policy_json, write_print_spool_selftest_json,
 };
-use serde_json::json;
+use cranos_runtime::print_spool_policy::{
+    MAX_COPIES_PER_JOB, PrintSpoolPolicyConfig, PrintSpoolSelftestReport, run_selftest,
+};
 
 use crate::sync::SpinMutex;
 use crate::{lock_screen, net};
@@ -52,56 +52,21 @@ pub fn policy_json() -> String {
     let (queries, cfg, last_selftest) = {
         let mut st = PRINT_SPOOL_STATE.lock();
         st.queries = st.queries.saturating_add(1);
-        let selftest = st.last_selftest.as_ref().map(|r| {
-            json!({
-                "passed": r.passed,
-                "airgap_lan_block_verified": r.airgap_lan_block_verified,
-                "physical_confirm_and_isolation_verified": r.physical_confirm_and_isolation_verified,
-                "quota_and_payload_guard_verified": r.quota_and_payload_guard_verified,
-                "title_sanitize_and_lock_redact_verified": r.title_sanitize_and_lock_redact_verified,
-                "codec_crc_verified": r.codec_crc_verified,
-                "detail": r.detail,
-            })
-        });
-        (st.queries, st.policy, selftest)
+        (st.queries, st.policy, st.last_selftest.clone())
     };
 
-    let out = json!({
-        "ok": true,
-        "queries": queries,
-        "codec": {
-            "magic": "CRNPRN01",
-            "version": PRINT_POLICY_VERSION,
-            "generation": cfg.generation,
+    let mut out = String::new();
+    write_print_spool_policy_json(
+        &mut out,
+        &PrintSpoolKernelView {
+            queries,
+            policy: &cfg,
+            lock_screen_active,
+            airgap_enabled,
+            last_selftest: last_selftest.as_ref(),
         },
-        "policy": {
-            "default_target_id": cfg.default_target_id,
-            "require_confirm_for_physical_print": cfg.require_confirm_for_physical_print,
-            "block_lan_on_airgap": cfg.block_lan_on_airgap,
-            "redact_titles_on_lock": cfg.redact_titles_on_lock,
-            "max_pages_per_job": cfg.max_pages_per_job,
-            "max_payload_kib": cfg.max_payload_kib,
-            "max_jobs_per_submitter": cfg.max_jobs_per_submitter,
-            "max_copies": cfg.max_copies,
-            "spool_ring_capacity": MAX_SPOOL_JOBS,
-        },
-        "portal_guards": {
-            "container_physical_confirm_mandatory": true,
-            "cross_container_job_isolation": true,
-            "offline_pdf_export_available": true,
-            "executable_magic_blocked": true,
-        },
-        "live_environment": {
-            "lock_screen_active": lock_screen_active,
-            "airgap_enabled": airgap_enabled,
-            "lan_ipp_blocked": airgap_enabled && cfg.block_lan_on_airgap,
-            "physical_dispatch_paused": lock_screen_active,
-            "job_titles_redacted": lock_screen_active && cfg.redact_titles_on_lock,
-        },
-        "last_selftest": last_selftest,
-    })
-    .to_string();
-    format!("{out}\n")
+    );
+    out
 }
 
 /// Runs the built-in print portal, isolation, print-bomb quota, and `CRNPRN01` self-test
@@ -109,7 +74,8 @@ pub fn policy_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let body = format!("{}\n", report.to_json());
+    let mut body = String::new();
+    write_print_spool_selftest_json(&mut body, &report);
     {
         let mut st = PRINT_SPOOL_STATE.lock();
         st.last_selftest = Some(report);

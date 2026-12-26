@@ -2,7 +2,11 @@
 
 use alloc::vec::Vec;
 
-use cranos_runtime::brightness::{Answer, LOWEST, Mailbox, PAUSE_NS, Registers, Work};
+use cranos_runtime::brightness::{Mailbox, Registers, Work};
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    BrightnessTickOutcome, apply_brightness_answer, clamp_brightness_percent,
+    next_brightness_poll_ns, sync_brightness_dark_mode,
+};
 
 use crate::pci::{pci_read8, pci_write8};
 use crate::sync::SpinMutex;
@@ -57,7 +61,7 @@ pub fn set(percent: u8) {
     if let State::Found(display) = &mut *STATE.lock()
         && display.percent.is_some()
     {
-        let percent = percent.clamp(LOWEST, 100);
+        let percent = clamp_brightness_percent(percent);
         display.percent = Some(percent);
         display.target = Some(percent);
     }
@@ -79,48 +83,75 @@ pub fn poll(now_ns: u64, wanted: bool, dark: bool) -> bool {
     if matches!(*state, State::Unknown) && (wanted || dark) {
         *state = find().map_or(State::None, State::Found);
     }
-    let State::Found(display) = &mut *state else { return false };
+    let State::Found(display) = &mut *state else {
+        return false;
+    };
     if now_ns < display.next_ns {
         return false;
     }
-    display.next_ns = now_ns.saturating_add(PAUSE_NS);
-    if core::mem::replace(&mut display.rests, dark) != dark {
-        // An unknown brightness first needs the answer of the GPU.
-        display.target = display.percent.map(|percent| if dark { LOWEST } else { percent });
-    }
+    display.next_ns = next_brightness_poll_ns(now_ns);
+    // An unknown brightness first needs the answer of the GPU.
+    sync_brightness_dark_mode(
+        &mut display.rests,
+        dark,
+        display.percent,
+        &mut display.target,
+    );
     let Some(work) = &mut display.work else {
         if let Some(target) = display.target.take() {
             display.work = Some(Work::set(display.mailbox, &mut display.gpu, target));
         }
         return false;
     };
-    let Some(answer) = work.poll(&mut display.gpu) else { return false };
+    let Some(answer) = work.poll(&mut display.gpu) else {
+        return false;
+    };
     display.work = None;
-    match answer {
-        // The panel is bright after the start, so an unknown number is no reason to hide the control.
-        Answer::Is(percent) => {
-            display.percent = Some(percent.unwrap_or(100).max(LOWEST));
-            display.target = display.rests.then_some(LOWEST);
-        }
-        Answer::Done => return false,
-        Answer::Silent => {
+    match apply_brightness_answer(
+        answer,
+        display.rests,
+        &mut display.percent,
+        &mut display.target,
+    ) {
+        BrightnessTickOutcome::Updated => true,
+        BrightnessTickOutcome::NoUiChange => false,
+        BrightnessTickOutcome::GpuSilent => {
             crate::kprintln!("[brightness] the GPU does not answer");
             *state = State::None;
+            true
         }
     }
-    true
 }
 
 fn find() -> Option<Display> {
     let tables = crate::acpi::code_tables();
     let mailbox = Mailbox::find(tables.iter().map(Vec::as_slice))?;
     const DISPLAY: u8 = 0x03;
-    let mut gpus = crate::pci::devices().into_iter().filter(|device| device.class == DISPLAY);
+    let mut gpus = crate::pci::devices()
+        .into_iter()
+        .filter(|device| device.class == DISPLAY);
     let mut gpu = gpus.find_map(|device| {
-        let mut gpu = Gpu { bus: device.bus, dev: device.dev, func: device.func };
+        let mut gpu = Gpu {
+            bus: device.bus,
+            dev: device.dev,
+            func: device.func,
+        };
         (device.vendor == 0x10DE && mailbox.is_at(&mut gpu)).then_some(gpu)
     })?;
-    crate::kprintln!("[brightness] mailbox at {:02x}:{:02x}.{}", gpu.bus, gpu.dev, gpu.func);
+    crate::kprintln!(
+        "[brightness] mailbox at {:02x}:{:02x}.{}",
+        gpu.bus,
+        gpu.dev,
+        gpu.func
+    );
     let work = Some(Work::get(mailbox, &mut gpu));
-    Some(Display { mailbox, gpu, work, next_ns: 0, percent: None, target: None, rests: false })
+    Some(Display {
+        mailbox,
+        gpu,
+        work,
+        next_ns: 0,
+        percent: None,
+        target: None,
+        rests: false,
+    })
 }

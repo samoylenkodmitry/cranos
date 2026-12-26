@@ -4,12 +4,14 @@
 //! so existing NVMe indices stay unchanged across `/disk/raw`, `fat32`, `ntfs`, `ext4`,
 //! `exfat`, and `iso9660`.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::disk_look;
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    BlockBackendKind, compute_raw_sector_read, resolve_block_target, write_block_disk_name_into,
+};
 use cranos_runtime::sleeping_linux::Place;
 
 use crate::ahci;
@@ -28,32 +30,41 @@ pub fn disk_count() -> usize {
     nvme::disk_count() + ahci::disk_count() + xhci::disk_count()
 }
 
+fn resolve_disk(disk_idx: usize) -> Option<(BlockBackendKind, usize)> {
+    resolve_block_target(
+        disk_idx,
+        nvme::disk_count(),
+        ahci::disk_count(),
+        xhci::disk_count(),
+    )
+}
+
+fn disk_geometry(disk_idx: usize) -> Option<(BlockBackendKind, usize, usize, u64)> {
+    let (kind, unit) = resolve_disk(disk_idx)?;
+    match kind {
+        BlockBackendKind::Nvme => {
+            let d = nvme::disk_info(unit)?;
+            Some((kind, unit, d.sector_size, d.total_sectors))
+        }
+        BlockBackendKind::Sata => {
+            let d = ahci::disk_info(unit)?;
+            Some((kind, unit, d.sector_size, d.total_sectors))
+        }
+        BlockBackendKind::Usb => {
+            let d = xhci::disk_info(unit)?;
+            Some((kind, unit, d.sector_size, d.total_sectors))
+        }
+    }
+}
+
 pub fn disk_info(disk_idx: usize) -> Option<BlockDiskInfo> {
-    let n_nvme = nvme::disk_count();
-    if disk_idx < n_nvme {
-        let d = nvme::disk_info(disk_idx)?;
-        return Some(BlockDiskInfo {
-            name: format!("nvme{disk_idx}"),
-            sector_size: d.sector_size,
-            total_sectors: d.total_sectors,
-        });
-    }
-    let rem = disk_idx - n_nvme;
-    let n_sata = ahci::disk_count();
-    if rem < n_sata {
-        let d = ahci::disk_info(rem)?;
-        return Some(BlockDiskInfo {
-            name: format!("sata{rem}"),
-            sector_size: d.sector_size,
-            total_sectors: d.total_sectors,
-        });
-    }
-    let ui = rem - n_sata;
-    let d = xhci::disk_info(ui)?;
+    let (kind, unit, sector_size, total_sectors) = disk_geometry(disk_idx)?;
+    let mut name = String::new();
+    write_block_disk_name_into(kind, unit, &mut name);
     Some(BlockDiskInfo {
-        name: format!("usb{ui}"),
-        sector_size: d.sector_size,
-        total_sectors: d.total_sectors,
+        name,
+        sector_size,
+        total_sectors,
     })
 }
 
@@ -74,16 +85,11 @@ pub fn inside_count() -> usize {
 }
 
 pub fn read_bytes(disk_idx: usize, byte_offset: u64, dst: &mut [u8]) -> Result<(), &'static str> {
-    let n_nvme = nvme::disk_count();
-    if disk_idx < n_nvme {
-        return nvme::read_bytes(disk_idx, byte_offset, dst);
+    match resolve_disk(disk_idx).ok_or("invalid block disk index")? {
+        (BlockBackendKind::Nvme, unit) => nvme::read_bytes(unit, byte_offset, dst),
+        (BlockBackendKind::Sata, unit) => ahci::read_bytes(unit, byte_offset, dst),
+        (BlockBackendKind::Usb, unit) => xhci::read_bytes(unit, byte_offset, dst),
     }
-    let rem = disk_idx - n_nvme;
-    let n_sata = ahci::disk_count();
-    if rem < n_sata {
-        return ahci::read_bytes(rem, byte_offset, dst);
-    }
-    xhci::read_bytes(rem - n_sata, byte_offset, dst)
 }
 
 /// Returns `true` when `disk_idx` has a verified bare-metal block write driver (`nvme`).
@@ -97,25 +103,26 @@ pub fn read_bytes_phys(
     dst_phys: u64,
     len: usize,
 ) -> Result<(), &'static str> {
-    let n_nvme = nvme::disk_count();
-    if disk_idx < n_nvme {
-        return nvme::read_bytes_phys(disk_idx, byte_offset, dst_phys, len);
+    match resolve_disk(disk_idx).ok_or("invalid block disk index")? {
+        (BlockBackendKind::Nvme, unit) => nvme::read_bytes_phys(unit, byte_offset, dst_phys, len),
+        (BlockBackendKind::Sata, unit) => ahci::read_bytes_phys(unit, byte_offset, dst_phys, len),
+        (BlockBackendKind::Usb, unit) => xhci::read_bytes_phys(unit, byte_offset, dst_phys, len),
     }
-    let rem = disk_idx - n_nvme;
-    let n_sata = ahci::disk_count();
-    if rem < n_sata {
-        return ahci::read_bytes_phys(rem, byte_offset, dst_phys, len);
-    }
-    xhci::read_bytes_phys(rem - n_sata, byte_offset, dst_phys, len)
 }
 
 /// Returns `(part_num, byte_start, byte_len)` for GPT or MBR primary partitions on `disk_idx`.
 pub fn disk_partitions(disk_idx: usize) -> Vec<(usize, u64, u64)> {
-    let parts = disk_info(disk_idx).and_then(|info| {
-        let size = info.total_sectors.saturating_mul(info.sector_size as u64);
-        disk_look::partitions(info.sector_size, size, |at, bytes| read_bytes(disk_idx, at, bytes).is_ok())
+    let parts = disk_geometry(disk_idx).and_then(|(_, _, sector_size, total_sectors)| {
+        let size = total_sectors.saturating_mul(sector_size as u64);
+        disk_look::partitions(sector_size, size, |at, bytes| {
+            read_bytes(disk_idx, at, bytes).is_ok()
+        })
     });
-    parts.unwrap_or_default().into_iter().map(|part| (part.part_num, part.byte_start, part.byte_len)).collect()
+    parts
+        .unwrap_or_default()
+        .into_iter()
+        .map(|part| (part.part_num, part.byte_start, part.byte_len))
+        .collect()
 }
 
 /// The first disk that CranOS could not start.
@@ -132,17 +139,13 @@ pub fn not_started() -> Option<Place> {
 }
 
 pub fn read_raw_sectors(disk_idx: usize, lba: u64, count: usize) -> Result<Vec<u8>, &'static str> {
-    let info = disk_info(disk_idx).ok_or("invalid block disk index")?;
-    if count == 0 {
+    let (_, _, sector_size, total_sectors) =
+        disk_geometry(disk_idx).ok_or("invalid block disk index")?;
+    let Some((byte_off, byte_len)) =
+        compute_raw_sector_read(total_sectors, sector_size, lba, count)?
+    else {
         return Ok(Vec::new());
-    }
-    let max_secs = (4 * 1024 * 1024) / info.sector_size.max(512);
-    let take_secs = count.min(max_secs);
-    if lba.saturating_add(take_secs as u64) > info.total_sectors {
-        return Err("LBA range exceeds disk size");
-    }
-    let byte_off = lba.saturating_mul(info.sector_size as u64);
-    let byte_len = take_secs * info.sector_size;
+    };
     let mut buf = vec![0u8; byte_len];
     read_bytes(disk_idx, byte_off, &mut buf)?;
     Ok(buf)

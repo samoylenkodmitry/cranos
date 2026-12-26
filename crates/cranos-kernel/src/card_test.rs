@@ -5,10 +5,13 @@
 //! again in each case. Another core restarts it when the test does not end. The file [`ANSWER`] has the text of
 //! the guest after the restart. It is complete up to the last line, also when the test did not end.
 
-use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_tail_apps_pol_hotpath::{
+    CARD_TEST_START_IMAGE_PATH, tail_serial_bytes, write_card_test_cmdline_into,
+    write_card_test_summary_into,
+};
 use cranos_runtime::session_end::{Goal, Origin};
 
 use crate::cpu::{self, now_nanos};
@@ -39,7 +42,10 @@ static RESTART_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Requests a restart with the test as its last step. No program ends when the test cannot run.
 pub fn ask(request: Request) -> Result<(), &'static str> {
     session_end::may_start()?;
-    if !matches!(gpu_bridge::desktop_status(), GpuStatus::Idle | GpuStatus::Native) {
+    if !matches!(
+        gpu_bridge::desktop_status(),
+        GpuStatus::Idle | GpuStatus::Native
+    ) {
         return Err("The graphics service has the card. Restart the computer first.");
     }
     if iommu::is_quarantined() {
@@ -48,7 +54,10 @@ pub fn ask(request: Request) -> Result<(), &'static str> {
     for file in [GRAPHICS_KERNEL_PATH, &request.image] {
         ext4::OpenFile::open(file)?;
     }
-    if !fat32::list_dir("/EFI/cranos")?.iter().any(|(name, _, _)| name.eq_ignore_ascii_case(START_IMAGE)) {
+    if !fat32::list_dir("/EFI/cranos")?
+        .iter()
+        .any(|(name, _, _)| name.eq_ignore_ascii_case(START_IMAGE))
+    {
         return Err("The boot disk has no start image for Linux.");
     }
     if smp::available_dedicated_aps() == 0 {
@@ -68,7 +77,10 @@ pub fn run_before(goal: Goal) {
     let Some(request) = REQUEST.lock().take().filter(|_| goal == RESTART) else {
         return;
     };
-    RESTART_AT.store(now_nanos().saturating_add(request.limit.saturating_mul(SECOND)), Ordering::Release);
+    RESTART_AT.store(
+        now_nanos().saturating_add(request.limit.saturating_mul(SECOND)),
+        Ordering::Release,
+    );
     if unsafe { smp::spawn_dedicated_ap(restart_late, core::ptr::null_mut()) }.is_none() {
         return save("no test: no core is free for the restart");
     }
@@ -79,14 +91,19 @@ pub fn run_before(goal: Goal) {
     // This core does nothing else during the test.
     power::restore_auto_fans();
     // The emulator has no card for a guest. The test then shows only its own steps.
-    let card = if iommu::probe_ivrs().is_ok() { TestCard::WithReset } else { TestCard::None };
+    let card = if iommu::probe_ivrs().is_ok() {
+        TestCard::WithReset
+    } else {
+        TestCard::None
+    };
     // The start of the graphics service, also without a card.
-    let command_line = format!("{GPU_SERVICE_LINUX_CMDLINE} tsc_early_khz={}", cpu::tsc_hz() / 1000);
+    let mut command_line = String::new();
+    write_card_test_cmdline_into(GPU_SERVICE_LINUX_CMDLINE, cpu::tsc_hz(), &mut command_line);
     let begin = now_nanos();
     RUNS.store(true, Ordering::Release);
     let result = svm::boot_linux_bzimage_from_ext4(
         GRAPHICS_KERNEL_PATH,
-        Some(&format!("/EFI/cranos/{START_IMAGE}")),
+        Some(CARD_TEST_START_IMAGE_PATH),
         Some(&request.image),
         2048,
         40_000_000,
@@ -96,15 +113,23 @@ pub fn run_before(goal: Goal) {
     );
     RUNS.store(false, Ordering::Release);
     let text = fat32::read_file(ANSWER, 2 * TEXT_BYTES).unwrap_or_default();
-    let result = result.unwrap_or_else(|why| format!("no result: {why}"));
     let took = now_nanos().saturating_sub(begin) / 1_000_000;
-    save(&format!("{}\nThe test took {took} ms.\n{result}", String::from_utf8_lossy(&text)));
+    let mut summary = String::new();
+    write_card_test_summary_into(
+        &text,
+        took,
+        result.as_deref().map_err(String::as_str),
+        &mut summary,
+    );
+    save(&summary);
 }
 
 /// The guest of the test has written a line to its serial port.
 pub fn note_line(serial: &[u8]) {
     if RUNS.load(Ordering::Acquire) {
-        save(&String::from_utf8_lossy(&serial[serial.len().saturating_sub(TEXT_BYTES)..]));
+        save(&String::from_utf8_lossy(tail_serial_bytes(
+            serial, TEXT_BYTES,
+        )));
     }
 }
 

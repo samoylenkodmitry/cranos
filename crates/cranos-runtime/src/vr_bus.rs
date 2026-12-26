@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Opt-in guest VR control channel. CVRB v1 carries tracking independently
 //! of the synchronous GPU queue. The transport supplies the client grant.
 //! The little-endian header is "CVRB", version u16, kind u16, length u32.
@@ -266,24 +267,16 @@ impl<'a> Message<'a> {
         }
     }
 
-    /// Replaces the buffer contents and reuses its allocation.
-    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), BusError> {
-        out.clear();
-        out.extend_from_slice(b"CVRB");
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.extend_from_slice(&(self.kind() as u16).to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
-        match *self {
-            Self::Hello | Self::HelloAck | Self::RequestIdr | Self::GameDetach => {}
+    /// Validates the message and returns its exact encoded wire byte length (header + payload).
+    pub fn encoded_len(&self) -> Result<usize, BusError> {
+        let payload = match *self {
+            Self::Hello | Self::HelloAck | Self::RequestIdr | Self::GameDetach => 0,
             Self::SessionState(s)
                 if !s.connected
                     || (valid_video(s.eye_w, s.eye_h, s.fps)
                         && (1..=500).contains(&s.max_bitrate_mbps)) =>
             {
-                out.extend_from_slice(&[s.connected.into(), s.focus.into(), s.codec as u8, 0]);
-                for v in [s.eye_w, s.eye_h, s.fps, s.max_bitrate_mbps] {
-                    out.extend_from_slice(&v.to_le_bytes())
-                }
+                20
             }
             Self::Tracking(b)
             | Self::InputHold(b)
@@ -292,52 +285,162 @@ impl<'a> Message<'a> {
             | Self::DecoderConfig(b)
                 if !b.is_empty() && b.len() <= MAX_PAYLOAD =>
             {
-                out.extend_from_slice(b)
+                b.len()
             }
-            Self::GameScreen(b) if b.len() <= MAX_PAYLOAD => out.extend_from_slice(b),
-            Self::Floor(y) if y.is_finite() => out.extend_from_slice(&y.to_le_bytes()),
+            Self::GameScreen(b) if b.len() <= MAX_PAYLOAD => b.len(),
+            Self::Floor(y) if y.is_finite() => 4,
             Self::MicAudio(b)
                 if !b.is_empty() && b.len() <= MAX_AUDIO_BYTES && b.len().is_multiple_of(2) =>
             {
-                out.extend_from_slice(b)
+                b.len()
             }
             Self::GameAttach(g) if valid_video(g.eye_w, g.eye_h, g.fps) && valid_name(&g.name) => {
-                for v in [g.eye_w, g.eye_h, g.fps] {
-                    out.extend_from_slice(&v.to_le_bytes())
-                }
-                out.push(g.codec as u8);
-                out.extend_from_slice(g.name.as_bytes());
+                13 + g.name.len()
+            }
+            Self::GameAudio {
+                format,
+                sequence: _,
+                data,
+            } if valid_audio(format, data) => 5 + data.len(),
+            Self::Haptic {
+                hand,
+                duration_s,
+                freq,
+                amplitude,
+            } if valid_haptic(hand, duration_s, freq, amplitude) => 13,
+            Self::MicWanted(_) => 1,
+            Self::TrackingWish(_) => 4,
+            _ => return Err(BusError::InvalidFrame),
+        };
+        Ok(HEADER_BYTES + payload)
+    }
+
+    fn write_payload_into(&self, payload_dst: &mut [u8]) {
+        match *self {
+            Self::Hello | Self::HelloAck | Self::RequestIdr | Self::GameDetach => {}
+            Self::SessionState(s) => {
+                payload_dst[0] = s.connected.into();
+                payload_dst[1] = s.focus.into();
+                payload_dst[2] = s.codec as u8;
+                payload_dst[3] = 0;
+                payload_dst[4..8].copy_from_slice(&s.eye_w.to_le_bytes());
+                payload_dst[8..12].copy_from_slice(&s.eye_h.to_le_bytes());
+                payload_dst[12..16].copy_from_slice(&s.fps.to_le_bytes());
+                payload_dst[16..20].copy_from_slice(&s.max_bitrate_mbps.to_le_bytes());
+            }
+            Self::Tracking(b)
+            | Self::InputHold(b)
+            | Self::Views(b)
+            | Self::Recenter(b)
+            | Self::DecoderConfig(b)
+            | Self::GameScreen(b)
+            | Self::MicAudio(b) => payload_dst.copy_from_slice(b),
+            Self::Floor(y) => payload_dst.copy_from_slice(&y.to_le_bytes()),
+            Self::GameAttach(g) => {
+                payload_dst[0..4].copy_from_slice(&g.eye_w.to_le_bytes());
+                payload_dst[4..8].copy_from_slice(&g.eye_h.to_le_bytes());
+                payload_dst[8..12].copy_from_slice(&g.fps.to_le_bytes());
+                payload_dst[12] = g.codec as u8;
+                payload_dst[13..].copy_from_slice(g.name.as_bytes());
             }
             Self::GameAudio {
                 format,
                 sequence,
                 data,
-            } if valid_audio(format, data) => {
-                out.extend_from_slice(&sequence.to_le_bytes());
-                out.push(format as u8);
-                out.extend_from_slice(data);
+            } => {
+                payload_dst[0..4].copy_from_slice(&sequence.to_le_bytes());
+                payload_dst[4] = format as u8;
+                payload_dst[5..].copy_from_slice(data);
             }
             Self::Haptic {
                 hand,
                 duration_s,
                 freq,
                 amplitude,
-            } if valid_haptic(hand, duration_s, freq, amplitude) => {
-                out.push(hand);
-                for v in [duration_s, freq, amplitude] {
-                    out.extend_from_slice(&v.to_le_bytes())
-                }
+            } => {
+                payload_dst[0] = hand;
+                payload_dst[1..5].copy_from_slice(&duration_s.to_le_bytes());
+                payload_dst[5..9].copy_from_slice(&freq.to_le_bytes());
+                payload_dst[9..13].copy_from_slice(&amplitude.to_le_bytes());
+            }
+            Self::MicWanted(b) => payload_dst[0] = b.into(),
+            Self::TrackingWish(v) => payload_dst.copy_from_slice(&v.to_le_bytes()),
+        }
+    }
+
+    fn append_payload(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Hello | Self::HelloAck | Self::RequestIdr | Self::GameDetach => {}
+            Self::SessionState(_) => {
+                let mut buf = [0u8; 20];
+                self.write_payload_into(&mut buf);
+                out.extend_from_slice(&buf);
+            }
+            Self::Tracking(b)
+            | Self::InputHold(b)
+            | Self::Views(b)
+            | Self::Recenter(b)
+            | Self::DecoderConfig(b)
+            | Self::GameScreen(b)
+            | Self::MicAudio(b) => out.extend_from_slice(b),
+            Self::Floor(y) => out.extend_from_slice(&y.to_le_bytes()),
+            Self::GameAttach(g) => {
+                let mut fixed = [0u8; 13];
+                fixed[0..4].copy_from_slice(&g.eye_w.to_le_bytes());
+                fixed[4..8].copy_from_slice(&g.eye_h.to_le_bytes());
+                fixed[8..12].copy_from_slice(&g.fps.to_le_bytes());
+                fixed[12] = g.codec as u8;
+                out.extend_from_slice(&fixed);
+                out.extend_from_slice(g.name.as_bytes());
+            }
+            Self::GameAudio {
+                format,
+                sequence,
+                data,
+            } => {
+                let mut fixed = [0u8; 5];
+                fixed[0..4].copy_from_slice(&sequence.to_le_bytes());
+                fixed[4] = format as u8;
+                out.extend_from_slice(&fixed);
+                out.extend_from_slice(data);
+            }
+            Self::Haptic { .. } => {
+                let mut buf = [0u8; 13];
+                self.write_payload_into(&mut buf);
+                out.extend_from_slice(&buf);
             }
             Self::MicWanted(b) => out.push(b.into()),
             Self::TrackingWish(v) => out.extend_from_slice(&v.to_le_bytes()),
-            _ => {
-                out.clear();
-                return Err(BusError::InvalidFrame);
-            }
         }
-        let n = (out.len() - HEADER_BYTES) as u32;
-        out[8..12].copy_from_slice(&n.to_le_bytes());
+    }
+
+    /// Encodes the message directly into a caller-provided slice with zero heap allocations,
+    /// returning the exact number of bytes written.
+    pub fn encode_into_slice(&self, dst: &mut [u8]) -> Result<usize, BusError> {
+        let total = self.encoded_len()?;
+        if dst.len() < total {
+            return Err(BusError::Capacity);
+        }
+        let header = build_header(self.kind(), total - HEADER_BYTES);
+        dst[..HEADER_BYTES].copy_from_slice(&header);
+        self.write_payload_into(&mut dst[HEADER_BYTES..total]);
+        Ok(total)
+    }
+
+    /// Replaces the buffer contents and reuses its allocation.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), BusError> {
+        out.clear();
+        let total = self.encoded_len()?;
+        self.encode_validated(total, out);
         Ok(())
+    }
+
+    fn encode_validated(&self, total: usize, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(total);
+        let header = build_header(self.kind(), total - HEADER_BYTES);
+        out.extend_from_slice(&header);
+        self.append_payload(out);
     }
 
     pub fn decode_host(frame: &'a [u8]) -> Result<Self, BusError> {
@@ -381,8 +484,7 @@ impl<'a> Message<'a> {
 }
 
 impl GuestEvent {
-    fn decode(frame: &[u8]) -> Result<Self, BusError> {
-        let (k, b) = split(frame)?;
+    fn decode_payload(k: u16, b: &[u8]) -> Result<Self, BusError> {
         let is = |kind: Kind| k == kind as u16;
         match b.len() {
             0 if is(Kind::Hello) => Ok(Self::Hello),
@@ -440,6 +542,15 @@ impl GuestEvent {
     }
 }
 
+fn build_header(kind: Kind, payload_len: usize) -> [u8; HEADER_BYTES] {
+    let ver = VERSION.to_le_bytes();
+    let k = (kind as u16).to_le_bytes();
+    let n = (payload_len as u32).to_le_bytes();
+    [
+        b'C', b'V', b'R', b'B', ver[0], ver[1], k[0], k[1], n[0], n[1], n[2], n[3],
+    ]
+}
+
 struct Outgoing {
     kind: Kind,
     bytes: Vec<u8>,
@@ -453,14 +564,52 @@ struct Peer {
     rx: Vec<u8>,
     events: VecDeque<GuestEvent>,
     tx: VecDeque<Outgoing>,
-    spare: Vec<u8>,
+    spare_pool: Vec<Vec<u8>>,
 }
 
 impl Peer {
+    fn take_spare_for(&mut self, min_cap: usize) -> Vec<u8> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, buf) in self.spare_pool.iter().enumerate() {
+            let cap = buf.capacity();
+            if cap >= min_cap && best.is_none_or(|(_, best_cap)| cap < best_cap) {
+                best = Some((idx, cap));
+                if cap == min_cap {
+                    break;
+                }
+            }
+        }
+        if let Some((pos, _)) = best {
+            self.spare_pool.swap_remove(pos)
+        } else {
+            self.spare_pool.pop().unwrap_or_default()
+        }
+    }
+
+    fn recycle_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && self.spare_pool.len() < MAX_MESSAGES {
+            buf.clear();
+            self.spare_pool.push(buf);
+        }
+    }
+
+    fn retain_tx(&mut self, mut keep: impl FnMut(&Outgoing) -> bool) {
+        let len = self.tx.len();
+        for _ in 0..len {
+            if let Some(item) = self.tx.pop_front() {
+                if keep(&item) {
+                    self.tx.push_back(item);
+                } else {
+                    self.recycle_buf(item.bytes);
+                }
+            }
+        }
+    }
+
     // A partially transmitted frame must finish before the next header.
     fn reset(&mut self) {
         self.rx.clear();
-        self.tx.retain(|p| p.sent != 0);
+        self.retain_tx(|p| p.sent != 0);
         let detach = self.attached
             || self
                 .events
@@ -476,14 +625,16 @@ impl Peer {
 
     fn queue(&mut self, msg: Message<'_>) -> Result<(), BusError> {
         let kind = msg.kind();
-        msg.encode(&mut self.spare)?;
-        let mut recycle = Vec::new();
+        let total = msg.encoded_len()?;
+        let mut buf = self.take_spare_for(total);
+        msg.encode_validated(total, &mut buf);
         if matches!(
             kind,
             Kind::Tracking | Kind::InputHold | Kind::Views | Kind::RequestIdr
         ) && let Some(pos) = self.tx.iter().position(|p| p.sent == 0 && p.kind == kind)
+            && let Some(old) = self.tx.remove(pos)
         {
-            recycle = self.tx.remove(pos).unwrap().bytes;
+            self.recycle_buf(old.bytes);
         }
         if matches!(
             msg,
@@ -492,7 +643,7 @@ impl Peer {
                 ..
             })
         ) {
-            self.tx.retain(|p| p.sent != 0 || p.kind == Kind::HelloAck);
+            self.retain_tx(|p| p.sent != 0 || p.kind == Kind::HelloAck);
         }
         if self.tx.len() == MAX_MESSAGES {
             let oldest = self
@@ -500,14 +651,17 @@ impl Peer {
                 .iter()
                 .position(|p| p.sent == 0 && p.kind == Kind::MicAudio);
             if let Some(i) = oldest {
-                self.tx.remove(i);
+                if let Some(evicted) = self.tx.remove(i) {
+                    self.recycle_buf(evicted.bytes);
+                }
             } else {
+                self.recycle_buf(buf);
                 return Err(BusError::Capacity);
             }
         }
         self.tx.push_back(Outgoing {
             kind,
-            bytes: core::mem::replace(&mut self.spare, recycle),
+            bytes: buf,
             sent: 0,
         });
         Ok(())
@@ -531,7 +685,7 @@ impl Peer {
                         GuestEvent::Hello | GuestEvent::GameAttach(_) | GuestEvent::GameDetach
                     )
                 });
-                self.tx.retain(|p| {
+                self.retain_tx(|p| {
                     p.sent != 0 || matches!(p.kind, Kind::SessionState | Kind::HelloAck)
                 });
             }
@@ -558,6 +712,23 @@ impl Peer {
     }
 
     fn push(&mut self, mut input: &[u8]) -> Result<(), BusError> {
+        // Fast path: when no partial frame is buffered in `self.rx`, decode complete frames
+        // directly from `input` with zero copy and zero `self.rx` heap allocation.
+        if self.rx.is_empty() {
+            while input.len() >= HEADER_BYTES {
+                let flen = frame_len(input)?;
+                if input.len() < flen {
+                    break;
+                }
+                let kind = u16::from_le_bytes([input[6], input[7]]);
+                let event = GuestEvent::decode_payload(kind, &input[HEADER_BYTES..flen])?;
+                input = &input[flen..];
+                self.receive(event)?;
+            }
+            if input.is_empty() {
+                return Ok(());
+            }
+        }
         while !input.is_empty() {
             let need = if self.rx.len() < HEADER_BYTES {
                 HEADER_BYTES
@@ -568,7 +739,8 @@ impl Peer {
             self.rx.extend_from_slice(&input[..n]);
             input = &input[n..];
             if self.rx.len() >= HEADER_BYTES && self.rx.len() == frame_len(&self.rx)? {
-                let event = GuestEvent::decode(&self.rx)?;
+                let kind = u16::from_le_bytes([self.rx[6], self.rx[7]]);
+                let event = GuestEvent::decode_payload(kind, &self.rx[HEADER_BYTES..])?;
                 self.rx.clear();
                 self.receive(event)?;
             }
@@ -613,9 +785,9 @@ impl VrBus {
             ready: false,
             attached: false,
             rx: Vec::new(),
-            events: VecDeque::new(),
-            tx: VecDeque::new(),
-            spare: Vec::new(),
+            events: VecDeque::with_capacity(MAX_MESSAGES),
+            tx: VecDeque::with_capacity(MAX_MESSAGES),
+            spare_pool: Vec::with_capacity(MAX_MESSAGES),
         });
         Ok(())
     }
@@ -657,8 +829,10 @@ impl VrBus {
             dst[used..used + n].copy_from_slice(&p.bytes[p.sent..p.sent + n]);
             p.sent += n;
             used += n;
-            if p.sent == p.bytes.len() {
-                c.spare = c.tx.pop_front().unwrap().bytes;
+            if p.sent == p.bytes.len()
+                && let Some(done) = c.tx.pop_front()
+            {
+                c.recycle_buf(done.bytes);
             }
         }
         used

@@ -29,9 +29,9 @@ any more. An older CranOS still needs these files.
 
 `scripts/build.sh` builds the kernel on x86-64 Linux. The first build takes some minutes. The
 result goes into `~/.cache/cranos/guest-kernel`, so each checkout reuses it until the
-[configuration](../scripts/guest_kernel/linux.config) or the
+[configuration](../scripts/guest_kernel/linux.config), a patch or the
 [builder](../scripts/guest_kernel/build.py) changes. The build needs Python 3.11 or later, GCC,
-binutils, GNU make, flex, bison, bc, Perl, the development files of OpenSSL and libelf, GNU tar, xz, lz4 and kmod.
+binutils, GNU make, patch, flex, bison, bc, Perl, the development files of OpenSSL and libelf, GNU tar, xz, lz4 and kmod.
 
 Another system cannot build it. Set `CRANOS_GUEST_KERNEL` to the `bzImage` from the CI artifact
 `guest-kernel` there. The value `none` makes an EFI without a Linux kernel for tests of the desktop.
@@ -59,10 +59,18 @@ The configuration uses the Linux defaults for each option without a line. The la
 distinguish two VirtIO console ports on Linux 6.18. It mounts debugfs read-only for that lookup. The
 kernel has the ALSA loopback device, and it runs 32-bit programs for Wine.
 
+## Patches
+
+The builder applies each `*.patch` of its folder. A patch that does not fit stops the build.
+
+| Patch | Reason |
+| --- | --- |
+| [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A program that follows a file in a granted folder could read zeros at its new end, when another program opened the file at the moment of the write. The file on the disk was right. |
+
 ## License
 
-Linux has the license GPL-2.0. The CI artifact `guest-kernel-source` has the source archive, the
-configuration and the build script. The artifact with the EFI names it in `dist/linux-source.txt`.
+Linux has the license GPL-2.0, and so have the patches. The CI artifact `guest-kernel-source` has the source archive, the
+configuration, the patches and the build script. The artifact with the EFI names it in `dist/linux-source.txt`.
 Give both to a person who gets a copy of the EFI from you.
 
 ## Test a disposable guest
@@ -76,6 +84,7 @@ python3 -B scripts/guest_kernel/test_builder.py
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage"
 python3 -B scripts/guest_kernel/test_boot.py --kernel "$out/bzImage" --invalid
 python3 -B scripts/guest_kernel/test_late_disks.py --kernel "$out/bzImage"
+python3 -B scripts/guest_kernel/test_old_page.py --kernel "$out/bzImage"
 ```
 
 The probe checks block read-only status and writes through a temporary overlay.
@@ -86,6 +95,9 @@ A kernel panic or timeout fails the test.
 The third test stores a running guest without a disk and wakes copies of it with their own disks.
 It uses one, two and three processors. A sleep from before the wake must end after it. The guest must
 keep the TSC as its clock, and an idle processor must have less than 50 ticks in a second.
+
+The fourth test holds a write in a file server of its own until a second program has read the old text.
+The first program must then see the write in its open file. The kernel without the patch fails here each time.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

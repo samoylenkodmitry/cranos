@@ -18,6 +18,8 @@ ARCHIVE = f"linux-{VERSION}.tar.xz"
 URL = f"https://cdn.kernel.org/pub/linux/kernel/v6.x/{ARCHIVE}"
 SHA256 = "c92606f956f09dc50b5a0e2af9e86763fce27ada1647de97f8d1ac8cfc95801d"
 CONFIG = HERE / "linux.config"
+# Each patch names its reason at its start.
+PATCHES = sorted(HERE.glob("*.patch"))
 # The images of programs have a list of built-in drivers for this name.
 RELEASE = f"{VERSION}-cranos-app"
 BUILTINS = (
@@ -78,6 +80,8 @@ def build(output, archive, jobs):
         if digest(local) != SHA256:
             raise ValueError(f"bad SHA-256 for {ARCHIVE}")
         subprocess.run(["tar", "--no-same-owner", "-xf", local, "-C", root], check=True)
+        for change in PATCHES:
+            subprocess.run(["patch", "-s", "-p1", "--fuzz=0", "-d", source, "-i", change], check=True)
         obj = root / "obj"
         obj.mkdir()
         env = dict(os.environ, ARCH="x86_64", KCONFIG_ALLCONFIG=str(CONFIG),
@@ -102,12 +106,13 @@ def build(output, archive, jobs):
         module_index(obj, result)
         metadata = {"release": release, "source": URL, "source_sha256": SHA256,
                     "config_sha256": digest(config), "kernel_sha256": digest(kernel),
+                    "patches_sha256": {change.name: digest(change) for change in PATCHES},
                     "kernel_bytes": kernel.stat().st_size}
         (result / "manifest.json").write_text(json.dumps(metadata, indent=2) + "\n")
         # The license of Linux asks for the source at the place of the binary.
         kept = result / "source"
         kept.mkdir()
-        for file in (Path(__file__).resolve(), CONFIG):
+        for file in (Path(__file__).resolve(), CONFIG, *PATCHES):
             shutil.copyfile(file, kept / file.name)
         local.rename(kept / ARCHIVE)
         result.rename(output)
@@ -118,7 +123,8 @@ def cached(jobs):
     """Return the folder of the kernel for these sources. All checkouts of a person share it."""
     base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cranos/guest-kernel"
     base.mkdir(parents=True, exist_ok=True)
-    name = hashlib.sha256(Path(__file__).read_bytes() + CONFIG.read_bytes()).hexdigest()[:16]
+    sources = (Path(__file__), CONFIG, *PATCHES)
+    name = hashlib.sha256(b"".join(path.read_bytes() for path in sources)).hexdigest()[:16]
     with (base / "lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not (base / name).exists():

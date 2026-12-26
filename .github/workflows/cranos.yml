@@ -236,7 +236,7 @@ jobs:
         id: built
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config') }}
+          key: guest-kernel-v1-${{ hashFiles('scripts/guest_kernel/build.py', 'scripts/guest_kernel/linux.config', 'scripts/guest_kernel/*.patch') }}
           path: dist/guest-kernel
       - name: Build the kernel
         if: steps.built.outputs.cache-hit != 'true'
@@ -250,6 +250,7 @@ jobs:
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --runs 3
           python3 -B scripts/guest_kernel/test_boot.py --kernel dist/guest-kernel/bzImage --invalid
           python3 -B scripts/guest_kernel/test_late_disks.py --kernel dist/guest-kernel/bzImage
+          python3 -B scripts/guest_kernel/test_old_page.py --kernel dist/guest-kernel/bzImage
       # Linux has the license GPL-2.0. It asks for the source at the place of the binary.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

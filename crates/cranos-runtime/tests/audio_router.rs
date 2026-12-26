@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
 use cranos_runtime::audio_router::{
@@ -12,21 +11,18 @@ use cranos_runtime::audio_router::{
 
 struct CountingAlloc;
 
-static THREAD_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static THREAD_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 std::thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -35,12 +31,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -669,8 +663,8 @@ fn steady_state_mix_plan_and_pcm_mixing_perform_zero_heap_allocations() {
 
     // Warm up allocator bookkeeping outside measurement window, then verify 0 allocs over 1,000 cycles.
     router.plan_mix_into(&mut plan);
-    THREAD_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    THREAD_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    THREAD_ALLOC_CALLS.with(|c| c.set(0));
+    THREAD_ALLOC_BYTES.with(|b| b.set(0));
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
 
     for idx in 0..1_000u32 {
@@ -684,8 +678,8 @@ fn steady_state_mix_plan_and_pcm_mixing_perform_zero_heap_allocations() {
     }
 
     TRACK_THIS_THREAD.with(|flag| flag.set(false));
-    let calls = THREAD_ALLOC_CALLS.load(Ordering::SeqCst);
-    let bytes = THREAD_ALLOC_BYTES.load(Ordering::SeqCst);
+    let calls = THREAD_ALLOC_CALLS.with(Cell::get);
+    let bytes = THREAD_ALLOC_BYTES.with(Cell::get);
     assert_eq!(calls, 0, "expected 0 heap alloc calls, got {calls}");
     assert_eq!(bytes, 0, "expected 0 heap alloc bytes, got {bytes}");
 

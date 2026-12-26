@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 use std::hint::black_box;
 use std::time::Instant;
@@ -12,21 +11,18 @@ use cranos_runtime::guest_net::{CLIENT_IP, Link, MTU, Ports, Router, VrPeerGrant
 
 struct CountingAlloc;
 
-static THREAD_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static THREAD_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 std::thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -35,12 +31,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -389,8 +383,8 @@ fn hot_path_checksum_and_steady_state_outbound_nat_allocate_zero_bytes() {
 
     let bad_pkt = vec![0u8; 64];
 
-    THREAD_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    THREAD_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    THREAD_ALLOC_CALLS.with(|c| c.set(0));
+    THREAD_ALLOC_BYTES.with(|b| b.set(0));
     TRACK_THIS_THREAD.with(|active| active.set(true));
 
     for i in 0..1_000u64 {
@@ -408,8 +402,8 @@ fn hot_path_checksum_and_steady_state_outbound_nat_allocate_zero_bytes() {
     // Also prove direct in-place mutation over a reusable scratch packet never allocates.
     let orig_ack = tcp_ack.clone();
     let orig_dns = udp_dns.clone();
-    THREAD_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    THREAD_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    THREAD_ALLOC_CALLS.with(|c| c.set(0));
+    THREAD_ALLOC_BYTES.with(|b| b.set(0));
     for i in 0..1_000u64 {
         tcp_ack.copy_from_slice(&orig_ack);
         assert_eq!(router.outgoing(&mut tcp_ack, 20 + i), Some(PUBLIC_PEER));
@@ -421,12 +415,12 @@ fn hot_path_checksum_and_steady_state_outbound_nat_allocate_zero_bytes() {
 
     TRACK_THIS_THREAD.with(|active| active.set(false));
     assert_eq!(
-        THREAD_ALLOC_CALLS.load(Ordering::SeqCst),
+        THREAD_ALLOC_CALLS.with(Cell::get),
         0,
         "checksum/wants_answer/steady-state outbound NAT allocated memory"
     );
     assert_eq!(
-        THREAD_ALLOC_BYTES.load(Ordering::SeqCst),
+        THREAD_ALLOC_BYTES.with(Cell::get),
         0,
         "checksum/wants_answer/steady-state outbound NAT allocated bytes"
     );

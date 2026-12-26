@@ -1,6 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cranos_runtime::npt_plan::{PAGE_2M, PAGE_4K};
@@ -49,8 +48,6 @@ use cranos_runtime::vtx_virtio_dual_os::{
 
 struct CountingAlloc;
 
-static TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
-
 thread_local! {
     static TRACK_ALLOCS: Cell<bool> = const { Cell::new(false) };
     static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -58,12 +55,8 @@ thread_local! {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed) {
-            let _ = TRACK_ALLOCS.try_with(|t| {
-                if t.get() {
-                    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
+        if TRACK_ALLOCS.try_with(Cell::get).unwrap_or(false) {
+            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
@@ -73,12 +66,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed) {
-            let _ = TRACK_ALLOCS.try_with(|t| {
-                if t.get() {
-                    let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
+        if TRACK_ALLOCS.try_with(Cell::get).unwrap_or(false) {
+            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -90,7 +79,6 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize) {
     ALLOC_COUNT.with(|c| c.set(0));
     TRACK_ALLOCS.with(|t| t.set(true));
-    TRACKING_ACTIVE.store(true, Ordering::SeqCst);
     let res = f();
     TRACK_ALLOCS.with(|t| t.set(false));
     let n = ALLOC_COUNT.with(|c| c.get());

@@ -1,7 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_runtime::measured_boot_policy::{
     ALL_PCR_MASK, AttestationVerdict, CORE_BOOT_PCR_MASK, DIGEST_LEN, ExpectedPcrPolicy,
@@ -12,17 +11,15 @@ use cranos_runtime::measured_boot_policy::{
 
 struct CountingAlloc;
 
-static TRACK_ALLOCS: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static IN_HOT_PATH: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
 fn record_if_hot_path() {
-    if TRACK_ALLOCS.load(Ordering::Acquire) && IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    if IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -398,23 +395,20 @@ fn zero_heap_allocations_across_five_thousand_extend_and_unseal_cycles() {
     let sample_digest = sha256_bytes(b"HOT_PATH_ARTIFACT");
 
     // Canary check: prove global counting allocator catches an intentional heap allocation.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
     let canary = black_box(Box::new(0xCAFE_BABEu64));
     drop(canary);
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
     assert!(
-        ALLOC_COUNT.load(Ordering::Acquire) >= 1,
+        ALLOC_COUNT.with(Cell::get) >= 1,
         "counting allocator must detect intentional canary allocation"
     );
 
     // 5,000 cycles of extend_pcr + evaluate_unseal + check_unseal_policy with 0 heap allocations.
     let mut rolling_bank = PcrBank::new();
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
 
     for i in 0..5_000u64 {
         let slot = PcrSlot::ALL[(i as usize) % PCR_COUNT];
@@ -431,10 +425,9 @@ fn zero_heap_allocations_across_five_thousand_extend_and_unseal_cycles() {
         }
     }
 
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
     assert_eq!(
-        ALLOC_COUNT.load(Ordering::Acquire),
+        ALLOC_COUNT.with(Cell::get),
         0,
         "5,000 extend_pcr + evaluate_unseal + check_unseal_policy cycles must allocate 0 bytes"
     );

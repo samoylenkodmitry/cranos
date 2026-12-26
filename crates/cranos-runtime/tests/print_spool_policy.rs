@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
 use cranos_runtime::print_spool_policy::{
@@ -12,11 +11,10 @@ use cranos_runtime::print_spool_policy::{
 
 std::thread_local! {
     static COUNT_HOT_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static HOT_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HOT_REALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HOT_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
-
-static HOT_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static HOT_REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static HOT_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
@@ -25,8 +23,8 @@ struct CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-            HOT_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            let _ = HOT_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = HOT_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
         }
         unsafe { System.alloc(layout) }
     }
@@ -37,8 +35,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-            HOT_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            let _ = HOT_REALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = HOT_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -650,9 +648,9 @@ fn zero_heap_allocations_over_1000_steady_state_evaluations() {
     };
 
     COUNT_HOT_ALLOCS.with(|c| c.set(false));
-    HOT_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    HOT_REALLOC_CALLS.store(0, Ordering::SeqCst);
-    HOT_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    HOT_ALLOC_CALLS.with(|c| c.set(0));
+    HOT_REALLOC_CALLS.with(|c| c.set(0));
+    HOT_ALLOC_BYTES.with(|b| b.set(0));
 
     COUNT_HOT_ALLOCS.with(|c| c.set(true));
     for i in 0..1000u64 {
@@ -689,9 +687,9 @@ fn zero_heap_allocations_over_1000_steady_state_evaluations() {
     }
     COUNT_HOT_ALLOCS.with(|c| c.set(false));
 
-    assert_eq!(HOT_ALLOC_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(HOT_REALLOC_CALLS.load(Ordering::SeqCst), 0);
-    assert_eq!(HOT_ALLOC_BYTES.load(Ordering::SeqCst), 0);
+    assert_eq!(HOT_ALLOC_CALLS.with(Cell::get), 0);
+    assert_eq!(HOT_REALLOC_CALLS.with(Cell::get), 0);
+    assert_eq!(HOT_ALLOC_BYTES.with(Cell::get), 0);
 }
 
 #[test]

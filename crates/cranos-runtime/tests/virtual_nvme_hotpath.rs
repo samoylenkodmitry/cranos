@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -14,11 +13,10 @@ use cranos_runtime::virtual_nvme::{
 
 std::thread_local! {
     static COUNT_HOT_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static HOT_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HOT_REALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HOT_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
-
-static HOT_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static HOT_REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static HOT_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
@@ -27,8 +25,8 @@ struct CountingAllocator;
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-            HOT_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            let _ = HOT_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = HOT_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
         }
         unsafe { System.alloc(layout) }
     }
@@ -39,8 +37,8 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-            HOT_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
+            let _ = HOT_REALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = HOT_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -50,15 +48,15 @@ unsafe impl GlobalAlloc for CountingAllocator {
 static GLOBAL_ALLOC: CountingAllocator = CountingAllocator;
 
 fn measure_no_alloc<R>(f: impl FnOnce() -> R) -> R {
-    HOT_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    HOT_REALLOC_CALLS.store(0, Ordering::SeqCst);
-    HOT_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    HOT_ALLOC_CALLS.with(|c| c.set(0));
+    HOT_REALLOC_CALLS.with(|c| c.set(0));
+    HOT_ALLOC_BYTES.with(|b| b.set(0));
     COUNT_HOT_ALLOCS.with(|flag| flag.set(true));
     let out = f();
     COUNT_HOT_ALLOCS.with(|flag| flag.set(false));
-    let allocs = HOT_ALLOC_CALLS.load(Ordering::SeqCst);
-    let reallocs = HOT_REALLOC_CALLS.load(Ordering::SeqCst);
-    let bytes = HOT_ALLOC_BYTES.load(Ordering::SeqCst);
+    let allocs = HOT_ALLOC_CALLS.with(Cell::get);
+    let reallocs = HOT_REALLOC_CALLS.with(Cell::get);
+    let bytes = HOT_ALLOC_BYTES.with(Cell::get);
     assert_eq!(
         (allocs, reallocs, bytes),
         (0, 0, 0),

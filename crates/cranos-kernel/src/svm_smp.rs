@@ -269,6 +269,37 @@ fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> St
     )
 }
 
+/// The waits for the processors inside a guest after a change of its page table. The start of a program begins
+/// a new count.
+struct PageWaits {
+    count: AtomicU64,
+    ticks: AtomicU64,
+    most: AtomicU64,
+}
+
+static PAGE_WAITS: PageWaits =
+    PageWaits { count: AtomicU64::new(0), ticks: AtomicU64::new(0), most: AtomicU64::new(0) };
+
+impl PageWaits {
+    fn reset(&self) {
+        for number in [&self.count, &self.ticks, &self.most] {
+            number.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record(&self, ticks: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.ticks.fetch_add(ticks, Ordering::Relaxed);
+        self.most.fetch_max(ticks, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn page_waits_json() -> String {
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed).saturating_mul(1_000_000) / crate::cpu::tsc_hz().max(1);
+    let PageWaits { count, ticks, most } = &PAGE_WAITS;
+    format!("{{\"count\":{},\"us\":{},\"most_us\":{}}}", count.load(Ordering::Relaxed), us(ticks), us(most))
+}
+
 pub(crate) fn exit_stats_json() -> String {
     format_exit_stats_json(&SMP_EXIT_STATS, 0)
 }
@@ -1122,9 +1153,14 @@ impl<'a> SmpShared<'a> {
     /// The caller can hold `devices` and `npt`, because a processor inside the guest leaves without a lock.
     fn leave_old_pages(&self) -> u64 {
         let processors = &self.notify[..self.vcpu_count as usize];
-        self.npt_gen.leave_old(processors.iter().map(|processor| &processor.inside), |index| {
+        // SAFETY: the instruction only reads the clock of this processor.
+        let clock = || unsafe { core::arch::x86_64::_rdtsc() };
+        let began = clock();
+        let change = self.npt_gen.leave_old(processors.iter().map(|processor| &processor.inside), |index| {
             crate::smp::wake_ap(processors[index].host_apic_id.load(Ordering::Acquire));
-        })
+        });
+        PAGE_WAITS.record(clock().saturating_sub(began));
+        change
     }
 
     /// [`Self::leave_old_pages`] for a processor of the guest. It flushes its own TLB with its next run.
@@ -4355,6 +4391,7 @@ pub(crate) async fn run_smp_guest<'a>(
     match slot {
         SmpSlot::App(i) => {
             SMP_EXIT_STATS.reset();
+            PAGE_WAITS.reset();
             SMP_APP_BLK_CHANNELS[i].reset();
             SMP_APP_VOL_CHANNELS[i].reset();
         }

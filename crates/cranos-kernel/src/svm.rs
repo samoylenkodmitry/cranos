@@ -8596,7 +8596,7 @@ pub fn status_json() -> String {
     let zygote = crate::zygote_bridge::status_json();
     let snapshots = crate::vm_snapshot_host::status_json();
     format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{},\"vm_snapshots\":{}}}\n",
+        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"page_waits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{},\"vm_snapshots\":{}}}\n",
         vendor,
         c.is_amd,
         c.svm_supported,
@@ -8621,6 +8621,7 @@ pub fn status_json() -> String {
         LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
         smp_exits,
         service_exits,
+        crate::svm_smp::page_waits_json(),
         vcpu_pool,
         storage_service,
         zygote,

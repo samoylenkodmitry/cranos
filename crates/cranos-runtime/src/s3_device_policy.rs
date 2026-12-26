@@ -7,7 +7,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
 
@@ -67,24 +66,54 @@ pub enum DeviceNodeId {
 }
 
 impl DeviceNodeId {
+    #[inline]
+    const fn dense_slot(self) -> Option<usize> {
+        match self {
+            Self::Iommu => Some(0),
+            Self::PcieRootPort => Some(1),
+            Self::Ps2I8042 => Some(2),
+            Self::NvmeStorage => Some(3),
+            Self::DiscreteGpu => Some(4),
+            Self::GpuService => Some(5),
+            Self::DisplayCover => Some(6),
+            Self::LockScreenGuard => Some(7),
+            Self::AudioHda => Some(8),
+            Self::Xhci => Some(9),
+            Self::UsbHid => Some(10),
+            Self::Network => Some(11),
+            Self::GuestVms => Some(12),
+            Self::Custom(_) => None,
+        }
+    }
+
+    /// Writes the snake_case identifier directly into `out` without allocating for built-ins.
+    pub fn write_label_into(self, out: &mut String) {
+        match self {
+            Self::Iommu => out.push_str("iommu"),
+            Self::PcieRootPort => out.push_str("pcie_root_port"),
+            Self::Ps2I8042 => out.push_str("ps2_i8042"),
+            Self::NvmeStorage => out.push_str("nvme_storage"),
+            Self::DiscreteGpu => out.push_str("discrete_gpu"),
+            Self::GpuService => out.push_str("gpu_service"),
+            Self::DisplayCover => out.push_str("display_cover"),
+            Self::LockScreenGuard => out.push_str("lock_screen_guard"),
+            Self::AudioHda => out.push_str("audio_hda"),
+            Self::Xhci => out.push_str("xhci"),
+            Self::UsbHid => out.push_str("usb_hid"),
+            Self::Network => out.push_str("network"),
+            Self::GuestVms => out.push_str("guest_vms"),
+            Self::Custom(id) => {
+                out.push_str("custom_");
+                push_u64(out, id as u64);
+            }
+        }
+    }
+
     /// Stable snake_case identifier for diagnostics and JSON output.
     pub fn label(self) -> String {
-        match self {
-            Self::Iommu => String::from("iommu"),
-            Self::PcieRootPort => String::from("pcie_root_port"),
-            Self::Ps2I8042 => String::from("ps2_i8042"),
-            Self::NvmeStorage => String::from("nvme_storage"),
-            Self::DiscreteGpu => String::from("discrete_gpu"),
-            Self::GpuService => String::from("gpu_service"),
-            Self::DisplayCover => String::from("display_cover"),
-            Self::LockScreenGuard => String::from("lock_screen_guard"),
-            Self::AudioHda => String::from("audio_hda"),
-            Self::Xhci => String::from("xhci"),
-            Self::UsbHid => String::from("usb_hid"),
-            Self::Network => String::from("network"),
-            Self::GuestVms => String::from("guest_vms"),
-            Self::Custom(id) => format!("custom_{id}"),
-        }
+        let mut out = String::with_capacity(20);
+        self.write_label_into(&mut out);
+        out
     }
 }
 
@@ -224,6 +253,37 @@ pub struct SuspendAborted {
     pub stranded_suspended_count: usize,
 }
 
+/// Reusable scratch storage for zero-allocation S3 DAG ordering and execution transitions.
+#[derive(Clone, Debug, Default)]
+pub struct S3DagScratch {
+    builtin_idx: [u16; 13],
+    blocking_deps: Vec<usize>,
+    out_counts: Vec<usize>,
+    out_starts: Vec<usize>,
+    out_cursor: Vec<usize>,
+    out_targets: Vec<usize>,
+    ready: Vec<usize>,
+    order_indices: Vec<usize>,
+    transitioned_indices: Vec<usize>,
+}
+
+impl S3DagScratch {
+    /// Creates an empty reusable DAG scheduling scratch buffer.
+    pub const fn new() -> Self {
+        Self {
+            builtin_idx: [u16::MAX; 13],
+            blocking_deps: Vec::new(),
+            out_counts: Vec::new(),
+            out_starts: Vec::new(),
+            out_cursor: Vec::new(),
+            out_targets: Vec::new(),
+            ready: Vec::new(),
+            order_indices: Vec::new(),
+            transitioned_indices: Vec::new(),
+        }
+    }
+}
+
 /// Acyclic dependency graph orchestrating S3 suspend, reverse resume, and transactional rollback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SuspendDag {
@@ -247,7 +307,10 @@ impl SuspendDag {
     /// Resume order (exact reverse of suspend):
     /// `IOMMU -> i8042 (CTR_XLATE) -> PCIe root -> NVMe -> GPU/display -> lock-screen cover -> input/USB/audio/NIC -> guest VMs`.
     pub fn cranos_default() -> Self {
-        let mut dag = Self::new();
+        let mut dag = Self {
+            nodes: Vec::with_capacity(13),
+            edges: Vec::with_capacity(17),
+        };
         let specs = [
             // Lower `suspend_priority` suspends earlier (and resumes later).
             (
@@ -435,49 +498,144 @@ impl SuspendDag {
         self.nodes.iter().position(|n| n.id == id)
     }
 
-    /// Computes deterministic topological suspend order (dependents before providers), failing on cycles.
-    pub fn suspend_order(&self) -> Result<Vec<DeviceNodeId>, DagError> {
+    #[inline]
+    fn fast_node_idx(&self, builtin_idx: &[u16; 13], id: DeviceNodeId) -> Option<usize> {
+        if let Some(slot) = id.dense_slot() {
+            let idx = builtin_idx[slot];
+            if idx != u16::MAX {
+                Some(idx as usize)
+            } else {
+                None
+            }
+        } else {
+            self.node_idx(id)
+        }
+    }
+
+    fn compute_order_indices(&self, scratch: &mut S3DagScratch) -> Result<(), DagError> {
         let n = self.nodes.len();
-        let mut blocking_deps = alloc::vec![0usize; n];
-        for &(_dep, prov) in &self.edges {
-            if let Some(p_idx) = self.node_idx(prov) {
-                blocking_deps[p_idx] += 1;
+        scratch.builtin_idx = [u16::MAX; 13];
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if let Some(slot) = node.id.dense_slot() {
+                scratch.builtin_idx[slot] = idx as u16;
             }
         }
 
-        let mut ready: Vec<usize> = (0..n).filter(|&i| blocking_deps[i] == 0).collect();
-        let mut order = Vec::with_capacity(n);
-        while !ready.is_empty() {
-            let best_pos = ready
-                .iter()
-                .enumerate()
-                .min_by_key(|&(_, &idx)| (self.nodes[idx].suspend_priority, self.nodes[idx].id))
-                .map(|(pos, _)| pos)
-                .expect("ready non-empty");
-            let u_idx = ready.swap_remove(best_pos);
-            let u_id = self.nodes[u_idx].id;
-            order.push(u_id);
+        scratch.blocking_deps.clear();
+        scratch.blocking_deps.resize(n, 0);
+        scratch.out_counts.clear();
+        scratch.out_counts.resize(n, 0);
 
-            for &(dep, prov) in &self.edges {
-                if dep == u_id
-                    && let Some(p_idx) = self.node_idx(prov)
-                {
-                    blocking_deps[p_idx] = blocking_deps[p_idx].saturating_sub(1);
-                    if blocking_deps[p_idx] == 0 {
-                        ready.push(p_idx);
-                    }
+        for &(dep, prov) in &self.edges {
+            if let (Some(d_idx), Some(p_idx)) = (
+                self.fast_node_idx(&scratch.builtin_idx, dep),
+                self.fast_node_idx(&scratch.builtin_idx, prov),
+            ) {
+                scratch.blocking_deps[p_idx] += 1;
+                scratch.out_counts[d_idx] += 1;
+            }
+        }
+
+        scratch.out_starts.clear();
+        let mut total_edges = 0usize;
+        for &c in &scratch.out_counts {
+            scratch.out_starts.push(total_edges);
+            total_edges += c;
+        }
+        scratch.out_cursor.clear();
+        scratch.out_cursor.extend_from_slice(&scratch.out_starts);
+        scratch.out_targets.clear();
+        scratch.out_targets.resize(total_edges, 0);
+
+        for &(dep, prov) in &self.edges {
+            if let (Some(d_idx), Some(p_idx)) = (
+                self.fast_node_idx(&scratch.builtin_idx, dep),
+                self.fast_node_idx(&scratch.builtin_idx, prov),
+            ) {
+                let pos = scratch.out_cursor[d_idx];
+                scratch.out_cursor[d_idx] = pos + 1;
+                scratch.out_targets[pos] = p_idx;
+            }
+        }
+
+        scratch.ready.clear();
+        for (i, &deg) in scratch.blocking_deps.iter().enumerate() {
+            if deg == 0 {
+                scratch.ready.push(i);
+            }
+        }
+
+        scratch.order_indices.clear();
+        while !scratch.ready.is_empty() {
+            let mut best_pos = 0usize;
+            let mut best_key = (
+                self.nodes[scratch.ready[0]].suspend_priority,
+                self.nodes[scratch.ready[0]].id,
+            );
+            for (pos, &idx) in scratch.ready.iter().enumerate().skip(1) {
+                let key = (self.nodes[idx].suspend_priority, self.nodes[idx].id);
+                if key < best_key {
+                    best_key = key;
+                    best_pos = pos;
+                }
+            }
+            let u_idx = scratch.ready.swap_remove(best_pos);
+            scratch.order_indices.push(u_idx);
+
+            let st = scratch.out_starts[u_idx];
+            let en = st + scratch.out_counts[u_idx];
+            for &p_idx in &scratch.out_targets[st..en] {
+                scratch.blocking_deps[p_idx] = scratch.blocking_deps[p_idx].saturating_sub(1);
+                if scratch.blocking_deps[p_idx] == 0 {
+                    scratch.ready.push(p_idx);
                 }
             }
         }
 
-        if order.len() != n {
+        if scratch.order_indices.len() != n {
             let remaining = (0..n)
-                .filter(|&i| blocking_deps[i] > 0)
+                .filter(|&i| scratch.blocking_deps[i] > 0)
                 .map(|i| self.nodes[i].id)
                 .collect();
             return Err(DagError::CycleDetected { remaining });
         }
-        Ok(order)
+        Ok(())
+    }
+
+    /// Computes topological suspend order directly into `out` reusing `scratch` (zero steady-state allocations).
+    pub fn suspend_order_into(
+        &self,
+        out: &mut Vec<DeviceNodeId>,
+        scratch: &mut S3DagScratch,
+    ) -> Result<(), DagError> {
+        self.compute_order_indices(scratch)?;
+        out.clear();
+        for &idx in &scratch.order_indices {
+            out.push(self.nodes[idx].id);
+        }
+        Ok(())
+    }
+
+    /// Computes reverse resume order directly into `out` reusing `scratch` (zero steady-state allocations).
+    pub fn resume_order_into(
+        &self,
+        out: &mut Vec<DeviceNodeId>,
+        scratch: &mut S3DagScratch,
+    ) -> Result<(), DagError> {
+        self.compute_order_indices(scratch)?;
+        out.clear();
+        for &idx in scratch.order_indices.iter().rev() {
+            out.push(self.nodes[idx].id);
+        }
+        Ok(())
+    }
+
+    /// Computes deterministic topological suspend order (dependents before providers), failing on cycles.
+    pub fn suspend_order(&self) -> Result<Vec<DeviceNodeId>, DagError> {
+        let mut scratch = S3DagScratch::new();
+        let mut out = Vec::with_capacity(self.nodes.len());
+        self.suspend_order_into(&mut out, &mut scratch)?;
+        Ok(out)
     }
 
     /// Computes exact reverse resume order (`suspend_order` reversed), failing on cycles.
@@ -485,6 +643,70 @@ impl SuspendDag {
         let mut order = self.suspend_order()?;
         order.reverse();
         Ok(order)
+    }
+
+    /// Executes transactional suspend into `scratch` with zero heap allocations on clean transitions.
+    pub fn execute_suspend_with_rollback_into<F, R>(
+        &mut self,
+        mut on_suspend: F,
+        mut on_rollback: R,
+        scratch: &mut S3DagScratch,
+    ) -> Result<(), SuspendAborted>
+    where
+        F: FnMut(DeviceNodeId, DevicePowerState) -> Result<(), String>,
+        R: FnMut(DeviceNodeId),
+    {
+        if let Err(err) = self.compute_order_indices(scratch) {
+            return Err(SuspendAborted {
+                vetoed_by: None,
+                reason: format!("invalid suspend dependency DAG: {err:?}"),
+                rolled_back: Vec::new(),
+                stranded_suspended_count: self.suspended_count(),
+            });
+        }
+        scratch.transitioned_indices.clear();
+        for i in 0..scratch.order_indices.len() {
+            let idx = scratch.order_indices[i];
+            let id = self.nodes[idx].id;
+            let target = self.nodes[idx].target_sleep_state;
+            if let Err(reason) = on_suspend(id, target) {
+                let mut rolled_back = Vec::with_capacity(scratch.transitioned_indices.len());
+                for &prev_idx in scratch.transitioned_indices.iter().rev() {
+                    let prev_id = self.nodes[prev_idx].id;
+                    self.nodes[prev_idx].power_state = DevicePowerState::D0Active;
+                    on_rollback(prev_id);
+                    rolled_back.push(prev_id);
+                }
+                return Err(SuspendAborted {
+                    vetoed_by: Some(id),
+                    reason,
+                    rolled_back,
+                    stranded_suspended_count: self.suspended_count(),
+                });
+            }
+            self.nodes[idx].power_state = target;
+            scratch.transitioned_indices.push(idx);
+        }
+        Ok(())
+    }
+
+    /// Executes deterministic resume back to `D0Active` using `scratch` with zero heap allocations.
+    pub fn execute_resume_into<F>(
+        &mut self,
+        mut on_resume: F,
+        scratch: &mut S3DagScratch,
+    ) -> Result<(), String>
+    where
+        F: FnMut(DeviceNodeId) -> Result<(), String>,
+    {
+        self.compute_order_indices(scratch)
+            .map_err(|err| format!("invalid resume dependency DAG: {err:?}"))?;
+        for &idx in scratch.order_indices.iter().rev() {
+            let id = self.nodes[idx].id;
+            on_resume(id)?;
+            self.nodes[idx].power_state = DevicePowerState::D0Active;
+        }
+        Ok(())
     }
 
     /// Executes transactional suspend across the DAG, rolling back D3 transitions in exact reverse
@@ -499,70 +721,41 @@ impl SuspendDag {
     /// Transactional suspend accepting both suspend and rollback callbacks.
     pub fn execute_suspend_with_rollback<F, R>(
         &mut self,
-        mut on_suspend: F,
-        mut on_rollback: R,
+        on_suspend: F,
+        on_rollback: R,
     ) -> Result<SuspendReceipt, SuspendAborted>
     where
         F: FnMut(DeviceNodeId, DevicePowerState) -> Result<(), String>,
         R: FnMut(DeviceNodeId),
     {
-        let order = match self.suspend_order() {
-            Ok(order) => order,
-            Err(err) => {
-                return Err(SuspendAborted {
-                    vetoed_by: None,
-                    reason: format!("invalid suspend dependency DAG: {err:?}"),
-                    rolled_back: Vec::new(),
-                    stranded_suspended_count: self.suspended_count(),
-                });
-            }
-        };
-
-        let mut transitioned = Vec::with_capacity(order.len());
-        for &id in &order {
-            let idx = self.node_idx(id).expect("node exists in DAG");
-            let target = self.nodes[idx].target_sleep_state;
-            if let Err(reason) = on_suspend(id, target) {
-                let mut rolled_back = Vec::with_capacity(transitioned.len());
-                for &(prev_id, _) in transitioned.iter().rev() {
-                    if let Some(prev_idx) = self.node_idx(prev_id) {
-                        self.nodes[prev_idx].power_state = DevicePowerState::D0Active;
-                    }
-                    on_rollback(prev_id);
-                    rolled_back.push(prev_id);
-                }
-                return Err(SuspendAborted {
-                    vetoed_by: Some(id),
-                    reason,
-                    rolled_back,
-                    stranded_suspended_count: self.suspended_count(),
-                });
-            }
-            self.nodes[idx].power_state = target;
-            transitioned.push((id, target));
+        let mut scratch = S3DagScratch::new();
+        self.execute_suspend_with_rollback_into(on_suspend, on_rollback, &mut scratch)?;
+        let n = scratch.order_indices.len();
+        let mut suspend_order = Vec::with_capacity(n);
+        let mut resume_order = Vec::with_capacity(n);
+        for &idx in &scratch.order_indices {
+            let node = &self.nodes[idx];
+            suspend_order.push((node.id, node.target_sleep_state));
         }
-
-        let mut resume_order: Vec<DeviceNodeId> = order;
-        resume_order.reverse();
+        for &idx in scratch.order_indices.iter().rev() {
+            resume_order.push(self.nodes[idx].id);
+        }
         Ok(SuspendReceipt {
-            suspend_order: transitioned,
+            suspend_order,
             resume_order,
         })
     }
 
     /// Executes deterministic resume back to `D0Active` in exact reverse suspend order.
-    pub fn execute_resume<F>(&mut self, mut on_resume: F) -> Result<Vec<DeviceNodeId>, String>
+    pub fn execute_resume<F>(&mut self, on_resume: F) -> Result<Vec<DeviceNodeId>, String>
     where
         F: FnMut(DeviceNodeId) -> Result<(), String>,
     {
-        let order = self
-            .resume_order()
-            .map_err(|err| format!("invalid resume dependency DAG: {err:?}"))?;
-        for &id in &order {
-            on_resume(id)?;
-            if let Some(idx) = self.node_idx(id) {
-                self.nodes[idx].power_state = DevicePowerState::D0Active;
-            }
+        let mut scratch = S3DagScratch::new();
+        self.execute_resume_into(on_resume, &mut scratch)?;
+        let mut order = Vec::with_capacity(scratch.order_indices.len());
+        for &idx in scratch.order_indices.iter().rev() {
+            order.push(self.nodes[idx].id);
         }
         Ok(order)
     }
@@ -806,21 +999,27 @@ impl WakePolicy {
         }
     }
 
-    /// Renders wake allowlist policy state to JSON.
-    pub fn to_json(self) -> String {
-        let mut out = String::with_capacity(256);
-        let _ = write!(
-            out,
-            "{{\"magic\":\"CRNS3P01\",\"enabled_mask\":{},\"sources\":{{",
-            self.enabled_mask
-        );
+    /// Appends wake allowlist policy JSON into `out` without extra allocations.
+    pub fn write_json_into(self, out: &mut String) {
+        out.push_str("{\"magic\":\"CRNS3P01\",\"enabled_mask\":");
+        push_u64(out, self.enabled_mask as u64);
+        out.push_str(",\"sources\":{");
         for (idx, src) in WakeSource::ALL.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{}\":{}", src.as_str(), self.is_enabled(*src));
+            out.push('"');
+            out.push_str(src.as_str());
+            out.push_str("\":");
+            push_bool(out, self.is_enabled(*src));
         }
         out.push_str("}}");
+    }
+
+    /// Renders wake allowlist policy state to JSON.
+    pub fn to_json(self) -> String {
+        let mut out = String::with_capacity(256);
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -1512,6 +1711,9 @@ impl S3HistoryRing {
             entry.cycle_seq = if next == 0 { 1 } else { next };
         }
         self.last_seq = self.last_seq.max(entry.cycle_seq);
+        if self.entries.is_empty() {
+            self.entries.reserve_exact(S3_HISTORY_CAPACITY);
+        }
         if self.entries.len() >= S3_HISTORY_CAPACITY {
             let excess = self.entries.len() + 1 - S3_HISTORY_CAPACITY;
             self.entries.drain(..excess);
@@ -1529,43 +1731,60 @@ impl S3HistoryRing {
         compute_stats(self.entries.iter().map(|e| e.total_us))
     }
 
-    /// Encodes the ring as a CRC32-authenticated `CRNS3H01` binary payload.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        if self.entries.len() > S3_HISTORY_CAPACITY {
+    /// Encodes the `CRNS3H01` history ring directly into reusable `out` without reallocating.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let count = self.entries.len();
+        if count > S3_HISTORY_CAPACITY {
             return Err("S3 history exceeds 16-entry capacity");
         }
-        let total = S3_HISTORY_HEADER_BYTES
-            + self.entries.len() * S3_HISTORY_ENTRY_BYTES
-            + S3_HISTORY_TRAILER_BYTES;
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&S3_HISTORY_MAGIC);
-        out.push(S3_HISTORY_VERSION);
-        out.push(self.entries.len() as u8);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.last_seq.to_le_bytes());
-
         for entry in &self.entries {
             if entry.cycle_seq == 0 {
                 return Err("S3 history entry cycle_seq must be non-zero");
             }
-            let start = out.len();
-            out.extend_from_slice(&entry.cycle_seq.to_le_bytes());
-            out.push(entry.target as u8);
-            out.push(entry.wake_source.map_or(0xFF, |s| s as u8));
-            let flags = u8::from(entry.spurious_wake)
+        }
+        const MAX_WIRE: usize = S3_HISTORY_HEADER_BYTES
+            + S3_HISTORY_CAPACITY * S3_HISTORY_ENTRY_BYTES
+            + S3_HISTORY_TRAILER_BYTES;
+        let total =
+            S3_HISTORY_HEADER_BYTES + count * S3_HISTORY_ENTRY_BYTES + S3_HISTORY_TRAILER_BYTES;
+        let mut buf = [0u8; MAX_WIRE];
+        buf[..8].copy_from_slice(&S3_HISTORY_MAGIC);
+        buf[8] = S3_HISTORY_VERSION;
+        buf[9] = count as u8;
+        buf[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
+
+        for (i, entry) in self.entries.iter().enumerate() {
+            let start = S3_HISTORY_HEADER_BYTES + i * S3_HISTORY_ENTRY_BYTES;
+            let rec = &mut buf[start..start + S3_HISTORY_ENTRY_BYTES];
+            rec[0..8].copy_from_slice(&entry.cycle_seq.to_le_bytes());
+            rec[8] = entry.target as u8;
+            rec[9] = entry.wake_source.map_or(0xFF, |s| s as u8);
+            rec[10] = u8::from(entry.spurious_wake)
                 | (u8::from(entry.passed) << 1)
                 | (u8::from(entry.security_ok) << 2);
-            out.push(flags);
-            out.push(0);
-            for dur in entry.stages_us {
-                out.extend_from_slice(&dur.to_le_bytes());
+            for (idx, dur) in entry.stages_us.iter().enumerate() {
+                rec[12 + idx * 8..20 + idx * 8].copy_from_slice(&dur.to_le_bytes());
             }
-            out.extend_from_slice(&entry.total_us.to_le_bytes());
-            let rec_crc = crc32_ieee(&out[start..]);
-            out.extend_from_slice(&rec_crc.to_le_bytes());
+            rec[60..68].copy_from_slice(&entry.total_us.to_le_bytes());
+            let rec_crc = crc32_ieee(&rec[..68]);
+            rec[68..72].copy_from_slice(&rec_crc.to_le_bytes());
         }
-        let outer_crc = crc32_ieee(&out);
-        out.extend_from_slice(&outer_crc.to_le_bytes());
+        let body_end = total - S3_HISTORY_TRAILER_BYTES;
+        let outer_crc = crc32_ieee(&buf[..body_end]);
+        buf[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
+
+        out.clear();
+        out.extend_from_slice(&buf[..total]);
+        Ok(())
+    }
+
+    /// Encodes the ring as a CRC32-authenticated `CRNS3H01` binary payload.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let total = S3_HISTORY_HEADER_BYTES
+            + self.entries.len().min(S3_HISTORY_CAPACITY) * S3_HISTORY_ENTRY_BYTES
+            + S3_HISTORY_TRAILER_BYTES;
+        let mut out = Vec::with_capacity(total);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -1652,37 +1871,48 @@ impl S3HistoryRing {
         }
     }
 
-    /// Serializes rolling `p50`/`p95`/`max` summary and entries to JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(2048);
+    /// Appends rolling `p50`/`p95`/`max` summary JSON into `out` without intermediate allocations.
+    pub fn write_json_into(&self, out: &mut String) {
         let tot = self.total_stats();
-        let _ = write!(
-            out,
-            "{{\"magic\":\"CRNS3H01\",\"capacity\":{},\"count\":{},\"last_cycle_seq\":{},\"total_stats\":{{\"sample_count\":{},\"p50_us\":{},\"p95_us\":{},\"max_us\":{}}},\"stage_stats\":[",
-            S3_HISTORY_CAPACITY,
-            self.entries.len(),
-            self.last_seq,
-            tot.sample_count,
-            opt_u64_json(tot.p50_us),
-            opt_u64_json(tot.p95_us),
-            opt_u64_json(tot.max_us),
-        );
+        out.push_str("{\"magic\":\"CRNS3H01\",\"capacity\":");
+        push_u64(out, S3_HISTORY_CAPACITY as u64);
+        out.push_str(",\"count\":");
+        push_u64(out, self.entries.len() as u64);
+        out.push_str(",\"last_cycle_seq\":");
+        push_u64(out, self.last_seq);
+        out.push_str(",\"total_stats\":{\"sample_count\":");
+        push_u64(out, tot.sample_count as u64);
+        out.push_str(",\"p50_us\":");
+        push_opt_u64(out, tot.p50_us);
+        out.push_str(",\"p95_us\":");
+        push_opt_u64(out, tot.p95_us);
+        out.push_str(",\"max_us\":");
+        push_opt_u64(out, tot.max_us);
+        out.push_str("},\"stage_stats\":[");
         for (idx, st) in S3ResumeStage::ALL.iter().copied().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             let s = self.stage_stats(st);
-            let _ = write!(
-                out,
-                "{{\"stage\":\"{}\",\"sample_count\":{},\"p50_us\":{},\"p95_us\":{},\"max_us\":{}}}",
-                st.as_str(),
-                s.sample_count,
-                opt_u64_json(s.p50_us),
-                opt_u64_json(s.p95_us),
-                opt_u64_json(s.max_us),
-            );
+            out.push_str("{\"stage\":\"");
+            out.push_str(st.as_str());
+            out.push_str("\",\"sample_count\":");
+            push_u64(out, s.sample_count as u64);
+            out.push_str(",\"p50_us\":");
+            push_opt_u64(out, s.p50_us);
+            out.push_str(",\"p95_us\":");
+            push_opt_u64(out, s.p95_us);
+            out.push_str(",\"max_us\":");
+            push_opt_u64(out, s.max_us);
+            out.push('}');
         }
         out.push_str("]}");
+    }
+
+    /// Serializes rolling `p50`/`p95`/`max` summary and entries to JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -1712,25 +1942,36 @@ pub struct S3SelftestReport {
 }
 
 impl S3SelftestReport {
-    /// Serializes the selftest report to JSON for `POST /power/sleep/selftest`.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        let _ = write!(
-            out,
-            "{{\"ok\":{},\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"checks\":[",
-            self.passed, self.passed, self.checks_passed, self.checks_total
-        );
+    /// Appends the selftest report JSON directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"checks_passed\":");
+        push_u64(out, self.checks_passed as u64);
+        out.push_str(",\"checks_total\":");
+        push_u64(out, self.checks_total as u64);
+        out.push_str(",\"checks\":[");
         for (idx, c) in self.checks.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             out.push_str("{\"name\":");
-            push_json_str(&mut out, c.name);
-            let _ = write!(out, ",\"passed\":{},\"detail\":", c.passed);
-            push_json_str(&mut out, &c.detail);
+            push_json_str(out, c.name);
+            out.push_str(",\"passed\":");
+            push_bool(out, c.passed);
+            out.push_str(",\"detail\":");
+            push_json_str(out, &c.detail);
             out.push('}');
         }
         out.push_str("]}\n");
+    }
+
+    /// Serializes the selftest report to JSON for `POST /power/sleep/selftest`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -1929,20 +2170,58 @@ fn le_u64(bytes: &[u8]) -> u64 {
 
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if chunk_start < i {
+                out.push_str(&s[chunk_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => out.push(' '),
+            }
+            chunk_start = i + 1;
         }
+        i += 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&s[chunk_start..]);
     }
     out.push('"');
 }
 
-fn opt_u64_json(v: Option<u64>) -> String {
-    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+#[inline]
+fn push_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => push_u64(out, n),
+        None => out.push_str("null"),
+    }
 }

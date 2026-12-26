@@ -18,7 +18,7 @@ The script leaves out a part without its argument. `--need` makes a part that di
 | --- | --- |
 | Start of the computer | CranOS crashed since the last check. |
 | Stored systems | The stored Linux or Windows is missing, or CranOS prepares one now. |
-| A Linux program | A start did not come from the stored Linux. The program shows no typed text or does not end. |
+| A Linux program | A start did not come from the stored Linux or from the copy that CranOS prepared. The program shows no typed text or does not end. |
 | A Windows program | A start did not come from the stored copy. An interrupt woke no processor. The program draws nothing after a key. |
 | The model | It does not run on the chosen device. It gives no answer after a stopped one. |
 | A program starts beside the model | The model stops, or the desktop stands still for 100 ms. |
@@ -37,6 +37,7 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 - The script ends only what it started. It opens no Windows program and no model beside one of a person. The step then counts as "not run".
 - The Linux program opens in a temporary session. It changes no home and keeps no memory.
+- CranOS can keep the memory of a program without a home after a close. A start would continue this program and the end would delete its memory. The step then counts as "not run". Quit the program first or name another one.
 - The script types only into its own window in front.
 - It stores a picture of the screen only with `--pictures`.
 - The end of the model clears the chat. A text that waits in the input field of the chat goes away too.
@@ -44,4 +45,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with thirteen faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with fifteen faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

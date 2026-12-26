@@ -43,9 +43,16 @@ class Fake:
             program["focused"] = False
         self.programs[surface] = dict(host=100 + surface, text="", focused=True, asks=False, began=time.monotonic())
         cold = "cold" in self.faults
-        self.log += "[guest-boot-ms] role=app\n" if cold else "[vm-snapshot] forked 'base:@linux'\n"
+        copy = "app:tools/calc" if "prepared" in self.faults else "base:@linux"
+        self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
+
+    def stored(self):
+        slots = [] if "nothing stored" in self.faults else [dict(app_key="base:@linux", prepared=False)]
+        if "kept" in self.faults or "prepared" in self.faults:
+            slots.append(dict(app_key="tools/calc", prepared="prepared" in self.faults))
+        return slots + [dict(app_key="tools/calc~home", prepared=False)]
 
     def opened(self, item):
         return "late" not in self.faults or time.monotonic() - item["began"] > 11
@@ -84,8 +91,9 @@ class Fake:
             "/time": lambda: dict(built=self.built),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: dict(
-                store=dict(slots=[] if "nothing stored" in self.faults else [dict(app_key="base:@linux")]),
-                prepare=dict(now=None), snapshots=[], vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
+                store=dict(slots=self.stored()), prepare=dict(now=None),
+                snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
+                vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
             "/vm/uefi/stored": lambda: dict(present=True),
             "/vm/uefi/status": lambda: dict(
@@ -96,7 +104,7 @@ class Fake:
             "/vm/window": lambda: dict(active=True, surface_id=front, presented=0, focused=True, v2_windows=rows,
                                        sessions=[dict(surface_id=s, saved=s == OWNER) for s, p in self.programs.items()
                                                  if s == OWNER or self.opened(p)]),
-            "/config": lambda: dict(catalog=[dict(label=LINUX, image="tools", kind="linux")]),
+            "/config": lambda: dict(catalog=[dict(label=LINUX, image="tools", program="calc", kind="linux")]),
             "/vr/desktop/status": lambda: dict(granted=False),
             "/desktop": lambda: dict(windows=[dict(app=app, open=app in self.open)
                                             for app in ("chat", "files", "models")]),
@@ -311,11 +319,15 @@ def versions():
         assert code == 1 and states(folder)["start of the computer"][0] == "fail", out
         code, out = run(folder, Fake("crash", built=3000), "--linux", LINUX)
         assert states(folder)["start of the computer"][0] == "pass", ("an old crash counts twice", out)
+        code, out = run(folder, Fake("prepared", built=3000), "--linux", LINUX)
+        assert code == 0 and "prepared Linux program, later start" in out, out
     return "good runs, a slow version and a new crash"
 
 
 FAULTS = (
     ("cold", ALL, "a Linux program", "fail", "came from: cold"),
+    ("kept", ["--linux", LINUX], "a Linux program", "not run", "for a person"),
+    ("kept in memory", ["--linux", LINUX], "a Linux program", "not run", "for a person"),
     ("late", ["--linux", LINUX], "a Linux program", "fail", "no new session"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),
@@ -339,10 +351,13 @@ def finds(fault, words, step, state, reason):
         assert found[0] == state and reason in found[1], (fault, found, out)
         assert code == (0 if state == "not run" else 1), (fault, code, out)
         assert fault != "dies" or "does not answer any more" in out, out
+        if fault.startswith("kept"):
+            assert "/vr/menu/request" not in fake.sent, "a start that continues the program of the person"
         if fault == "nothing stored":
             assert "/vm/uefi/launch_app" not in fake.sent, "a start of Windows without a stored system"
         if state == "not run":
-            code, out = run(folder, Fake(fault), *words, "--need", fault.split()[1])
+            need = "linux" if fault.startswith("kept") else fault.split()[1]
+            code, out = run(folder, Fake(fault), *words, "--need", need)
             assert code == 1, ("a needed part did not run", out)
     return f"{fault}: {step}, {state}"
 

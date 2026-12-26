@@ -125,10 +125,26 @@ class Live(Machine):
 
     # Linux programs
 
+    def memory(self, name):
+        """Return "a person" or "CranOS" when a copy of the memory of a program exists, or None.
+
+        CranOS makes a copy for the first click. It also keeps the memory of a program that a person closed."""
+        state = self.d.get("/vm/snapshots")
+        stored = {slot["app_key"]: slot.get("prepared") for slot in (state["store"] or {}).get("slots", [])}
+        if stored.get(name):
+            return "CranOS"
+        return "a person" if name in stored or f"app:{name}" in {s["name"] for s in state["snapshots"]} else None
+
     def start(self, label):
         """Start a program in a temporary session. Return its surface, its window and the seconds to its picture."""
-        found = [i for i, e in enumerate(self.catalog()) if e["label"] == label and e.get("kind") != "windows"]
+        catalog = self.catalog()
+        found = [i for i, e in enumerate(catalog) if e["label"] == label and e.get("kind") != "windows"]
         assert len(found) == 1, f"{len(found)} programs have the name {label}"
+        entry = catalog[found[0]]
+        # A temporary session has no home, so a program without a home has the same name for its memory.
+        copy = self.memory(f"{entry['image']}/{entry['program']}")
+        if copy == "a person":
+            raise NotRun(f"CranOS keeps the memory of {label} for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
             raise NotRun("a headset uses the desktop")
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
@@ -151,8 +167,9 @@ class Live(Machine):
 
         host = wait_for(f"picture of {label}", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
-        source = container_source(self.log_after(mark), self.catalog()[found[0]]["image"])
-        assert source == "stored container", f"the start came from: {source}"
+        source = container_source(self.log_after(mark), entry["image"])
+        assert source == ("kept program" if copy else "stored container"), f"the start came from: {source}"
+        self.kind = "prepared Linux program" if copy else "Linux program"
         return surface, host, seconds
 
     def content(self, host):
@@ -358,7 +375,7 @@ def linux_program(m, args):
         m.cool()
         surface, host, seconds = m.start(args.linux)
         # The first start reads the program from the disk.
-        steps.value("Linux program, later start" if number else "Linux program, first start", seconds, "s")
+        steps.value(f"{m.kind}, {'later' if number else 'first'} start", seconds, "s")
         if number < args.starts:
             steps.value("end of a Linux program", m.end(surface), "s")
     m.shows_text(surface, host)
@@ -415,7 +432,7 @@ def model_first(m, args):
         m.pause()
         surface, _, seconds = m.start(args.card or args.linux)
         at = state["count"]
-        steps.value("Linux program beside the model", seconds, "s")
+        steps.value(f"{m.kind} beside the model", seconds, "s")
         time.sleep(2)
         assert "error" not in state, state["error"]
         assert "answer" not in state, "the answer ended before the program was open"

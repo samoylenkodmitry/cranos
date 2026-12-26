@@ -110,10 +110,10 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
-def check_running(port, args, *words):
+def check_running(port, tmp, *words):
     """Run the check of a running CranOS. Return its exit code and its output."""
     done = subprocess.run([sys.executable, Path(__file__).with_name("check_running.py"), "--host", "127.0.0.1",
-                           "--port", str(port), "--folder", args.capture.resolve() / "running", "--linux",
+                           "--port", str(port), "--folder", tmp / "running", "--linux",
                            "Calculator second", "--starts", "1", *words], text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, timeout=300, env={**os.environ, "CRANOS_TOKEN": ""})
     print(done.stdout, flush=True)
@@ -155,17 +155,25 @@ def exercise(tmp, args, stored):
         for surface in surfaces(desktop.get("/vm/window")):
             desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
         wait_for("end of the programs", lambda: not surfaces(desktop.get("/vm/window")))
-        code, text = check_running(port, args, "--need", "linux")
+        # The close kept the memory of the program. The check must not continue it, because its end deletes it.
+        code, text = check_running(port, tmp, "--need", "linux")
+        assert code == 1 and "for a person" in text, "the check used the kept memory of a person"
+        name = "app:second/second"
+        assert name in {copy["name"] for copy in desktop.get("/vm/snapshots")["snapshots"]}, "the memory is gone"
+        desktop.client.delete("/vm/snapshots", {"name": name})
+        code, text = check_running(port, tmp, "--need", "linux")
         assert code == 0, "the check of a running CranOS failed"
         desktop.client.delete("/vm/snapshots", {})
-        code, text = check_running(port, args)
+        code, text = check_running(port, tmp)
         assert code == 1 and "FAIL stored systems" in text, "a CranOS without its stored Linux passed"
-        print("PASS check_running.py, also without the stored Linux", flush=True)
+        print("PASS check_running.py, also beside a kept program and without the stored Linux", flush=True)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:
         proc.terminate()
         proc.wait(timeout=20)
         shutil.copyfile(log, args.capture / ("cold.log" if stored else "prepare.log"))
+        if (tmp / "running").exists():
+            shutil.copytree(tmp / "running", args.capture / "running", dirs_exist_ok=True)
 
 
 def main():

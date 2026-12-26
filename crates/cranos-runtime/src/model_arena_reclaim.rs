@@ -7,8 +7,11 @@
 //! guaranteeing no guest VM or subsequent model can receive physical frames before both the GPU
 //! worker and hardware IOMMU confirm the read-only weights window is unmapped.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
+
+use crate::openai_sse::push_u64_dec;
 
 /// Base GPU virtual address for shared-card queues, kernel code, staging, and RW VRAM/sysmem slabs.
 pub const CARD_VA_BASE: u64 = 0x20_0000_0000;
@@ -47,6 +50,16 @@ impl CardLeavePoll {
     pub const fn is_timed_out(self) -> bool {
         matches!(self, Self::TimedOut)
     }
+
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Confirmed => "confirmed",
+            Self::TimedOut => "timed_out",
+        }
+    }
 }
 
 /// Lifecycle state of the host physical Model Arena during model unload and GPU teardown.
@@ -64,6 +77,18 @@ pub enum ModelArenaReclaimState {
     Quarantined,
 }
 
+impl ModelArenaReclaimState {
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::DrainingGpu { .. } => "draining_gpu",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
 /// Synchronous per-step latency breakdown recorded on `POST /models/unload` and UI unload.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UnloadTimingBreakdown {
@@ -75,6 +100,23 @@ pub struct UnloadTimingBreakdown {
     pub arena_us: u64,
     /// Whether GPU teardown and host Model Arena release were deferred off Core 0.
     pub deferred: bool,
+}
+
+impl UnloadTimingBreakdown {
+    /// Writes a compact JSON representation of this unload breakdown into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"gpu_drop_us\":");
+        push_u64_dec(out, self.gpu_drop_us);
+        out.push_str(",\"win_close_us\":");
+        push_u64_dec(out, self.win_close_us);
+        out.push_str(",\"arena_us\":");
+        push_u64_dec(out, self.arena_us);
+        out.push_str(",\"deferred\":");
+        out.push_str(if self.deferred { "true" } else { "false" });
+        out.push('}');
+    }
 }
 
 /// Background completion timings emitted once an asynchronous shared-card teardown finishes.
@@ -92,6 +134,28 @@ pub struct AsyncReclaimTiming {
     pub timed_out: bool,
     /// True if the IOMMU failed to confirm window close and the weights pages were quarantined.
     pub quarantined: bool,
+}
+
+impl AsyncReclaimTiming {
+    /// Writes a compact JSON representation of this async reclaim timing into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        let push_bool = |buf: &mut String, v: bool| buf.push_str(if v { "true" } else { "false" });
+        out.clear();
+        out.push_str("{\"gpu_unmap_us\":");
+        push_u64_dec(out, self.gpu_unmap_us);
+        out.push_str(",\"arena_release_us\":");
+        push_u64_dec(out, self.arena_release_us);
+        out.push_str(",\"total_us\":");
+        push_u64_dec(out, self.total_us);
+        out.push_str(",\"service_confirmed\":");
+        push_bool(out, self.service_confirmed);
+        out.push_str(",\"timed_out\":");
+        push_bool(out, self.timed_out);
+        out.push_str(",\"quarantined\":");
+        push_bool(out, self.quarantined);
+        out.push('}');
+    }
 }
 
 /// Pure, host-testable coordinator enforcing Model Arena page safety across async GPU teardown.
@@ -229,6 +293,24 @@ impl ModelArenaReclaimCoordinator {
             }
         }
     }
+
+    /// Writes a compact JSON status snapshot of the arena reclaim coordinator into `out` with zero
+    /// heap allocations once `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        let push_bool = |buf: &mut String, v: bool| buf.push_str(if v { "true" } else { "false" });
+        out.clear();
+        out.push_str("{\"state\":\"");
+        out.push_str(self.state.as_str());
+        out.push_str("\",\"pinned_bytes\":");
+        push_u64_dec(out, self.pinned_bytes as u64);
+        out.push_str(",\"arena_pinned\":");
+        push_bool(out, self.is_arena_pinned());
+        out.push_str(",\"service_confirmed\":");
+        push_bool(out, self.service_confirmed);
+        out.push_str(",\"timed_out\":");
+        push_bool(out, self.timed_out);
+        out.push('}');
+    }
 }
 
 /// Allocation partition class within the shared-card GPU virtual address space.
@@ -238,6 +320,17 @@ pub enum SharedVaKind {
     RwMemory,
     /// Read-only IOMMU `ReadWindow` covering host model weights.
     ReadWindow,
+}
+
+impl SharedVaKind {
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::RwMemory => "rw_memory",
+            Self::ReadWindow => "read_window",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +347,8 @@ struct VaReservation {
 #[derive(Clone, Debug, Default)]
 pub struct SharedVaPartitionTracker {
     next_id: u32,
+    // Maintained strictly sorted by `va` so first-fit gap search runs in O(log N + K)
+    // within the target partition without scanning unrelated partitions.
     active: Vec<VaReservation>,
 }
 
@@ -263,6 +358,14 @@ impl SharedVaPartitionTracker {
         Self {
             next_id: 0,
             active: Vec::new(),
+        }
+    }
+
+    /// Creates an empty VA partition tracker with pre-reserved slot capacity.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            next_id: 0,
+            active: Vec::with_capacity(capacity),
         }
     }
 
@@ -281,31 +384,39 @@ impl SharedVaPartitionTracker {
         if span > part_limit.saturating_sub(part_base) {
             return None;
         }
+        let start_idx = self.active.partition_point(|e| e.va < part_base);
+        let max_start = part_limit - span;
         let mut cand = part_base;
-        loop {
-            if cand > part_limit - span {
-                return None;
+        let mut insert_idx = start_idx;
+        while insert_idx < self.active.len() {
+            let entry = self.active[insert_idx];
+            if entry.va >= part_limit || cand + span <= entry.va {
+                break;
             }
-            let end = cand + span;
-            let mut conflict_end = 0u64;
-            for entry in &self.active {
-                if cand < entry.va + entry.span && end > entry.va {
-                    conflict_end = conflict_end.max(entry.va + entry.span);
+            let entry_end = entry.va + entry.span;
+            if entry_end > cand {
+                cand = entry_end.checked_next_multiple_of(CARD_VA_ALIGN)?;
+                if cand > max_start {
+                    return None;
                 }
             }
-            if conflict_end == 0 {
-                self.next_id = self.next_id.wrapping_add(1).max(1);
-                let id = self.next_id;
-                self.active.push(VaReservation {
-                    id,
-                    kind,
-                    va: cand,
-                    span,
-                });
-                return Some((id, cand));
-            }
-            cand = conflict_end.checked_next_multiple_of(CARD_VA_ALIGN)?;
+            insert_idx += 1;
         }
+        if cand > max_start {
+            return None;
+        }
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.active.insert(
+            insert_idx,
+            VaReservation {
+                id,
+                kind,
+                va: cand,
+                span,
+            },
+        );
+        Some((id, cand))
     }
 
     /// Releases a previously allocated GPU VA reservation by `id`.
@@ -328,11 +439,17 @@ impl SharedVaPartitionTracker {
         self.active.len()
     }
 
+    /// Populates `out` with active `(kind, va..va+span)` ranges with zero heap allocations once
+    /// `out` has capacity.
+    pub fn active_ranges_into(&self, out: &mut Vec<(SharedVaKind, Range<u64>)>) {
+        out.clear();
+        out.extend(self.active.iter().map(|e| (e.kind, e.va..(e.va + e.span))));
+    }
+
     /// Active `(kind, va..va+span)` ranges currently mapped.
     pub fn active_ranges(&self) -> Vec<(SharedVaKind, Range<u64>)> {
-        self.active
-            .iter()
-            .map(|e| (e.kind, e.va..(e.va + e.span)))
-            .collect()
+        let mut out = Vec::with_capacity(self.active.len());
+        self.active_ranges_into(&mut out);
+        out
     }
 }

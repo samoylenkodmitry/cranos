@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Deterministic capability-based GPU startup and model-load ownership policy (`#5`, `#415`).
 //!
 //! Replaces ad-hoc idle GPU-service teardown and any "last GPU owner persisted across reboot"
@@ -16,8 +18,11 @@
 //!   available (and native-only mode was not explicitly forced), model loads attach directly to
 //!   the shared card and never call `stop_idle_service`.
 
+use alloc::string::String;
+
 use crate::boot_profile::PreferredBackend;
 use crate::model_load::GSP_AUTOSTART_DELAY_NS;
+use crate::openai_sse::push_u64_dec;
 
 /// Minimum total usable host RAM required to prefer [`GpuStartupMode::SharedGpuService`]
 /// by default (`16 GiB`). Hosts below this threshold stay on bare-metal native GSP by default.
@@ -49,15 +54,14 @@ impl GpuModePreference {
 
     /// Parses a persistent configuration value (`"auto"`, `"native"`, `"native_only"`,
     /// or `"linux_free"`).
+    #[inline]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            s if s.eq_ignore_ascii_case("auto") => Some(Self::Auto),
-            s if s.eq_ignore_ascii_case("native")
-                || s.eq_ignore_ascii_case("native_only")
-                || s.eq_ignore_ascii_case("linux_free") =>
-            {
-                Some(Self::NativeOnly)
-            }
+        let s = raw.trim();
+        match s.len() {
+            4 if s.eq_ignore_ascii_case("auto") => Some(Self::Auto),
+            6 if s.eq_ignore_ascii_case("native") => Some(Self::NativeOnly),
+            10 if s.eq_ignore_ascii_case("linux_free") => Some(Self::NativeOnly),
+            11 if s.eq_ignore_ascii_case("native_only") => Some(Self::NativeOnly),
             _ => None,
         }
     }
@@ -190,6 +194,43 @@ pub enum GpuStartupDecision {
     Skip(&'static str),
 }
 
+impl GpuStartupDecision {
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Wait => "wait",
+            Self::StartSharedGpuService => "start_shared_gpu_service",
+            Self::StartNativeGsp => "start_native_gsp",
+            Self::Skip(_) => "skip",
+        }
+    }
+
+    /// Writes a compact JSON representation of this startup decision into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(self, out: &mut String, caps: &GpuHostCapabilities) {
+        out.clear();
+        out.push_str("{\"decision\":\"");
+        out.push_str(self.as_str());
+        out.push_str("\",\"skip_reason\":");
+        match self {
+            Self::Skip(reason) => {
+                out.push('"');
+                out.push_str(reason);
+                out.push('"');
+            }
+            _ => out.push_str("null"),
+        }
+        out.push_str(",\"selected_mode\":\"");
+        out.push_str(select_gpu_startup_mode(caps).as_str());
+        out.push_str("\",\"preference\":\"");
+        out.push_str(caps.preference.as_str());
+        out.push_str("\",\"total_ram_mib\":");
+        push_u64_dec(out, caps.total_ram_bytes >> 20);
+        out.push('}');
+    }
+}
+
 /// Pure policy driving asynchronous post-desktop GPU startup without blocking Core 0 readiness.
 ///
 /// - Never starts GPU hardware before `core_volumes_ready` so `gpu-service` image discovery on
@@ -200,6 +241,7 @@ pub enum GpuStartupDecision {
 /// - When [`select_gpu_startup_mode`] chooses [`GpuStartupMode::NativeGsp`] (or shared startup
 ///   failed and fell back), enforces the existing idle delay, startup completion, and crash-mark
 ///   safety guards before starting bare-metal native GSP.
+#[inline]
 pub const fn evaluate_gpu_startup(inputs: &GpuStartupInputs) -> GpuStartupDecision {
     if inputs.capabilities.is_hypervisor || !inputs.capabilities.has_supported_gpu {
         return GpuStartupDecision::Skip("no_supported_gpu");
@@ -255,6 +297,20 @@ pub enum SharedServiceState {
     Unavailable,
 }
 
+impl SharedServiceState {
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Starting => "starting",
+            Self::Ready => "ready",
+            Self::Stopping => "stopping",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Returns `true` when an already active or idle `gpu-service` must be kept running for
 /// shared-card LLM compute rather than torn down via `stop_idle_service`.
 #[inline]
@@ -305,7 +361,49 @@ pub enum ModelLoadGpuAction {
     StopIdleServiceThenInitNativeGsp,
 }
 
+impl ModelLoadGpuAction {
+    /// Stable lowercase diagnostic label.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuOnly => "cpu_only",
+            Self::UseExistingCompute => "use_existing_compute",
+            Self::AttachSharedCard => "attach_shared_card",
+            Self::StartSharedServiceAndAttach => "start_shared_service_and_attach",
+            Self::WaitSharedServiceAndAttach => "wait_shared_service_and_attach",
+            Self::InitNativeGsp => "init_native_gsp",
+            Self::StopIdleServiceThenInitNativeGsp => "stop_idle_service_then_init_native_gsp",
+        }
+    }
+
+    /// Writes a compact JSON representation of this model-load GPU action into `out` with zero
+    /// heap allocations once `out` has capacity.
+    pub fn write_json_into(self, out: &mut String, inputs: &ModelLoadGpuInputs) {
+        out.clear();
+        out.push_str("{\"action\":\"");
+        out.push_str(self.as_str());
+        out.push_str("\",\"shared_service\":\"");
+        out.push_str(inputs.shared_service.as_str());
+        out.push_str("\",\"startup_mode\":\"");
+        out.push_str(select_gpu_startup_mode(&inputs.capabilities).as_str());
+        out.push_str("\",\"preserve_service\":");
+        out.push_str(
+            if should_preserve_gpu_service_for_llm(
+                inputs.capabilities.preference,
+                inputs.shared_service,
+                inputs.shared_card_unsupported,
+            ) {
+                "true"
+            } else {
+                "false"
+            },
+        );
+        out.push('}');
+    }
+}
+
 /// Pure policy deciding how a model load obtains GPU compute without unnecessary teardowns.
+#[inline]
 pub const fn evaluate_model_load_gpu(inputs: &ModelLoadGpuInputs) -> ModelLoadGpuAction {
     if matches!(inputs.requested_backend, PreferredBackend::Cpu) {
         return ModelLoadGpuAction::CpuOnly;

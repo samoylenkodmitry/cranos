@@ -1,3 +1,7 @@
+use alloc::string::String;
+
+use crate::openai_sse::push_u64_dec;
+
 use super::inhibitors::{
     DEFAULT_MAX_INHIBITOR_TTL_SECS, HARD_MAX_INHIBITOR_TTL_SECS, InhibitorHolder, InhibitorLeaseId,
     InhibitorReason, InhibitorRegistry, InhibitorScope,
@@ -92,6 +96,32 @@ pub struct IdleTickOutput {
     pub active_inhibitors: usize,
     /// Number of expired leases automatically reclaimed on this tick.
     pub expired_leases_pruned: usize,
+}
+
+impl IdleTickOutput {
+    /// Writes a compact JSON representation of this tick output into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        let push_bool = |buf: &mut String, v: bool| buf.push_str(if v { "true" } else { "false" });
+        out.clear();
+        out.push_str("{\"stage\":\"");
+        out.push_str(self.stage.as_str());
+        out.push_str("\",\"effective_idle_secs\":");
+        push_u64_dec(out, self.effective_idle_secs);
+        out.push_str(",\"display_inhibited\":");
+        push_bool(out, self.display_inhibited);
+        out.push_str(",\"suspend_inhibited\":");
+        push_bool(out, self.suspend_inhibited);
+        out.push_str(",\"critical_battery_override_active\":");
+        push_bool(out, self.critical_battery_override_active);
+        out.push_str(",\"manually_locked\":");
+        push_bool(out, self.manually_locked);
+        out.push_str(",\"active_inhibitors\":");
+        push_u64_dec(out, self.active_inhibitors as u64);
+        out.push_str(",\"expired_leases_pruned\":");
+        push_u64_dec(out, self.expired_leases_pruned as u64);
+        out.push('}');
+    }
 }
 
 /// Unified desktop session idle ladder, expiring wake-inhibitor manager, and safety override engine.
@@ -228,6 +258,7 @@ impl SessionIdleEngine {
 
     /// Evaluates expired leases, power-source timers, inhibitors, critical-battery override,
     /// and manual/idle lock state on the hot path with ZERO heap allocations.
+    #[inline]
     pub fn evaluate_idle_tick(&mut self, input: IdleTickInput) -> IdleTickOutput {
         self.ticks_evaluated = self.ticks_evaluated.saturating_add(1);
         let expired_leases_pruned = self.inhibitors.prune_expired(input.now_secs);
@@ -307,5 +338,32 @@ impl SessionIdleEngine {
     /// Cumulative ticks where critical battery overrode non-host inhibitors.
     pub const fn critical_battery_overrides(&self) -> u64 {
         self.critical_battery_overrides
+    }
+
+    /// Writes a compact JSON status snapshot of the idle engine into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"stage\":\"");
+        out.push_str(self.current_stage.as_str());
+        out.push_str("\",\"locked\":");
+        out.push_str(if self.manually_locked || self.idle_locked {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"active_inhibitors\":");
+        push_u64_dec(out, self.inhibitors.active_count() as u64);
+        out.push_str(",\"ticks_evaluated\":");
+        push_u64_dec(out, self.ticks_evaluated);
+        out.push_str(",\"critical_battery_overrides\":");
+        push_u64_dec(out, self.critical_battery_overrides);
+        out.push_str(",\"total_acquired\":");
+        push_u64_dec(out, self.inhibitors.total_acquired());
+        out.push_str(",\"total_expired\":");
+        push_u64_dec(out, self.inhibitors.total_expired());
+        out.push_str(",\"spoofed_scope_denied\":");
+        push_u64_dec(out, self.inhibitors.spoofed_scope_denied());
+        out.push('}');
     }
 }

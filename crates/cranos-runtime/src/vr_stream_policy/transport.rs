@@ -1,3 +1,7 @@
+use alloc::string::String;
+
+use crate::openai_sse::push_u64_dec;
+
 /// Maximum transports arbitrated per CranVR host session.
 pub const MAX_TRANSPORTS: usize = 3;
 /// Default anti-flap dwell hysteresis before switching across non-lost healthy links (`2.0 s`).
@@ -108,6 +112,7 @@ pub struct TransportHealth {
 
 impl TransportHealth {
     /// Returns `true` when attached, within heartbeat timeout, and carrying non-zero bandwidth.
+    #[inline]
     pub fn is_healthy(self, now_us: u64, stale_timeout_us: u64) -> bool {
         self.connected
             && self.throughput_kbps > 0
@@ -116,11 +121,13 @@ impl TransportHealth {
     }
 
     /// Returns `true` when packet loss or RTT exceeds safe continuous VR threshold.
+    #[inline]
     pub const fn is_severely_degraded(self) -> bool {
         self.loss_ppm >= LOSS_FAILOVER_PPM || self.rtt_us >= RTT_FAILOVER_US
     }
 
     /// Ranks healthy candidates monotonically (higher score is preferred).
+    #[inline]
     pub fn quality_score(self) -> i64 {
         let bw_score = (i64::from(self.throughput_kbps) / 250).min(12_000);
         let rtt_penalty = i64::from(self.rtt_us / 4);
@@ -141,6 +148,37 @@ pub struct TransportDecision {
     pub reason: Option<TransportSwitchReason>,
     /// Cumulative mid-session failovers / switches executed cleanly without tearing down VR.
     pub failover_count: u64,
+}
+
+impl TransportDecision {
+    /// Writes a compact JSON representation of this decision into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"selected\":");
+        match self.selected {
+            Some(kind) => {
+                out.push('"');
+                out.push_str(kind.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"switched\":");
+        out.push_str(if self.switched { "true" } else { "false" });
+        out.push_str(",\"reason\":");
+        match self.reason {
+            Some(reason) => {
+                out.push('"');
+                out.push_str(reason.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"failover_count\":");
+        push_u64_dec(out, self.failover_count);
+        out.push('}');
+    }
 }
 
 /// Stateful USB/Wi-Fi/Ethernet transport arbiter with anti-flap dwell hysteresis and instant
@@ -177,6 +215,7 @@ impl TransportArbiter {
     }
 
     /// Updates live health metrics for `health.kind`.
+    #[inline]
     pub fn update_health(&mut self, mut health: TransportHealth) {
         health.loss_ppm = health.loss_ppm.min(1_000_000);
         self.links[health.kind.index()] = Some(health);
@@ -207,40 +246,71 @@ impl TransportArbiter {
         self.failover_count
     }
 
-    fn best_healthy_candidate(&self, now_us: u64) -> Option<TransportHealth> {
+    /// Writes a compact JSON status snapshot of active link, preference, and failover count into
+    /// `out` with zero heap allocations once `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"active\":");
+        match self.active {
+            Some(kind) => {
+                out.push('"');
+                out.push_str(kind.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"user_preferred\":");
+        match self.user_preferred {
+            Some(kind) => {
+                out.push('"');
+                out.push_str(kind.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"failover_count\":");
+        push_u64_dec(out, self.failover_count);
+        out.push_str(",\"dwell_us\":");
+        push_u64_dec(out, self.dwell_us);
+        out.push_str(",\"stale_timeout_us\":");
+        push_u64_dec(out, self.stale_timeout_us);
+        out.push('}');
+    }
+
+    fn best_healthy_candidate(&self, now_us: u64) -> Option<(TransportHealth, i64)> {
         if let Some(pref) = self.user_preferred
             && let Some(h) = self.links[pref.index()]
             && h.is_healthy(now_us, self.stale_timeout_us)
             && !h.is_severely_degraded()
         {
-            return Some(h);
+            return Some((h, h.quality_score()));
         }
 
-        let mut best_clean: Option<TransportHealth> = None;
-        let mut best_any: Option<TransportHealth> = None;
+        let mut best_clean: Option<(TransportHealth, i64)> = None;
+        let mut best_any: Option<(TransportHealth, i64)> = None;
         for slot in self.links.into_iter().flatten() {
             if !slot.is_healthy(now_us, self.stale_timeout_us) {
                 continue;
             }
-            if !slot.is_severely_degraded()
-                && best_clean.is_none_or(|b| slot.quality_score() > b.quality_score())
-            {
-                best_clean = Some(slot);
+            let score = slot.quality_score();
+            if !slot.is_severely_degraded() && best_clean.is_none_or(|(_, bs)| score > bs) {
+                best_clean = Some((slot, score));
             }
-            if best_any.is_none_or(|b| slot.quality_score() > b.quality_score()) {
-                best_any = Some(slot);
+            if best_any.is_none_or(|(_, bs)| score > bs) {
+                best_any = Some((slot, score));
             }
         }
         best_clean.or(best_any)
     }
 
     /// Evaluates candidate transport health at `now_us` and switches seamlessly when required.
+    #[inline]
     pub fn evaluate(&mut self, now_us: u64) -> TransportDecision {
         let best = self.best_healthy_candidate(now_us);
         let cur_health = self.active.and_then(|k| self.links[k.index()]);
 
         let Some(cur_kind) = self.active else {
-            return if let Some(b) = best {
+            return if let Some((b, _)) = best {
                 self.active = Some(b.kind);
                 self.last_switch_us = now_us;
                 TransportDecision {
@@ -261,7 +331,7 @@ impl TransportArbiter {
 
         let cur_ok = cur_health.is_some_and(|h| h.is_healthy(now_us, self.stale_timeout_us));
         if !cur_ok {
-            return if let Some(b) = best {
+            return if let Some((b, _)) = best {
                 self.active = Some(b.kind);
                 self.last_switch_us = now_us;
                 self.failover_count = self.failover_count.saturating_add(1);
@@ -284,7 +354,7 @@ impl TransportArbiter {
         }
 
         let cur = cur_health.expect("cur_ok ensures cur_health is Some");
-        let Some(cand) = best else {
+        let Some((cand, cand_score)) = best else {
             return TransportDecision {
                 selected: Some(cur_kind),
                 switched: false,
@@ -331,9 +401,9 @@ impl TransportArbiter {
 
         // Non-emergency switches (e.g. USB reconnect or congestion fallback) obey dwell hysteresis.
         let dwell_elapsed = now_us.saturating_sub(self.last_switch_us) >= self.dwell_us;
-        let meaningful_gain = cand.quality_score() > cur.quality_score() + 4_000;
         if dwell_elapsed
-            && ((cur.rtt_us >= RTT_FAILOVER_US && !cand.is_severely_degraded()) || meaningful_gain)
+            && ((cur.rtt_us >= RTT_FAILOVER_US && !cand.is_severely_degraded())
+                || cand_score > cur.quality_score() + 4_000)
         {
             self.active = Some(cand.kind);
             self.last_switch_us = now_us;

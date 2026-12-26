@@ -1,6 +1,8 @@
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 use super::adaptive::{AdaptiveStreamController, ReprojectionMode, StreamFrameMetrics};
 use super::calibration::{
@@ -73,41 +75,52 @@ impl VrPersistedPolicy {
         }
         Ok(())
     }
+
+    /// Encodes `self` into a stack-allocated 36-byte `CRNVRS01` record authenticated with IEEE
+    /// CRC32 with zero heap allocations.
+    pub fn encode_array(&self) -> Result<[u8; POLICY_WIRE_BYTES], PolicyError> {
+        self.validate()?;
+        let mut out = [0u8; POLICY_WIRE_BYTES];
+        out[0..8].copy_from_slice(POLICY_MAGIC);
+        out[8..10].copy_from_slice(&POLICY_VERSION.to_le_bytes());
+
+        let pref_code = match self.user_preferred_transport {
+            None => 0u16,
+            Some(t) => u16::from(t.to_wire()) + 1,
+        };
+        let sliced_bit = u16::from(self.profile.sliced_encoding);
+        let flags: u16 = (pref_code & 0x3)
+            | (u16::from(self.profile.codec.to_wire()) << 2)
+            | (sliced_bit << 4)
+            | (u16::from(self.playspace_mode.to_wire()) << 5);
+        out[10..12].copy_from_slice(&flags.to_le_bytes());
+        out[12..16].copy_from_slice(&self.profile.refresh_hz.to_le_bytes());
+        out[16] = self.profile.resolution_scale_pct;
+        out[17] = self.profile.safety_margin_pct;
+        out[18..22].copy_from_slice(&self.profile.target_bitrate_kbps.to_le_bytes());
+        out[22..24].copy_from_slice(&self.eye_height_mm.to_le_bytes());
+        out[24..28].copy_from_slice(&self.floor_y_mm.to_le_bytes());
+        out[28..30].copy_from_slice(&self.last_valid_standing_mm.to_le_bytes());
+        out[30..32].copy_from_slice(&self.last_valid_seated_mm.to_le_bytes());
+
+        let crc = crc32_ieee(&out[..32]);
+        out[32..36].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Encodes `self` into caller-owned `out` with zero heap allocations once `out` has capacity
+    /// for [`POLICY_WIRE_BYTES`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PolicyError> {
+        let bytes = self.encode_array()?;
+        out.clear();
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
 }
 
 /// Encodes `policy` into a 36-byte `CRNVRS01` binary record authenticated with IEEE CRC32.
 pub fn encode_policy(policy: &VrPersistedPolicy) -> Result<Vec<u8>, PolicyError> {
-    policy.validate()?;
-    let mut out = Vec::with_capacity(POLICY_WIRE_BYTES);
-    out.extend_from_slice(POLICY_MAGIC);
-    out.extend_from_slice(&POLICY_VERSION.to_le_bytes());
-
-    let pref_code = match policy.user_preferred_transport {
-        None => 0u16,
-        Some(t) => u16::from(t.to_wire()) + 1,
-    };
-    let sliced_bit = if policy.profile.sliced_encoding {
-        1u16
-    } else {
-        0
-    };
-    let flags: u16 = (pref_code & 0x3)
-        | (u16::from(policy.profile.codec.to_wire()) << 2)
-        | (sliced_bit << 4)
-        | (u16::from(policy.playspace_mode.to_wire()) << 5);
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&policy.profile.refresh_hz.to_le_bytes());
-    out.push(policy.profile.resolution_scale_pct);
-    out.push(policy.profile.safety_margin_pct);
-    out.extend_from_slice(&policy.profile.target_bitrate_kbps.to_le_bytes());
-    out.extend_from_slice(&policy.eye_height_mm.to_le_bytes());
-    out.extend_from_slice(&policy.floor_y_mm.to_le_bytes());
-    out.extend_from_slice(&policy.last_valid_standing_mm.to_le_bytes());
-    out.extend_from_slice(&policy.last_valid_seated_mm.to_le_bytes());
-
-    let crc = crc32_ieee(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    Ok(out)
+    Ok(policy.encode_array()?.to_vec())
 }
 
 /// Strictly decodes and verifies a `CRNVRS01` binary ledger record.
@@ -205,6 +218,30 @@ pub struct VrStreamPolicySelftestReport {
     pub persistence_passed: bool,
     /// Computed p99 Motion-to-Photon latency observed at 120 Hz, in microseconds.
     pub p99_mtp_us: u64,
+}
+
+impl VrStreamPolicySelftestReport {
+    /// Writes a compact JSON representation of this selftest report into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        let push_bool = |buf: &mut String, v: bool| buf.push_str(if v { "true" } else { "false" });
+        out.clear();
+        out.push_str("{\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"failover_passed\":");
+        push_bool(out, self.failover_passed);
+        out.push_str(",\"auto_tuner_passed\":");
+        push_bool(out, self.auto_tuner_passed);
+        out.push_str(",\"adaptive_120hz_passed\":");
+        push_bool(out, self.adaptive_120hz_passed);
+        out.push_str(",\"calibration_guard_passed\":");
+        push_bool(out, self.calibration_guard_passed);
+        out.push_str(",\"persistence_passed\":");
+        push_bool(out, self.persistence_passed);
+        out.push_str(",\"p99_mtp_us\":");
+        push_u64_dec(out, self.p99_mtp_us);
+        out.push('}');
+    }
 }
 
 /// Executes a deterministic end-to-end verification of `vr_stream_policy`.
@@ -312,9 +349,9 @@ pub fn run_selftest() -> VrStreamPolicySelftestReport {
     let calibration_guard_passed =
         bad.guard_triggered && bad.effective_eye_height_mm == DEFAULT_STANDING_EYE_MM;
 
-    // 5. CRNVRS01 roundtrip + tamper fallback.
+    // 5. CRNVRS01 roundtrip + tamper fallback (zero heap allocation via stack array).
     let persisted = VrPersistedPolicy::default();
-    let persistence_passed = if let Ok(mut buf) = encode_policy(&persisted) {
+    let persistence_passed = if let Ok(mut buf) = persisted.encode_array() {
         let ok_dec = decode_policy(&buf).ok() == Some(persisted);
         buf[20] ^= 0x10;
         let (fallback, loaded) = decode_policy_or_default(&buf);

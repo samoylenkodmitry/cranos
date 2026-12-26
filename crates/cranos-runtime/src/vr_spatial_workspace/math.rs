@@ -1,4 +1,6 @@
 use alloc::fmt::{Display, Formatter};
+use alloc::string::String;
+use core::fmt::Write as _;
 
 use super::workspace::WorkspaceError;
 
@@ -81,11 +83,13 @@ impl SpatialVec3 {
     }
 
     /// Returns `true` when all three components are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
     }
 
     /// Uniform scalar product `self * s`.
+    #[inline]
     pub fn scale(self, s: f32) -> Self {
         Self {
             x: self.x * s,
@@ -95,11 +99,13 @@ impl SpatialVec3 {
     }
 
     /// Dot product `self · rhs`.
+    #[inline]
     pub fn dot(self, rhs: Self) -> f32 {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
 
     /// Cross product `self × rhs`.
+    #[inline]
     pub fn cross(self, rhs: Self) -> Self {
         Self {
             x: self.y * rhs.z - self.z * rhs.y,
@@ -109,16 +115,19 @@ impl SpatialVec3 {
     }
 
     /// Squared Euclidean length.
+    #[inline]
     pub fn length_squared(self) -> f32 {
         self.dot(self)
     }
 
     /// Euclidean length in meters.
+    #[inline]
     pub fn length(self) -> f32 {
         libm::sqrtf(self.length_squared())
     }
 
     /// Returns unit-length vector, or `None` when finite non-zero normalization is impossible.
+    #[inline]
     pub fn normalized(self) -> Option<Self> {
         if !self.is_finite() {
             return None;
@@ -135,6 +144,7 @@ impl SpatialVec3 {
 impl core::ops::Add for SpatialVec3 {
     type Output = Self;
 
+    #[inline]
     fn add(self, rhs: Self) -> Self {
         Self {
             x: self.x + rhs.x,
@@ -147,6 +157,7 @@ impl core::ops::Add for SpatialVec3 {
 impl core::ops::Sub for SpatialVec3 {
     type Output = Self;
 
+    #[inline]
     fn sub(self, rhs: Self) -> Self {
         Self {
             x: self.x - rhs.x,
@@ -190,11 +201,13 @@ impl SpatialQuat {
     }
 
     /// Returns `true` when all four components are finite.
+    #[inline]
     pub fn is_finite(self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.z.is_finite() && self.w.is_finite()
     }
 
     /// Unit yaw rotation around the room `+Y` axis in radians.
+    #[inline]
     pub fn from_yaw(yaw_rad: f32) -> Self {
         let half = 0.5 * yaw_rad;
         Self {
@@ -206,6 +219,7 @@ impl SpatialQuat {
     }
 
     /// Validates finiteness and non-degeneracy (`|q| > 1e-6`), returning the unit quaternion.
+    #[inline]
     pub fn normalized_strict(self) -> Result<Self, WorkspaceError> {
         if !self.is_finite() {
             return Err(WorkspaceError::InvalidPose("non-finite quaternion"));
@@ -226,6 +240,7 @@ impl SpatialQuat {
     }
 
     /// Returns the conjugate (inverse for unit quaternions).
+    #[inline]
     pub const fn conjugate(self) -> Self {
         Self {
             x: -self.x,
@@ -236,6 +251,7 @@ impl SpatialQuat {
     }
 
     /// Rotates a 3D vector by this unit quaternion.
+    #[inline]
     pub fn rotate(self, v: SpatialVec3) -> SpatialVec3 {
         let qv = SpatialVec3::new(self.x, self.y, self.z);
         let t = qv.cross(v).scale(2.0);
@@ -243,6 +259,7 @@ impl SpatialQuat {
     }
 
     /// Orients a panel located at `panel_pos` to horizontally face `viewer_pos`.
+    #[inline]
     pub fn face_viewer_yaw(panel_pos: SpatialVec3, viewer_pos: SpatialVec3) -> Self {
         let dx = viewer_pos.x - panel_pos.x;
         let dz = viewer_pos.z - panel_pos.z;
@@ -292,6 +309,13 @@ impl SpatialPose {
             return Err(WorkspaceError::InvalidPose("panel curvature out of bounds"));
         }
         Ok(self)
+    }
+
+    /// Formats this pose into `out` (matching [`Display`] byte-for-byte) with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_display_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(out, "{self}");
     }
 }
 
@@ -388,6 +412,11 @@ pub(crate) fn raycast_quad_or_curved(
         if !(0.01..=max_dist_m).contains(&t) {
             continue;
         }
+        // Reject vertical misses before evaluating radial dot and transcendental `atan2f`.
+        let hy = ro.y + t * rd.y;
+        if hy < -half_h || hy > half_h {
+            continue;
+        }
         let hx = ro.x + t * rd.x;
         let hz = ro.z + t * rd.z;
         // Ray must approach the concave viewer-facing interior wall from inside the cylinder.
@@ -399,15 +428,12 @@ pub(crate) fn raycast_quad_or_curved(
         if theta < -half_curv || theta > half_curv {
             continue;
         }
-        let hy = ro.y + t * rd.y;
-        if hy < -half_h || hy > half_h {
-            continue;
-        }
         let u = (0.5 + theta / pose.curvature_rad).clamp(0.0, 1.0);
         let v = (0.5 - hy / height).clamp(0.0, 1.0);
-        if best.is_none_or(|(bt, _, _)| t < bt) {
-            best = Some((t, u, v));
-        }
+        // `candidates` is ordered `t0 <= t1` since `a > 0` and `sqrt_d >= 0`, so the first
+        // valid intersection is guaranteed to be the nearest.
+        best = Some((t, u, v));
+        break;
     }
     best
 }

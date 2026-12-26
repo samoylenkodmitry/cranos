@@ -13,8 +13,11 @@ use core::fmt;
 use crate::shader_handles::{
     CrnpStageKey, CrnvBlob, OpaqueShaderHandle, ShaderHandleAttribution, ShaderHandleRegistry,
     ShaderPackId, ShaderPackScope, ShaderRegistryError, ShaderSourceKind, SurfaceId, SurfaceScope,
-    encode_crnp_v2_pack, fnv1a64, is_supported_sm, parse_crnv, wgsl_source_hash,
+    encode_crnp_v2_pack, fnv1a64, is_supported_sm, parse_crnv,
 };
+
+const FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
 
 /// Maximum WGSL source byte length accepted by live compilation (`64 KiB`).
 pub const MAX_WGSL_SOURCE_BYTES: usize = 64 * 1024;
@@ -222,12 +225,18 @@ pub struct SessionShaderBinding {
 pub enum WgslPipelineError {
     SurfaceIdRequired,
     EmptyWgslSource,
-    WgslSourceTooLarge { bytes: usize, max: usize },
+    WgslSourceTooLarge {
+        bytes: usize,
+        max: usize,
+    },
     WgslContainsNulByte,
     InvalidStage(String),
     InvalidEntryIdentifier(String),
     UnsupportedSm(u32),
-    SmMismatch { expected: u32, got: u32 },
+    SmMismatch {
+        expected: u32,
+        got: u32,
+    },
     InvalidPolicy(String),
     DisallowedStageForPolicy {
         stage: ShaderStage,
@@ -244,14 +253,26 @@ pub enum WgslPipelineError {
         reason: String,
     },
     SpirvEmitError(String),
-    InvalidSpirvLength { bytes: usize },
-    MisalignedSpirvBytes { bytes: usize },
-    SpirvTooLarge { bytes: usize, max: usize },
+    InvalidSpirvLength {
+        bytes: usize,
+    },
+    MisalignedSpirvBytes {
+        bytes: usize,
+    },
+    SpirvTooLarge {
+        bytes: usize,
+        max: usize,
+    },
     InvalidSpirvMagic(u32),
-    UnsupportedSpirvVersion { major: u8, minor: u8 },
+    UnsupportedSpirvVersion {
+        major: u8,
+        minor: u8,
+    },
     InvalidSpirvBound,
     InvalidSpirvSchema(u32),
-    MalformedSpirvInstruction { word_offset: usize },
+    MalformedSpirvInstruction {
+        word_offset: usize,
+    },
     SpirvMissingEntryPoint {
         entry: String,
         execution_model: u32,
@@ -302,12 +323,20 @@ impl WgslPipelineError {
 
     /// Formats this failure as a structured HTTP `422 Unprocessable Entity` JSON response body.
     pub fn to_http_422_json(&self) -> String {
-        let msg = format!("{self}");
-        format!(
-            "{{\"ok\":false,\"code\":\"{}\",\"error\":\"{}\"}}\n",
-            self.code(),
-            json_escape(&msg),
-        )
+        let mut out = String::with_capacity(128 + self.code().len());
+        self.write_http_422_json_into(&mut out);
+        out
+    }
+
+    /// Formats this failure as a structured HTTP `422 Unprocessable Entity` JSON response body
+    /// into `out`, reusing its capacity with zero heap allocations in steady state.
+    pub fn write_http_422_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"ok\":false,\"code\":\"");
+        out.push_str(self.code());
+        out.push_str("\",\"error\":\"");
+        let _ = fmt::write(&mut JsonEscapeWriter(out), format_args!("{self}"));
+        out.push_str("\"}\n");
     }
 }
 
@@ -325,21 +354,36 @@ impl fmt::Display for WgslPipelineError {
             }
             Self::EmptyWgslSource => f.write_str("WGSL source cannot be empty"),
             Self::WgslSourceTooLarge { bytes, max } => {
-                write!(f, "WGSL source size {bytes} bytes exceeds cap of {max} bytes")
+                write!(
+                    f,
+                    "WGSL source size {bytes} bytes exceeds cap of {max} bytes"
+                )
             }
             Self::WgslContainsNulByte => f.write_str("WGSL source must not contain NUL bytes"),
             Self::InvalidStage(raw) => {
-                write!(f, "stage '{raw}' must be one of vs/vertex, fs/fragment, cs/compute")
+                write!(
+                    f,
+                    "stage '{raw}' must be one of vs/vertex, fs/fragment, cs/compute"
+                )
             }
             Self::InvalidEntryIdentifier(raw) => {
-                write!(f, "entry '{raw}' must be a valid non-empty ASCII identifier")
+                write!(
+                    f,
+                    "entry '{raw}' must be a valid non-empty ASCII identifier"
+                )
             }
             Self::UnsupportedSm(sm) => write!(f, "unsupported NVIDIA SM target sm_{sm}"),
             Self::SmMismatch { expected, got } => {
-                write!(f, "requested SM {got} does not match active GPU SM {expected}")
+                write!(
+                    f,
+                    "requested SM {got} does not match active GPU SM {expected}"
+                )
             }
             Self::InvalidPolicy(raw) => {
-                write!(f, "unknown shader policy '{raw}' (expected standard or restricted)")
+                write!(
+                    f,
+                    "unknown shader policy '{raw}' (expected standard or restricted)"
+                )
             }
             Self::DisallowedStageForPolicy { stage, policy } => write!(
                 f,
@@ -361,7 +405,10 @@ impl fmt::Display for WgslPipelineError {
             ),
             Self::SpirvEmitError(msg) => write!(f, "SPIR-V emission error: {msg}"),
             Self::InvalidSpirvLength { bytes } => {
-                write!(f, "invalid SPIR-V byte length {bytes} (minimum {MIN_SPIRV_BYTES})")
+                write!(
+                    f,
+                    "invalid SPIR-V byte length {bytes} (minimum {MIN_SPIRV_BYTES})"
+                )
             }
             Self::MisalignedSpirvBytes { bytes } => {
                 write!(f, "SPIR-V byte length {bytes} is not 4-byte word aligned")
@@ -370,7 +417,10 @@ impl fmt::Display for WgslPipelineError {
                 write!(f, "SPIR-V size {bytes} bytes exceeds cap of {max} bytes")
             }
             Self::InvalidSpirvMagic(magic) => {
-                write!(f, "invalid SPIR-V magic header {magic:#010x} (expected {SPIRV_MAGIC:#010x})")
+                write!(
+                    f,
+                    "invalid SPIR-V magic header {magic:#010x} (expected {SPIRV_MAGIC:#010x})"
+                )
             }
             Self::UnsupportedSpirvVersion { major, minor } => {
                 write!(f, "unsupported SPIR-V version {major}.{minor}")
@@ -380,7 +430,10 @@ impl fmt::Display for WgslPipelineError {
                 write!(f, "invalid non-zero SPIR-V instruction schema {schema}")
             }
             Self::MalformedSpirvInstruction { word_offset } => {
-                write!(f, "malformed SPIR-V instruction at word offset {word_offset}")
+                write!(
+                    f,
+                    "malformed SPIR-V instruction at word offset {word_offset}"
+                )
             }
             Self::SpirvMissingEntryPoint {
                 entry,
@@ -390,7 +443,9 @@ impl fmt::Display for WgslPipelineError {
                 "SPIR-V module missing OpEntryPoint '{entry}' for execution model {execution_model}"
             ),
             Self::InvalidRequest(msg) => write!(f, "invalid WGSL compile request: {msg}"),
-            Self::BuilderCompilationFailed(msg) => write!(f, "NAK builder compilation failed: {msg}"),
+            Self::BuilderCompilationFailed(msg) => {
+                write!(f, "NAK builder compilation failed: {msg}")
+            }
             Self::Registry(err) => write!(f, "{err}"),
         }
     }
@@ -400,7 +455,9 @@ impl fmt::Display for WgslPipelineError {
 pub fn validate_entry_identifier(entry: &str) -> Result<(), WgslPipelineError> {
     let bytes = entry.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_ENTRY_POINT_LEN {
-        return Err(WgslPipelineError::InvalidEntryIdentifier(String::from(entry)));
+        return Err(WgslPipelineError::InvalidEntryIdentifier(String::from(
+            entry,
+        )));
     }
     let first = bytes[0];
     let valid_first = first.is_ascii_alphabetic() || first == b'_';
@@ -408,7 +465,9 @@ pub fn validate_entry_identifier(entry: &str) -> Result<(), WgslPipelineError> {
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_');
     if !valid_first || !valid_rest || entry == "_" {
-        return Err(WgslPipelineError::InvalidEntryIdentifier(String::from(entry)));
+        return Err(WgslPipelineError::InvalidEntryIdentifier(String::from(
+            entry,
+        )));
     }
     Ok(())
 }
@@ -424,10 +483,15 @@ pub fn validate_wgsl_source(source: &str) -> Result<u64, WgslPipelineError> {
     if source.trim().is_empty() {
         return Err(WgslPipelineError::EmptyWgslSource);
     }
-    if source.as_bytes().contains(&0) {
-        return Err(WgslPipelineError::WgslContainsNulByte);
+    let mut hash = FNV1A_OFFSET_BASIS;
+    for &b in source.as_bytes() {
+        if b == 0 {
+            return Err(WgslPipelineError::WgslContainsNulByte);
+        }
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV1A_PRIME);
     }
-    Ok(wgsl_source_hash(source))
+    Ok(hash)
 }
 
 /// Resolves and verifies the target NVIDIA SM generation against an optional active GPU SM.
@@ -477,13 +541,6 @@ pub fn validate_wgsl_request<'a>(
     })
 }
 
-fn spirv_word_at(spirv: &[u8], word_idx: usize) -> Option<u32> {
-    let byte_off = word_idx.checked_mul(4)?;
-    let end = byte_off.checked_add(4)?;
-    let slice = spirv.get(byte_off..end)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
 fn check_spirv_capability(cap: u32, policy: ShaderCompilePolicy) -> Result<(), WgslPipelineError> {
     match cap {
         SPIRV_CAP_ADDRESSES => Err(WgslPipelineError::DisallowedCapability {
@@ -502,20 +559,26 @@ fn check_spirv_capability(cap: u32, policy: ShaderCompilePolicy) -> Result<(), W
             policy,
             reason: String::from("SPIR-V RayQueryKHR capability is disallowed"),
         }),
-        SPIRV_CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES => Err(WgslPipelineError::DisallowedCapability {
-            policy,
-            reason: String::from("SPIR-V PhysicalStorageBufferAddresses is disallowed"),
-        }),
+        SPIRV_CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES => {
+            Err(WgslPipelineError::DisallowedCapability {
+                policy,
+                reason: String::from("SPIR-V PhysicalStorageBufferAddresses is disallowed"),
+            })
+        }
         SPIRV_CAP_FLOAT64 | SPIRV_CAP_INT64 if !policy.allows_64bit_types() => {
             Err(WgslPipelineError::DisallowedCapability {
                 policy,
-                reason: String::from("64-bit SPIR-V numeric types disallowed under restricted policy"),
+                reason: String::from(
+                    "64-bit SPIR-V numeric types disallowed under restricted policy",
+                ),
             })
         }
         SPIRV_CAP_INT64_ATOMICS | SPIRV_CAP_ATOMIC_STORAGE_OPS if !policy.allows_atomics() => {
             Err(WgslPipelineError::DisallowedCapability {
                 policy,
-                reason: String::from("SPIR-V atomic capabilities disallowed under restricted policy"),
+                reason: String::from(
+                    "SPIR-V atomic capabilities disallowed under restricted policy",
+                ),
             })
         }
         c if (SPIRV_CAP_GROUP_NON_UNIFORM_MIN..=SPIRV_CAP_GROUP_NON_UNIFORM_MAX).contains(&c)
@@ -523,17 +586,17 @@ fn check_spirv_capability(cap: u32, policy: ShaderCompilePolicy) -> Result<(), W
         {
             Err(WgslPipelineError::DisallowedCapability {
                 policy,
-                reason: String::from("SPIR-V subgroup operations disallowed under restricted policy"),
+                reason: String::from(
+                    "SPIR-V subgroup operations disallowed under restricted policy",
+                ),
             })
         }
         _ => Ok(()),
     }
 }
 
-fn decode_spirv_entry_name(spirv: &[u8], first_word: usize, end_word: usize) -> Option<&str> {
-    let start_byte = first_word.checked_mul(4)?;
-    let end_byte = end_word.checked_mul(4)?;
-    let raw = spirv.get(start_byte..end_byte)?;
+#[inline]
+fn decode_spirv_entry_name(raw: &[u8]) -> Option<&str> {
     let nul_pos = raw.iter().position(|&b| b == 0)?;
     core::str::from_utf8(&raw[..nul_pos]).ok()
 }
@@ -559,14 +622,13 @@ pub fn validate_spirv_binary(
         });
     }
 
-    let magic = spirv_word_at(spirv, 0).ok_or(WgslPipelineError::InvalidSpirvLength {
-        bytes: spirv.len(),
-    })?;
+    let (words, _) = spirv.as_chunks::<4>();
+    let magic = u32::from_le_bytes(words[0]);
     if magic != SPIRV_MAGIC {
         return Err(WgslPipelineError::InvalidSpirvMagic(magic));
     }
 
-    let version = spirv_word_at(spirv, 1).unwrap_or(0);
+    let version = u32::from_le_bytes(words[1]);
     let version_major = ((version >> 16) & 0xFF) as u8;
     let version_minor = ((version >> 8) & 0xFF) as u8;
     if (version & 0xFF00_00FF) != 0 || version_major != 1 || version_minor > 6 {
@@ -576,27 +638,27 @@ pub fn validate_spirv_binary(
         });
     }
 
-    let bound = spirv_word_at(spirv, 3).unwrap_or(0);
+    let bound = u32::from_le_bytes(words[3]);
     if bound == 0 {
         return Err(WgslPipelineError::InvalidSpirvBound);
     }
 
-    let schema = spirv_word_at(spirv, 4).unwrap_or(0);
+    let schema = u32::from_le_bytes(words[4]);
     if schema != 0 {
         return Err(WgslPipelineError::InvalidSpirvSchema(schema));
     }
 
-    let word_count = spirv.len() / 4;
+    let word_count = words.len();
     let mut idx = 5usize;
     let mut entry_point_count = 0usize;
     let mut matched_expected = expected_stage.is_none() && expected_entry.is_none();
+    let expected_model = expected_stage.map(ShaderStage::spirv_execution_model);
 
     while idx < word_count {
-        let word0 = spirv_word_at(spirv, idx)
-            .ok_or(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx })?;
+        let word0 = u32::from_le_bytes(words[idx]);
         let op = (word0 & 0xFFFF) as u16;
         let wc = (word0 >> 16) as usize;
-        if wc == 0 || idx + wc > word_count {
+        if wc == 0 || wc > word_count - idx {
             return Err(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx });
         }
 
@@ -604,28 +666,25 @@ pub fn validate_spirv_binary(
             if wc < 2 {
                 return Err(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx });
             }
-            let cap = spirv_word_at(spirv, idx + 1)
-                .ok_or(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx })?;
+            let cap = u32::from_le_bytes(words[idx + 1]);
             check_spirv_capability(cap, policy)?;
         } else if op == SPIRV_OP_ENTRY_POINT {
             if wc < 4 {
                 return Err(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx });
             }
-            let exec_model = spirv_word_at(spirv, idx + 1)
-                .ok_or(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx })?;
-            let fn_id = spirv_word_at(spirv, idx + 2)
-                .ok_or(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx })?;
+            let exec_model = u32::from_le_bytes(words[idx + 1]);
+            let fn_id = u32::from_le_bytes(words[idx + 2]);
             if fn_id == 0 || fn_id >= bound {
                 return Err(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx });
             }
-            let name = decode_spirv_entry_name(spirv, idx + 3, idx + wc)
+            let name = decode_spirv_entry_name(&spirv[(idx + 3) * 4..(idx + wc) * 4])
                 .ok_or(WgslPipelineError::MalformedSpirvInstruction { word_offset: idx })?;
             entry_point_count += 1;
 
-            let stage_ok = expected_stage
-                .is_none_or(|stage| exec_model == stage.spirv_execution_model());
-            let entry_ok = expected_entry.is_none_or(|entry| name == entry);
-            if stage_ok && entry_ok {
+            if !matched_expected
+                && expected_model.is_none_or(|model| exec_model == model)
+                && expected_entry.is_none_or(|entry| name == entry)
+            {
                 matched_expected = true;
             }
         }
@@ -636,7 +695,7 @@ pub fn validate_spirv_binary(
     if !matched_expected {
         return Err(WgslPipelineError::SpirvMissingEntryPoint {
             entry: String::from(expected_entry.unwrap_or("")),
-            execution_model: expected_stage.map_or(u32::MAX, ShaderStage::spirv_execution_model),
+            execution_model: expected_model.unwrap_or(u32::MAX),
         });
     }
 
@@ -664,10 +723,12 @@ where
 {
     let blob = parse_crnv(crnv).ok_or(ShaderRegistryError::InvalidCrnvBlob)?;
     if blob.sm != req.target_sm {
-        return Err(WgslPipelineError::Registry(ShaderRegistryError::CrnvSmMismatch {
-            expected: req.target_sm,
-            got: blob.sm,
-        }));
+        return Err(WgslPipelineError::Registry(
+            ShaderRegistryError::CrnvSmMismatch {
+                expected: req.target_sm,
+                got: blob.sm,
+            },
+        ));
     }
     let entry_hash = fnv1a64(req.entry.as_bytes());
     let primary_key = CrnpStageKey {
@@ -675,24 +736,28 @@ where
         overrides_hash: 0,
         entry_hash,
     };
-    let mut entries = Vec::with_capacity(2);
-    entries.push((primary_key, crnv));
+    let mut entries_buf = [(primary_key, crnv); 2];
+    let mut entries_len = 1usize;
     if let Some(nh) = naga_hash
         && nh != req.wgsl_hash
     {
-        entries.push((
+        entries_buf[1] = (
             CrnpStageKey {
                 source_hash: nh,
                 overrides_hash: 0,
                 entry_hash,
             },
             crnv,
-        ));
+        );
+        entries_len = 2;
     }
     let compiler_id = registry.expected_compiler_id();
-    let pack = encode_crnp_v2_pack(req.target_sm, compiler_id, &entries);
-    let (pack_id, _, reclaimed) =
-        registry.register_pack(ShaderPackScope::Session, SurfaceScope::Surface(req.owner), &pack)?;
+    let pack = encode_crnp_v2_pack(req.target_sm, compiler_id, &entries_buf[..entries_len]);
+    let (pack_id, _, reclaimed) = registry.register_pack(
+        ShaderPackScope::Session,
+        SurfaceScope::Surface(req.owner),
+        &pack,
+    )?;
     let handle = match registry.resolve_and_mint(
         SurfaceScope::Surface(req.owner),
         ShaderSourceKind::Wgsl,
@@ -726,66 +791,295 @@ where
     ))
 }
 
-fn url_decode(raw: &str) -> String {
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn url_decode_bytes_to_slice<'a>(raw: &'a str, scratch: &'a mut [u8; 256]) -> Option<&'a str> {
     let b = raw.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+    if !b.iter().any(|&c| c == b'%' || c == b'+') {
+        return Some(raw);
+    }
+    if b.len() > scratch.len() {
+        return None;
+    }
+    let mut out_len = 0usize;
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'%'
             && i + 2 < b.len()
-            && let Ok(hs) = core::str::from_utf8(&b[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hs, 16)
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
         {
-            out.push(v);
+            scratch[out_len] = (hi << 4) | lo;
+            out_len += 1;
             i += 3;
             continue;
         }
-        if b[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(b[i]);
-        }
+        scratch[out_len] = if b[i] == b'+' { b' ' } else { b[i] };
+        out_len += 1;
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    core::str::from_utf8(&scratch[..out_len]).ok()
 }
 
-fn query_param(path_or_query: &str, key: &str) -> Option<String> {
+fn url_decode_into(raw: &str, out: &mut String) {
+    out.clear();
+    let b = raw.as_bytes();
+    if !b.iter().any(|&c| c == b'%' || c == b'+') {
+        out.push_str(raw);
+        return;
+    }
+    let mut stack = [0u8; 256];
+    if let Some(decoded) = url_decode_bytes_to_slice(raw, &mut stack) {
+        out.push_str(decoded);
+        return;
+    }
+    let mut buf = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(b[i + 1]), hex_nibble(b[i + 2]))
+        {
+            buf.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        buf.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    out.push_str(&String::from_utf8_lossy(&buf));
+}
+
+#[derive(Default)]
+struct QueryParams<'a> {
+    surface_id: Option<&'a str>,
+    stage: Option<&'a str>,
+    entry: Option<&'a str>,
+    sm: Option<&'a str>,
+    policy: Option<&'a str>,
+}
+
+fn parse_query_params(path_or_query: &str) -> QueryParams<'_> {
+    let mut params = QueryParams::default();
     let query = match path_or_query.split_once('?') {
         Some((_, q)) => q,
         None => path_or_query,
     };
     if query.is_empty() || query.starts_with('/') {
-        return None;
+        return params;
     }
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(url_decode(v));
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "surface_id" if params.surface_id.is_none() => params.surface_id = Some(v),
+            "stage" if params.stage.is_none() => params.stage = Some(v),
+            "entry" if params.entry.is_none() => params.entry = Some(v),
+            "sm" if params.sm.is_none() => params.sm = Some(v),
+            "policy" if params.policy.is_none() => params.policy = Some(v),
+            _ => {}
         }
     }
-    None
+    params
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum JsonFieldValue {
-    String(String),
-    Primitive(String),
+#[derive(Clone, Copy)]
+enum JsonSpan {
+    Str {
+        start: usize,
+        end: usize,
+        has_escape: bool,
+    },
+    Prim {
+        start: usize,
+        end: usize,
+    },
     Other,
 }
 
-fn validate_json_object_envelope(json: &str) -> Result<(), WgslPipelineError> {
-    let trimmed = json.trim();
-    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+#[derive(Default)]
+struct ParsedJsonFields {
+    surface_id: Option<JsonSpan>,
+    stage: Option<JsonSpan>,
+    entry: Option<JsonSpan>,
+    sm: Option<JsonSpan>,
+    policy: Option<JsonSpan>,
+    wgsl: Option<JsonSpan>,
+    source: Option<JsonSpan>,
+}
+
+fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
+    let slice = bytes.get(start..start + 4)?;
+    let d0 = hex_nibble(slice[0])? as u16;
+    let d1 = hex_nibble(slice[1])? as u16;
+    let d2 = hex_nibble(slice[2])? as u16;
+    let d3 = hex_nibble(slice[3])? as u16;
+    Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
+}
+
+fn scan_json_string_span(
+    bytes: &[u8],
+    quote_pos: usize,
+) -> Result<(usize, usize, bool, usize), WgslPipelineError> {
+    if bytes.get(quote_pos) != Some(&b'"') {
         return Err(WgslPipelineError::InvalidRequest(String::from(
-            "JSON request body must be an object {...}",
+            "expected opening quote in JSON string",
         )));
     }
-    let mut depth = 0usize;
+    let start = quote_pos + 1;
+    let mut i = start;
+    let mut has_escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Ok((start, i, has_escape, i + 1));
+        }
+        if b == b'\\' {
+            has_escape = true;
+            if i + 1 >= bytes.len() {
+                return Err(WgslPipelineError::InvalidRequest(String::from(
+                    "unterminated JSON string literal",
+                )));
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    Err(WgslPipelineError::InvalidRequest(String::from(
+        "unterminated JSON string or object",
+    )))
+}
+
+fn decode_json_string_into(
+    s: &str,
+    start: usize,
+    end: usize,
+    has_escape: bool,
+    out: &mut String,
+) -> Result<(), WgslPipelineError> {
+    out.clear();
+    let raw = &s[start..end];
+    if !has_escape {
+        out.push_str(raw);
+        return Ok(());
+    }
+    let bytes = raw.as_bytes();
+    if out.capacity() == 0 {
+        out.reserve(bytes.len());
+    }
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if chunk_start < i {
+            out.push_str(&raw[chunk_start..i]);
+        }
+        if i + 1 >= bytes.len() {
+            return Err(WgslPipelineError::InvalidRequest(String::from(
+                "unterminated JSON string literal",
+            )));
+        }
+        let esc = bytes[i + 1];
+        match esc {
+            b'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            b'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            b't' => {
+                out.push('\t');
+                i += 2;
+            }
+            b'b' => {
+                out.push('\x08');
+                i += 2;
+            }
+            b'f' => {
+                out.push('\x0c');
+                i += 2;
+            }
+            b'"' => {
+                out.push('"');
+                i += 2;
+            }
+            b'\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            b'/' => {
+                out.push('/');
+                i += 2;
+            }
+            b'u' => {
+                let high = parse_hex4(bytes, i + 2).ok_or_else(|| {
+                    WgslPipelineError::InvalidRequest(String::from("invalid \\uXXXX escape"))
+                })?;
+                i += 6;
+                let scalar = if (0xD800..=0xDBFF).contains(&high) {
+                    if bytes.get(i..i + 2) != Some(b"\\u") {
+                        return Err(WgslPipelineError::InvalidRequest(String::from(
+                            "unpaired UTF-16 high surrogate",
+                        )));
+                    }
+                    let low = parse_hex4(bytes, i + 2).ok_or_else(|| {
+                        WgslPipelineError::InvalidRequest(String::from(
+                            "invalid low surrogate escape",
+                        ))
+                    })?;
+                    if !(0xDC00..=0xDFFF).contains(&low) {
+                        return Err(WgslPipelineError::InvalidRequest(String::from(
+                            "invalid UTF-16 low surrogate range",
+                        )));
+                    }
+                    i += 6;
+                    0x10000 + (((high as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+                } else {
+                    high as u32
+                };
+                let ch = char::from_u32(scalar).ok_or_else(|| {
+                    WgslPipelineError::InvalidRequest(String::from("invalid Unicode scalar"))
+                })?;
+                out.push(ch);
+            }
+            _ => {
+                return Err(WgslPipelineError::InvalidRequest(String::from(
+                    "invalid JSON string escape",
+                )));
+            }
+        }
+        chunk_start = i;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&raw[chunk_start..]);
+    }
+    Ok(())
+}
+
+fn skip_json_nested(bytes: &[u8], start: usize) -> Result<usize, WgslPipelineError> {
+    let open = bytes[start];
+    let close = if open == b'{' { b'}' } else { b']' };
+    let mut inner_depth = 0usize;
+    let mut brace_depth = 0usize;
     let mut in_str = false;
     let mut esc = false;
-    for (i, &b) in trimmed.as_bytes().iter().enumerate() {
+    let mut j = start;
+    while j < bytes.len() {
+        let b = bytes[j];
         if in_str {
             if esc {
                 esc = false;
@@ -794,47 +1088,69 @@ fn validate_json_object_envelope(json: &str) -> Result<(), WgslPipelineError> {
             } else if b == b'"' {
                 in_str = false;
             }
+            j += 1;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'{' => depth += 1,
-            b'}' => {
-                if depth == 0 {
+        if b == b'"' {
+            in_str = true;
+        } else {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                if brace_depth == 0 {
                     return Err(WgslPipelineError::InvalidRequest(String::from(
                         "malformed JSON object braces",
                     )));
                 }
-                depth -= 1;
-                if depth == 0 && i + 1 != trimmed.len() {
-                    return Err(WgslPipelineError::InvalidRequest(String::from(
-                        "trailing characters after JSON object",
-                    )));
+                brace_depth -= 1;
+            }
+            if b == open {
+                inner_depth += 1;
+            } else if b == close {
+                inner_depth -= 1;
+                if inner_depth == 0 {
+                    if brace_depth != 0 {
+                        return Err(WgslPipelineError::InvalidRequest(String::from(
+                            "unterminated JSON string or object",
+                        )));
+                    }
+                    return Ok(j + 1);
                 }
             }
-            _ => {}
         }
+        j += 1;
     }
-    if in_str || depth != 0 {
-        return Err(WgslPipelineError::InvalidRequest(String::from(
-            "unterminated JSON string or object",
-        )));
-    }
-    Ok(())
+    Err(WgslPipelineError::InvalidRequest(String::from(
+        "unterminated JSON string or object",
+    )))
 }
 
-fn find_json_field(json: &str, key: &str) -> Result<Option<JsonFieldValue>, WgslPipelineError> {
-    let trimmed = json.trim();
+fn parse_json_fields_single_pass(trimmed: &str) -> Result<ParsedJsonFields, WgslPipelineError> {
     let tbytes = trimmed.as_bytes();
-    if !tbytes.starts_with(b"{") {
-        return Ok(None);
+    if !tbytes.starts_with(b"{") || !tbytes.ends_with(b"}") {
+        return Err(WgslPipelineError::InvalidRequest(String::from(
+            "JSON request body must be an object {...}",
+        )));
     }
+    let mut fields = ParsedJsonFields::default();
+    let mut key_scratch = String::new();
     let mut i = 1usize;
+    let mut closed = false;
     while i < tbytes.len() {
         while i < tbytes.len() && (tbytes[i].is_ascii_whitespace() || tbytes[i] == b',') {
             i += 1;
         }
-        if i >= tbytes.len() || tbytes[i] == b'}' {
+        if i >= tbytes.len() {
+            break;
+        }
+        if tbytes[i] == b'}' {
+            closed = true;
+            i += 1;
+            if i != tbytes.len() {
+                return Err(WgslPipelineError::InvalidRequest(String::from(
+                    "trailing characters after JSON object",
+                )));
+            }
             break;
         }
         if tbytes[i] != b'"' {
@@ -842,7 +1158,13 @@ fn find_json_field(json: &str, key: &str) -> Result<Option<JsonFieldValue>, Wgsl
                 "expected quoted JSON object key",
             )));
         }
-        let (field_name, next_i) = decode_json_string(trimmed, i)?;
+        let (k_start, k_end, k_esc, next_i) = scan_json_string_span(tbytes, i)?;
+        let key_str: &str = if !k_esc {
+            &trimmed[k_start..k_end]
+        } else {
+            decode_json_string_into(trimmed, k_start, k_end, true, &mut key_scratch)?;
+            key_scratch.as_str()
+        };
         i = next_i;
         while i < tbytes.len() && tbytes[i].is_ascii_whitespace() {
             i += 1;
@@ -862,39 +1184,18 @@ fn find_json_field(json: &str, key: &str) -> Result<Option<JsonFieldValue>, Wgsl
             )));
         }
         let (val, end_i) = if tbytes[i] == b'"' {
-            let (s, end) = decode_json_string(trimmed, i)?;
-            (JsonFieldValue::String(s), end)
+            let (s, e, has_escape, next) = scan_json_string_span(tbytes, i)?;
+            (
+                JsonSpan::Str {
+                    start: s,
+                    end: e,
+                    has_escape,
+                },
+                next,
+            )
         } else if tbytes[i] == b'{' || tbytes[i] == b'[' {
-            let open = tbytes[i];
-            let close = if open == b'{' { b'}' } else { b']' };
-            let mut inner_depth = 0usize;
-            let mut in_str = false;
-            let mut esc = false;
-            let mut j = i;
-            while j < tbytes.len() {
-                let b = tbytes[j];
-                if in_str {
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                    }
-                } else if b == b'"' {
-                    in_str = true;
-                } else if b == open {
-                    inner_depth += 1;
-                } else if b == close {
-                    inner_depth -= 1;
-                    if inner_depth == 0 {
-                        j += 1;
-                        break;
-                    }
-                }
-                j += 1;
-            }
-            (JsonFieldValue::Other, j)
+            let next = skip_json_nested(tbytes, i)?;
+            (JsonSpan::Other, next)
         } else {
             let start = i;
             while i < tbytes.len()
@@ -902,103 +1203,26 @@ fn find_json_field(json: &str, key: &str) -> Result<Option<JsonFieldValue>, Wgsl
             {
                 i += 1;
             }
-            (
-                JsonFieldValue::Primitive(String::from(&trimmed[start..i])),
-                i,
-            )
+            (JsonSpan::Prim { start, end: i }, i)
         };
-        if field_name == key {
-            return Ok(Some(val));
+        match key_str {
+            "surface_id" if fields.surface_id.is_none() => fields.surface_id = Some(val),
+            "stage" if fields.stage.is_none() => fields.stage = Some(val),
+            "entry" if fields.entry.is_none() => fields.entry = Some(val),
+            "sm" if fields.sm.is_none() => fields.sm = Some(val),
+            "policy" if fields.policy.is_none() => fields.policy = Some(val),
+            "wgsl" if fields.wgsl.is_none() => fields.wgsl = Some(val),
+            "source" if fields.source.is_none() => fields.source = Some(val),
+            _ => {}
         }
         i = end_i;
     }
-    Ok(None)
-}
-
-fn decode_json_string(s: &str, quote_pos: usize) -> Result<(String, usize), WgslPipelineError> {
-    let bytes = s.as_bytes();
-    if bytes.get(quote_pos) != Some(&b'"') {
+    if !closed {
         return Err(WgslPipelineError::InvalidRequest(String::from(
-            "expected opening quote in JSON string",
+            "unterminated JSON string or object",
         )));
     }
-    let mut i = quote_pos + 1;
-    let mut out = String::new();
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if escaped {
-            match b {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'b' => out.push('\x08'),
-                b'f' => out.push('\x0c'),
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'u' => {
-                    let parse_hex = |start: usize| {
-                        s.get(start..start + 4)
-                            .and_then(|h| u16::from_str_radix(h, 16).ok())
-                    };
-                    let high = parse_hex(i + 1).ok_or_else(|| {
-                        WgslPipelineError::InvalidRequest(String::from("invalid \\uXXXX escape"))
-                    })?;
-                    i += 4;
-                    let scalar = if (0xD800..=0xDBFF).contains(&high) {
-                        if s.get(i + 1..i + 3) != Some("\\u") {
-                            return Err(WgslPipelineError::InvalidRequest(String::from(
-                                "unpaired UTF-16 high surrogate",
-                            )));
-                        }
-                        let low = parse_hex(i + 3).ok_or_else(|| {
-                            WgslPipelineError::InvalidRequest(String::from(
-                                "invalid low surrogate escape",
-                            ))
-                        })?;
-                        if !(0xDC00..=0xDFFF).contains(&low) {
-                            return Err(WgslPipelineError::InvalidRequest(String::from(
-                                "invalid UTF-16 low surrogate range",
-                            )));
-                        }
-                        i += 6;
-                        0x10000 + (((high as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
-                    } else {
-                        high as u32
-                    };
-                    let ch = char::from_u32(scalar).ok_or_else(|| {
-                        WgslPipelineError::InvalidRequest(String::from("invalid Unicode scalar"))
-                    })?;
-                    out.push(ch);
-                }
-                _ => {
-                    return Err(WgslPipelineError::InvalidRequest(String::from(
-                        "invalid JSON string escape",
-                    )));
-                }
-            }
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            return Ok((out, i + 1));
-        }
-        let ch = s[i..].chars().next().ok_or_else(|| {
-            WgslPipelineError::InvalidRequest(String::from("invalid UTF-8 in JSON string"))
-        })?;
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Err(WgslPipelineError::InvalidRequest(String::from(
-        "unterminated JSON string literal",
-    )))
+    Ok(fields)
 }
 
 fn parse_u64_strict(raw: &str, field: &str) -> Result<u64, WgslPipelineError> {
@@ -1017,37 +1241,88 @@ fn parse_u32_strict(raw: &str, field: &str) -> Result<u32, WgslPipelineError> {
         .map_err(|_| WgslPipelineError::InvalidRequest(format!("invalid {field} integer '{t}'")))
 }
 
+fn with_json_str_or_prim<R>(
+    trimmed: &str,
+    start: usize,
+    end: usize,
+    has_escape: bool,
+    f: impl FnOnce(&str) -> Result<R, WgslPipelineError>,
+) -> Result<R, WgslPipelineError> {
+    if !has_escape {
+        return f(&trimmed[start..end]);
+    }
+    let mut tmp = String::new();
+    decode_json_string_into(trimmed, start, end, true, &mut tmp)?;
+    f(&tmp)
+}
+
 /// Parses HTTP query string and request body (either JSON object or raw WGSL source) for
 /// `POST /gpu/compile_wgsl` cleanly and fail-closed.
 pub fn parse_compile_wgsl_http_input(
     path_or_query: &str,
     body: &str,
 ) -> Result<ParsedWgslHttpInput, WgslPipelineError> {
+    let mut out = ParsedWgslHttpInput {
+        surface_id: 0,
+        wgsl: String::new(),
+        stage: String::new(),
+        entry: String::new(),
+        sm: None,
+        policy: ShaderCompilePolicy::Standard,
+    };
+    parse_compile_wgsl_http_input_into(path_or_query, body, &mut out)?;
+    Ok(out)
+}
+
+/// Parses HTTP query string and request body for `POST /gpu/compile_wgsl` into `out`,
+/// reusing its `String` buffers for zero-allocation steady-state parsing.
+pub fn parse_compile_wgsl_http_input_into(
+    path_or_query: &str,
+    body: &str,
+    out: &mut ParsedWgslHttpInput,
+) -> Result<(), WgslPipelineError> {
     let is_json = body.trim_start().starts_with('{');
-    if is_json {
+    let trimmed = if is_json {
         if body.len() > MAX_JSON_REQUEST_BYTES {
             return Err(WgslPipelineError::WgslSourceTooLarge {
                 bytes: body.len(),
                 max: MAX_JSON_REQUEST_BYTES,
             });
         }
-        validate_json_object_envelope(body)?;
-    }
+        body.trim()
+    } else {
+        body
+    };
+    let fields = if is_json {
+        Some(parse_json_fields_single_pass(trimmed)?)
+    } else {
+        None
+    };
 
-    let q_surface = query_param(path_or_query, "surface_id");
-    let q_stage = query_param(path_or_query, "stage");
-    let q_entry = query_param(path_or_query, "entry");
-    let q_sm = query_param(path_or_query, "sm");
-    let q_policy = query_param(path_or_query, "policy");
+    let q = parse_query_params(path_or_query);
+    let mut url_stack = [0u8; 256];
 
-    let surface_id = if let Some(raw) = q_surface {
-        parse_u64_strict(&raw, "surface_id")?
-    } else if is_json {
-        match find_json_field(body, "surface_id")? {
-            Some(JsonFieldValue::Primitive(raw)) | Some(JsonFieldValue::String(raw)) => {
-                parse_u64_strict(&raw, "surface_id")?
+    let surface_id = if let Some(raw) = q.surface_id {
+        if let Some(decoded) = url_decode_bytes_to_slice(raw, &mut url_stack) {
+            parse_u64_strict(decoded, "surface_id")?
+        } else {
+            let mut tmp = String::new();
+            url_decode_into(raw, &mut tmp);
+            parse_u64_strict(&tmp, "surface_id")?
+        }
+    } else if let Some(ref f) = fields {
+        match f.surface_id {
+            Some(JsonSpan::Prim { start, end }) => {
+                parse_u64_strict(&trimmed[start..end], "surface_id")?
             }
-            Some(JsonFieldValue::Other) => {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => with_json_str_or_prim(trimmed, start, end, has_escape, |s| {
+                parse_u64_strict(s, "surface_id")
+            })?,
+            Some(JsonSpan::Other) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "surface_id must be an integer",
                 )));
@@ -1061,51 +1336,80 @@ pub fn parse_compile_wgsl_http_input(
         return Err(WgslPipelineError::SurfaceIdRequired);
     }
 
-    let stage = if let Some(s) = q_stage {
-        s
-    } else if is_json {
-        match find_json_field(body, "stage")? {
-            Some(JsonFieldValue::String(s)) => s,
+    if let Some(raw) = q.stage {
+        url_decode_into(raw, &mut out.stage);
+    } else if let Some(ref f) = fields {
+        match f.stage {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => decode_json_string_into(trimmed, start, end, has_escape, &mut out.stage)?,
             Some(_) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "stage must be a JSON string",
                 )));
             }
-            None => String::new(),
+            None => out.stage.clear(),
         }
     } else {
-        String::new()
-    };
+        out.stage.clear();
+    }
 
-    let entry = if let Some(e) = q_entry {
-        e
-    } else if is_json {
-        match find_json_field(body, "entry")? {
-            Some(JsonFieldValue::String(e)) => e,
+    if let Some(raw) = q.entry {
+        url_decode_into(raw, &mut out.entry);
+    } else if let Some(ref f) = fields {
+        match f.entry {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => decode_json_string_into(trimmed, start, end, has_escape, &mut out.entry)?,
             Some(_) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "entry must be a JSON string",
                 )));
             }
-            None => String::from("main"),
+            None => {
+                out.entry.clear();
+                out.entry.push_str("main");
+            }
         }
     } else {
-        String::from("main")
-    };
+        out.entry.clear();
+        out.entry.push_str("main");
+    }
 
-    let sm = if let Some(raw) = q_sm {
-        Some(parse_u32_strict(&raw, "sm")?)
-    } else if is_json {
-        match find_json_field(body, "sm")? {
-            Some(JsonFieldValue::Primitive(raw)) => {
+    let sm = if let Some(raw) = q.sm {
+        if let Some(decoded) = url_decode_bytes_to_slice(raw, &mut url_stack) {
+            Some(parse_u32_strict(decoded, "sm")?)
+        } else {
+            let mut tmp = String::new();
+            url_decode_into(raw, &mut tmp);
+            Some(parse_u32_strict(&tmp, "sm")?)
+        }
+    } else if let Some(ref f) = fields {
+        match f.sm {
+            Some(JsonSpan::Prim { start, end }) => {
+                let raw = &trimmed[start..end];
                 if raw == "null" {
                     None
                 } else {
-                    Some(parse_u32_strict(&raw, "sm")?)
+                    Some(parse_u32_strict(raw, "sm")?)
                 }
             }
-            Some(JsonFieldValue::String(raw)) => Some(parse_u32_strict(&raw, "sm")?),
-            Some(JsonFieldValue::Other) => {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => Some(with_json_str_or_prim(
+                trimmed,
+                start,
+                end,
+                has_escape,
+                |s| parse_u32_strict(s, "sm"),
+            )?),
+            Some(JsonSpan::Other) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "sm must be an integer",
                 )));
@@ -1116,31 +1420,44 @@ pub fn parse_compile_wgsl_http_input(
         None
     };
 
-    let policy_raw = if let Some(p) = q_policy {
-        Some(p)
-    } else if is_json {
-        match find_json_field(body, "policy")? {
-            Some(JsonFieldValue::String(p)) => Some(p),
-            Some(JsonFieldValue::Primitive(ref p)) if p == "null" => None,
+    let policy = if let Some(raw) = q.policy {
+        if let Some(decoded) = url_decode_bytes_to_slice(raw, &mut url_stack) {
+            ShaderCompilePolicy::parse(Some(decoded))?
+        } else {
+            let mut tmp = String::new();
+            url_decode_into(raw, &mut tmp);
+            ShaderCompilePolicy::parse(Some(&tmp))?
+        }
+    } else if let Some(ref f) = fields {
+        match f.policy {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => with_json_str_or_prim(trimmed, start, end, has_escape, |s| {
+                ShaderCompilePolicy::parse(Some(s))
+            })?,
+            Some(JsonSpan::Prim { start, end }) if &trimmed[start..end] == "null" => {
+                ShaderCompilePolicy::Standard
+            }
             Some(_) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "policy must be a JSON string",
                 )));
             }
-            None => None,
+            None => ShaderCompilePolicy::Standard,
         }
     } else {
-        None
+        ShaderCompilePolicy::Standard
     };
-    let policy = ShaderCompilePolicy::parse(policy_raw.as_deref())?;
 
-    let wgsl = if is_json {
-        let field = match find_json_field(body, "wgsl")? {
-            Some(v) => Some(v),
-            None => find_json_field(body, "source")?,
-        };
-        match field {
-            Some(JsonFieldValue::String(s)) => s,
+    if let Some(ref f) = fields {
+        match f.wgsl.or(f.source) {
+            Some(JsonSpan::Str {
+                start,
+                end,
+                has_escape,
+            }) => decode_json_string_into(trimmed, start, end, has_escape, &mut out.wgsl)?,
             Some(_) => {
                 return Err(WgslPipelineError::InvalidRequest(String::from(
                     "wgsl source must be a JSON string",
@@ -1149,34 +1466,69 @@ pub fn parse_compile_wgsl_http_input(
             None => return Err(WgslPipelineError::EmptyWgslSource),
         }
     } else {
-        String::from(body)
-    };
+        out.wgsl.clear();
+        out.wgsl.push_str(body);
+    }
 
-    Ok(ParsedWgslHttpInput {
-        surface_id,
-        wgsl,
-        stage,
-        entry,
-        sm,
-        policy,
-    })
+    out.surface_id = surface_id;
+    out.sm = sm;
+    out.policy = policy;
+    Ok(())
+}
+
+struct JsonEscapeWriter<'a>(&'a mut String);
+
+impl fmt::Write for JsonEscapeWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        json_escape_into(s, self.0);
+        Ok(())
+    }
+}
+
+/// Appends the JSON-escaped form of `s` into `out` without intermediate allocations.
+pub fn json_escape_into(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if chunk_start < i {
+                out.push_str(&s[chunk_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                c => {
+                    let buf = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(c >> 4) as usize],
+                        HEX[(c & 0x0F) as usize],
+                    ];
+                    if let Ok(escaped) = core::str::from_utf8(&buf) {
+                        out.push_str(escaped);
+                    }
+                }
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&s[chunk_start..]);
+    }
 }
 
 /// Escapes a string value for inclusion inside a JSON string literal.
 pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = core::fmt::write(&mut out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
+    json_escape_into(s, &mut out);
     out
 }

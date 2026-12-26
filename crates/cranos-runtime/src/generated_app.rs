@@ -2,8 +2,12 @@
 //! Sandboxed generated-app registry, capability grants, staged preview, and
 //! atomic code+state commit and rollback.
 
-use crate::lifecycle::{ActionId, Command, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id};
-use crate::tasks::{ActionCaller, ActionLaunch, Program, Registry as TaskRegistry, Result as TaskResult, Sensor};
+use crate::lifecycle::{
+    ActionId, Command, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id,
+};
+use crate::tasks::{
+    ActionCaller, ActionLaunch, Program, Registry as TaskRegistry, Result as TaskResult, Sensor,
+};
 use alloc::{collections::BTreeSet, format, string::String, vec::Vec};
 use core::fmt;
 
@@ -123,13 +127,17 @@ impl InstanceGrants {
 
     fn reissue(&mut self, life: &Lifecycle, rights: &AppRights) -> bool {
         self.timer = if rights.allow_timers {
-            let Some(g) = life.grant(()) else { return false; };
+            let Some(g) = life.grant(()) else {
+                return false;
+            };
             Some(g)
         } else {
             None
         };
         self.task_read = if rights.allow_task_queries {
-            let Some(g) = life.grant(()) else { return false; };
+            let Some(g) = life.grant(()) else {
+                return false;
+            };
             Some(g)
         } else {
             None
@@ -144,7 +152,9 @@ impl InstanceGrants {
             Sensor::Clock,
         ] {
             if rights.allowed_sensors.contains(sensor) {
-                let Some(g) = life.grant(sensor) else { return false; };
+                let Some(g) = life.grant(sensor) else {
+                    return false;
+                };
                 self.sensors[sensor_index(sensor)] = Some(g);
             }
         }
@@ -152,7 +162,9 @@ impl InstanceGrants {
         if !rights.allowed_actions.is_empty() {
             self.actions.reserve(rights.allowed_actions.len());
             for &action in &rights.allowed_actions {
-                let Some(g) = life.grant(action) else { return false; };
+                let Some(g) = life.grant(action) else {
+                    return false;
+                };
                 self.actions.push((action, g));
             }
         }
@@ -175,7 +187,11 @@ impl InstanceGrants {
             .ok_or_else(|| PreviewDiagnostic::rights("task query grant revoked"))
     }
 
-    pub fn resolve_sensor(&self, life: &Lifecycle, sensor: Sensor) -> Result<Sensor, PreviewDiagnostic> {
+    pub fn resolve_sensor(
+        &self,
+        life: &Lifecycle,
+        sensor: Sensor,
+    ) -> Result<Sensor, PreviewDiagnostic> {
         let grant = self.sensors[sensor_index(sensor)].ok_or_else(|| {
             PreviewDiagnostic::rights(format!(
                 "sensor read '{}' requires explicit ReadSensor grant",
@@ -186,7 +202,11 @@ impl InstanceGrants {
             .ok_or_else(|| PreviewDiagnostic::rights("sensor grant revoked"))
     }
 
-    pub fn resolve_action(&self, life: &Lifecycle, id: ActionId) -> Result<ActionId, PreviewDiagnostic> {
+    pub fn resolve_action(
+        &self,
+        life: &Lifecycle,
+        id: ActionId,
+    ) -> Result<ActionId, PreviewDiagnostic> {
         let grant = self
             .actions
             .iter()
@@ -287,7 +307,12 @@ impl PreviewDiagnostic {
 impl fmt::Display for PreviewDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(ctrl) = &self.control {
-            write!(f, "[preview:{}:{ctrl}] {}", self.phase.as_str(), self.message)
+            write!(
+                f,
+                "[preview:{}:{ctrl}] {}",
+                self.phase.as_str(),
+                self.message
+            )
         } else {
             write!(f, "[preview:{}] {}", self.phase.as_str(), self.message)
         }
@@ -479,6 +504,75 @@ impl StateValue {
             None => Self::Null,
         }
     }
+
+    fn clone_from_reusing(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::Str(dst), Self::Str(s)) => dst.clone_from(s),
+            (Self::List(dst), Self::List(s)) => {
+                let shared = dst.len().min(s.len());
+                for i in 0..shared {
+                    dst[i].clone_from_reusing(&s[i]);
+                }
+                if s.len() > dst.len() {
+                    dst.extend(s[shared..].iter().cloned());
+                } else {
+                    dst.truncate(s.len());
+                }
+            }
+            (dst, s) => *dst = s.clone(),
+        }
+    }
+}
+
+fn clone_kv_value_reusing(dst: &mut Vec<(String, StateValue)>, src: &[(String, StateValue)]) {
+    let shared = dst.len().min(src.len());
+    for i in 0..shared {
+        dst[i].0.clone_from(&src[i].0);
+        dst[i].1.clone_from_reusing(&src[i].1);
+    }
+    if src.len() > dst.len() {
+        dst.extend(src[shared..].iter().cloned());
+    } else {
+        dst.truncate(src.len());
+    }
+}
+
+fn clone_kv_string_reusing(dst: &mut Vec<(String, String)>, src: &[(String, String)]) {
+    let shared = dst.len().min(src.len());
+    for i in 0..shared {
+        dst[i].0.clone_from(&src[i].0);
+        dst[i].1.clone_from(&src[i].1);
+    }
+    if src.len() > dst.len() {
+        dst.extend(src[shared..].iter().cloned());
+    } else {
+        dst.truncate(src.len());
+    }
+}
+
+fn clone_kv_f32_reusing(dst: &mut Vec<(String, f32)>, src: &[(String, f32)]) {
+    let shared = dst.len().min(src.len());
+    for i in 0..shared {
+        dst[i].0.clone_from(&src[i].0);
+        dst[i].1 = src[i].1;
+    }
+    if src.len() > dst.len() {
+        dst.extend(src[shared..].iter().cloned());
+    } else {
+        dst.truncate(src.len());
+    }
+}
+
+fn clone_vec_string_reusing(dst: &mut Vec<String>, src: &[String]) {
+    let shared = dst.len().min(src.len());
+    for i in 0..shared {
+        dst[i].clone_from(&src[i]);
+    }
+    if src.len() > dst.len() {
+        dst.extend(src[shared..].iter().cloned());
+    } else {
+        dst.truncate(src.len());
+    }
 }
 
 /// Cloneable, isolated snapshot of generated-app reactive state.
@@ -498,6 +592,17 @@ impl AppStateSnapshot {
             schema_version,
             ..Self::default()
         }
+    }
+
+    /// Overwrites `self` with an exact copy of `src`, reusing existing `Vec` and `String`
+    /// heap capacities cleanly for zero-allocation steady-state snapshots.
+    pub fn clone_from_reusing(&mut self, src: &Self) {
+        self.schema_version = src.schema_version;
+        clone_kv_value_reusing(&mut self.slots, &src.slots);
+        clone_kv_string_reusing(&mut self.text_fields, &src.text_fields);
+        clone_kv_f32_reusing(&mut self.scrolls, &src.scrolls);
+        clone_kv_string_reusing(&mut self.effects, &src.effects);
+        clone_kv_value_reusing(&mut self.query_outputs, &src.query_outputs);
     }
 
     pub fn slot(&self, key: &str) -> Option<&StateValue> {
@@ -673,7 +778,8 @@ impl PreviewServices {
     pub fn new(rights: AppRights, clock: FakeClock, telemetry: RecordedTelemetry) -> Self {
         let mut life = Lifecycle::register();
         life.start();
-        let grants = InstanceGrants::issue(&life, &rights).expect("started lifecycle issues grants");
+        let grants =
+            InstanceGrants::issue(&life, &rights).expect("started lifecycle issues grants");
         Self {
             clock,
             telemetry,
@@ -706,16 +812,28 @@ impl PreviewServices {
         self.rights.clone_from(rights);
     }
 
+    /// Appends `(id, interval_ms)` of all non-cancelled active preview timers into `out`,
+    /// performing zero allocations once `out` has sufficient capacity.
+    pub fn active_timer_ids_into(&self, out: &mut Vec<(u64, u64)>) {
+        out.clear();
+        for t in &self.timers {
+            if !t.cancelled && self.life.resolve(t.grant).is_some() {
+                out.push((t.id, t.interval_ms));
+            }
+        }
+    }
+
     pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
-        self.timers
-            .iter()
-            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
-            .map(|t| (t.id, t.interval_ms))
-            .collect()
+        let mut out = Vec::new();
+        self.active_timer_ids_into(&mut out);
+        out
     }
 
     pub fn active_timer_count(&self) -> usize {
-        self.active_timer_ids().len()
+        self.timers
+            .iter()
+            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
+            .count()
     }
 
     pub fn total_timers_scheduled(&self) -> usize {
@@ -908,7 +1026,10 @@ impl AppHost for LiveInstanceHost<'_, '_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreviewInteraction {
     AutoFirst,
-    Control { control: String, input: Option<String> },
+    Control {
+        control: String,
+        input: Option<String>,
+    },
     Passive,
 }
 
@@ -999,6 +1120,15 @@ pub struct AppRevision {
     pub controls: Vec<String>,
 }
 
+impl AppRevision {
+    fn clone_from_reusing(&mut self, src: &Self) {
+        self.id = src.id;
+        self.code.clone_from(&src.code);
+        self.schema_version = src.schema_version;
+        clone_vec_string_reusing(&mut self.controls, &src.controls);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AppDefinition {
     pub id: AppId,
@@ -1035,16 +1165,28 @@ impl RunningAppInstance {
     pub fn surface_id(&self) -> Option<SurfaceId> {
         self.life.status().surface_id()
     }
+
+    /// Appends `(id, interval_ms)` of all non-cancelled active instance timers into `out`.
+    pub fn active_timer_ids_into(&self, out: &mut Vec<(u64, u64)>) {
+        out.clear();
+        for t in &self.timers {
+            if !t.cancelled && self.life.resolve(t.grant).is_some() {
+                out.push((t.id, t.interval_ms));
+            }
+        }
+    }
+
     pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
-        self.timers
-            .iter()
-            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
-            .map(|t| (t.id, t.interval_ms))
-            .collect()
+        let mut out = Vec::new();
+        self.active_timer_ids_into(&mut out);
+        out
     }
 
     pub fn active_timer_count(&self) -> usize {
-        self.active_timer_ids().len()
+        self.timers
+            .iter()
+            .filter(|t| !t.cancelled && self.life.resolve(t.grant).is_some())
+            .count()
     }
     fn clear_timers(&mut self) {
         for timer in &mut self.timers {
@@ -1220,7 +1362,9 @@ impl AppRegistry {
     }
 
     pub fn instance_mut(&mut self, id: InstanceId) -> Option<&mut RunningAppInstance> {
-        self.instances.iter_mut().find(|i| i.instance_id() == Some(id))
+        self.instances
+            .iter_mut()
+            .find(|i| i.instance_id() == Some(id))
     }
 
     pub fn update_instance_state(&mut self, id: InstanceId, state: AppStateSnapshot) -> bool {
@@ -1276,12 +1420,65 @@ impl AppRegistry {
         Ok(inst.life.status())
     }
 
+    /// Appends `InstanceId`s of all running instances with matching `title` into `out`, reusing `out`'s buffer.
+    pub fn instances_with_title_into(&self, title: &str, out: &mut Vec<InstanceId>) {
+        out.clear();
+        for inst in &self.instances {
+            if inst.title == title
+                && let Some(id) = inst.instance_id()
+            {
+                out.push(id);
+            }
+        }
+    }
+
     pub fn instances_with_title(&self, title: &str) -> Vec<InstanceId> {
-        self.instances
-            .iter()
-            .filter(|i| i.title == title)
-            .filter_map(RunningAppInstance::instance_id)
-            .collect()
+        let mut out = Vec::new();
+        self.instances_with_title_into(title, &mut out);
+        out
+    }
+
+    /// Appends compact registry summary JSON directly into `out` with zero temporary `String` allocs.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"next_rev\":");
+        crate::notices::push_u64_dec(out, self.next_rev);
+        out.push_str(",\"apps_count\":");
+        crate::notices::push_u64_dec(out, self.apps.len() as u64);
+        out.push_str(",\"instances_count\":");
+        crate::notices::push_u64_dec(out, self.instances.len() as u64);
+        out.push_str(",\"actions_count\":");
+        crate::notices::push_u64_dec(out, self.actions.len() as u64);
+        out.push_str(",\"apps\":[");
+        for (idx, app) in self.apps.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"id\":");
+            crate::notices::push_u64_dec(out, app.id.0);
+            out.push_str(",\"name\":\"");
+            crate::wgsl_pipeline::json_escape_into(&app.name, out);
+            out.push_str("\",\"title\":\"");
+            crate::wgsl_pipeline::json_escape_into(&app.title, out);
+            out.push_str("\",\"rev\":");
+            crate::notices::push_u64_dec(out, app.current.id.0);
+            out.push_str(",\"schema\":");
+            crate::notices::push_u64_dec(out, app.current.schema_version);
+            out.push_str(",\"undo_available\":");
+            out.push_str(if app.previous.is_some() && app.previous_state.is_some() {
+                "true"
+            } else {
+                "false"
+            });
+            out.push('}');
+        }
+        out.push_str("]}");
+    }
+
+    /// Serializes compact registry summary JSON.
+    pub fn to_status_json(&self) -> String {
+        let mut out = String::with_capacity(128 + self.apps.len() * 80);
+        self.write_status_json_into(&mut out);
+        out
     }
 
     pub fn actions(&self) -> &[DeclaredAppAction] {
@@ -1478,10 +1675,19 @@ impl AppRegistry {
 
             let app_id = existing.id;
             for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
-                let prev_inst_rev =
-                    core::mem::replace(&mut inst.current_revision, existing.current.clone());
-                inst.previous_revision = Some(prev_inst_rev);
-                inst.previous_state = Some(inst.state.clone());
+                if let Some(prev_rev) = inst.previous_revision.as_mut() {
+                    core::mem::swap(&mut inst.current_revision, prev_rev);
+                    inst.current_revision.clone_from_reusing(&existing.current);
+                } else {
+                    let prev_inst_rev =
+                        core::mem::replace(&mut inst.current_revision, existing.current.clone());
+                    inst.previous_revision = Some(prev_inst_rev);
+                }
+                if let Some(prev_state) = inst.previous_state.as_mut() {
+                    prev_state.clone_from_reusing(&inst.state);
+                } else {
+                    inst.previous_state = Some(inst.state.clone());
+                }
                 inst.rights.clone_from(&existing.rights);
                 if inst.life.status().run.is_some() {
                     if let Some(grants) = inst.grants.as_mut() {
@@ -1536,7 +1742,7 @@ impl AppRegistry {
             _ => {
                 return Err(PreviewDiagnostic::commit(format!(
                     "no previous revision for '{name}'"
-                )))
+                )));
             }
         };
 
@@ -1549,14 +1755,15 @@ impl AppRegistry {
         let restored_rev = app.current.clone();
         let restored_state = app.live_state.clone();
         for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
-            if let (Some(inst_prev_rev), Some(inst_prev_state)) =
-                (inst.previous_revision.as_mut(), inst.previous_state.as_mut())
-            {
+            if let (Some(inst_prev_rev), Some(inst_prev_state)) = (
+                inst.previous_revision.as_mut(),
+                inst.previous_state.as_mut(),
+            ) {
                 core::mem::swap(&mut inst.current_revision, inst_prev_rev);
                 core::mem::swap(&mut inst.state, inst_prev_state);
             } else {
-                inst.current_revision = restored_rev.clone();
-                inst.state = restored_state.clone();
+                inst.current_revision.clone_from_reusing(&restored_rev);
+                inst.state.clone_from_reusing(&restored_state);
             }
         }
 
@@ -1590,7 +1797,13 @@ impl AppRegistry {
         title_override: Option<&str>,
         open_surface: bool,
     ) -> Result<Status, PreviewDiagnostic> {
-        Self::spawn_instance_from(&self.apps, &mut self.instances, name, title_override, open_surface)
+        Self::spawn_instance_from(
+            &self.apps,
+            &mut self.instances,
+            name,
+            title_override,
+            open_surface,
+        )
     }
 
     fn spawn_instance_from(
@@ -1756,7 +1969,8 @@ impl AppRegistry {
                 .publish_action(key, title, task_name, source, share_sampler)
                 .map_err(PreviewDiagnostic::commit)?;
             if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
-                existing.title = String::from(title);
+                existing.title.clear();
+                existing.title.push_str(title);
                 existing.target = target;
                 return Ok(existing.id);
             }
@@ -1770,7 +1984,8 @@ impl AppRegistry {
         }
 
         if let Some(existing) = self.actions.iter_mut().find(|a| a.key == key) {
-            existing.title = String::from(title);
+            existing.title.clear();
+            existing.title.push_str(title);
             existing.target = target;
             return Ok(existing.id);
         }
@@ -1865,9 +2080,7 @@ impl AppRegistry {
                         .iter()
                         .find(|a| a.name == *app_name)
                         .ok_or_else(|| {
-                            PreviewDiagnostic::commit(format!(
-                                "compose app '{app_name}' not found"
-                            ))
+                            PreviewDiagnostic::commit(format!("compose app '{app_name}' not found"))
                         })?
                         .id;
                     self.instances

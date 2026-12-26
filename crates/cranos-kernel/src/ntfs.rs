@@ -673,7 +673,7 @@ fn try_mount_ntfs<D: Disk>(disk_idx: D, part_num: usize, part_byte_start: u64) -
 /// Discovers and mounts all read-only NTFS partitions across NVMe GPT disks.
 pub fn init() -> usize {
     let mut mounted = Vec::new();
-    for p in nvme::gpt_partitions() {
+    for p in nvme::gpt_partitions(0) {
         if p.kind == "Windows/NTFS" || p.kind == "Win Recovery" {
             let start_byte = p.start_lba.saturating_mul(p.sector_size as u64);
             if let Some(v) = try_mount_ntfs(p.disk_idx, p.part_num, start_byte) {

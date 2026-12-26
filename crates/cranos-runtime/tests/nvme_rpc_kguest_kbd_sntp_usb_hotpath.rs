@@ -252,7 +252,7 @@ fn nvme_recovery_parity_zero_alloc_steady_state_probes_and_abab() {
                 |_| READY,
                 |_| Some(now + 10),
                 || now,
-                |_| {},
+                |_, _| true,
             );
             black_box((cid, rec.health(), json.len()));
         }

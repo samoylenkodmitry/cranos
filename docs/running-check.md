@@ -29,7 +29,7 @@ The model waits while the graphics card is too hot. The script names this pause 
 
 Each start of a Linux program has a line with its steps: when the guest ran, its first read and its first window. A picture of a whole X11 display has no step for the window. The line also has the time of all reads from the image and the work of the processors until the first picture. The reads happen one after another. Two processors at work count twice. All times begin when CranOS starts to build the guest, so the start in the table is longer.
 
-The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts.
+The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts. The time of a start holds the requests of the script. A desktop at rest answers them later, so these requests can take 0.7 s. The number "by the log of CranOS" is the time from the start of the container to the first picture.
 
 Windows can have one processor or two of them, see [the stored Windows](windows.md#the-stored-windows). `--processors` names the number for this run. When the stored Windows has another number, the step counts as "not run". Without `--processors` the step also counts as "not run" while CranOS replaces the stored Windows after a change of this setting.
 

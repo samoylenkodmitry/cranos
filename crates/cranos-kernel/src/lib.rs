@@ -2391,12 +2391,13 @@ fn kernel_main(
     trace.mark("i2c");
     let (devices, pci_buses) = pci::discover(roots);
     trace.mark("pci");
-    let nvme_disks = nvme::init(boot_info.pml4_phys_addr, devices);
+    nvme::init(boot_info.pml4_phys_addr, devices, extended.map_or([0; 16], |b| b.esp_guid));
     trace.mark("nvme");
     ring0::init(boot_info.pml4_phys_addr);
     let is_trial_boot = update.is_some_and(|u| u.trial_boot != 0);
     hw_watchdog::init(boot_info.watchdog_secs, trial_watchdog_secs, is_trial_boot);
-    let esp_vols = fat32::init();
+    fat32::init(0);
+    let esp_vols = fat32::esp_count();
     // Read one byte beyond the expected value. An invalid or truncated
     // diagnostic request must not start benchmarks on an ordinary boot.
     let diagnostics = esp_vols > 0
@@ -2562,7 +2563,7 @@ fn kernel_main(
         barrier_ns,
         gop_res: format!("{}x{}", boot_info.fb.width, boot_info.fb.height),
         input_summary: startup.input_summary(),
-        storage_summary: startup.storage_summary(nvme_disks, esp_vols),
+        storage_summary: startup.storage_summary(),
         audio_summary: startup.audio_summary(),
         net_summary: if startup.pending() {
             String::from("Starting network")
@@ -7192,7 +7193,8 @@ fn kernel_main(
                 s.ntfs_count = startup.ntfs;
                 s.usb_hid_count = xhci::hid_device_count();
                 s.sys.input_summary = startup.input_summary();
-                s.sys.storage_summary = startup.storage_summary(nvme_disks, esp_vols);
+                s.sys.storage_summary = startup.storage_summary();
+                s.esp_count = fat32::esp_count();
                 s.sys.audio_summary = startup.audio_summary();
                 s.sys.net_summary = net::summary_line();
                 s.sys.link = net::desktop_link();

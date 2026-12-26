@@ -3,7 +3,8 @@
 
 Each start names the calls of ExitBootServices. The file EXITTEST asks for the test. The loader deletes the file and
 stops the drivers of the firmware for the USB, NVMe, SATA and network controllers. CranOS must drive them after it.
-The next start is a normal one. A disk that keeps the file must not start the test.
+The next start is a normal one. A disk that keeps the file must not start the test. Each start also has a second NVMe
+disk without the boot partition. CranOS can show its desktop before this disk is ready, and it must then add the disk.
 """
 import argparse
 import re
@@ -11,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from cranos_ctl import CranosClient
+from make_guest_volume import create_gpt
 from make_usb_image import build_image
 from test_boot_timing import record
 from test_rust_app import Desktop
@@ -33,12 +35,14 @@ def start(tmp, image, what, ask=False, **options):
             assert desktop.post("/esp/write", dict(path=f"{FOLDER}/{FILE}", content="1", confirm=True))["ok"]
 
     probe(tmp, image, exercise=exercise, extra_devices=("-device", "qemu-xhci,id=usb", "-device", "usb-tablet,bus=usb.0"),
-          **options)
+          volumes=[tmp / "second.img"], **options)
     log = (tmp / "serial.log").read_text(errors="replace")
     fields = record(log, "firmware-exit")
     print(f"{what}: {fields}", flush=True)
     assert int(fields["calls"]) >= 1 and all(int(us) > 0 for us in fields["us"].split(",")), fields
-    assert re.search(r"\[nvme\] \S+ stopped after \d+ us, ready after \d+ us, gave its data after \d+ us", log), log
+    disks = re.findall(r"\[nvme\] \S+ stopped after \d+ us, ready after \d+ us, gave its data after \d+ us", log)
+    assert len(disks) == 2 and "2 NVMe controller(s), 2 namespace(s)" in log, disks
+    assert "Mounted esp0 (nvme0p1," in log and "Mounted vol0 (nvme1p1," in log, "the disks have other names"
     assert re.search(r"\[xhci\] 1 active controller\(s\), 1 total HID", log), "CranOS does not drive the USB tablet"
     return fields, FILE in names
 
@@ -50,6 +54,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cranos-exit-") as directory:
         tmp = Path(directory)
         image, wish = tmp / "boot.img", tmp / "wish"
+        create_gpt(tmp / "second.img", [64])
         build_image(str(args.efi), str(image), None, net_cfg=NETWORK)
         fields, _ = start(tmp, image, "normal start", ask=True)
         assert not KINDS & fields.keys(), fields

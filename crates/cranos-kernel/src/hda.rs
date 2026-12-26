@@ -29,6 +29,10 @@ use crate::ps2;
 use crate::sync::SpinMutex;
 use crate::xhci;
 use cranos_runtime::audio::retry::{Attempt, Retry};
+use cranos_runtime::hda_xhci_hotpath::{
+    HdaMicRing, convert_f32_stereo_to_s16le, plan_hda_capture_chunk, scale_s16le_exact,
+    upmix_mono_s16le_to_stereo,
+};
 
 // Intel HDA Global Registers
 const REG_GCAP: usize = 0x00;
@@ -70,8 +74,8 @@ const STREAM_TAG: u32 = 1;
 const MIC_STREAM_TAG: u32 = 2;
 const PCM_BUF_BYTES: usize = cranos_runtime::audio::PLAYBACK_BYTES;
 const MIC_BUF_BYTES: usize = 64 * 1024;
-const MIC_RING_SAMPLES: usize = 32_768;
 const MIC_CHUNK_BYTES: usize = 2048;
+const STACK_PCM_BYTES: usize = 8192;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -104,56 +108,6 @@ impl WaveKind {
         } else {
             Self::Sine
         }
-    }
-}
-
-struct MicRing {
-    buf: [i16; MIC_RING_SAMPLES],
-    head: usize,
-    tail: usize,
-    len: usize,
-}
-
-impl MicRing {
-    const fn new() -> Self {
-        Self {
-            buf: [0; MIC_RING_SAMPLES],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
-    }
-
-    fn push_stereo_s16le(&mut self, bytes: &[u8]) {
-        for frame in bytes.chunks_exact(4) {
-            let l = i16::from_le_bytes([frame[0], frame[1]]);
-            let r = i16::from_le_bytes([frame[2], frame[3]]);
-            if self.len + 2 > MIC_RING_SAMPLES {
-                self.tail = (self.tail + 2) & (MIC_RING_SAMPLES - 1);
-                self.len = self.len.saturating_sub(2);
-            }
-            self.buf[self.head] = l;
-            self.buf[(self.head + 1) & (MIC_RING_SAMPLES - 1)] = r;
-            self.head = (self.head + 2) & (MIC_RING_SAMPLES - 1);
-            self.len += 2;
-        }
-    }
-
-    fn drain_f32(&mut self, dst: &mut [f32]) -> usize {
-        const INV_I16: f32 = 1.0 / 32_768.0;
-        let n = dst.len().min(self.len) & !1;
-        for out in &mut dst[..n] {
-            *out = f32::from(self.buf[self.tail]) * INV_I16;
-            self.tail = (self.tail + 1) & (MIC_RING_SAMPLES - 1);
-        }
-        self.len -= n;
-        n
     }
 }
 
@@ -194,7 +148,7 @@ struct HdaController {
 static HDA_READY: AtomicBool = AtomicBool::new(false);
 static HDA_MIC_READY: AtomicBool = AtomicBool::new(false);
 static MIC_RUNNING: AtomicBool = AtomicBool::new(false);
-static MIC_RING: SpinMutex<MicRing> = SpinMutex::new(MicRing::new());
+static MIC_RING: SpinMutex<HdaMicRing> = SpinMutex::new(HdaMicRing::new());
 /// The end of the current clip, or zero.
 static ASYNC_STOP_NS: AtomicU64 = AtomicU64::new(0);
 static DEVICE: SpinMutex<Option<HdaController>> = SpinMutex::new(None);
@@ -1282,7 +1236,6 @@ pub fn poll_mic() {
         return;
     }
     let mut raw = [0u8; MIC_CHUNK_BYTES];
-    let mut stereo = [0u8; MIC_CHUNK_BYTES * 2];
     for _ in 0..(MIC_BUF_BYTES / MIC_CHUNK_BYTES) {
         let chunk = {
             let Some(mut device) = DEVICE.try_lock() else {
@@ -1305,48 +1258,47 @@ pub fn poll_mic() {
             }
             let channels = c.mic_channels.max(1);
             let frame_bytes = usize::from(channels) * 2;
-            let lpib = (mmio_r32(sd, SD_LPIB) as usize) % MIC_BUF_BYTES;
-            let hw = lpib - (lpib % frame_bytes);
+            let lpib = mmio_r32(sd, SD_LPIB) as usize;
             let rp = c.mic_read_pos;
-            let avail = if hw >= rp {
-                hw - rp
-            } else {
-                MIC_BUF_BYTES - rp + hw
-            };
-            let raw_take = avail.min(MIC_CHUNK_BYTES).min(MIC_BUF_BYTES - rp);
-            let raw_take = raw_take - (raw_take % frame_bytes);
+            let raw_take = plan_hda_capture_chunk(lpib, rp, MIC_BUF_BYTES, frame_bytes, MIC_CHUNK_BYTES);
             if raw_take == 0 {
                 break;
             }
             fence(Ordering::Acquire);
-            for (slot, dst_word) in raw[..raw_take].chunks_exact_mut(2).enumerate() {
-                let sample = unsafe {
-                    ((c.mic_pcm_phys as usize + rp) as *const u16)
-                        .add(slot)
-                        .read_volatile()
-                };
-                dst_word.copy_from_slice(&sample.to_le_bytes());
+            let src_base = c.mic_pcm_phys as usize + rp;
+            if (src_base & 3) == 0 && (raw_take & 3) == 0 {
+                let (dst_dwords, _) = raw[..raw_take].as_chunks_mut::<4>();
+                for (slot, dst_dw) in dst_dwords.iter_mut().enumerate() {
+                    let word = unsafe { (src_base as *const u32).add(slot).read_volatile() };
+                    *dst_dw = word.to_le_bytes();
+                }
+            } else {
+                let (dst_words, _) = raw[..raw_take].as_chunks_mut::<2>();
+                for (slot, dst_w) in dst_words.iter_mut().enumerate() {
+                    let sample = unsafe { (src_base as *const u16).add(slot).read_volatile() };
+                    *dst_w = sample.to_le_bytes();
+                }
             }
             c.mic_read_pos = (rp + raw_take) % MIC_BUF_BYTES;
             (raw_take, channels)
         };
         let (raw_take, channels) = chunk;
-        let stereo_bytes = if channels == 1 {
-            let mut out = 0usize;
-            for s in raw[..raw_take].chunks_exact(2) {
-                stereo[out..out + 2].copy_from_slice(s);
-                stereo[out + 2..out + 4].copy_from_slice(s);
-                out += 4;
+        let forward_auto = crate::audio::config().mic_source == cranos_runtime::audio::MicSource::Auto
+            && !crate::vr_runtime::is_connected();
+        if channels == 1 {
+            let mut stereo = [0u8; MIC_CHUNK_BYTES * 2];
+            let out_len = upmix_mono_s16le_to_stereo(&raw[..raw_take], &mut stereo);
+            let stereo_bytes = &stereo[..out_len];
+            MIC_RING.lock().push_stereo_s16le(stereo_bytes);
+            if forward_auto {
+                crate::audio::push_mic_pcm(stereo_bytes);
             }
-            &stereo[..out]
         } else {
-            &raw[..raw_take]
-        };
-        MIC_RING.lock().push_stereo_s16le(stereo_bytes);
-        if crate::audio::config().mic_source == cranos_runtime::audio::MicSource::Auto
-            && !crate::vr_runtime::is_connected()
-        {
-            crate::audio::push_mic_pcm(stereo_bytes);
+            let stereo_bytes = &raw[..raw_take];
+            MIC_RING.lock().push_stereo_s16le(stereo_bytes);
+            if forward_auto {
+                crate::audio::push_mic_pcm(stereo_bytes);
+            }
         }
     }
 }
@@ -1606,7 +1558,17 @@ impl StepEvent {
 /// Return the samples and their length in milliseconds.
 fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
     let max_frames = (PCM_BUF_BYTES / 4).saturating_sub(512);
-    let mut pcm = Vec::new();
+    let mut total_frames = 0usize;
+    for ev in events {
+        let dur_ms = ev.ms.clamp(12, 2400);
+        let n = ((SAMPLE_RATE * dur_ms as usize) / 1000).min(max_frames.saturating_sub(total_frames));
+        if n == 0 {
+            break;
+        }
+        total_frames += n;
+    }
+    let tail_frames = SAMPLE_RATE * 12 / 1000;
+    let mut pcm = alloc::vec![0u8; (total_frames + tail_frames) * 4];
     let mut frame_idx = 0usize;
     let mut total_ms = 0u64;
     let mut rng = 0x1234_5678u32;
@@ -1630,8 +1592,9 @@ fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
 
         let mut phases = [0.0f64; 6];
         let mut prev_noise = [0.0f64; 6];
+        let (out_frames, _) = pcm[frame_idx * 4..(frame_idx + n_frames) * 4].as_chunks_mut::<4>();
 
-        for i in 0..n_frames {
+        for (i, dst_frame) in out_frames.iter_mut().enumerate() {
             let t = (i as f64) * inv_sr;
             let mut sum = 0.0f64;
             for v_idx in 0..ev.count {
@@ -1715,13 +1678,11 @@ fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
             };
             let s = ((shaped * master_amp) as i32).clamp(-30000, 30000) as i16;
             let [a, b] = s.to_le_bytes();
-            pcm.extend_from_slice(&[a, b, a, b]);
+            *dst_frame = [a, b, a, b];
         }
         frame_idx += n_frames;
     }
 
-    // Append 12 ms zero tail so stopping DMA never produces a speaker pop
-    pcm.resize(pcm.len() + SAMPLE_RATE * 12 / 1000 * 4, 0);
     (pcm, total_ms)
 }
 
@@ -1819,20 +1780,7 @@ impl Drop for Output {
 }
 
 fn scale_s16le(src: &[u8], dst: &mut [u8], vol_pct: u8) {
-    if vol_pct >= 100 {
-        dst.copy_from_slice(src);
-        return;
-    }
-    if vol_pct == 0 {
-        dst.fill(0);
-        return;
-    }
-    let vol = i32::from(vol_pct);
-    for (out, inp) in dst.chunks_exact_mut(2).zip(src.chunks_exact(2)) {
-        let s = i32::from(i16::from_le_bytes([inp[0], inp[1]]));
-        let scaled = ((s * vol) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        out.copy_from_slice(&scaled.to_le_bytes());
-    }
+    scale_s16le_exact(src, dst, vol_pct);
 }
 
 /// Play one clip on the selected outputs. A muted or lost output plays nothing.
@@ -1868,10 +1816,16 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
         if vr_vol >= 100 {
             crate::vr_runtime::push_host_pcm_s16le(pcm, now);
         } else if vr_vol > 0 {
-            let mut scaled = Vec::with_capacity(pcm.len());
-            scaled.resize(pcm.len(), 0);
-            scale_s16le(pcm, &mut scaled, vr_vol);
-            crate::vr_runtime::push_host_pcm_s16le(&scaled, now);
+            if pcm.len() <= STACK_PCM_BYTES {
+                let mut scaled = [0u8; STACK_PCM_BYTES];
+                let dst = &mut scaled[..pcm.len()];
+                scale_s16le(pcm, dst, vr_vol);
+                crate::vr_runtime::push_host_pcm_s16le(dst, now);
+            } else {
+                let mut scaled = alloc::vec![0u8; pcm.len()];
+                scale_s16le(pcm, &mut scaled, vr_vol);
+                crate::vr_runtime::push_host_pcm_s16le(&scaled, now);
+            }
         }
     }
     Ok(())
@@ -1889,16 +1843,22 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         return false;
     }
     let count = samples.len().min(PCM_BUF_BYTES / 2) & !1usize;
-    let mut pcm = Vec::with_capacity(count * 2);
-    for &s in &samples[..count] {
-        let clamped = s.clamp(-1.0, 1.0);
-        pcm.extend_from_slice(&((clamped * 32767.0) as i16).to_le_bytes());
+    let byte_len = count * 2;
+    let submit = |pcm: &[u8]| -> bool {
+        if stream::RUNNING.load(Ordering::Acquire) {
+            let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
+            return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
+        }
+        clip(pcm, 0).is_ok()
+    };
+    if byte_len <= STACK_PCM_BYTES {
+        let mut stack_pcm = [0u8; STACK_PCM_BYTES];
+        let written = convert_f32_stereo_to_s16le(&samples[..count], &mut stack_pcm[..byte_len]);
+        return submit(&stack_pcm[..written]);
     }
-    if stream::RUNNING.load(Ordering::Acquire) {
-        let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
-        return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
-    }
-    clip(&pcm, 0).is_ok()
+    let mut pcm = alloc::vec![0u8; byte_len];
+    let written = convert_f32_stereo_to_s16le(&samples[..count], &mut pcm);
+    submit(&pcm[..written])
 }
 
 /// Fires a non-blocking hardware DMA sound effect (single tone).
@@ -2058,7 +2018,8 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
         }
     }
 
-    let mut events: Vec<StepEvent> = Vec::new();
+    let mut events = [StepEvent::empty(180); 128];
+    let mut event_count = 0usize;
     for raw_tok in body.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
         let tok = raw_tok.trim();
         if tok.is_empty() {
@@ -2074,14 +2035,15 @@ pub fn play_melody(spec: &str, default_wave: WaveKind) -> Result<(usize, u64), &
             || pitch_s == "-";
         let ev = parse_step_event(pitch_s, dur_ms, wave);
         if ev.count > 0 || is_rest {
-            events.push(ev);
-            if events.len() >= 128 {
+            events[event_count] = ev;
+            event_count += 1;
+            if event_count >= events.len() {
                 break;
             }
         }
     }
-    if events.is_empty() {
+    if event_count == 0 {
         return Err("melody contained no valid notes/chords/drums (example: 'K+C3:150 H+E4:150 S+G4+C5:250')");
     }
-    play_events_blocking(&events)
+    play_events_blocking(&events[..event_count])
 }

@@ -2535,6 +2535,9 @@ impl NetStack {
                 }
                 None => body.push_str("null"),
             }
+            if let Some(c) = crate::nvgpu::sensor_c() {
+                let _ = write!(body, ",\"gpu_sensor_c\":{c:.1}");
+            }
             let _ = write!(
                 body,
                 ",\"pstate\":{},\"boost\":{},\"thermal_tier\":{},\"fan_cpu_pct\":{},\"fan_gpu_pct\":{},\"supply\":",

@@ -310,6 +310,13 @@ pub const fn gpu_cooling(was_cooling: bool, sample_c: Option<u8>) -> bool {
     }
 }
 
+/// Read the sensor register of an NVIDIA card since Pascal (`0x020460`) in degrees Celsius.
+/// The value is None without the valid bit, also when the card does not answer and all bits read as one.
+pub fn card_sensor_c(raw: u32) -> Option<f32> {
+    let c = (raw & 0x0001_FFF8) as f32 / 256.0;
+    (raw & 0x2000_0000 != 0 && c > 0.0 && c < 128.0).then_some(c)
+}
+
 /// Only the model waits. Neither pause owns or clears the other one.
 pub const fn gpu_inference_paused(attached: bool, manual: bool, cooling: bool) -> bool {
     attached && (manual || cooling)

@@ -43,6 +43,9 @@ pub struct ApBlkChannel {
     job: SpinMutex<Option<Job>>,
     image: SpinMutex<Option<ImageRead>>,
     replied: AtomicU64,
+    asked: AtomicU64,
+    /// The bytes and the time of the last reply. Only the desktop core uses them.
+    last: [AtomicU64; 2],
     failed: AtomicBool,
 }
 
@@ -55,6 +58,8 @@ impl ApBlkChannel {
             job: SpinMutex::new(None),
             image: SpinMutex::new(None),
             replied: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
+            last: [const { AtomicU64::new(0) }; 2],
             failed: AtomicBool::new(false),
         }
     }
@@ -96,6 +101,11 @@ impl ApBlkChannel {
         self.replied.load(Ordering::Relaxed)
     }
 
+    /// The bytes of the reply that ended last, and the time from its request. Only for the desktop core.
+    pub fn last_reply(&self) -> (u64, u64) {
+        (self.last[0].load(Ordering::Relaxed), self.last[1].load(Ordering::Relaxed))
+    }
+
     /// The volume lost a write of the guest.
     #[inline]
     pub fn failed(&self) -> bool {
@@ -104,6 +114,7 @@ impl ApBlkChannel {
 
     /// Leaves a request. The caller takes the reply to the last request first.
     pub fn submit(&self, request: Request) {
+        self.asked.store(crate::cpu::now_nanos(), Ordering::Relaxed);
         *self.request.lock() = Some(request);
         // An aborted channel gives an error as its reply.
         if self.mailbox.submit() {
@@ -155,8 +166,12 @@ impl ApBlkChannel {
         };
         *job = None;
         let ok = reply.is_ok();
-        *self.reply.lock() = reply.unwrap_or_default();
-        self.replied.store(crate::cpu::now_nanos(), Ordering::Relaxed);
+        let reply = reply.unwrap_or_default();
+        let now = crate::cpu::now_nanos();
+        self.last[0].store(reply.len() as u64, Ordering::Relaxed);
+        self.last[1].store(now.saturating_sub(self.asked.load(Ordering::Relaxed)), Ordering::Relaxed);
+        *self.reply.lock() = reply;
+        self.replied.store(now, Ordering::Relaxed);
         self.mailbox.complete(ok)
     }
 

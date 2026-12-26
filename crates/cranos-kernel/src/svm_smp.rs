@@ -24,6 +24,7 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
+use cranos_runtime::start_record::{StartRecord, Step};
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
@@ -1031,6 +1032,8 @@ pub(super) struct SmpShared<'a> {
     tsc_hz: u64,
     pub(crate) window: Option<Window>,
     pub(crate) surface: Option<Binding>,
+    /// The steps until the first picture.
+    start: StartRecord,
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
     /// The storage service that runs in this guest.
@@ -1066,6 +1069,18 @@ pub(super) struct SmpShared<'a> {
 }
 
 impl<'a> SmpShared<'a> {
+    /// The guest gave a picture to CranOS. The first one ends its start.
+    fn has_picture(&self, surface: u64) {
+        crate::boot_trace::maybe_record_first_app_pixel(surface);
+        // Nobody waits for a program that CranOS prepares.
+        if self.start.mark(Step::Picture, crate::cpu::now_nanos)
+            && !crate::live_window::is_hidden(surface)
+            && let Some(line) = self.start.line()
+        {
+            crate::kprintln!("[start] {line}");
+        }
+    }
+
     #[inline]
     fn is_stopping_or_frozen(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.snapshot_freeze.load(Ordering::Acquire)
@@ -3534,6 +3549,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_WINDOW_META_V2 => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.start.mark(Step::Window, crate::cpu::now_nanos);
                                 handle_window_meta_v2(
                                     id,
                                     &shared.mem,
@@ -3576,7 +3592,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                     regs.rcx as usize,
                                 );
                                 if res == 0 {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                 }
                                 res
                             } else {
@@ -3664,7 +3680,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if accepted {
                                 if let Some(Window::Application(id, ..)) = shared.window {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                 }
                                 let mut dev = shared.devices.lock();
                                 dev.window_w = w;
@@ -3748,7 +3764,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                             if ok_copy {
                                 if let Some(id) = shared.surface {
-                                    crate::boot_trace::maybe_record_first_app_pixel(id.surface);
+                                    shared.has_picture(id.surface);
                                     if hc != HC_WINDOW_XRGB_GVA {
                                         if crate::live_window::publish(id, w, h, present_buf) {
                                             crate::smp::wake_bsp();
@@ -3961,6 +3977,8 @@ pub(crate) struct SmpSnapshotCaptureCfg {
 }
 
 pub(crate) struct SmpRunArgs<'a> {
+    /// The begin of the work for this guest.
+    pub asked_ns: u64,
     pub reservation: SmpVcpuReservation,
     pub pages: &'static SvmProbePages,
     pub mem: Arc<GuestMemTable>,
@@ -3990,9 +4008,13 @@ fn serve_disks(
     file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     volume: &mut Option<crate::guest_volume::Volume>,
 ) -> bool {
-    let mut ended = file
-        .as_mut()
-        .is_some_and(|file| SMP_APP_BLK_CHANNELS[slot_idx].service_once(file));
+    let image = &SMP_APP_BLK_CHANNELS[slot_idx];
+    let mut ended = file.as_mut().is_some_and(|file| image.service_once(file));
+    if ended {
+        let (bytes, ns) = image.last_reply();
+        shared.start.mark(Step::Read, crate::cpu::now_nanos);
+        shared.start.read(bytes, ns);
+    }
     ended |= volume
         .as_mut()
         .is_some_and(|volume| SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(volume));
@@ -4463,6 +4485,7 @@ pub(crate) async fn run_smp_guest<'a>(
         tsc_hz,
         window: args.window,
         surface: args.surface,
+        start: StartRecord::new(args.asked_ns),
         direct_gpu: args.direct_gpu,
         gpu_service_ctrl: args.gpu_service_ctrl,
         storage_service: args.storage_service,
@@ -4617,6 +4640,8 @@ pub(crate) async fn run_smp_guest<'a>(
             release_smp_slot_for(slot);
             return Err(err);
         }
+
+        shared.start.mark(Step::Runs, crate::cpu::now_nanos);
 
         // Declared BEFORE `pool_guard` so async cancellation drops `pool_guard` first (quiescing
         // every pool AP worker) before BSP releases `vcpus`, `shared`, ext4 file, or volume lease.

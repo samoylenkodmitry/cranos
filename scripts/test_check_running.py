@@ -45,6 +45,8 @@ class Fake:
         cold = "cold" in self.faults
         copy = "app:tools/calc" if {"prepared", "comes back"} & set(self.faults) else "base:@linux"
         self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
+        self.log += (f"[start] first picture after {surface} ms: guest runs 1, first read 3, window 4, "
+                     "5 reads with 20 KiB took 2 ms, processors worked 7 ms\n")
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
 
@@ -322,6 +324,7 @@ def versions():
         code, out = run(folder, Fake(version="a1"), *ALL, "--need", "linux,windows,model")
         assert code == 0 and "PASS" in out, out
         assert all(state == "pass" for state, _ in states(folder).values()), out
+        assert "guest runs 1, first read 3" in out, out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
         code, out = run(folder, Fake(version="b2"), *ALL)
         assert code == 0 and "before: a10000000000, now: b20000000000" in out, out

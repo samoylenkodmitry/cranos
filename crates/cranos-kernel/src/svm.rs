@@ -3991,6 +3991,8 @@ unsafe fn run_guest_64_ex(
 }
 
 struct RunGuestExtras {
+    /// The begin of the work for this guest. 0: nobody waits for a picture.
+    asked_ns: u64,
     demand_premap: Option<(u64, usize)>,
     storage_service: Option<(&'static Service, Vec<cranos_runtime::storage_service::LeasedPartitionSlot>)>,
     snapshot_capture: Option<String>,
@@ -4004,6 +4006,7 @@ struct RunGuestExtras {
 impl Default for RunGuestExtras {
     fn default() -> Self {
         Self {
+            asked_ns: 0,
             demand_premap: None,
             storage_service: None,
             snapshot_capture: None,
@@ -4041,6 +4044,7 @@ async unsafe fn run_guest_sliced_ex(
     window: Option<Window>,
     extras: RunGuestExtras,
 ) -> Result<GuestRunResult, String> {
+    let asked_ns = extras.asked_ns;
     let demand_premap = extras.demand_premap;
     let storage_service = extras.storage_service;
     let snapshot_capture = extras.snapshot_capture;
@@ -4652,6 +4656,7 @@ async unsafe fn run_guest_sliced_ex(
             devices: smp_dev,
             bsp_blk_ro,
             bsp_volume,
+            asked_ns,
             snapshot_capture: smp_snapshot_capture,
             snapshot_restore: snapshot_restore.take(),
         })
@@ -5647,6 +5652,7 @@ pub async fn run_installed_with_handoff_mode(
     handoff: Option<&OpenHandoff>,
     ephemeral: bool,
 ) -> Result<(), String> {
+    let asked_ns = crate::cpu::now_nanos();
     if !crate::smp::lapic_timer_ready() {
         return Err("Linux applications need the host preemption timer".into());
     }
@@ -6049,6 +6055,7 @@ pub async fn run_installed_with_handoff_mode(
                     true,
                     Some(Window::Application(id, target.render, target.home)),
                     RunGuestExtras {
+                        asked_ns,
                         demand_premap: None,
                         storage_service: None,
                         snapshot_capture: None,
@@ -7024,6 +7031,7 @@ async fn workspace_job_with_blk(
             true,
             window,
             RunGuestExtras {
+                asked_ns: assets_start_ns,
                 demand_premap: initrd_premap,
                 storage_service: None,
                 snapshot_capture: None,
@@ -8254,6 +8262,7 @@ pub async fn run_storage_service_vm(guest: StorageGuest) -> Result<(), String> {
             true,
             None,
             RunGuestExtras {
+                asked_ns: 0,
                 demand_premap: initrd_premap,
                 storage_service: Some((service, slots)),
                 snapshot_capture: None,
@@ -8434,6 +8443,7 @@ pub async fn capture_linux_snapshot_http(
             true,
             None,
             RunGuestExtras {
+                asked_ns: 0,
                 demand_premap: initrd_premap,
                 storage_service: None,
                 snapshot_capture: Some(String::from(name)),
@@ -8544,6 +8554,7 @@ pub async fn restore_linux_snapshot_http(
             true,
             None,
             RunGuestExtras {
+                asked_ns: 0,
                 demand_premap: None,
                 storage_service: None,
                 snapshot_capture: None,

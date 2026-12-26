@@ -7,6 +7,7 @@ use cranos_runtime::boot_budget::{
     BootBudgetProfile, BootHistoryEntry, BootHistoryRing, RegressionThresholds,
     compare_boot_traces, evaluate_boot_budget, hash_kernel_tag, parse_trace_json,
 };
+use cranos_runtime::kernel_core_loop_hotpath::merge_boot_compare_verdict_json_into;
 use serde_json::Value;
 
 use crate::sync::SpinMutex;
@@ -226,14 +227,8 @@ pub fn compare_json(
     let comparison = compare_boot_traces(&baseline, &candidate, thresholds);
     let verdict = evaluate_boot_budget(&candidate, profile);
 
-    let comp_json = comparison.to_json();
+    let mut comp_json = comparison.to_json();
     let verdict_json = verdict.to_json();
-    let prefix = comp_json
-        .trim_end()
-        .strip_suffix('}')
-        .ok_or_else(|| String::from("malformed comparison JSON"))?;
-    Ok(format!(
-        "{prefix},\"candidate_verdict\":{}}}\n",
-        verdict_json.trim_end()
-    ))
+    merge_boot_compare_verdict_json_into(&mut comp_json, &verdict_json).map_err(String::from)?;
+    Ok(comp_json)
 }

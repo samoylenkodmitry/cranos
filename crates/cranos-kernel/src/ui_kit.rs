@@ -3,9 +3,11 @@
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use alloc::format;
 use core::cell::RefCell;
 
+use cranos_runtime::kernel_core_loop_hotpath::{
+    write_choice_tag_into, write_counted_label_into, write_suffixed_tag_into,
+};
 use cranos_runtime::user_message::NetFailure;
 use cranos_shell::controls::{Action, ButtonKind, Details, Note, PopUpButton, PushButton};
 use cranos_shell::menu::{Command, MenuItem};
@@ -21,7 +23,10 @@ pub type Shared = Rc<RefCell<UiShared>>;
 
 /// Number with its noun, like "1 item" or "3 items".
 pub fn counted(number: usize, one: &str, many: &str) -> String {
-    format!("{number} {}", if number == 1 { one } else { many })
+    let noun = if number == 1 { one } else { many };
+    let mut out = String::with_capacity(noun.len() + 21);
+    write_counted_label_into(&mut out, number, one, many);
+    out
 }
 
 /// Callback that hands one action to the desktop.
@@ -82,20 +87,21 @@ pub fn choice(label: impl Into<String>, on: bool, pick: impl Fn() + 'static) -> 
 
 /// Opens a menu of choices at the pointer.
 pub fn open_choices(shared: &Shared, choices: Vec<Choice>) {
-    let items = choices
-        .into_iter()
-        .enumerate()
-        .map(|(index, c)| {
-            let (pick, shared) = (c.pick, Rc::clone(shared));
+    let mut items = Vec::with_capacity(choices.len());
+    for (index, c) in choices.into_iter().enumerate() {
+        let (pick, shared) = (c.pick, Rc::clone(shared));
+        let mut tag = String::with_capacity(27);
+        write_choice_tag_into(&mut tag, index);
+        items.push(
             Command::new(c.label, move || {
                 shared.borrow_mut().desktop.close_popovers();
                 pick.run();
             })
-            .tag(format!("choice:{index}"))
+            .tag(tag)
             .checked(c.on)
-            .into()
-        })
-        .collect();
+            .into(),
+        );
+    }
     open_menu(shared, items);
 }
 
@@ -112,10 +118,14 @@ pub fn PopUp(shared: &Shared, tag: &str, name: &str, choices: Vec<Choice>) {
 pub fn NetworkHelp(shared: &Shared, tag: &str, failure: &NetFailure) {
     if failure.offline {
         let open = crate::shell_ui::open_settings(shared, SystemTab::Network);
-        PushButton(format!("{tag}:network"), "Open Network Settings".into(), ButtonKind::Normal, true, open);
+        let mut net_tag = String::with_capacity(tag.len() + 8);
+        write_suffixed_tag_into(&mut net_tag, tag, ":network");
+        PushButton(net_tag, "Open Network Settings".into(), ButtonKind::Normal, true, open);
     }
     if !failure.cause.is_empty() {
         let cause = failure.cause.clone();
-        Details(format!("{tag}:details"), move || Note(cause.clone(), palette().label_secondary));
+        let mut details_tag = String::with_capacity(tag.len() + 8);
+        write_suffixed_tag_into(&mut details_tag, tag, ":details");
+        Details(details_tag, move || Note(cause.clone(), palette().label_secondary));
     }
 }

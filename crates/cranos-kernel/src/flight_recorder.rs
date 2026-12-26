@@ -8,10 +8,13 @@ use alloc::vec::Vec;
 
 use cranos_runtime::flight_recorder::{
     BootHistoryLedger, FLIGHT_RECORDER_VERSION, FLIGHT_RING_CAPACITY, FLIGHT_STORE_BANKS,
-    FlightEventKind, FlightRecorder, FlightSelftestReport, FlightSnapshot, SafeModeDecision,
-    SafeModePolicy, run_selftest,
+    FlightEvent, FlightEventKind, FlightRecorder, FlightSelftestReport, FlightSnapshot,
+    SafeModeDecision, SafeModePolicy, run_selftest,
 };
-use serde_json::{Value, json};
+use cranos_runtime::kernel_core_loop_hotpath::{
+    FlightRecorderStatusView, write_flight_recorder_selftest_json_into,
+    write_flight_recorder_status_json_into,
+};
 
 use crate::cpu;
 use crate::sync::SpinMutex;
@@ -20,6 +23,7 @@ struct FlightRecorderKernelState {
     policy: SafeModePolicy,
     ledger: BootHistoryLedger,
     recorder: FlightRecorder,
+    recent_scratch: Vec<FlightEvent>,
     decision: SafeModeDecision,
     selftest_runs: u64,
     last_report: Option<FlightSelftestReport>,
@@ -39,6 +43,7 @@ impl FlightRecorderKernelState {
             policy,
             ledger,
             recorder,
+            recent_scratch: Vec::with_capacity(8),
             decision,
             selftest_runs: 0,
             last_report: None,
@@ -48,81 +53,27 @@ impl FlightRecorderKernelState {
 
 static FLIGHT_STATE: SpinMutex<Option<FlightRecorderKernelState>> = SpinMutex::new(None);
 
-fn report_json(r: FlightSelftestReport) -> Value {
-    json!({
-        "ring_events_recorded": r.ring_events_recorded,
-        "ring_retained": r.ring_retained,
-        "ring_dropped": r.ring_dropped,
-        "boot_loop_safe_mode_verified": r.boot_loop_safe_mode_verified,
-        "healthy_dwell_reset_verified": r.healthy_dwell_reset_verified,
-        "spaced_crashes_no_false_safe_mode": r.spaced_crashes_no_false_safe_mode,
-        "two_bank_recovery_verified": r.two_bank_recovery_verified,
-        "pii_scrubbing_verified": r.pii_scrubbing_verified,
-    })
-}
-
 pub(crate) fn status_json() -> String {
-    let (policy, summary, recent_events, safe_mode, runs, last) = {
-        let mut guard = FLIGHT_STATE.lock();
-        let st = guard.get_or_insert_with(FlightRecorderKernelState::new);
-        let snap = FlightSnapshot::capture(0, st.policy, &st.ledger, &st.recorder);
-        let summary = snap.export_sanitized_summary();
-        let recent: Vec<Value> = st
-            .recorder
-            .latest_events(8)
-            .into_iter()
-            .map(|e| {
-                json!({
-                    "seq": e.seq,
-                    "uptime_us": e.uptime_us,
-                    "cpu_id": e.cpu_id,
-                    "kind": e.kind.as_str(),
-                    "code": e.code,
-                    "arg0": e.arg0,
-                    "arg1": e.arg1,
-                })
-            })
-            .collect();
-        let safe_mode = matches!(st.decision, SafeModeDecision::EnterSafeMode { .. });
-        (
-            st.policy,
-            summary,
-            recent,
-            safe_mode,
-            st.selftest_runs,
-            st.last_report,
-        )
+    let mut out = String::with_capacity(1408);
+    let mut guard = FLIGHT_STATE.lock();
+    let st = guard.get_or_insert_with(FlightRecorderKernelState::new);
+    let snap = FlightSnapshot::capture(0, st.policy, &st.ledger, &st.recorder);
+    let summary = snap.export_sanitized_summary();
+    st.recorder.latest_events_into(8, &mut st.recent_scratch);
+    let safe_mode_active = matches!(st.decision, SafeModeDecision::EnterSafeMode { .. });
+    let view = FlightRecorderStatusView {
+        version: FLIGHT_RECORDER_VERSION,
+        ring_capacity: FLIGHT_RING_CAPACITY,
+        banks: FLIGHT_STORE_BANKS,
+        safe_mode_active,
+        policy: st.policy,
+        summary: &summary,
+        recent_events: &st.recent_scratch,
+        selftest_runs: st.selftest_runs,
+        last_report: st.last_report,
     };
-    let body = json!({
-        "ok": true,
-        "version": FLIGHT_RECORDER_VERSION,
-        "ring_capacity": FLIGHT_RING_CAPACITY,
-        "banks": FLIGHT_STORE_BANKS,
-        "safe_mode_active": safe_mode,
-        "policy": {
-            "unclean_streak_threshold": policy.unclean_streak_threshold,
-            "window_secs": policy.window_secs,
-            "stability_dwell_us": policy.stability_dwell_us,
-        },
-        "summary": {
-            "boot_id": summary.last_boot_id,
-            "unclean_streak": summary.unclean_streak,
-            "last_completed_outcome": summary.last_completed_outcome.map(|o| o.as_str()),
-            "last_completed_tag": summary.last_completed_tag,
-            "retained_event_count": summary.retained_event_count,
-            "dropped_events_before_wrap": summary.dropped_events_before_wrap,
-            "panic_event_count": summary.panic_event_count,
-            "watchdog_event_count": summary.watchdog_event_count,
-            "gpu_fault_event_count": summary.gpu_fault_event_count,
-        },
-        "recent_events": recent_events,
-        "selftest": {
-            "runs": runs,
-            "last": last.map(report_json),
-        },
-    })
-    .to_string();
-    format!("{body}\n")
+    write_flight_recorder_status_json_into(&mut out, &view);
+    out
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
@@ -142,12 +93,7 @@ pub(crate) fn selftest_json() -> Result<String, String> {
         st.last_report = Some(report);
         st.selftest_runs
     };
-    let body = json!({
-        "ok": true,
-        "version": FLIGHT_RECORDER_VERSION,
-        "selftest_runs": runs,
-        "report": report_json(report),
-    })
-    .to_string();
-    Ok(format!("{body}\n"))
+    let mut out = String::with_capacity(384);
+    write_flight_recorder_selftest_json_into(&mut out, FLIGHT_RECORDER_VERSION, runs, report);
+    Ok(out)
 }

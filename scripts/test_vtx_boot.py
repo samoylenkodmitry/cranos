@@ -1386,6 +1386,72 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_vtd_pci_lifecycle_probe (Phase 24: VT-d SLPT/IRTE PCI Passthrough
+            # Mediation + AEAD-Sealed CRNVTX24 Lifecycle + 4-Container Simultaneous Dual-OS +
+            # Fail-Closed S3 Quiesce/FLR/Cold-Resume!).
+            p24_code, raw_p24 = client.post_json("/vm/vtx_vtd_pci_lifecycle_probe", {})
+            p24_resp = json.loads(raw_p24)
+            print(
+                f"POST /vm/vtx_vtd_pci_lifecycle_probe -> HTTP {p24_code}: {json.dumps(p24_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p24_code == 200, (p24_code, p24_resp)
+                assert p24_resp["supported"] is True, p24_resp
+                assert p24_resp["ok"] is True, p24_resp
+                assert p24_resp["arena_bytes_mid"] == 0, p24_resp
+                assert p24_resp["quota_overrun_rejected"] is True, p24_resp
+                assert p24_resp["vtd_attach_ok"] is True, p24_resp
+                assert p24_resp["vtd_dma_ok"] is True, p24_resp
+                assert p24_resp["vtd_irte_msi_ok"] is True, p24_resp
+                assert p24_resp["vtd_rogue_dma_rejected"] >= 2, p24_resp
+                assert p24_resp["vtd_forged_irte_rejected"] >= 2, p24_resp
+                assert p24_resp["all_4_simultaneous"] is True, p24_resp
+                assert len(set(p24_resp["host_apics"])) == 4, p24_resp
+                assert len(set(p24_resp["vpids"])) == 4, p24_resp
+                assert len(set(p24_resp["eptps"])) == 4, p24_resp
+                assert p24_resp["linux1_ok"] is True, p24_resp
+                assert p24_resp["linux2_ok"] is True, p24_resp
+                assert p24_resp["ovmf1_ok"] is True, p24_resp
+                assert p24_resp["ovmf2_ok"] is True, p24_resp
+                assert p24_resp["ovmf1_pid"] == 4001, p24_resp
+                assert p24_resp["ovmf2_pid"] == 4002, p24_resp
+                assert p24_resp["s3_refused_with_live_dma"] is True, p24_resp
+                assert p24_resp["flr_detach_ok"] is True, p24_resp
+                assert p24_resp["post_flr_dma_rejected"] is True, p24_resp
+                assert p24_resp["crnvtx24_bytes"] > 96, p24_resp
+                assert p24_resp["crnvtx24_header_noalloc_ok"] is True, p24_resp
+                assert p24_resp["crnvtx24_tamper_rejected"] is True, p24_resp
+                assert p24_resp["crnvtx24_rollback_rejected"] is True, p24_resp
+                assert p24_resp["arena_bytes_s3_cold"] == 0, p24_resp
+                assert p24_resp["s3_resumed_containers"] == 4, p24_resp
+                assert p24_resp["post_s3_linux_ok"] is True, p24_resp
+                assert p24_resp["post_s3_ovmf_ok"] is True, p24_resp
+                assert p24_resp["vtd_active_domains_after"] == 0, p24_resp
+                assert p24_resp["vtd_active_devices_after"] == 0, p24_resp
+                assert p24_resp["arena_bytes_after"] == 0, p24_resp
+                print(
+                    f"PASS Intel VT-x Phase 24 VT-d SLPT/IRTE + AEAD CRNVTX24 + 4-Container S3 Lifecycle: "
+                    f"real_linux={p24_resp['real_linux_present']} ovmf={p24_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p24_resp['host_apics']},forks:[{p24_resp['linux1_fork_us']},{p24_resp['linux2_fork_us']},{p24_resp['ovmf1_fork_us']},{p24_resp['ovmf2_fork_us']}]us) "
+                    f"vtd=(rogue_dma:{p24_resp['vtd_rogue_dma_rejected']},forged_irte:{p24_resp['vtd_forged_irte_rejected']},flr:True) "
+                    f"crnvtx24=({p24_resp['crnvtx24_bytes']}B,seal:{p24_resp['crnvtx24_seal_us']}us,resume:{p24_resp['crnvtx24_resume_us']}us,s3_cold:0B,resumed:4) "
+                    f"arena=(mid:{p24_resp['arena_bytes_mid']},s3:{p24_resp['arena_bytes_s3_cold']},after:{p24_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p24_code == 501, (p24_code, p24_resp)
+                assert p24_resp["supported"] is False, p24_resp
+                assert p24_resp["ok"] is False, p24_resp
+                assert isinstance(p24_resp["error"], str) and p24_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p24_resp
+                print(
+                    f"PASS Intel VT-x Phase 24 VT-d/PCI/Sealed-S3 probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p24_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

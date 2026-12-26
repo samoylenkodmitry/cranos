@@ -397,6 +397,55 @@ extern "efiapi" fn read_clock(lost: *mut u8) {
     }
 }
 
+/// The processors wake each other after a rest of this time, in 100 ns. CranOS ends a rest after 100 ms, so an
+/// interrupt that wakes nobody comes late.
+const LONG_REST: u64 = 1_500_000;
+/// The ticks from the last interrupt to the first instruction after the rest of each processor.
+static WOKE: Pair = ZERO;
+
+extern "efiapi" fn rest(lost: *mut u8) {
+    unsafe {
+        take_interrupts(SECOND);
+        asm!("sti", options(nostack));
+        (*lost.cast::<AtomicBool>()).store(true, SeqCst);
+        loop {
+            wait_interrupt(SECOND);
+            WOKE[SECOND].store(clock().saturating_sub(SENT_AT.load(SeqCst)), SeqCst);
+            let begin = rdmsr(TIME_REF_COUNT);
+            while rdmsr(TIME_REF_COUNT) - begin < LONG_REST {
+                (0..10_000).for_each(|_| spin_loop());
+            }
+            SENT_AT.store(clock(), SeqCst);
+            send(FIRST, true);
+        }
+    }
+}
+
+unsafe fn change_timer(value: Option<u32>) -> u32 {
+    unsafe {
+        let old = if is_x2apic() { rdmsr(0x832) as u32 } else { read_apic(0x320) };
+        let new = value.unwrap_or(old | 1 << 16);
+        if is_x2apic() { wrmsr(0x832, u64::from(new)) } else { write_apic(0x320, new) }
+        old
+    }
+}
+
+/// Wakes the second processor and sleeps without a timer until it answers.
+pub fn rest_in_turns(n: u64) {
+    unsafe {
+        let timer = change_timer(None);
+        SENT_AT.store(clock(), SeqCst);
+        send(SECOND, n % 2 == 0);
+        wait_interrupt(FIRST);
+        WOKE[FIRST].store(clock().saturating_sub(SENT_AT.load(SeqCst)), SeqCst);
+        change_timer(Some(timer));
+    }
+    put_number("SECOND rested=", n);
+    put_number(" first=", WOKE[FIRST].load(SeqCst));
+    put_number(" second=", WOKE[SECOND].load(SeqCst));
+    put("\r\n");
+}
+
 /// Reads a block of the disk while the second processor reads the clock.
 pub fn beside(n: u64, read: impl FnOnce()) {
     let (begin, count) = (unsafe { rdmsr(TIME_REF_COUNT) }, CLOCK_READS.load(SeqCst));
@@ -409,13 +458,17 @@ pub fn beside(n: u64, read: impl FnOnce()) {
     put("\r\n");
 }
 
-/// Starts the second processor. It never comes back: it sleeps without interrupts, it works without an exit, or it
-/// reads the clock.
+/// Starts the second processor. It never comes back: it sleeps without interrupts, it works without an exit, it
+/// reads the clock, or it answers [`rest_in_turns`].
 pub unsafe fn lose(boot: &BootServices, how: &[u8; 8]) {
     let work = match &how[..4] {
         b"DEAD" => dead,
         b"SPIN" => spin,
         b"WAIT" => read_clock,
+        b"REST" => {
+            unsafe { take_interrupts(FIRST) };
+            rest
+        }
         _ => return,
     };
     static LOST: AtomicBool = AtomicBool::new(false);

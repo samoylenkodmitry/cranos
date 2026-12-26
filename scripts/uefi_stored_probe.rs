@@ -9,7 +9,8 @@
 //!
 //! With the text `TWO` after it a second processor takes part, see `uefi_second_processor.rs`. With `DEAD` or
 //! `SPIN` the second processor starts and then never answers again. With `WAIT` it reads the clock without a rest
-//! while the first processor reads a new block of the disk at each step.
+//! while the first processor reads a new block of the disk at each step. With `REST` the two processors wake each
+//! other after long rests without a timer.
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
@@ -287,6 +288,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
         let two = sector.0[1] == second_processor::WANTED;
         let waits = sector.0[1] == u64::from_le_bytes(*b"WAIT\0\0\0\0");
+        let rests = sector.0[1] == u64::from_le_bytes(*b"REST\0\0\0\0");
         second_processor::lose(boot, &sector.0[1].to_le_bytes());
         let mut both = if two { second_processor::Both::new(boot, works) } else { None };
         loop {
@@ -300,6 +302,9 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
             n += 1;
             if let Some(both) = &mut both {
                 both.step(n);
+            }
+            if rests {
+                second_processor::rest_in_turns(n);
             }
             if waits {
                 second_processor::beside(n, || {

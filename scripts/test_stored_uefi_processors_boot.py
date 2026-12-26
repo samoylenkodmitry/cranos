@@ -12,7 +12,9 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
    resets one of them and stops a guest.
 5. The disk needs four seconds for one read of the first processor. The second one goes on in this time. CranOS
    stops and stores the guest during such a read.
-6. With `--few` the computer has too few cores for two processors. The same setting gives the guest one of them.
+6. Each processor rests for more than 100 ms without a timer until the other one wakes it. The interrupt comes at
+   once, also in a container.
+7. With `--few` the computer has too few cores for two processors. The same setting gives the guest one of them.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.
@@ -37,10 +39,11 @@ from test_uefi_vm_boot import build_ext4_with_files
 LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_words=0 wrong_before=0 "
                   r"wrong_registers=0 clock_back=0(?=[\r\n])")
 IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN"),
-          "waits": (b"", b"WAIT")}
+          "waits": (b"", b"WAIT"), "rests": (b"", b"REST")}
 ANSWER_S = 4
 # The first of the blocks that the guest reads one by one.
 FAR = 400_000
+RESTED = re.compile(r"SECOND rested=(\d+) first=(\d+) second=(\d+)(?=[\r\n])")
 BESIDE = re.compile(r"SECOND beside=(\d+) read=(\d+) gap=(\d+) clocks=(\d+)(?=[\r\n])")
 
 
@@ -206,6 +209,33 @@ def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk, in_time: boo
     cranos.stop()
 
 
+def with_long_rests(cranos: Cranos, image: str, in_time: bool) -> None:
+    cranos.call("/config", {"time_zone": "UTC"})
+
+    def check(run: Run, state: dict, what: str) -> None:
+        one, two = run.seen[0], run.seen[-1]
+        ticks_ms = (two["tsc"] - one["tsc"]) / (two["ref"] - one["ref"]) * 1e4
+        found = {int(n): (int(first), int(second)) for n, first, second in RESTED.findall(run.text)}
+        assert len(found) >= 8, f"{what}: {len(found)} rests"
+        first, second = (max(times) / ticks_ms for times in zip(*found.values()))
+        print(f"{what}: {len(found)} rests of each processor, an interrupt woke the first one after at most {first:.2f} ms and "
+              f"the second one after at most {second:.2f} ms, {state['unseen_events']} events woke nobody", flush=True)
+        assert max(first, second) < (10 if in_time else 80), f"{what}: an interrupt did not wake a processor"
+        assert state["unseen_events"] == 0, f"{what}: an event did not wake the guest"
+
+    base = Run(cranos, image=image)
+    base.until(lambda seen: seen[-1]["n"] >= 9)
+    state = base.take(cranos.store())
+    assert state["shutdown_reason"] == "stored", state["store_error"]
+    check(base, state, "guest with long rests")
+    one = Run(cranos, image=image)
+    state = one.until(lambda seen: seen[-1]["n"] >= base.seen[-1]["n"] + 20, 60)
+    assert state["started_from"] == "copy", state["copy_refused"]
+    check_steps(one.seen, "container with long rests", False)
+    check(one, state, "container with long rests")
+    cranos.stop()
+
+
 def with_few_cores(cranos: Cranos, image: str, count: int) -> None:
     cranos.call("/config", {"time_zone": "UTC"})
     run = Run(cranos, image=image)
@@ -272,6 +302,8 @@ def main() -> None:
                     with_few_cores(Cranos(port), place, 1 if args.cpus < 3 else 2)
                 elif name == "waits":
                     beside_a_slow_disk(Cranos(port), place, disk, in_time)
+                elif name == "rests":
+                    with_long_rests(Cranos(port), place, in_time)
                 elif IMAGES[name][1] == b"TWO":
                     exercise(Cranos(port), place, name == "works", in_time)
                 else:

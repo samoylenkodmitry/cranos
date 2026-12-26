@@ -24,6 +24,9 @@ use cranos_runtime::gpu_audio_session_hotpath::{
     encode_turing_pipeline_state_into, write_nvgpu_3d_clear_probe_json_into,
     write_nvgpu_3d_triangle_probe_json_into, write_nvgpu_3d_wgsl_probe_json_into,
 };
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::{
+    encode_tic_2d_words, encode_tsc_words, encode_turing_tex_pools_words, words_to_le_bytes_32,
+};
 
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec::{self, ComputeState, nvm_hdr};
@@ -87,9 +90,6 @@ const NVC597_SET_ZT_SPARSE: u32 = 0x1208;
 const NVC597_SET_CT_SELECT: u32 = 0x121C;
 const NVC597_SET_ZT_SIZE_A: u32 = 0x1228;
 const NVC597_SET_SAMPLER_BINDING: u32 = 0x1234;
-const NVC597_INVALIDATE_SAMPLER_CACHE: u32 = 0x1330;
-const NVC597_INVALIDATE_TEXTURE_HEADER_CACHE: u32 = 0x1334;
-const NVC597_INVALIDATE_TEXTURE_DATA_CACHE: u32 = 0x1338;
 const NVC597_SET_DEPTH_TEST: u32 = 0x12CC;
 const NVC597_SET_DEPTH_WRITE: u32 = 0x12E8;
 const NVC597_SET_ALPHA_TEST: u32 = 0x12EC;
@@ -105,8 +105,6 @@ const NVC597_SET_PS_WARP_WATERMARKS: u32 = 0x1450;
 const NVC597_SET_ANTI_ALIAS_ENABLE: u32 = 0x1534;
 const NVC597_SET_ZT_SELECT: u32 = 0x1538;
 const NVC597_SET_RENDER_ENABLE_C: u32 = 0x1558;
-const NVC597_SET_TEX_SAMPLER_POOL_A: u32 = 0x155C;
-const NVC597_SET_TEX_HEADER_POOL_A: u32 = 0x1574;
 const NVC597_SET_RT_LAYER: u32 = 0x15CC;
 const NVC597_SET_ANTI_ALIAS: u32 = 0x15D0;
 const NVC597_SET_EDGE_FLAG: u32 = 0x15E4;
@@ -182,10 +180,6 @@ const TIC_SRC_G: u32 = 0x03;
 const TIC_SRC_B: u32 = 0x04;
 const TIC_SRC_A: u32 = 0x05;
 const TIC_SRC_ONE_FLOAT: u32 = 0x07;
-const TIC_VER_PITCH: u32 = 0x02;
-const TIC_VER_BLOCKLINEAR: u32 = 0x03;
-const TIC_TEX_2D: u32 = 0x01;
-const TIC_TEX_2D_NO_MIPMAP: u32 = 0x07;
 
 /// 32-byte Turing Texture Image Control (`TIC` v2) hardware descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,129 +188,124 @@ pub struct TicDesc {
 }
 
 impl TicDesc {
-    fn set_bits(&mut self, hi: u32, lo: u32, val: u32) {
-        let wi = (lo / 32) as usize;
-        let shift = lo % 32;
-        let width = hi - lo + 1;
-        let mask = if width >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << width) - 1
-        };
-        self.words[wi] = (self.words[wi] & !(mask << shift)) | ((val & mask) << shift);
-    }
-
-    fn init_header(fmt: u32, dtype: u32, sx: u32, sy: u32, sz: u32, sw: u32) -> Self {
-        let mut d = Self { words: [0u32; 8] };
-        d.set_bits(6, 0, fmt);
-        d.set_bits(9, 7, dtype);
-        d.set_bits(12, 10, dtype);
-        d.set_bits(15, 13, dtype);
-        d.set_bits(18, 16, dtype);
-        d.set_bits(21, 19, sx);
-        d.set_bits(24, 22, sy);
-        d.set_bits(27, 25, sz);
-        d.set_bits(30, 28, sw);
-        d
-    }
-
-    fn init_rgba8_header(bgra_swizzle: bool) -> Self {
-        let (x, z) = if bgra_swizzle {
-            (TIC_SRC_B, TIC_SRC_R)
-        } else {
-            (TIC_SRC_R, TIC_SRC_B)
-        };
-        Self::init_header(TIC_FMT_A8B8G8R8, TIC_TYPE_UNORM, x, TIC_SRC_G, z, TIC_SRC_A)
-    }
-
-    fn finalize_2d_header(mut d: Self, width: u32, height: u32, tex_type: u32) -> Self {
-        d.set_bits(112, 112, 1); // LOD_ANISO_QUALITY2
-        d.set_bits(113, 113, 1); // LOD_ANISO_QUALITY_HIGH
-        d.set_bits(114, 114, 1); // LOD_ISO_QUALITY_HIGH (Mesa nil/descriptor.rs)
-        d.set_bits(144, 128, width.saturating_sub(1) & 0x1_FFFF);
-        d.set_bits(154, 151, tex_type);
-        d.set_bits(156, 155, 1); // SECTOR_PROMOTION = PROMOTE_TO_2_V
-        d.set_bits(159, 157, 7); // BORDER_SIZE = BORDER_SAMPLER_COLOR
-        d.set_bits(175, 160, height.saturating_sub(1) & 0xFFFF);
-        d.set_bits(191, 191, 1); // NORMALIZED_COORDS
-        d.set_bits(216, 215, 2); // ANISO_FINE_SPREAD_FUNC = SPREAD_FUNC_TWO
-        d.set_bits(218, 217, 1); // ANISO_COARSE_SPREAD_FUNC = SPREAD_FUNC_ONE
-        d
-    }
-
-    fn pitch_2d_with_header(mut d: Self, gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
-        d.set_bits(63, 37, ((gpu_va as u32) >> 5) & 0x07FF_FFFF);
-        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
-        d.set_bits(87, 85, TIC_VER_PITCH);
-        d.set_bits(111, 96, (pitch_bytes >> 5) & 0xFFFF);
-        Self::finalize_2d_header(d, width, height, TIC_TEX_2D_NO_MIPMAP)
-    }
-
     /// Builds a pitch-linear 2D `RGBA8`/`BGRA8` `TIC` v2 descriptor (`gpu_va` and `pitch_bytes` 32-byte aligned).
-    pub fn pitch_2d_rgba8(
+    pub const fn pitch_2d_rgba8(
         gpu_va: u64,
         width: u32,
         height: u32,
         pitch_bytes: u32,
         bgra_swizzle: bool,
     ) -> Self {
-        Self::pitch_2d_with_header(Self::init_rgba8_header(bgra_swizzle), gpu_va, width, height, pitch_bytes)
+        let (x, z) = if bgra_swizzle {
+            (TIC_SRC_B, TIC_SRC_R)
+        } else {
+            (TIC_SRC_R, TIC_SRC_B)
+        };
+        Self {
+            words: encode_tic_2d_words(
+                TIC_FMT_A8B8G8R8,
+                TIC_TYPE_UNORM,
+                [x, TIC_SRC_G, z, TIC_SRC_A],
+                gpu_va,
+                width,
+                height,
+                pitch_bytes,
+                false,
+            ),
+        }
     }
 
     /// Builds a pitch-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn pitch_2d_r8(gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
-        let h = Self::init_header(TIC_FMT_R8, TIC_TYPE_UNORM, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
-        Self::pitch_2d_with_header(h, gpu_va, width, height, pitch_bytes)
+    pub const fn pitch_2d_r8(gpu_va: u64, width: u32, height: u32, pitch_bytes: u32) -> Self {
+        Self {
+            words: encode_tic_2d_words(
+                TIC_FMT_R8,
+                TIC_TYPE_UNORM,
+                [TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT],
+                gpu_va,
+                width,
+                height,
+                pitch_bytes,
+                false,
+            ),
+        }
     }
 
-    fn block_linear_2d_with_header(
-        mut d: Self,
+    /// Builds a block-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
+    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
+    pub const fn block_linear_2d_r8(
         gpu_va: u64,
         width: u32,
         height: u32,
         gob_height_log2: u32,
     ) -> Self {
-        d.set_bits(63, 41, ((gpu_va as u32) >> 9) & 0x007F_FFFF);
-        d.set_bits(80, 64, ((gpu_va >> 32) as u32) & 0x0001_FFFF);
-        d.set_bits(87, 85, TIC_VER_BLOCKLINEAR);
-        d.set_bits(98, 96, 0); // ONE_GOB width
-        d.set_bits(101, 99, gob_height_log2.min(5));
-        d.set_bits(104, 102, 0); // ONE_GOB depth
-        Self::finalize_2d_header(d, width, height, TIC_TEX_2D)
-    }
-
-    /// Builds a block-linear 2D single-channel `R8Unorm` `TIC` v2 descriptor swizzled to `(R, 0, 0, 1)`.
-    #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn block_linear_2d_r8(gpu_va: u64, width: u32, height: u32, gob_height_log2: u32) -> Self {
-        let h = Self::init_header(TIC_FMT_R8, TIC_TYPE_UNORM, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
-        Self::block_linear_2d_with_header(h, gpu_va, width, height, gob_height_log2)
+        Self {
+            words: encode_tic_2d_words(
+                TIC_FMT_R8,
+                TIC_TYPE_UNORM,
+                [TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT],
+                gpu_va,
+                width,
+                height,
+                gob_height_log2,
+                true,
+            ),
+        }
     }
 
     /// Builds a block-linear 2D `RGBA8`/`BGRA8` `TIC` v2 descriptor (`gpu_va` 512-byte aligned).
-    pub fn block_linear_2d_rgba8(
+    pub const fn block_linear_2d_rgba8(
         gpu_va: u64,
         width: u32,
         height: u32,
         gob_height_log2: u32,
         bgra_swizzle: bool,
     ) -> Self {
-        Self::block_linear_2d_with_header(Self::init_rgba8_header(bgra_swizzle), gpu_va, width, height, gob_height_log2)
+        let (x, z) = if bgra_swizzle {
+            (TIC_SRC_B, TIC_SRC_R)
+        } else {
+            (TIC_SRC_R, TIC_SRC_B)
+        };
+        Self {
+            words: encode_tic_2d_words(
+                TIC_FMT_A8B8G8R8,
+                TIC_TYPE_UNORM,
+                [x, TIC_SRC_G, z, TIC_SRC_A],
+                gpu_va,
+                width,
+                height,
+                gob_height_log2,
+                true,
+            ),
+        }
     }
 
     /// Builds a block-linear 2D `R32Float` `TIC` v2 descriptor for sampling `Depth32Float` targets.
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn block_linear_2d_r32f(gpu_va: u64, width: u32, height: u32, gob_height_log2: u32) -> Self {
-        let h = Self::init_header(TIC_FMT_R32, TIC_TYPE_FLOAT, TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT);
-        Self::block_linear_2d_with_header(h, gpu_va, width, height, gob_height_log2)
+    pub const fn block_linear_2d_r32f(
+        gpu_va: u64,
+        width: u32,
+        height: u32,
+        gob_height_log2: u32,
+    ) -> Self {
+        Self {
+            words: encode_tic_2d_words(
+                TIC_FMT_R32,
+                TIC_TYPE_FLOAT,
+                [TIC_SRC_R, TIC_SRC_ZERO, TIC_SRC_ZERO, TIC_SRC_ONE_FLOAT],
+                gpu_va,
+                width,
+                height,
+                gob_height_log2,
+                true,
+            ),
+        }
     }
 
-    pub fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (i, w) in self.words.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        out
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        words_to_le_bytes_32(&self.words)
     }
 }
 
@@ -341,37 +330,35 @@ pub struct TscDesc {
 }
 
 impl TscDesc {
-    pub fn new(
+    pub const fn new(
         addr_u: SamplerAddress,
         addr_v: SamplerAddress,
         mag: SamplerFilter,
         min: SamplerFilter,
         mip_linear: bool,
     ) -> Self {
-        let mut words = [0u32; 8];
-        let au = addr_u as u32;
-        let av = addr_v as u32;
-        let ap = SamplerAddress::ClampToEdge as u32;
-        // Match Mesa NVK nvk_sampler.c: S_R_G_B_CONVERSION (gated by TIC), FONT_FILTER 2x2, AUTO_SPAN_SEAM.
-        words[0] = au | (av << 3) | (ap << 6) | (1 << 13) | (1 << 14) | (1 << 17);
-        let mip = if mip_linear { 3u32 } else { 2u32 }; // MIP_LINEAR vs MIP_POINT
-        words[1] = (mag as u32) | ((min as u32) << 4) | (mip << 6) | (2 << 8);
-        Self { words }
+        Self {
+            words: encode_tsc_words(
+                addr_u as u32,
+                addr_v as u32,
+                SamplerAddress::ClampToEdge as u32,
+                mag as u32,
+                min as u32,
+                mip_linear,
+            ),
+        }
     }
 
     /// Enables hardware shadow depth comparison (`cl9097tex.h` `ZC_NEVER = 0 .. ZC_ALWAYS = 7`).
     #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-    pub fn with_depth_compare(mut self, func: u32) -> Self {
+    pub const fn with_depth_compare(mut self, func: u32) -> Self {
         self.words[0] |= (1 << 9) | ((func & 0x7) << 10);
         self
     }
 
-    pub fn to_bytes(self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (i, w) in self.words.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-        }
-        out
+    #[inline]
+    pub const fn to_bytes(self) -> [u8; 32] {
+        words_to_le_bytes_32(&self.words)
     }
 }
 
@@ -550,24 +537,8 @@ pub fn emit_bind_tex_pools(
     tsc_max_index: u32,
 ) {
     // Match Mesa NVK nvk_queue.c: program header/sampler pools on both 0xC5C0 and 0xC597 subchannels.
-    for subc in [SUBC_COMPUTE, SUBC_3D] {
-        pb.extend_from_slice(&[
-            nvm_hdr(subc, NVC597_SET_TEX_HEADER_POOL_A, 3),
-            (tic_va >> 32) as u32,
-            tic_va as u32,
-            tic_max_index & 0x3F_FFFF,
-            nvm_hdr(subc, NVC597_SET_TEX_SAMPLER_POOL_A, 3),
-            (tsc_va >> 32) as u32,
-            tsc_va as u32,
-            tsc_max_index & 0xF_FFFF,
-            nvm_hdr(subc, NVC597_INVALIDATE_TEXTURE_DATA_CACHE, 1),
-            0,
-            nvm_hdr(subc, NVC597_INVALIDATE_TEXTURE_HEADER_CACHE, 1),
-            0,
-            nvm_hdr(subc, NVC597_INVALIDATE_SAMPLER_CACHE, 1),
-            0,
-        ]);
-    }
+    let words = encode_turing_tex_pools_words(tic_va, tic_max_index, tsc_va, tsc_max_index);
+    pb.extend_from_slice(&words);
 }
 
 /// Emits `NVC597` pushbuffer methods binding a pitch-linear `RGBA8` color target 0.
@@ -1180,34 +1151,38 @@ pub fn run_clear_and_tex_probe() -> Result<String, String> {
     tsc_pool[0..32].copy_from_slice(&tsc_nearest.to_bytes());
     tsc_pool[32..64].copy_from_slice(&tsc_linear.to_bytes());
 
-    let zeros = vec![0u8; RT_BYTES];
-    let mut readback = vec![0u8; RT_BYTES];
+    let mut rt_buf = vec![0u8; RT_BYTES];
     let rgba = [0x40 as f32 / 255.0, 0x80 as f32 / 255.0, 1.0, 1.0];
     let want: [u8; 4] = [0x40, 0x80, 0xFF, 0xFF];
 
     let sem = nvgpu_exec::with_compute(|st| {
         st.upload_bytes_to_vram(tic_va, &tic_pool)?;
         st.upload_bytes_to_vram(tsc_va, &tsc_pool)?;
-        st.upload_bytes_to_vram(rt_va, &zeros)?;
-        let mut setup = Vec::with_capacity(40);
-        emit_bind_tex_pools(&mut setup, tic_va, 1, tsc_va, 1);
-        GraphicsPipelineState {
-            width: W,
-            height: H,
-            alpha_blend: false,
-            depth_test: false,
-            depth_write: false,
-            msaa_mode: 0,
-        }
-        .emit_pushbuffer(&mut setup);
-        let seq = clear_color_target_pitch(st, rt_va, W, H, PITCH, rgba, Some(&setup))?;
-        st.download_bytes_from_vram(rt_va, &mut readback)?;
+        st.upload_bytes_to_vram(rt_va, &rt_buf)?;
+        let mut setup = [0u32; 64];
+        let pool_words = encode_turing_tex_pools_words(tic_va, 1, tsc_va, 1);
+        setup[..pool_words.len()].copy_from_slice(&pool_words);
+        let pipe_len = encode_turing_pipeline_state_into(
+            TuringPipelineDesc {
+                width: W,
+                height: H,
+                alpha_blend: false,
+                depth_test: false,
+                depth_write: false,
+                msaa_mode: 0,
+            },
+            &mut setup[pool_words.len()..],
+        )
+        .expect("tex pool + pipeline state fits in 64 words");
+        let setup_len = pool_words.len() + pipe_len;
+        let seq = clear_color_target_pitch(st, rt_va, W, H, PITCH, rgba, Some(&setup[..setup_len]))?;
+        st.download_bytes_from_vram(rt_va, &mut rt_buf)?;
         Ok(seq)
     })?;
 
     let mut mismatches = 0usize;
-    let first = [readback[0], readback[1], readback[2], readback[3]];
-    for px in readback.as_chunks::<4>().0 {
+    let first = [rt_buf[0], rt_buf[1], rt_buf[2], rt_buf[3]];
+    for px in rt_buf.as_chunks::<4>().0 {
         if *px != want {
             mismatches += 1;
         }
@@ -1311,7 +1286,7 @@ pub fn run_triangle_probe() -> Result<String, String> {
         st.upload_bytes_to_vram(ubo_va, &ubo_bytes)?;
 
         // Pass 1: `TRI_VS` (`gl_VertexIndex`) + `TRI_FS` (reuse one pushbuffer across staged syncs).
-        let mut pb = Vec::with_capacity(256);
+        let mut pb = Vec::with_capacity(288);
         emit_init_3d_context(&mut pb);
         GraphicsPipelineState {
             width: W,
@@ -1478,12 +1453,12 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
 
     let orange: [u8; 4] = [240, 140, 60, 255];
     let cyan: [u8; 4] = [40, 200, 220, 255];
-    let mut src_px = vec![0u8; RT_BYTES];
+    let mut px_buf = vec![0u8; RT_BYTES];
     for y in 0..H {
         for x in 0..W {
             let off = ((y * W + x) * 4) as usize;
             let c = if x < W / 2 { orange } else { cyan };
-            src_px[off..off + 4].copy_from_slice(&c);
+            px_buf[off..off + 4].copy_from_slice(&c);
         }
     }
 
@@ -1522,7 +1497,6 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
         ib_bytes[i * 2..i * 2 + 2].copy_from_slice(&idx.to_le_bytes());
     }
 
-    let mut dst_px = vec![0u8; RT_BYTES];
     let sem = nvgpu_exec::with_compute(|st| {
         st.ensure_turing_3d()?;
         upload_shader_stage(
@@ -1541,9 +1515,9 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
         st.upload_bytes_to_vram(tsc_va, &tsc_pool)?;
         st.upload_bytes_to_vram(ubo_va, &ubo_bytes)?;
         st.upload_bytes_to_vram(ib_va, &ib_bytes)?;
-        st.upload_bytes_to_vram(src_va, &src_px)?;
+        st.upload_bytes_to_vram(src_va, &px_buf)?;
 
-        let mut pb = Vec::with_capacity(192);
+        let mut pb = Vec::with_capacity(384);
         emit_init_3d_context(&mut pb);
         emit_bind_tex_pools(&mut pb, tic_va, 1, tsc_va, 1);
         GraphicsPipelineState {
@@ -1578,21 +1552,21 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
         emit_draw_indexed(&mut pb, BEGIN_OP_TRIANGLES, 0, 6);
         emit_flush_wfi(&mut pb);
         let seq = st.submit_gr_sync(&pb, 2000, "turing_3d_cranpose_wgsl")?;
-        st.download_bytes_from_vram(dst_va, &mut dst_px)?;
+        st.download_bytes_from_vram(dst_va, &mut px_buf)?;
         Ok(seq)
     })?;
 
-    let c_tl = px_at(&dst_px, W, 0, 0);
-    let c_br = px_at(&dst_px, W, 63, 63);
-    let left = px_at(&dst_px, W, 20, 32);
-    let right = px_at(&dst_px, W, 44, 32);
-    let masked_px = dst_px
+    let c_tl = px_at(&px_buf, W, 0, 0);
+    let c_br = px_at(&px_buf, W, 63, 63);
+    let left = px_at(&px_buf, W, 20, 32);
+    let right = px_at(&px_buf, W, 44, 32);
+    let masked_px = px_buf
         .as_chunks::<4>()
         .0
         .iter()
         .filter(|p| **p == [0, 0, 0, 0])
         .count();
-    let opaque_px = dst_px
+    let opaque_px = px_buf
         .as_chunks::<4>()
         .0
         .iter()

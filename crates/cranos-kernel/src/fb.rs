@@ -31,6 +31,7 @@ use cranos_runtime::fb_kvm_stream_hotpath::{
     ShadowFrameView, encode_rect_rfb_into, encode_shadow_bmp_into, tile_hash_shadow,
 };
 use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::encode_topdown_bmp_into;
 
 use crate::sync::SpinMutex;
 
@@ -62,6 +63,8 @@ static UI_CPU_BLITS: AtomicU64 = AtomicU64::new(0);
 static UI_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
 static BAR1_WRITES_ALLOWED: AtomicBool = AtomicBool::new(true);
 static BAR1_VRAM_SHIFT_BYTES: AtomicU64 = AtomicU64::new(0);
+static SERVICE_BAR1_GEN: AtomicU64 = AtomicU64::new(0);
+static SERVICE_OWNS_DISPLAY: AtomicBool = AtomicBool::new(false);
 
 /// Monotonic sequence incremented ONLY when completed desktop pixels change (never on cursor moves).
 static DESKTOP_CONTENT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -232,6 +235,8 @@ fn sync_bar1_atomics(lifecycle: &Bar1ConsoleLifecycle) {
         BAR1_WRITES_ALLOWED.store(false, Ordering::Release);
         BAR1_VRAM_SHIFT_BYTES.store(0, Ordering::Release);
     }
+    SERVICE_BAR1_GEN.store(lifecycle.active_generation().unwrap_or(0), Ordering::Release);
+    SERVICE_OWNS_DISPLAY.store(lifecycle.service_owns_physical_display(), Ordering::Release);
 }
 
 pub(crate) struct Bar1ConsoleDiag {
@@ -622,14 +627,17 @@ pub(crate) fn on_service_bar1_changed(raw_bar1: Option<(Range<u64>, u64)>) {
     }
 }
 
+#[inline]
 pub(crate) fn active_service_bar1_generation() -> Option<u64> {
-    let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-    st.lifecycle.active_generation()
+    match SERVICE_BAR1_GEN.load(Ordering::Acquire) {
+        0 => None,
+        g => Some(g),
+    }
 }
 
+#[inline]
 pub(crate) fn service_owns_physical_display() -> bool {
-    let st = BAR1_CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
-    st.lifecycle.service_owns_physical_display()
+    SERVICE_OWNS_DISPLAY.load(Ordering::Acquire)
 }
 
 pub(crate) fn suspend_bar1_for_teardown() {
@@ -867,8 +875,10 @@ pub(crate) fn for_each_cursor_pixel(mut f: impl FnMut(u32, u32, u32)) {
     }
 }
 
-/// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
-pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
+/// Copies the live desktop RAM shadow buffer into `out`, returning display metadata.
+pub(crate) fn snapshot_shadow_bytes_into(
+    out: &mut Vec<u8>,
+) -> Option<(u32, u32, usize, DesktopPixelFormat)> {
     if !crate::gpu_compositor::sync_front_to_shadow_if_needed() {
         return None;
     }
@@ -887,14 +897,24 @@ pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFo
     let total_bytes = px_count.saturating_mul(4);
     // SAFETY: `fb.shadow` is a live `Vec<u32>` on x86_64 little-endian holding packed XRGB8888 pixels.
     let bytes = unsafe { core::slice::from_raw_parts(fb.shadow.as_ptr() as *const u8, total_bytes) };
-    let mut out = Vec::with_capacity(total_bytes);
+    out.clear();
+    if out.capacity() < total_bytes {
+        out.reserve(total_bytes - out.capacity());
+    }
     out.extend_from_slice(bytes);
     let fmt = if fb.format == PixelFormat::Bgrx8 {
         DesktopPixelFormat::Bgrx8
     } else {
         DesktopPixelFormat::Rgbx8
     };
-    Some((fb.width, fb.height, stride_bytes, fmt, out))
+    Some((fb.width, fb.height, stride_bytes, fmt))
+}
+
+/// Copies the live desktop RAM shadow buffer into a packed byte buffer for PNG capture.
+pub(crate) fn snapshot_shadow_bytes() -> Option<(u32, u32, usize, DesktopPixelFormat, Vec<u8>)> {
+    let mut out = Vec::new();
+    let (w, h, stride_bytes, fmt) = snapshot_shadow_bytes_into(&mut out)?;
+    Some((w, h, stride_bytes, fmt, out))
 }
 
 pub(crate) fn write_shadow_pixels_strided(
@@ -2519,45 +2539,8 @@ pub fn screen_frame_seq() -> u64 {
 /// Encodes a tightly packed `width x height` 32-bit `BGRA8` or `RGBA8` buffer into a
 /// top-down 24-bit BGR BMP image.
 pub fn encode_topdown_bmp(width: u32, height: u32, pixels: &[u8], is_bgra: bool) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    let row_stride = (w * 3 + 3) & !3;
-    let img_bytes = row_stride * h;
-    let file_size = 54 + img_bytes;
-    let mut bmp = alloc::vec![0u8; file_size];
-    bmp[0..2].copy_from_slice(b"BM");
-    bmp[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
-    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
-    bmp[18..22].copy_from_slice(&(width as i32).to_le_bytes());
-    bmp[22..26].copy_from_slice(&(-(height as i32)).to_le_bytes());
-    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
-    bmp[34..38].copy_from_slice(&(img_bytes as u32).to_le_bytes());
-    let src_row = w * 4;
-    for y in 0..h {
-        let s = y * src_row;
-        if s >= pixels.len() {
-            break;
-        }
-        let avail_px = ((pixels.len() - s) / 4).min(w);
-        let d = 54 + y * row_stride;
-        let (src_px, _) = pixels[s..s + avail_px * 4].as_chunks::<4>();
-        let (dst_px, _) = bmp[d..d + avail_px * 3].as_chunks_mut::<3>();
-        if is_bgra {
-            for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
-                dp[0] = sp[0];
-                dp[1] = sp[1];
-                dp[2] = sp[2];
-            }
-        } else {
-            for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
-                dp[0] = sp[2];
-                dp[1] = sp[1];
-                dp[2] = sp[0];
-            }
-        }
-    }
+    let mut bmp = Vec::new();
+    let _ = encode_topdown_bmp_into(width, height, pixels, is_bgra, &mut bmp);
     bmp
 }
 

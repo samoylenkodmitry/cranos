@@ -25,7 +25,7 @@ use crate::fb;
 use crate::kprintln;
 use crate::nvgpu_exec;
 use crate::nvgpu_ui;
-use crate::sync::SpinMutex;
+use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::backdrop_effect::{
     BackdropClientId, BackdropEffectSpec, BackdropGrant, BackdropGrantTable, BackdropRejectReason,
@@ -36,6 +36,7 @@ use cranos_runtime::compositor::{
     SWAPCHAIN_SLOTS, WindowMapSpec, WindowProvider,
 };
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
+use cranos_runtime::kernel_comp_fb_nvgpu_vr_hotpath::p99_u64;
 use cranos_runtime::vram_layout::TextureFootprint;
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
     GpuCompositorStatusSnapshot, write_gpu_compositor_status_json_into,
@@ -234,14 +235,7 @@ impl FrameTimingRing {
     }
 
     fn p99_us(&self) -> u64 {
-        if self.count == 0 {
-            return 0;
-        }
-        let mut vals = [0u64; 128];
-        vals[..self.count].copy_from_slice(&self.samples[..self.count]);
-        vals[..self.count].sort_unstable();
-        let idx = ((self.count * 99) / 100).min(self.count - 1);
-        vals[idx]
+        p99_u64(&self.samples[..self.count])
     }
 }
 
@@ -477,6 +471,54 @@ static CAPTURE_READS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_IN_FLIGHT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static INJECT_ALLOC_FAIL: AtomicBool = AtomicBool::new(false);
+static GPU_ACTIVE_HINT: AtomicBool = AtomicBool::new(false);
+static PENDING_RETRY_HINT: AtomicBool = AtomicBool::new(false);
+static PREFERS_GPU_HINT: AtomicBool = AtomicBool::new(true);
+static CPU_FULL_REDRAW_HINT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn sync_state_hints(st: &GpuCompositorState) {
+    GPU_ACTIVE_HINT.store(
+        st.active_backend == CompositorBackendKind::GpuTexturedQuad,
+        Ordering::Release,
+    );
+    PENDING_RETRY_HINT.store(st.has_pending_retry, Ordering::Release);
+    PREFERS_GPU_HINT.store(
+        st.preferred_backend == CompositorBackendKind::GpuTexturedQuad,
+        Ordering::Release,
+    );
+    CPU_FULL_REDRAW_HINT.store(st.cpu_needs_full_redraw, Ordering::Release);
+}
+
+struct StateGuard<'a>(SpinMutexGuard<'a, GpuCompositorState>);
+
+impl core::ops::Deref for StateGuard<'_> {
+    type Target = GpuCompositorState;
+
+    #[inline]
+    fn deref(&self) -> &GpuCompositorState {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for StateGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut GpuCompositorState {
+        &mut self.0
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        sync_state_hints(&self.0);
+    }
+}
+
+#[inline]
+fn lock_state() -> StateGuard<'static> {
+    StateGuard(STATE.lock())
+}
 
 /// Tears down GPU compositor VRAM allocations cleanly on GPU detach/unload, waiting briefly
 /// for any in-flight capture DMA readback to finish before GSP/VRAM teardown.
@@ -486,7 +528,7 @@ pub fn on_gpu_detach() {
         core::hint::spin_loop();
     }
     {
-        let mut st = STATE.lock();
+        let mut st = lock_state();
         st.force_detach_all();
         st.logged_gpu_active = false;
     }
@@ -494,30 +536,37 @@ pub fn on_gpu_detach() {
 }
 
 /// Returns `true` when the GPU compositor is actively presenting the daily desktop.
+#[inline]
 pub fn is_gpu_active() -> bool {
-    STATE.lock().active_backend == CompositorBackendKind::GpuTexturedQuad
+    GPU_ACTIVE_HINT.load(Ordering::Acquire)
 }
 
 /// Returns `true` if a previous GPU frame deferred (`skipped_busy`) or was blocked by capture
 /// back-pressure and needs an immediate retry.
+#[inline]
 pub fn has_pending_retry() -> bool {
-    STATE.lock().has_pending_retry
+    PENDING_RETRY_HINT.load(Ordering::Acquire)
 }
 
 /// Returns `true` if the user/policy currently prefers the GPU textured-quad backend.
+#[inline]
 pub fn prefers_gpu() -> bool {
-    STATE.lock().preferred_backend == CompositorBackendKind::GpuTexturedQuad
+    PREFERS_GPU_HINT.load(Ordering::Acquire)
 }
 
 /// Returns `true` if a pending CPU takeover full-screen redraw has not yet run.
+#[inline]
 pub fn needs_cpu_full_redraw() -> bool {
-    STATE.lock().cpu_needs_full_redraw
+    CPU_FULL_REDRAW_HINT.load(Ordering::Acquire)
 }
 
 /// Returns `true` once when the CPU reference path takes over after GPU frames (so the CPU
 /// path paints a full-screen frame into `fb.shadow` instead of leaving stale corners).
 pub fn take_cpu_full_redraw_needed() -> bool {
-    let mut st = STATE.lock();
+    if !CPU_FULL_REDRAW_HINT.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut st = lock_state();
     let needed = st.cpu_needs_full_redraw;
     st.cpu_needs_full_redraw = false;
     needed
@@ -526,7 +575,7 @@ pub fn take_cpu_full_redraw_needed() -> bool {
 /// Records CPU reference compositor frame duration (microseconds) for paired telemetry,
 /// marking `needs_full_gop_sync` so returning to GPU performs a clean full-screen present.
 pub fn record_cpu_frame_us(us: u64) {
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     st.active_backend = CompositorBackendKind::CpuReference;
     st.needs_full_gop_sync = true;
     st.cpu_needs_full_redraw = false;
@@ -589,7 +638,7 @@ pub fn record_wgpu_zero_damage_skip() {
 
 /// Selects the preferred compositor backend (`cpu_reference` or `gpu_textured_quad`).
 pub fn set_preferred_backend(kind: CompositorBackendKind) {
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     st.preferred_backend = kind;
     if kind == CompositorBackendKind::CpuReference {
         if st.active_backend == CompositorBackendKind::GpuTexturedQuad {
@@ -738,7 +787,7 @@ pub fn compose_and_present(
         return GpuComposeOutcome::UseCpuFallback;
     }
     let t0 = cpu::now_nanos();
-    let mut guard = STATE.lock();
+    let mut guard = lock_state();
     let st = &mut *guard;
     if st.preferred_backend == CompositorBackendKind::CpuReference {
         return GpuComposeOutcome::UseCpuFallback;
@@ -1356,7 +1405,7 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
     // Acquire opaque CaptureLease under short lock, then run PCIe readback OUTSIDE the lock
     // while `lease` pins `slot` immutable!
     let acquired = {
-        let mut guard = STATE.lock();
+        let mut guard = lock_state();
         let st = &mut *guard;
         if st.active_backend != CompositorBackendKind::GpuTexturedQuad {
             None
@@ -1403,7 +1452,7 @@ pub fn sync_front_to_shadow_if_needed() -> bool {
 
     let lease_seq = lease.visible_seq();
     let up_to_date = {
-        let mut guard = STATE.lock();
+        let mut guard = lock_state();
         let st = &mut *guard;
         let mut published = false;
         // Validate scene generation & sequence BEFORE publishing into `fb.shadow` so a stale

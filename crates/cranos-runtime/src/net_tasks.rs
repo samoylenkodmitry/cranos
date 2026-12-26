@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Cooperative non-blocking task primitives and DNS reply parsing for bare-metal network I/O.
 //!
 //! Used by the kernel desktop loop to run DNS, TCP, TLS 1.3, Web Reader, and App Installer
@@ -5,6 +6,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -155,6 +157,9 @@ impl<K, T, const CAP: usize> BoundedTaskQueue<K, T, CAP> {
         if self.tasks.len() >= CAP {
             return Err(());
         }
+        if self.tasks.capacity() == 0 {
+            self.tasks.reserve(CAP.min(16));
+        }
         self.tasks.push((key, Box::pin(fut)));
         Ok(())
     }
@@ -164,21 +169,33 @@ impl<K, T, const CAP: usize> BoundedTaskQueue<K, T, CAP> {
         self.tasks.retain(|(k, _)| keep(k));
     }
 
-    /// Polls every queued task once and returns all completions in order.
-    pub fn poll_all(&mut self) -> Vec<(K, T)> {
-        let mut done = Vec::new();
+    /// Polls every queued task once with zero allocations, passing each `(key, output)` in
+    /// order to `on_done` as soon as it becomes ready.
+    pub fn poll_each(&mut self, mut on_done: impl FnMut(K, T)) {
         let mut i = 0usize;
         while i < self.tasks.len() {
             match poll_once(&mut self.tasks[i].1) {
                 Poll::Ready(out) => {
                     let (k, _) = self.tasks.remove(i);
-                    done.push((k, out));
+                    on_done(k, out);
                 }
                 Poll::Pending => {
                     i += 1;
                 }
             }
         }
+    }
+
+    /// Polls every queued task once, clearing and appending all completions in order into `done`.
+    pub fn poll_all_into(&mut self, done: &mut Vec<(K, T)>) {
+        done.clear();
+        self.poll_each(|k, out| done.push((k, out)));
+    }
+
+    /// Polls every queued task once and returns all completions in order.
+    pub fn poll_all(&mut self) -> Vec<(K, T)> {
+        let mut done = Vec::new();
+        self.poll_all_into(&mut done);
         done
     }
 }
@@ -267,6 +284,8 @@ pub struct DesktopSearchState<H, S> {
     pub error: Option<alloc::string::String>,
     pub results: Vec<H>,
     pub selected: Option<(alloc::string::String, S)>,
+    selected_spare: alloc::string::String,
+    error_spare: alloc::string::String,
 }
 
 impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
@@ -280,6 +299,17 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
             error: None,
             results: Vec::new(),
             selected: None,
+            selected_spare: alloc::string::String::new(),
+            error_spare: alloc::string::String::new(),
+        }
+    }
+
+    /// Returns a borrowed slice of the currently visible desktop results (`featured` before any search).
+    pub fn visible_results_ref<'a>(&'a self, featured: &'a [H]) -> &'a [H] {
+        if self.results.is_empty() && self.query.is_empty() {
+            featured
+        } else {
+            &self.results
         }
     }
 
@@ -292,6 +322,63 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
         }
     }
 
+    fn park_selected(&mut self) {
+        if let Some((mut buf, _)) = self.selected.take() {
+            buf.clear();
+            self.selected_spare = buf;
+        }
+    }
+
+    fn park_error(&mut self) {
+        if let Some(mut buf) = self.error.take() {
+            buf.clear();
+            self.error_spare = buf;
+        }
+    }
+
+    fn begin_core(
+        &mut self,
+        raw_query: &str,
+        featured: impl FnOnce() -> Vec<H>,
+    ) -> Result<Option<u64>, &'static str> {
+        let query = raw_query.trim();
+        if query.is_empty() {
+            self.search_gen = self.search_gen.wrapping_add(1).max(1);
+            self.searching = false;
+            self.query.clear();
+            self.results = featured();
+            self.park_selected();
+            self.status.clear();
+            self.status.push_str("Showing featured Arch & AUR packages");
+            self.park_error();
+            return Ok(None);
+        }
+        if query.len() > 64 {
+            return Err("Search query too long");
+        }
+        self.search_gen = self.search_gen.wrapping_add(1).max(1);
+        let search_gen = self.search_gen;
+        self.searching = true;
+        self.query.clear();
+        self.query.push_str(query);
+        self.results.clear();
+        self.park_selected();
+        self.park_error();
+        self.status.clear();
+        let _ = write!(&mut self.status, "Searching Arch & AUR for '{query}'...");
+        Ok(Some(search_gen))
+    }
+
+    /// Starts a desktop search or clears back to `featured` packages when `raw_query` is empty,
+    /// reusing existing buffers and returning only the new search generation.
+    pub fn begin_query(
+        &mut self,
+        raw_query: &str,
+        featured: impl FnOnce() -> Vec<H>,
+    ) -> Result<Option<u64>, &'static str> {
+        self.begin_core(raw_query, featured)
+    }
+
     /// Starts a desktop search or clears back to `featured` packages when `raw_query` is empty.
     ///
     /// Clears any previous results and selection on a new non-empty query so the UI never displays
@@ -301,29 +388,10 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
         raw_query: &str,
         featured: impl FnOnce() -> Vec<H>,
     ) -> Result<Option<(u64, alloc::string::String)>, &'static str> {
-        let query = raw_query.trim();
-        if query.is_empty() {
-            self.search_gen = self.search_gen.wrapping_add(1).max(1);
-            self.searching = false;
-            self.query.clear();
-            self.results = featured();
-            self.selected = None;
-            self.status = alloc::string::String::from("Showing featured Arch & AUR packages");
-            self.error = None;
+        let Some(search_gen) = self.begin_core(raw_query, featured)? else {
             return Ok(None);
-        }
-        if query.len() > 64 {
-            return Err("Search query too long");
-        }
-        self.search_gen = self.search_gen.wrapping_add(1).max(1);
-        let search_gen = self.search_gen;
-        self.searching = true;
-        self.query = alloc::string::String::from(query);
-        self.results.clear();
-        self.selected = None;
-        self.error = None;
-        self.status = alloc::format!("Searching Arch & AUR for '{query}'...");
-        Ok(Some((search_gen, alloc::string::String::from(query))))
+        };
+        Ok(Some((search_gen, self.query.clone())))
     }
 
     /// Updates the desktop's explicitly selected package when idle and `(name, source)` matches a
@@ -346,9 +414,117 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
         if !found {
             return false;
         }
-        self.selected = Some((alloc::string::String::from(name), source));
-        self.error = None;
+        self.set_selected(name, source);
+        self.park_error();
         true
+    }
+
+    /// Same as [`Self::select`], borrowing `featured` without allocating a temporary vector.
+    pub fn select_ref(
+        &mut self,
+        name: &str,
+        source: S,
+        featured: &[H],
+        matches_hit: impl Fn(&H, &str, S) -> bool,
+    ) -> bool {
+        if self.searching {
+            return false;
+        }
+        let list = self.visible_results_ref(featured);
+        if !list.iter().any(|h| matches_hit(h, name, source)) {
+            return false;
+        }
+        self.set_selected(name, source);
+        self.park_error();
+        true
+    }
+
+    fn set_selected(&mut self, name: &str, source: S) {
+        if let Some((buf, slot_source)) = &mut self.selected {
+            buf.clear();
+            buf.push_str(name);
+            *slot_source = source;
+        } else {
+            let mut buf = core::mem::take(&mut self.selected_spare);
+            buf.clear();
+            buf.push_str(name);
+            self.selected = Some((buf, source));
+        }
+    }
+
+    /// Applies completed desktop search results in place when `search_gen` matches, moving `hits`
+    /// into `self.results` without cloning hits or status buffers.
+    pub fn finish_in_place(
+        &mut self,
+        search_gen: u64,
+        query: &str,
+        hits: Vec<H>,
+        errors: &[alloc::string::String],
+        hit_key: impl Fn(&H, &mut alloc::string::String) -> S,
+    ) -> Option<Result<&[H], &str>> {
+        if self.search_gen != search_gen {
+            return None;
+        }
+        self.searching = false;
+        self.query.clear();
+        self.query.push_str(query);
+        self.results = hits;
+        if let Some(first) = self.results.first() {
+            let mut key_buf = match self.selected.take() {
+                Some((mut s, _)) => {
+                    s.clear();
+                    s
+                }
+                None => {
+                    let mut s = core::mem::take(&mut self.selected_spare);
+                    s.clear();
+                    s
+                }
+            };
+            let source = hit_key(first, &mut key_buf);
+            self.selected = Some((key_buf, source));
+        } else {
+            self.park_selected();
+        }
+
+        Self::join_errors_into(&mut self.error, &mut self.error_spare, errors);
+
+        if self.results.is_empty() && !errors.is_empty() {
+            self.status.clear();
+            self.status.push_str("Search failed");
+            return Some(Err(self.error.as_deref().unwrap_or("")));
+        }
+        self.status.clear();
+        let _ = write!(
+            &mut self.status,
+            "Found {} Arch/AUR package(s) for '{}'",
+            self.results.len(),
+            self.query
+        );
+        Some(Ok(&self.results))
+    }
+
+    fn join_errors_into(
+        slot: &mut Option<alloc::string::String>,
+        spare: &mut alloc::string::String,
+        errors: &[alloc::string::String],
+    ) {
+        if errors.is_empty() {
+            if let Some(mut buf) = slot.take() {
+                buf.clear();
+                *spare = buf;
+            }
+            return;
+        }
+        let mut buf = slot.take().unwrap_or_else(|| core::mem::take(spare));
+        buf.clear();
+        for (idx, e) in errors.iter().enumerate() {
+            if idx > 0 {
+                buf.push_str("; ");
+            }
+            buf.push_str(e);
+        }
+        *slot = Some(buf);
     }
 
     /// Applies completed desktop search results only if `search_gen` is still current.
@@ -366,21 +542,24 @@ impl<H: Clone, S: Copy + PartialEq> DesktopSearchState<H, S> {
             return None;
         }
         self.searching = false;
-        self.query = alloc::string::String::from(query);
+        self.query.clear();
+        self.query.push_str(query);
+        self.park_selected();
         self.selected = hits.first().map(hit_key);
         self.results = hits.clone();
+        Self::join_errors_into(&mut self.error, &mut self.error_spare, &errors);
         if hits.is_empty() && !errors.is_empty() {
-            let msg = errors.join("; ");
-            self.error = Some(msg.clone());
-            self.status = alloc::string::String::from("Search failed");
-            return Some(Err(msg));
+            self.status.clear();
+            self.status.push_str("Search failed");
+            return Some(Err(self.error.clone().unwrap_or_default()));
         }
-        self.error = if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join("; "))
-        };
-        self.status = alloc::format!("Found {} Arch/AUR package(s) for '{}'", hits.len(), query);
+        self.status.clear();
+        let _ = write!(
+            &mut self.status,
+            "Found {} Arch/AUR package(s) for '{}'",
+            hits.len(),
+            self.query
+        );
         Some(Ok(hits))
     }
 }

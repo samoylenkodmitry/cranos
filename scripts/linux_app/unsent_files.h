@@ -28,8 +28,8 @@ static int put_letters(int file, size_t at, size_t end) {
 }
 
 /* The place has its letters, or zeros when `letters` is 0. An errno of 0 means a wrong text, and ENODATA means an end
- * before the size of the file. */
-static int is_wrong(int file, size_t at, size_t end, int letters) {
+ * before the size of the file. With `zeros` a zero in the place of a letter counts there and is no fault. */
+static int is_wrong_beside_zeros(int file, size_t at, size_t end, int letters, int *zeros) {
     char text[16 * UNSENT_PAGE];
     while (at < end) {
         errno = 0;
@@ -37,10 +37,16 @@ static int is_wrong(int file, size_t at, size_t end, int letters) {
         if (len == 0) errno = ENODATA;
         if (len <= 0) return 1;
         for (ssize_t i = 0; i < len; i++, at++) {
-            if (text[i] != (letters ? letter_at(at) : 0)) return 1;
+            if (text[i] == (letters ? letter_at(at) : 0)) continue;
+            if (!zeros || text[i]) return 1;
+            ++*zeros;
         }
     }
     return 0;
+}
+
+static int is_wrong(int file, size_t at, size_t end, int letters) {
+    return is_wrong_beside_zeros(file, at, end, letters, NULL);
 }
 
 /* Linux forgets the pages that the disk has. It starts the writes of the other pages. */
@@ -120,6 +126,7 @@ static const char *read_a_growing_log(int *reads, int *zeros) {
         _exit(close(file) != 0);
     }
     const char *fault = writer < 0 ? "a second process" : NULL;
+    int old = 0;
     size_t size = 0;
     struct stat now;
     for (*reads = 0; !fault && !ended; (*reads)++) {
@@ -127,11 +134,14 @@ static const char *read_a_growing_log(int *reads, int *zeros) {
         ended = waitpid(writer, &status, WNOHANG) == writer;
         if (fstat(log, &now) || (size_t)now.st_size < size) {
             fault = "the size of a growing log";
-        } else if (is_wrong(log, size, (size_t)now.st_size, 1)) {
+        } else if (is_wrong_beside_zeros(log, size, (size_t)now.st_size, 1, zeros ? &old : NULL)) {
             /* Without the write cache Linux can tell a new size just before it has the text. The next read has it. */
             if (errno == ENODATA && !ended) continue;
-            if (zeros && errno == 0 && is_right_after_an_open(size, (size_t)now.st_size)) ++*zeros;
-            else fault = "the new end of a log";
+            fault = "the new end of a log";
+        } else if (old) {
+            old = 0;
+            if (is_right_after_an_open(size, (size_t)now.st_size)) ++*zeros;
+            else fault = "the new end of a log after an open";
         }
         size = (size_t)now.st_size;
         int again = open("growing", O_RDONLY);

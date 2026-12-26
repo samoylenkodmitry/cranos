@@ -111,6 +111,18 @@ static void write_file(const char *path, const char *text) {
     assert(geteuid() != 0 || lchown(path, 1000, 1000) == 0);
 }
 
+/* The check of a log takes a zero for an old page. Each other wrong letter is a fault, also behind a zero. */
+static void test_check_of_zeros(void) {
+    int zeros = 0, file = open(on_disk("/letters"), O_RDWR | O_CREAT | O_EXCL, 0600);
+    assert(file >= 0 && put_letters(file, 0, 100) == 0);
+    assert(!is_wrong_beside_zeros(file, 0, 100, 1, &zeros) && zeros == 0);
+    assert(pwrite(file, "\0", 1, 40) == 1);
+    assert(!is_wrong_beside_zeros(file, 0, 100, 1, &zeros) && zeros == 1 && is_wrong(file, 0, 100, 1));
+    assert(pwrite(file, "!", 1, 60) == 1);
+    assert(is_wrong_beside_zeros(file, 0, 100, 1, &zeros) && errno == 0);
+    assert(close(file) == 0 && unlink(on_disk("/letters")) == 0);
+}
+
 /* A program reads files while Linux has not sent all their writes. */
 static void read_unsent_files(const char *kind, int cached) {
     fflush(stdout);
@@ -509,6 +521,7 @@ int main(void) {
     assert(prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0);
     for (int i = 0; i < 2; ++i) snprintf(g_settings[i], sizeof(g_settings[i]), "%s", read_file(SETTINGS[i]));
     assert(atexit(put_settings_back) == 0);
+    test_check_of_zeros();
     test_home();
     clean_folders();
     g_one_writer = 1;

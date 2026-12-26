@@ -25,6 +25,8 @@ The script leaves out a part without its argument. `--need` makes a part that di
 | The model starts beside a program | The same, or the program shows no typed text any more. |
 | Everything ends | A program, memory or a new error in the log stays. |
 
+The model waits while the graphics card is too hot. The script names this pause and leaves its numbers out. A pause without this reason is a failure.
+
 The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts.
 
 ## Result

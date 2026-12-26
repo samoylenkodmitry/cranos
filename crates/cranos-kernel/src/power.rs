@@ -26,7 +26,8 @@ use crate::sync::SpinMutex;
 use cranos_runtime::energy::EnergyMeter;
 use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, ACTIVITY_WINDOW_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
-    CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
+    CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, START_HOLD_NS, SUSTAINED_CPU_HITS,
+    SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
     evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
     is_light_work, is_too_warm_for_extra_work, select_fan_curves, select_fan_duty_step, select_pstate,
@@ -138,6 +139,8 @@ static MANUAL_GPU_FAN: AtomicU8 = AtomicU8::new(0);
 static CPU_EMERG_STREAK: AtomicU8 = AtomicU8::new(0);
 static LAST_TICK_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_BUSY_NS: AtomicU64 = AtomicU64::new(0);
+/// The begin of the start that a person waits for, 0 without one.
+static START_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_BUSY_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_GPU_POLL_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_PILL_UPDATE_NS: AtomicU64 = AtomicU64::new(0);
@@ -714,6 +717,26 @@ pub fn pre_spin_for_gpu_workload() {
     pre_spin_fans(true);
 }
 
+/// Keeps the speed of the cores while a person waits for the first picture of a program. Without this hold the
+/// cores slow down after the click, until the guest has worked for a while. The fans do not change.
+pub fn note_start(waits: bool) {
+    if !waits {
+        START_NS.store(0, Ordering::Relaxed);
+        return;
+    }
+    let now = cpu::now_nanos().max(1);
+    let since = match START_NS.load(Ordering::Relaxed) {
+        0 => now,
+        since => since,
+    };
+    START_NS.store(since, Ordering::Relaxed);
+    if is_within_hold(now, since, START_HOLD_NS)
+        && !is_within_hold(now, LAST_BUSY_NS.swap(now, Ordering::Relaxed), ACTIVE_HOLD_NS)
+    {
+        FORCE_TICK.store(true, Ordering::Release);
+    }
+}
+
 /// Records one non-idle CPU (and optionally GPU/Venus/NVENC) activity sample from a guest VM.
 /// Sparse background wakeups (idle browser timers or 2-3 FPS VR desktop refreshes) stay below the
 /// sliding-window threshold so idle desktops remain locked in silent `P2` + quiet fan curves.
@@ -836,7 +859,13 @@ pub fn tick(busy: bool) -> bool {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
                 let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
-            GPU_COOLING.store(cooling, Ordering::Release);
+            if GPU_COOLING.swap(cooling, Ordering::AcqRel) != cooling {
+                let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
+                kprintln!(
+                    "[power] graphics card {gpu_t} C, work of the model {}",
+                    if cooling { "waits" } else { "goes on" }
+                );
+            }
         }
     }
     let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Acquire);

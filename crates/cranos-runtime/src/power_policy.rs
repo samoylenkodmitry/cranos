@@ -22,6 +22,8 @@ pub trait ClevoEcIo {
 
 /// Hold duration after sustained CPU or GPU workload activity before dropping back to silent idle.
 pub const ACTIVE_HOLD_NS: u64 = 1_500_000_000;
+/// A start keeps the speed of the cores for this time. A program that shows no picture then rests like any other one.
+pub const START_HOLD_NS: u64 = 30_000_000_000;
 
 /// Sliding window duration used to separate real sustained load from sparse background wakeups
 /// (such as idle browser timers or low-rate desktop keepalive frames).
@@ -201,14 +203,15 @@ pub const fn speed_tier(tier: u8, eff_cpu_c: u8, light: bool) -> u8 {
     if light && eff_cpu_c < LIGHT_LIMIT_C && tier > 1 { 1 } else { tier }
 }
 
-/// Work that stood still because of the heat goes on below this temperature.
-const EXTRA_WORK_C: u8 = 92;
+/// Work that stood still because of the heat goes on below this temperature. A computer rests at up to 93 C, so
+/// a lower limit could stop this work for ever.
+const EXTRA_WORK_C: u8 = 94;
 
 /// Returns `true` while the processor is too warm for work that nobody waits for, for example the
 /// preparation of a program.
 ///
 /// The quiet fan curve lets a resting computer stay between 80 and 93 C. So the limit is the start of the
-/// loud fans. A lower limit would stop this work for ever.
+/// loud fans.
 pub const fn is_too_warm_for_extra_work(was: bool, eff_cpu_c: u8) -> bool {
     eff_cpu_c >= LIGHT_LIMIT_C || was && eff_cpu_c >= EXTRA_WORK_C
 }

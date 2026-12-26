@@ -5,10 +5,502 @@
 //! compute, and direct VRAM-to-PDISP scanout while sharing one strongly-typed command/protocol
 //! core between the kernel executor (`vulkan_host.rs`) and host tests.
 
-use alloc::collections::btree_map::Entry;
-use alloc::collections::BTreeMap;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::marker::PhantomData;
+
+/// Raw 64-bit Vulkan or Venus handle identifier used as a flat table key.
+pub trait HandleKey: Copy + Eq {
+    /// Returns the raw 64-bit handle bits.
+    fn raw_handle(self) -> u64;
+    /// Reconstructs a typed handle from raw 64-bit bits.
+    fn from_raw_handle(raw: u64) -> Self;
+}
+
+impl HandleKey for u64 {
+    #[inline]
+    fn raw_handle(self) -> u64 {
+        self
+    }
+
+    #[inline]
+    fn from_raw_handle(raw: u64) -> Self {
+        raw
+    }
+}
+
+#[inline]
+const fn hash_u64(k: u64) -> u64 {
+    let x = (k ^ (k >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    x ^ (x >> 33)
+}
+
+#[inline]
+const fn meta_tag(h: u64) -> u8 {
+    ((h >> 57) as u8) | 0x80
+}
+
+/// Cache-friendly power-of-two open-addressed map for arbitrary 64-bit handle keys.
+/// Uses backward-shift deletion (zero tombstones) so steady-state create/destroy churn
+/// performs zero heap allocations and zero rehashes.
+#[derive(Clone, Debug)]
+pub struct FlatHandleMap<K, V> {
+    meta: Vec<u8>,
+    keys: Vec<u64>,
+    vals: Vec<Option<V>>,
+    len: usize,
+    _marker: PhantomData<K>,
+}
+
+impl<K, V> Default for FlatHandleMap<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> FlatHandleMap<K, V> {
+    /// Creates an empty map with zero heap allocations.
+    pub const fn new() -> Self {
+        Self {
+            meta: Vec::new(),
+            keys: Vec::new(),
+            vals: Vec::new(),
+            len: 0,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the number of live entries.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if the map contains no entries.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Removes all entries while retaining backing capacity for reuse.
+    pub fn clear(&mut self) {
+        if self.len > 0 {
+            self.meta.fill(0);
+            for v in &mut self.vals {
+                *v = None;
+            }
+            self.len = 0;
+        }
+    }
+
+    /// Iterates over all live values.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.vals.iter().filter_map(Option::as_ref)
+    }
+}
+
+impl<K: HandleKey, V> FlatHandleMap<K, V> {
+    #[inline]
+    fn find_slot(&self, raw: u64) -> Option<usize> {
+        let cap = self.meta.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let h = hash_u64(raw);
+        let tag = meta_tag(h);
+        let mut idx = (h as usize) & mask;
+        loop {
+            let m = self.meta[idx];
+            if m == 0 {
+                return None;
+            }
+            if m == tag && self.keys[idx] == raw {
+                return Some(idx);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.meta.is_empty() {
+            16
+        } else {
+            self.meta.len() * 2
+        };
+        let mask = new_cap - 1;
+        let mut new_meta = alloc::vec![0u8; new_cap];
+        let mut new_keys = alloc::vec![0u64; new_cap];
+        let mut new_vals: Vec<Option<V>> = (0..new_cap).map(|_| None).collect();
+
+        let old_meta = core::mem::take(&mut self.meta);
+        let old_keys = core::mem::take(&mut self.keys);
+        let mut old_vals = core::mem::take(&mut self.vals);
+
+        for i in 0..old_meta.len() {
+            let tag = old_meta[i];
+            if tag == 0 {
+                continue;
+            }
+            let raw = old_keys[i];
+            let mut idx = (hash_u64(raw) as usize) & mask;
+            while new_meta[idx] != 0 {
+                idx = (idx + 1) & mask;
+            }
+            new_meta[idx] = tag;
+            new_keys[idx] = raw;
+            new_vals[idx] = old_vals[i].take();
+        }
+
+        self.meta = new_meta;
+        self.keys = new_keys;
+        self.vals = new_vals;
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.find_slot(key.raw_handle()).is_some()
+    }
+
+    /// Returns a shared reference to the value stored under `key`.
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let idx = self.find_slot(key.raw_handle())?;
+        self.vals[idx].as_ref()
+    }
+
+    /// Returns a mutable reference to the value stored under `key`.
+    #[inline]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let idx = self.find_slot(key.raw_handle())?;
+        self.vals[idx].as_mut()
+    }
+
+    /// Inserts `value` under `key`, returning the previous value if `key` existed.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let raw = key.raw_handle();
+        if self.meta.is_empty() {
+            self.grow();
+        } else if (self.len + 1) * 4 > self.meta.len() * 3 {
+            if let Some(idx) = self.find_slot(raw) {
+                return self.vals[idx].replace(value);
+            }
+            self.grow();
+        }
+        let mask = self.meta.len() - 1;
+        let h = hash_u64(raw);
+        let tag = meta_tag(h);
+        let mut idx = (h as usize) & mask;
+        loop {
+            let m = self.meta[idx];
+            if m == 0 {
+                self.meta[idx] = tag;
+                self.keys[idx] = raw;
+                self.vals[idx] = Some(value);
+                self.len += 1;
+                return None;
+            }
+            if m == tag && self.keys[idx] == raw {
+                return self.vals[idx].replace(value);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Removes `key` from the map using tombstone-free backward-shift deletion.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let raw = key.raw_handle();
+        let mut hole = self.find_slot(raw)?;
+        let removed = self.vals[hole].take();
+        self.len -= 1;
+        let mask = self.meta.len() - 1;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let m = self.meta[cur];
+            if m == 0 {
+                self.meta[hole] = 0;
+                break;
+            }
+            let cur_key = self.keys[cur];
+            let ideal = (hash_u64(cur_key) as usize) & mask;
+            let dist_cur = cur.wrapping_sub(ideal) & mask;
+            let dist_hole = hole.wrapping_sub(ideal) & mask;
+            if dist_hole < dist_cur {
+                self.meta[hole] = m;
+                self.keys[hole] = cur_key;
+                self.vals[hole] = self.vals[cur].take();
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        removed
+    }
+
+    /// Iterates over all live `(key, &value)` pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        self.keys
+            .iter()
+            .zip(self.vals.iter())
+            .filter_map(|(&k, v)| v.as_ref().map(|val| (K::from_raw_handle(k), val)))
+    }
+}
+
+impl<K: HandleKey, V> IntoIterator for FlatHandleMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = FlatHandleMapIntoIter<K, V>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        FlatHandleMapIntoIter {
+            iter: self.keys.into_iter().zip(self.vals),
+            _marker: PhantomData,
+        }
+    }
+}
+
+/// Consuming iterator over live `(key, value)` pairs of a [`FlatHandleMap`].
+pub struct FlatHandleMapIntoIter<K, V> {
+    iter: core::iter::Zip<alloc::vec::IntoIter<u64>, alloc::vec::IntoIter<Option<V>>>,
+    _marker: PhantomData<K>,
+}
+
+impl<K: HandleKey, V> Iterator for FlatHandleMapIntoIter<K, V> {
+    type Item = (K, V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for (raw, val) in self.iter.by_ref() {
+            if let Some(v) = val {
+                return Some((K::from_raw_handle(raw), v));
+            }
+        }
+        None
+    }
+}
+
+const SLOT_GEN_MASK: u32 = 0x00FF_FFFF;
+
+#[inline]
+const fn pack_slot_handle(type_tag: u8, generation: u32, idx: usize) -> u64 {
+    ((type_tag as u64) << 56) | (((generation & SLOT_GEN_MASK) as u64) << 32) | ((idx as u64) + 1)
+}
+
+#[inline]
+const fn unpack_slot_handle(type_tag: u8, raw: u64) -> Option<(usize, u32)> {
+    let tag = (raw >> 56) as u8;
+    let generation = ((raw >> 32) as u32) & SLOT_GEN_MASK;
+    let lo = raw as u32;
+    if tag != type_tag || generation == 0 || lo == 0 {
+        return None;
+    }
+    Some(((lo - 1) as usize, generation))
+}
+
+#[inline]
+const fn next_slot_gen(cur: u32) -> u32 {
+    let n = (cur + 1) & SLOT_GEN_MASK;
+    if n == 0 { 1 } else { n }
+}
+
+#[derive(Clone, Debug)]
+struct HandleSlot<V> {
+    generation: u32,
+    value: Option<V>,
+}
+
+/// Direct-indexed O(1) generational Vulkan object handle table with free-list slot reuse.
+///
+/// Device-allocated handles resolve with a single bounds check and generation comparison
+/// (zero hashing, zero tree traversal, zero steady-state allocations). Arbitrary externally
+/// inserted keys fall back transparently to a lazy overflow map.
+#[derive(Clone, Debug)]
+pub struct HandleTable<K, V> {
+    type_tag: u8,
+    slots: Vec<HandleSlot<V>>,
+    free_list: Vec<u32>,
+    slot_len: usize,
+    overflow: FlatHandleMap<K, V>,
+}
+
+impl<K, V> Default for HandleTable<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> HandleTable<K, V> {
+    /// Creates an empty handle table with zero heap allocations.
+    pub const fn new() -> Self {
+        Self::new_tagged(0xFF)
+    }
+
+    const fn new_tagged(type_tag: u8) -> Self {
+        Self {
+            type_tag,
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            slot_len: 0,
+            overflow: FlatHandleMap::new(),
+        }
+    }
+
+    /// Returns the total number of live entries.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.slot_len + self.overflow.len()
+    }
+
+    /// Returns `true` if no entries are currently stored.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Clears all entries while retaining backing capacity.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.free_list.clear();
+        self.slot_len = 0;
+        self.overflow.clear();
+    }
+
+    /// Iterates over all live values.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.value.as_ref())
+            .chain(self.overflow.values())
+    }
+}
+
+impl<K: HandleKey, V> HandleTable<K, V> {
+    fn alloc_with(&mut self, build: impl FnOnce(K) -> V) -> K {
+        if let Some(idx_u32) = self.free_list.pop() {
+            let idx = idx_u32 as usize;
+            let mut generation = self.slots[idx].generation;
+            let mut handle = K::from_raw_handle(pack_slot_handle(self.type_tag, generation, idx));
+            if !self.overflow.is_empty() {
+                while self.overflow.contains_key(&handle) {
+                    generation = next_slot_gen(generation);
+                    handle = K::from_raw_handle(pack_slot_handle(self.type_tag, generation, idx));
+                }
+                self.slots[idx].generation = generation;
+            }
+            self.slots[idx].value = Some(build(handle));
+            self.slot_len += 1;
+            return handle;
+        }
+        let idx = self.slots.len();
+        let mut generation = 1u32;
+        let mut handle = K::from_raw_handle(pack_slot_handle(self.type_tag, generation, idx));
+        if !self.overflow.is_empty() {
+            while self.overflow.contains_key(&handle) {
+                generation = next_slot_gen(generation);
+                handle = K::from_raw_handle(pack_slot_handle(self.type_tag, generation, idx));
+            }
+        }
+        self.slots.push(HandleSlot {
+            generation,
+            value: Some(build(handle)),
+        });
+        self.slot_len += 1;
+        handle
+    }
+
+    /// Returns `true` if `key` currently refers to a live object.
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Returns a shared reference to the live object for `key`, rejecting stale handles.
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let raw = key.raw_handle();
+        if let Some((idx, generation)) = unpack_slot_handle(self.type_tag, raw)
+            && let Some(slot) = self.slots.get(idx)
+            && slot.generation == generation
+        {
+            return slot.value.as_ref();
+        }
+        if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get(key)
+        }
+    }
+
+    /// Returns a mutable reference to the live object for `key`, rejecting stale handles.
+    #[inline]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let raw = key.raw_handle();
+        if let Some((idx, generation)) = unpack_slot_handle(self.type_tag, raw)
+            && let Some(slot) = self.slots.get_mut(idx)
+            && slot.generation == generation
+        {
+            return slot.value.as_mut();
+        }
+        if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.get_mut(key)
+        }
+    }
+
+    /// Inserts or replaces an entry for `key`.
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        let raw = key.raw_handle();
+        if let Some((idx, generation)) = unpack_slot_handle(self.type_tag, raw)
+            && let Some(slot) = self.slots.get_mut(idx)
+            && slot.generation == generation
+            && slot.value.is_some()
+        {
+            return slot.value.replace(value);
+        }
+        self.overflow.insert(key, value)
+    }
+
+    /// Removes `key`, advancing its slot generation so any stale copy of `key` is rejected.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let raw = key.raw_handle();
+        if let Some((idx, generation)) = unpack_slot_handle(self.type_tag, raw)
+            && let Some(slot) = self.slots.get_mut(idx)
+            && slot.generation == generation
+            && slot.value.is_some()
+        {
+            let val = slot.value.take();
+            slot.generation = next_slot_gen(slot.generation);
+            if let Ok(idx_u32) = u32::try_from(idx) {
+                self.free_list.push(idx_u32);
+            }
+            self.slot_len -= 1;
+            return val;
+        }
+        if self.overflow.is_empty() {
+            None
+        } else {
+            self.overflow.remove(key)
+        }
+    }
+
+    /// Iterates over all live `(key, &value)` pairs.
+    pub fn iter(&self) -> impl Iterator<Item = (K, &V)> {
+        let tag = self.type_tag;
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(move |(idx, slot)| {
+                slot.value.as_ref().map(|v| {
+                    (
+                        K::from_raw_handle(pack_slot_handle(tag, slot.generation, idx)),
+                        v,
+                    )
+                })
+            })
+            .chain(self.overflow.iter())
+    }
+}
 
 pub const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
 pub const VK_VENDOR_NVIDIA: u32 = 0x10DE;
@@ -161,6 +653,36 @@ pub struct VkSampler(pub u64);
 pub struct VkDescriptorSet(pub u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VkSwapchain(pub u64);
+
+macro_rules! impl_handle_key {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl HandleKey for $ty {
+                #[inline]
+                fn raw_handle(self) -> u64 {
+                    self.0
+                }
+
+                #[inline]
+                fn from_raw_handle(raw: u64) -> Self {
+                    Self(raw)
+                }
+            }
+        )*
+    };
+}
+
+impl_handle_key!(
+    VkDeviceMemory,
+    VkBuffer,
+    VkImage,
+    VkPipeline,
+    VkSemaphore,
+    VkFence,
+    VkSampler,
+    VkDescriptorSet,
+    VkSwapchain,
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplerDesc {
@@ -441,15 +963,14 @@ impl CommandBuffer {
 
 /// Pure `no_std` Vulkan logical device object registry & lifetime validator.
 pub struct VulkanDeviceState {
-    next_handle: u64,
-    pub memories: BTreeMap<VkDeviceMemory, MemoryAllocation>,
-    pub buffers: BTreeMap<VkBuffer, BufferDesc>,
-    pub images: BTreeMap<VkImage, ImageDesc>,
-    pub semaphores: BTreeMap<VkSemaphore, TimelineSemaphore>,
-    pub fences: BTreeMap<VkFence, FenceState>,
-    pub samplers: BTreeMap<VkSampler, SamplerDesc>,
-    pub descriptor_sets: BTreeMap<VkDescriptorSet, DescriptorSetDesc>,
-    pub swapchains: BTreeMap<VkSwapchain, SwapchainDesc>,
+    pub memories: HandleTable<VkDeviceMemory, MemoryAllocation>,
+    pub buffers: HandleTable<VkBuffer, BufferDesc>,
+    pub images: HandleTable<VkImage, ImageDesc>,
+    pub semaphores: HandleTable<VkSemaphore, TimelineSemaphore>,
+    pub fences: HandleTable<VkFence, FenceState>,
+    pub samplers: HandleTable<VkSampler, SamplerDesc>,
+    pub descriptor_sets: HandleTable<VkDescriptorSet, DescriptorSetDesc>,
+    pub swapchains: HandleTable<VkSwapchain, SwapchainDesc>,
     pub total_submits: u64,
     pub total_presents: u64,
     pub total_venus_cmds: u64,
@@ -458,25 +979,18 @@ pub struct VulkanDeviceState {
 impl VulkanDeviceState {
     pub fn new() -> Self {
         Self {
-            next_handle: 1,
-            memories: BTreeMap::new(),
-            buffers: BTreeMap::new(),
-            images: BTreeMap::new(),
-            semaphores: BTreeMap::new(),
-            fences: BTreeMap::new(),
-            samplers: BTreeMap::new(),
-            descriptor_sets: BTreeMap::new(),
-            swapchains: BTreeMap::new(),
+            memories: HandleTable::new_tagged(1),
+            buffers: HandleTable::new_tagged(2),
+            images: HandleTable::new_tagged(3),
+            semaphores: HandleTable::new_tagged(4),
+            fences: HandleTable::new_tagged(5),
+            samplers: HandleTable::new_tagged(6),
+            descriptor_sets: HandleTable::new_tagged(7),
+            swapchains: HandleTable::new_tagged(8),
             total_submits: 0,
             total_presents: 0,
             total_venus_cmds: 0,
         }
-    }
-
-    fn alloc_id(&mut self) -> u64 {
-        let id = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
-        id
     }
 
     pub fn register_memory(
@@ -488,16 +1002,12 @@ impl VulkanDeviceState {
         if size_bytes == 0 || memory_type_index >= 2 {
             return Err(VkResult::ErrorOutOfDeviceMemory);
         }
-        let handle = VkDeviceMemory(self.alloc_id());
-        self.memories.insert(
+        let handle = self.memories.alloc_with(|handle| MemoryAllocation {
             handle,
-            MemoryAllocation {
-                handle,
-                size_bytes,
-                memory_type_index,
-                gpu_va,
-            },
-        );
+            size_bytes,
+            memory_type_index,
+            gpu_va,
+        });
         Ok(handle)
     }
 
@@ -509,16 +1019,12 @@ impl VulkanDeviceState {
         if size_bytes == 0 {
             return Err(VkResult::ErrorOutOfDeviceMemory);
         }
-        let handle = VkBuffer(self.alloc_id());
-        self.buffers.insert(
+        let handle = self.buffers.alloc_with(|handle| BufferDesc {
             handle,
-            BufferDesc {
-                handle,
-                size_bytes,
-                usage,
-                bound_memory: None,
-            },
-        );
+            size_bytes,
+            usage,
+            bound_memory: None,
+        });
         Ok(handle)
     }
 
@@ -599,20 +1105,16 @@ impl VulkanDeviceState {
         if pitch_bytes < min_pitch || !pitch_bytes.is_multiple_of(bpp) {
             return Err(VkResult::ErrorFormatNotSupported);
         }
-        let handle = VkImage(self.alloc_id());
-        self.images.insert(
+        let handle = self.images.alloc_with(|handle| ImageDesc {
             handle,
-            ImageDesc {
-                handle,
-                width,
-                height,
-                format,
-                usage,
-                pitch_bytes,
-                layout: VkImageLayout::Undefined,
-                bound_memory: None,
-            },
-        );
+            width,
+            height,
+            format,
+            usage,
+            pitch_bytes,
+            layout: VkImageLayout::Undefined,
+            bound_memory: None,
+        });
         Ok(handle)
     }
 
@@ -636,7 +1138,9 @@ impl VulkanDeviceState {
             .get_mut(&image)
             .ok_or(VkResult::ErrorInitializationFailed)?;
         let need = (img.pitch_bytes as u64).saturating_mul(img.height as u64);
-        let end = offset.checked_add(need).ok_or(VkResult::ErrorOutOfDeviceMemory)?;
+        let end = offset
+            .checked_add(need)
+            .ok_or(VkResult::ErrorOutOfDeviceMemory)?;
         if end > mem.size_bytes {
             return Err(VkResult::ErrorOutOfDeviceMemory);
         }
@@ -656,15 +1160,10 @@ impl VulkanDeviceState {
     }
 
     pub fn create_semaphore(&mut self, initial_value: u64) -> VkSemaphore {
-        let handle = VkSemaphore(self.alloc_id());
-        self.semaphores.insert(
+        self.semaphores.alloc_with(|handle| TimelineSemaphore {
             handle,
-            TimelineSemaphore {
-                handle,
-                value: initial_value,
-            },
-        );
-        handle
+            value: initial_value,
+        })
     }
 
     pub fn signal_semaphore(&mut self, handle: VkSemaphore, value: u64) -> Result<(), VkResult> {
@@ -688,9 +1187,8 @@ impl VulkanDeviceState {
     }
 
     pub fn create_fence(&mut self, signaled: bool) -> VkFence {
-        let handle = VkFence(self.alloc_id());
-        self.fences.insert(handle, FenceState { handle, signaled });
-        handle
+        self.fences
+            .alloc_with(|handle| FenceState { handle, signaled })
     }
 
     pub fn signal_fence(&mut self, handle: VkFence) -> Result<(), VkResult> {
@@ -707,16 +1205,11 @@ impl VulkanDeviceState {
     }
 
     pub fn create_sampler(&mut self, linear_filter: bool, clamp_to_edge: bool) -> VkSampler {
-        let handle = VkSampler(self.alloc_id());
-        self.samplers.insert(
+        self.samplers.alloc_with(|handle| SamplerDesc {
             handle,
-            SamplerDesc {
-                handle,
-                linear_filter,
-                clamp_to_edge,
-            },
-        );
-        handle
+            linear_filter,
+            clamp_to_edge,
+        })
     }
 
     pub fn destroy_sampler(&mut self, handle: VkSampler) -> bool {
@@ -728,16 +1221,11 @@ impl VulkanDeviceState {
         uniform_buffer: Option<(u32, VkBuffer, u64, u32)>,
         sampled_image: Option<(VkImage, VkSampler)>,
     ) -> VkDescriptorSet {
-        let handle = VkDescriptorSet(self.alloc_id());
-        self.descriptor_sets.insert(
+        self.descriptor_sets.alloc_with(|handle| DescriptorSetDesc {
             handle,
-            DescriptorSetDesc {
-                handle,
-                uniform_buffer,
-                sampled_image,
-            },
-        );
-        handle
+            uniform_buffer,
+            sampled_image,
+        })
     }
 
     pub fn destroy_descriptor_set(&mut self, handle: VkDescriptorSet) -> bool {
@@ -759,19 +1247,15 @@ impl VulkanDeviceState {
                 return Err(VkResult::ErrorInitializationFailed);
             }
         }
-        let handle = VkSwapchain(self.alloc_id());
-        self.swapchains.insert(
+        let handle = self.swapchains.alloc_with(|handle| SwapchainDesc {
             handle,
-            SwapchainDesc {
-                handle,
-                width,
-                height,
-                format,
-                images,
-                next_acquire: 0,
-                presents: 0,
-            },
-        );
+            width,
+            height,
+            format,
+            images,
+            next_acquire: 0,
+            presents: 0,
+        });
         Ok(handle)
     }
 
@@ -785,7 +1269,11 @@ impl VulkanDeviceState {
         Ok((idx as u32, sc.images[idx]))
     }
 
-    pub fn record_swapchain_present(&mut self, handle: VkSwapchain, image_index: u32) -> Result<VkImage, VkResult> {
+    pub fn record_swapchain_present(
+        &mut self,
+        handle: VkSwapchain,
+        image_index: u32,
+    ) -> Result<VkImage, VkResult> {
         let sc = self
             .swapchains
             .get_mut(&handle)
@@ -999,73 +1487,184 @@ pub struct VenusEnvelope {
     pub cmd: VenusCommand,
 }
 
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
+#[inline]
+fn put_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn rd_u32(b: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
-    if *pos + 4 > b.len() {
-        return Err("truncated venus u32");
+#[inline]
+fn put_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn le_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn le_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off],
+        b[off + 1],
+        b[off + 2],
+        b[off + 3],
+        b[off + 4],
+        b[off + 5],
+        b[off + 6],
+        b[off + 7],
+    ])
+}
+
+#[inline]
+const fn venus_payload_len(cmd_type: u32) -> Option<usize> {
+    match cmd_type {
+        VN_CMD_CREATE_INSTANCE => Some(12),
+        VN_CMD_DESTROY_INSTANCE
+        | VN_CMD_ENUMERATE_PHYSICAL_DEVICES
+        | VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES
+        | VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES
+        | VN_CMD_DESTROY_DEVICE
+        | VN_CMD_DEVICE_WAIT_IDLE => Some(8),
+        VN_CMD_CREATE_DEVICE
+        | VN_CMD_FREE_MEMORY
+        | VN_CMD_DESTROY_BUFFER
+        | VN_CMD_DESTROY_IMAGE
+        | VN_CMD_DESTROY_SEMAPHORE
+        | VN_CMD_DESTROY_FENCE
+        | VN_CMD_WAIT_FOR_FENCES
+        | VN_CMD_DESTROY_SWAPCHAIN_KHR => Some(16),
+        VN_CMD_CREATE_FENCE => Some(20),
+        VN_CMD_CREATE_SEMAPHORE | VN_CMD_SIGNAL_SEMAPHORE => Some(24),
+        VN_CMD_ALLOCATE_MEMORY | VN_CMD_CREATE_BUFFER => Some(28),
+        VN_CMD_BIND_BUFFER_MEMORY
+        | VN_CMD_CREATE_IMAGE
+        | VN_CMD_BIND_IMAGE_MEMORY
+        | VN_CMD_CREATE_SWAPCHAIN_KHR
+        | VN_CMD_ACQUIRE_NEXT_IMAGE_KHR
+        | VN_CMD_QUEUE_SUBMIT => Some(32),
+        VN_CMD_QUEUE_PRESENT_KHR => Some(36),
+        _ => None,
     }
-    let v = u32::from_le_bytes([b[*pos], b[*pos + 1], b[*pos + 2], b[*pos + 3]]);
-    *pos += 4;
-    Ok(v)
 }
 
-fn rd_u64(b: &[u8], pos: &mut usize) -> Result<u64, &'static str> {
-    let lo = rd_u32(b, pos)? as u64;
-    let hi = rd_u32(b, pos)? as u64;
-    Ok(lo | (hi << 32))
+#[inline]
+const fn venus_reply_max_bytes(cmd_type: u32, flags: u32) -> usize {
+    if (flags & VN_CMD_FLAG_GENERATE_REPLY) == 0 {
+        return 0;
+    }
+    let words = match cmd_type {
+        VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES => 5,
+        VN_CMD_ENUMERATE_PHYSICAL_DEVICES | VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES => 3,
+        VN_CMD_QUEUE_PRESENT_KHR => 2,
+        VN_CMD_CREATE_SWAPCHAIN_KHR | VN_CMD_ACQUIRE_NEXT_IMAGE_KHR => 1,
+        _ => 0,
+    };
+    12 + words * 4
 }
 
-/// Encodes one Venus command into the wire command stream.
-pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
+fn validate_venus_stream(bytes: &[u8]) -> Result<(usize, usize), &'static str> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err("venus command stream not 4-byte aligned");
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    let mut reply_bytes = 0usize;
+    while pos < bytes.len() {
+        let hdr = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+        let cmd_type = le_u32(hdr, 0);
+        let flags = le_u32(hdr, 4);
+        pos += 8;
+        let payload = venus_payload_len(cmd_type).ok_or("unknown venus command opcode")?;
+        let next = pos.checked_add(payload).ok_or("truncated venus u32")?;
+        if next > bytes.len() {
+            return Err("truncated venus u32");
+        }
+        pos = next;
+        count += 1;
+        reply_bytes += venus_reply_max_bytes(cmd_type, flags);
+    }
+    Ok((count, reply_bytes))
+}
+
+/// Returns the exact encoded wire length in bytes of one [`VenusCommand`] (including its 8-byte header).
+pub const fn venus_command_encoded_len(cmd: VenusCommand) -> usize {
     match cmd {
+        VenusCommand::DestroyInstance { .. }
+        | VenusCommand::EnumeratePhysicalDevices { .. }
+        | VenusCommand::GetPhysicalDeviceProperties { .. }
+        | VenusCommand::GetPhysicalDeviceMemoryProperties { .. }
+        | VenusCommand::DestroyDevice { .. }
+        | VenusCommand::DeviceWaitIdle { .. } => 16,
+        VenusCommand::CreateInstance { .. } => 20,
+        VenusCommand::CreateDevice { .. }
+        | VenusCommand::FreeMemory { .. }
+        | VenusCommand::DestroyBuffer { .. }
+        | VenusCommand::DestroyImage { .. }
+        | VenusCommand::DestroySemaphore { .. }
+        | VenusCommand::DestroyFence { .. }
+        | VenusCommand::WaitForFences { .. }
+        | VenusCommand::DestroySwapchainKhr { .. } => 24,
+        VenusCommand::CreateFence { .. } => 28,
+        VenusCommand::CreateSemaphore { .. } | VenusCommand::SignalSemaphore { .. } => 32,
+        VenusCommand::AllocateMemory { .. } | VenusCommand::CreateBuffer { .. } => 36,
+        VenusCommand::BindBufferMemory { .. }
+        | VenusCommand::CreateImage { .. }
+        | VenusCommand::BindImageMemory { .. }
+        | VenusCommand::CreateSwapchainKhr { .. }
+        | VenusCommand::AcquireNextImageKhr { .. }
+        | VenusCommand::QueueSubmit { .. } => 40,
+        VenusCommand::QueuePresentKhr { .. } => 44,
+    }
+}
+
+/// Encodes one Venus command into the wire command stream using a single contiguous append.
+pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
+    let mut buf = [0u8; 44];
+    put_u32(&mut buf, 4, flags);
+    let len = match cmd {
         VenusCommand::CreateInstance {
             instance_id,
             api_version,
         } => {
-            push_u32(out, VN_CMD_CREATE_INSTANCE);
-            push_u32(out, flags);
-            push_u64(out, instance_id);
-            push_u32(out, api_version);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_INSTANCE);
+            put_u64(&mut buf, 8, instance_id);
+            put_u32(&mut buf, 16, api_version);
+            20
         }
         VenusCommand::DestroyInstance { instance_id } => {
-            push_u32(out, VN_CMD_DESTROY_INSTANCE);
-            push_u32(out, flags);
-            push_u64(out, instance_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_INSTANCE);
+            put_u64(&mut buf, 8, instance_id);
+            16
         }
         VenusCommand::EnumeratePhysicalDevices { instance_id } => {
-            push_u32(out, VN_CMD_ENUMERATE_PHYSICAL_DEVICES);
-            push_u32(out, flags);
-            push_u64(out, instance_id);
+            put_u32(&mut buf, 0, VN_CMD_ENUMERATE_PHYSICAL_DEVICES);
+            put_u64(&mut buf, 8, instance_id);
+            16
         }
         VenusCommand::GetPhysicalDeviceProperties { phys_dev_id } => {
-            push_u32(out, VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES);
-            push_u32(out, flags);
-            push_u64(out, phys_dev_id);
+            put_u32(&mut buf, 0, VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES);
+            put_u64(&mut buf, 8, phys_dev_id);
+            16
         }
         VenusCommand::GetPhysicalDeviceMemoryProperties { phys_dev_id } => {
-            push_u32(out, VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES);
-            push_u32(out, flags);
-            push_u64(out, phys_dev_id);
+            put_u32(&mut buf, 0, VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES);
+            put_u64(&mut buf, 8, phys_dev_id);
+            16
         }
         VenusCommand::CreateDevice {
             phys_dev_id,
             device_id,
         } => {
-            push_u32(out, VN_CMD_CREATE_DEVICE);
-            push_u32(out, flags);
-            push_u64(out, phys_dev_id);
-            push_u64(out, device_id);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_DEVICE);
+            put_u64(&mut buf, 8, phys_dev_id);
+            put_u64(&mut buf, 16, device_id);
+            24
         }
         VenusCommand::DestroyDevice { device_id } => {
-            push_u32(out, VN_CMD_DESTROY_DEVICE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_DEVICE);
+            put_u64(&mut buf, 8, device_id);
+            16
         }
         VenusCommand::AllocateMemory {
             device_id,
@@ -1073,21 +1672,21 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             size_bytes,
             memory_type_index,
         } => {
-            push_u32(out, VN_CMD_ALLOCATE_MEMORY);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, memory_id);
-            push_u64(out, size_bytes);
-            push_u32(out, memory_type_index);
+            put_u32(&mut buf, 0, VN_CMD_ALLOCATE_MEMORY);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, memory_id);
+            put_u64(&mut buf, 24, size_bytes);
+            put_u32(&mut buf, 32, memory_type_index);
+            36
         }
         VenusCommand::FreeMemory {
             device_id,
             memory_id,
         } => {
-            push_u32(out, VN_CMD_FREE_MEMORY);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, memory_id);
+            put_u32(&mut buf, 0, VN_CMD_FREE_MEMORY);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, memory_id);
+            24
         }
         VenusCommand::CreateBuffer {
             device_id,
@@ -1095,21 +1694,21 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             size_bytes,
             usage,
         } => {
-            push_u32(out, VN_CMD_CREATE_BUFFER);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, buffer_id);
-            push_u64(out, size_bytes);
-            push_u32(out, usage);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_BUFFER);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, buffer_id);
+            put_u64(&mut buf, 24, size_bytes);
+            put_u32(&mut buf, 32, usage);
+            36
         }
         VenusCommand::DestroyBuffer {
             device_id,
             buffer_id,
         } => {
-            push_u32(out, VN_CMD_DESTROY_BUFFER);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, buffer_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_BUFFER);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, buffer_id);
+            24
         }
         VenusCommand::BindBufferMemory {
             device_id,
@@ -1117,12 +1716,12 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             memory_id,
             offset,
         } => {
-            push_u32(out, VN_CMD_BIND_BUFFER_MEMORY);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, buffer_id);
-            push_u64(out, memory_id);
-            push_u64(out, offset);
+            put_u32(&mut buf, 0, VN_CMD_BIND_BUFFER_MEMORY);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, buffer_id);
+            put_u64(&mut buf, 24, memory_id);
+            put_u64(&mut buf, 32, offset);
+            40
         }
         VenusCommand::CreateImage {
             device_id,
@@ -1132,23 +1731,23 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             format,
             usage,
         } => {
-            push_u32(out, VN_CMD_CREATE_IMAGE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, image_id);
-            push_u32(out, width);
-            push_u32(out, height);
-            push_u32(out, format);
-            push_u32(out, usage);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_IMAGE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, image_id);
+            put_u32(&mut buf, 24, width);
+            put_u32(&mut buf, 28, height);
+            put_u32(&mut buf, 32, format);
+            put_u32(&mut buf, 36, usage);
+            40
         }
         VenusCommand::DestroyImage {
             device_id,
             image_id,
         } => {
-            push_u32(out, VN_CMD_DESTROY_IMAGE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, image_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_IMAGE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, image_id);
+            24
         }
         VenusCommand::BindImageMemory {
             device_id,
@@ -1156,72 +1755,72 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             memory_id,
             offset,
         } => {
-            push_u32(out, VN_CMD_BIND_IMAGE_MEMORY);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, image_id);
-            push_u64(out, memory_id);
-            push_u64(out, offset);
+            put_u32(&mut buf, 0, VN_CMD_BIND_IMAGE_MEMORY);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, image_id);
+            put_u64(&mut buf, 24, memory_id);
+            put_u64(&mut buf, 32, offset);
+            40
         }
         VenusCommand::CreateSemaphore {
             device_id,
             semaphore_id,
             initial_value,
         } => {
-            push_u32(out, VN_CMD_CREATE_SEMAPHORE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, semaphore_id);
-            push_u64(out, initial_value);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_SEMAPHORE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, semaphore_id);
+            put_u64(&mut buf, 24, initial_value);
+            32
         }
         VenusCommand::DestroySemaphore {
             device_id,
             semaphore_id,
         } => {
-            push_u32(out, VN_CMD_DESTROY_SEMAPHORE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, semaphore_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_SEMAPHORE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, semaphore_id);
+            24
         }
         VenusCommand::SignalSemaphore {
             device_id,
             semaphore_id,
             value,
         } => {
-            push_u32(out, VN_CMD_SIGNAL_SEMAPHORE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, semaphore_id);
-            push_u64(out, value);
+            put_u32(&mut buf, 0, VN_CMD_SIGNAL_SEMAPHORE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, semaphore_id);
+            put_u64(&mut buf, 24, value);
+            32
         }
         VenusCommand::CreateFence {
             device_id,
             fence_id,
             signaled,
         } => {
-            push_u32(out, VN_CMD_CREATE_FENCE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, fence_id);
-            push_u32(out, u32::from(signaled));
+            put_u32(&mut buf, 0, VN_CMD_CREATE_FENCE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, fence_id);
+            put_u32(&mut buf, 24, u32::from(signaled));
+            28
         }
         VenusCommand::DestroyFence {
             device_id,
             fence_id,
         } => {
-            push_u32(out, VN_CMD_DESTROY_FENCE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, fence_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_FENCE);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, fence_id);
+            24
         }
         VenusCommand::WaitForFences {
             device_id,
             fence_id,
         } => {
-            push_u32(out, VN_CMD_WAIT_FOR_FENCES);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, fence_id);
+            put_u32(&mut buf, 0, VN_CMD_WAIT_FOR_FENCES);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, fence_id);
+            24
         }
         VenusCommand::CreateSwapchainKhr {
             device_id,
@@ -1231,23 +1830,23 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             format,
             image_count,
         } => {
-            push_u32(out, VN_CMD_CREATE_SWAPCHAIN_KHR);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, swapchain_id);
-            push_u32(out, width);
-            push_u32(out, height);
-            push_u32(out, format);
-            push_u32(out, image_count);
+            put_u32(&mut buf, 0, VN_CMD_CREATE_SWAPCHAIN_KHR);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, swapchain_id);
+            put_u32(&mut buf, 24, width);
+            put_u32(&mut buf, 28, height);
+            put_u32(&mut buf, 32, format);
+            put_u32(&mut buf, 36, image_count);
+            40
         }
         VenusCommand::DestroySwapchainKhr {
             device_id,
             swapchain_id,
         } => {
-            push_u32(out, VN_CMD_DESTROY_SWAPCHAIN_KHR);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, swapchain_id);
+            put_u32(&mut buf, 0, VN_CMD_DESTROY_SWAPCHAIN_KHR);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, swapchain_id);
+            24
         }
         VenusCommand::AcquireNextImageKhr {
             device_id,
@@ -1255,12 +1854,12 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             signal_semaphore_id,
             signal_fence_id,
         } => {
-            push_u32(out, VN_CMD_ACQUIRE_NEXT_IMAGE_KHR);
-            push_u32(out, flags);
-            push_u64(out, device_id);
-            push_u64(out, swapchain_id);
-            push_u64(out, signal_semaphore_id);
-            push_u64(out, signal_fence_id);
+            put_u32(&mut buf, 0, VN_CMD_ACQUIRE_NEXT_IMAGE_KHR);
+            put_u64(&mut buf, 8, device_id);
+            put_u64(&mut buf, 16, swapchain_id);
+            put_u64(&mut buf, 24, signal_semaphore_id);
+            put_u64(&mut buf, 32, signal_fence_id);
+            40
         }
         VenusCommand::QueuePresentKhr {
             queue_id,
@@ -1269,13 +1868,13 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             wait_semaphore_id,
             wait_value,
         } => {
-            push_u32(out, VN_CMD_QUEUE_PRESENT_KHR);
-            push_u32(out, flags);
-            push_u64(out, queue_id);
-            push_u64(out, swapchain_id);
-            push_u32(out, image_index);
-            push_u64(out, wait_semaphore_id);
-            push_u64(out, wait_value);
+            put_u32(&mut buf, 0, VN_CMD_QUEUE_PRESENT_KHR);
+            put_u64(&mut buf, 8, queue_id);
+            put_u64(&mut buf, 16, swapchain_id);
+            put_u32(&mut buf, 24, image_index);
+            put_u64(&mut buf, 28, wait_semaphore_id);
+            put_u64(&mut buf, 36, wait_value);
+            44
         }
         VenusCommand::QueueSubmit {
             queue_id,
@@ -1283,203 +1882,430 @@ pub fn encode_venus_command(out: &mut Vec<u8>, flags: u32, cmd: VenusCommand) {
             signal_semaphore_id,
             signal_value,
         } => {
-            push_u32(out, VN_CMD_QUEUE_SUBMIT);
-            push_u32(out, flags);
-            push_u64(out, queue_id);
-            push_u64(out, fence_id);
-            push_u64(out, signal_semaphore_id);
-            push_u64(out, signal_value);
+            put_u32(&mut buf, 0, VN_CMD_QUEUE_SUBMIT);
+            put_u64(&mut buf, 8, queue_id);
+            put_u64(&mut buf, 16, fence_id);
+            put_u64(&mut buf, 24, signal_semaphore_id);
+            put_u64(&mut buf, 32, signal_value);
+            40
         }
         VenusCommand::DeviceWaitIdle { device_id } => {
-            push_u32(out, VN_CMD_DEVICE_WAIT_IDLE);
-            push_u32(out, flags);
-            push_u64(out, device_id);
+            put_u32(&mut buf, 0, VN_CMD_DEVICE_WAIT_IDLE);
+            put_u64(&mut buf, 8, device_id);
+            16
+        }
+    };
+    out.extend_from_slice(&buf[..len]);
+}
+
+/// Zero-allocation streaming decoder for a VirtIO-GPU Venus binary command stream.
+/// Invokes `f` once per decoded [`VenusEnvelope`] and returns the total command count.
+pub fn decode_venus_stream_with<F>(bytes: &[u8], mut f: F) -> Result<usize, &'static str>
+where
+    F: FnMut(VenusEnvelope) -> Result<(), &'static str>,
+{
+    if !bytes.len().is_multiple_of(4) {
+        return Err("venus command stream not 4-byte aligned");
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos < bytes.len() {
+        let hdr = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+        let cmd_type = le_u32(hdr, 0);
+        let flags = le_u32(hdr, 4);
+        pos += 8;
+        let cmd = match cmd_type {
+            VN_CMD_CREATE_INSTANCE => {
+                let p = bytes.get(pos..pos + 12).ok_or("truncated venus u32")?;
+                pos += 12;
+                VenusCommand::CreateInstance {
+                    instance_id: le_u64(p, 0),
+                    api_version: le_u32(p, 8),
+                }
+            }
+            VN_CMD_DESTROY_INSTANCE => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::DestroyInstance {
+                    instance_id: le_u64(p, 0),
+                }
+            }
+            VN_CMD_ENUMERATE_PHYSICAL_DEVICES => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::EnumeratePhysicalDevices {
+                    instance_id: le_u64(p, 0),
+                }
+            }
+            VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::GetPhysicalDeviceProperties {
+                    phys_dev_id: le_u64(p, 0),
+                }
+            }
+            VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::GetPhysicalDeviceMemoryProperties {
+                    phys_dev_id: le_u64(p, 0),
+                }
+            }
+            VN_CMD_CREATE_DEVICE => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::CreateDevice {
+                    phys_dev_id: le_u64(p, 0),
+                    device_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_DESTROY_DEVICE => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::DestroyDevice {
+                    device_id: le_u64(p, 0),
+                }
+            }
+            VN_CMD_ALLOCATE_MEMORY => {
+                let p = bytes.get(pos..pos + 28).ok_or("truncated venus u32")?;
+                pos += 28;
+                VenusCommand::AllocateMemory {
+                    device_id: le_u64(p, 0),
+                    memory_id: le_u64(p, 8),
+                    size_bytes: le_u64(p, 16),
+                    memory_type_index: le_u32(p, 24),
+                }
+            }
+            VN_CMD_FREE_MEMORY => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::FreeMemory {
+                    device_id: le_u64(p, 0),
+                    memory_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_CREATE_BUFFER => {
+                let p = bytes.get(pos..pos + 28).ok_or("truncated venus u32")?;
+                pos += 28;
+                VenusCommand::CreateBuffer {
+                    device_id: le_u64(p, 0),
+                    buffer_id: le_u64(p, 8),
+                    size_bytes: le_u64(p, 16),
+                    usage: le_u32(p, 24),
+                }
+            }
+            VN_CMD_DESTROY_BUFFER => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::DestroyBuffer {
+                    device_id: le_u64(p, 0),
+                    buffer_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_BIND_BUFFER_MEMORY => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::BindBufferMemory {
+                    device_id: le_u64(p, 0),
+                    buffer_id: le_u64(p, 8),
+                    memory_id: le_u64(p, 16),
+                    offset: le_u64(p, 24),
+                }
+            }
+            VN_CMD_CREATE_IMAGE => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::CreateImage {
+                    device_id: le_u64(p, 0),
+                    image_id: le_u64(p, 8),
+                    width: le_u32(p, 16),
+                    height: le_u32(p, 20),
+                    format: le_u32(p, 24),
+                    usage: le_u32(p, 28),
+                }
+            }
+            VN_CMD_DESTROY_IMAGE => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::DestroyImage {
+                    device_id: le_u64(p, 0),
+                    image_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_BIND_IMAGE_MEMORY => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::BindImageMemory {
+                    device_id: le_u64(p, 0),
+                    image_id: le_u64(p, 8),
+                    memory_id: le_u64(p, 16),
+                    offset: le_u64(p, 24),
+                }
+            }
+            VN_CMD_CREATE_SEMAPHORE => {
+                let p = bytes.get(pos..pos + 24).ok_or("truncated venus u32")?;
+                pos += 24;
+                VenusCommand::CreateSemaphore {
+                    device_id: le_u64(p, 0),
+                    semaphore_id: le_u64(p, 8),
+                    initial_value: le_u64(p, 16),
+                }
+            }
+            VN_CMD_DESTROY_SEMAPHORE => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::DestroySemaphore {
+                    device_id: le_u64(p, 0),
+                    semaphore_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_SIGNAL_SEMAPHORE => {
+                let p = bytes.get(pos..pos + 24).ok_or("truncated venus u32")?;
+                pos += 24;
+                VenusCommand::SignalSemaphore {
+                    device_id: le_u64(p, 0),
+                    semaphore_id: le_u64(p, 8),
+                    value: le_u64(p, 16),
+                }
+            }
+            VN_CMD_CREATE_FENCE => {
+                let p = bytes.get(pos..pos + 20).ok_or("truncated venus u32")?;
+                pos += 20;
+                VenusCommand::CreateFence {
+                    device_id: le_u64(p, 0),
+                    fence_id: le_u64(p, 8),
+                    signaled: le_u32(p, 16) != 0,
+                }
+            }
+            VN_CMD_DESTROY_FENCE => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::DestroyFence {
+                    device_id: le_u64(p, 0),
+                    fence_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_WAIT_FOR_FENCES => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::WaitForFences {
+                    device_id: le_u64(p, 0),
+                    fence_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_CREATE_SWAPCHAIN_KHR => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::CreateSwapchainKhr {
+                    device_id: le_u64(p, 0),
+                    swapchain_id: le_u64(p, 8),
+                    width: le_u32(p, 16),
+                    height: le_u32(p, 20),
+                    format: le_u32(p, 24),
+                    image_count: le_u32(p, 28),
+                }
+            }
+            VN_CMD_DESTROY_SWAPCHAIN_KHR => {
+                let p = bytes.get(pos..pos + 16).ok_or("truncated venus u32")?;
+                pos += 16;
+                VenusCommand::DestroySwapchainKhr {
+                    device_id: le_u64(p, 0),
+                    swapchain_id: le_u64(p, 8),
+                }
+            }
+            VN_CMD_ACQUIRE_NEXT_IMAGE_KHR => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::AcquireNextImageKhr {
+                    device_id: le_u64(p, 0),
+                    swapchain_id: le_u64(p, 8),
+                    signal_semaphore_id: le_u64(p, 16),
+                    signal_fence_id: le_u64(p, 24),
+                }
+            }
+            VN_CMD_QUEUE_PRESENT_KHR => {
+                let p = bytes.get(pos..pos + 36).ok_or("truncated venus u32")?;
+                pos += 36;
+                VenusCommand::QueuePresentKhr {
+                    queue_id: le_u64(p, 0),
+                    swapchain_id: le_u64(p, 8),
+                    image_index: le_u32(p, 16),
+                    wait_semaphore_id: le_u64(p, 20),
+                    wait_value: le_u64(p, 28),
+                }
+            }
+            VN_CMD_QUEUE_SUBMIT => {
+                let p = bytes.get(pos..pos + 32).ok_or("truncated venus u32")?;
+                pos += 32;
+                VenusCommand::QueueSubmit {
+                    queue_id: le_u64(p, 0),
+                    fence_id: le_u64(p, 8),
+                    signal_semaphore_id: le_u64(p, 16),
+                    signal_value: le_u64(p, 24),
+                }
+            }
+            VN_CMD_DEVICE_WAIT_IDLE => {
+                let p = bytes.get(pos..pos + 8).ok_or("truncated venus u32")?;
+                pos += 8;
+                VenusCommand::DeviceWaitIdle {
+                    device_id: le_u64(p, 0),
+                }
+            }
+            _ => return Err("unknown venus command opcode"),
+        };
+        f(VenusEnvelope {
+            cmd_type,
+            flags,
+            cmd,
+        })?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Clears `out` and decodes a VirtIO-GPU Venus binary command stream into it, reusing its capacity.
+pub fn decode_venus_stream_into(
+    bytes: &[u8],
+    out: &mut Vec<VenusEnvelope>,
+) -> Result<usize, &'static str> {
+    out.clear();
+    let reserve_target = if out.capacity() == 0 {
+        bytes.len() / 28
+    } else {
+        bytes.len() / 44
+    };
+    if out.capacity() < reserve_target {
+        out.reserve(reserve_target);
+    }
+    match decode_venus_stream_with(bytes, |env| {
+        out.push(env);
+        Ok(())
+    }) {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            out.clear();
+            Err(e)
         }
     }
 }
 
 /// Decodes a batch of VirtIO-GPU Venus commands from a binary wire command stream.
 pub fn decode_venus_stream(bytes: &[u8]) -> Result<Vec<VenusEnvelope>, &'static str> {
-    if !bytes.len().is_multiple_of(4) {
-        return Err("venus command stream not 4-byte aligned");
-    }
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    while pos < bytes.len() {
-        let cmd_type = rd_u32(bytes, &mut pos)?;
-        let flags = rd_u32(bytes, &mut pos)?;
-        let cmd = match cmd_type {
-            VN_CMD_CREATE_INSTANCE => VenusCommand::CreateInstance {
-                instance_id: rd_u64(bytes, &mut pos)?,
-                api_version: rd_u32(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_INSTANCE => VenusCommand::DestroyInstance {
-                instance_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_ENUMERATE_PHYSICAL_DEVICES => VenusCommand::EnumeratePhysicalDevices {
-                instance_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_GET_PHYSICAL_DEVICE_PROPERTIES => VenusCommand::GetPhysicalDeviceProperties {
-                phys_dev_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_GET_PHYSICAL_DEVICE_MEMORY_PROPERTIES => {
-                VenusCommand::GetPhysicalDeviceMemoryProperties {
-                    phys_dev_id: rd_u64(bytes, &mut pos)?,
-                }
-            }
-            VN_CMD_CREATE_DEVICE => VenusCommand::CreateDevice {
-                phys_dev_id: rd_u64(bytes, &mut pos)?,
-                device_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_DEVICE => VenusCommand::DestroyDevice {
-                device_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_ALLOCATE_MEMORY => VenusCommand::AllocateMemory {
-                device_id: rd_u64(bytes, &mut pos)?,
-                memory_id: rd_u64(bytes, &mut pos)?,
-                size_bytes: rd_u64(bytes, &mut pos)?,
-                memory_type_index: rd_u32(bytes, &mut pos)?,
-            },
-            VN_CMD_FREE_MEMORY => VenusCommand::FreeMemory {
-                device_id: rd_u64(bytes, &mut pos)?,
-                memory_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_CREATE_BUFFER => VenusCommand::CreateBuffer {
-                device_id: rd_u64(bytes, &mut pos)?,
-                buffer_id: rd_u64(bytes, &mut pos)?,
-                size_bytes: rd_u64(bytes, &mut pos)?,
-                usage: rd_u32(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_BUFFER => VenusCommand::DestroyBuffer {
-                device_id: rd_u64(bytes, &mut pos)?,
-                buffer_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_BIND_BUFFER_MEMORY => VenusCommand::BindBufferMemory {
-                device_id: rd_u64(bytes, &mut pos)?,
-                buffer_id: rd_u64(bytes, &mut pos)?,
-                memory_id: rd_u64(bytes, &mut pos)?,
-                offset: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_CREATE_IMAGE => VenusCommand::CreateImage {
-                device_id: rd_u64(bytes, &mut pos)?,
-                image_id: rd_u64(bytes, &mut pos)?,
-                width: rd_u32(bytes, &mut pos)?,
-                height: rd_u32(bytes, &mut pos)?,
-                format: rd_u32(bytes, &mut pos)?,
-                usage: rd_u32(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_IMAGE => VenusCommand::DestroyImage {
-                device_id: rd_u64(bytes, &mut pos)?,
-                image_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_BIND_IMAGE_MEMORY => VenusCommand::BindImageMemory {
-                device_id: rd_u64(bytes, &mut pos)?,
-                image_id: rd_u64(bytes, &mut pos)?,
-                memory_id: rd_u64(bytes, &mut pos)?,
-                offset: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_CREATE_SEMAPHORE => VenusCommand::CreateSemaphore {
-                device_id: rd_u64(bytes, &mut pos)?,
-                semaphore_id: rd_u64(bytes, &mut pos)?,
-                initial_value: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_SEMAPHORE => VenusCommand::DestroySemaphore {
-                device_id: rd_u64(bytes, &mut pos)?,
-                semaphore_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_SIGNAL_SEMAPHORE => VenusCommand::SignalSemaphore {
-                device_id: rd_u64(bytes, &mut pos)?,
-                semaphore_id: rd_u64(bytes, &mut pos)?,
-                value: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_CREATE_FENCE => VenusCommand::CreateFence {
-                device_id: rd_u64(bytes, &mut pos)?,
-                fence_id: rd_u64(bytes, &mut pos)?,
-                signaled: rd_u32(bytes, &mut pos)? != 0,
-            },
-            VN_CMD_DESTROY_FENCE => VenusCommand::DestroyFence {
-                device_id: rd_u64(bytes, &mut pos)?,
-                fence_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_WAIT_FOR_FENCES => VenusCommand::WaitForFences {
-                device_id: rd_u64(bytes, &mut pos)?,
-                fence_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_CREATE_SWAPCHAIN_KHR => VenusCommand::CreateSwapchainKhr {
-                device_id: rd_u64(bytes, &mut pos)?,
-                swapchain_id: rd_u64(bytes, &mut pos)?,
-                width: rd_u32(bytes, &mut pos)?,
-                height: rd_u32(bytes, &mut pos)?,
-                format: rd_u32(bytes, &mut pos)?,
-                image_count: rd_u32(bytes, &mut pos)?,
-            },
-            VN_CMD_DESTROY_SWAPCHAIN_KHR => VenusCommand::DestroySwapchainKhr {
-                device_id: rd_u64(bytes, &mut pos)?,
-                swapchain_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_ACQUIRE_NEXT_IMAGE_KHR => VenusCommand::AcquireNextImageKhr {
-                device_id: rd_u64(bytes, &mut pos)?,
-                swapchain_id: rd_u64(bytes, &mut pos)?,
-                signal_semaphore_id: rd_u64(bytes, &mut pos)?,
-                signal_fence_id: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_QUEUE_PRESENT_KHR => VenusCommand::QueuePresentKhr {
-                queue_id: rd_u64(bytes, &mut pos)?,
-                swapchain_id: rd_u64(bytes, &mut pos)?,
-                image_index: rd_u32(bytes, &mut pos)?,
-                wait_semaphore_id: rd_u64(bytes, &mut pos)?,
-                wait_value: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_QUEUE_SUBMIT => VenusCommand::QueueSubmit {
-                queue_id: rd_u64(bytes, &mut pos)?,
-                fence_id: rd_u64(bytes, &mut pos)?,
-                signal_semaphore_id: rd_u64(bytes, &mut pos)?,
-                signal_value: rd_u64(bytes, &mut pos)?,
-            },
-            VN_CMD_DEVICE_WAIT_IDLE => VenusCommand::DeviceWaitIdle {
-                device_id: rd_u64(bytes, &mut pos)?,
-            },
-            _ => return Err("unknown venus command opcode"),
-        };
-        out.push(VenusEnvelope {
-            cmd_type,
-            flags,
-            cmd,
-        });
-    }
+    let mut out = Vec::with_capacity(bytes.len() / 24);
+    decode_venus_stream_into(bytes, &mut out)?;
     Ok(out)
 }
 
 /// Encodes one Venus reply packet (`cmd_type`, `VkResult`, optional `u32` payload words).
 pub fn encode_venus_reply(out: &mut Vec<u8>, cmd_type: u32, result: VkResult, words: &[u32]) {
-    push_u32(out, cmd_type);
-    push_u32(out, result.as_i32() as u32);
-    push_u32(out, words.len() as u32);
-    for &w in words {
-        push_u32(out, w);
+    let total = 12 + words.len() * 4;
+    if words.len() <= 8 {
+        let mut buf = [0u8; 44];
+        put_u32(&mut buf, 0, cmd_type);
+        put_u32(&mut buf, 4, result.as_i32() as u32);
+        put_u32(&mut buf, 8, words.len() as u32);
+        for (i, &w) in words.iter().enumerate() {
+            put_u32(&mut buf, 12 + i * 4, w);
+        }
+        out.extend_from_slice(&buf[..total]);
+        return;
+    }
+    out.reserve(total);
+    let mut hdr = [0u8; 12];
+    put_u32(&mut hdr, 0, cmd_type);
+    put_u32(&mut hdr, 4, result.as_i32() as u32);
+    put_u32(&mut hdr, 8, words.len() as u32);
+    out.extend_from_slice(&hdr);
+    let mut chunk_buf = [0u8; 64];
+    for chunk in words.chunks(16) {
+        for (i, &w) in chunk.iter().enumerate() {
+            put_u32(&mut chunk_buf, i * 4, w);
+        }
+        out.extend_from_slice(&chunk_buf[..chunk.len() * 4]);
     }
 }
 
-/// Decodes all Venus reply packets produced by a native decoder pass.
-pub fn decode_venus_replies(bytes: &[u8]) -> Result<Vec<(u32, i32, Vec<u32>)>, &'static str> {
+/// Zero-copy view of one decoded Venus reply packet in a wire reply stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VenusReplyRef<'a> {
+    pub cmd_type: u32,
+    pub result: i32,
+    payload_le: &'a [u8],
+}
+
+impl<'a> VenusReplyRef<'a> {
+    /// Returns the number of 32-bit payload words in this reply.
+    #[inline]
+    pub const fn word_count(&self) -> usize {
+        self.payload_le.len() / 4
+    }
+
+    /// Reads payload word `index` in little-endian order.
+    #[inline]
+    pub fn word(&self, index: usize) -> Option<u32> {
+        let off = index.checked_mul(4)?;
+        let chunk = self.payload_le.get(off..off + 4)?;
+        Some(le_u32(chunk, 0))
+    }
+
+    /// Iterates over all payload words in little-endian order with zero heap allocations.
+    #[inline]
+    pub fn words(&self) -> impl ExactSizeIterator<Item = u32> + 'a {
+        self.payload_le
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+    }
+}
+
+/// Zero-allocation streaming decoder for a Venus wire reply stream.
+/// Invokes `f` once per reply packet and returns the total reply count.
+pub fn decode_venus_replies_with<'a, F>(bytes: &'a [u8], mut f: F) -> Result<usize, &'static str>
+where
+    F: FnMut(VenusReplyRef<'a>) -> Result<(), &'static str>,
+{
     if !bytes.len().is_multiple_of(4) {
         return Err("venus reply stream not 4-byte aligned");
     }
     let mut pos = 0usize;
-    let mut out = Vec::new();
+    let mut count = 0usize;
     while pos < bytes.len() {
-        let cmd_type = rd_u32(bytes, &mut pos)?;
-        let res = rd_u32(bytes, &mut pos)? as i32;
-        let word_count = rd_u32(bytes, &mut pos)? as usize;
+        let hdr = bytes.get(pos..pos + 12).ok_or("truncated venus u32")?;
+        let cmd_type = le_u32(hdr, 0);
+        let result = le_u32(hdr, 4) as i32;
+        let word_count = le_u32(hdr, 8) as usize;
         if word_count > 1024 {
             return Err("venus reply payload too large");
         }
-        let mut words = Vec::with_capacity(word_count);
-        for _ in 0..word_count {
-            words.push(rd_u32(bytes, &mut pos)?);
-        }
-        out.push((cmd_type, res, words));
+        pos += 12;
+        let byte_len = word_count * 4;
+        let payload_le = bytes
+            .get(pos..pos + byte_len)
+            .ok_or("truncated venus u32")?;
+        pos += byte_len;
+        f(VenusReplyRef {
+            cmd_type,
+            result,
+            payload_le,
+        })?;
+        count += 1;
     }
+    Ok(count)
+}
+
+/// One decoded Venus reply packet `(cmd_type, VkResult, payload_words)`.
+pub type DecodedVenusReply = (u32, i32, Vec<u32>);
+
+/// Decodes all Venus reply packets produced by a native decoder pass.
+pub fn decode_venus_replies(bytes: &[u8]) -> Result<Vec<DecodedVenusReply>, &'static str> {
+    let mut out = Vec::with_capacity(bytes.len() / 16);
+    decode_venus_replies_with(bytes, |rep| {
+        let mut words = Vec::with_capacity(rep.word_count());
+        words.extend(rep.words());
+        out.push((rep.cmd_type, rep.result, words));
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -1544,7 +2370,9 @@ impl VramSubAllocator {
         if size_bytes == 0 {
             return None;
         }
-        let align = align.max(MIN_VRAM_ALLOC_ALIGN).checked_next_power_of_two()?;
+        let align = align
+            .max(MIN_VRAM_ALLOC_ALIGN)
+            .checked_next_power_of_two()?;
         let gran = MIN_VRAM_ALLOC_ALIGN;
         let size = size_bytes.checked_add(gran - 1)? & !(gran - 1);
         let mask = align - 1;
@@ -1554,15 +2382,21 @@ impl VramSubAllocator {
             let pad = aligned - f_start;
             let needed = pad.checked_add(size)?;
             if needed <= f_len {
-                self.free.remove(idx);
                 let tail_len = f_len - needed;
-                let mut insert_at = idx;
-                if pad > 0 {
-                    self.free.insert(insert_at, (f_start, pad));
-                    insert_at += 1;
-                }
-                if tail_len > 0 {
-                    self.free.insert(insert_at, (aligned + size, tail_len));
+                match (pad > 0, tail_len > 0) {
+                    (false, false) => {
+                        self.free.remove(idx);
+                    }
+                    (false, true) => {
+                        self.free[idx] = (aligned + size, tail_len);
+                    }
+                    (true, false) => {
+                        self.free[idx] = (f_start, pad);
+                    }
+                    (true, true) => {
+                        self.free[idx] = (f_start, pad);
+                        self.free.insert(idx + 1, (aligned + size, tail_len));
+                    }
                 }
                 self.used = self.used.checked_add(size)?;
                 return Some(VramBlock {
@@ -1585,7 +2419,9 @@ impl VramSubAllocator {
         if end > self.capacity {
             return Err(VkResult::ErrorOutOfDeviceMemory);
         }
-        let pos = self.free.partition_point(|&(start, _)| start < block.offset);
+        let pos = self
+            .free
+            .partition_point(|&(start, _)| start < block.offset);
         if pos > 0 {
             let (prev_start, prev_len) = self.free[pos - 1];
             if prev_start.saturating_add(prev_len) > block.offset {
@@ -1627,7 +2463,7 @@ impl VramSubAllocator {
 pub struct VramSlab {
     base_gpu_va: u64,
     allocator: VramSubAllocator,
-    blocks: BTreeMap<VkDeviceMemory, VramBlock>,
+    blocks: FlatHandleMap<VkDeviceMemory, VramBlock>,
 }
 
 impl VramSlab {
@@ -1635,7 +2471,7 @@ impl VramSlab {
         Self {
             base_gpu_va,
             allocator: VramSubAllocator::new(capacity),
-            blocks: BTreeMap::new(),
+            blocks: FlatHandleMap::new(),
         }
     }
 
@@ -1786,7 +2622,7 @@ impl SwapchainSurfaceTarget {
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceSlotTable {
     next_generation: u64,
-    slots: BTreeMap<u64, SwapchainSurfaceTarget>,
+    slots: FlatHandleMap<u64, SwapchainSurfaceTarget>,
 }
 
 impl SurfaceSlotTable {
@@ -2166,23 +3002,25 @@ pub fn plan_composite_rects(
     target: &SwapchainSurfaceTarget,
 ) -> Result<Vec<CompositeRectCall>, VkResult> {
     let src_pitch_px = validate_32bpp_present_image(desc)?;
-    Ok(compute_clipped_present_rects(desc.width, desc.height, target)
-        .into_iter()
-        .map(|r| CompositeRectCall {
-            src_va,
-            src_pitch_px,
-            dst_x: r.dst_x,
-            dst_y: r.dst_y,
-            src_x: r.src_x,
-            src_y: r.src_y,
-            width: r.width,
-            height: r.height,
-            blend: target.blend,
-            swap_rb: target.swap_rb,
-            straight_alpha: target.straight_alpha,
-            opacity: target.opacity,
-        })
-        .collect())
+    Ok(
+        compute_clipped_present_rects(desc.width, desc.height, target)
+            .into_iter()
+            .map(|r| CompositeRectCall {
+                src_va,
+                src_pitch_px,
+                dst_x: r.dst_x,
+                dst_y: r.dst_y,
+                src_x: r.src_x,
+                src_y: r.src_y,
+                width: r.width,
+                height: r.height,
+                blend: target.blend,
+                swap_rb: target.swap_rb,
+                straight_alpha: target.straight_alpha,
+                opacity: target.opacity,
+            })
+            .collect(),
+    )
 }
 
 /// Selects the exact GPU present path (`NoOp`, `DirectDma`, or `Composite`) for `desc` on `target`.
@@ -2247,14 +3085,14 @@ pub struct VenusSwapchainBinding {
 /// Guarantees complete handle and VRAM reclamation on explicit destroy or abrupt client teardown.
 #[derive(Default)]
 pub struct VenusSession {
-    pub memories: BTreeMap<u64, VkDeviceMemory>,
-    pub buffers: BTreeMap<u64, VkBuffer>,
-    pub images: BTreeMap<u64, VkImage>,
-    pub semaphores: BTreeMap<u64, VkSemaphore>,
-    pub fences: BTreeMap<u64, VkFence>,
-    pub swapchains: BTreeMap<u64, VenusSwapchainBinding>,
+    pub memories: FlatHandleMap<u64, VkDeviceMemory>,
+    pub buffers: FlatHandleMap<u64, VkBuffer>,
+    pub images: FlatHandleMap<u64, VkImage>,
+    pub semaphores: FlatHandleMap<u64, VkSemaphore>,
+    pub fences: FlatHandleMap<u64, VkFence>,
+    pub swapchains: FlatHandleMap<u64, VenusSwapchainBinding>,
     pub surface_slots: SurfaceSlotTable,
-    pub swapchain_bindings: BTreeMap<u64, SurfaceBinding>,
+    pub swapchain_bindings: FlatHandleMap<u64, SurfaceBinding>,
 }
 
 impl VenusSession {
@@ -2348,22 +3186,29 @@ pub trait VenusBackend {
     fn on_present(&mut self, op: VenusPresentOp) -> Result<u64, VkResult>;
 }
 
-/// Executes a decoded Venus wire stream against a persistent [`VenusSession`] and
-/// [`VulkanDeviceState`], delegating VRAM alloc/free and zero-copy present to `backend`.
-/// Shared by bare-metal `vulkan_host.rs` and host integration tests.
-pub fn execute_venus_session<B: VenusBackend>(
+/// Executes a Venus wire stream against a persistent [`VenusSession`] and [`VulkanDeviceState`],
+/// appending replies into `replies_out` (cleared first, reusing its capacity) with zero
+/// intermediate envelope or reply-word heap allocations.
+///
+/// Validates the entire wire stream atomically before mutating `state`, `session`, or `backend`.
+pub fn execute_venus_session_into<B: VenusBackend>(
     props: &PhysicalDeviceProperties,
     state: &mut VulkanDeviceState,
     session: &mut VenusSession,
     stream: &[u8],
     backend: &mut B,
-) -> Result<(usize, Vec<u8>), &'static str> {
-    let envelopes = decode_venus_stream(stream)?;
-    let mut replies = Vec::with_capacity(envelopes.len() * 24);
+    replies_out: &mut Vec<u8>,
+) -> Result<usize, &'static str> {
+    let (cmd_count, max_reply_bytes) = validate_venus_stream(stream)?;
+    replies_out.clear();
+    if replies_out.capacity() < max_reply_bytes {
+        replies_out.reserve(max_reply_bytes);
+    }
 
-    for env in &envelopes {
+    decode_venus_stream_with(stream, |env| {
         let reply_needed = (env.flags & VN_CMD_FLAG_GENERATE_REPLY) != 0;
-        let mut words: Vec<u32> = Vec::new();
+        let mut word_buf = [0u32; 8];
+        let mut word_len = 0usize;
         let res = match env.cmd {
             VenusCommand::CreateInstance { .. }
             | VenusCommand::DestroyInstance { .. }
@@ -2371,23 +3216,26 @@ pub fn execute_venus_session<B: VenusBackend>(
             | VenusCommand::DestroyDevice { .. }
             | VenusCommand::DeviceWaitIdle { .. } => VkResult::Success,
             VenusCommand::EnumeratePhysicalDevices { .. } => {
-                words.push(1);
-                words.push(1);
-                words.push(0);
+                word_buf[0] = 1;
+                word_buf[1] = 1;
+                word_buf[2] = 0;
+                word_len = 3;
                 VkResult::Success
             }
             VenusCommand::GetPhysicalDeviceProperties { .. } => {
-                words.push(props.api_version);
-                words.push(props.vendor_id);
-                words.push(props.device_id);
-                words.push(props.sm_version);
-                words.push(props.max_image_dimension_2d);
+                word_buf[0] = props.api_version;
+                word_buf[1] = props.vendor_id;
+                word_buf[2] = props.device_id;
+                word_buf[3] = props.sm_version;
+                word_buf[4] = props.max_image_dimension_2d;
+                word_len = 5;
                 VkResult::Success
             }
             VenusCommand::GetPhysicalDeviceMemoryProperties { .. } => {
-                words.push(props.memory_heaps.len() as u32);
-                words.push((props.memory_heaps[0].size_bytes >> 20) as u32);
-                words.push((props.memory_heaps[1].size_bytes >> 20) as u32);
+                word_buf[0] = props.memory_heaps.len() as u32;
+                word_buf[1] = (props.memory_heaps[0].size_bytes >> 20) as u32;
+                word_buf[2] = (props.memory_heaps[1].size_bytes >> 20) as u32;
+                word_len = 3;
                 VkResult::Success
             }
             VenusCommand::AllocateMemory {
@@ -2398,18 +3246,15 @@ pub fn execute_venus_session<B: VenusBackend>(
             } => {
                 if size_bytes == 0 || memory_type_index >= 2 {
                     VkResult::ErrorOutOfDeviceMemory
+                } else if session.memories.contains_key(&memory_id) {
+                    VkResult::ErrorInitializationFailed
                 } else {
-                    match session.memories.entry(memory_id) {
-                        Entry::Occupied(_) => VkResult::ErrorInitializationFailed,
-                        Entry::Vacant(slot) => {
-                            match backend.alloc_vram(state, size_bytes, MIN_VRAM_ALLOC_ALIGN) {
-                                Ok(h) => {
-                                    slot.insert(h);
-                                    VkResult::Success
-                                }
-                                Err(e) => e,
-                            }
+                    match backend.alloc_vram(state, size_bytes, MIN_VRAM_ALLOC_ALIGN) {
+                        Ok(h) => {
+                            session.memories.insert(memory_id, h);
+                            VkResult::Success
                         }
+                        Err(e) => e,
                     }
                 }
             }
@@ -2424,16 +3269,19 @@ pub fn execute_venus_session<B: VenusBackend>(
                 size_bytes,
                 usage,
                 ..
-            } => match session.buffers.entry(buffer_id) {
-                Entry::Occupied(_) => VkResult::ErrorInitializationFailed,
-                Entry::Vacant(slot) => match state.create_buffer(size_bytes, usage) {
-                    Ok(h) => {
-                        slot.insert(h);
-                        VkResult::Success
+            } => {
+                if session.buffers.contains_key(&buffer_id) {
+                    VkResult::ErrorInitializationFailed
+                } else {
+                    match state.create_buffer(size_bytes, usage) {
+                        Ok(h) => {
+                            session.buffers.insert(buffer_id, h);
+                            VkResult::Success
+                        }
+                        Err(e) => e,
                     }
-                    Err(e) => e,
-                },
-            },
+                }
+            }
             VenusCommand::DestroyBuffer { buffer_id, .. } => {
                 if let Some(h) = session.buffers.remove(&buffer_id) {
                     let _ = state.destroy_buffer(h);
@@ -2462,19 +3310,22 @@ pub fn execute_venus_session<B: VenusBackend>(
                 format,
                 usage,
                 ..
-            } => match session.images.entry(image_id) {
-                Entry::Occupied(_) => VkResult::ErrorInitializationFailed,
-                Entry::Vacant(slot) => match VkFormat::from_raw(format) {
-                    Some(fmt) => match state.create_image(width, height, fmt, usage) {
-                        Ok(h) => {
-                            slot.insert(h);
-                            VkResult::Success
-                        }
-                        Err(e) => e,
-                    },
-                    None => VkResult::ErrorFormatNotSupported,
-                },
-            },
+            } => {
+                if session.images.contains_key(&image_id) {
+                    VkResult::ErrorInitializationFailed
+                } else {
+                    match VkFormat::from_raw(format) {
+                        Some(fmt) => match state.create_image(width, height, fmt, usage) {
+                            Ok(h) => {
+                                session.images.insert(image_id, h);
+                                VkResult::Success
+                            }
+                            Err(e) => e,
+                        },
+                        None => VkResult::ErrorFormatNotSupported,
+                    }
+                }
+            }
             VenusCommand::DestroyImage { image_id, .. } => {
                 if let Some(h) = session.images.remove(&image_id) {
                     let _ = state.destroy_image(h);
@@ -2500,14 +3351,15 @@ pub fn execute_venus_session<B: VenusBackend>(
                 semaphore_id,
                 initial_value,
                 ..
-            } => match session.semaphores.entry(semaphore_id) {
-                Entry::Occupied(_) => VkResult::ErrorInitializationFailed,
-                Entry::Vacant(slot) => {
+            } => {
+                if session.semaphores.contains_key(&semaphore_id) {
+                    VkResult::ErrorInitializationFailed
+                } else {
                     let h = state.create_semaphore(initial_value);
-                    slot.insert(h);
+                    session.semaphores.insert(semaphore_id, h);
                     VkResult::Success
                 }
-            },
+            }
             VenusCommand::DestroySemaphore { semaphore_id, .. } => {
                 if let Some(h) = session.semaphores.remove(&semaphore_id) {
                     let _ = state.destroy_semaphore(h);
@@ -2527,14 +3379,15 @@ pub fn execute_venus_session<B: VenusBackend>(
             },
             VenusCommand::CreateFence {
                 fence_id, signaled, ..
-            } => match session.fences.entry(fence_id) {
-                Entry::Occupied(_) => VkResult::ErrorInitializationFailed,
-                Entry::Vacant(slot) => {
+            } => {
+                if session.fences.contains_key(&fence_id) {
+                    VkResult::ErrorInitializationFailed
+                } else {
                     let h = state.create_fence(signaled);
-                    slot.insert(h);
+                    session.fences.insert(fence_id, h);
                     VkResult::Success
                 }
-            },
+            }
             VenusCommand::DestroyFence { fence_id, .. } => {
                 if let Some(h) = session.fences.remove(&fence_id) {
                     let _ = state.destroy_fence(h);
@@ -2542,7 +3395,11 @@ pub fn execute_venus_session<B: VenusBackend>(
                 VkResult::Success
             }
             VenusCommand::WaitForFences { fence_id, .. } => {
-                match session.fences.get(&fence_id).and_then(|f| state.fences.get(f)) {
+                match session
+                    .fences
+                    .get(&fence_id)
+                    .and_then(|f| state.fences.get(f))
+                {
                     Some(fs) if fs.signaled => VkResult::Success,
                     Some(_) => VkResult::NotReady,
                     None => VkResult::ErrorDeviceLost,
@@ -2606,7 +3463,8 @@ pub fn execute_venus_session<B: VenusBackend>(
                     } else {
                         match state.create_swapchain(width, height, fmt, handles) {
                             Ok(sc) => {
-                                let binding = session.swapchain_bindings.get(&swapchain_id).copied();
+                                let binding =
+                                    session.swapchain_bindings.get(&swapchain_id).copied();
                                 session.swapchains.insert(
                                     swapchain_id,
                                     VenusSwapchainBinding {
@@ -2615,7 +3473,8 @@ pub fn execute_venus_session<B: VenusBackend>(
                                         binding,
                                     },
                                 );
-                                words.push(count as u32);
+                                word_buf[0] = count as u32;
+                                word_len = 1;
                                 VkResult::Success
                             }
                             Err(e) => {
@@ -2673,7 +3532,8 @@ pub fn execute_venus_session<B: VenusBackend>(
                                 {
                                     let _ = state.signal_fence(fence);
                                 }
-                                words.push(idx);
+                                word_buf[0] = idx;
+                                word_len = 1;
                                 VkResult::Success
                             }
                             Err(e) => e,
@@ -2761,8 +3621,9 @@ pub fn execute_venus_session<B: VenusBackend>(
                                                                 state.total_presents = state
                                                                     .total_presents
                                                                     .saturating_add(1);
-                                                                words.push(seq as u32);
-                                                                words.push((seq >> 32) as u32);
+                                                                word_buf[0] = seq as u32;
+                                                                word_buf[1] = (seq >> 32) as u32;
+                                                                word_len = 2;
                                                                 VkResult::Success
                                                             }
                                                             Err(e) => e,
@@ -2797,11 +3658,27 @@ pub fn execute_venus_session<B: VenusBackend>(
             }
         };
         if reply_needed {
-            encode_venus_reply(&mut replies, env.cmd_type, res, &words);
+            encode_venus_reply(replies_out, env.cmd_type, res, &word_buf[..word_len]);
         }
         state.total_venus_cmds += 1;
-    }
-    Ok((envelopes.len(), replies))
+        Ok(())
+    })?;
+    Ok(cmd_count)
+}
+
+/// Executes a decoded Venus wire stream against a persistent [`VenusSession`] and
+/// [`VulkanDeviceState`], delegating VRAM alloc/free and zero-copy present to `backend`.
+/// Shared by bare-metal `vulkan_host.rs` and host integration tests.
+pub fn execute_venus_session<B: VenusBackend>(
+    props: &PhysicalDeviceProperties,
+    state: &mut VulkanDeviceState,
+    session: &mut VenusSession,
+    stream: &[u8],
+    backend: &mut B,
+) -> Result<(usize, Vec<u8>), &'static str> {
+    let mut replies = Vec::new();
+    let count = execute_venus_session_into(props, state, session, stream, backend, &mut replies)?;
+    Ok((count, replies))
 }
 
 /// Reclaims every Vulkan handle and VRAM block owned by `session` (safe on crash or disconnect).

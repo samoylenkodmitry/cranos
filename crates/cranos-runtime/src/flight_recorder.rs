@@ -33,6 +33,7 @@ pub const FLIGHT_STORE_VERSION: u32 = 1;
 pub const FLIGHT_STORE_BANKS: [&str; 2] = ["/esp/CRANFLT0.DAT", "/esp/CRANFLT1.DAT"];
 /// Fixed capacity of the zero-allocation flight event overwrite ring.
 pub const FLIGHT_RING_CAPACITY: usize = 256;
+const _: () = assert!(FLIGHT_RING_CAPACITY.is_power_of_two());
 /// Maximum retained completed boot history entries in a persisted snapshot.
 pub const MAX_RETAINED_BOOT_RECORDS: usize = 32;
 /// Maximum retained consecutive unclean timestamps tracked for rolling-window boot-loop guard.
@@ -221,35 +222,50 @@ impl FlightRecorder {
             self.len += 1;
         }
         self.slots[self.head] = ev;
-        self.head = (self.head + 1) % FLIGHT_RING_CAPACITY;
+        self.head = (self.head + 1) & (FLIGHT_RING_CAPACITY - 1);
         ev
+    }
+
+    /// Writes all retained events in chronological oldest-to-newest order into caller-owned `out`
+    /// with zero steady-state allocations.
+    pub fn ordered_events_into(&self, out: &mut Vec<FlightEvent>) {
+        self.latest_events_into(self.len, out);
     }
 
     /// Returns all retained events in exact chronological oldest-to-newest order.
     pub fn ordered_events(&self) -> Vec<FlightEvent> {
         let mut out = Vec::with_capacity(self.len);
-        if self.len == 0 {
-            return out;
+        self.ordered_events_into(&mut out);
+        out
+    }
+
+    /// Writes the newest `max_count` retained events in chronological order into caller-owned `out`
+    /// with zero steady-state allocations.
+    pub fn latest_events_into(&self, max_count: usize, out: &mut Vec<FlightEvent>) {
+        out.clear();
+        let take = self.len.min(max_count);
+        if take == 0 {
+            return;
         }
-        let start = if self.len == FLIGHT_RING_CAPACITY {
+        out.reserve(take);
+        let oldest = if self.len == FLIGHT_RING_CAPACITY {
             self.head
         } else {
             0
         };
-        for i in 0..self.len {
-            out.push(self.slots[(start + i) % FLIGHT_RING_CAPACITY]);
+        let start = (oldest + (self.len - take)) & (FLIGHT_RING_CAPACITY - 1);
+        let first = (FLIGHT_RING_CAPACITY - start).min(take);
+        out.extend_from_slice(&self.slots[start..start + first]);
+        if first < take {
+            out.extend_from_slice(&self.slots[..take - first]);
         }
-        out
     }
 
     /// Returns the newest `max_count` retained events in chronological order.
     pub fn latest_events(&self, max_count: usize) -> Vec<FlightEvent> {
-        let all = self.ordered_events();
-        if all.len() <= max_count {
-            all
-        } else {
-            all[all.len() - max_count..].to_vec()
-        }
+        let mut out = Vec::with_capacity(self.len.min(max_count));
+        self.latest_events_into(max_count, &mut out);
+        out
     }
 }
 
@@ -517,6 +533,34 @@ impl BootHistoryLedger {
             active.sanitized_tag = sanitize_diagnostic_tag(raw_tag);
         }
     }
+
+    fn copy_into(&self, dst: &mut Self) {
+        dst.last_boot_id = self.last_boot_id;
+        match (&self.active_boot, &mut dst.active_boot) {
+            (Some(src), Some(existing)) => copy_boot_record(src, existing),
+            (Some(src), None) => dst.active_boot = Some(src.clone()),
+            (None, _) => dst.active_boot = None,
+        }
+        dst.history.truncate(self.history.len());
+        for (slot, src) in dst.history.iter_mut().zip(&self.history) {
+            copy_boot_record(src, slot);
+        }
+        for src in self.history.iter().skip(dst.history.len()) {
+            dst.history.push(src.clone());
+        }
+        dst.unclean_streak = self.unclean_streak;
+        dst.unclean_timestamps_secs
+            .clone_from(&self.unclean_timestamps_secs);
+    }
+}
+
+fn copy_boot_record(src: &BootRecord, dst: &mut BootRecord) {
+    dst.boot_id = src.boot_id;
+    dst.started_epoch_secs = src.started_epoch_secs;
+    dst.ended_uptime_us = src.ended_uptime_us;
+    dst.outcome = src.outcome;
+    dst.safe_mode_entered = src.safe_mode_entered;
+    dst.sanitized_tag.clone_from(&src.sanitized_tag);
 }
 
 /// Complete crash-survival snapshot persisted across alternating two-bank ESP storage (`CRNFLT01`).
@@ -551,8 +595,40 @@ impl FlightSnapshot {
         }
     }
 
+    /// Updates an existing `FlightSnapshot` in place from `ledger` and `recorder`, reusing
+    /// existing `Vec`/`String` capacities with zero steady-state allocations.
+    pub fn capture_into(
+        &mut self,
+        generation: u64,
+        policy: SafeModePolicy,
+        ledger: &BootHistoryLedger,
+        recorder: &FlightRecorder,
+    ) {
+        self.generation = generation;
+        self.policy = policy;
+        ledger.copy_into(&mut self.ledger);
+        recorder.ordered_events_into(&mut self.events);
+        self.dropped_events_before_wrap = recorder.dropped_events_before_wrap();
+    }
+
+    /// Validates all snapshot bounds and encodes into caller-owned `out` with zero steady-state
+    /// allocations once `out` has capacity.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), FlightError> {
+        self.encode_with_generation_into(self.generation, out)
+    }
+
     /// Validates all snapshot bounds and encodes into a CRC32-authenticated `CRNFLT01` binary blob.
     pub fn encode(&self) -> Result<Vec<u8>, FlightError> {
+        let mut out = Vec::with_capacity(512 + self.events.len() * 40);
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn encode_with_generation_into(
+        &self,
+        generation: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), FlightError> {
         self.policy.validate()?;
         if self.events.len() > FLIGHT_RING_CAPACITY {
             return Err(FlightError::CorruptStore(String::from(
@@ -569,10 +645,11 @@ impl FlightSnapshot {
                 "unclean timestamp list exceeds limit",
             )));
         }
-        let mut out = Vec::with_capacity(512 + self.events.len() * 40);
+        out.clear();
+        out.reserve(512 + self.events.len() * 40);
         out.extend_from_slice(FLIGHT_STORE_MAGIC);
         out.extend_from_slice(&FLIGHT_STORE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
         out.push(self.policy.unclean_streak_threshold);
         out.extend_from_slice(&[0u8; 3]);
         out.extend_from_slice(&self.policy.window_secs.to_le_bytes());
@@ -584,31 +661,38 @@ impl FlightSnapshot {
         for &ts in &self.ledger.unclean_timestamps_secs {
             out.extend_from_slice(&ts.to_le_bytes());
         }
-        write_opt_boot_record(&mut out, self.ledger.active_boot.as_ref());
+        write_opt_boot_record(out, self.ledger.active_boot.as_ref());
         out.extend_from_slice(&(self.ledger.history.len() as u16).to_le_bytes());
         for rec in &self.ledger.history {
-            write_boot_record(&mut out, rec);
+            write_boot_record(out, rec);
         }
         out.extend_from_slice(&self.dropped_events_before_wrap.to_le_bytes());
         out.extend_from_slice(&(self.events.len() as u16).to_le_bytes());
-        for ev in &self.events {
-            out.extend_from_slice(&ev.seq.to_le_bytes());
-            out.extend_from_slice(&ev.uptime_us.to_le_bytes());
-            out.extend_from_slice(&ev.cpu_id.to_le_bytes());
-            out.push(ev.kind as u8);
-            out.push(0);
-            out.extend_from_slice(&ev.code.to_le_bytes());
-            out.extend_from_slice(&ev.arg0.to_le_bytes());
-            out.extend_from_slice(&ev.arg1.to_le_bytes());
+        let base = out.len();
+        out.resize(base + self.events.len() * 40, 0);
+        for (slot, ev) in out[base..]
+            .as_chunks_mut::<40>()
+            .0
+            .iter_mut()
+            .zip(&self.events)
+        {
+            slot[0..8].copy_from_slice(&ev.seq.to_le_bytes());
+            slot[8..16].copy_from_slice(&ev.uptime_us.to_le_bytes());
+            slot[16..18].copy_from_slice(&ev.cpu_id.to_le_bytes());
+            slot[18] = ev.kind as u8;
+            slot[19] = 0;
+            slot[20..24].copy_from_slice(&ev.code.to_le_bytes());
+            slot[24..32].copy_from_slice(&ev.arg0.to_le_bytes());
+            slot[32..40].copy_from_slice(&ev.arg1.to_le_bytes());
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
         if out.len() > MAX_FLIGHT_STORE_BYTES {
             return Err(FlightError::CorruptStore(String::from(
                 "encoded flight snapshot exceeds MAX_FLIGHT_STORE_BYTES",
             )));
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Strictly decodes and validates a CRC32-authenticated `CRNFLT01` binary envelope.
@@ -866,6 +950,18 @@ pub fn commit_two_bank<IO: FlightStoreIo>(
     snapshot: &FlightSnapshot,
     active_bank: Option<usize>,
 ) -> Result<(usize, u64), FlightError> {
+    let mut encoded = Vec::with_capacity(512 + snapshot.events.len() * 40);
+    commit_two_bank_into(io, snapshot, active_bank, &mut encoded)
+}
+
+/// Scratch-reusing variant of [`commit_two_bank`] that encodes the next-generation blob directly
+/// into `encode_scratch` without cloning `snapshot`.
+pub fn commit_two_bank_into<IO: FlightStoreIo>(
+    io: &IO,
+    snapshot: &FlightSnapshot,
+    active_bank: Option<usize>,
+    encode_scratch: &mut Vec<u8>,
+) -> Result<(usize, u64), FlightError> {
     let target_bank = match active_bank {
         Some(cur) => 1 - cur,
         None => 0,
@@ -874,14 +970,12 @@ pub fn commit_two_bank<IO: FlightStoreIo>(
         .generation
         .checked_add(1)
         .ok_or_else(|| FlightError::PersistFailed(String::from("generation overflow")))?;
-    let mut to_write = snapshot.clone();
-    to_write.generation = next_gen;
-    let encoded = to_write.encode()?;
+    snapshot.encode_with_generation_into(next_gen, encode_scratch)?;
     let path = FLIGHT_STORE_BANKS[target_bank];
-    io.write_bank(path, &encoded)
+    io.write_bank(path, encode_scratch)
         .map_err(|e| FlightError::PersistFailed(format!("write {path}: {e}")))?;
     match io.read_bank(path) {
-        Ok(Some(readback)) if readback == encoded => Ok((target_bank, next_gen)),
+        Ok(Some(readback)) if readback == *encode_scratch => Ok((target_bank, next_gen)),
         Ok(Some(_)) => Err(FlightError::PersistFailed(format!(
             "readback mismatch on {path}"
         ))),
@@ -946,37 +1040,57 @@ pub fn hash_symbol(symbol: &str) -> u64 {
     u64::from_le_bytes(digest[0..8].try_into().unwrap())
 }
 
-/// Strictly scrubs diagnostic tag text to bounded safe ASCII (`[A-Za-z0-9_.-]`, max 32 bytes),
-/// redacting any input containing path separators, secrets, tokens, or credentials.
-pub fn sanitize_diagnostic_tag(raw: &str) -> String {
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn sanitize_tag_bytes(raw: &str) -> ([u8; MAX_SANITIZED_TAG_LEN], usize) {
+    let mut buf = [0u8; MAX_SANITIZED_TAG_LEN];
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return String::new();
+        return (buf, 0);
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let bytes = trimmed.as_bytes();
     if trimmed.contains('/')
         || trimmed.contains('\\')
         || trimmed.contains('@')
         || trimmed.contains('=')
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("password")
-        || lower.contains("bearer")
+        || contains_ascii_ci(bytes, b"token")
+        || contains_ascii_ci(bytes, b"secret")
+        || contains_ascii_ci(bytes, b"password")
+        || contains_ascii_ci(bytes, b"bearer")
     {
-        return String::from("redacted");
+        const REDACTED: &[u8] = b"redacted";
+        buf[..REDACTED.len()].copy_from_slice(REDACTED);
+        return (buf, REDACTED.len());
     }
-    let mut out = String::with_capacity(trimmed.len().min(MAX_SANITIZED_TAG_LEN));
-    for b in trimmed.bytes() {
-        if out.len() >= MAX_SANITIZED_TAG_LEN {
+    let mut len = 0usize;
+    for &b in bytes {
+        if len >= MAX_SANITIZED_TAG_LEN {
             break;
         }
-        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
-            out.push(b as char);
+        buf[len] = if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+            b
         } else {
-            out.push('_');
-        }
+            b'_'
+        };
+        len += 1;
     }
-    out
+    (buf, len)
+}
+
+/// Strictly scrubs diagnostic tag text to bounded safe ASCII (`[A-Za-z0-9_.-]`, max 32 bytes),
+/// redacting any input containing path separators, secrets, tokens, or credentials.
+pub fn sanitize_diagnostic_tag(raw: &str) -> String {
+    let (buf, len) = sanitize_tag_bytes(raw);
+    if len == 0 {
+        return String::new();
+    }
+    String::from(core::str::from_utf8(&buf[..len]).unwrap_or("redacted"))
 }
 
 /// Summary produced by [`run_selftest`].
@@ -1206,45 +1320,26 @@ fn write_opt_boot_record(out: &mut Vec<u8>, opt: Option<&BootRecord>) {
 }
 
 fn write_boot_record(out: &mut Vec<u8>, rec: &BootRecord) {
-    out.extend_from_slice(&rec.boot_id.to_le_bytes());
-    out.extend_from_slice(&rec.started_epoch_secs.to_le_bytes());
-    out.extend_from_slice(&rec.ended_uptime_us.to_le_bytes());
-    match rec.outcome {
-        BootOutcome::InProgress => {
-            out.push(0);
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-        BootOutcome::CleanShutdown => {
-            out.push(1);
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-        BootOutcome::WarmHandoff => {
-            out.push(2);
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-        BootOutcome::KernelPanic { code, pc_hash } => {
-            out.push(3);
-            out.extend_from_slice(&code.to_le_bytes());
-            out.extend_from_slice(&pc_hash.to_le_bytes());
-        }
-        BootOutcome::WatchdogReset => {
-            out.push(4);
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-        BootOutcome::UnexpectedPowerLoss => {
-            out.push(5);
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-    out.push(u8::from(rec.safe_mode_entered));
-    let clean_tag = sanitize_diagnostic_tag(&rec.sanitized_tag);
-    out.push(clean_tag.len() as u8);
-    out.extend_from_slice(clean_tag.as_bytes());
+    let (tag, code, pc_hash) = match rec.outcome {
+        BootOutcome::InProgress => (0u8, 0u32, 0u64),
+        BootOutcome::CleanShutdown => (1, 0, 0),
+        BootOutcome::WarmHandoff => (2, 0, 0),
+        BootOutcome::KernelPanic { code, pc_hash } => (3, code, pc_hash),
+        BootOutcome::WatchdogReset => (4, 0, 0),
+        BootOutcome::UnexpectedPowerLoss => (5, 0, 0),
+    };
+    let (tag_buf, tag_len) = sanitize_tag_bytes(&rec.sanitized_tag);
+    let mut buf = [0u8; 39 + MAX_SANITIZED_TAG_LEN];
+    buf[0..8].copy_from_slice(&rec.boot_id.to_le_bytes());
+    buf[8..16].copy_from_slice(&rec.started_epoch_secs.to_le_bytes());
+    buf[16..24].copy_from_slice(&rec.ended_uptime_us.to_le_bytes());
+    buf[24] = tag;
+    buf[25..29].copy_from_slice(&code.to_le_bytes());
+    buf[29..37].copy_from_slice(&pc_hash.to_le_bytes());
+    buf[37] = u8::from(rec.safe_mode_entered);
+    buf[38] = tag_len as u8;
+    buf[39..39 + tag_len].copy_from_slice(&tag_buf[..tag_len]);
+    out.extend_from_slice(&buf[..39 + tag_len]);
 }
 
 fn read_opt_boot_record(cur: &mut WireCursor<'_>) -> Result<Option<BootRecord>, FlightError> {

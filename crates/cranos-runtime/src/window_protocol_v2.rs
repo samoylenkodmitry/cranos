@@ -3,6 +3,8 @@
 //! monotonic `commit_seq` ordering across `front` + `pending`, shadow-safe geometry crops,
 //! popup clamping, and hard per-session pixel byte budgets.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -161,9 +163,7 @@ impl WindowMetaV2 {
     pub const WIRE_BYTES: usize = 200;
 
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
-        if raw.len() != Self::WIRE_BYTES {
-            return None;
-        }
+        let raw: &[u8; Self::WIRE_BYTES] = raw.try_into().ok()?;
         let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
         let i32_at = |o: usize| i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
         let u64_at = |o: usize| {
@@ -210,8 +210,8 @@ impl WindowMetaV2 {
         meta.validate().then_some(meta)
     }
 
-    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
-        let mut out = [0u8; Self::WIRE_BYTES];
+    /// Writes the 200-byte C-ABI descriptor directly into caller scratch memory without allocating.
+    pub fn write_bytes(&self, out: &mut [u8; Self::WIRE_BYTES]) {
         out[0..4].copy_from_slice(&self.version.to_le_bytes());
         out[4..8].copy_from_slice(&self.op.to_le_bytes());
         out[8..12].copy_from_slice(&self.local_win_id.to_le_bytes());
@@ -233,6 +233,11 @@ impl WindowMetaV2 {
         out[80..144].copy_from_slice(&self.title);
         out[144..192].copy_from_slice(&self.app_id);
         out[192..200].copy_from_slice(&self.reserved);
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        self.write_bytes(&mut out);
         out
     }
 
@@ -261,12 +266,22 @@ impl WindowMetaV2 {
         }
     }
 
+    /// Borrowed zero-allocation view of the trimmed NUL-terminated UTF-8 title.
+    pub fn title_slice(&self) -> &str {
+        decode_c_utf8_str(&self.title)
+    }
+
+    /// Borrowed zero-allocation view of the trimmed NUL-terminated UTF-8 application ID.
+    pub fn app_id_slice(&self) -> &str {
+        decode_c_utf8_str(&self.app_id)
+    }
+
     pub fn title_str(&self) -> String {
-        decode_c_utf8(&self.title)
+        String::from(self.title_slice())
     }
 
     pub fn app_id_str(&self) -> String {
-        decode_c_utf8(&self.app_id)
+        String::from(self.app_id_slice())
     }
 }
 
@@ -299,9 +314,7 @@ impl PresentV2 {
     pub const WIRE_BYTES: usize = 80;
 
     pub fn from_bytes(raw: &[u8]) -> Option<Self> {
-        if raw.len() != Self::WIRE_BYTES {
-            return None;
-        }
+        let raw: &[u8; Self::WIRE_BYTES] = raw.try_into().ok()?;
         let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
         let i32_at = |o: usize| i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
         let u64_at = |o: usize| {
@@ -338,8 +351,8 @@ impl PresentV2 {
         p.validate().then_some(p)
     }
 
-    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
-        let mut out = [0u8; Self::WIRE_BYTES];
+    /// Writes the 80-byte C-ABI present descriptor directly into caller scratch memory without allocating.
+    pub fn write_bytes(&self, out: &mut [u8; Self::WIRE_BYTES]) {
         out[0..4].copy_from_slice(&self.version.to_le_bytes());
         out[4..8].copy_from_slice(&self.local_win_id.to_le_bytes());
         out[8..16].copy_from_slice(&self.host_token.to_le_bytes());
@@ -357,6 +370,11 @@ impl PresentV2 {
         out[68..72].copy_from_slice(&self.geom_h.to_le_bytes());
         out[72..76].copy_from_slice(&self.opaque_flags.to_le_bytes());
         out[76..80].copy_from_slice(&self.request.to_le_bytes());
+    }
+
+    pub fn to_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0u8; Self::WIRE_BYTES];
+        self.write_bytes(&mut out);
         out
     }
 
@@ -505,19 +523,22 @@ pub struct CroppedFrame {
 }
 
 impl FrameV2 {
-    /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
-    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin. The geometry is in
-    /// points. A program can draw more pixels than points for a large screen, so the picture has its
-    /// own size in pixels.
-    pub fn crop_visible_geometry(&self) -> Option<CroppedFrame> {
+    fn crop_layout(&self) -> Option<(u32, u32, usize, usize, usize, usize, usize)> {
         let pixels_of = |points: u32, raster: u32, logical: u32| {
-            ((u64::from(points) * u64::from(raster) * 2 + u64::from(logical)) / (u64::from(logical) * 2)) as u32
+            ((u64::from(points) * u64::from(raster) * 2 + u64::from(logical))
+                / (u64::from(logical) * 2)) as u32
         };
-        let across = |points| pixels_of(points, self.raster_w, self.logical_buffer_w).min(self.raster_w);
-        let down = |points| pixels_of(points, self.raster_h, self.logical_buffer_h).min(self.raster_h);
+        let across =
+            |points| pixels_of(points, self.raster_w, self.logical_buffer_w).min(self.raster_w);
+        let down =
+            |points| pixels_of(points, self.raster_h, self.logical_buffer_h).min(self.raster_h);
         let (left, top) = (across(self.geom_x), down(self.geom_y));
-        let width = across(self.geom_x + self.geom_w).checked_sub(left).filter(|&w| w > 0)?;
-        let height = down(self.geom_y + self.geom_h).checked_sub(top).filter(|&h| h > 0)?;
+        let width = across(self.geom_x + self.geom_w)
+            .checked_sub(left)
+            .filter(|&w| w > 0)?;
+        let height = down(self.geom_y + self.geom_h)
+            .checked_sub(top)
+            .filter(|&h| h > 0)?;
         let expected = (self.raster_w as usize)
             .checked_mul(self.raster_h as usize)?
             .checked_mul(4)?;
@@ -526,12 +547,66 @@ impl FrameV2 {
         }
         let dst_row = (width as usize).checked_mul(4)?;
         let src_row = (self.raster_w as usize).checked_mul(4)?;
-        let mut pixels = Vec::with_capacity(dst_row.checked_mul(height as usize)?);
-        for row in 0..height as usize {
-            let sy = (top as usize + row) * src_row + (left as usize) * 4;
-            pixels.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+        let total = dst_row.checked_mul(height as usize)?;
+        Some((
+            width,
+            height,
+            left as usize,
+            top as usize,
+            src_row,
+            dst_row,
+            total,
+        ))
+    }
+
+    /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
+    /// `geom_y..geom_y+geom_h`) into a caller-retained `Vec<u8>` buffer without allocating when
+    /// `out` already has sufficient capacity.
+    pub fn crop_visible_geometry_into(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let (width, height, left, top, src_row, dst_row, total) = self.crop_layout()?;
+        out.clear();
+        out.reserve(total);
+        if dst_row == src_row && left == 0 {
+            let start = top * src_row;
+            out.extend_from_slice(&self.pixels[start..start + total]);
+        } else {
+            for row in 0..height as usize {
+                let sy = (top + row) * src_row + left * 4;
+                out.extend_from_slice(&self.pixels[sy..sy + dst_row]);
+            }
         }
-        Some(CroppedFrame { width, height, pixels })
+        Some((width, height))
+    }
+
+    /// Extracts tightly packed visible geometry pixels directly into caller scratch slice `dst`
+    /// with zero heap allocations, returning `(width, height, bytes_written)`.
+    pub fn crop_visible_geometry_to_slice(&self, dst: &mut [u8]) -> Option<(u32, u32, usize)> {
+        let (width, height, left, top, src_row, dst_row, total) = self.crop_layout()?;
+        let dst = dst.get_mut(..total)?;
+        if dst_row == src_row && left == 0 {
+            let start = top * src_row;
+            dst.copy_from_slice(&self.pixels[start..start + total]);
+        } else {
+            for (row, dst_slice) in dst.chunks_exact_mut(dst_row).enumerate() {
+                let sy = (top + row) * src_row + left * 4;
+                dst_slice.copy_from_slice(&self.pixels[sy..sy + dst_row]);
+            }
+        }
+        Some((width, height, total))
+    }
+
+    /// Extracts tightly packed visible geometry pixels (`geom_x..geom_x+geom_w`,
+    /// `geom_y..geom_y+geom_h`), excluding any client-side drop shadow margin. The geometry is in
+    /// points. A program can draw more pixels than points for a large screen, so the picture has its
+    /// own size in pixels.
+    pub fn crop_visible_geometry(&self) -> Option<CroppedFrame> {
+        let mut pixels = Vec::new();
+        let (width, height) = self.crop_visible_geometry_into(&mut pixels)?;
+        Some(CroppedFrame {
+            width,
+            height,
+            pixels,
+        })
     }
 
     pub fn retained_bytes(&self) -> usize {
@@ -584,7 +659,7 @@ struct WindowSizes {
     sent: (u32, u32),
     flags: u64,
     /// Numbers and sizes of the requests without an answer, the oldest first.
-    open: Vec<(u32, (u32, u32))>,
+    open: VecDeque<(u32, (u32, u32))>,
     /// The guest names the request that a picture answers.
     numbered: bool,
     /// Pictures since the last request that did not change the size.
@@ -604,7 +679,7 @@ impl WindowSizes {
             chosen: None,
             sent: (0, 0),
             flags: 0,
-            open: Vec::new(),
+            open: VecDeque::new(),
             numbered: false,
             still: 0,
         }
@@ -615,9 +690,9 @@ impl WindowSizes {
         (self.sent, self.flags, self.chosen, self.still) = (size, flags, None, 0);
         if !self.open.is_empty() || size != self.picture {
             if self.open.len() == Self::MAX_OPEN {
-                self.open.remove(0);
+                let _ = self.open.pop_front();
             }
-            self.open.push((number, size));
+            self.open.push_back((number, size));
         }
     }
 
@@ -804,6 +879,7 @@ pub struct WindowSurfaceTableV2 {
     byte_budget: usize,
     retained_bytes: usize,
     windows: Vec<MappedSurfaceV2>,
+    last_host_idx: usize,
     poll_queue: VecDeque<PollEventV2>,
     /// Number of the last size request. All windows share the numbers, so a picture cannot answer
     /// the request of another window.
@@ -821,6 +897,7 @@ impl WindowSurfaceTableV2 {
             byte_budget,
             retained_bytes: 0,
             windows: Vec::new(),
+            last_host_idx: 0,
             poll_queue: VecDeque::new(),
             // The numbers wrap around during the first long drag, so each test passes this place.
             size_request: u32::MAX - 8,
@@ -854,7 +931,38 @@ impl WindowSurfaceTableV2 {
     }
 
     pub fn by_host_id(&self, host_id: HostWindowId) -> Option<&MappedSurfaceV2> {
+        if let Some(win) = self.windows.get(self.last_host_idx)
+            && win.host_id == host_id
+        {
+            return Some(win);
+        }
         self.windows.iter().find(|w| w.host_id == host_id)
+    }
+
+    fn window_index_by_host(&mut self, host_id: HostWindowId) -> Option<usize> {
+        if let Some(win) = self.windows.get(self.last_host_idx)
+            && win.host_id == host_id
+        {
+            return Some(self.last_host_idx);
+        }
+        let idx = self.windows.iter().position(|w| w.host_id == host_id)?;
+        self.last_host_idx = idx;
+        Some(idx)
+    }
+
+    fn window_index_by_local_token(&mut self, local_win_id: u32, host_token: u64) -> Option<usize> {
+        if let Some(win) = self.windows.get(self.last_host_idx)
+            && win.local_win_id == local_win_id
+            && win.host_token == host_token
+        {
+            return Some(self.last_host_idx);
+        }
+        let idx = self
+            .windows
+            .iter()
+            .position(|w| w.local_win_id == local_win_id && w.host_token == host_token)?;
+        self.last_host_idx = idx;
+        Some(idx)
     }
 
     pub fn by_local_id(&self, local_win_id: u32) -> Option<&MappedSurfaceV2> {
@@ -929,13 +1037,12 @@ impl WindowSurfaceTableV2 {
                     is_open: false,
                     sizes: WindowSizes::new(),
                 });
+                self.last_host_idx = self.windows.len() - 1;
                 MetaResultV2::Mapped { host_id, host_token }
             }
             MetaOpV2::Update => {
-                let Some(target_idx) = self
-                    .windows
-                    .iter()
-                    .position(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                let Some(target_idx) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
@@ -973,13 +1080,15 @@ impl WindowSurfaceTableV2 {
                 win.parent_host_id = new_parent_host_id;
                 win.kind = meta.decoded_kind();
                 win.modal_scope = new_modal_scope;
-                let new_title = meta.title_str();
-                if !new_title.is_empty() {
-                    win.title = new_title;
+                let new_title = meta.title_slice();
+                if !new_title.is_empty() && win.title != new_title {
+                    win.title.clear();
+                    win.title.push_str(new_title);
                 }
-                let new_app_id = meta.app_id_str();
-                if !new_app_id.is_empty() {
-                    win.app_id = new_app_id;
+                let new_app_id = meta.app_id_slice();
+                if !new_app_id.is_empty() && win.app_id != new_app_id {
+                    win.app_id.clear();
+                    win.app_id.push_str(new_app_id);
                 }
                 win.has_frame = (meta.flags & META_FLAG_HAS_FRAME) != 0;
                 win.resizable = meta.resizable();
@@ -996,14 +1105,13 @@ impl WindowSurfaceTableV2 {
                 MetaResultV2::Updated(win.host_id)
             }
             MetaOpV2::Unmap => {
-                let Some(pos) = self
-                    .windows
-                    .iter()
-                    .position(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                let Some(pos) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
                 let removed = self.windows.remove(pos);
+                self.last_host_idx = 0;
                 for child in &mut self.windows {
                     if child.parent_host_id == Some(removed.host_id) {
                         child.parent_host_id = None;
@@ -1041,13 +1149,12 @@ impl WindowSurfaceTableV2 {
                 }
             }
             MetaOpV2::AckConfigure => {
-                let Some(win) = self
-                    .windows
-                    .iter_mut()
-                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                let Some(idx) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
+                let win = &mut self.windows[idx];
                 win.sizes.numbered |= meta.configure_serial >> REQUEST_SHIFT != 0;
                 MetaResultV2::AckedConfigure {
                     host_id: win.host_id,
@@ -1086,9 +1193,10 @@ impl WindowSurfaceTableV2 {
     /// any open or queued resize requests from a prior connection so the reconnected guest starts
     /// with a clean resize state.
     pub fn set_window_numbered_resizes(&mut self, host_id: HostWindowId, numbered: bool) -> bool {
-        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+        let Some(idx) = self.window_index_by_host(host_id) else {
             return false;
         };
+        let win = &mut self.windows[idx];
         let (local_id, token) = (win.local_win_id, win.host_token);
         win.sizes.set_numbered(numbered);
         self.poll_queue
@@ -1102,9 +1210,10 @@ impl WindowSurfaceTableV2 {
         if request == 0 {
             return false;
         }
-        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+        let Some(idx) = self.window_index_by_host(host_id) else {
             return false;
         };
+        let win = &mut self.windows[idx];
         let before = win.sizes.open.len();
         win.sizes.open.retain(|open| open.0 != request);
         win.sizes.open.len() != before
@@ -1132,11 +1241,7 @@ impl WindowSurfaceTableV2 {
                 return PresentResultV2::RejectedInvalid;
             }
         }
-        let Some(idx) = self
-            .windows
-            .iter()
-            .position(|w| w.local_win_id == desc.local_win_id && w.host_token == desc.host_token)
-        else {
+        let Some(idx) = self.window_index_by_local_token(desc.local_win_id, desc.host_token) else {
             self.rejected_presents = self.rejected_presents.saturating_add(1);
             return PresentResultV2::RejectedStaleToken;
         };
@@ -1186,7 +1291,8 @@ impl WindowSurfaceTableV2 {
     /// Promotes any `pending` frame of `host_id` to `front` and returns an immutable `Arc`
     /// snapshot safe to pass to compositing or capture without locking across presents.
     pub fn latch_front(&mut self, host_id: HostWindowId) -> Option<Arc<FrameV2>> {
-        let win = self.windows.iter_mut().find(|w| w.host_id == host_id)?;
+        let idx = self.window_index_by_host(host_id)?;
+        let win = &mut self.windows[idx];
         if let Some(next_frame) = win.pending.take()
             && let Some(prev_front) = win.front.replace(next_frame)
         {
@@ -1199,7 +1305,8 @@ impl WindowSurfaceTableV2 {
 
     /// Returns true when the desktop should show this window.
     pub fn opens(&mut self, host_id: HostWindowId, now_ns: u64) -> bool {
-        self.windows.iter_mut().find(|w| w.host_id == host_id).is_some_and(|w| w.opens(now_ns))
+        self.window_index_by_host(host_id)
+            .is_some_and(|idx| self.windows[idx].opens(now_ns))
     }
 
     /// Enqueues a targeted `POLL_V2` event for `host_id` and keeps the total queue depth bounded.
@@ -1214,9 +1321,10 @@ impl WindowSurfaceTableV2 {
         scale_milli: u64,
         state_flags: u64,
     ) -> bool {
-        let Some(win) = self.windows.iter_mut().find(|w| w.host_id == host_id) else {
+        let Some(idx) = self.window_index_by_host(host_id) else {
             return false;
         };
+        let win = &mut self.windows[idx];
         let (id, token) = (win.local_win_id, win.host_token);
         let encode = |kind, (a, b), flags| PollEventV2::encode(kind, a, b, id, token, scale_milli, flags);
         let Some(mut ev) = encode(kind, (a, b), state_flags) else {
@@ -1227,9 +1335,14 @@ impl WindowSurfaceTableV2 {
         let same = |old: &PollEventV2, kind| {
             old.kind() == kind && old.local_win_id() == ev.local_win_id() && old.r8 == ev.r8
         };
-        if kind == MOTION && self.poll_queue.back().is_some_and(|old| same(old, MOTION)) {
-            self.poll_queue.pop_back();
-        } else if kind == PLACE {
+        if kind == MOTION
+            && let Some(last) = self.poll_queue.back_mut()
+            && same(last, MOTION)
+        {
+            *last = ev;
+            return true;
+        }
+        if kind == PLACE {
             self.poll_queue.retain(|old| !same(old, PLACE));
         } else if (kind == RESIZE || correction.is_some())
             && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
@@ -1289,7 +1402,7 @@ impl WindowSurfaceTableV2 {
     }
 }
 
-fn decode_c_utf8(bytes: &[u8]) -> String {
+fn decode_c_utf8_str(bytes: &[u8]) -> &str {
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    String::from(core::str::from_utf8(&bytes[..len]).unwrap_or("").trim())
+    core::str::from_utf8(&bytes[..len]).unwrap_or("").trim()
 }

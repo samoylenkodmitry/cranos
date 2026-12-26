@@ -1012,6 +1012,74 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_virtio_dual_os_probe (Phase 19: 4-vCPU simultaneous SMP + remote
+            # MSI-X + VirtIO-PCI Modern 1AF4:1042/1041/1050 + concurrent Dual-OS Linux+Windows!).
+            p19_code, raw_p19 = client.post_json("/vm/vtx_virtio_dual_os_probe", {})
+            p19_resp = json.loads(raw_p19)
+            print(
+                f"POST /vm/vtx_virtio_dual_os_probe -> HTTP {p19_code}: {json.dumps(p19_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p19_code == 200, (p19_code, p19_resp)
+                assert p19_resp["supported"] is True, p19_resp
+                assert p19_resp["ok"] is True, p19_resp
+                assert p19_resp["smp4_all_in_vmx_simultaneously"] is True, p19_resp
+                assert p19_resp["smp4_apics_distinct"] is True, p19_resp
+                assert len(set(p19_resp["smp4_host_apics"])) == 4, p19_resp
+                assert p19_resp["smp4_alive_mask"] == 0xF, p19_resp
+                assert p19_resp["smp4_atomic_counter"] == 2000, p19_resp
+                assert p19_resp["smp4_ring_ipis"] == [2, 2, 2, 2], p19_resp
+                assert p19_resp["smp4_remote_msix_vcpu2"] == 1, p19_resp
+                assert p19_resp["vmod_ecam_discovered"] is True, p19_resp
+                assert p19_resp["vmod_msix_deliveries_base"] >= 7, p19_resp
+                assert p19_resp["vmod_snapshot_bytes"] > 0, p19_resp
+                assert p19_resp["vmod_snapshot_crc_ok"] is True, p19_resp
+                assert p19_resp["vmod_cow_fork_a_us"] < 1000, p19_resp
+                assert p19_resp["vmod_cow_fork_b_us"] < 1000, p19_resp
+                assert p19_resp["vmod_blk_isolated"] is True, p19_resp
+                assert p19_resp["vmod_net_isolated"] is True, p19_resp
+                assert p19_resp["vmod_gpu_crc_base"] != p19_resp["vmod_gpu_crc_a"], p19_resp
+                assert p19_resp["vmod_gpu_crc_base"] != p19_resp["vmod_gpu_crc_b"], p19_resp
+                assert p19_resp["vmod_gpu_crc_a"] != p19_resp["vmod_gpu_crc_b"], p19_resp
+                assert p19_resp["vmod_base_preserved"] is True, p19_resp
+                assert p19_resp["dual_os_simultaneous"] is True, p19_resp
+                assert p19_resp["dual_os_strictly_isolated"] is True, p19_resp
+                assert p19_resp["linux_host_apic"] != p19_resp["windows_host_apic"], p19_resp
+                assert p19_resp["linux_vpid"] != p19_resp["windows_vpid"], p19_resp
+                assert p19_resp["linux_eptp"] != p19_resp["windows_eptp"], p19_resp
+                assert p19_resp["linux_clone_ok"] is True, p19_resp
+                assert p19_resp["windows_clone_ok"] is True, p19_resp
+                assert p19_resp["linux_base_preserved"] is True, p19_resp
+                assert p19_resp["windows_base_preserved"] is True, p19_resp
+                assert p19_resp["linux_fb_crc32"] != p19_resp["windows_fb_crc32"], p19_resp
+                assert p19_resp["arena_bytes_after"] == 0, p19_resp
+                print(
+                    f"PASS Intel VT-x Phase 19 VirtIO-PCI Modern + 4-vCPU SMP + Concurrent Dual-OS: "
+                    f"smp4_apics={p19_resp['smp4_host_apics']} smp4_us={p19_resp['smp4_wall_us']} "
+                    f"atomics={p19_resp['smp4_atomic_counter']} ring_ipis={p19_resp['smp4_ring_ipis']} "
+                    f"remote_msix={p19_resp['smp4_remote_msix_vcpu2']} "
+                    f"vmod_msix={p19_resp['vmod_msix_deliveries_base']} "
+                    f"vmod_forks=(A:{p19_resp['vmod_cow_fork_a_us']}us,B:{p19_resp['vmod_cow_fork_b_us']}us) "
+                    f"dual_os=(linux_apic:{p19_resp['linux_host_apic']}/vpid:{p19_resp['linux_vpid']} || "
+                    f"win_apic:{p19_resp['windows_host_apic']}/vpid:{p19_resp['windows_vpid']}, "
+                    f"win_ovmf={p19_resp['windows_ovmf_present']}, win_pid={p19_resp['windows_pid']}) "
+                    f"arena_after={p19_resp['arena_bytes_after']}",
+                    flush=True,
+                )
+            else:
+                assert p19_code == 501, (p19_code, p19_resp)
+                assert p19_resp["supported"] is False, p19_resp
+                assert p19_resp["ok"] is False, p19_resp
+                assert isinstance(p19_resp["error"], str) and p19_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p19_resp
+                print(
+                    f"PASS Intel VT-x Phase 19 VirtIO-Modern + Dual-OS probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p19_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

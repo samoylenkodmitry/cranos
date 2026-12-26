@@ -500,7 +500,7 @@ fn a_slow_disk_is_shown_and_needs_a_click() {
 fn the_memory_of_a_closed_program_goes_to_the_disk_before_the_volumes_save() {
     let mut desk = Desk::new(&[]);
     assert_eq!(desk.begin(RESTART, Origin::Person), [Step::Eject]);
-    desk.disks = Disks::Copying(vec!["Browser".into()]);
+    desk.disks = Disks::Held(vec![Hold::Copy("Browser".into())]);
     assert_eq!(desk.wait(600, 0), [], "no time limit may cut the copy off");
     let view = desk.view();
     assert_eq!(view.lines, ["Browser is being saved and comes back at the next start."]);
@@ -516,6 +516,42 @@ fn the_memory_of_a_closed_program_goes_to_the_disk_before_the_volumes_save() {
     assert_eq!(desk.view().anyway, None);
     desk.disks = Disks::Clean;
     assert_eq!(desk.wait(1, 0), [Step::Finish(RESTART)]);
+}
+
+/// The panel never waits without a text, and the person can always go on.
+#[test]
+fn each_reason_that_holds_a_restart_has_a_text_and_a_way_on() {
+    let reasons = [
+        (Hold::Copy("Browser".into()), "Browser is being saved"),
+        (Hold::List, "CranOS saves the list of the closed programs. Without this"),
+        (Hold::OldMemory, "CranOS deletes old memory of closed programs from the disk. Without this"),
+        (Hold::File, "CranOS makes room on the disk"),
+        (Hold::Prepared, "CranOS ends a program that it started in the background."),
+    ];
+    for (hold, text) in reasons {
+        let mut desk = Desk::new(&[]);
+        desk.begin(RESTART, Origin::Person);
+        desk.disks = Disks::Held(vec![hold.clone()]);
+        desk.wait(1, 0);
+        let view = desk.view();
+        assert!(view.lines.len() == 1 && view.lines[0].starts_with(text), "{:?}", view.lines);
+        assert_eq!((view.cancel, view.anyway), (Some("Cancel"), Some("Restart Anyway")), "{hold:?}");
+        desk.end.anyway(desk.now);
+        assert_eq!(desk.wait(1, 0), [Step::DropCopies], "{hold:?}");
+        desk.disks = Disks::Clean;
+        assert_eq!(desk.wait(1, 0), [Step::Finish(RESTART)], "{hold:?}");
+
+        // Nobody is at the computer. The message has the reason too.
+        let mut desk = Desk::new(&[]);
+        desk.begin(RESTART, Origin::Remote);
+        desk.disks = Disks::Held(vec![hold.clone()]);
+        desk.wait(100, 0);
+        assert!(matches!(desk.end.outcome(), Outcome::OutOfTime(names) if names.len() == 1), "{hold:?}");
+        let message = desk.end.take_message().unwrap();
+        let why = if hold == Hold::Copy("Browser".into()) { "CranOS still saves Browser." } else { "CranOS " };
+        assert!(message.starts_with(&format!("The computer did not restart. {why}")), "{message}");
+        assert!(!message.contains("Without this"), "{message}");
+    }
 }
 
 #[test]

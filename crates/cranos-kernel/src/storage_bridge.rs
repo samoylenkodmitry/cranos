@@ -1694,8 +1694,11 @@ impl Service {
             return if view.generation == 0 && !saves_home { Disks::Clean } else { Disks::InUse };
         };
         // The memory of a closed program can go into a file of a volume, so the eject comes after it.
-        if (eject.ticket.is_none() || view.generation == 0) && save::holds_eject(view.generation != 0) {
-            return Disks::Copying(save::busy().into_iter().map(|copy| copy.label).collect());
+        if eject.ticket.is_none() || view.generation == 0 {
+            let holds = save::holds(view.generation != 0);
+            if !holds.is_empty() {
+                return Disks::Held(holds);
+            }
         }
         match eject::step_last_eject(eject, view, user_eject_pending, saves_home) {
             LastStep::Status(status) => return status,

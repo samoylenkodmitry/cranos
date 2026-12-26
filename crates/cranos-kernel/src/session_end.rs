@@ -506,7 +506,10 @@ fn run(steps: Vec<Step>) {
                 SAVES_DISKS.store(true, Ordering::Release);
                 storage_bridge::begin_last_eject();
             }
-            Step::DropCopies => crate::vm_snapshot_store::save::abandon(),
+            Step::DropCopies => {
+                crate::vm_snapshot_store::save::abandon();
+                crate::prepare::abandon();
+            }
             Step::Finish(goal) => *FINISH.lock() = Some(goal),
         }
     }

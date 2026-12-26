@@ -26,10 +26,10 @@ pub const PACKED_SNAPSHOT_MAGIC: &[u8; 8] = b"CRANDSK3";
 pub const SNAPSHOT_STORE_INDEX_MAGIC: &[u8; 8] = b"CRANIDX1";
 pub const SNAPSHOT_STORE_INDEX_BYTES: usize = 4096;
 pub const MAX_SNAPSHOT_STORE_SLOTS: usize = 32;
-/// An older CranOS knows only so many entries. It ignores the other ones and drops them with its next write.
+// An older CranOS knows only so many entries. It ignores the other ones and drops them with its next write.
 const OLD_STORE_SLOTS: usize = 16;
 const CLEAN_MAGIC: &[u8; 8] = b"CRANCLN1";
-/// Each program of the catalog has a name of its own and one with the other programs of its home.
+// Each program of the catalog has a name of its own and one with the other programs of its home.
 const MAX_CLEAN_MARKS: usize = 2 * crate::linux_app::MAX_ENTRIES;
 pub const SNAPSHOT_COOKIE_MAGIC: &[u8; 8] = b"CRNSCKY1";
 pub const SNAPSHOT_COOKIE_VERSION: u32 = 1;
@@ -325,12 +325,24 @@ impl Default for SmpVcpuSnapshot {
     }
 }
 
+/// Writes the cache slot name into caller-owned `out` after clearing it (0 allocations when capacity suffices).
+pub fn cache_name_into(slot: &str, out: &mut String) {
+    out.clear();
+    if !slot.starts_with("base:") {
+        out.push_str("app:");
+    }
+    out.push_str(slot);
+}
+
 /// Base slots already carry their prefix. Application slots use the container key.
 pub fn cache_name(slot: &str) -> String {
     if slot.starts_with("base:") {
         String::from(slot)
     } else {
-        alloc::format!("app:{slot}")
+        let mut out = String::with_capacity(4 + slot.len());
+        out.push_str("app:");
+        out.push_str(slot);
+        out
     }
 }
 
@@ -338,13 +350,19 @@ pub fn cache_name(slot: &str) -> String {
 /// can start the same program with different homes.
 pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let Some(home) = home else { return String::from(container_key) };
+    let Some(home) = home else {
+        return String::from(container_key);
+    };
     let mut h = Sha256::new();
     h.update((container_key.len() as u64).to_le_bytes());
     h.update(container_key);
     h.update(home);
     // The store takes names of 128 bytes.
-    let prefix_len = container_key.chars().filter(char::is_ascii).take(100).count();
+    let prefix_len = container_key
+        .chars()
+        .filter(char::is_ascii)
+        .take(100)
+        .count();
     let mut slot = String::with_capacity(prefix_len + 1 + 16);
     for ch in container_key.chars().filter(char::is_ascii).take(100) {
         slot.push(ch);
@@ -434,7 +452,7 @@ pub struct PlatformSnapshot {
 /// Per-clone metadata injected by the hypervisor into the guest's `HC_SNAPSHOT_READY`
 /// cookie page right before `VMRUN` so each restored clone receives fresh wall-clock time,
 /// unique cryptographic entropy, and its own target URL / file path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnapshotCookie {
     pub flags: u32,
     pub restore_gen: u64,
@@ -456,31 +474,14 @@ pub struct SnapshotCookie {
     pub zone: Option<Zone>,
 }
 
-impl Default for SnapshotCookie {
-    fn default() -> Self {
-        Self {
-            flags: 0,
-            restore_gen: 0,
-            epoch_secs: 0,
-            rng64: [0; 4],
-            launch_program: String::new(),
-            launch_home: String::new(),
-            launch_flags: String::new(),
-            open_url: String::new(),
-            open_file: String::new(),
-            launch_mounts: String::new(),
-            launch_share_group: String::new(),
-            zone: None,
-        }
-    }
-}
-
 /// Reads the `CRNSCKY1` cookie protocol version from a 12-byte guest header slice.
 pub fn cookie_version_from_header(header: &[u8]) -> Option<u32> {
     if header.len() < 12 || &header[0..8] != SNAPSHOT_COOKIE_MAGIC {
         return None;
     }
-    Some(u32::from_le_bytes([header[8], header[9], header[10], header[11]]))
+    Some(u32::from_le_bytes([
+        header[8], header[9], header[10], header[11],
+    ]))
 }
 
 /// Returns `true` when a captured `base:{image}` snapshot whose guest helper advertised
@@ -653,7 +654,9 @@ impl SnapshotCookie {
         } else {
             (String::new(), String::new())
         };
-        let zone = bytes.get(SNAPSHOT_COOKIE_ZONE..).filter(|_| version == SNAPSHOT_COOKIE_VERSION_V2);
+        let zone = bytes
+            .get(SNAPSHOT_COOKIE_ZONE..)
+            .filter(|_| version == SNAPSHOT_COOKIE_VERSION_V2);
         Ok(Self {
             zone: zone.and_then(Zone::from_guest_block),
             flags,
@@ -703,8 +706,14 @@ impl SnapshotManifest {
     /// The card that this copy needs. `render_base` is the address of the virtual card.
     pub fn card(&self, render_base: u64) -> Option<CardToken> {
         let platform = self.platform.as_ref()?;
-        let has_card = platform.virtio_devs.iter().any(|device| device.base_gpa == render_base);
-        has_card.then(|| CardToken { program: platform.app_key.clone(), copy: platform.capture_tsc })
+        let has_card = platform
+            .virtio_devs
+            .iter()
+            .any(|device| device.base_gpa == render_base);
+        has_card.then(|| CardToken {
+            program: platform.app_key.clone(),
+            copy: platform.capture_tsc,
+        })
     }
 
     /// Apply the same checks to RAM, persistent slots and legacy per-program files.
@@ -736,27 +745,16 @@ impl SnapshotManifest {
 /// guest follows the size of CranOS and the memory map of the computer, so each start can change it.
 /// A clone of the common system has the automatic size, also when the person chose a size.
 pub fn kept_size(configured_mib: usize, today_mib: usize, is_common: bool) -> usize {
-    if configured_mib == 0 || is_common { 0 } else { today_mib }
+    if configured_mib == 0 || is_common {
+        0
+    } else {
+        today_mib
+    }
 }
 
 fn kept_size_fits(kept_mib: usize, expected_mib: usize) -> bool {
-    kept_mib == expected_mib || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
-}
-
-fn push_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u32(out: &mut Vec<u8>, v: u32) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_u64(out: &mut Vec<u8>, v: u64) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-fn push_seg(out: &mut Vec<u8>, s: SegmentSnapshot) {
-    push_u16(out, s.selector);
-    push_u16(out, s.attrib);
-    push_u32(out, s.limit);
-    push_u64(out, s.base);
+    kept_mib == expected_mib
+        || expected_mib == 0 && (64..=crate::guest_memory::MAX_GUEST_RAM_MIB).contains(&kept_mib)
 }
 
 fn rd_u16(b: &[u8], pos: &mut usize) -> Result<u16, &'static str> {
@@ -887,12 +885,30 @@ fn manifest_body_len(m: &SnapshotManifest) -> Result<(u32, usize, bool), &'stati
         }
         body_len += 4 + 4 + 1;
         for app in &group.apps {
-            let plen = u8::try_from(app.program.len()).map_err(|_| "the name of a program is too long")?;
-            let llen = u8::try_from(app.label.len()).map_err(|_| "the name of a program is too long")?;
+            let plen =
+                u8::try_from(app.program.len()).map_err(|_| "the name of a program is too long")?;
+            let llen =
+                u8::try_from(app.label.len()).map_err(|_| "the name of a program is too long")?;
             body_len += 4 + 4 + 1 + usize::from(plen) + 1 + usize::from(llen);
         }
     }
     Ok((version, body_len, has_image_id))
+}
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+fn push_seg(out: &mut Vec<u8>, s: SegmentSnapshot) {
+    push_u16(out, s.selector);
+    push_u16(out, s.attrib);
+    push_u32(out, s.limit);
+    push_u64(out, s.base);
 }
 
 fn append_manifest_with_hash(
@@ -1100,8 +1116,11 @@ fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> 
         *pos += len;
         Ok(bytes)
     }
-    let mut group =
-        SavedGroup { capabilities: rd_u32(body, pos)?, next_app_id: rd_u32(body, pos)?, ..SavedGroup::default() };
+    let mut group = SavedGroup {
+        capabilities: rd_u32(body, pos)?,
+        next_app_id: rd_u32(body, pos)?,
+        ..SavedGroup::default()
+    };
     let count = take(body, pos, 1)?[0] as usize;
     if count > MAX_ZYGOTE_APPS_PER_GROUP {
         return Err("too many programs in the copy of a shared guest");
@@ -1111,10 +1130,16 @@ fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> 
         let (app_id, guest_pid) = (rd_u32(body, pos)?, rd_u32(body, pos)?);
         let mut text = || {
             let len = take(body, pos, 1)?[0] as usize;
-            let text = core::str::from_utf8(take(body, pos, len)?).map_err(|_| "a name is no text")?;
+            let text =
+                core::str::from_utf8(take(body, pos, len)?).map_err(|_| "a name is no text")?;
             Ok::<_, &'static str>(String::from(text))
         };
-        group.apps.push(SavedApp { app_id, guest_pid, program: text()?, label: text()? });
+        group.apps.push(SavedApp {
+            app_id,
+            guest_pid,
+            program: text()?,
+            label: text()?,
+        });
     }
     Ok(group)
 }
@@ -1269,34 +1294,38 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
         unreachable!("chunk_count * CHUNK_WIRE_BYTES would have succeeded above");
     };
     let platform = if ver >= SNAPSHOT_VERSION_V2 {
-        if pos + 6 > body.len() {
+        let Some(plat) = body.get(pos..pos + PLATFORM_V2_FIXED_BYTES) else {
             return Err("truncated v2 platform header");
-        }
-        let pic_icw_step = body[pos];
-        let pic_has_icw4 = body[pos + 1] != 0;
-        let uart_mcr = body[pos + 2];
-        let uart_scr = body[pos + 3];
-        let pit_access = body[pos + 4];
-        let pit_periodic = body[pos + 5] != 0;
-        pos += 6;
-        let pit_period = rd_u64(body, &mut pos)?;
-        let capture_tsc = rd_u64(body, &mut pos)?;
-        let apic_base = rd_u64(body, &mut pos)?;
-        let tpr = rd_u32(body, &mut pos)?;
-        let ldr = rd_u32(body, &mut pos)?;
-        let dfr = rd_u32(body, &mut pos)?;
-        let svr = rd_u32(body, &mut pos)?;
-        let icr_lo = rd_u32(body, &mut pos)?;
-        let icr_hi = rd_u32(body, &mut pos)?;
-        let mut lvt = [0u32; 6];
-        for slot in &mut lvt {
-            *slot = rd_u32(body, &mut pos)?;
-        }
-        let timer_init = rd_u32(body, &mut pos)?;
-        let timer_dcr = rd_u32(body, &mut pos)?;
-        let cookie_gpa = rd_u64(body, &mut pos)?;
-        let cookie_gva = rd_u64(body, &mut pos)?;
-        let vdev_count = rd_u16(body, &mut pos)? as usize;
+        };
+        pos += PLATFORM_V2_FIXED_BYTES;
+        let pic_icw_step = plat[0];
+        let pic_has_icw4 = plat[1] != 0;
+        let uart_mcr = plat[2];
+        let uart_scr = plat[3];
+        let pit_access = plat[4];
+        let pit_periodic = plat[5] != 0;
+        let pit_period = le_u64(&plat[6..14]);
+        let capture_tsc = le_u64(&plat[14..22]);
+        let apic_base = le_u64(&plat[22..30]);
+        let tpr = le_u32(&plat[30..34]);
+        let ldr = le_u32(&plat[34..38]);
+        let dfr = le_u32(&plat[38..42]);
+        let svr = le_u32(&plat[42..46]);
+        let icr_lo = le_u32(&plat[46..50]);
+        let icr_hi = le_u32(&plat[50..54]);
+        let lvt = [
+            le_u32(&plat[54..58]),
+            le_u32(&plat[58..62]),
+            le_u32(&plat[62..66]),
+            le_u32(&plat[66..70]),
+            le_u32(&plat[70..74]),
+            le_u32(&plat[74..78]),
+        ];
+        let timer_init = le_u32(&plat[78..82]);
+        let timer_dcr = le_u32(&plat[82..86]);
+        let cookie_gpa = le_u64(&plat[86..94]);
+        let cookie_gva = le_u64(&plat[94..102]);
+        let vdev_count = le_u16(&plat[102..104]) as usize;
         if vdev_count > MAX_SNAPSHOT_VIRTIO_DEVS {
             return Err("too many snapshot virtio devices");
         }
@@ -1375,7 +1404,9 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                 ..SnapshotImage::default()
             };
             if ver >= SNAPSHOT_VERSION_V4 {
-                let digest = body.get(pos..pos + 32).ok_or("truncated snapshot image ID")?;
+                let digest = body
+                    .get(pos..pos + 32)
+                    .ok_or("truncated snapshot image ID")?;
                 image.superblock_sha256.copy_from_slice(digest);
                 pos += 32;
             }
@@ -1454,7 +1485,11 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
         } else {
             (String::new(), SnapshotImage::default(), 0, Vec::new())
         };
-        let group = if ver >= SNAPSHOT_VERSION_V5 { Some(read_group(body, &mut pos)?) } else { None };
+        let group = if ver >= SNAPSHOT_VERSION_V5 {
+            Some(read_group(body, &mut pos)?)
+        } else {
+            None
+        };
         Some(PlatformSnapshot {
             pic_icw_step,
             pic_has_icw4,
@@ -1547,7 +1582,10 @@ pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &
 }
 
 /// The header of an entry with packed chunks. `stored` has the length of each chunk on the disk.
-pub fn encode_packed_header(m: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
+pub fn encode_packed_header(
+    m: &SnapshotManifest,
+    stored: &[u32],
+) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
     if stored.len() != m.chunks.len() {
         return Err("disk snapshot payload count mismatch");
     }
@@ -1591,7 +1629,11 @@ fn encode_header_into(
 
     out.clear();
     out.reserve(aligned_header_len);
-    out.extend_from_slice(if stored.is_some() { PACKED_SNAPSHOT_MAGIC } else { DISK_SNAPSHOT_MAGIC });
+    out.extend_from_slice(if stored.is_some() {
+        PACKED_SNAPSHOT_MAGIC
+    } else {
+        DISK_SNAPSHOT_MAGIC
+    });
     push_u32(out, aligned_header_len as u32);
     push_u32(out, manifest_len as u32);
     push_u32(out, chunk_count as u32);
@@ -1654,7 +1696,12 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
     }
     pos = 24 + manifest_len;
     let mut chunk_offsets = Vec::with_capacity(chunk_count);
-    for (i, rec) in bytes[pos..pos + chunk_count * 8].as_chunks::<8>().0.iter().enumerate() {
+    for (i, rec) in bytes[pos..pos + chunk_count * 8]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let off = le_u64(rec);
         if off < header_len as u64 || !off.is_multiple_of(DISK_SNAPSHOT_ALIGN as u64) {
             return Err("invalid disk snapshot chunk offset");
@@ -1718,7 +1765,8 @@ pub fn encode_disk_snapshot(
     let mut offsets = Vec::new();
     encode_disk_header_into(m, &mut out, &mut offsets)?;
     if let Some((&last_off, last_desc)) = offsets.last().zip(m.chunks.last()) {
-        let last_padded = (last_desc.byte_len as usize).div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
+        let last_padded =
+            (last_desc.byte_len as usize).div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
         if let Some(total) = (last_off as usize).checked_add(last_padded) {
             out.reserve(total.saturating_sub(out.len()));
         }
@@ -1779,8 +1827,20 @@ pub struct SnapshotPrefetch {
 
 impl SnapshotPrefetch {
     pub fn new(index: &SnapshotStoreIndex) -> Self {
+        let n = index.slots.len();
+        if n <= MAX_SNAPSHOT_STORE_SLOTS {
+            let mut ranked = [((0u8, 0u32, 0u64), 0usize); MAX_SNAPSHOT_STORE_SLOTS];
+            for (i, slot) in index.slots.iter().enumerate() {
+                ranked[i] = (index.rank(slot), i);
+            }
+            ranked[..n].sort_unstable_by_key(|&(rank, idx)| (rank, idx));
+            let mut remaining = Vec::with_capacity(n);
+            for &(_, idx) in &ranked[..n] {
+                remaining.push(index.slots[idx].clone());
+            }
+            return Self { remaining };
+        }
         let mut remaining = index.slots.clone();
-        // The last one comes first: the programs of the person, then the prepared ones by their use.
         remaining.sort_by_key(|slot| index.rank(slot));
         Self { remaining }
     }
@@ -1799,7 +1859,7 @@ impl SnapshotPrefetch {
     }
 }
 
-/// An older CranOS kept one started Linux for each image.
+// An older CranOS kept one started Linux for each image.
 fn is_image_base(slot: &SnapshotStoreSlot) -> bool {
     slot.app_key.starts_with("base:") && !slot.app_key.starts_with("base:@")
 }
@@ -1956,7 +2016,7 @@ impl SnapshotStoreIndex {
         self.find_place(capacity_bytes, need_bytes, allow_reuse_key, 0)
     }
 
-    /// Leaves `reserve` sixteenths of its size free behind each copy.
+    // Leaves `reserve` sixteenths of its size free behind each copy.
     fn find_place(
         &self,
         capacity_bytes: u64,
@@ -1976,7 +2036,8 @@ impl SnapshotStoreIndex {
                 if allow_reuse_key != Some(s.app_key.as_str()) {
                     occupied[len] = (
                         s.offset,
-                        s.offset.saturating_add(aligned_slot_size(s.byte_len, reserve)),
+                        s.offset
+                            .saturating_add(aligned_slot_size(s.byte_len, reserve)),
                     );
                     len += 1;
                 }
@@ -2000,7 +2061,8 @@ impl SnapshotStoreIndex {
             .map(|s| {
                 (
                     s.offset,
-                    s.offset.saturating_add(aligned_slot_size(s.byte_len, reserve)),
+                    s.offset
+                        .saturating_add(aligned_slot_size(s.byte_len, reserve)),
                 )
             })
             .collect();
@@ -2021,25 +2083,46 @@ impl SnapshotStoreIndex {
         let n = self.slots.len();
         debug_assert!(n <= PLANNER_STACK_LIMIT);
         let mut metas = [SlotPlanMeta::default(); PLANNER_STACK_LIMIT];
+        let mut key_hashes = [0u64; PLANNER_STACK_LIMIT];
+        let has_notes = !self.notes.is_empty();
+        let has_held = !self.held.is_empty();
         for (i, slot) in self.slots.iter().enumerate() {
-            let note = self.note(&slot.app_key);
+            let note = if has_notes {
+                self.note(&slot.app_key)
+            } else {
+                None
+            };
             let is_prepared = note.is_some_and(|n| n.prepared);
             let used = note.map_or(0, |n| n.used);
             let rank = if is_prepared {
                 (0, used, slot.generation)
             } else {
-                (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+                (
+                    if slot.app_key.starts_with("base:") {
+                        1
+                    } else {
+                        2
+                    },
+                    0,
+                    slot.generation,
+                )
             };
+            key_hashes[i] = fnv1a_64(slot.app_key.as_bytes());
             metas[i] = SlotPlanMeta {
                 offset: slot.offset,
-                end_no_reserve: slot.offset.saturating_add(aligned_slot_size(slot.byte_len, 0)),
-                end_with_reserve: slot.offset.saturating_add(aligned_slot_size(slot.byte_len, 1)),
-                entry_bytes: slot_bytes(slot.app_key.len()) + program_note::bytes(slot.app_key.len()),
+                end_no_reserve: slot
+                    .offset
+                    .saturating_add(aligned_slot_size(slot.byte_len, 0)),
+                end_with_reserve: slot
+                    .offset
+                    .saturating_add(aligned_slot_size(slot.byte_len, 1)),
+                entry_bytes: slot_bytes(slot.app_key.len())
+                    + program_note::bytes(slot.app_key.len()),
                 rank,
                 used,
                 has_note: note.is_some(),
                 is_prepared,
-                is_held: self.is_held(&slot.app_key),
+                is_held: has_held && self.is_held(&slot.app_key),
                 is_base: slot.app_key.starts_with("base:"),
                 is_old_image_base: is_image_base(slot),
                 is_linux_base: slot.app_key == crate::linux_base::KEY,
@@ -2047,8 +2130,13 @@ impl SnapshotStoreIndex {
             };
         }
         for i in 0..n {
+            let hi = key_hashes[i];
+            let li = self.slots[i].app_key.len();
             for j in (i + 1)..n {
-                if self.slots[i].app_key == self.slots[j].app_key {
+                if key_hashes[j] == hi
+                    && self.slots[j].app_key.len() == li
+                    && self.slots[i].app_key == self.slots[j].app_key
+                {
                     metas[i].same_key_mask |= 1u64 << j;
                     metas[j].same_key_mask |= 1u64 << i;
                 }
@@ -2059,37 +2147,174 @@ impl SnapshotStoreIndex {
     }
 
     fn clean_len_after_replace(&self, key: &str) -> usize {
+        if self.clean.is_empty() {
+            return 0;
+        }
         let mark = crate::kept_memory::mark(key);
         let removed_mark = usize::from(self.clean.contains(&mark));
         self.clean.len() - removed_mark
     }
 
-    fn alive_after_remove(&self, all_mask: u64, key: &str) -> u64 {
+    fn alive_after_remove(&self, all_mask: u64, key: &str) -> (u64, u64) {
         let mut alive = all_mask;
+        let mut key_mask = 0u64;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.app_key == key {
-                alive &= !(1u64 << i);
+                let bit = 1u64 << i;
+                alive &= !bit;
+                key_mask |= bit;
             }
         }
-        alive
+        (alive, key_mask)
     }
 
-    fn commit_evictions(
+    fn commit_evictions_into(
         &mut self,
+        metas: &[SlotPlanMeta],
         replace_key: Option<&str>,
+        replace_mask: u64,
         evicted: &[usize],
-    ) -> Vec<String> {
-        let mut removed = Vec::with_capacity(evicted.len());
+        removed_out: &mut Vec<String>,
+    ) {
+        removed_out.clear();
+        removed_out.reserve(evicted.len());
+        let mut remove_mask = replace_mask;
         for &idx in evicted {
-            removed.push(self.slots[idx].app_key.clone());
+            remove_mask |= metas[idx].same_key_mask;
+            removed_out.push(core::mem::take(&mut self.slots[idx].app_key));
         }
-        if let Some(key) = replace_key {
-            self.replace(key);
+        if remove_mask != 0 {
+            let mut slot_idx = 0usize;
+            self.slots.retain(|_| {
+                let keep = (remove_mask & (1u64 << slot_idx)) == 0;
+                slot_idx += 1;
+                keep
+            });
         }
-        for evicted_key in &removed {
-            self.remove(evicted_key);
+        if replace_key.is_some() || !removed_out.is_empty() {
+            if !self.held.is_empty() {
+                self.held.retain(|held| {
+                    replace_key != Some(held.as_str()) && !removed_out.iter().any(|ev| ev == held)
+                });
+            }
+            for note in &mut self.notes {
+                if note.prepared
+                    && (replace_key == Some(note.key.as_str())
+                        || removed_out.iter().any(|ev| ev == &note.key))
+                {
+                    note.prepared = false;
+                }
+            }
         }
-        removed
+        if let Some(key) = replace_key
+            && !self.clean.is_empty()
+        {
+            let mark = crate::kept_memory::mark(key);
+            self.clean.retain(|&clean| clean != mark);
+        }
+    }
+
+    /// Variant of [`Self::make_room`] that writes evicted slot keys into caller-owned `removed_out`
+    /// after clearing it, avoiding vector/string heap churn across evictions.
+    pub fn make_room_into(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+        removed_out: &mut Vec<String>,
+    ) -> Option<u64> {
+        removed_out.clear();
+        if self.slots.len() > PLANNER_STACK_LIMIT {
+            let (at, removed) = self.make_room_fallback(capacity_bytes, need_bytes, key)?;
+            *removed_out = removed;
+            return Some(at);
+        }
+        let (metas, n, all_mask) = self.build_plan_metas();
+        let clean_len = self.clean_len_after_replace(key);
+        let (alive_replaced, replace_mask) = self.alive_after_remove(all_mask, key);
+
+        if key == crate::linux_base::KEY {
+            let mut alive = alive_replaced;
+            let mut old_mask = 0u64;
+            let mut old_count = 0usize;
+            for (i, meta) in metas[..n].iter().enumerate() {
+                if (alive & (1u64 << i)) != 0 && meta.is_old_image_base {
+                    let bit = 1u64 << i;
+                    alive &= !bit;
+                    old_mask |= bit;
+                    old_count += 1;
+                }
+            }
+            let (at, evicted, evicted_len) = [false, true].into_iter().find_map(|systems| {
+                plan_take_place_masked(
+                    &metas[..n],
+                    alive,
+                    clean_len,
+                    capacity_bytes,
+                    need_bytes,
+                    0,
+                    |m| m.is_prepared || (systems && m.is_base),
+                )
+            })?;
+            removed_out.reserve(old_count + evicted_len);
+            for (i, meta) in metas[..n].iter().enumerate() {
+                if (alive_replaced & (1u64 << i)) != 0 && meta.is_old_image_base {
+                    removed_out.push(core::mem::take(&mut self.slots[i].app_key));
+                }
+            }
+            let mut ev_mask = 0u64;
+            for &idx in &evicted[..evicted_len] {
+                ev_mask |= metas[idx].same_key_mask;
+                removed_out.push(core::mem::take(&mut self.slots[idx].app_key));
+            }
+            let drop_mask = replace_mask | old_mask | ev_mask;
+            if drop_mask != 0 {
+                let mut slot_idx = 0usize;
+                self.slots.retain(|_| {
+                    let keep = (drop_mask & (1u64 << slot_idx)) == 0;
+                    slot_idx += 1;
+                    keep
+                });
+            }
+            let ev_keys = &removed_out[old_count..];
+            if !self.held.is_empty() {
+                self.held
+                    .retain(|held| held != key && !ev_keys.iter().any(|ev| ev == held));
+            }
+            for note in &mut self.notes {
+                if note.prepared && (note.key == key || ev_keys.iter().any(|ev| ev == &note.key)) {
+                    note.prepared = false;
+                }
+            }
+            if !self.clean.is_empty() {
+                let mark = crate::kept_memory::mark(key);
+                self.clean.retain(|&clean| clean != mark);
+            }
+            return Some(at);
+        }
+
+        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
+            if let Some((at, evicted, evicted_len)) = plan_take_place_masked(
+                &metas[..n],
+                alive_replaced,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                1,
+                |m| !m.is_held && (linux || !m.is_linux_base) && (persons || m.rank.0 < 2),
+            ) {
+                self.commit_evictions_into(
+                    &metas[..n],
+                    Some(key),
+                    replace_mask,
+                    &evicted[..evicted_len],
+                    removed_out,
+                );
+                return Some(at);
+            }
+        }
+        self.remove(key);
+        None
     }
 
     /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
@@ -2104,60 +2329,9 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
-        if self.slots.len() > PLANNER_STACK_LIMIT {
-            return self.make_room_fallback(capacity_bytes, need_bytes, key);
-        }
-        let (metas, n, all_mask) = self.build_plan_metas();
-        let clean_len = self.clean_len_after_replace(key);
-        let alive_replaced = self.alive_after_remove(all_mask, key);
-
-        if key == crate::linux_base::KEY {
-            let mut alive = alive_replaced;
-            let mut old_count = 0usize;
-            for (i, meta) in metas[..n].iter().enumerate() {
-                if (alive & (1u64 << i)) != 0 && meta.is_old_image_base {
-                    alive &= !(1u64 << i);
-                    old_count += 1;
-                }
-            }
-            let (at, evicted, evicted_len) = [false, true].into_iter().find_map(|systems| {
-                plan_take_place_masked(&metas[..n], alive, clean_len, capacity_bytes, need_bytes, 0, |m| {
-                    m.is_prepared || (systems && m.is_base)
-                })
-            })?;
-            let mut removed = Vec::with_capacity(old_count + evicted_len);
-            for (i, meta) in metas[..n].iter().enumerate() {
-                if (alive_replaced & (1u64 << i)) != 0 && meta.is_old_image_base {
-                    removed.push(self.slots[i].app_key.clone());
-                }
-            }
-            for &idx in &evicted[..evicted_len] {
-                removed.push(self.slots[idx].app_key.clone());
-            }
-            self.replace(key);
-            self.slots.retain(|s| !is_image_base(s));
-            for evicted_key in &removed[old_count..] {
-                self.remove(evicted_key);
-            }
-            return Some((at, removed));
-        }
-
-        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
-            if let Some((at, evicted, evicted_len)) = plan_take_place_masked(
-                &metas[..n],
-                alive_replaced,
-                clean_len,
-                capacity_bytes,
-                need_bytes,
-                1,
-                |m| !m.is_held && (linux || !m.is_linux_base) && (persons || m.rank.0 < 2),
-            ) {
-                let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
-                return Some((at, removed));
-            }
-        }
-        self.remove(key);
-        None
+        let mut removed = Vec::new();
+        let at = self.make_room_into(capacity_bytes, need_bytes, key, &mut removed)?;
+        Some((at, removed))
     }
 
     fn make_room_fallback(
@@ -2180,7 +2354,8 @@ impl SnapshotStoreIndex {
             let (index, (at, others)) = [false, true].into_iter().find_map(|systems| {
                 let mut index = next.clone();
                 let place = index.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
-                    index.is_prepared(&slot.app_key) || (systems && slot.app_key.starts_with("base:"))
+                    index.is_prepared(&slot.app_key)
+                        || (systems && slot.app_key.starts_with("base:"))
                 })?;
                 Some((index, place))
             })?;
@@ -2221,7 +2396,7 @@ impl SnapshotStoreIndex {
             let used = self.note(key).map_or(0, |note| note.used);
             let (metas, n, all_mask) = self.build_plan_metas();
             let clean_len = self.clean_len_after_replace(key);
-            let alive = self.alive_after_remove(all_mask, key);
+            let (alive, replace_mask) = self.alive_after_remove(all_mask, key);
             let (at, evicted, evicted_len) = plan_take_place_masked(
                 &metas[..n],
                 alive,
@@ -2231,14 +2406,24 @@ impl SnapshotStoreIndex {
                 0,
                 |m| m.is_prepared && m.has_note && m.used < used,
             )?;
-            let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
+            let mut removed = Vec::new();
+            self.commit_evictions_into(
+                &metas[..n],
+                Some(key),
+                replace_mask,
+                &evicted[..evicted_len],
+                &mut removed,
+            );
             return Some((at, removed));
         }
         let used = self.note(key).map_or(0, |note| note.used);
         let mut next = self.clone();
         next.replace(key);
         let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
-            index.is_prepared(&slot.app_key) && index.note(&slot.app_key).is_some_and(|note| note.used < used)
+            index.is_prepared(&slot.app_key)
+                && index
+                    .note(&slot.app_key)
+                    .is_some_and(|note| note.used < used)
         })?;
         *self = next;
         Some(place)
@@ -2256,9 +2441,12 @@ impl SnapshotStoreIndex {
     ) -> Option<(u64, Vec<String>)> {
         if self.slots.len() <= PLANNER_STACK_LIMIT {
             let (metas, n, all_mask) = self.build_plan_metas();
-            let (alive, clean_len) = match keeps_old {
-                true => (all_mask, self.clean_len_with_system(key)),
-                false => (self.alive_after_remove(all_mask, key), self.clean_len_after_replace(key)),
+            let (alive, replace_mask, clean_len) = match keeps_old {
+                true => (all_mask, 0, self.clean_len_with_system(key)),
+                false => {
+                    let (alive, replace_mask) = self.alive_after_remove(all_mask, key);
+                    (alive, replace_mask, self.clean_len_after_replace(key))
+                }
             };
             let (at, evicted, evicted_len) = plan_take_place_masked(
                 &metas[..n],
@@ -2269,7 +2457,14 @@ impl SnapshotStoreIndex {
                 0,
                 |m| m.is_prepared,
             )?;
-            let removed = self.commit_evictions((!keeps_old).then_some(key), &evicted[..evicted_len]);
+            let mut removed = Vec::new();
+            self.commit_evictions_into(
+                &metas[..n],
+                (!keeps_old).then_some(key),
+                replace_mask,
+                &evicted[..evicted_len],
+                &mut removed,
+            );
             self.note_system(key);
             return Some((at, removed));
         }
@@ -2277,20 +2472,26 @@ impl SnapshotStoreIndex {
         if !keeps_old {
             next.replace(key);
         }
-        let place =
-            next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
+        let place = next.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
+            index.is_prepared(&slot.app_key)
+        })?;
         next.note_system(key);
         *self = next;
         Some(place)
     }
 
-    /// The number of marks after [`Self::note_system`].
+    // The number of marks after `Self::note_system`.
     fn clean_len_with_system(&self, key: &str) -> usize {
         let used = system_mark(key);
-        self.clean.iter().filter(|&&mark| mark != used).count().min(MAX_CLEAN_MARKS - 1) + 1
+        self.clean
+            .iter()
+            .filter(|&&mark| mark != used)
+            .count()
+            .min(MAX_CLEAN_MARKS - 1)
+            + 1
     }
 
-    /// The disk has blocks of this system from now on, also without an entry for it.
+    // The disk has blocks of this system from now on, also without an entry for it.
     fn note_system(&mut self, key: &str) {
         let used = system_mark(key);
         self.clean.retain(|mark| *mark != used);
@@ -2304,7 +2505,13 @@ impl SnapshotStoreIndex {
     ///
     /// The older copy of a started system stays until [`Self::add_copy`], so a power cut before that leaves it.
     /// The older copy of a program does not fit its home any more, so it leaves now.
-    pub fn free_place(&mut self, capacity_bytes: u64, most_bytes: u64, key: &str, system: bool) -> Option<u64> {
+    pub fn free_place(
+        &mut self,
+        capacity_bytes: u64,
+        most_bytes: u64,
+        key: &str,
+        system: bool,
+    ) -> Option<u64> {
         // `make_room` retires the old copies.
         if key == crate::linux_base::KEY && self.slots.iter().any(is_image_base) {
             return None;
@@ -2314,7 +2521,10 @@ impl SnapshotStoreIndex {
             let (alive, clean_len) = if system {
                 (all_mask, self.clean_len_with_system(key))
             } else {
-                (self.alive_after_remove(all_mask, key), self.clean_len_after_replace(key))
+                (
+                    self.alive_after_remove(all_mask, key).0,
+                    self.clean_len_after_replace(key),
+                )
             };
             if !has_entry_masked(&metas[..n], alive, clean_len) {
                 return None;
@@ -2363,11 +2573,20 @@ impl SnapshotStoreIndex {
                 0,
                 |m| (m.same_key_mask & key_mask) == 0 && m.is_prepared,
             )?;
-            let _ = self.commit_evictions(None, &evicted[..evicted_len]);
+            let mut discarded = Vec::new();
+            self.commit_evictions_into(
+                &metas[..n],
+                None,
+                0,
+                &evicted[..evicted_len],
+                &mut discarded,
+            );
             return Some(place);
         }
         let mut next = self.clone();
-        let may_go = |index: &Self, slot: &SnapshotStoreSlot| slot.app_key != key && index.is_prepared(&slot.app_key);
+        let may_go = |index: &Self, slot: &SnapshotStoreSlot| {
+            slot.app_key != key && index.is_prepared(&slot.app_key)
+        };
         let (place, _) = next.take_place(capacity_bytes, need_bytes, 0, may_go)?;
         *self = next;
         Some(place)
@@ -2376,7 +2595,8 @@ impl SnapshotStoreIndex {
     /// The same copy lies at another place now. Returns false when the entry changed since then.
     pub fn move_copy(&mut self, copy: &SnapshotStoreSlot, offset: u64, byte_len: u64) -> bool {
         let slot = self.slots.iter_mut().find(|slot| *slot == copy);
-        slot.map(|slot| (slot.offset, slot.byte_len) = (offset, byte_len)).is_some()
+        slot.map(|slot| (slot.offset, slot.byte_len) = (offset, byte_len))
+            .is_some()
     }
 
     /// Returns false when a copy of this version had no place before and would get none now.
@@ -2384,7 +2604,9 @@ impl SnapshotStoreIndex {
         if self.is_held(key) {
             return false;
         }
-        let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
+        let known = self
+            .note(key)
+            .filter(|note| note.version == version && note.mib != 0);
         known.is_none_or(|note| {
             let need_bytes = u64::from(note.mib) << 20;
             if self.has_version(key, version) && !self.is_prepared(key) {
@@ -2393,7 +2615,7 @@ impl SnapshotStoreIndex {
             if self.slots.len() <= PLANNER_STACK_LIMIT {
                 let (metas, n, all_mask) = self.build_plan_metas();
                 let clean_len = self.clean_len_after_replace(key);
-                let alive = self.alive_after_remove(all_mask, key);
+                let (alive, _) = self.alive_after_remove(all_mask, key);
                 return plan_take_place_masked(
                     &metas[..n],
                     alive,
@@ -2405,11 +2627,13 @@ impl SnapshotStoreIndex {
                 )
                 .is_some();
             }
-            self.clone().make_room_for_prepared(capacity_bytes, need_bytes, key, version).is_some()
+            self.clone()
+                .make_room_for_prepared(capacity_bytes, need_bytes, key, version)
+                .is_some()
         })
     }
 
-    /// Removes entries until `need_bytes` are free. Only entries that `may_go` can leave.
+    // Removes entries until `need_bytes` are free. Only entries that `may_go` can leave.
     fn take_place(
         &mut self,
         capacity_bytes: u64,
@@ -2428,30 +2652,51 @@ impl SnapshotStoreIndex {
             {
                 return Some((place, removed));
             }
-            let first = self.slots.iter().filter(|slot| may_go(self, slot)).min_by_key(|slot| self.rank(slot))?;
+            let first = self
+                .slots
+                .iter()
+                .filter(|slot| may_go(self, slot))
+                .min_by_key(|slot| self.rank(slot))?;
             let key = first.app_key.clone();
             self.remove(&key);
             removed.push(key);
         }
     }
 
-    /// The index has a place for one more entry with a long name, for the marks and for the note of each entry.
+    // The index has a place for one more entry with a long name, for the marks and for the note of each entry.
     fn has_entry(&self) -> bool {
         let bytes = |key: usize| slot_bytes(key) + program_note::bytes(key);
         let marks = CLEAN_MAGIC.len() + 2 + self.clean.len() * 8;
-        let all = marks + self.slots.iter().map(|slot| bytes(slot.app_key.len())).sum::<usize>();
+        let all = marks
+            + self
+                .slots
+                .iter()
+                .map(|slot| bytes(slot.app_key.len()))
+                .sum::<usize>();
         self.slots.len() < OLD_STORE_SLOTS
             || (self.slots.len() < MAX_SNAPSHOT_STORE_SLOTS
                 && all + bytes(MAX_KEY) <= SNAPSHOT_STORE_INDEX_BYTES - INDEX_HEAD - INDEX_TAIL)
     }
 
-    /// The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
-    /// reproducible system copy yields to the memory of a program that a person used.
+    // The entry with the lowest rank leaves first. A prepared program holds nothing of a person. A
+    // reproducible system copy yields to the memory of a program that a person used.
     fn rank(&self, slot: &SnapshotStoreSlot) -> (u8, u32, u64) {
         if self.is_prepared(&slot.app_key) {
-            return (0, self.note(&slot.app_key).map_or(0, |note| note.used), slot.generation);
+            return (
+                0,
+                self.note(&slot.app_key).map_or(0, |note| note.used),
+                slot.generation,
+            );
         }
-        (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+        (
+            if slot.app_key.starts_with("base:") {
+                1
+            } else {
+                2
+            },
+            0,
+            slot.generation,
+        )
     }
 
     /// See [`Self::held`].
@@ -2479,8 +2724,8 @@ impl SnapshotStoreIndex {
         self.slots.len() < before
     }
 
-    /// Like [`Self::remove`] before a new copy of `key`. The chunks of a copy reach the disk before its
-    /// entry. A copy that never ends leaves them there, so the program is not clean from now on.
+    // Like [`Self::remove`] before a new copy of `key`. The chunks of a copy reach the disk before its
+    // entry. A copy that never ends leaves them there, so the program is not clean from now on.
     fn replace(&mut self, key: &str) {
         self.remove(key);
         let mark = crate::kept_memory::mark(key);
@@ -2509,14 +2754,19 @@ impl SnapshotStoreIndex {
     /// The store has a copy of this version. An older CranOS wrote no version, and the start decides then.
     pub fn has_version(&self, key: &str, version: u64) -> bool {
         self.slots.iter().any(|slot| slot.app_key == key)
-            && self.note(key).is_none_or(|note| note.version == version || note.version == 0)
+            && self
+                .note(key)
+                .is_none_or(|note| note.version == version || note.version == 0)
     }
 
     /// Returns true when the disk can have old memory of a program without copies.
     pub fn needs_wipe(&self, rules: &Rules) -> bool {
         self.wiping
             || rules.off().iter().any(|mark| !self.clean.contains(mark))
-            || rules.refused_systems().iter().any(|key| self.clean.contains(&system_mark(key)))
+            || rules
+                .refused_systems()
+                .iter()
+                .any(|key| self.clean.contains(&system_mark(key)))
             || self.slots.iter().any(|slot| !rules.allows(&slot.app_key))
     }
 
@@ -2524,13 +2774,81 @@ impl SnapshotStoreIndex {
     /// programs, because a removed or replaced copy leaves its blocks as they are. Returns the names of
     /// the removed entries, `None` when a wipe with these rules runs already.
     pub fn begin_wipe(&mut self, rules: &Rules) -> Option<Vec<String>> {
+        let mut names = Vec::new();
+        let mut any_refused = false;
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            for slot in &mut self.slots {
+                if !rules.allows(&slot.app_key) {
+                    any_refused = true;
+                }
+            }
+            let mut off = rules.off();
+            off.truncate(MAX_CLEAN_MARKS);
+            let is_refused_mark = |mark: &u64| {
+                rules
+                    .refused_systems()
+                    .iter()
+                    .any(|key| *mark == system_mark(key))
+            };
+            if self.wiping
+                && !any_refused
+                && off.iter().all(|mark| self.clean.contains(mark))
+                && !self.clean.iter().any(is_refused_mark)
+            {
+                return None;
+            }
+            if any_refused {
+                self.slots.retain_mut(|slot| {
+                    if !rules.allows(&slot.app_key) {
+                        names.push(core::mem::take(&mut slot.app_key));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !self.held.is_empty() {
+                    self.held.retain(|held| !names.iter().any(|n| n == held));
+                }
+                for note in &mut self.notes {
+                    if note.prepared && names.iter().any(|n| n == &note.key) {
+                        note.prepared = false;
+                    }
+                }
+            }
+            let mut sys_marks = [0u64; MAX_SNAPSHOT_STORE_SLOTS];
+            let mut sys_len = 0usize;
+            if !self.clean.is_empty() {
+                for slot in &self.slots {
+                    if slot.app_key.starts_with("base:") {
+                        let mark = system_mark(&slot.app_key);
+                        if self.clean.contains(&mark) && sys_len < sys_marks.len() {
+                            sys_marks[sys_len] = mark;
+                            sys_len += 1;
+                        }
+                    }
+                }
+            }
+            off.truncate(MAX_CLEAN_MARKS - sys_len);
+            self.clean = off;
+            self.clean.extend_from_slice(&sys_marks[..sys_len]);
+            self.wiping = true;
+            return Some(names);
+        }
         let refused = |slot: &SnapshotStoreSlot| !rules.allows(&slot.app_key);
-        let names: Vec<String> =
-            self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
+        names = self
+            .slots
+            .iter()
+            .filter(|slot| refused(slot))
+            .map(|slot| slot.app_key.clone())
+            .collect();
         let mut off = rules.off();
         off.truncate(MAX_CLEAN_MARKS);
-        let is_refused_mark =
-            |mark: &u64| rules.refused_systems().iter().any(|key| *mark == system_mark(key));
+        let is_refused_mark = |mark: &u64| {
+            rules
+                .refused_systems()
+                .iter()
+                .any(|key| *mark == system_mark(key))
+        };
         if self.wiping
             && names.is_empty()
             && off.iter().all(|mark| self.clean.contains(mark))
@@ -2544,12 +2862,14 @@ impl SnapshotStoreIndex {
         // The wipe reaches the old blocks of an allowed system too, but its entry stays.
         let mut sys_marks = [0u64; MAX_SNAPSHOT_STORE_SLOTS];
         let mut sys_len = 0usize;
-        for slot in &self.slots {
-            if slot.app_key.starts_with("base:") {
-                let mark = system_mark(&slot.app_key);
-                if self.clean.contains(&mark) && sys_len < sys_marks.len() {
-                    sys_marks[sys_len] = mark;
-                    sys_len += 1;
+        if !self.clean.is_empty() {
+            for slot in &self.slots {
+                if slot.app_key.starts_with("base:") {
+                    let mark = system_mark(&slot.app_key);
+                    if self.clean.contains(&mark) && sys_len < sys_marks.len() {
+                        sys_marks[sys_len] = mark;
+                        sys_len += 1;
+                    }
                 }
             }
         }
@@ -2564,14 +2884,55 @@ impl SnapshotStoreIndex {
     pub fn next_free(&self, capacity_bytes: u64, from: u64, most: u64) -> Option<(u64, u64)> {
         const BLOCK: u64 = DISK_SNAPSHOT_ALIGN as u64;
         let end = |slot: &SnapshotStoreSlot| {
-            slot.offset.saturating_add(slot.byte_len).div_ceil(BLOCK).saturating_mul(BLOCK)
+            slot.offset
+                .saturating_add(slot.byte_len)
+                .div_ceil(BLOCK)
+                .saturating_mul(BLOCK)
         };
         let mut at = from.max(Self::DATA_BASE_OFFSET);
-        while let Some(slot) = self.slots.iter().find(|slot| slot.offset <= at && at < end(slot)) {
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let n = self.slots.len();
+            let mut spans = [(0u64, 0u64); PLANNER_STACK_LIMIT];
+            for (i, slot) in self.slots.iter().enumerate() {
+                spans[i] = (slot.offset, end(slot));
+            }
+            spans[..n].sort_unstable_by_key(|&(start, _)| start);
+            let mut next = None;
+            for &(start, slot_end) in &spans[..n] {
+                if start <= at {
+                    if slot_end > at {
+                        at = slot_end;
+                    }
+                } else {
+                    next = Some(start);
+                    break;
+                }
+            }
+            let len = next
+                .unwrap_or(capacity_bytes)
+                .min(capacity_bytes)
+                .saturating_sub(at)
+                .min(most);
+            return (len > 0).then_some((at, len));
+        }
+        while let Some(slot) = self
+            .slots
+            .iter()
+            .find(|slot| slot.offset <= at && at < end(slot))
+        {
             at = end(slot);
         }
-        let next = self.slots.iter().map(|slot| slot.offset).filter(|&offset| offset > at).min();
-        let len = next.unwrap_or(capacity_bytes).min(capacity_bytes).saturating_sub(at).min(most);
+        let next = self
+            .slots
+            .iter()
+            .map(|slot| slot.offset)
+            .filter(|&offset| offset > at)
+            .min();
+        let len = next
+            .unwrap_or(capacity_bytes)
+            .min(capacity_bytes)
+            .saturating_sub(at)
+            .min(most);
         (len > 0).then_some((at, len))
     }
 }
@@ -2601,36 +2962,60 @@ pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: Option<u64
     }
 }
 
-/// The index has this mark while its blocks can hold the system `key`. It stands beside the marks of
-/// [`crate::kept_memory::mark`], which say the opposite about a program.
+// The index has this mark while its blocks can hold the system `key`. It stands beside the marks of
+// [`crate::kept_memory::mark`], which say the opposite about a program.
 fn system_mark(key: &str) -> u64 {
     let mut h = Sha256::new();
     h.update(b"used ");
     h.update(key.as_bytes());
-    h.finalize().first_chunk().map_or(0, |bytes| u64::from_le_bytes(*bytes))
+    h.finalize()
+        .first_chunk()
+        .map_or(0, |bytes| u64::from_le_bytes(*bytes))
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 const MAX_KEY: usize = 128;
-/// The start of the index before the entries.
+// The start of the index before the entries.
 const INDEX_HEAD: usize = 24;
-/// The start of the notes, the length of the later entries and the hash.
+// The start of the notes, the length of the later entries and the hash.
 const INDEX_TAIL: usize = 5 + 2 + 32;
 
 const fn slot_bytes(key_len: usize) -> usize {
     2 + key_len + 5 * 8 + 2 * 4 + 1
 }
 
-fn write_slot_slice(dst: &mut [u8], pos: &mut usize, slot: &SnapshotStoreSlot) -> Result<(), &'static str> {
+fn write_slot_slice(
+    dst: &mut [u8],
+    pos: &mut usize,
+    slot: &SnapshotStoreSlot,
+) -> Result<(), &'static str> {
     if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
         return Err("invalid snapshot store slot key");
     }
     let key = slot.app_key.as_bytes();
     let total = slot_bytes(key.len());
-    let slice = dst.get_mut(*pos..*pos + total).ok_or("snapshot store index exceeds 4 KiB")?;
+    let slice = dst
+        .get_mut(*pos..*pos + total)
+        .ok_or("snapshot store index exceeds 4 KiB")?;
     slice[0..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
     slice[2..2 + key.len()].copy_from_slice(key);
     let mut off = 2 + key.len();
-    for number in [slot.offset, slot.byte_len, slot.image_size, slot.home_write_seq, slot.generation] {
+    for number in [
+        slot.offset,
+        slot.byte_len,
+        slot.image_size,
+        slot.home_write_seq,
+        slot.generation,
+    ] {
         slice[off..off + 8].copy_from_slice(&number.to_le_bytes());
         off += 8;
     }
@@ -2663,10 +3048,11 @@ fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static 
     })
 }
 
-/// Validates and appends later entries stored before the index notes, returning the note slice.
+// Validates and appends later entries stored before the index notes, returning the note slice.
 fn append_later_slots<'a>(rest: &'a [u8], slots: &mut Vec<SnapshotStoreSlot>) -> Option<&'a [u8]> {
     let (rest, len) = rest.split_last_chunk()?;
-    let (notes, later) = rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
+    let (notes, later) =
+        rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
     if later.is_empty() {
         return None;
     }
@@ -2690,7 +3076,9 @@ fn append_later_slots<'a>(rest: &'a [u8], slots: &mut Vec<SnapshotStoreSlot>) ->
 }
 
 /// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
-pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
+pub fn encode_store_index(
+    idx: &SnapshotStoreIndex,
+) -> Result<[u8; SNAPSHOT_STORE_INDEX_BYTES], &'static str> {
     if idx.slots.len() > MAX_SNAPSHOT_STORE_SLOTS {
         return Err("too many snapshot store slots");
     }
@@ -2766,7 +3154,8 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     if bytes.len() < SNAPSHOT_STORE_INDEX_BYTES {
         return Err("snapshot store index too short");
     }
-    let (page, hash) = bytes[..SNAPSHOT_STORE_INDEX_BYTES].split_at(SNAPSHOT_STORE_INDEX_BYTES - 32);
+    let (page, hash) =
+        bytes[..SNAPSHOT_STORE_INDEX_BYTES].split_at(SNAPSHOT_STORE_INDEX_BYTES - 32);
     if Sha256::digest(page).as_slice() != hash {
         return Err("snapshot store index SHA-256 mismatch");
     }
@@ -2782,16 +3171,25 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
         return Err("too many snapshot store slots");
     }
     let seq = rd_u64(page, &mut pos)?;
-    let mut slots = (0..count).map(|_| rd_slot(page, &mut pos)).collect::<Result<Vec<_>, _>>()?;
+    let mut slots = (0..count)
+        .map(|_| rd_slot(page, &mut pos))
+        .collect::<Result<Vec<_>, _>>()?;
     // The notes of an older CranOS can reach the end of the page. Then no later entries stand there.
     let rest = &page[pos..];
     let rest = append_later_slots(rest, &mut slots).unwrap_or(rest);
     let (wiping, clean, notes) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
     slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
-    Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(notes), held: Vec::new() })
+    Ok(SnapshotStoreIndex {
+        seq,
+        slots,
+        clean,
+        wiping,
+        notes: program_note::decode(notes),
+        held: Vec::new(),
+    })
 }
 
-/// Reads the marks at the start of `rest` and returns the bytes behind them.
+// Reads the marks at the start of `rest` and returns the bytes behind them.
 fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
     let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
     let count = head[1] as usize;

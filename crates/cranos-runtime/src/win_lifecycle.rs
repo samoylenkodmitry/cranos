@@ -11,7 +11,6 @@
 use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::focus_contract::HostWindowId;
 use crate::virtual_nvme::{COW_PAGE_BYTES, CowRejectReason};
@@ -270,20 +269,23 @@ impl StorageLeaseTable {
         }
     }
 
-    /// Resolves the exact allowlisted disk IDs permitted for a VM launch.
-    /// Never scans or attaches unrelated host disks.
-    pub fn resolve_allowed_disks(
+    /// Resolves the exact allowlisted disk IDs permitted for a VM launch into `out` after
+    /// clearing it (zero heap allocations when `out` has capacity).
+    pub fn resolve_allowed_disks_into(
         mode: &WindowsBackingMode,
         for_individual_app: bool,
         host_disks: &[u32],
-    ) -> Result<Vec<u32>, StorageMountError> {
+        out: &mut Vec<u32>,
+    ) -> Result<(), StorageMountError> {
+        out.clear();
         match mode {
-            WindowsBackingMode::ManagedImage { .. } => Ok(Vec::new()),
+            WindowsBackingMode::ManagedImage { .. } => Ok(()),
             WindowsBackingMode::PhysicalPartitionEphemeral { disk_id, .. } => {
                 if !host_disks.contains(disk_id) {
                     return Err(StorageMountError::MissingManagedImage);
                 }
-                Ok(alloc::vec![*disk_id])
+                out.push(*disk_id);
+                Ok(())
             }
             WindowsBackingMode::LegacyWholeDisk { allowed_disks } => {
                 if for_individual_app {
@@ -297,9 +299,22 @@ impl StorageLeaseTable {
                         return Err(StorageMountError::UnrelatedDiskDenied);
                     }
                 }
-                Ok(allowed_disks.clone())
+                out.extend_from_slice(allowed_disks);
+                Ok(())
             }
         }
+    }
+
+    /// Resolves the exact allowlisted disk IDs permitted for a VM launch.
+    /// Never scans or attaches unrelated host disks.
+    pub fn resolve_allowed_disks(
+        mode: &WindowsBackingMode,
+        for_individual_app: bool,
+        host_disks: &[u32],
+    ) -> Result<Vec<u32>, StorageMountError> {
+        let mut out = Vec::new();
+        Self::resolve_allowed_disks_into(mode, for_individual_app, host_disks, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -879,6 +894,15 @@ impl WindowsEnvController {
         Some(self.queued_launches.remove(0))
     }
 
+    /// Drains queued app launches into `out` after clearing it ONLY when the session is unlocked
+    /// and [`EnvPhase::Ready`].
+    pub fn drain_ready_launches_into(&mut self, out: &mut Vec<PendingAppLaunch>) {
+        out.clear();
+        if matches!(self.phase, EnvPhase::Ready { .. }) {
+            out.append(&mut self.queued_launches);
+        }
+    }
+
     /// Drains queued app launches ONLY when the session is unlocked and [`EnvPhase::Ready`].
     pub fn drain_ready_launches(&mut self) -> Vec<PendingAppLaunch> {
         if !matches!(self.phase, EnvPhase::Ready { .. }) {
@@ -903,19 +927,27 @@ impl WindowsEnvController {
         true
     }
 
-    /// Drains queued graceful closes belonging to the current ready `AgentGen`.
-    pub fn drain_ready_closes(&mut self) -> Vec<HostWindowId> {
+    /// Drains queued graceful closes belonging to the current ready `AgentGen` into `out` after
+    /// clearing it (zero heap allocations when `out` has capacity).
+    pub fn drain_ready_closes_into(&mut self, out: &mut Vec<HostWindowId>) {
+        out.clear();
         let EnvPhase::Ready { agent_gen, .. } = self.phase else {
-            return Vec::new();
+            return;
         };
-        let mut ready = Vec::with_capacity(self.queued_closes.len());
+        out.reserve(self.queued_closes.len());
         for &(ag, hid) in &self.queued_closes {
             if ag == agent_gen {
-                ready.push(hid);
+                out.push(hid);
             }
         }
         self.queued_closes.clear();
-        ready
+    }
+
+    /// Drains queued graceful closes belonging to the current ready `AgentGen`.
+    pub fn drain_ready_closes(&mut self) -> Vec<HostWindowId> {
+        let mut out = Vec::new();
+        self.drain_ready_closes_into(&mut out);
+        out
     }
 
     /// Guarded file-grant enqueue returning `Err` when host file grants are disabled (the default
@@ -1179,48 +1211,121 @@ impl WindowsEnvController {
         let mut matched_overflow: Option<Vec<bool>> =
             (old_windows.len() > 64).then(|| alloc::vec![false; old_windows.len()]);
 
-        for &(run_id, proof) in live_windows {
-            let unique_token = is_unique_nonzero_token(live_windows, proof.win_token_prop);
-            let matched_idx = if unique_token {
-                old_windows.iter().enumerate().find_map(|(idx, old)| {
-                    let already = if let Some(ref bits) = matched_overflow {
-                        bits[idx]
-                    } else {
-                        (matched_bits & (1u64 << idx)) != 0
-                    };
-                    if !already
-                        && old.session_gen == session_gen
-                        && old.run_id == run_id
-                        && old.proof.win_token_prop == proof.win_token_prop
-                        && old.proof.pid == proof.pid
-                        && old.proof.process_create_time_100ns == proof.process_create_time_100ns
-                    {
-                        Some(idx)
-                    } else {
-                        None
-                    }
-                })
-            } else {
-                None
-            };
-            if let Some(idx) = matched_idx {
-                if let Some(ref mut bits) = matched_overflow {
-                    bits[idx] = true;
-                } else {
-                    matched_bits |= 1u64 << idx;
+        const RECONCILE_STACK_MAX: usize = 64;
+        if live_windows.len() <= RECONCILE_STACK_MAX && old_windows.len() <= RECONCILE_STACK_MAX {
+            let wlen = live_windows.len();
+            let olen = old_windows.len();
+            let mut live_tokens = [(0u64, 0u8); RECONCILE_STACK_MAX];
+            for (li, &(_, p)) in live_windows.iter().enumerate() {
+                live_tokens[li] = (p.win_token_prop, li as u8);
+            }
+            live_tokens[..wlen].sort_unstable_by_key(|&(tok, _)| tok);
+            let mut unique_live_mask = 0u64;
+            let mut i = 0usize;
+            while i < wlen {
+                let tok = live_tokens[i].0;
+                let mut end = i + 1;
+                while end < wlen && live_tokens[end].0 == tok {
+                    end += 1;
                 }
-                let hid = old_windows[idx].host_id;
-                summary.survived_host_ids.push(hid);
-                self.windows.push(ManagedWin32Window {
-                    host_id: hid,
-                    run_id,
-                    session_gen,
-                    proof,
-                    disabled_placeholder: false,
-                });
-            } else {
-                let fresh = self.map_window(run_id, session_gen, proof);
-                summary.fresh_host_ids.push(fresh);
+                if tok != 0 && end == i + 1 {
+                    unique_live_mask |= 1u64 << live_tokens[i].1;
+                }
+                i = end;
+            }
+
+            let mut old_tokens = [(0u64, 0u8); RECONCILE_STACK_MAX];
+            for (oi, old) in old_windows.iter().enumerate() {
+                old_tokens[oi] = (old.proof.win_token_prop, oi as u8);
+            }
+            old_tokens[..olen].sort_unstable_by_key(|&(tok, oi)| (tok, oi));
+
+            for (li, &(run_id, proof)) in live_windows.iter().enumerate() {
+                let mut matched_idx = None;
+                if (unique_live_mask & (1u64 << li)) != 0 {
+                    let start =
+                        old_tokens[..olen].partition_point(|&(t, _)| t < proof.win_token_prop);
+                    for &(t, oi) in &old_tokens[start..olen] {
+                        if t != proof.win_token_prop {
+                            break;
+                        }
+                        let idx = usize::from(oi);
+                        if (matched_bits & (1u64 << idx)) != 0 {
+                            continue;
+                        }
+                        let old = &old_windows[idx];
+                        if old.session_gen == session_gen
+                            && old.run_id == run_id
+                            && old.proof.pid == proof.pid
+                            && old.proof.process_create_time_100ns
+                                == proof.process_create_time_100ns
+                        {
+                            matched_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                if let Some(idx) = matched_idx {
+                    matched_bits |= 1u64 << idx;
+                    let hid = old_windows[idx].host_id;
+                    summary.survived_host_ids.push(hid);
+                    self.windows.push(ManagedWin32Window {
+                        host_id: hid,
+                        run_id,
+                        session_gen,
+                        proof,
+                        disabled_placeholder: false,
+                    });
+                } else {
+                    let fresh = self.map_window(run_id, session_gen, proof);
+                    summary.fresh_host_ids.push(fresh);
+                }
+            }
+        } else {
+            for &(run_id, proof) in live_windows {
+                let unique_token = is_unique_nonzero_token(live_windows, proof.win_token_prop);
+                let matched_idx = if unique_token {
+                    old_windows.iter().enumerate().find_map(|(idx, old)| {
+                        let already = if let Some(ref bits) = matched_overflow {
+                            bits[idx]
+                        } else {
+                            (matched_bits & (1u64 << idx)) != 0
+                        };
+                        if !already
+                            && old.session_gen == session_gen
+                            && old.run_id == run_id
+                            && old.proof.win_token_prop == proof.win_token_prop
+                            && old.proof.pid == proof.pid
+                            && old.proof.process_create_time_100ns
+                                == proof.process_create_time_100ns
+                        {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    None
+                };
+                if let Some(idx) = matched_idx {
+                    if let Some(ref mut bits) = matched_overflow {
+                        bits[idx] = true;
+                    } else {
+                        matched_bits |= 1u64 << idx;
+                    }
+                    let hid = old_windows[idx].host_id;
+                    summary.survived_host_ids.push(hid);
+                    self.windows.push(ManagedWin32Window {
+                        host_id: hid,
+                        run_id,
+                        session_gen,
+                        proof,
+                        disabled_placeholder: false,
+                    });
+                } else {
+                    let fresh = self.map_window(run_id, session_gen, proof);
+                    summary.fresh_host_ids.push(fresh);
+                }
             }
         }
         for (idx, old) in old_windows.iter().enumerate() {
@@ -1235,13 +1340,32 @@ impl WindowsEnvController {
         }
 
         // Reconcile uncertain requests ONLY with explicit guest receipts; never auto-replay!
-        for req in &mut self.requests {
-            if let FileRequestState::UncertainAfterDispatch { .. } = req.state {
-                if completed_receipts.contains(&req.req_id) {
-                    req.state = FileRequestState::Completed;
-                    summary.confirmed_requests.push(req.req_id);
-                } else {
-                    summary.uncertain_requests.push(req.req_id);
+        if completed_receipts.len() <= RECONCILE_STACK_MAX {
+            let mut receipts = [0u64; RECONCILE_STACK_MAX];
+            let rlen = completed_receipts.len();
+            for (i, r) in completed_receipts.iter().enumerate() {
+                receipts[i] = r.0;
+            }
+            receipts[..rlen].sort_unstable();
+            for req in &mut self.requests {
+                if let FileRequestState::UncertainAfterDispatch { .. } = req.state {
+                    if receipts[..rlen].binary_search(&req.req_id.0).is_ok() {
+                        req.state = FileRequestState::Completed;
+                        summary.confirmed_requests.push(req.req_id);
+                    } else {
+                        summary.uncertain_requests.push(req.req_id);
+                    }
+                }
+            }
+        } else {
+            for req in &mut self.requests {
+                if let FileRequestState::UncertainAfterDispatch { .. } = req.state {
+                    if completed_receipts.contains(&req.req_id) {
+                        req.state = FileRequestState::Completed;
+                        summary.confirmed_requests.push(req.req_id);
+                    } else {
+                        summary.uncertain_requests.push(req.req_id);
+                    }
                 }
             }
         }
@@ -1840,9 +1964,11 @@ pub fn sanitize_host_label(raw: &str, max_chars: usize, fallback: &str) -> Strin
     out
 }
 
-/// Formats one host-authored fatal notice distinguishing temporary-disk exhaustion from host
-/// memory pressure so a low-heap stop never claims the temporary disk is full.
-pub fn format_temp_disk_fatal_notice(container_name: &str, reason: CowRejectReason) -> String {
+fn format_temp_disk_fatal_notice_into(
+    container_name: &str,
+    reason: CowRejectReason,
+    out: &mut String,
+) {
     let suffix = match reason {
         CowRejectReason::BudgetExceeded => " stopped: temporary disk full",
         CowRejectReason::HostMemoryLow => " stopped: low system memory",
@@ -1851,10 +1977,86 @@ pub fn format_temp_disk_fatal_notice(container_name: &str, reason: CowRejectReas
             " stopped: disk write failed"
         }
     };
-    let mut out = String::with_capacity(24 + suffix.len());
-    sanitize_host_label_into(container_name, 18, "Windows", &mut out);
+    out.clear();
+    out.reserve(24 + suffix.len());
+    sanitize_host_label_into(container_name, 18, "Windows", out);
     out.push_str(suffix);
+}
+
+/// Formats one host-authored fatal notice distinguishing temporary-disk exhaustion from host
+/// memory pressure so a low-heap stop never claims the temporary disk is full.
+pub fn format_temp_disk_fatal_notice(container_name: &str, reason: CowRejectReason) -> String {
+    let mut out = String::new();
+    format_temp_disk_fatal_notice_into(container_name, reason, &mut out);
     out
+}
+
+fn write_warning_summary_into(container_name: &str, usage: TempDiskUsage, out: &mut String) {
+    out.clear();
+    out.push_str(container_name);
+    out.push_str(": up to ");
+    append_bytes_human(usage.remaining_payload_bytes_upper_bound(), out);
+    out.push_str(" left. Save open work elsewhere.");
+}
+
+fn write_warning_scope_into(shared: bool, affected_apps: &[String], out: &mut String) {
+    out.clear();
+    if affected_apps.is_empty() {
+        out.push_str(if shared {
+            "Shared temporary disk for apps in this container."
+        } else {
+            "Dedicated temporary disk for this container."
+        });
+        return;
+    }
+    out.push_str(if shared { "Shared by: " } else { "App: " });
+    let shown = affected_apps.len().min(3);
+    for (idx, label) in affected_apps.iter().take(shown).enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(label);
+    }
+    if affected_apps.len() > shown {
+        out.push_str(" +");
+        push_dec_u64(out, (affected_apps.len() - shown) as u64);
+        out.push_str(" more");
+    }
+}
+
+/// Borrowed container identity view for zero-allocation UI polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TempDiskContainerRef<'a> {
+    pub overlay_id: TempDiskOverlayId,
+    pub container_name: &'a str,
+    pub shared: bool,
+}
+
+/// Borrowed non-modal shell banner warning view for zero-allocation UI polling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TempDiskWarningRef<'a> {
+    pub overlay_id: TempDiskOverlayId,
+    pub container_name: &'a str,
+    pub shared: bool,
+    pub usage: TempDiskUsage,
+    pub affected_apps: &'a [String],
+}
+
+impl TempDiskWarningRef<'_> {
+    /// Banner heading.
+    pub const fn title(&self) -> &'static str {
+        "Temporary disk almost full"
+    }
+
+    /// Formats the warning summary line into `out` after clearing it.
+    pub fn summary_line_into(&self, out: &mut String) {
+        write_warning_summary_into(self.container_name, self.usage, out);
+    }
+
+    /// Formats the warning scope line into `out` after clearing it (zero intermediate allocations).
+    pub fn scope_line_into(&self, out: &mut String) {
+        write_warning_scope_into(self.shared, self.affected_apps, out);
+    }
 }
 
 /// Active non-modal shell banner warning that one live temporary overlay is approaching capacity.
@@ -1875,10 +2077,7 @@ impl TempDiskWarning {
 
     /// Formats the warning summary line into `out` after clearing it.
     pub fn summary_line_into(&self, out: &mut String) {
-        out.clear();
-        let _ = write!(out, "{}: up to ", self.container_name);
-        append_bytes_human(self.usage.remaining_payload_bytes_upper_bound(), out);
-        out.push_str(" left. Save open work elsewhere.");
+        write_warning_summary_into(&self.container_name, self.usage, out);
     }
 
     /// Names the affected container once and reports remaining payload space upper bound.
@@ -1890,27 +2089,7 @@ impl TempDiskWarning {
 
     /// Formats the warning scope line into `out` after clearing it (zero intermediate allocations).
     pub fn scope_line_into(&self, out: &mut String) {
-        out.clear();
-        if self.affected_apps.is_empty() {
-            out.push_str(if self.shared {
-                "Shared temporary disk for apps in this container."
-            } else {
-                "Dedicated temporary disk for this container."
-            });
-            return;
-        }
-        out.push_str(if self.shared { "Shared by: " } else { "App: " });
-        let shown = self.affected_apps.len().min(3);
-        for (idx, label) in self.affected_apps.iter().take(shown).enumerate() {
-            if idx > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(label);
-        }
-        if self.affected_apps.len() > shown {
-            let extra = self.affected_apps.len() - shown;
-            let _ = write!(out, " +{extra} more");
-        }
+        write_warning_scope_into(self.shared, &self.affected_apps, out);
     }
 
     /// Explains which apps bound to this container share the temporary disk.
@@ -1966,7 +2145,14 @@ impl TempDiskWarningTracker {
 
     /// Registers a freshly opened temporary disk overlay (call once per overlay, NOT on warm reset).
     pub fn begin_overlay(&mut self, mut container: TempDiskContainer, cap_pages: usize) {
-        container.container_name = sanitize_host_label(&container.container_name, 24, "Windows");
+        sanitize_host_label_into(
+            &container.container_name,
+            24,
+            "Windows",
+            &mut self.label_scratch,
+        );
+        container.container_name.clear();
+        container.container_name.push_str(&self.label_scratch);
         self.active_overlay = Some(container);
         self.usage = TempDiskUsage {
             used_pages: 0,
@@ -2122,6 +2308,47 @@ impl TempDiskWarningTracker {
         true
     }
 
+    /// Returns a zero-allocation borrowed view of the visible low-space warning banner, if any.
+    pub fn active_warning_ref(&self) -> Option<TempDiskWarningRef<'_>> {
+        let c = self.active_overlay.as_ref()?;
+        if self.warned_overlay != Some(c.overlay_id)
+            || self.dismissed_overlay == Some(c.overlay_id)
+            || self.fatal_overlay == Some(c.overlay_id)
+        {
+            return None;
+        }
+        Some(TempDiskWarningRef {
+            overlay_id: c.overlay_id,
+            container_name: &c.container_name,
+            shared: c.shared,
+            usage: self.usage,
+            affected_apps: &self.affected_apps,
+        })
+    }
+
+    /// Populates `out` with the visible low-space warning banner, reusing `out`'s existing string
+    /// capacities for zero steady-state allocations. Returns `false` when no banner is visible.
+    pub fn active_warning_into(&self, out: &mut TempDiskWarning) -> bool {
+        let Some(wref) = self.active_warning_ref() else {
+            return false;
+        };
+        out.overlay_id = wref.overlay_id;
+        out.container_name.clear();
+        out.container_name.push_str(wref.container_name);
+        out.shared = wref.shared;
+        out.usage = wref.usage;
+        for (idx, app) in wref.affected_apps.iter().enumerate() {
+            if idx < out.affected_apps.len() {
+                out.affected_apps[idx].clear();
+                out.affected_apps[idx].push_str(app);
+            } else {
+                out.affected_apps.push(app.clone());
+            }
+        }
+        out.affected_apps.truncate(wref.affected_apps.len());
+        true
+    }
+
     /// Returns the currently visible non-modal low-space warning banner, if any.
     pub fn active_warning(&self) -> Option<TempDiskWarning> {
         let c = self.active_overlay.as_ref()?;
@@ -2138,6 +2365,22 @@ impl TempDiskWarningTracker {
             usage: self.usage,
             affected_apps: self.affected_apps.clone(),
         })
+    }
+
+    /// Returns a zero-allocation borrowed container view and usage for the Apps-view readout.
+    pub fn active_usage_ref(&self) -> Option<(TempDiskContainerRef<'_>, TempDiskUsage)> {
+        let c = self.active_overlay.as_ref()?;
+        if self.fatal_overlay == Some(c.overlay_id) {
+            return None;
+        }
+        Some((
+            TempDiskContainerRef {
+                overlay_id: c.overlay_id,
+                container_name: &c.container_name,
+                shared: c.shared,
+            },
+            self.usage,
+        ))
     }
 
     /// Returns the live overlay container and usage for the persistent Apps-view readout.
@@ -2163,8 +2406,9 @@ impl TempDiskWarningTracker {
         if active.overlay_id != overlay_id || self.fatal_overlay == Some(overlay_id) {
             return false;
         }
-        let container_name = active.container_name.clone();
-        self.fatal_notice = Some(format_temp_disk_fatal_notice(&container_name, reason));
+        let mut notice = self.fatal_notice.take().unwrap_or_default();
+        format_temp_disk_fatal_notice_into(&active.container_name, reason, &mut notice);
+        self.fatal_notice = Some(notice);
         self.fatal_overlay = Some(overlay_id);
         self.active_overlay = None;
         self.usage = TempDiskUsage::default();

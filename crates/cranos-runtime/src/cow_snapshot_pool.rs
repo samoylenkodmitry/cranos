@@ -14,7 +14,7 @@
 //! - Enforces exact physical frame conservation (`shared + private + free == capacity`) across
 //!   every operation and zero-leak reclamation on container teardown.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -179,18 +179,45 @@ impl SnapshotBaseDescriptor {
                 "hot_working_set exceeds MAX_HOT_WORKING_SET",
             ));
         }
-        let mut seen = BTreeSet::new();
-        for &gfn in &self.hot_working_set {
+        let mut prev = 0u64;
+        let mut is_sorted_unique = true;
+        for (idx, &gfn) in self.hot_working_set.iter().enumerate() {
             if gfn.0 >= self.total_gfns {
                 return Err(CowPoolError::GfnOutOfRange {
                     gfn,
                     total_gfns: self.total_gfns,
                 });
             }
-            if !seen.insert(gfn) {
-                return Err(CowPoolError::InvalidDescriptor(
-                    "duplicate GFN in hot_working_set",
-                ));
+            if idx > 0 && gfn.0 <= prev {
+                is_sorted_unique = false;
+            }
+            prev = gfn.0;
+        }
+        if !is_sorted_unique {
+            let n = self.hot_working_set.len();
+            if n <= 64 {
+                let mut stack = [0u64; 64];
+                for (i, &gfn) in self.hot_working_set.iter().enumerate() {
+                    stack[i] = gfn.0;
+                }
+                stack[..n].sort_unstable();
+                for pair in stack[..n].windows(2) {
+                    if pair[0] == pair[1] {
+                        return Err(CowPoolError::InvalidDescriptor(
+                            "duplicate GFN in hot_working_set",
+                        ));
+                    }
+                }
+            } else {
+                let mut sorted: Vec<u64> = self.hot_working_set.iter().map(|g| g.0).collect();
+                sorted.sort_unstable();
+                for pair in sorted.windows(2) {
+                    if pair[0] == pair[1] {
+                        return Err(CowPoolError::InvalidDescriptor(
+                            "duplicate GFN in hot_working_set",
+                        ));
+                    }
+                }
             }
         }
         Ok(())
@@ -407,10 +434,7 @@ impl SnapshotBackingStore for DeterministicNvmeStore {
         out: &mut [u8; PAGE_SIZE_4K],
     ) -> Result<(), CowPoolError> {
         if self.fail_on == Some((base_id, gfn)) {
-            return Err(CowPoolError::BackingStoreError(format!(
-                "simulated NVMe read error on base={} gfn={}",
-                base_id.0, gfn.0
-            )));
+            return Err(cold_backing_err(base_id, gfn));
         }
         if let Some(custom) = self.overrides.get(&(base_id, gfn))
             && custom.len() == PAGE_SIZE_4K
@@ -421,6 +445,27 @@ impl SnapshotBackingStore for DeterministicNvmeStore {
         Self::fill_deterministic_page(base_id, gfn, out);
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn cold_backing_err(base_id: SnapshotBaseId, gfn: Gfn) -> CowPoolError {
+    CowPoolError::BackingStoreError(format!(
+        "simulated NVMe read error on base={} gfn={}",
+        base_id.0, gfn.0
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn cold_conservation_str(msg: &'static str) -> CowPoolError {
+    CowPoolError::ConservationViolation(String::from(msg))
+}
+
+#[cold]
+#[inline(never)]
+fn cold_conservation_fmt(args: fmt::Arguments<'_>) -> CowPoolError {
+    CowPoolError::ConservationViolation(format!("{args}"))
 }
 
 /// Outcome of resolving a read or write access for one `(fork_id, gfn)`.
@@ -502,6 +547,12 @@ pub struct CowPoolTelemetry {
 }
 
 const NONE_U32: u32 = u32::MAX;
+const SLAB_SHIFT: usize = 4;
+const SLAB_LEN: usize = 1 << SLAB_SHIFT;
+const SLAB_MASK: usize = SLAB_LEN - 1;
+const FORK_BUCKET_CAP: usize = 512;
+const _: () = assert!(MAX_CONTAINER_FORKS * 2 <= FORK_BUCKET_CAP);
+const CONSERVATION_STACK_WORDS: usize = 128;
 
 #[inline]
 const fn mix64(mut x: u64) -> u64 {
@@ -619,6 +670,16 @@ impl GenHashTable {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ForkGfnLookup {
+    fork_slot: usize,
+    base_slot: usize,
+    base_id: SnapshotBaseId,
+    total_gfns: u64,
+    existing_priv: Option<u32>,
+    region_split: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
     Free {
@@ -643,7 +704,6 @@ struct FrameSlot {
     state: SlotState,
     lru_prev: u32,
     lru_next: u32,
-    data: Vec<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -660,27 +720,41 @@ struct ContainerFork {
     fork_id: ContainerForkId,
     base_id: SnapshotBaseId,
     base_slot: usize,
+    active_pos: u16,
     private_pages: GenHashTable,
     split_huge_regions: GenHashTable,
 }
 
 impl ContainerFork {
-    fn new_active(fork_id: ContainerForkId, base_id: SnapshotBaseId, base_slot: usize) -> Self {
+    fn new_active(
+        fork_id: ContainerForkId,
+        base_id: SnapshotBaseId,
+        base_slot: usize,
+        active_pos: u16,
+    ) -> Self {
         Self {
             active: true,
             fork_id,
             base_id,
             base_slot,
+            active_pos,
             private_pages: GenHashTable::new(),
             split_huge_regions: GenHashTable::new(),
         }
     }
 
-    fn reuse(&mut self, fork_id: ContainerForkId, base_id: SnapshotBaseId, base_slot: usize) {
+    fn reuse(
+        &mut self,
+        fork_id: ContainerForkId,
+        base_id: SnapshotBaseId,
+        base_slot: usize,
+        active_pos: u16,
+    ) {
         self.active = true;
         self.fork_id = fork_id;
         self.base_id = base_id;
         self.base_slot = base_slot;
+        self.active_pos = active_pos;
         self.private_pages.clear_keep_capacity();
         self.split_huge_regions.clear_keep_capacity();
     }
@@ -692,14 +766,17 @@ impl ContainerFork {
 pub struct CowSnapshotPool {
     capacity_frames: usize,
     slots: Vec<FrameSlot>,
+    frame_slabs: Vec<Vec<[u8; PAGE_SIZE_4K]>>,
     free_head: u32,
     lru_head: u32,
     lru_tail: u32,
     shared_buckets: Vec<u32>,
     bases: Vec<Option<RegisteredBase>>,
+    base_ids: [u64; MAX_SNAPSHOT_BASES],
     fork_slots: Vec<ContainerFork>,
     free_fork_slots: Vec<u16>,
-    fork_lookup: Vec<(u64, u16)>,
+    active_forks: Vec<u16>,
+    fork_hash_buckets: [u16; FORK_BUCKET_CAP],
     next_fork_id: u64,
     shared_resident_frames: usize,
     private_cow_frames: usize,
@@ -723,14 +800,17 @@ impl CowSnapshotPool {
         Ok(Self {
             capacity_frames,
             slots: Vec::with_capacity(capacity_frames.min(1024)),
+            frame_slabs: Vec::with_capacity(capacity_frames.min(1024).div_ceil(SLAB_LEN)),
             free_head: NONE_U32,
             lru_head: NONE_U32,
             lru_tail: NONE_U32,
             shared_buckets: alloc::vec![NONE_U32; initial_buckets],
             bases: Vec::new(),
+            base_ids: [0u64; MAX_SNAPSHOT_BASES],
             fork_slots: Vec::new(),
             free_fork_slots: Vec::new(),
-            fork_lookup: Vec::new(),
+            active_forks: Vec::new(),
+            fork_hash_buckets: [0u16; FORK_BUCKET_CAP],
             next_fork_id: 1,
             shared_resident_frames: 0,
             private_cow_frames: 0,
@@ -739,6 +819,16 @@ impl CowSnapshotPool {
             cow_copies: 0,
             cow_splits: 0,
         })
+    }
+
+    #[inline]
+    fn page_slice(&self, slot_idx: usize) -> &[u8; PAGE_SIZE_4K] {
+        &self.frame_slabs[slot_idx >> SLAB_SHIFT][slot_idx & SLAB_MASK]
+    }
+
+    #[inline]
+    fn page_slice_mut(&mut self, slot_idx: usize) -> &mut [u8; PAGE_SIZE_4K] {
+        &mut self.frame_slabs[slot_idx >> SLAB_SHIFT][slot_idx & SLAB_MASK]
     }
 
     #[inline]
@@ -752,18 +842,70 @@ impl CowSnapshotPool {
         mix64(base_id.0.rotate_left(19) ^ gfn.0.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as usize
     }
 
+    #[inline]
     fn base_slot_of(&self, base_id: SnapshotBaseId) -> Option<usize> {
-        self.bases
-            .iter()
-            .position(|b| b.as_ref().is_some_and(|reg| reg.descriptor.base_id == base_id))
+        let len = self.bases.len().min(MAX_SNAPSHOT_BASES);
+        self.base_ids[..len].iter().position(|&id| id == base_id.0)
     }
 
+    #[inline]
     fn fork_slot_of(&self, fork_id: ContainerForkId) -> Option<usize> {
-        let idx = self
-            .fork_lookup
-            .binary_search_by_key(&fork_id.0, |&(id, _)| id)
-            .ok()?;
-        Some(self.fork_lookup[idx].1 as usize)
+        let mask = FORK_BUCKET_CAP - 1;
+        let mut pos = (mix64(fork_id.0) as usize) & mask;
+        loop {
+            let enc = self.fork_hash_buckets[pos];
+            if enc == 0 {
+                return None;
+            }
+            let slot = (enc - 1) as usize;
+            let f = &self.fork_slots[slot];
+            if f.active && f.fork_id == fork_id {
+                return Some(slot);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insert_fork_hash(&mut self, fork_id: ContainerForkId, fork_slot: u16) {
+        let mask = FORK_BUCKET_CAP - 1;
+        let mut pos = (mix64(fork_id.0) as usize) & mask;
+        while self.fork_hash_buckets[pos] != 0 {
+            pos = (pos + 1) & mask;
+        }
+        self.fork_hash_buckets[pos] = fork_slot + 1;
+    }
+
+    fn remove_fork_hash(&mut self, fork_id: ContainerForkId) -> Option<usize> {
+        let mask = FORK_BUCKET_CAP - 1;
+        let mut hole = (mix64(fork_id.0) as usize) & mask;
+        let found_slot = loop {
+            let enc = self.fork_hash_buckets[hole];
+            if enc == 0 {
+                return None;
+            }
+            let slot = (enc - 1) as usize;
+            let f = &self.fork_slots[slot];
+            if f.active && f.fork_id == fork_id {
+                break slot;
+            }
+            hole = (hole + 1) & mask;
+        };
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let enc = self.fork_hash_buckets[cur];
+            if enc == 0 {
+                self.fork_hash_buckets[hole] = 0;
+                break;
+            }
+            let slot = (enc - 1) as usize;
+            let home = (mix64(self.fork_slots[slot].fork_id.0) as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.fork_hash_buckets[hole] = enc;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        Some(found_slot)
     }
 
     /// Registers an immutable NVMe-backed base snapshot descriptor.
@@ -776,16 +918,20 @@ impl CowSnapshotPool {
         if active_bases >= MAX_SNAPSHOT_BASES {
             return Err(CowPoolError::BaseLimitExceeded);
         }
+        let id_u64 = desc.base_id.0;
         let reg = RegisteredBase {
             descriptor: desc,
             active_fork_count: 0,
             shared_head: NONE_U32,
             shared_resident_count: 0,
         };
-        if let Some(empty_slot) = self.bases.iter_mut().find(|slot| slot.is_none()) {
-            *empty_slot = Some(reg);
+        if let Some(idx) = self.bases.iter().position(Option::is_none) {
+            self.bases[idx] = Some(reg);
+            self.base_ids[idx] = id_u64;
         } else {
+            let idx = self.bases.len();
             self.bases.push(Some(reg));
+            self.base_ids[idx] = id_u64;
         }
         Ok(())
     }
@@ -806,7 +952,8 @@ impl CowSnapshotPool {
         let mut cur = self.bases[base_slot].as_ref().unwrap().shared_head;
         let mut reclaimed = 0usize;
         while cur != NONE_U32 {
-            let SlotState::SharedBase { gfn, base_next, .. } = self.slots[cur as usize].state else {
+            let SlotState::SharedBase { gfn, base_next, .. } = self.slots[cur as usize].state
+            else {
                 break;
             };
             self.lru_remove(cur);
@@ -817,6 +964,7 @@ impl CowSnapshotPool {
             cur = base_next;
         }
         self.bases[base_slot] = None;
+        self.base_ids[base_slot] = 0;
         Ok(reclaimed)
     }
 
@@ -826,7 +974,7 @@ impl CowSnapshotPool {
         &mut self,
         base_id: SnapshotBaseId,
     ) -> Result<ContainerForkId, CowPoolError> {
-        if self.fork_lookup.len() >= MAX_CONTAINER_FORKS {
+        if self.active_forks.len() >= MAX_CONTAINER_FORKS {
             return Err(CowPoolError::ForkLimitExceeded);
         }
         let Some(base_slot) = self.base_slot_of(base_id) else {
@@ -835,17 +983,20 @@ impl CowSnapshotPool {
         let fork_id = ContainerForkId(self.next_fork_id);
         self.next_fork_id = self.next_fork_id.saturating_add(1);
         self.bases[base_slot].as_mut().unwrap().active_fork_count += 1;
+        let active_pos = self.active_forks.len() as u16;
 
         let fork_slot = if let Some(recycled_idx) = self.free_fork_slots.pop() {
-            self.fork_slots[recycled_idx as usize].reuse(fork_id, base_id, base_slot);
+            self.fork_slots[recycled_idx as usize].reuse(fork_id, base_id, base_slot, active_pos);
             recycled_idx
         } else {
             let idx = self.fork_slots.len() as u16;
-            self.fork_slots
-                .push(ContainerFork::new_active(fork_id, base_id, base_slot));
+            self.fork_slots.push(ContainerFork::new_active(
+                fork_id, base_id, base_slot, active_pos,
+            ));
             idx
         };
-        self.fork_lookup.push((fork_id.0, fork_slot));
+        self.active_forks.push(fork_slot);
+        self.insert_fork_hash(fork_id, fork_slot);
         Ok(fork_id)
     }
 
@@ -958,9 +1109,8 @@ impl CowSnapshotPool {
         gfn: Gfn,
         store: &dyn SnapshotBackingStore,
     ) -> Result<ResolvedMapping, CowPoolError> {
-        let (base_slot, base_id, total_gfns, existing_priv, region_split) =
-            self.lookup_fork_gfn(fork_id, gfn)?;
-        if let Some(priv_slot) = existing_priv {
+        let lookup = self.lookup_fork_gfn(fork_id, gfn)?;
+        if let Some(priv_slot) = lookup.existing_priv {
             return Ok(ResolvedMapping {
                 fork_id,
                 gfn,
@@ -975,16 +1125,21 @@ impl CowSnapshotPool {
         }
 
         let (slot_idx, demand_loaded) =
-            if let Some(shared_slot) = self.lookup_shared_slot(base_id, gfn) {
+            if let Some(shared_slot) = self.lookup_shared_slot(lookup.base_id, gfn) {
                 self.lru_touch(shared_slot);
                 (shared_slot, false)
             } else {
-                let loaded =
-                    self.demand_load_shared_base_page(base_slot, base_id, gfn, store, true)?;
+                let loaded = self.demand_load_shared_base_page(
+                    lookup.base_slot,
+                    lookup.base_id,
+                    gfn,
+                    store,
+                    true,
+                )?;
                 (loaded, true)
             };
 
-        let granularity = shared_granularity(gfn, total_gfns, region_split);
+        let granularity = shared_granularity(gfn, lookup.total_gfns, lookup.region_split);
         Ok(ResolvedMapping {
             fork_id,
             gfn,
@@ -1010,10 +1165,8 @@ impl CowSnapshotPool {
         let slot_idx = usize::try_from(mapping.host_frame.0.saturating_sub(1))
             .ok()
             .filter(|&idx| idx < self.slots.len())
-            .ok_or_else(|| {
-                CowPoolError::ConservationViolation(String::from("resolved frame missing"))
-            })?;
-        out.copy_from_slice(&self.slots[slot_idx].data);
+            .ok_or_else(|| cold_conservation_str("resolved frame missing"))?;
+        out.copy_from_slice(self.page_slice(slot_idx));
         Ok(mapping)
     }
 
@@ -1028,10 +1181,8 @@ impl CowSnapshotPool {
         let slot_idx = usize::try_from(mapping.host_frame.0.saturating_sub(1))
             .ok()
             .filter(|&idx| idx < self.slots.len())
-            .ok_or_else(|| {
-                CowPoolError::ConservationViolation(String::from("resolved frame missing"))
-            })?;
-        let bytes = self.slots[slot_idx].data.clone();
+            .ok_or_else(|| cold_conservation_str("resolved frame missing"))?;
+        let bytes = self.page_slice(slot_idx).to_vec();
         Ok((mapping, bytes))
     }
 
@@ -1046,9 +1197,8 @@ impl CowSnapshotPool {
         gfn: Gfn,
         store: &dyn SnapshotBackingStore,
     ) -> Result<ResolvedMapping, CowPoolError> {
-        let (_, base_id, total_gfns, existing_priv, region_split) =
-            self.lookup_fork_gfn(fork_id, gfn)?;
-        if let Some(priv_slot) = existing_priv {
+        let lookup = self.lookup_fork_gfn(fork_id, gfn)?;
+        if let Some(priv_slot) = lookup.existing_priv {
             return Ok(ResolvedMapping {
                 fork_id,
                 gfn,
@@ -1070,7 +1220,7 @@ impl CowSnapshotPool {
             });
         }
 
-        let existing_shared = self.lookup_shared_slot(base_id, gfn);
+        let existing_shared = self.lookup_shared_slot(lookup.base_id, gfn);
         let (priv_slot, demand_loaded) = if let Some(shared_slot) = existing_shared {
             let dst_slot = self.allocate_slot_with_lru_eviction(Some(shared_slot))?;
             if dst_slot != shared_slot {
@@ -1082,25 +1232,26 @@ impl CowSnapshotPool {
             // Read from NVMe into a temporary stack buffer first so backing-store failures
             // never evict a clean cached frame or mutate pool state.
             let mut page_copy = [0u8; PAGE_SIZE_4K];
-            store.read_base_page(base_id, gfn, &mut page_copy)?;
+            store.read_base_page(lookup.base_id, gfn, &mut page_copy)?;
             let dst_slot = self.allocate_slot_with_lru_eviction(None)?;
-            self.slots[dst_slot as usize].data.copy_from_slice(&page_copy);
+            self.page_slice_mut(dst_slot as usize)
+                .copy_from_slice(&page_copy);
             self.nvme_demand_loads += 1;
             (dst_slot, true)
         };
 
         self.slots[priv_slot as usize].state = SlotState::PrivateCow {
             fork_id,
-            base_id,
+            base_id: lookup.base_id,
             gfn,
         };
         self.private_cow_frames += 1;
         self.cow_copies += 1;
 
         let region_idx = gfn.huge_2m_index();
-        let was_full_huge_region = !region_split && is_full_2m_region(region_idx, total_gfns);
-        let fork_slot = self.fork_slot_of(fork_id).unwrap();
-        let fork = &mut self.fork_slots[fork_slot];
+        let was_full_huge_region =
+            !lookup.region_split && is_full_2m_region(region_idx, lookup.total_gfns);
+        let fork = &mut self.fork_slots[lookup.fork_slot];
         fork.private_pages.insert(gfn.0, priv_slot);
         let triggered_huge_split =
             if was_full_huge_region && fork.split_huge_regions.insert(region_idx, 1) {
@@ -1144,10 +1295,8 @@ impl CowSnapshotPool {
         let slot_idx = usize::try_from(mapping.host_frame.0.saturating_sub(1))
             .ok()
             .filter(|&idx| idx < self.slots.len())
-            .ok_or_else(|| {
-                CowPoolError::ConservationViolation(String::from("private CoW frame missing"))
-            })?;
-        self.slots[slot_idx].data[offset..end].copy_from_slice(data);
+            .ok_or_else(|| cold_conservation_str("private CoW frame missing"))?;
+        self.page_slice_mut(slot_idx)[offset..end].copy_from_slice(data);
         Ok(mapping)
     }
 
@@ -1157,11 +1306,15 @@ impl CowSnapshotPool {
         &mut self,
         fork_id: ContainerForkId,
     ) -> Result<ForkDestroyReport, CowPoolError> {
-        let lookup_pos = self
-            .fork_lookup
-            .binary_search_by_key(&fork_id.0, |&(id, _)| id)
-            .map_err(|_| CowPoolError::ForkNotFound(fork_id))?;
-        let fork_slot = self.fork_lookup.remove(lookup_pos).1 as usize;
+        let fork_slot = self
+            .remove_fork_hash(fork_id)
+            .ok_or(CowPoolError::ForkNotFound(fork_id))?;
+        let active_pos = self.fork_slots[fork_slot].active_pos as usize;
+        self.active_forks.swap_remove(active_pos);
+        if active_pos < self.active_forks.len() {
+            let moved_slot = self.active_forks[active_pos] as usize;
+            self.fork_slots[moved_slot].active_pos = active_pos as u16;
+        }
         let base_id = self.fork_slots[fork_slot].base_id;
         let base_slot = self.fork_slots[fork_slot].base_slot;
         let mut reclaimed = 0usize;
@@ -1173,8 +1326,12 @@ impl CowSnapshotPool {
             reclaimed += 1;
         }
         self.fork_slots[fork_slot].active = false;
-        self.fork_slots[fork_slot].private_pages.clear_keep_capacity();
-        self.fork_slots[fork_slot].split_huge_regions.clear_keep_capacity();
+        self.fork_slots[fork_slot]
+            .private_pages
+            .clear_keep_capacity();
+        self.fork_slots[fork_slot]
+            .split_huge_regions
+            .clear_keep_capacity();
         self.free_fork_slots.push(fork_slot as u16);
 
         let remaining_base_forks = if let Some(base) = self.bases[base_slot].as_mut() {
@@ -1194,7 +1351,7 @@ impl CowSnapshotPool {
     /// Returns a live conservation and deduplication telemetry snapshot.
     pub fn telemetry(&self) -> CowPoolTelemetry {
         let mut logical_mapped_frames = 0u64;
-        for &(_, fork_slot) in &self.fork_lookup {
+        for &fork_slot in &self.active_forks {
             let fork = &self.fork_slots[fork_slot as usize];
             let priv_count = fork.private_pages.len() as u64;
             let shared_visible = self.bases[fork.base_slot].as_ref().map_or(0u64, |base| {
@@ -1204,7 +1361,10 @@ impl CowSnapshotPool {
                 if fork.private_pages.len() <= base.shared_resident_count {
                     let mut overridden = 0u64;
                     for &(raw_gfn, _) in &fork.private_pages.entries {
-                        if self.lookup_shared_slot(fork.base_id, Gfn(raw_gfn)).is_some() {
+                        if self
+                            .lookup_shared_slot(fork.base_id, Gfn(raw_gfn))
+                            .is_some()
+                        {
                             overridden += 1;
                         }
                     }
@@ -1246,7 +1406,7 @@ impl CowSnapshotPool {
             private_cow_frames: self.private_cow_frames,
             free_frames: self.free_frames_count(),
             registered_bases: self.bases.iter().filter(|b| b.is_some()).count(),
-            active_forks: self.fork_lookup.len(),
+            active_forks: self.active_forks.len(),
             nvme_demand_loads: self.nvme_demand_loads,
             clean_base_evictions: self.clean_base_evictions,
             cow_copies: self.cow_copies,
@@ -1263,7 +1423,7 @@ impl CowSnapshotPool {
         let free = self.free_frames_count();
         let total = self.shared_resident_frames + self.private_cow_frames + free;
         if total != self.capacity_frames || self.slots.len() > self.capacity_frames {
-            return Err(CowPoolError::ConservationViolation(format!(
+            return Err(cold_conservation_fmt(format_args!(
                 "shared({}) + private({}) + free({}) = {} != capacity({})",
                 self.shared_resident_frames,
                 self.private_cow_frames,
@@ -1273,26 +1433,56 @@ impl CowSnapshotPool {
             )));
         }
 
-        let mut seen_slots = alloc::vec![0u8; self.slots.len()];
+        let slab_pages: usize = self.frame_slabs.iter().map(Vec::len).sum();
+        if slab_pages < self.slots.len() {
+            return Err(cold_conservation_str(
+                "frame slab backing fewer pages than active slot table",
+            ));
+        }
+
+        let needed_words = self.slots.len().div_ceil(32);
+        let mut stack_seen = [0u64; CONSERVATION_STACK_WORDS];
+        let mut heap_seen = if needed_words > CONSERVATION_STACK_WORDS {
+            alloc::vec![0u64; needed_words]
+        } else {
+            Vec::new()
+        };
+        let seen_words: &mut [u64] = if needed_words <= CONSERVATION_STACK_WORDS {
+            &mut stack_seen[..needed_words]
+        } else {
+            &mut heap_seen[..]
+        };
+
+        #[inline]
+        fn get_seen(words: &[u64], idx: usize) -> u8 {
+            ((words[idx >> 5] >> ((idx & 31) * 2)) & 0b11) as u8
+        }
+        #[inline]
+        fn set_seen(words: &mut [u64], idx: usize, val: u8) {
+            let shift = (idx & 31) * 2;
+            words[idx >> 5] =
+                (words[idx >> 5] & !(0b11u64 << shift)) | (u64::from(val & 0b11) << shift);
+        }
+
         let mut free_chain_count = 0usize;
         let mut cur_free = self.free_head;
         while cur_free != NONE_U32 {
             let idx = cur_free as usize;
             if idx >= self.slots.len() {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "free list contains out-of-range slot {}",
                     idx
                 )));
             }
-            if seen_slots[idx] != 0 {
-                return Err(CowPoolError::ConservationViolation(format!(
+            if get_seen(seen_words, idx) != 0 {
+                return Err(cold_conservation_fmt(format_args!(
                     "duplicate free slot {}",
                     idx
                 )));
             }
-            seen_slots[idx] = 1;
+            set_seen(seen_words, idx, 1);
             let SlotState::Free { next_free } = self.slots[idx].state else {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "slot {} on free list has active state",
                     idx
                 )));
@@ -1302,7 +1492,7 @@ impl CowSnapshotPool {
         }
         let unallocated = self.capacity_frames - self.slots.len();
         if free_chain_count + unallocated != free {
-            return Err(CowPoolError::ConservationViolation(format!(
+            return Err(cold_conservation_fmt(format_args!(
                 "free chain({}) + unallocated({}) != free({})",
                 free_chain_count, unallocated, free
             )));
@@ -1311,17 +1501,10 @@ impl CowSnapshotPool {
         let mut counted_shared = 0usize;
         let mut counted_private = 0usize;
         for (idx, slot) in self.slots.iter().enumerate() {
-            if slot.data.len() != PAGE_SIZE_4K {
-                return Err(CowPoolError::ConservationViolation(format!(
-                    "frame {} data len {} != {PAGE_SIZE_4K}",
-                    idx + 1,
-                    slot.data.len()
-                )));
-            }
             match slot.state {
                 SlotState::Free { .. } => {
-                    if seen_slots[idx] != 1 {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                    if get_seen(seen_words, idx) != 1 {
+                        return Err(cold_conservation_fmt(format_args!(
                             "orphaned free slot {}",
                             idx
                         )));
@@ -1333,30 +1516,30 @@ impl CowSnapshotPool {
                     gfn,
                     ..
                 } => {
-                    if seen_slots[idx] != 0 {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                    if get_seen(seen_words, idx) != 0 {
+                        return Err(cold_conservation_fmt(format_args!(
                             "slot {} appears in both free list and active shared state",
                             idx
                         )));
                     }
-                    seen_slots[idx] = 2;
+                    set_seen(seen_words, idx, 2);
                     counted_shared += 1;
                     if self.lookup_shared_slot(base_id, gfn) != Some(idx as u32) {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                        return Err(cold_conservation_fmt(format_args!(
                             "shared_index mismatch for base={} gfn={}",
                             base_id.0, gfn.0
                         )));
                     }
                     let Some(base) = self.bases.get(base_slot as usize).and_then(Option::as_ref)
                     else {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                        return Err(cold_conservation_fmt(format_args!(
                             "shared frame {} references unregistered base slot {}",
                             idx + 1,
                             base_slot
                         )));
                     };
                     if base.descriptor.base_id != base_id {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                        return Err(cold_conservation_fmt(format_args!(
                             "shared frame {} base_id {} mismatches slot base_id {}",
                             idx + 1,
                             base_id.0,
@@ -1369,16 +1552,16 @@ impl CowSnapshotPool {
                     base_id,
                     gfn,
                 } => {
-                    if seen_slots[idx] != 0 {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                    if get_seen(seen_words, idx) != 0 {
+                        return Err(cold_conservation_fmt(format_args!(
                             "slot {} appears in both free list and active private state",
                             idx
                         )));
                     }
-                    seen_slots[idx] = 3;
+                    set_seen(seen_words, idx, 3);
                     counted_private += 1;
                     let Some(fork_slot) = self.fork_slot_of(fork_id) else {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                        return Err(cold_conservation_fmt(format_args!(
                             "private frame {} owned by missing fork {}",
                             idx + 1,
                             fork_id.0
@@ -1387,7 +1570,7 @@ impl CowSnapshotPool {
                     let fork = &self.fork_slots[fork_slot];
                     if fork.base_id != base_id || fork.private_pages.get(gfn.0) != Some(idx as u32)
                     {
-                        return Err(CowPoolError::ConservationViolation(format!(
+                        return Err(cold_conservation_fmt(format_args!(
                             "private frame {} ownership mismatch for fork {} gfn {}",
                             idx + 1,
                             fork_id.0,
@@ -1400,9 +1583,9 @@ impl CowSnapshotPool {
         if counted_shared != self.shared_resident_frames
             || counted_private != self.private_cow_frames
         {
-            return Err(CowPoolError::ConservationViolation(String::from(
+            return Err(cold_conservation_str(
                 "frame inventory counts disagree with capacity",
-            )));
+            ));
         }
 
         // Verify LRU doubly-linked list covers every SharedBase slot cleanly without cycles.
@@ -1411,44 +1594,41 @@ impl CowSnapshotPool {
         let mut prev_lru = NONE_U32;
         while cur_lru != NONE_U32 {
             let idx = cur_lru as usize;
-            if idx >= self.slots.len() || seen_slots[idx] != 2 || lru_count >= counted_shared {
-                return Err(CowPoolError::ConservationViolation(String::from(
-                    "corrupt LRU chain in shared frames",
-                )));
+            if idx >= self.slots.len()
+                || get_seen(seen_words, idx) != 2
+                || lru_count >= counted_shared
+            {
+                return Err(cold_conservation_str("corrupt LRU chain in shared frames"));
             }
             if self.slots[idx].lru_prev != prev_lru {
-                return Err(CowPoolError::ConservationViolation(String::from(
-                    "LRU prev link mismatch",
-                )));
+                return Err(cold_conservation_str("LRU prev link mismatch"));
             }
             lru_count += 1;
             prev_lru = cur_lru;
             cur_lru = self.slots[idx].lru_next;
         }
         if lru_count != counted_shared || prev_lru != self.lru_tail {
-            return Err(CowPoolError::ConservationViolation(String::from(
-                "LRU list length or tail mismatch",
-            )));
+            return Err(cold_conservation_str("LRU list length or tail mismatch"));
         }
 
         // Verify per-base fork refcounts and intrusive shared lists.
-        let mut fork_counts_per_base = alloc::vec![0usize; self.bases.len()];
-        for &(_, fork_slot) in &self.fork_lookup {
+        let mut fork_counts_per_base = [0usize; MAX_SNAPSHOT_BASES];
+        for &fork_slot in &self.active_forks {
             let fork = &self.fork_slots[fork_slot as usize];
             if !fork.active {
-                return Err(CowPoolError::ConservationViolation(format!(
-                    "inactive fork {} present in fork_lookup",
+                return Err(cold_conservation_fmt(format_args!(
+                    "inactive fork {} present in active_forks",
                     fork.fork_id.0
                 )));
             }
             let Some(base) = self.bases.get(fork.base_slot).and_then(Option::as_ref) else {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "fork {} references missing base slot {}",
                     fork.fork_id.0, fork.base_slot
                 )));
             };
             if base.descriptor.base_id != fork.base_id {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "fork {} base mismatch",
                     fork.fork_id.0
                 )));
@@ -1461,7 +1641,7 @@ impl CowSnapshotPool {
                 continue;
             };
             if base.active_fork_count != fork_counts_per_base[base_slot] {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "base {} active_fork_count {} != actual {}",
                     base.descriptor.base_id.0,
                     base.active_fork_count,
@@ -1474,9 +1654,7 @@ impl CowSnapshotPool {
             while cur != NONE_U32 {
                 let idx = cur as usize;
                 if idx >= self.slots.len() || count >= base.shared_resident_count {
-                    return Err(CowPoolError::ConservationViolation(String::from(
-                        "corrupt per-base shared chain",
-                    )));
+                    return Err(cold_conservation_str("corrupt per-base shared chain"));
                 }
                 let SlotState::SharedBase {
                     base_slot: bslot,
@@ -1485,21 +1663,19 @@ impl CowSnapshotPool {
                     ..
                 } = self.slots[idx].state
                 else {
-                    return Err(CowPoolError::ConservationViolation(String::from(
+                    return Err(cold_conservation_str(
                         "non-shared slot in base shared chain",
-                    )));
+                    ));
                 };
                 if bslot as usize != base_slot || base_prev != prev {
-                    return Err(CowPoolError::ConservationViolation(String::from(
-                        "base shared chain link mismatch",
-                    )));
+                    return Err(cold_conservation_str("base shared chain link mismatch"));
                 }
                 count += 1;
                 prev = cur;
                 cur = base_next;
             }
             if count != base.shared_resident_count {
-                return Err(CowPoolError::ConservationViolation(format!(
+                return Err(cold_conservation_fmt(format_args!(
                     "base {} shared_resident_count {} != walked {}",
                     base.descriptor.base_id.0, base.shared_resident_count, count
                 )));
@@ -1507,17 +1683,21 @@ impl CowSnapshotPool {
             base_shared_sum += count;
         }
         if base_shared_sum != counted_shared {
-            return Err(CowPoolError::ConservationViolation(String::from(
+            return Err(cold_conservation_str(
                 "per-base shared frame sum disagrees with shared_resident_frames",
-            )));
+            ));
         }
 
         // Verify shared_buckets exact cardinality.
-        let active_buckets = self.shared_buckets.iter().filter(|&&b| b != NONE_U32).count();
+        let active_buckets = self
+            .shared_buckets
+            .iter()
+            .filter(|&&b| b != NONE_U32)
+            .count();
         if active_buckets != counted_shared {
-            return Err(CowPoolError::ConservationViolation(String::from(
+            return Err(cold_conservation_str(
                 "shared_buckets occupancy disagrees with shared_resident_frames",
-            )));
+            ));
         }
         Ok(())
     }
@@ -1526,7 +1706,7 @@ impl CowSnapshotPool {
         &self,
         fork_id: ContainerForkId,
         gfn: Gfn,
-    ) -> Result<(usize, SnapshotBaseId, u64, Option<u32>, bool), CowPoolError> {
+    ) -> Result<ForkGfnLookup, CowPoolError> {
         let fork_slot = self
             .fork_slot_of(fork_id)
             .ok_or(CowPoolError::ForkNotFound(fork_id))?;
@@ -1540,7 +1720,14 @@ impl CowSnapshotPool {
         }
         let existing_priv = fork.private_pages.get(gfn.0);
         let region_split = fork.split_huge_regions.contains_key(gfn.huge_2m_index());
-        Ok((fork.base_slot, fork.base_id, total_gfns, existing_priv, region_split))
+        Ok(ForkGfnLookup {
+            fork_slot,
+            base_slot: fork.base_slot,
+            base_id: fork.base_id,
+            total_gfns,
+            existing_priv,
+            region_split,
+        })
     }
 
     fn lookup_shared_slot(&self, base_id: SnapshotBaseId, gfn: Gfn) -> Option<u32> {
@@ -1698,7 +1885,8 @@ impl CowSnapshotPool {
             *base_next = old_head;
         }
         if old_head != NONE_U32
-            && let SlotState::SharedBase { base_prev, .. } = &mut self.slots[old_head as usize].state
+            && let SlotState::SharedBase { base_prev, .. } =
+                &mut self.slots[old_head as usize].state
         {
             *base_prev = slot_idx;
         }
@@ -1737,12 +1925,25 @@ impl CowSnapshotPool {
     fn copy_slot_bytes(&mut self, dst: u32, src: u32) {
         let d = dst as usize;
         let s = src as usize;
-        if d < s {
-            let (left, right) = self.slots.split_at_mut(s);
-            left[d].data.copy_from_slice(&right[0].data);
+        let ds = d >> SLAB_SHIFT;
+        let di = d & SLAB_MASK;
+        let ss = s >> SLAB_SHIFT;
+        let si = s & SLAB_MASK;
+        if ds == ss {
+            let slab = &mut self.frame_slabs[ds];
+            if di < si {
+                let (left, right) = slab.split_at_mut(si);
+                left[di].copy_from_slice(&right[0]);
+            } else {
+                let (left, right) = slab.split_at_mut(di);
+                right[0].copy_from_slice(&left[si]);
+            }
+        } else if ds < ss {
+            let (left, right) = self.frame_slabs.split_at_mut(ss);
+            left[ds][di].copy_from_slice(&right[0][si]);
         } else {
-            let (left, right) = self.slots.split_at_mut(d);
-            right[0].data.copy_from_slice(&left[s].data);
+            let (left, right) = self.frame_slabs.split_at_mut(ds);
+            right[0][di].copy_from_slice(&left[ss][si]);
         }
     }
 
@@ -1753,24 +1954,26 @@ impl CowSnapshotPool {
         if self.free_head != NONE_U32 {
             let idx = self.free_head;
             let SlotState::Free { next_free } = self.slots[idx as usize].state else {
-                return Err(CowPoolError::ConservationViolation(String::from(
-                    "corrupt free slot state",
-                )));
+                return Err(cold_conservation_str("corrupt free slot state"));
             };
             self.free_head = next_free;
             return Ok(idx);
         }
         if self.slots.len() < self.capacity_frames {
-            let idx = self.slots.len() as u32;
+            let idx = self.slots.len();
+            if (idx & SLAB_MASK) == 0 {
+                let slab_len = (self.capacity_frames - idx).min(SLAB_LEN);
+                self.frame_slabs
+                    .push(alloc::vec![[0u8; PAGE_SIZE_4K]; slab_len]);
+            }
             self.slots.push(FrameSlot {
                 state: SlotState::Free {
                     next_free: NONE_U32,
                 },
                 lru_prev: NONE_U32,
                 lru_next: NONE_U32,
-                data: alloc::vec![0u8; PAGE_SIZE_4K],
             });
-            return Ok(idx);
+            return Ok(idx as u32);
         }
         if self.shared_resident_frames == 0 || self.lru_head == NONE_U32 {
             return Err(CowPoolError::PoolExhausted {
@@ -1798,9 +2001,7 @@ impl CowSnapshotPool {
             ..
         } = self.slots[victim_idx as usize].state
         else {
-            return Err(CowPoolError::ConservationViolation(String::from(
-                "non-shared slot found in LRU list",
-            )));
+            return Err(cold_conservation_str("non-shared slot found in LRU list"));
         };
         self.lru_remove(victim_idx);
         self.remove_shared_slot(base_id, gfn);
@@ -1832,19 +2033,8 @@ impl CowSnapshotPool {
         }
         let mut buf = [0u8; PAGE_SIZE_4K];
         store.read_base_page(base_id, gfn, &mut buf)?;
-        let slot_idx = if allow_evict {
-            self.allocate_slot_with_lru_eviction(None)?
-        } else {
-            if free == 0 {
-                return Err(CowPoolError::PoolExhausted {
-                    needed: 1,
-                    free: 0,
-                    evictable: 0,
-                });
-            }
-            self.allocate_slot_with_lru_eviction(None)?
-        };
-        self.slots[slot_idx as usize].data.copy_from_slice(&buf);
+        let slot_idx = self.allocate_slot_with_lru_eviction(None)?;
+        self.page_slice_mut(slot_idx as usize).copy_from_slice(&buf);
         self.slots[slot_idx as usize].state = SlotState::SharedBase {
             base_slot: base_slot as u16,
             base_id,

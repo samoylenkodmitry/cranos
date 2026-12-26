@@ -23,7 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::block_volume::crc32_ieee;
 
@@ -447,84 +447,127 @@ impl ServiceDag {
     /// watchdog/restart parameters, missing edges, and cycles) and computes minimal parallel
     /// startup waves.
     pub fn build(specs: &[ServiceSpec]) -> Result<Self, SupervisorError> {
-        if specs.len() > MAX_SERVICES {
+        let n = specs.len();
+        if n > MAX_SERVICES {
             return Err(SupervisorError::TooManyServices);
         }
 
+        let mut low_lut = [u8::MAX; ID_LUT_LIMIT];
+        let mut high_pairs = [(ServiceId(0), 0u8); MAX_SERVICES];
+        let mut high_len = 0usize;
+
         for (i, spec) in specs.iter().enumerate() {
             validate_spec(spec)?;
-            for other in &specs[..i] {
-                if other.id == spec.id {
+            let raw_id = usize::from(spec.id.0);
+            if raw_id < ID_LUT_LIMIT {
+                if low_lut[raw_id] != u8::MAX {
                     return Err(SupervisorError::DuplicateServiceId(spec.id));
                 }
+                low_lut[raw_id] = i as u8;
+            } else {
+                for &(prev_id, _) in &high_pairs[..high_len] {
+                    if prev_id == spec.id {
+                        return Err(SupervisorError::DuplicateServiceId(spec.id));
+                    }
+                }
+                high_pairs[high_len] = (spec.id, i as u8);
+                high_len += 1;
             }
         }
+        if high_len > 1 {
+            high_pairs[..high_len].sort_unstable_by_key(|&(id, _)| id);
+        }
 
-        let n = specs.len();
-        let mut id_to_input: Vec<(ServiceId, usize)> =
-            specs.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
-        id_to_input.sort_unstable_by_key(|&(id, _)| id);
-
-        let mut dependents_by_idx: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut indegree: Vec<usize> = vec![0; n];
-        let mut dep_scratch: Vec<usize> = Vec::with_capacity(MAX_DEPS_PER_SERVICE);
+        let mut dependents_mask = [0u64; MAX_SERVICES];
+        let mut indegree = [0u8; MAX_SERVICES];
 
         for (i, spec) in specs.iter().enumerate() {
-            dep_scratch.clear();
+            let mut dep_mask = 0u64;
             for edge in &spec.dependencies {
                 if edge.target == spec.id {
                     return Err(SupervisorError::SelfDependency(spec.id));
                 }
-                let Ok(pos) = id_to_input.binary_search_by_key(&edge.target, |&(id, _)| id) else {
-                    return Err(SupervisorError::MissingDependency {
-                        service: spec.id,
-                        dependency: edge.target,
-                    });
+                let target_idx = {
+                    let raw = usize::from(edge.target.0);
+                    if raw < ID_LUT_LIMIT {
+                        let s = low_lut[raw];
+                        if s == u8::MAX {
+                            return Err(SupervisorError::MissingDependency {
+                                service: spec.id,
+                                dependency: edge.target,
+                            });
+                        }
+                        usize::from(s)
+                    } else {
+                        let Ok(pos) = high_pairs[..high_len]
+                            .binary_search_by_key(&edge.target, |&(id, _)| id)
+                        else {
+                            return Err(SupervisorError::MissingDependency {
+                                service: spec.id,
+                                dependency: edge.target,
+                            });
+                        };
+                        usize::from(high_pairs[pos].1)
+                    }
                 };
-                let target_idx = id_to_input[pos].1;
-                if dep_scratch.contains(&target_idx) {
+                let target_bit = 1u64 << target_idx;
+                if (dep_mask & target_bit) != 0 {
                     return Err(SupervisorError::DuplicateDependency {
                         service: spec.id,
                         dependency: edge.target,
                     });
                 }
-                dep_scratch.push(target_idx);
-                dependents_by_idx[target_idx].push(i);
+                dep_mask |= target_bit;
+                dependents_mask[target_idx] |= 1u64 << i;
                 indegree[i] += 1;
             }
         }
 
-        let mut wave_of_input = vec![0usize; n];
-        let mut ordered_indices: Vec<usize> = Vec::with_capacity(n);
-        let mut current_wave: Vec<usize> = (0..n).filter(|&i| indegree[i] == 0).collect();
-        let mut next_wave: Vec<usize> = Vec::with_capacity(n);
+        let mut wave_of_input = [0usize; MAX_SERVICES];
+        let mut ordered_indices = [0usize; MAX_SERVICES];
+        let mut ordered_len = 0usize;
+        let mut current_wave = [0usize; MAX_SERVICES];
+        let mut current_len = 0usize;
+        for (i, &deg) in indegree[..n].iter().enumerate() {
+            if deg == 0 {
+                current_wave[current_len] = i;
+                current_len += 1;
+            }
+        }
+        let mut next_wave = [0usize; MAX_SERVICES];
         let mut wave_idx = 0usize;
 
-        while !current_wave.is_empty() {
-            current_wave.sort_by_key(|&i| (specs[i].tier, specs[i].id));
-            next_wave.clear();
-            for &idx in &current_wave {
+        while current_len > 0 {
+            current_wave[..current_len].sort_unstable_by_key(|&i| (specs[i].tier, specs[i].id));
+            let mut next_len = 0usize;
+            for &idx in &current_wave[..current_len] {
                 wave_of_input[idx] = wave_idx;
-                ordered_indices.push(idx);
-                for &dep_of in &dependents_by_idx[idx] {
+                ordered_indices[ordered_len] = idx;
+                ordered_len += 1;
+                let mut bits = dependents_mask[idx];
+                while bits != 0 {
+                    let dep_of = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
                     indegree[dep_of] -= 1;
                     if indegree[dep_of] == 0 {
-                        next_wave.push(dep_of);
+                        next_wave[next_len] = dep_of;
+                        next_len += 1;
                     }
                 }
             }
-            core::mem::swap(&mut current_wave, &mut next_wave);
+            current_wave[..next_len].copy_from_slice(&next_wave[..next_len]);
+            current_len = next_len;
             wave_idx += 1;
         }
 
-        if ordered_indices.len() != n {
-            let cycle_idx = (0..n).find(|&i| indegree[i] > 0).unwrap_or(0);
+        if ordered_len != n {
+            let cycle_idx = indegree[..n].iter().position(|&deg| deg > 0).unwrap_or(0);
             return Err(SupervisorError::DependencyCycle(specs[cycle_idx].id));
         }
 
         let mut ordered_specs = Vec::with_capacity(n);
         let mut wave_of_slot = Vec::with_capacity(n);
-        for idx in ordered_indices {
+        for &idx in &ordered_indices[..n] {
             ordered_specs.push(specs[idx].clone());
             wave_of_slot.push(wave_of_input[idx]);
         }
@@ -546,13 +589,23 @@ impl ServiceDag {
         self.wave_count
     }
 
+    /// Writes deterministic minimal parallel startup waves into caller-owned `out`, reusing inner
+    /// and outer vector capacities across repeated calls.
+    pub fn compute_startup_waves_into(&self, out: &mut Vec<Vec<ServiceId>>) {
+        out.resize_with(self.wave_count, Vec::new);
+        for wave in out.iter_mut() {
+            wave.clear();
+        }
+        for (slot_idx, spec) in self.ordered_specs.iter().enumerate() {
+            out[self.wave_of_slot[slot_idx]].push(spec.id);
+        }
+    }
+
     /// Computes deterministic minimal parallel startup waves; every dependency of any service
     /// in wave `k` appears strictly in a wave `< k`.
     pub fn compute_startup_waves(&self) -> Vec<Vec<ServiceId>> {
-        let mut waves: Vec<Vec<ServiceId>> = (0..self.wave_count).map(|_| Vec::new()).collect();
-        for (slot_idx, spec) in self.ordered_specs.iter().enumerate() {
-            waves[self.wave_of_slot[slot_idx]].push(spec.id);
-        }
+        let mut waves = Vec::with_capacity(self.wave_count);
+        self.compute_startup_waves_into(&mut waves);
         waves
     }
 
@@ -1374,22 +1427,32 @@ impl ServiceSupervisor {
         }
 
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"codec_magic\":\"CRNSVC01\",\"codec_version\":{},\"service_count\":{},\"startup_waves\":{},\"shutting_down\":{},\"ready_count\":{},\"degraded_count\":{},\"quarantined_count\":{},\"total_ticks\":{},\"total_faults\":{},\"watchdog_timeouts\":{},\"critical_escalations\":{},\"selftest_runs\":{},\"last_selftest\":",
-            POLICY_CODEC_VERSION,
-            self.slots.len(),
-            self.dag.wave_count(),
-            self.shutting_down,
-            ready_count,
-            degraded_count,
-            quarantined_count,
-            self.total_ticks,
-            total_faults,
-            total_watchdog_timeouts,
-            total_critical_escalations,
-            selftest_runs,
-        );
+        out.reserve(320);
+        out.push_str("{\"ok\":true,\"codec_magic\":\"CRNSVC01\",\"codec_version\":");
+        push_dec_u64(out, u64::from(POLICY_CODEC_VERSION));
+        out.push_str(",\"service_count\":");
+        push_dec_u64(out, self.slots.len() as u64);
+        out.push_str(",\"startup_waves\":");
+        push_dec_u64(out, self.dag.wave_count() as u64);
+        out.push_str(",\"shutting_down\":");
+        out.push_str(if self.shutting_down { "true" } else { "false" });
+        out.push_str(",\"ready_count\":");
+        push_dec_u64(out, ready_count as u64);
+        out.push_str(",\"degraded_count\":");
+        push_dec_u64(out, degraded_count as u64);
+        out.push_str(",\"quarantined_count\":");
+        push_dec_u64(out, quarantined_count as u64);
+        out.push_str(",\"total_ticks\":");
+        push_dec_u64(out, self.total_ticks);
+        out.push_str(",\"total_faults\":");
+        push_dec_u64(out, total_faults);
+        out.push_str(",\"watchdog_timeouts\":");
+        push_dec_u64(out, total_watchdog_timeouts);
+        out.push_str(",\"critical_escalations\":");
+        push_dec_u64(out, total_critical_escalations);
+        out.push_str(",\"selftest_runs\":");
+        push_dec_u64(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
         match last_selftest {
             Some(rep) => rep.write_json_object(out),
             None => out.push_str("null"),
@@ -1932,11 +1995,13 @@ pub struct SupervisorSelftestReport {
 impl SupervisorSelftestReport {
     /// Writes this self-test report as a JSON object without trailing newline into `out`.
     pub fn write_json_object(&self, out: &mut String) {
-        let _ = write!(
-            out,
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":",
-            self.passed, self.checks_passed, self.checks_total
-        );
+        out.push_str("{\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"checks_passed\":");
+        push_dec_u64(out, u64::from(self.checks_passed));
+        out.push_str(",\"checks_total\":");
+        push_dec_u64(out, u64::from(self.checks_total));
+        out.push_str(",\"failed_check\":");
         match self.failed_check {
             Some(name) => {
                 out.push('"');
@@ -1953,6 +2018,22 @@ impl SupervisorSelftestReport {
         let mut out = String::with_capacity(96);
         self.write_json_object(&mut out);
         out
+    }
+}
+
+fn push_dec_u64(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
     }
 }
 

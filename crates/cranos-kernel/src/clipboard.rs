@@ -17,8 +17,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::clipboard::{
     ClipboardHistory, ClipboardPolicy, ContainerClipboardGate, MAX_ENTRY_BYTES, decode_bundle,
-    encode_bundle,
+    encode_bundle_into,
 };
+use cranos_runtime::desktop_services_hotpath::write_clipboard_status_json_into;
 use cranos_runtime::surface::Binding;
 
 use crate::sync::SpinMutex;
@@ -68,6 +69,10 @@ impl KernelClipboard {
             history: ClipboardHistory::new(),
             containers: Vec::new(),
         }
+    }
+
+    fn slot_index(&self, binding: Binding) -> Option<usize> {
+        self.containers.iter().position(|c| c.binding == binding)
     }
 
     fn slot_mut(&mut self, binding: Binding) -> Option<&mut ContainerSlot> {
@@ -128,14 +133,15 @@ pub fn guest_put_bundle(binding: Binding, raw_wire: &[u8]) -> Result<u64, &'stat
     let now = crate::cpu::now_nanos();
     let generation = {
         let mut st = CLIPBOARD.lock();
-        let source = st
-            .slot(binding)
-            .map(|c| c.label.clone())
+        let idx = st.slot_index(binding);
+        let source = idx
+            .map(|i| st.containers[i].label.clone())
             .unwrap_or_else(|| String::from("Container"));
         let generation =
             st.history
                 .push_offerings(source, Some(binding.surface), now, offerings)?;
-        if let Some(slot) = st.slot_mut(binding) {
+        if let Some(i) = idx {
+            let slot = &mut st.containers[i];
             slot.gate.note_exported(generation);
             slot.cached_gen = 0;
             slot.cached_wire.clear();
@@ -151,24 +157,20 @@ pub fn guest_put_bundle(binding: Binding, raw_wire: &[u8]) -> Result<u64, &'stat
 /// user approval under `Manual`).
 pub fn guest_poll(binding: Binding) -> Option<(u64, usize)> {
     let mut st = CLIPBOARD.lock();
-    let host_gen = st.history.current_generation();
-    let pending_gen = st.slot(binding)?.gate.pending_delivery(host_gen)?;
-    let needs_encode = st
-        .slot(binding)
-        .is_some_and(|s| s.cached_gen != pending_gen || s.cached_wire.is_empty());
-    if needs_encode {
-        let wire = st
-            .history
+    let idx = st.slot_index(binding)?;
+    let KernelClipboard { history, containers } = &mut *st;
+    let host_gen = history.current_generation();
+    let slot = &mut containers[idx];
+    let pending_gen = slot.gate.pending_delivery(host_gen)?;
+    if slot.cached_gen != pending_gen || slot.cached_wire.is_empty() {
+        let entry = history
             .entries()
             .iter()
-            .find(|e| e.generation == pending_gen)
-            .and_then(|e| encode_bundle(&e.offerings).ok())?;
-        let slot = st.slot_mut(binding)?;
+            .find(|e| e.generation == pending_gen)?;
+        encode_bundle_into(&entry.offerings, &mut slot.cached_wire).ok()?;
         slot.cached_gen = pending_gen;
-        slot.cached_wire = wire;
     }
-    let len = st.slot(binding)?.cached_wire.len();
-    Some((pending_gen, len))
+    Some((pending_gen, slot.cached_wire.len()))
 }
 
 /// Handles `HC_CLIPBOARD_GET`: streams chunks of the approved `CLP1` bundle into guest RAM,
@@ -355,52 +357,16 @@ pub fn ui_snapshot(focused_guest: Option<Binding>) -> ClipboardUiSnapshot {
 /// Diagnostic & management JSON for `GET /clipboard`.
 pub fn status_json() -> String {
     let st = CLIPBOARD.lock();
-    let current_gen = st.history.current_generation();
-    let entries: Vec<serde_json::Value> = st
-        .history
-        .entries()
-        .iter()
-        .map(|e| {
-            let mimes: Vec<serde_json::Value> = e
-                .offerings
-                .iter()
-                .map(|o| {
-                    serde_json::json!({
-                        "mime": o.mime,
-                        "bytes": o.data.len(),
-                    })
-                })
-                .collect();
-            serde_json::json!({
-                "generation": e.generation,
-                "source": e.source,
-                "preview": e.preview(80),
-                "total_bytes": e.total_bytes(),
-                "offerings": mimes,
-            })
-        })
-        .collect();
-    let containers: Vec<serde_json::Value> = st
-        .containers
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "surface": c.binding.surface,
-                "label": c.label,
-                "policy": c.gate.policy.as_str(),
-                "approved_gen": c.gate.approved_gen,
-                "delivered_gen": c.gate.last_delivered_gen,
-                "needs_approval": c.gate.needs_manual_approval(current_gen),
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "current_gen": current_gen,
-        "text": st.history.current().and_then(|e| e.primary_text()),
-        "entries": entries,
-        "containers": containers,
-    })
-    .to_string()
+    let mut container_refs: Vec<(u64, &str, &ContainerClipboardGate)> =
+        Vec::with_capacity(st.containers.len());
+    for c in &st.containers {
+        container_refs.push((c.binding.surface, c.label.as_str(), &c.gate));
+    }
+    let est = 128 + st.history.entries().len() * 256 + st.containers.len() * 160;
+    let mut out = String::with_capacity(est);
+    let mut preview_scratch = String::with_capacity(96);
+    write_clipboard_status_json_into(&mut out, &mut preview_scratch, &st.history, &container_refs);
+    out
 }
 
 /// Cranpose `PlatformClipboard` adapter bridging every native CranOS widget (`Ctrl+C`/`Ctrl+V`)

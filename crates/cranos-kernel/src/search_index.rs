@@ -6,12 +6,20 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use cranos_runtime::desktop_services_hotpath::{
+    find_ascii_ci_pos, find_best_matching_line, first_matching_line, intersect_sorted_u32_in_place,
+    should_skip_index_extension, write_search_hit_json_into, write_search_stats_json_into,
+    write_truncated_chars_into,
+};
+use cranos_runtime::openai_sse::{push_json_escape_strict, push_u64_dec};
 
 use crate::cpu;
 use crate::ext4;
 use crate::ntfs;
-use crate::openai::json_escape_strict;
 
 const MAX_FILE_BYTES: usize = 512 * 1024;
 const SKIP_DIRS: &[&str] = &[
@@ -101,18 +109,7 @@ fn should_skip_dir(name: &str) -> bool {
 }
 
 fn should_skip_ext(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    for ext in [
-        ".gguf", ".bin", ".efi", ".iso", ".img", ".png", ".jpg", ".jpeg", ".gif", ".webp",
-        ".bmp", ".mp4", ".mkv", ".mp3", ".wav", ".ogg", ".zip", ".tar", ".gz", ".zst", ".xz",
-        ".7z", ".rlib", ".rmeta", ".so", ".dll", ".exe", ".o", ".a", ".pdf", ".ttf", ".otf",
-        ".woff", ".woff2", ".class", ".pyc", ".lock",
-    ] {
-        if lower.ends_with(ext) {
-            return true;
-        }
-    }
-    false
+    should_skip_index_extension(name)
 }
 
 fn tokenize_lower(text: &str) -> Vec<String> {
@@ -202,11 +199,21 @@ fn index_doc(idx: &mut RamSearchIndex, path: String, text: String) {
 
 fn join_path(dir: &str, name: &str) -> String {
     if dir == "/" {
-        format!("/{}", name)
+        let mut out = String::with_capacity(1 + name.len());
+        out.push('/');
+        out.push_str(name);
+        out
     } else if dir.ends_with('/') {
-        format!("{}{}", dir, name)
+        let mut out = String::with_capacity(dir.len() + name.len());
+        out.push_str(dir);
+        out.push_str(name);
+        out
     } else {
-        format!("{}/{}", dir, name)
+        let mut out = String::with_capacity(dir.len() + 1 + name.len());
+        out.push_str(dir);
+        out.push('/');
+        out.push_str(name);
+        out
     }
 }
 
@@ -427,48 +434,11 @@ pub fn stats() -> Option<IndexStats> {
     }
 }
 
-fn find_best_line(text: &str, needle_lower: &str, terms: &[String]) -> (usize, String) {
-    let mut best_line = 1usize;
-    let mut best_hits = 0usize;
-    let mut best_text = "";
-    for (i, line) in text.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if !needle_lower.is_empty() && lower.contains(needle_lower) {
-            return (i + 1, line.trim().chars().take(180).collect());
-        }
-        let mut h = 0usize;
-        for t in terms {
-            if lower.contains(t.as_str()) {
-                h += 1;
-            }
-        }
-        if h > best_hits {
-            best_hits = h;
-            best_line = i + 1;
-            best_text = line.trim();
-        }
-    }
-    if best_text.is_empty() {
-        best_text = text.lines().next().unwrap_or("").trim();
-    }
-    (best_line, best_text.chars().take(180).collect())
-}
-
-fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
-    let mut out = Vec::new();
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < a.len() && j < b.len() {
-        if a[i] == b[j] {
-            out.push(a[i]);
-            i += 1;
-            j += 1;
-        } else if a[i] < b[j] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out
+fn find_best_line(text: &str, needle: &str, terms: &[String]) -> (usize, String) {
+    let (line_no, best_text) = find_best_matching_line(text, needle, terms);
+    let mut snippet = String::with_capacity(best_text.len().min(180));
+    write_truncated_chars_into(&mut snippet, best_text, 180);
+    (line_no, snippet)
 }
 
 /// Searches the RAM index using Okapi BM25 (`mode = "bm25"`) or trigram-accelerated
@@ -486,15 +456,24 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
         return Ok((Vec::new(), cpu::now_nanos().saturating_sub(t0) / 1000));
     }
 
-    let needle_lower = needle.to_ascii_lowercase();
     if mode.eq_ignore_ascii_case("substr") || mode.eq_ignore_ascii_case("trigram") {
-        let nb = needle_lower.as_bytes();
+        let nb = needle.as_bytes();
         let mut candidates: Option<Vec<u32>> = None;
         if nb.len() >= 3 {
-            let mut lists: Vec<&[u32]> = Vec::new();
+            let mut lists: Vec<&[u32]> = Vec::with_capacity(nb.len().saturating_sub(2));
             for w in nb.windows(3) {
-                if w[0] >= 0x20 && w[1] >= 0x20 && w[2] >= 0x20 && w[0] < 0x7F && w[1] < 0x7F && w[2] < 0x7F {
-                    let key = pack_trigram(w[0], w[1], w[2]);
+                if w[0] >= 0x20
+                    && w[1] >= 0x20
+                    && w[2] >= 0x20
+                    && w[0] < 0x7F
+                    && w[1] < 0x7F
+                    && w[2] < 0x7F
+                {
+                    let key = pack_trigram(
+                        w[0].to_ascii_lowercase(),
+                        w[1].to_ascii_lowercase(),
+                        w[2].to_ascii_lowercase(),
+                    );
                     let Some(pl) = idx.trigrams.get(&key) else {
                         return Ok((Vec::new(), cpu::now_nanos().saturating_sub(t0) / 1000));
                     };
@@ -505,7 +484,7 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
             if let Some((&first, rest)) = lists.split_first() {
                 let mut acc = first.to_vec();
                 for &pl in rest {
-                    acc = intersect_sorted(&acc, pl);
+                    intersect_sorted_u32_in_place(&mut acc, pl);
                     if acc.is_empty() {
                         break;
                     }
@@ -514,19 +493,19 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
             }
         }
 
-        let mut hits = Vec::new();
+        let mut hits = Vec::with_capacity(lim.min(16));
         let mut check_doc = |did: usize| -> bool {
             let doc = &idx.docs[did];
-            for (li, line) in doc.text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&needle_lower) {
-                    hits.push(IndexHit {
-                        path: doc.path.clone(),
-                        line: li + 1,
-                        score: 1.0,
-                        snippet: line.trim().chars().take(180).collect(),
-                    });
-                    return hits.len() >= lim;
-                }
+            if let Some((line, trimmed)) = first_matching_line(&doc.text, needle) {
+                let mut snippet = String::with_capacity(trimmed.len().min(180));
+                write_truncated_chars_into(&mut snippet, trimmed, 180);
+                hits.push(IndexHit {
+                    path: doc.path.clone(),
+                    line,
+                    score: 1.0,
+                    snippet,
+                });
+                return hits.len() >= lim;
             }
             false
         };
@@ -559,7 +538,8 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
 
-    let mut scores: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut scores = vec![0.0f64; idx.docs.len()];
+    let mut touched: Vec<u32> = Vec::new();
     for term in &qterms {
         let Some(postings) = idx.terms.get(term) else {
             continue;
@@ -567,27 +547,33 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
         let df = postings.len() as f64;
         let idf = libm::log((n_docs - df + 0.5) / (df + 0.5) + 1.0);
         for &(doc_id, tf_u) in postings {
+            let d = doc_id as usize;
             let tf = tf_u as f64;
-            let dl = idx.docs[doc_id as usize].tok_count as f64;
+            let dl = idx.docs[d].tok_count as f64;
             let denom = tf + K1 * (1.0 - B + B * (dl / avg_dl));
-            *scores.entry(doc_id).or_insert(0.0) += idf * (tf * (K1 + 1.0)) / denom;
+            if scores[d] == 0.0 {
+                touched.push(doc_id);
+            }
+            scores[d] += idf * (tf * (K1 + 1.0)) / denom;
         }
     }
 
-    let mut ranked: Vec<(u32, f64)> = scores.into_iter().collect();
-    for (did, sc) in &mut ranked {
-        let doc = &idx.docs[*did as usize];
-        if doc.path.to_ascii_lowercase().contains(&needle_lower) {
-            *sc += 1.5;
+    let mut ranked: Vec<(u32, f64)> = Vec::with_capacity(touched.len());
+    for did in touched {
+        let mut sc = scores[did as usize];
+        let doc = &idx.docs[did as usize];
+        if find_ascii_ci_pos(doc.path.as_bytes(), needle.as_bytes()).is_some() {
+            sc += 1.5;
         }
+        ranked.push((did, sc));
     }
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     ranked.truncate(lim);
 
     let mut hits = Vec::with_capacity(ranked.len());
     for (did, sc) in ranked {
         let doc = &idx.docs[did as usize];
-        let (line, snippet) = find_best_line(&doc.text, &needle_lower, &qterms);
+        let (line, snippet) = find_best_line(&doc.text, needle, &qterms);
         hits.push(IndexHit {
             path: doc.path.clone(),
             line,
@@ -599,36 +585,34 @@ pub fn query(q: &str, mode: &str, limit: usize) -> Result<(Vec<IndexHit>, u64), 
 }
 
 pub fn format_stats_json(s: &IndexStats) -> String {
-    format!(
-        "{{\"ok\":true,\"root\":\"{}\",\"docs\":{},\"bytes\":{},\"trigrams\":{},\"terms\":{},\"skipped\":{},\"elapsed_ms\":{}}}\n",
-        json_escape_strict(&s.root),
+    let mut out = String::with_capacity(128 + s.root.len());
+    write_search_stats_json_into(
+        &mut out,
+        &s.root,
         s.docs,
         s.bytes,
         s.trigrams,
         s.terms,
         s.skipped,
         s.elapsed_ms,
-    )
+    );
+    out
 }
 
 pub fn format_hits_json(q: &str, mode: &str, query_us: u64, hits: &[IndexHit]) -> String {
-    let mut out = format!(
-        "{{\"ok\":true,\"query\":\"{}\",\"mode\":\"{}\",\"query_us\":{},\"hits\":[",
-        json_escape_strict(q),
-        json_escape_strict(mode),
-        query_us,
-    );
+    let mut out = String::with_capacity(96 + q.len() + mode.len() + hits.len() * 192);
+    out.push_str("{\"ok\":true,\"query\":\"");
+    push_json_escape_strict(&mut out, q);
+    out.push_str("\",\"mode\":\"");
+    push_json_escape_strict(&mut out, mode);
+    out.push_str("\",\"query_us\":");
+    push_u64_dec(&mut out, query_us);
+    out.push_str(",\"hits\":[");
     for (i, h) in hits.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&format!(
-            "{{\"path\":\"{}\",\"line\":{},\"score\":{:.3},\"snippet\":\"{}\"}}",
-            json_escape_strict(&h.path),
-            h.line,
-            h.score,
-            json_escape_strict(&h.snippet),
-        ));
+        write_search_hit_json_into(&mut out, &h.path, h.line, h.score, &h.snippet);
     }
     out.push_str("]}\n");
     out
@@ -638,22 +622,25 @@ pub fn format_hits_text(q: &str, mode: &str, query_us: u64, hits: &[IndexHit]) -
     if hits.is_empty() {
         return format!("search_index('{}', {}, {}us): 0 hits", q, mode, query_us);
     }
-    let mut out = format!(
-        "search_index('{}', {}, {} hits in {}us):\n",
+    let mut out = String::with_capacity(64 + q.len() + mode.len() + hits.len() * 160);
+    let _ = writeln!(
+        out,
+        "search_index('{}', {}, {} hits in {}us):",
         q,
         mode,
         hits.len(),
         query_us
     );
     for (i, h) in hits.iter().enumerate() {
-        out.push_str(&format!(
-            "{}. {}:{} (score={:.2}) {}\n",
+        let _ = writeln!(
+            out,
+            "{}. {}:{} (score={:.2}) {}",
             i + 1,
             h.path,
             h.line,
             h.score,
             h.snippet
-        ));
+        );
     }
     out
 }

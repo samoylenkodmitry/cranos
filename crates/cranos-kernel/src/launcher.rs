@@ -7,8 +7,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::desktop_services_hotpath::{
+    write_container_launcher_detail_into, write_prefixed_tag_str_into,
+};
 use cranos_runtime::system_config::{BootApp, BuiltinBootApp, container_key};
 use cranos_runtime::text_edit::{EditKey, History, TextEdit};
+use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_shell::controls::Action;
 use cranos_shell::icons::AppIcon;
 use cranos_shell::launcher::{
@@ -50,7 +54,31 @@ impl LauncherState {
 const INSTALLER: &str = "launcher:installer";
 
 fn builtin_tag(id: AppId) -> String {
-    format!("launcher:app:{}", id.dock_label().to_ascii_lowercase())
+    let lower = id.dock_label_lower();
+    let mut out = String::with_capacity(13 + lower.len());
+    write_prefixed_tag_str_into(&mut out, "launcher:app:", lower);
+    out
+}
+
+fn matches_builtin_tag(id: AppId, tag: &str) -> bool {
+    tag.strip_prefix("launcher:app:") == Some(id.dock_label_lower())
+}
+
+const fn settings_launcher_tag(tab: SystemTab) -> &'static str {
+    match tab {
+        SystemTab::General => "launcher:settings:general",
+        SystemTab::Appearance => "launcher:settings:appearance",
+        SystemTab::Apps => "launcher:settings:applications",
+        SystemTab::Storage => "launcher:settings:containers & storage",
+        SystemTab::Keyboard => "launcher:settings:keyboard",
+        SystemTab::Shortcuts => "launcher:settings:keyboard shortcuts",
+        SystemTab::Installer => "launcher:settings:app installer",
+        SystemTab::Audio => "launcher:settings:sound",
+        SystemTab::Network => "launcher:settings:network",
+        SystemTab::Displays => "launcher:settings:displays",
+        SystemTab::LockScreen => "launcher:settings:lock screen",
+        SystemTab::Triage => "launcher:settings:diagnostics",
+    }
 }
 
 fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
@@ -81,10 +109,14 @@ fn builtin(shared: &Shared, s: &UiShared, id: AppId) -> LaunchItem {
 
 /// Applications, built-in apps and the pages of System Settings.
 fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
-    let mut items: Vec<LaunchItem> = named_programs(|entry| entry.pinned)
-        .into_iter()
-        .map(|(entry, name)| LaunchItem {
-            tag: format!("launcher:run:{}", entry.status.handle),
+    let pinned = named_programs(|entry| entry.pinned);
+    let catalog = crate::live_window::catalog();
+    let mut items = Vec::with_capacity(pinned.len() + catalog.len() + 24);
+    for (entry, name) in pinned {
+        let mut tag = String::with_capacity(28);
+        write_prefixed_u64_into(&mut tag, "launcher:run:", entry.status.handle);
+        items.push(LaunchItem {
+            tag,
             icon: program_icon(&entry),
             detail: String::from(entry.kind),
             running: entry.status.run.is_some(),
@@ -92,10 +124,10 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
             words: "",
             open: Action::new(act(shared, UiAction::OpenApplication(entry.status.handle))),
             name,
-        })
-        .collect();
+        });
+    }
     let config = crate::system_config::snapshot();
-    for (index, entry) in crate::live_window::catalog().iter().enumerate() {
+    for (index, entry) in catalog.iter().enumerate() {
         if cranos_runtime::app_model::is_demo_or_combo_entry(entry) {
             continue;
         }
@@ -112,10 +144,14 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
             (false, true) => "Saved",
             (false, false) => "Temporary",
         };
+        let mut tag = String::with_capacity(28);
+        write_prefixed_u64_into(&mut tag, "launcher:container:", index as u64);
+        let mut detail = String::with_capacity(13 + gpu.len() + state.len());
+        write_container_launcher_detail_into(&mut detail, gpu, state);
         items.push(LaunchItem {
-            tag: format!("launcher:container:{index}"),
+            tag,
             name: entry.label.clone(),
-            detail: format!("Linux app, {gpu}, {state}"),
+            detail,
             icon: crate::program_icons::icon(Some(index), &entry.label),
             running,
             section: Some(APPLICATIONS),
@@ -150,7 +186,7 @@ fn all_items(shared: &Shared, s: &UiShared) -> Vec<LaunchItem> {
         (SystemTab::Triage, "hardware report diagnostics about"),
     ] {
         items.push(LaunchItem {
-            tag: format!("launcher:settings:{}", tab.name().to_lowercase()),
+            tag: String::from(settings_launcher_tag(tab)),
             name: String::from(tab.name()),
             detail: "System Settings".into(),
             icon: AppIcon::Settings,
@@ -214,14 +250,41 @@ fn commands(shared: &Shared, s: &UiShared, query: &str) -> Vec<LaunchItem> {
     items
 }
 
-/// Items that the panel shows and their places.
-fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
-    let all = all_items(shared, s);
+// Computes visible items, layout board, and empty-query grid height in one pass over `all_items`.
+fn visible_with_grid_height(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board, f32) {
+    let mut all = all_items(shared, s);
     let query = query.trim();
     if query.is_empty() {
-        let items: Vec<_> = all.into_iter().filter(|item| item.section.is_some()).collect();
-        let board = Board::grid(&items);
-        return (items, board);
+        all.retain(|item| item.section.is_some());
+        let board = Board::grid(&all);
+        let grid_height = board.height();
+        return (all, board, grid_height);
+    }
+    let grid_height = match all.iter().position(|item| item.section.is_none()) {
+        Some(first_none) if all[first_none..].iter().all(|item| item.section.is_none()) => {
+            Board::grid(&all[..first_none]).height()
+        }
+        Some(_) => {
+            let sectioned: Vec<LaunchItem> =
+                all.iter().filter(|item| item.section.is_some()).cloned().collect();
+            Board::grid(&sectioned).height()
+        }
+        None => Board::grid(&all).height(),
+    };
+    let mut items = search(&all, query);
+    items.append(&mut commands(shared, s, query));
+    let board = Board::list(items.len());
+    (items, board, grid_height)
+}
+
+/// Items that the panel shows and their places.
+fn visible(shared: &Shared, s: &UiShared, query: &str) -> (Vec<LaunchItem>, Board) {
+    let mut all = all_items(shared, s);
+    let query = query.trim();
+    if query.is_empty() {
+        all.retain(|item| item.section.is_some());
+        let board = Board::grid(&all);
+        return (all, board);
     }
     let mut items = search(&all, query);
     items.append(&mut commands(shared, s, query));
@@ -308,10 +371,10 @@ pub fn LauncherWindow(rev: u64, shared: crate::ui::UiHandle) {
         return;
     };
     let screen = Size::new(s.desktop.screen_w, s.desktop.screen_h);
-    let (items, board) = visible(&shared, &s, &state.query);
+    let (items, board, grid_height) = visible_with_grid_height(&shared, &s, &state.query);
     let limit = screen.height - TOP_BAR_H - DOCK_AREA_H - 4.0 * GAP;
     // The search field keeps its place while the list below it changes.
-    let grid = visible(&shared, &s, "").1.height().min(limit);
+    let grid = grid_height.min(limit);
     let height = board.height().min(limit);
     let place = Rect {
         x: libm::roundf((screen.width - WIDTH) * 0.5).max(0.0),
@@ -392,7 +455,7 @@ fn item_menu(shared: &Shared, tag: &str, items: &[LaunchItem]) -> Vec<MenuItem> 
     } else {
         ALL_APPS
             .into_iter()
-            .find(|&id| builtin_tag(id) == tag)
+            .find(|&id| matches_builtin_tag(id, tag))
             .and_then(AppId::to_builtin_boot_app)
             .map(BootApp::Builtin)
     };

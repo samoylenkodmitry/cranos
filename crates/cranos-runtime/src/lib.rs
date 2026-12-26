@@ -45,6 +45,7 @@ pub mod cpu_topology_policy;
 pub mod crandesk_wire;
 pub mod ddc_bootstrap;
 pub mod desktop_look;
+pub mod desktop_services_hotpath;
 pub mod display_text_policy;
 pub mod display_topology;
 pub mod disk_look;

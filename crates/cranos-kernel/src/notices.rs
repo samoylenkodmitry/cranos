@@ -1,9 +1,11 @@
 //! Messages of programs and of the desktop: the banners at the top right and the list of the last
 //! ones. The rules for a message are in the runtime.
 
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::desktop_services_hotpath::write_unseen_count_into;
 use cranos_runtime::notices::{MAX_BANNERS, Notice, NoticeList, Request, Source, age};
 use cranos_shell::controls::Action;
 use cranos_shell::notices::{NoticeBanner, NoticePanel, NoticeText, WIDTH, banner_height};
@@ -28,6 +30,7 @@ pub struct Notices {
 /// Takes the messages of the guests. Returns `true` when the desktop changed.
 pub fn poll(shared: &Shared) -> bool {
     let mut changed = false;
+    let mut cfg_cache: Option<cranos_runtime::system_config::SystemConfig> = None;
     while let Some(request) = guest_requests::take_notice() {
         let mut s = shared.borrow_mut();
         let notices = &mut s.desktop.notices;
@@ -35,7 +38,7 @@ pub fn poll(shared: &Shared) -> bool {
             Request::Show(message) if live_window::is_hidden(message.guest.surface) => continue,
             Request::Show(message) => {
                 let name = live_window::trusted_label(message.guest, message.launch_id);
-                let cfg = system_config::snapshot();
+                let cfg = cfg_cache.get_or_insert_with(system_config::snapshot);
                 let quiet = !cfg.muted.is_empty()
                     && live_window::containers_of(message.guest, message.launch_id).iter().any(|key| cfg.is_muted(key));
                 notices.list.add(message, name, quiet, now_nanos());
@@ -102,11 +105,11 @@ fn text_of(shared: &Shared, notice: &Notice) -> NoticeText {
             .as_ref()
             .and_then(|p| ImageBitmap::from_rgba8(p.width, p.height, p.rgba.clone()).ok()),
         open: (running || notice.setting.is_some()).then(|| {
-            let shared = shared.clone();
+            let shared = Rc::clone(shared);
             Action::new(move || open(&shared, id))
         }),
         show_files: folder.map(|folder| {
-            let shared = shared.clone();
+            let shared = Rc::clone(shared);
             Action::new(move || show_files(&shared, id, folder.clone()))
         }),
     }
@@ -155,8 +158,11 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
 
 /// The number of new messages for the menu bar.
 pub fn unseen(d: &DesktopState) -> String {
-    match d.notices.list.unseen() {
-        0 => String::new(),
-        n => alloc::format!("{n}"),
+    let count = d.notices.list.unseen();
+    if count == 0 {
+        return String::new();
     }
+    let mut out = String::with_capacity(8);
+    write_unseen_count_into(&mut out, count);
+    out
 }

@@ -646,7 +646,8 @@ fn byte_exact_parity_all_six_modules() {
         "clock": "12h",
         "network_time": false,
         "keyboard_layouts": "us,de",
-        "gpu_mode": "native"
+        "gpu_mode": "native",
+        "windows_processors": 2
     }"#;
     let parsed = parse_config_patch(full_patch_json, &mut cfg_scratch).unwrap();
     let mut cfg = SystemConfig::default();
@@ -665,6 +666,13 @@ fn byte_exact_parity_all_six_modules() {
     assert_eq!(cfg.time.zone, Zone::find("UTC"));
     assert_eq!(cfg.keyboard_layouts, KbLayout::parse_list("us,de").unwrap());
     assert_eq!(cfg.gpu_mode, GpuModePreference::NativeOnly);
+    assert_eq!(cfg.windows_processors, Some(2));
+    for wrong in ["0", "3"] {
+        let body = format!(r#"{{"windows_processors":{wrong}}}"#);
+        let patch = parse_config_patch(&body, &mut cfg_scratch).unwrap();
+        assert!(patch.apply(&cfg_scratch, &mut cfg).is_err());
+        assert_eq!(cfg.windows_processors, Some(2));
+    }
     assert_eq!(
         cfg.dock.programs(),
         vec![
@@ -675,7 +683,7 @@ fn byte_exact_parity_all_six_modules() {
     );
 
     let clear_patch = parse_config_patch(
-        r#"{"vr_bitrate_mbps":"auto","container_key":"firefox/firefox","persistence":null,"time_zone":null,"keyboard_layouts":null,"gpu_mode":null}"#,
+        r#"{"vr_bitrate_mbps":"auto","container_key":"firefox/firefox","persistence":null,"time_zone":null,"keyboard_layouts":null,"gpu_mode":null,"windows_processors":null}"#,
         &mut cfg_scratch,
     )
     .unwrap();
@@ -684,6 +692,7 @@ fn byte_exact_parity_all_six_modules() {
     assert_eq!(cfg.time.zone, None);
     assert!(cfg.keyboard_layouts.is_empty());
     assert_eq!(cfg.gpu_mode, GpuModePreference::Auto);
+    assert_eq!(cfg.windows_processors, None);
 
     let mut up = ContainerUpsertPatch::default();
     let act_rem = parse_container_action_into(r#"{"action":"remove","index":3}"#, &mut up).unwrap();
@@ -1150,6 +1159,8 @@ fn adversarial_probes_500_plus_zero_panics() {
         "{\"keyboard_layouts\":99}",
         "{\"gpu_mode\":\"quantum\"}",
         "{\"gpu_mode\":[]}",
+        "{\"windows_processors\":\"two\"}",
+        "{\"windows_processors\":258}",
         "{\"unknown_key\":123}",
         "{\"vr_fps\":90,\"bad_extra\":true}",
         "{\"vr_fps\":\"bad\",\"broken",

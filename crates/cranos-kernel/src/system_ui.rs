@@ -730,6 +730,8 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
         button(&sh, "windows:recovery", label, ButtonKind::Normal, UiAction::SetWinRecoveryDesktop(!open));
     });
     if ready {
+        windows_processors_row(rows, shared);
+        rows.note(cranos_runtime::windows_container::PROCESSORS);
         rows.note(cranos_runtime::windows_container::CHANGES);
         rows.note(if crate::lock_screen::has_password() {
             "The prepared Windows lies on the disk and is encrypted. The password of CranOS opens it. Your files are not encrypted."
@@ -752,6 +754,25 @@ fn windows_vm_rows(rows: &Rows, shared: &Shared, ready: bool) {
             }
         });
     }
+}
+
+/// The processors of the one Windows for all Windows programs.
+fn windows_processors_row(rows: &Rows, shared: &Shared) {
+    use crate::svm_uefi::processors::{Setting, setting};
+    let Setting { wanted, next, stored, too_few } = setting();
+    let detail = match too_few {
+        Some(_) => "This computer has too few cores for two processors, so Windows has one.",
+        None if stored.is_some_and(|count| count != next) => {
+            "CranOS prepares Windows again while no Windows program is open. Until then programs open with the earlier number."
+        }
+        None => "",
+    };
+    let sh = Rc::clone(shared);
+    rows.row("Processors of Windows", detail, move || {
+        let set = |count| act(&sh, UiAction::UpdateConfig(ConfigChange::SetWindowsProcessors(count)));
+        let choices = [("One", 1), ("Two", 2)].map(|(name, count)| choice(name, wanted == usize::from(count), set(count)));
+        PopUp(&sh, "windows:processors", "Processors of Windows", choices.into());
+    });
 }
 
 /// Row of one shortcut. `all` has every shortcut in the order of rank.

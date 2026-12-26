@@ -858,7 +858,7 @@ pub(super) fn deliver_vm_sipi(slot_idx: usize, vcpu_id: usize) {
 
 /// Wakes `(slot_idx, vcpu_id)` if `slot_idx` is registered in the shared AP pool.
 /// Returns `true` if the slot belongs to the pool.
-pub(super) fn wake_vm_vcpu(slot_idx: usize, vcpu_id: usize) -> bool {
+pub(crate) fn wake_vm_vcpu(slot_idx: usize, vcpu_id: usize) -> bool {
     wake_with(slot_idx, vcpu_id, PoolScheduler::wake_vcpu_at)
 }
 

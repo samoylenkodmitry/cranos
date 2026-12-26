@@ -454,6 +454,45 @@ fn take_chunk(r: &mut BinReader<'_>) -> Result<WinChunkDesc, &'static str> {
     Ok(chunk)
 }
 
+pub(super) fn put_vcpu(w: &mut BinWriter, v: &WinVcpuState) {
+    for reg in [
+        v.rax, v.rbx, v.rcx, v.rdx, v.rsi, v.rdi, v.rbp, v.rsp, v.r8, v.r9, v.r10, v.r11, v.r12,
+        v.r13, v.r14, v.r15,
+    ] {
+        w.put_u64(reg);
+    }
+    w.put_bytes(&v.vmcb_save);
+    w.put_u64(v.xcr0);
+    w.put_bytes(&v.xsave);
+    w.put_u64(v.tsc_aux);
+    w.put_u64(v.spec_ctrl);
+    w.put_u64(v.apic_base_msr);
+    for word in v.lapic_irr {
+        w.put_u64(word);
+    }
+    w.put_bool(v.halted);
+}
+
+pub(super) fn put_lapic(w: &mut BinWriter, l: &VlapicState) {
+    w.put_bool(l.x2apic);
+    w.put_u32(l.tpr);
+    w.put_u32(l.ldr);
+    w.put_u32(l.dfr);
+    w.put_u32(l.svr);
+    w.put_u32(l.icr_lo);
+    w.put_u32(l.icr_hi);
+    for lvt in l.lvt {
+        w.put_u32(lvt);
+    }
+    w.put_u32(l.timer_init);
+    w.put_u32(l.timer_dcr);
+    w.put_u64(l.timer_remaining_tsc);
+    w.put_u64(l.timer_period_tsc);
+    for word in l.isr {
+        w.put_u64(word);
+    }
+}
+
 /// Encodes a [`WinSnapshotManifest`] into `CRANWIN1` binary bytes.
 pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotError> {
     if m.source.mem_mib == 0 || m.source.total_sectors == 0 {
@@ -501,44 +540,8 @@ pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotEr
     w.put_u64(m.clock.guest_elapsed_ns);
     w.put_u64(m.clock.tsc_hz);
 
-    // vCPU
-    let v = &m.vcpu;
-    for reg in [
-        v.rax, v.rbx, v.rcx, v.rdx, v.rsi, v.rdi, v.rbp, v.rsp, v.r8, v.r9, v.r10, v.r11, v.r12,
-        v.r13, v.r14, v.r15,
-    ] {
-        w.put_u64(reg);
-    }
-    w.put_bytes(&v.vmcb_save);
-    w.put_u64(v.xcr0);
-    w.put_bytes(&v.xsave);
-    w.put_u64(v.tsc_aux);
-    w.put_u64(v.spec_ctrl);
-    w.put_u64(v.apic_base_msr);
-    for word in v.lapic_irr {
-        w.put_u64(word);
-    }
-    w.put_bool(v.halted);
-
-    // LAPIC
-    let l = &m.lapic;
-    w.put_bool(l.x2apic);
-    w.put_u32(l.tpr);
-    w.put_u32(l.ldr);
-    w.put_u32(l.dfr);
-    w.put_u32(l.svr);
-    w.put_u32(l.icr_lo);
-    w.put_u32(l.icr_hi);
-    for lvt in l.lvt {
-        w.put_u32(lvt);
-    }
-    w.put_u32(l.timer_init);
-    w.put_u32(l.timer_dcr);
-    w.put_u64(l.timer_remaining_tsc);
-    w.put_u64(l.timer_period_tsc);
-    for word in l.isr {
-        w.put_u64(word);
-    }
+    put_vcpu(&mut w, &m.vcpu);
+    put_lapic(&mut w, &m.lapic);
 
     // Platform blobs
     w.put_u64(m.bochs_fb_gpa);
@@ -584,6 +587,90 @@ pub fn encode_manifest(m: &WinSnapshotManifest) -> Result<Vec<u8>, WinSnapshotEr
     Ok(w.into_vec())
 }
 
+pub(super) fn take_vcpu(r: &mut BinReader<'_>) -> Result<WinVcpuState, &'static str> {
+    let rax = r.take_u64()?;
+    let rbx = r.take_u64()?;
+    let rcx = r.take_u64()?;
+    let rdx = r.take_u64()?;
+    let rsi = r.take_u64()?;
+    let rdi = r.take_u64()?;
+    let rbp = r.take_u64()?;
+    let rsp = r.take_u64()?;
+    let r8 = r.take_u64()?;
+    let r9 = r.take_u64()?;
+    let r10 = r.take_u64()?;
+    let r11 = r.take_u64()?;
+    let r12 = r.take_u64()?;
+    let r13 = r.take_u64()?;
+    let r14 = r.take_u64()?;
+    let r15 = r.take_u64()?;
+    let vmcb_save = r.take_bytes(WIN_VMCB_SAVE_BYTES)?;
+    if vmcb_save.len() != WIN_VMCB_SAVE_BYTES {
+        return Err("VMCB save area must be exactly 0xC00 bytes");
+    }
+    Ok(WinVcpuState {
+        rax,
+        rbx,
+        rcx,
+        rdx,
+        rsi,
+        rdi,
+        rbp,
+        rsp,
+        r8,
+        r9,
+        r10,
+        r11,
+        r12,
+        r13,
+        r14,
+        r15,
+        vmcb_save,
+        xcr0: r.take_u64()?,
+        xsave: r.take_bytes(MAX_WIN_XSAVE_BYTES)?,
+        tsc_aux: r.take_u64()?,
+        spec_ctrl: r.take_u64()?,
+        apic_base_msr: r.take_u64()?,
+        lapic_irr: [
+            r.take_u64()?,
+            r.take_u64()?,
+            r.take_u64()?,
+            r.take_u64()?,
+        ],
+        halted: r.take_bool()?,
+    })
+}
+
+pub(super) fn take_lapic(r: &mut BinReader<'_>) -> Result<VlapicState, &'static str> {
+    Ok(VlapicState {
+        x2apic: r.take_bool()?,
+        tpr: r.take_u32()?,
+        ldr: r.take_u32()?,
+        dfr: r.take_u32()?,
+        svr: r.take_u32()?,
+        icr_lo: r.take_u32()?,
+        icr_hi: r.take_u32()?,
+        lvt: [
+            r.take_u32()?,
+            r.take_u32()?,
+            r.take_u32()?,
+            r.take_u32()?,
+            r.take_u32()?,
+            r.take_u32()?,
+        ],
+        timer_init: r.take_u32()?,
+        timer_dcr: r.take_u32()?,
+        timer_remaining_tsc: r.take_u64()?,
+        timer_period_tsc: r.take_u64()?,
+        isr: [
+            r.take_u64()?,
+            r.take_u64()?,
+            r.take_u64()?,
+            r.take_u64()?,
+        ],
+    })
+}
+
 /// Decodes and validates a `CRANWIN1` binary manifest.
 pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotError> {
     let mut r = BinReader::new(bytes);
@@ -615,87 +702,8 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<WinSnapshotManifest, WinSnapshotE
         tsc_hz: r.take_u64().map_err(WinSnapshotError::Codec)?,
     };
 
-    let vcpu = {
-        let rax = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rbx = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rcx = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rdx = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rsi = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rdi = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rbp = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let rsp = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r8 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r9 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r10 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r11 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r12 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r13 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r14 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let r15 = r.take_u64().map_err(WinSnapshotError::Codec)?;
-        let vmcb_save = r.take_bytes(WIN_VMCB_SAVE_BYTES).map_err(WinSnapshotError::Codec)?;
-        if vmcb_save.len() != WIN_VMCB_SAVE_BYTES {
-            return Err(WinSnapshotError::Codec("VMCB save area must be exactly 0xC00 bytes"));
-        }
-        WinVcpuState {
-            rax,
-            rbx,
-            rcx,
-            rdx,
-            rsi,
-            rdi,
-            rbp,
-            rsp,
-            r8,
-            r9,
-            r10,
-            r11,
-            r12,
-            r13,
-            r14,
-            r15,
-            vmcb_save,
-            xcr0: r.take_u64().map_err(WinSnapshotError::Codec)?,
-            xsave: r.take_bytes(MAX_WIN_XSAVE_BYTES).map_err(WinSnapshotError::Codec)?,
-            tsc_aux: r.take_u64().map_err(WinSnapshotError::Codec)?,
-            spec_ctrl: r.take_u64().map_err(WinSnapshotError::Codec)?,
-            apic_base_msr: r.take_u64().map_err(WinSnapshotError::Codec)?,
-            lapic_irr: [
-                r.take_u64().map_err(WinSnapshotError::Codec)?,
-                r.take_u64().map_err(WinSnapshotError::Codec)?,
-                r.take_u64().map_err(WinSnapshotError::Codec)?,
-                r.take_u64().map_err(WinSnapshotError::Codec)?,
-            ],
-            halted: r.take_bool().map_err(WinSnapshotError::Codec)?,
-        }
-    };
-
-    let lapic = VlapicState {
-        x2apic: r.take_bool().map_err(WinSnapshotError::Codec)?,
-        tpr: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        ldr: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        dfr: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        svr: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        icr_lo: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        icr_hi: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        lvt: [
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-            r.take_u32().map_err(WinSnapshotError::Codec)?,
-        ],
-        timer_init: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        timer_dcr: r.take_u32().map_err(WinSnapshotError::Codec)?,
-        timer_remaining_tsc: r.take_u64().map_err(WinSnapshotError::Codec)?,
-        timer_period_tsc: r.take_u64().map_err(WinSnapshotError::Codec)?,
-        isr: [
-            r.take_u64().map_err(WinSnapshotError::Codec)?,
-            r.take_u64().map_err(WinSnapshotError::Codec)?,
-            r.take_u64().map_err(WinSnapshotError::Codec)?,
-            r.take_u64().map_err(WinSnapshotError::Codec)?,
-        ],
-    };
+    let vcpu = take_vcpu(&mut r).map_err(WinSnapshotError::Codec)?;
+    let lapic = take_lapic(&mut r).map_err(WinSnapshotError::Codec)?;
 
     let bochs_fb_gpa = r.take_u64().map_err(WinSnapshotError::Codec)?;
     let fw_varstore = r.take_bytes(MAX_WIN_FW_VARSTORE_BYTES).map_err(WinSnapshotError::Codec)?;

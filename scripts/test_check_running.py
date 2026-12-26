@@ -97,12 +97,16 @@ class Fake:
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
-            "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2"),
+            "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2") | (
+                {} if "older" in self.faults else dict(processors=1 + ("two processors" in self.faults))),
             "/vm/uefi/status": lambda: dict(
                 running=running, started_from="firmware" if "refused" in self.faults else "copy",
                 copy_refused="other processor" if "refused" in self.faults else "", last_error="",
                 elapsed_ms=(time.monotonic() - windows["began"]) * 1000 if windows else 0, in_pool=True,
-                unseen_events=0, win_agent=dict(frames_decoded=1 + self.frames, launches_succeeded=1)),
+                unseen_events=0, win_agent=dict(frames_decoded=1 + self.frames, launches_succeeded=1)) | (
+                    {} if "older" in self.faults else dict(processors=dict(
+                        count=1 + ("two processors" in self.faults) + ("other number" in self.faults),
+                        next=1 + bool({"two processors", "new number"} & set(self.faults))))),
             "/vm/window": lambda: dict(active=True, surface_id=front, presented=0, focused=True, v2_windows=rows,
                                        sessions=[dict(surface_id=s, saved=s == OWNER) for s, p in self.programs.items()
                                                  if s == OWNER or self.opened(p)]),
@@ -306,7 +310,7 @@ def refuses():
         except AssertionError:
             continue
         raise AssertionError("the client sent a request that it must refuse")
-    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE]):
+    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE], ["--processors", "2"]):
         try:
             c.main(["--host", "x", "--folder", tempfile.gettempdir(), *words])
         except SystemExit as end:
@@ -338,6 +342,10 @@ def versions():
         assert code == 1 and states(folder)["start of the computer"][0] == "fail", out
         code, out = run(folder, Fake("crash", version="c3"), "--linux", LINUX)
         assert states(folder)["start of the computer"][0] == "pass", ("an old crash counts twice", out)
+        for fault, words in (("older", []), ("older", ["--processors", "1"]), ("two processors", []),
+                             ("two processors", ["--processors", "2"]), ("new number", ["--processors", "1"])):
+            code, out = run(folder, Fake(fault, version="e5"), *ALL, *words)
+            assert states(folder)["a Windows program"][0] == "pass", (fault, words, out)
         code, out = run(folder, Fake("hot card", version="c3"), *ALL)
         assert code == 0 and "waited for a cooler graphics card" in out, out
         code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
@@ -358,6 +366,9 @@ FAULTS = (
     ("refused", ALL, "a Windows program", "fail", "other processor"),
     ("deaf windows", ALL, "a Windows program", "fail", "does not draw"),
     ("owner windows", ALL, "a Windows program", "not run", "a Windows program runs"),
+    ("new number", ALL, "a Windows program", "not run", "CranOS prepares Windows with another number"),
+    ("two processors", [*ALL, "--processors", "1"], "a Windows program", "not run", "another number of processors: 2"),
+    ("other number", ALL, "a Windows program", "fail", "than its copy: 2"),
     ("owner model", ALL, "the model", "not run", "a person uses the model"),
     ("no card", ALL, "the model", "fail", "runs on: cpu"),
     ("stops", ALL, "a program starts beside the model", "fail", "the model stopped"),

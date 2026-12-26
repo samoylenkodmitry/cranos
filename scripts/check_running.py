@@ -252,7 +252,7 @@ class Live(Machine):
         state = wait_for("picture of the Windows program", drawn, 90, 0.02)
         seconds = time.monotonic() - began
         assert state["started_from"] == "copy", f"the start came from: {state['started_from']}"
-        self.steps.note({key: state.get(key) for key in ("in_pool", "nvme_reads", "nvme_read_us", "unseen_events")})
+        self.steps.note({key: state.get(key) for key in ("in_pool", "nvme_reads", "nvme_read_us", "unseen_events", "processors")})
         assert not state.get("unseen_events"), "an interrupt woke no processor"
         wait_for("Windows program in front", self.windows_in_front, 10)
         return seconds
@@ -406,9 +406,19 @@ def windows_program(m, args):
     # CranOS replaces its copy after a start with another disk.
     if f"{args.disk} " not in stored["about"]:
         raise NotRun("the stored Windows belongs to another disk than --disk")
+    # An older CranOS names no number and has one processor for Windows.
+    count = stored.get("processors", 1)
+    steps.note(f"processors of the stored Windows: {count}")
+    if args.processors not in (None, count):
+        raise NotRun(f"the stored Windows has another number of processors: {count}")
+    # A start now would end the preparation of the new copy.
+    if args.processors is None and m.uefi().get("processors", {}).get("next", count) != count:
+        raise NotRun("CranOS prepares Windows with another number of processors")
     for number in range(args.starts + 1):
         m.cool()
         seconds = m.start_windows(args.windows, args.disk)
+        running = m.uefi().get("processors", {}).get("count", count)
+        assert running == count, f"the container has another number of processors than its copy: {running}"
         steps.value("Windows program, later start" if number else "Windows program, first start", seconds, "s")
         if number == args.starts:
             m.windows_draws()
@@ -610,6 +620,7 @@ def main(words=None):
     parser.add_argument("--linux", metavar="NAME", help="name of a Linux program in the launcher")
     parser.add_argument("--windows", metavar="EXE", help="path of a program inside of Windows")
     parser.add_argument("--disk", default="", help="image or disk of Windows, for example vol0:/cranos/windows.img")
+    parser.add_argument("--processors", type=int, choices=(1, 2), help="the stored Windows must have this number of processors")
     parser.add_argument("--model", metavar="FILE", help="name of a model")
     parser.add_argument("--backend", default="gpu", choices=("gpu", "cpu"))
     parser.add_argument("--card", metavar="NAME", help="Linux program that uses the graphics card and opens "
@@ -623,6 +634,8 @@ def main(words=None):
     args.need = [part for part in args.need.split(",") if part]
     if args.windows and not args.disk:
         parser.error("--windows needs --disk")
+    if args.processors and not args.windows:
+        parser.error("--processors needs --windows")
     if unknown := set(args.need) - set(PARTS):
         parser.error(f"--need does not know {', '.join(sorted(unknown))}")
     if missing := [part for part in args.need if not getattr(args, part)]:

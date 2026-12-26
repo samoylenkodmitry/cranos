@@ -491,6 +491,7 @@ fn sample_stored_windows(num_runs: usize) -> StoredWindows {
     StoredWindows {
         processor: [0x42; 32],
         manifest: sample_win_manifest(clean_win_source()),
+        others: Vec::new(),
         network_card: true,
         agent: Some(LocalTcpServer::new(47701)),
         disks: vec![disk0, Vec::new()],

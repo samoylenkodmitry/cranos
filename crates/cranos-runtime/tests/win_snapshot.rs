@@ -850,10 +850,13 @@ fn the_changed_pages_of_a_disk_come_back_from_their_ranges() {
 fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
     use cranos_runtime::guest_tcp::LocalTcpServer;
     use cranos_runtime::virtual_nvme::CowRun;
-    use cranos_runtime::win_snapshot::StoredWindows;
+    use cranos_runtime::guest_apics::Start;
+    use cranos_runtime::vlapic::VirtualLapic;
+    use cranos_runtime::win_snapshot::{StoredProcessor, StoredWindows};
     let record = StoredWindows {
         processor: [4; 32],
         manifest: sample_manifest(clean_source()),
+        others: vec![],
         network_card: true,
         agent: Some(LocalTcpServer::new(47701)),
         disks: vec![vec![CowRun { first: 5, pages: 2, dropped: true }, CowRun { first: 7, pages: 1, dropped: false }], vec![]],
@@ -867,7 +870,39 @@ fn the_record_of_the_stored_windows_comes_back_from_the_disk() {
     }
     // Two ranges with the same page would lose one of the pages.
     let wrong = vec![CowRun { first: 5, pages: 3, dropped: false }, CowRun { first: 7, pages: 1, dropped: false }];
-    assert!(StoredWindows { disks: vec![wrong], ..record }.encode().is_err());
+    assert!(StoredWindows { disks: vec![wrong], ..record.clone() }.encode().is_err());
+
+    // An older CranOS reads the copy of one processor. It refuses more of them by the version and prepares Windows again.
+    assert_eq!((bytes[..4].to_vec(), again.others.len()), (vec![1, 0, 0, 0], 0));
+    let one = |start, nmi, page| {
+        let manifest = sample_manifest(clean_source());
+        let mut lapic = VirtualLapic::new(1, 3_000_000_000).snapshot_state(0);
+        lapic.timer_init = 7000 + page as u32;
+        let mut registers = manifest.vcpu;
+        (registers.rbx, registers.lapic_irr[1], registers.halted) = (page, 1 << 7, nmi);
+        registers.vmcb_save[100] = page as u8;
+        StoredProcessor { registers, lapic, mtrrs: vec![3; 40], start, nmi, assist_page: page << 12 }
+    };
+    for others in [vec![one(Start::Runs, true, 9)], vec![one(Start::Waits, false, 1), one(Start::At(0x9A), false, 2)]] {
+        let more = StoredWindows { others: others.clone(), ..record.clone() };
+        let bytes = more.encode().unwrap();
+        assert_eq!(bytes[..4], [2, 0, 0, 0]);
+        let again = StoredWindows::decode(&bytes).unwrap();
+        assert_eq!((&again.others, &again.manifest, &again.disks), (&others, &record.manifest, &record.disks));
+        for len in (0..bytes.len()).step_by(7) {
+            assert!(StoredWindows::decode(&bytes[..len]).is_err(), "{len}");
+        }
+        // The state of the start stands 10 bytes before the end: its kind, its page, the NMI and the page of Hyper-V.
+        let mut wrong = bytes;
+        let at = wrong.len() - 11;
+        wrong[at] = 3;
+        assert!(StoredWindows::decode(&wrong).is_err());
+    }
+    let mut damaged = one(Start::Runs, false, 0);
+    damaged.registers.vmcb_save.pop();
+    for others in [vec![damaged], vec![one(Start::Runs, false, 0); 64]] {
+        assert!(StoredWindows { others, ..record.clone() }.encode().is_err());
+    }
 }
 
 /// An older CranOS can have written the copy on the disk. After a change of a device or of its record raise

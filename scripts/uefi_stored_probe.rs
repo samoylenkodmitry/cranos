@@ -6,12 +6,21 @@
 //!
 //! With the text `WORK` in the block after the count the processor never halts. It works with values in
 //! all its registers between two steps and stops the program when one of them changes.
+//!
+//! With the text `TWO` after it a second processor takes part, see `uefi_second_processor.rs`. With `DEAD` or
+//! `SPIN` the second processor starts and then never answers again. With `WAIT` it reads the clock without a rest
+//! while the first processor reads a new block of the disk at each step. With `REST` the two processors wake each
+//! other after long rests without a timer.
 #![no_std]
 #![no_main]
+#![feature(abi_x86_interrupt)]
 
 use core::arch::asm;
 use core::panic::PanicInfo;
 use core::ptr::{null, null_mut};
+
+#[path = "uefi_second_processor.rs"]
+mod second_processor;
 
 type Handle = *mut u8;
 type Status = usize;
@@ -21,6 +30,8 @@ const STEP_100NS: u64 = 2_000_000;
 const RESET_AT: u64 = 80;
 /// A block before the first partition. No file system uses it.
 const BLOCK: u64 = 1000;
+/// Blocks that nobody else reads.
+const FAR: u64 = 400_000;
 const HPET: *mut u64 = 0xFED0_0000 as *mut u64;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const REFERENCE_TSC: u32 = 0x4000_0021;
@@ -46,7 +57,9 @@ struct RuntimeServices {
 #[repr(C)]
 struct BootServices {
     header: [u64; 3],
-    memory: [usize; 7],
+    levels: [usize; 2],
+    allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
+    memory: [usize; 4],
     create_event: unsafe extern "efiapi" fn(u32, usize, usize, *const u8, *mut Handle) -> Status,
     set_timer: unsafe extern "efiapi" fn(Handle, u32, u64) -> Status,
     wait_for_event: unsafe extern "efiapi" fn(usize, *const Handle, *mut usize) -> Status,
@@ -59,6 +72,7 @@ struct BootServices {
     drivers: [usize; 6],
     locate_handles:
         unsafe extern "efiapi" fn(u32, *const [u8; 16], *const u8, *mut usize, *mut *const Handle) -> Status,
+    locate_protocol: unsafe extern "efiapi" fn(*const [u8; 16], *const u8, *mut *const u8) -> Status,
 }
 
 #[repr(C)]
@@ -272,6 +286,11 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         let mut n = 0u64;
         check("read", (disk.read)(disk, media, BLOCK + 1, 512, sector.0.as_mut_ptr().cast()));
         let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
+        let two = sector.0[1] == second_processor::WANTED;
+        let waits = sector.0[1] == u64::from_le_bytes(*b"WAIT\0\0\0\0");
+        let rests = sector.0[1] == u64::from_le_bytes(*b"REST\0\0\0\0");
+        second_processor::lose(boot, &sector.0[1].to_le_bytes());
+        let mut both = if two { second_processor::Both::new(boot, works) } else { None };
         loop {
             if works {
                 while (boot.check_event)(timer) != 0 {
@@ -281,6 +300,17 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
                 check("wait", (boot.wait_for_event)(1, &timer, &mut index));
             }
             n += 1;
+            if let Some(both) = &mut both {
+                both.step(n);
+            }
+            if rests {
+                second_processor::rest_in_turns(n);
+            }
+            if waits {
+                second_processor::beside(n, || {
+                    check("far read", (disk.read)(disk, media, FAR + n * 1000, 512, sector.0.as_mut_ptr().cast()));
+                });
+            }
             check("read", (disk.read)(disk, media, BLOCK, 512, sector.0.as_mut_ptr().cast()));
             let on_disk = sector.0[0];
             sector.0 = [n; 64];

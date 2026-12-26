@@ -31,6 +31,8 @@ Each start of a Linux program has a line with its steps: when the guest ran, its
 
 The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts.
 
+Windows can have one processor or two of them, see [the stored Windows](windows.md#the-stored-windows). `--processors` names the number for this run. When the stored Windows has another number, the step counts as "not run". Without `--processors` the step also counts as "not run" while CranOS replaces the stored Windows after a change of this setting.
+
 ## Result
 
 The script compares with the last run of another version. `--against` names a version. The name of a version is the start of its hash, or the text of `--version`. A CranOS that was not started by its update program does not know its hash. It needs `--version`, for example with the commit.
@@ -51,4 +53,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with seventeen faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with twenty faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

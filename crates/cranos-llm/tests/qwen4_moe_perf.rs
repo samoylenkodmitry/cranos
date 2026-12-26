@@ -1,7 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cranos_llm::quant::{QuantInput, matmul_batch_row_range_ptr, matvec_row_range};
@@ -12,17 +11,15 @@ use cranos_llm::{
 
 struct CountingAlloc;
 
-static TRACK_ALLOCS: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static IN_HOT_PATH: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
 fn record_if_hot_path() {
-    if TRACK_ALLOCS.load(Ordering::Acquire) && IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    if IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -454,10 +451,10 @@ fn qwen4_realistic_2048x512_worker_invariance_and_zero_alloc_hot_path() {
     let mut miss_weights = [[0.0f32; 8]; 12];
     for (ei, m) in miss_masks.iter_mut().enumerate() {
         let mut mask = 0u32;
-        for t in 0..8usize {
+        for (t, w) in miss_weights[ei].iter_mut().enumerate() {
             if (ei + t) % 2 == 0 || (ei % 3 == 0 && t < 5) {
                 mask |= 1u32 << t;
-                miss_weights[ei][t] = 0.06 + 0.015 * ((ei + t) as f32);
+                *w = 0.06 + 0.015 * ((ei + t) as f32);
             }
         }
         *m = mask;
@@ -501,14 +498,12 @@ fn qwen4_realistic_2048x512_worker_invariance_and_zero_alloc_hot_path() {
     }
 
     // 3. Canary-verified zero-allocation proof on both eval_routed_experts & eval_routed_experts_grouped.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
     let canary = black_box(Box::new(1234u64));
     drop(canary);
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
-    assert!(ALLOC_COUNT.load(Ordering::Acquire) >= 1);
+    assert!(ALLOC_COUNT.with(Cell::get) >= 1);
 
     let mut single_scratch = Qwen4MoeScratch::new(embed, ff, 8);
     let mut single_out = vec![0.0f32; embed];
@@ -519,9 +514,8 @@ fn qwen4_realistic_2048x512_worker_invariance_and_zero_alloc_hot_path() {
         threaded: false,
     };
 
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
 
     q4.eval_routed_experts(
         0,
@@ -545,10 +539,9 @@ fn qwen4_realistic_2048x512_worker_invariance_and_zero_alloc_hot_path() {
         &mut grouped_scratch,
     );
 
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
     assert_eq!(
-        ALLOC_COUNT.load(Ordering::Acquire),
+        ALLOC_COUNT.with(Cell::get),
         0,
         "MoE routed expert hot paths must perform 0 heap allocations with preallocated scratch"
     );
@@ -582,10 +575,10 @@ fn bench_qwen4_moe_hotpath() {
     for (ei, m) in miss_masks.iter_mut().enumerate() {
         // ~4-5 active tokens per missed expert (matches 8-token Qwen4 prefill miss fanout).
         let mut mask = 0u32;
-        for t in 0..8usize {
+        for (t, w) in miss_weights[ei].iter_mut().enumerate() {
             if (ei + t) % 2 == 0 || (ei + 3 * t) % 5 == 0 {
                 mask |= 1u32 << t;
-                miss_weights[ei][t] = 0.07 + 0.01 * ((ei + t) as f32);
+                *w = 0.07 + 0.01 * ((ei + t) as f32);
             }
         }
         *m = mask;

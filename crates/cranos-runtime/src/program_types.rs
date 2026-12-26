@@ -3,7 +3,8 @@
 //!
 //! An image from an older builder has no such data. The intent router then uses the program name.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 
 use crate::intent::MediaType;
 use crate::linux_app::Entry;
@@ -47,22 +48,71 @@ pub fn opens_of<'a>(programs: &'a [ProgramTypes], entry: &Entry) -> Option<&'a O
         .map(|p| &p.opens)
 }
 
-fn parse_types(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+#[inline]
+const fn is_mime_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'&'
+            | b'^'
+            | b'_'
+            | b'.'
+            | b'+'
+            | b'-'
+            | b'/'
+    )
+}
+
+#[inline]
+fn is_valid_mime_type(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_TYPE_LEN {
+        return false;
+    }
+    let mut slash_pos = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if !is_mime_char(b) {
+            return false;
+        }
+        if b == b'/' {
+            if slash_pos.is_some() {
+                return false;
+            }
+            slash_pos = Some(idx);
+        }
+    }
+    matches!(slash_pos, Some(pos) if pos > 0 && pos + 1 < bytes.len())
+}
+
+/// Parses `apps/<program>.open` MIME type lines directly into `out`, reusing existing `Vec` and
+/// `String` capacities on repeated reloads.
+pub fn parse_types_into(text: &str, out: &mut Vec<String>) {
+    let mut written = 0usize;
     for line in text.lines().map(str::trim) {
-        let valid = line.len() <= MAX_TYPE_LEN
-            && line.split('/').count() == 2
-            && line.split('/').all(|part| !part.is_empty())
-            && line
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$&^_.+-/".contains(&b));
-        if valid && !out.iter().any(|t| t == line) {
-            out.push(String::from(line));
-            if out.len() == MAX_TYPES {
+        if is_valid_mime_type(line) && !out[..written].iter().any(|t| t == line) {
+            if written < out.len() {
+                out[written].clear();
+                out[written].push_str(line);
+            } else {
+                out.push(String::from(line));
+            }
+            written += 1;
+            if written == MAX_TYPES {
                 break;
             }
         }
     }
+    out.truncate(written);
+}
+
+fn parse_types(text: &str) -> Vec<String> {
+    let hint = (text.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1).min(MAX_TYPES);
+    let mut out = Vec::with_capacity(hint.min(32));
+    parse_types_into(text, &mut out);
     out
 }
 
@@ -82,23 +132,42 @@ impl Opens {
     }
 }
 
-/// Tells why a program that already runs cannot take one more file now.
-pub fn cannot_open_while_running(label: &str, opens: Option<&Opens>) -> String {
+/// Writes why a program that already runs cannot take one more file into `out` without extra
+/// temporary formatting allocations.
+pub fn cannot_open_while_running_into(label: &str, opens: Option<&Opens>, out: &mut String) {
+    out.clear();
+    out.push_str(label);
     match opens {
-        Some(Opens::Types(_)) => format!("{label} still starts. Try again in a few seconds."),
-        Some(Opens::Nothing) => format!("{label} opens nothing new while it runs. Close {label} first."),
-        None => format!(
-            "{label} already runs. Its package is too old to open one more item. Close {label} first, \
-             or update it in the App Installer."
-        ),
+        Some(Opens::Types(_)) => out.push_str(" still starts. Try again in a few seconds."),
+        Some(Opens::Nothing) => {
+            out.push_str(" opens nothing new while it runs. Close ");
+            out.push_str(label);
+            out.push_str(" first.");
+        }
+        None => {
+            out.push_str(" already runs. Its package is too old to open one more item. Close ");
+            out.push_str(label);
+            out.push_str(" first, or update it in the App Installer.");
+        }
     }
 }
 
-/// The names in the packages of Linux programs for a type that CranOS calls by one name.
+/// Tells why a program that already runs cannot take one more file now.
+pub fn cannot_open_while_running(label: &str, opens: Option<&Opens>) -> String {
+    let mut out = String::with_capacity(label.len() * 2 + 88);
+    cannot_open_while_running_into(label, opens, &mut out);
+    out
+}
+
+// The names in the packages of Linux programs for a type that CranOS calls by one name.
 fn other_names(media: MediaType) -> &'static [&'static str] {
     match media {
         MediaType::SourceCode | MediaType::Markdown => &[
-            "text/plain", "text/x-markdown", "text/x-csrc", "text/x-c++src", "text/x-python",
+            "text/plain",
+            "text/x-markdown",
+            "text/x-csrc",
+            "text/x-c++src",
+            "text/x-python",
             "application/x-shellscript",
         ],
         MediaType::Html => &["application/xhtml+xml"],
@@ -112,25 +181,42 @@ fn other_names(media: MediaType) -> &'static [&'static str] {
         MediaType::AudioFlac => &["audio/x-flac"],
         MediaType::AudioMp3 => &["audio/mp3", "audio/x-mp3", "audio/x-mpeg"],
         MediaType::AudioWav => &["audio/x-wav", "audio/vnd.wave", "audio/wave"],
-        MediaType::AudioOgg => &["application/ogg", "audio/x-vorbis+ogg", "audio/x-opus+ogg", "audio/opus"],
+        MediaType::AudioOgg => &[
+            "application/ogg",
+            "audio/x-vorbis+ogg",
+            "audio/x-opus+ogg",
+            "audio/opus",
+        ],
         MediaType::AudioAac => &["audio/mp4", "audio/x-m4a", "audio/x-aac", "audio/m4a"],
         MediaType::Pdf => &["application/x-pdf"],
         MediaType::ElfBinary => &["application/x-executable"],
-        MediaType::DiskImage => &["application/x-cd-image", "application/x-raw-disk-image", "application/vnd.efi.iso"],
+        MediaType::DiskImage => &[
+            "application/x-cd-image",
+            "application/x-raw-disk-image",
+            "application/vnd.efi.iso",
+        ],
         MediaType::TextDocument => &[
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/msword", "application/rtf", "text/rtf",
+            "application/msword",
+            "application/rtf",
+            "text/rtf",
         ],
         MediaType::Spreadsheet => &[
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-excel",
         ],
         MediaType::Presentation => &[
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
             "application/vnd.ms-powerpoint",
         ],
         MediaType::Archive => &[
-            "application/x-tar", "application/x-compressed-tar", "application/gzip", "application/x-xz-compressed-tar",
-            "application/x-zstd-compressed-tar", "application/x-7z-compressed", "application/vnd.rar",
+            "application/x-tar",
+            "application/x-compressed-tar",
+            "application/gzip",
+            "application/x-xz-compressed-tar",
+            "application/x-zstd-compressed-tar",
+            "application/x-7z-compressed",
+            "application/vnd.rar",
         ],
         MediaType::WebLink => &["x-scheme-handler/http"],
         _ => &[],

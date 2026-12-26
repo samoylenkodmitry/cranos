@@ -29,7 +29,7 @@ pub struct Counts {
 }
 
 pub struct SpareCore {
-    /// The time of the last step of a running device.
+    // The time of the last step of a running device.
     stepped_ns: AtomicU64,
     turns: AtomicU64,
     refills: AtomicU64,

@@ -35,18 +35,21 @@ pub enum CopyError {
 }
 
 enum Miss {
-    /// A page table entry lacks a needed bit.
+    // A page table entry lacks a needed bit.
     Entry { present: bool },
-    /// The guest RAM behind a page table is missing.
+    // The guest RAM behind a page table is missing.
     Memory,
 }
 
 unsafe fn walk(mem: &GuestMemTable, cr3: u64, gva: u64, required: u64) -> Result<u64, Miss> {
     let mut table = cr3 & ADDR_MASK;
     for shift in [39, 30, 21, 12] {
-        let entry = unsafe { mem.read_u64(table + ((gva >> shift) & 0x1FF) * 8) }.ok_or(Miss::Memory)?;
+        let entry =
+            unsafe { mem.read_u64(table + ((gva >> shift) & 0x1FF) * 8) }.ok_or(Miss::Memory)?;
         if entry & required != required {
-            return Err(Miss::Entry { present: entry & PRESENT != 0 });
+            return Err(Miss::Entry {
+                present: entry & PRESENT != 0,
+            });
         }
         if shift == 12 || (shift < 39 && entry & LARGE != 0) {
             let offset = (1u64 << shift) - 1;
@@ -69,7 +72,12 @@ pub unsafe fn any_gpa(mem: &GuestMemTable, cr3: u64, gva: u64) -> Option<u64> {
 ///
 /// # Safety
 /// See [`any_gpa`].
-pub unsafe fn user_gpa(mem: &GuestMemTable, cr3: u64, gva: u64, access: Access) -> Result<u64, CopyError> {
+pub unsafe fn user_gpa(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    access: Access,
+) -> Result<u64, CopyError> {
     if gva >= USER_END {
         return Err(CopyError::Address);
     }
@@ -83,7 +91,7 @@ pub unsafe fn user_gpa(mem: &GuestMemTable, cr3: u64, gva: u64, access: Access) 
     })
 }
 
-/// Calls `copy(gpa, offset, len)` for each page of the range.
+// Calls `copy(gpa, offset, len)` for each page of the range.
 unsafe fn each_page(
     mem: &GuestMemTable,
     cr3: u64,
@@ -92,7 +100,10 @@ unsafe fn each_page(
     access: Access,
     mut copy: impl FnMut(u64, usize, usize) -> bool,
 ) -> Result<(), CopyError> {
-    if gva.checked_add(len as u64).is_none_or(|end| end >= USER_END) {
+    if gva
+        .checked_add(len as u64)
+        .is_none_or(|end| end >= USER_END)
+    {
         return Err(CopyError::Address);
     }
     let mut done = 0;
@@ -112,7 +123,12 @@ unsafe fn each_page(
 ///
 /// # Safety
 /// See [`any_gpa`].
-pub unsafe fn read(mem: &GuestMemTable, cr3: u64, gva: u64, dst: &mut [u8]) -> Result<(), CopyError> {
+pub unsafe fn read(
+    mem: &GuestMemTable,
+    cr3: u64,
+    gva: u64,
+    dst: &mut [u8],
+) -> Result<(), CopyError> {
     let len = dst.len();
     unsafe {
         each_page(mem, cr3, gva, len, Access::Read, |gpa, at, take| {

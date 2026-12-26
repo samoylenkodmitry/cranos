@@ -448,8 +448,8 @@ fn the_clock_settings_keep_old_files_and_later_zones() {
 fn windows_has_the_chosen_number_of_processors() {
     let mut cfg = SystemConfig::default();
     let usual = cfg.encode().unwrap();
-    assert_eq!(cfg.windows_processors(), 1);
-    for count in [1, 2] {
+    assert_eq!(cfg.windows_processors(), 2);
+    for count in [2, 1] {
         cfg.set_windows_processors(Some(count)).unwrap();
         let bytes = cfg.encode().unwrap();
         // The choice of the default stays in the file, because a later CranOS can have another default.
@@ -460,13 +460,13 @@ fn windows_has_the_chosen_number_of_processors() {
     for wrong in [0, 3, 255] {
         assert!(cfg.set_windows_processors(Some(wrong)).is_err());
     }
-    assert_eq!(cfg.windows_processors(), 2);
+    assert_eq!(cfg.windows_processors(), 1);
     cfg.set_windows_processors(None).unwrap();
-    assert_eq!(cfg.encode().unwrap(), usual);
+    assert_eq!((cfg.encode().unwrap(), cfg.windows_processors()), (usual, 2));
 
     // A number of a later version leaves the other settings alone. It stays in the file until the person changes it.
     let mut cfg = SystemConfig::decode(&file("vr.fps=90\nwindows.processors=4\n")).unwrap();
-    assert_eq!((cfg.vr.stream.refresh_hz, cfg.windows_processors()), (90, 1));
+    assert_eq!((cfg.vr.stream.refresh_hz, cfg.windows_processors()), (90, 2));
     assert_eq!(cfg.unknown, ["windows.processors=4"]);
     cfg.set_windows_processors(Some(1)).unwrap();
     assert!(cfg.unknown.is_empty());

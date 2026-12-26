@@ -18,6 +18,8 @@ use crate::snapshot_store_init::SLOT_ALIGN;
 pub const SNAPSHOT_RETENTION_MAGIC: &[u8; 8] = b"CRNSNP01";
 /// Wire format version for `CRNSNP01`.
 pub const SNAPSHOT_RETENTION_VERSION: u32 = 1;
+/// Exact byte length of an encoded `CRNSNP01` snapshot retention policy envelope.
+pub const SNAPSHOT_RETENTION_ENCODED_LEN: usize = 59;
 /// Snapshot chunk / slot alignment unit in bytes (2 MiB).
 pub const SNAPSHOT_CHUNK_BYTES: u64 = SLOT_ALIGN;
 /// One mebibyte in bytes.
@@ -530,23 +532,38 @@ impl SnapshotRetentionPolicy {
         Ok(())
     }
 
+    /// Serializes this policy into a fixed 59-byte CRC32-authenticated `CRNSNP01` envelope (`0` allocs).
+    pub fn encode_array(
+        &self,
+    ) -> Result<[u8; SNAPSHOT_RETENTION_ENCODED_LEN], RetentionPolicyError> {
+        self.validate()?;
+        let mut out = [0u8; SNAPSHOT_RETENTION_ENCODED_LEN];
+        out[0..8].copy_from_slice(SNAPSHOT_RETENTION_MAGIC);
+        out[8..12].copy_from_slice(&SNAPSHOT_RETENTION_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        out[20..22].copy_from_slice(&self.keep_revisions_per_app.to_le_bytes());
+        out[22..26].copy_from_slice(&self.compaction_threshold_ppm.to_le_bytes());
+        out[26..30].copy_from_slice(&self.max_compaction_chunks_per_tick.to_le_bytes());
+        out[30..38].copy_from_slice(&self.grow_step_mib.to_le_bytes());
+        out[38..46].copy_from_slice(&self.max_store_capacity_mib.to_le_bytes());
+        out[46..54].copy_from_slice(&self.min_host_free_reserve_mib.to_le_bytes());
+        out[54] = u8::from(self.auto_evict_optional_prewarm);
+        let crc = crc32_ieee(&out[..55]);
+        out[55..59].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Serializes this policy directly into caller-owned `out` (`0` allocs once sized).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), RetentionPolicyError> {
+        let arr = self.encode_array()?;
+        out.clear();
+        out.extend_from_slice(&arr);
+        Ok(())
+    }
+
     /// Serializes this policy into a CRC32-authenticated `CRNSNP01` envelope.
     pub fn encode(&self) -> Result<Vec<u8>, RetentionPolicyError> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(64);
-        out.extend_from_slice(SNAPSHOT_RETENTION_MAGIC);
-        out.extend_from_slice(&SNAPSHOT_RETENTION_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.keep_revisions_per_app.to_le_bytes());
-        out.extend_from_slice(&self.compaction_threshold_ppm.to_le_bytes());
-        out.extend_from_slice(&self.max_compaction_chunks_per_tick.to_le_bytes());
-        out.extend_from_slice(&self.grow_step_mib.to_le_bytes());
-        out.extend_from_slice(&self.max_store_capacity_mib.to_le_bytes());
-        out.extend_from_slice(&self.min_host_free_reserve_mib.to_le_bytes());
-        out.push(u8::from(self.auto_evict_optional_prewarm));
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        Ok(self.encode_array()?.to_vec())
     }
 
     /// Decodes and CRC32-authenticates a `CRNSNP01` binary envelope.
@@ -760,6 +777,7 @@ pub fn evaluate_slot_guard(
     let slot = &slots[slot_idx];
     let tier = eval_base_guard_without_revision(slot, policy, requester)?;
     if slot.class == SnapshotClass::SupersededGeneration
+        && !slot.app_key.is_empty()
         && count_newer_superseded_in_slice(slots, slot_idx)
             < usize::from(policy.keep_revisions_per_app)
     {
@@ -797,49 +815,101 @@ pub fn plan_evictions_no_alloc(
         requested_bytes: needed_bytes,
         ..ReclaimPlanSummary::default()
     };
+    let bound = slots.len().min(MAX_STACK_PLANNER_SLOTS);
     let mut eval_codes = [GUARD_BIT_PROTECTED_USER; MAX_STACK_PLANNER_SLOTS];
-    let mut selected = [0u64; MAX_STACK_PLANNER_SLOTS / 64];
+    let keep = usize::from(policy.keep_revisions_per_app);
 
-    for (idx, slot) in slots.iter().enumerate() {
-        let res = if idx < MAX_STACK_PLANNER_SLOTS {
+    if slots.len() <= MAX_STACK_PLANNER_SLOTS {
+        let mut sup_idx = [0u16; MAX_STACK_PLANNER_SLOTS];
+        let mut sup_len = 0usize;
+        for (idx, slot) in slots.iter().enumerate() {
+            let base = eval_base_guard_without_revision(slot, policy, requester);
+            eval_codes[idx] = encode_eval_code(base);
+            if keep > 0
+                && base.is_ok()
+                && counts_toward_revision_floor(slot)
+                && !slot.app_key.is_empty()
+            {
+                sup_idx[sup_len] = idx as u16;
+                sup_len += 1;
+            }
+        }
+        if keep > 0 && sup_len > 0 {
+            if sup_len > 1 {
+                sup_idx[..sup_len].sort_unstable_by(|&a_u16, &b_u16| {
+                    let a = a_u16 as usize;
+                    let b = b_u16 as usize;
+                    slots[a]
+                        .app_key
+                        .cmp(slots[b].app_key)
+                        .then_with(|| {
+                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
+                        })
+                        .then_with(|| {
+                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
+                        })
+                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+                });
+            }
+            let mut current_app: Option<&str> = None;
+            let mut newer_in_app = 0usize;
+            for &idx_u16 in &sup_idx[..sup_len] {
+                let idx = idx_u16 as usize;
+                let key = slots[idx].app_key;
+                if current_app == Some(key) {
+                    newer_in_app += 1;
+                } else {
+                    current_app = Some(key);
+                    newer_in_app = 0;
+                }
+                if newer_in_app < keep {
+                    eval_codes[idx] = GUARD_BIT_KEEP_REV;
+                }
+            }
+        }
+    } else {
+        for (idx, code_slot) in eval_codes.iter_mut().enumerate().take(bound) {
             let res = evaluate_slot_guard(slots, idx, policy, requester);
-            eval_codes[idx] = encode_eval_code(res);
-            res
-        } else {
-            // Stack planner caps direct selection to 512 slots; use RetentionPlanner for larger sets.
-            Err(RetentionGuard::ProtectedUserData)
-        };
-        if let Err(guard) = res {
-            record_skip(slot, guard, &mut summary);
+            *code_slot = encode_eval_code(res);
+        }
+        for slot in &slots[bound..] {
+            record_skip(slot, RetentionGuard::ProtectedUserData, &mut summary);
         }
     }
 
-    if needed_bytes == 0 {
+    let mut cand_idx = [0u16; MAX_STACK_PLANNER_SLOTS];
+    let mut cand_len = 0usize;
+    for (idx, slot) in slots[..bound].iter().enumerate() {
+        match decode_eval_code(eval_codes[idx]) {
+            Ok(_) => {
+                if needed_bytes > 0 {
+                    cand_idx[cand_len] = idx as u16;
+                    cand_len += 1;
+                }
+            }
+            Err(guard) => record_skip(slot, guard, &mut summary),
+        }
+    }
+
+    if needed_bytes == 0 || cand_len == 0 {
+        summary.shortfall_bytes = needed_bytes;
         return summary;
     }
 
-    let bound = slots.len().min(MAX_STACK_PLANNER_SLOTS);
-    while summary.reclaimed_bytes < needed_bytes {
-        let mut best: Option<(u8, u64, u64, usize)> = None;
-        for idx in 0..bound {
-            let word = idx / 64;
-            let bit = 1u64 << (idx % 64);
-            if (selected[word] & bit) != 0 {
-                continue;
-            }
-            let Ok(tier) = decode_eval_code(eval_codes[idx]) else {
-                continue;
-            };
+    if cand_len > 1 {
+        cand_idx[..cand_len].sort_unstable_by_key(|&idx_u16| {
+            let idx = idx_u16 as usize;
             let slot = &slots[idx];
-            let cand_key = (tier, slot.last_used_seq, slot.generation, idx);
-            if best.is_none_or(|b| cand_key < b) {
-                best = Some(cand_key);
-            }
-        }
-        let Some((tier, last_used_seq, generation, idx)) = best else {
+            (eval_codes[idx], slot.last_used_seq, slot.generation, idx)
+        });
+    }
+
+    for &idx_u16 in &cand_idx[..cand_len] {
+        if summary.reclaimed_bytes >= needed_bytes {
             break;
-        };
-        selected[idx / 64] |= 1u64 << (idx % 64);
+        }
+        let idx = idx_u16 as usize;
+        let tier = eval_codes[idx];
         let slot = &slots[idx];
         summary.selected_count += 1;
         summary.reclaimed_bytes = summary.reclaimed_bytes.saturating_add(slot.bytes);
@@ -850,8 +920,8 @@ pub fn plan_evictions_no_alloc(
                 class: slot.class,
                 tier,
                 reclaimed_bytes: slot.bytes,
-                generation,
-                last_used_seq,
+                generation: slot.generation,
+                last_used_seq: slot.last_used_seq,
             };
             summary.decisions_written += 1;
         } else {
@@ -896,46 +966,56 @@ impl RetentionPlanner {
         self.eval_codes.clear();
         self.superseded_order.clear();
         self.evictable_order.clear();
+        self.eval_codes.reserve(slots.len());
 
         let mut summary = ReclaimPlanSummary {
             requested_bytes: needed_bytes,
             ..ReclaimPlanSummary::default()
         };
+        let keep = usize::from(policy.keep_revisions_per_app);
 
         for (idx, slot) in slots.iter().enumerate() {
             let base = eval_base_guard_without_revision(slot, policy, requester);
             self.eval_codes.push(encode_eval_code(base));
-            if base.is_ok() && counts_toward_revision_floor(slot) {
+            if keep > 0
+                && base.is_ok()
+                && counts_toward_revision_floor(slot)
+                && !slot.app_key.is_empty()
+            {
                 self.superseded_order.push(idx);
             }
         }
 
         // Group identical non-empty app keys together from newest to oldest so revision floor runs in O(N log N).
-        self.superseded_order.sort_unstable_by(|&a, &b| {
-            slots[a]
-                .app_key
-                .cmp(slots[b].app_key)
-                .then_with(|| Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation)))
-                .then_with(|| Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq)))
-                .then_with(|| Reverse(a).cmp(&Reverse(b)))
-        });
+        if keep > 0 && !self.superseded_order.is_empty() {
+            if self.superseded_order.len() > 1 {
+                self.superseded_order.sort_unstable_by(|&a, &b| {
+                    slots[a]
+                        .app_key
+                        .cmp(slots[b].app_key)
+                        .then_with(|| {
+                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
+                        })
+                        .then_with(|| {
+                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
+                        })
+                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+                });
+            }
 
-        let keep = usize::from(policy.keep_revisions_per_app);
-        let mut current_app: Option<&str> = None;
-        let mut newer_in_app = 0usize;
-        for &idx in &self.superseded_order {
-            let key = slots[idx].app_key;
-            if key.is_empty() {
-                continue;
-            }
-            if current_app == Some(key) {
-                newer_in_app += 1;
-            } else {
-                current_app = Some(key);
-                newer_in_app = 0;
-            }
-            if newer_in_app < keep {
-                self.eval_codes[idx] = GUARD_BIT_KEEP_REV;
+            let mut current_app: Option<&str> = None;
+            let mut newer_in_app = 0usize;
+            for &idx in &self.superseded_order {
+                let key = slots[idx].app_key;
+                if current_app == Some(key) {
+                    newer_in_app += 1;
+                } else {
+                    current_app = Some(key);
+                    newer_in_app = 0;
+                }
+                if newer_in_app < keep {
+                    self.eval_codes[idx] = GUARD_BIT_KEEP_REV;
+                }
             }
         }
 
@@ -950,15 +1030,18 @@ impl RetentionPlanner {
             }
         }
 
-        if needed_bytes == 0 {
+        if needed_bytes == 0 || self.evictable_order.is_empty() {
+            summary.shortfall_bytes = needed_bytes;
             return summary;
         }
 
-        self.evictable_order.sort_unstable_by_key(|&idx| {
-            let tier = self.eval_codes[idx];
-            let s = &slots[idx];
-            (tier, s.last_used_seq, s.generation, idx)
-        });
+        if self.evictable_order.len() > 1 {
+            self.evictable_order.sort_unstable_by_key(|&idx| {
+                let tier = self.eval_codes[idx];
+                let s = &slots[idx];
+                (tier, s.last_used_seq, s.generation, idx)
+            });
+        }
 
         for &idx in &self.evictable_order {
             if summary.reclaimed_bytes >= needed_bytes {
@@ -986,12 +1069,64 @@ impl RetentionPlanner {
 }
 
 /// Computes total evictable cache bytes permitted under `policy` and `requester` without
-/// allocating on the stack up to [`MAX_STACK_PLANNER_SLOTS`] slots.
+/// allocating on the heap up to [`MAX_STACK_PLANNER_SLOTS`] slots (`O(N log N)`).
 pub fn evictable_bytes_for_policy(
     slots: &[SnapshotSlotMeta<'_>],
     policy: &SnapshotRetentionPolicy,
     requester: ReclaimRequester,
 ) -> u64 {
+    let keep = usize::from(policy.keep_revisions_per_app);
+    if slots.len() <= MAX_STACK_PLANNER_SLOTS {
+        let mut total = 0u64;
+        let mut sup_idx = [0u16; MAX_STACK_PLANNER_SLOTS];
+        let mut sup_len = 0usize;
+        for (idx, slot) in slots.iter().enumerate() {
+            if eval_base_guard_without_revision(slot, policy, requester).is_err() {
+                continue;
+            }
+            if keep > 0 && counts_toward_revision_floor(slot) && !slot.app_key.is_empty() {
+                sup_idx[sup_len] = idx as u16;
+                sup_len += 1;
+            } else {
+                total = total.saturating_add(slot.bytes);
+            }
+        }
+        if sup_len > 0 {
+            if sup_len > 1 {
+                sup_idx[..sup_len].sort_unstable_by(|&a_u16, &b_u16| {
+                    let a = a_u16 as usize;
+                    let b = b_u16 as usize;
+                    slots[a]
+                        .app_key
+                        .cmp(slots[b].app_key)
+                        .then_with(|| {
+                            Reverse(slots[a].generation).cmp(&Reverse(slots[b].generation))
+                        })
+                        .then_with(|| {
+                            Reverse(slots[a].last_used_seq).cmp(&Reverse(slots[b].last_used_seq))
+                        })
+                        .then_with(|| Reverse(a).cmp(&Reverse(b)))
+                });
+            }
+            let mut current_app: Option<&str> = None;
+            let mut newer_in_app = 0usize;
+            for &idx_u16 in &sup_idx[..sup_len] {
+                let idx = idx_u16 as usize;
+                let key = slots[idx].app_key;
+                if current_app == Some(key) {
+                    newer_in_app += 1;
+                } else {
+                    current_app = Some(key);
+                    newer_in_app = 0;
+                }
+                if newer_in_app >= keep {
+                    total = total.saturating_add(slots[idx].bytes);
+                }
+            }
+        }
+        return total;
+    }
+
     let mut total = 0u64;
     for (idx, slot) in slots.iter().enumerate() {
         if evaluate_slot_guard(slots, idx, policy, requester).is_ok() {
@@ -1223,29 +1358,67 @@ pub struct SnapshotRetentionSelftestReport {
 }
 
 impl SnapshotRetentionSelftestReport {
-    /// Serializes this report into compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut detail_escaped = String::with_capacity(self.detail.len());
+    /// Serializes this report into caller-owned `out` without `format!` or temp allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(288 + self.detail.len());
+        out.push_str("{\"ok\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"reclaim_priority_order_verified\":");
+        out.push_str(if self.reclaim_priority_order_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"user_memory_protection_verified\":");
+        out.push_str(if self.user_memory_protection_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"compaction_budget_verified\":");
+        out.push_str(if self.compaction_budget_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"safe_growth_guard_verified\":");
+        out.push_str(if self.safe_growth_guard_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"promotion_integrity_verified\":");
+        out.push_str(if self.promotion_integrity_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_crc_verified\":");
+        out.push_str(if self.codec_crc_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"detail\":\"");
         for ch in self.detail.chars() {
             match ch {
-                '\\' => detail_escaped.push_str("\\\\"),
-                '"' => detail_escaped.push_str("\\\""),
-                '\n' => detail_escaped.push_str("\\n"),
-                _ => detail_escaped.push(ch),
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                _ => out.push(ch),
             }
         }
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"reclaim_priority_order_verified\":{},\"user_memory_protection_verified\":{},\"compaction_budget_verified\":{},\"safe_growth_guard_verified\":{},\"promotion_integrity_verified\":{},\"codec_crc_verified\":{},\"detail\":\"{}\"}}",
-            self.passed,
-            self.passed,
-            self.reclaim_priority_order_verified,
-            self.user_memory_protection_verified,
-            self.compaction_budget_verified,
-            self.safe_growth_guard_verified,
-            self.promotion_integrity_verified,
-            self.codec_crc_verified,
-            detail_escaped,
-        )
+        out.push_str("\"}");
+    }
+
+    /// Serializes this report into compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(288 + self.detail.len());
+        self.write_json_into(&mut out);
+        out
     }
 }
 

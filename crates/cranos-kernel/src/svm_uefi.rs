@@ -61,7 +61,7 @@ use cranos_runtime::win_lifecycle::{
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
-use cranos_runtime::windows_container::{GiveWay, Next, Preparation, Work};
+use cranos_runtime::windows_container::{GiveWay, MOST_PROCESSORS, Next, Preparation, Work};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -157,7 +157,7 @@ static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 /// The session of the guest that the cores of the pool run. Without one it is 0.
 static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
 /// All wakes of each processor: the calls of [`wake`] and the interrupts from the other processor.
-static UEFI_WAKES: [AtomicU64; processors::MOST_PROCESSORS] = [const { AtomicU64::new(0) }; processors::MOST_PROCESSORS];
+static UEFI_WAKES: [AtomicU64; MOST_PROCESSORS] = [const { AtomicU64::new(0) }; MOST_PROCESSORS];
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -367,6 +367,9 @@ pub struct UefiVmLaunchConfig {
     pub agent_mode: bool,
     pub role: Role,
     pub network: GuestNetwork,
+    /// A test asks for this number of processors. `None`: the setting of the person counts, see
+    /// [`processors::setting`].
+    pub processors: Option<usize>,
     /// Optional explicit backing identity (e.g. dedicated vs profile-scoped managed image)
     /// checked by `check_running_windows_reuse`.
     pub backing_override: Option<ActiveWindowsBacking>,
@@ -387,6 +390,7 @@ impl UefiVmLaunchConfig {
             agent_mode: true,
             role: Role::Programs,
             network: GuestNetwork::Full,
+            processors: None,
             backing_override: backing,
             container_label: label,
         }
@@ -906,16 +910,8 @@ pub fn status_json() -> String {
             serde_json::json!(st.hypercalls),
         );
         obj.insert(String::from("unseen_events"), serde_json::json!(st.unseen_events));
-        let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / (cpu::tsc_hz() / 1_000_000).max(1);
-        obj.insert(
-            String::from("processors"),
-            serde_json::json!({
-                "count": st.processors,
-                "lock_waits": LOCK_WAITS.load(Ordering::Relaxed),
-                "lock_wait_us": us(&LOCK_WAIT_TICKS),
-                "longest_lock_wait_us": us(&LONGEST_LOCK_WAIT_TICKS),
-            }),
-        );
+        let count = (running || st.running).then_some(st.processors).filter(|count| *count > 0);
+        obj.insert(String::from("processors"), processors::status_json(count));
         obj.insert(String::from("trace_tail"), serde_json::json!(st.trace_tail));
         obj.insert(String::from("debug_tail"), serde_json::json!(st.debug_tail));
         obj.insert(String::from("serial_tail"), serde_json::json!(st.serial_tail));
@@ -2835,7 +2831,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let start_ns = cpu::now_nanos();
     let tsc_hz = cpu::tsc_hz().max(1_000_000_000);
     // The copy of Windows knows its processors.
-    let processors = copy.as_ref().map_or_else(count_for_firmware, |copy| copy.processors());
+    let processors = copy.as_ref().map_or_else(|| count_for_firmware(cfg.processors), |copy| copy.processors());
     let processors = Processors::new(processors, pages.vmcb_pa)?;
     let acpi_cfg = GuestAcpiConfig::new(processors.count() as u8, ram_layout);
     let deadline_ns = if max_ms > 0 {

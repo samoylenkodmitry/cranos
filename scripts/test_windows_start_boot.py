@@ -44,6 +44,8 @@ from test_uefi_network_boot import NET_CFG, dump_device, packets_of_guest
 from test_uefi_vm_boot import build_ext4_with_files
 
 RAM = Path("/dev/shm")
+# The store in MiB. One copy of a Windows with 4 GiB of memory takes about 2300 MiB there.
+ROOM_FOR_TWO = 6144
 MARK = "CRANOS_WINDOWS_TEST"
 PROGRAM = r"C:\Windows\System32\notepad.exe"
 NEEDS_PASSWORD = "Editor cannot start: its saved memory needs the password. Type it at the lock screen first."
@@ -434,6 +436,10 @@ def before_power_off(guest: Guest, disk: int, seconds: int, password) -> None:
         password()
     click(guest, disk, 90)
     close_program(guest)
+    power_off(guest)
+
+
+def power_off(guest: Guest) -> None:
     guest.call("/poweroff", {})
     end = time.monotonic() + 90
     with contextlib.suppress(OSError):
@@ -453,6 +459,109 @@ def after_power_off(guest: Guest, disk: int, password) -> None:
     second = click(guest, disk, 90)["picture_s"]
     close_program(guest)
     say(f"first picture {first:.2f} s after the first click of this power-on, {second:.2f} s after the second click")
+
+
+def processors(guest: Guest) -> dict:
+    return guest.call("/vm/uefi/status")["processors"]
+
+
+def quiet_copy_with_one(guest: Guest, disk: int, seconds: int) -> None:
+    click(guest, disk, seconds)
+    close_program(guest)
+    if not stored(guest)["quiet"]:
+        wait_second(guest, 1700, lambda state: stored(guest)["quiet"])
+    assert stored(guest)["processors"] == 1, stored(guest)
+
+
+def opens_with(guest: Guest, disk: int, count: int) -> float:
+    """A click opens the program from the stored copy, and the container has the processors of this copy."""
+    picture = click(guest, disk, 90)["picture_s"]
+    found = processors(guest)
+    assert (found["count"], found["stored"]) == (count, count), found
+    close_program(guest)
+    return picture
+
+
+def rests(guest: Guest, seconds: int, what: str) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        assert not guest.call("/vm/uefi/status")["running"], f"CranOS prepares Windows {what}"
+        time.sleep(1)
+
+
+def last_state_of_disk(guest: Guest) -> str:
+    """CranOS wrote the copy or gave up."""
+    begin = since = time.monotonic()
+    while (now := time.monotonic()) - since < 20:
+        assert now - begin < 300, "the save does not end"
+        if stored(guest)["disk"] == "saving":
+            since = now
+        time.sleep(0.5)
+    return stored(guest)["disk"]
+
+
+def with_another_number(guest: Guest, disk: int, seconds: int, has_room: bool) -> None:
+    """The stored Windows has one processor, and the person chooses two. The old copy opens programs until the new one is
+    complete. A click ends the preparation, and so does another choice. `has_room`: the store has a place for both copies."""
+    quiet_copy_with_one(guest, disk, seconds)
+    assert last_state_of_disk(guest) == "saved", "the copy with one processor is not on the disk"
+    before, two = stored(guest, "?hash=1")["hash"], lambda state: prepares(state) and state["processors"]["count"] == 2
+    guest.call("/config", {"windows_processors": 2})
+    wait_second(guest, 120, two)
+    picture = opens_with(guest, disk, 1)
+    say(f"a click in the preparation: the program opened from the old copy after {picture:.2f} s, the preparation ended: {processors(guest)['preparation']!r}")
+    wait_second(guest, 120, two)
+    guest.call("/config", {"windows_processors": 1})
+    wait_second(guest, 30, lambda state: not state["running"])
+    rests(guest, 40, "again after the person took the choice back")
+    copy, number = stored(guest, "?hash=1"), processors(guest)
+    assert copy["hash"] == before and copy["quiet"] and copy["disk"] == "saved", copy
+    assert (number["stored"], number["setting"], number["next"]) == (1, 1, 1), number
+    say("two preparations did not end, and the copy with one processor is the same in the RAM and on the disk")
+    guest.call("/config", {"windows_processors": 2})
+    begin = time.monotonic()
+    wait_second(guest, 1700, lambda state: state["processors"]["stored"] == 2)
+    copy = stored(guest)
+    assert copy["quiet"], copy
+    say(f"the copy with two processors is there after {time.monotonic() - begin:.0f} s: {processors(guest)['preparation']!r}")
+    state = last_state_of_disk(guest)
+    assert state == ("saved" if has_room else "older copy"), state
+    say(f"first picture from the copy with two processors after {opens_with(guest, disk, 2):.2f} s")
+    rests(guest, 40, "again after a complete copy")
+    power_off(guest)
+
+
+def after_another_number(guest: Guest, disk: int, has_room: bool) -> None:
+    count = 2 if has_room else 1
+    say(f"first picture after the power-off {opens_with(guest, disk, count):.2f} s, the copy has {count} processors")
+    assert processors(guest)["setting"] == 2, "the choice is lost"
+    if has_room:
+        rests(guest, 60, "again after a power-off")
+    else:
+        # The disk has only the old copy, so CranOS prepares the new one again. Programs open from the old one.
+        wait_second(guest, 120, lambda state: prepares(state) and state["processors"]["count"] == 2)
+        opens_with(guest, disk, 1)
+
+
+def without_the_other_number(guest: Guest, disk: int, seconds: int, cpus: int) -> None:
+    """The person chooses two processors, and this computer cannot prepare such a Windows. The old copy goes on."""
+    if cpus > 2:
+        click(guest, disk, seconds)
+        close_program(guest)
+    else:
+        quiet_copy_with_one(guest, disk, seconds)
+    guest.call("/config", {"windows_processors": 2})
+    if cpus > 2:
+        wait_second(guest, 700, lambda state: "memory" in state["processors"]["preparation"])
+    else:
+        rests(guest, 60, "for two processors on a computer with too few cores")
+        opens_with(guest, disk, 1)
+        rests(guest, 40, "for two processors on a computer with too few cores")
+    found = processors(guest)
+    assert (found["stored"], found["setting"], found["next"]) == (1, 2, 2 if cpus > 2 else 1), found
+    assert bool(found["too_few_cores"]) == (cpus < 3), found
+    say(f"the preparation ended: {found['preparation']!r}, too few cores: {found['too_few_cores']!r}")
+    say(f"the program opened from the old copy after {opens_with(guest, disk, 1):.2f} s")
 
 
 def shows_its_edge(desktop: Desktop, host: int) -> None:
@@ -567,6 +676,13 @@ def exercise(port: int, args: argparse.Namespace, tmp: Path, qmp: Path, again: b
     try:
         if args.linux:
             beside_linux(guest, port, disk, args.seconds)
+        elif args.two and args.power_off:
+            if again:
+                after_another_number(guest, disk, args.store >= ROOM_FOR_TWO)
+            else:
+                with_another_number(guest, disk, args.seconds, args.store >= ROOM_FOR_TWO)
+        elif args.two:
+            without_the_other_number(guest, disk, args.seconds, args.cpus or 4)
         elif args.power_off:
             if again:
                 after_power_off(guest, disk, args.password and (lambda: before_password(guest, person, disk)))
@@ -668,6 +784,8 @@ def main() -> None:
     args.add_argument("--container", action="store_true", help="open the agent and not the desktop")
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
+    args.add_argument("--two", action="store_true", help="choose two processors for a stored Windows with one. With --power-off CranOS "
+                      "prepares the new copy. With --programs it cannot do it, because of --cpus 2 or --memory 9216")
     args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--hours-later", type=float, default=0, help="with --power-off: the time between the power-off and the next start")

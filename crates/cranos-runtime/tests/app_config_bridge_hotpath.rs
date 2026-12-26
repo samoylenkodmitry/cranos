@@ -408,6 +408,7 @@ fn build_config_fixture(with_captures: bool) -> SampleConfigFixture {
         accent: Accent::Purple,
     };
     cfg.gpu_mode = GpuModePreference::NativeOnly;
+    cfg.set_windows_processors(Some(2)).unwrap();
     cfg.dock = DockItems::parse("builtin:files,builtin:chat,container:chrome/chrome+venus");
     cfg.time.zone = Zone::find("UTC");
     cfg.time.clock = ClockStyle::Hours24;
@@ -964,6 +965,7 @@ fn legacy_system_config_json(f: &SampleConfigFixture) -> String {
             "gpu",
             obj([("mode", JsonVal::Str(String::from(cfg.gpu_mode.as_str())))]),
         ),
+        ("windows", obj([("processors", JsonVal::Int(cfg.windows_processors() as i128))])),
         ("dock", JsonVal::Arr(dock_json)),
         (
             "time",

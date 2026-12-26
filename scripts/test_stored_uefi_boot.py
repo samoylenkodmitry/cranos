@@ -61,11 +61,13 @@ class Cranos:
     def status(self) -> dict:
         return self.call("/vm/uefi/status")
 
-    def start(self, mem_mib: int = 512, image: str = IMAGE) -> float:
+    def start(self, mem_mib: int = 512, image: str = IMAGE, processors: int | None = None) -> float:
+        """`processors`: a number for this guest alone. Without it the setting of CranOS counts."""
         begin = time.monotonic()
+        number = {"processors": processors} if processors else {}
         reply = self.call("/vm/uefi/boot", {
             "firmware": "vol0:/cranos/OVMF.fd", "disk": image if ":" in image else f"vol0:{image}", "mem_mib": mem_mib,
-            "max_ms": 0, "window": False, "background": True, "title": "Stored guest"})
+            "max_ms": 0, "window": False, "background": True, "title": "Stored guest", **number})
         assert reply.get("ok"), reply
         return begin
 

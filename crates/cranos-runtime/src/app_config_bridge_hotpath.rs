@@ -468,7 +468,10 @@ pub fn write_system_config_json<'a, I, D, V>(
     write_json_str(out, cfg.vr.runtime.as_str());
     out.push_str(r#","runtime_label":"#);
     write_json_str(out, cfg.vr.runtime.label());
-    let _ = write!(out, r#","scale_pct":{}}}}}"#, cfg.vr.stream.scale_pct);
+    let _ = write!(out, r#","scale_pct":{}}}"#, cfg.vr.stream.scale_pct);
+
+    // 17. "windows"
+    let _ = write!(out, r#","windows":{{"processors":{}}}}}"#, cfg.windows_processors());
 }
 
 fn write_boot_app_array(out: &mut String, scratch: &mut String, apps: &[BootApp]) {

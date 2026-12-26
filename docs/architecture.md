@@ -178,7 +178,7 @@ The fork maps 2 MiB pages read-only. A write gives that container a private page
 
 #### How CranOS shares Windows
 
-The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows currently runs one virtual processor in the shared pool. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.
+The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows runs one or two virtual processors in the shared pool. The number belongs to the stored Windows and to all its containers. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.
 
 The [hardware tests for point 102](https://github.com/samoylenkodmitry/cranos/issues/415) measured a median of 1.50 s to the first picture across 12 starts from a copy aged five to seven hours. Four starts during GPU generation took 1.64 to 2.05 s across the [comparison build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088323884) and the [merged build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745). These results cover the first picture. Windows GPU rendering and overnight restore time require separate tests.
 
@@ -232,7 +232,7 @@ Two invariants protect a copy-on-write fork. An AMD nested page fault during eve
 | --- | --- | --- |
 | Direct GPU passthrough, a single virtual CPU or missing managed boot files can bypass the [common Linux path](../crates/cranos-kernel/src/svm.rs). Accelerated games need their own power-cycle tests. | 3, 8 | 101, 112 |
 | An early click can wait for a disk read or base preparation. A hot CPU can prevent app preparation. The app still needs time to draw after a fork. | 3, 4 | 106, 112 |
-| A changed Windows disk or incompatible guest devices require a new copy. Only one Windows container runs at once. Its changed blocks disappear when it ends. The overnight test and additional virtual processors remain open. | 2, 3, 5, 8 | 102, 133 |
+| A changed Windows disk or incompatible guest devices require a new copy. Only one Windows container runs at once. Its changed blocks disappear when it ends. The overnight test and the measurement of two virtual processors on hardware remain open. | 2, 3, 5, 8 | 102, 133 |
 | [Automatic growth](../crates/cranos-kernel/src/vm_snapshot_store/grow.rs) can expand an older store in 128 MiB steps up to 8 GiB. A full store can still lose the Windows base to a kept app. A RAM-only copy cannot survive power loss. | 3, 4 | 103, 112 |
 | The graphics service and direct GPU guests still depend on an installed Linux kernel in some configurations. [Managed app guests](guest-kernel.md) use the kernel in the EFI. | 6 | 104 |
 | The development scripts `build.py` and `arch_pkg.py` can copy packages from an installed Arch system. The CranOS App Installer can build images from packages without that installation. | 6 | 105 |

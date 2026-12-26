@@ -31,6 +31,16 @@ fn windows_starts_the_service_of_the_current_settings() {
 }
 
 #[test]
+fn windows_gets_one_processor_on_a_computer_with_few_cores() {
+    for cores in 0..4 {
+        assert_eq!(too_few_cores(1, cores), None);
+        assert_eq!(too_few_cores(2, cores).is_some(), cores < 2, "{cores}");
+    }
+    let why = "this computer has one core for containers, so Windows gets one processor and not 2";
+    assert_eq!(too_few_cores(2, 1).unwrap(), why);
+}
+
+#[test]
 fn the_disk_holds_the_agent() {
     for len in [0, 1, 512, 700_001, 3 << 20] {
         let agent: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();

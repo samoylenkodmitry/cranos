@@ -14,6 +14,14 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 6. After the next start the guest goes on behind the password. The person removes the password.
 7. The next start has no key for this copy. The firmware has another key now, and CranOS saves a new copy.
 
+With `--two` the guest has two processors that work, see `test_stored_uefi_processors_boot.py`:
+
+1. The drive has a copy of the guest with one processor. A person starts the guest with two, and CranOS stores it. The
+   power fails while the new copy goes to the drive. After the next power-on the old copy starts.
+2. CranOS saves the new copy. After a power-off both processors go on.
+3. An older CranOS (`--older-efi`) does not know this copy. It starts the guest from the firmware and saves a copy of its
+   own. The CranOS under test starts this copy.
+
 The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and the Rust target x86_64-unknown-uefi.
 """
 
@@ -30,10 +38,12 @@ import tempfile
 import time
 
 from cranos_ctl import CranosClient
+from fault_disk import FaultDisk
 from make_usb_image import build_image
 from test_lock_boot import PASSWORD, Person, change_password, set_password
 from test_pooled_vfs_boot import start_qemu
-from test_stored_uefi_boot import IMAGE, SCRIPTS, Cranos, Run, change_one_byte, check_goes_on, check_steps
+from test_stored_uefi_boot import BLOCK, IMAGE, SCRIPTS, Cranos, Run, change_one_byte, check_goes_on, check_steps
+from test_stored_uefi_processors_boot import check_both
 from test_uefi_vm_boot import build_ext4_with_files
 
 STORE_MIB = 1024
@@ -49,19 +59,22 @@ class Computer:
         self.log = ""
 
     @contextmanager
-    def on(self):
-        """The computer runs from here to the end of the block. Then CranOS turns it off."""
+    def on(self, esp: Path | None = None, fault: FaultDisk | None = None):
+        """The computer runs from here to the end of the block. Then CranOS turns it off. With `fault` the power fails."""
         old = self.variables if self.variables.exists() else None
         keys = self.tmp / f"{secrets.token_hex(4)}.qmp"
-        process, port, log = start_qemu(self.tmp, self.esp, self.data, cpus=4, variables=old,
+        process, port, log = start_qemu(self.tmp, esp or self.esp, fault.uri if fault else self.data, cpus=4, variables=old,
                                         more=("-qmp", f"unix:{keys},server=on,wait=off"))
         cranos = Cranos(port)
         self.person = Person(CranosClient("127.0.0.1", port), None, keys)
         self.serial = log
         try:
             yield cranos
-            cranos.call("/poweroff", {})
-            process.wait(60)
+            if fault:
+                fault.cut_power()
+            else:
+                cranos.call("/poweroff", {})
+                process.wait(60)
         finally:
             process.kill()
             process.wait()
@@ -90,16 +103,21 @@ class Computer:
             time.sleep(0.5)
 
 
-def store_and_save(cranos: Cranos, count: int) -> tuple[dict, dict]:
-    """Runs the guest from its firmware to `count` and waits until its copy is on the disk."""
+def store(cranos: Cranos, count: int, **options) -> Run:
+    """Runs the guest from its firmware to `count` and stores it."""
     cranos.call("/config", {"time_zone": "UTC"})
-    base = Run(cranos)
+    base = Run(cranos, **options)
     state = base.until(lambda seen: seen[-1]["n"] >= count, 120)
     assert state["started_from"] == "firmware" and base.seen[0]["n"] == 1, state["started_from"]
     state = base.take(cranos.store())
     assert state["shutdown_reason"] == "stored", state["store_error"]
+    return base
+
+
+def store_and_save(cranos: Cranos, count: int, **options) -> tuple[Run, dict]:
+    base = store(cranos, count, **options)
     wait_until_saved(cranos)
-    return base.seen[-1], cranos.call("/vm/uefi/stored?hash=1")
+    return base, cranos.call("/vm/uefi/stored?hash=1")
 
 
 def wait_until_saved(cranos: Cranos) -> None:
@@ -110,8 +128,8 @@ def wait_until_saved(cranos: Cranos) -> None:
     print(f"the copy is on the disk after {time.monotonic() - begin:.1f} s: {stored['about']}", flush=True)
 
 
-def goes_on(cranos: Cranos, last: dict, stored: dict) -> None:
-    one = Run(cranos)
+def goes_on(cranos: Cranos, base: Run, stored: dict) -> Run:
+    last, one = base.seen[-1], Run(cranos, base)
     state = one.until(lambda seen: len(seen) >= 1)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_goes_on(last, one, "container after the power-off")
@@ -121,6 +139,7 @@ def goes_on(cranos: Cranos, last: dict, stored: dict) -> None:
     assert "start" not in one.text and not state["debug_tail"], "the firmware ran in the container"
     cranos.stop()
     assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == stored["hash"], "a container changed the copy"
+    return one
 
 
 def check_drive(computer: Computer) -> None:
@@ -147,32 +166,32 @@ def unlock(computer: Computer) -> None:
 
 def exercise(computer: Computer) -> None:
     with computer.on() as cranos:
-        last, stored = store_and_save(cranos, 8)
+        base, stored = store_and_save(cranos, 8)
     check_drive(computer)
     print("PASS the drive holds the guest only encrypted", flush=True)
 
     with computer.on() as cranos:
-        goes_on(cranos, last, stored)
+        goes_on(cranos, base, stored)
     print("PASS the guest goes on after a power-off", flush=True)
 
     computer.variables.rename(computer.tmp / "old.fd")
     with computer.on() as cranos:
-        last, stored = store_and_save(cranos, 12)
+        base, stored = store_and_save(cranos, 12)
     assert "this computer has no key for it" in computer.log, "the log does not name the reason"
     with computer.on() as cranos:
-        goes_on(cranos, last, stored)
+        goes_on(cranos, base, stored)
     print("PASS a computer without the key makes a new copy", flush=True)
 
     change_one_byte(computer.data)
     with computer.on() as cranos:
-        last, stored = store_and_save(cranos, 5)
+        base, stored = store_and_save(cranos, 5)
     assert "belongs to another state" in computer.log, "the log does not name the reason"
     print("PASS a changed disk makes a new copy", flush=True)
 
     before, key = computer.store(), computer.key()
     at = before.index(b"CRANSEAL")
     with computer.on() as cranos:
-        goes_on(cranos, last, stored)
+        goes_on(cranos, base, stored)
         set_password(computer.person)
         computer.wait_for_log("no old memory of a program without copies is on the disk", 180)
         wait_until_saved(cranos)
@@ -182,7 +201,7 @@ def exercise(computer: Computer) -> None:
 
     with computer.on() as cranos:
         unlock(computer)
-        goes_on(cranos, last, stored)
+        goes_on(cranos, base, stored)
         change_password(computer.person, PASSWORD, "")
     print("PASS the guest goes on after a power-off with a password", flush=True)
 
@@ -197,11 +216,54 @@ def exercise(computer: Computer) -> None:
     print("PASS after the removal of the password the firmware has another key, and CranOS makes a new copy", flush=True)
 
 
+def with_two_processors(computer: Computer, older: Path | None) -> None:
+    def number(cranos: Cranos) -> int:
+        return cranos.call("/vm/uefi/stored")["processors"]
+
+    with computer.on() as cranos:
+        one, stored_one = store_and_save(cranos, 8, processors=1)
+    fault = FaultDisk(computer.data, computer.tmp / "fault")
+    with computer.on(fault=fault) as cranos:
+        goes_on(cranos, one, stored_one)
+        assert number(cranos) == 1
+        two = store(cranos, 8, processors=2)
+        refused = cranos.status()["copy_refused"]
+        assert refused == "the stored one has another number of processors: 1", refused
+        assert number(cranos) == 2
+        fault.slow["write"], written = 0.2, fault.count["write"]
+        end = time.monotonic() + 60
+        while (disk := cranos.call("/vm/uefi/stored")["disk"]) != "saving" or fault.count["write"] < written + 5:
+            assert disk != "saved" and time.monotonic() < end, f"no power cut in the save: {disk}"
+            time.sleep(0.05)
+    fault.close()
+    with computer.on() as cranos:
+        goes_on(cranos, one, stored_one)
+        assert number(cranos) == 1
+        print("PASS after a power cut in the save the older copy starts", flush=True)
+        two, stored_two = store_and_save(cranos, 8, processors=2)
+        check_both(two.text, "guest with two processors", 7)
+    with computer.on() as cranos:
+        container = goes_on(cranos, two, stored_two)
+        check_both(container.text, "container after the power-off", 14)
+        assert number(cranos) == 2
+    print("PASS both processors go on after a power-off", flush=True)
+    if older:
+        with computer.on(older) as cranos:
+            base, stored = store_and_save(cranos, 5)
+        assert "belongs to another state" in computer.log, "the log does not name the reason"
+        with computer.on() as cranos:
+            goes_on(cranos, base, stored)
+            assert number(cranos) == 1
+        print("PASS an older CranOS makes a copy of its own, and this copy starts", flush=True)
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--efi", required=True, type=Path)
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a built uefi_stored_probe.efi")
+    args.add_argument("--two", action="store_true", help="only the part with two processors")
+    args.add_argument("--older-efi", type=Path, help="with --two: a CranOS that stores only guests with one processor")
     args.add_argument("--capture", type=Path, help="keep the last serial log of CranOS in this folder")
     args = args.parse_args()
     with tempfile.TemporaryDirectory(prefix="cranos-stored-disk-") as folder:
@@ -213,14 +275,21 @@ def main() -> None:
                             str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         image, esp, data, store = tmp / "probe.img", tmp / "esp.img", tmp / "data.img", tmp / "empty.img"
         build_image(str(guest), str(image), None)
+        if args.two:
+            with open(image, "r+b") as file:
+                file.seek((BLOCK + 1) * 512)
+                file.write(b"WORK".ljust(8, b"\0") + b"TWO".ljust(8, b"\0"))
         build_image(str(args.efi), str(esp), None)
+        older = args.older_efi and tmp / "older.img"
+        if older:
+            build_image(str(args.older_efi), str(older), None)
         store.write_bytes(b"\1" * (STORE_MIB << 20))
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image,
                                      "cranos_root/cranos/snapshots.img": store})
         store.unlink()
         computer = Computer(tmp, esp, data)
         try:
-            exercise(computer)
+            with_two_processors(computer, older) if args.two else exercise(computer)
         finally:
             if args.capture:
                 args.capture.mkdir(parents=True, exist_ok=True)

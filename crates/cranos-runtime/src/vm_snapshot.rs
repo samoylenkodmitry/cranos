@@ -2245,17 +2245,21 @@ impl SnapshotStoreIndex {
     }
 
     /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
-    /// place of prepared programs. Without a place the index does not change.
+    /// place of prepared programs. `keeps_old`: the older copy of the system is still of use, so it stays until
+    /// [`Self::add_copy`]. Without a place the index does not change.
     pub fn make_room_for_system(
         &mut self,
         capacity_bytes: u64,
         need_bytes: u64,
         key: &str,
+        keeps_old: bool,
     ) -> Option<(u64, Vec<String>)> {
         if self.slots.len() <= PLANNER_STACK_LIMIT {
             let (metas, n, all_mask) = self.build_plan_metas();
-            let clean_len = self.clean_len_after_replace(key);
-            let alive = self.alive_after_remove(all_mask, key);
+            let (alive, clean_len) = match keeps_old {
+                true => (all_mask, self.clean_len_with_system(key)),
+                false => (self.alive_after_remove(all_mask, key), self.clean_len_after_replace(key)),
+            };
             let (at, evicted, evicted_len) = plan_take_place_masked(
                 &metas[..n],
                 alive,
@@ -2265,17 +2269,25 @@ impl SnapshotStoreIndex {
                 0,
                 |m| m.is_prepared,
             )?;
-            let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
+            let removed = self.commit_evictions((!keeps_old).then_some(key), &evicted[..evicted_len]);
             self.note_system(key);
             return Some((at, removed));
         }
         let mut next = self.clone();
-        next.replace(key);
+        if !keeps_old {
+            next.replace(key);
+        }
         let place =
             next.take_place(capacity_bytes, need_bytes, 0, |index, slot| index.is_prepared(&slot.app_key))?;
         next.note_system(key);
         *self = next;
         Some(place)
+    }
+
+    /// The number of marks after [`Self::note_system`].
+    fn clean_len_with_system(&self, key: &str) -> usize {
+        let used = system_mark(key);
+        self.clean.iter().filter(|&&mark| mark != used).count().min(MAX_CLEAN_MARKS - 1) + 1
     }
 
     /// The disk has blocks of this system from now on, also without an entry for it.
@@ -2300,9 +2312,7 @@ impl SnapshotStoreIndex {
         if self.slots.len() <= PLANNER_STACK_LIMIT {
             let (metas, n, all_mask) = self.build_plan_metas();
             let (alive, clean_len) = if system {
-                let used = system_mark(key);
-                let kept = self.clean.iter().filter(|&&m| m != used).count().min(MAX_CLEAN_MARKS - 1) + 1;
-                (all_mask, kept)
+                (all_mask, self.clean_len_with_system(key))
             } else {
                 (self.alive_after_remove(all_mask, key), self.clean_len_after_replace(key))
             };

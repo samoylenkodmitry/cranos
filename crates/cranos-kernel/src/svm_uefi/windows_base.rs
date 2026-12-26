@@ -7,6 +7,9 @@
 //! Windows again when no Windows program is open. The new copy takes the place of the early one. A click ends
 //! this second preparation and opens from the early copy.
 //!
+//! CranOS prepares Windows in the same way after the person changed its number of processors. The copy with the old
+//! number stays in use until the new one is complete.
+//!
 //! The quiet copy also goes to the disk, see [`super::stored::disk`]. After the next power-on CranOS reads it
 //! from there, and no Windows starts.
 
@@ -41,6 +44,10 @@ struct Base {
     disk_asked: bool,
     next_load_ns: u64,
     empty_since_ns: Option<u64>,
+    /// The number of processors of the last preparation.
+    prepared_for: usize,
+    /// How this preparation ended.
+    last_end: String,
     /// Why Windows programs cannot open.
     problem: String,
 }
@@ -56,6 +63,8 @@ static BASE: SpinMutex<Base> = SpinMutex::new(Base {
     disk_asked: false,
     next_load_ns: 0,
     empty_since_ns: None,
+    prepared_for: 0,
+    last_end: String::new(),
     problem: String::new(),
 });
 
@@ -97,6 +106,11 @@ pub fn state() -> State {
         why if why.is_empty() => State::Nothing,
         why => State::Failed(why.clone()),
     }
+}
+
+/// How the last preparation ended.
+pub(super) fn last_end() -> String {
+    BASE.lock().last_end.clone()
 }
 
 /// Names the container for the programs in the queue of the agent. The running container takes them, or
@@ -178,12 +192,14 @@ pub fn poll() {
         // A program can need the memory of the copy. Its start comes before the next load.
         base.next_load_ns = now + FIRST_NS;
     }
+    let count = processors::setting().next;
     if is_running() {
         let role = *UEFI_ROLE.lock();
+        let ends = || crate::win_agent_host::is_waited_for() || base.prepared_for != count;
         if role == Role::Programs {
             base.end_when_empty(now);
-        } else if role == Role::Preparation && stored::is_there() && crate::win_agent_host::is_waited_for() {
-            // The program opens from the early copy.
+        } else if role == Role::Preparation && stored::is_there() && ends() {
+            // The program opens from the copy that is there, or the person changed the number of processors again.
             request_stop();
             base.next_look_ns = now + STOP_LOOK_NS;
         }
@@ -223,7 +239,7 @@ pub fn poll() {
     let next = match &base.wanted {
         Some(container) if stored::is_there() => container.clone(),
         Some(container) => preparation(container),
-        None if stored::is_quiet() || now < base.next_try_ns => return,
+        None if stored::is_current(count) || now < base.next_try_ns => return,
         None => match base.last.clone().filter(|_| stored::is_there()).or_else(crate::app_registry::first_windows_container) {
             Some(container) => preparation(&container),
             None => {
@@ -233,6 +249,9 @@ pub fn poll() {
         },
     };
     let role = next.role;
+    if role == Role::Preparation {
+        base.prepared_for = count;
+    }
     drop(base);
     if let Err(why) = spawn_background(next) {
         ended(role, Err(why));
@@ -282,9 +301,12 @@ impl Base {
                 // Without a better copy the early one stays, so a person hears nothing about it.
                 let end = result.err().unwrap_or_else(|| UEFI_STATUS.lock().shutdown_reason.clone());
                 let kind = if stored::is_quiet() { "quiet" } else { "early" };
-                kprintln!("[windows-base] the stored Windows is {kind}, the preparation ended: {end}");
+                let count = stored::processors().unwrap_or_default();
+                kprintln!("[windows-base] the stored Windows is {kind} with {count} processors, the preparation ended: {end}");
                 self.problem.clear();
-                self.next_try_ns = now + if end == "stored" { FIRST_NS } else { AGAIN_NS };
+                let soon = end == "stored" || self.prepared_for != processors::setting().next;
+                self.next_try_ns = now + if soon { FIRST_NS } else { AGAIN_NS };
+                self.last_end = end;
                 return;
             }
             (Role::Programs, Ok(())) => {

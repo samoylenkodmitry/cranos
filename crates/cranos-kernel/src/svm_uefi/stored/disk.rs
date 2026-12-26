@@ -18,6 +18,9 @@ use crate::vm_snapshot_store::save::{self, System};
 use crate::vm_snapshot_store::system::{self, Loaded, Missing};
 
 const PAGES: usize = CHUNK / COW_PAGE_BYTES;
+/// No guest can use the copy on the disk. A new one takes its place first when the store has no room for both.
+static OLD_IS_USELESS: AtomicBool = AtomicBool::new(false);
+
 const FULL: Missing = Missing::NotNow("the memory is full");
 const WRONG: Missing = Missing::Useless("its record does not fit its memory");
 
@@ -89,14 +92,17 @@ pub(in crate::svm_uefi) fn waits_for_key() -> bool {
 
 /// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
-    // The record of the disk knows one processor.
-    let Some(copy) = current().filter(|copy| copy.quiet && copy.processors() == 1) else { return };
+    if OLD_IS_USELESS.load(Ordering::Relaxed) && is_saved() {
+        OLD_IS_USELESS.store(false, Ordering::Relaxed);
+    }
+    let Some(copy) = current().filter(|copy| copy.quiet) else { return };
     if !may_save() || copy.saved.swap(true, Ordering::Relaxed) {
         return;
     }
     let record = StoredWindows {
         processor: processor(),
         manifest: copy.manifest.clone(),
+        others: copy.others.clone(),
         network_card: copy.network_card,
         agent: copy.agent.clone(),
         disks: copy.disks.iter().map(|disk| disk.runs()).collect(),
@@ -109,6 +115,7 @@ pub(in crate::svm_uefi) fn save() {
             label: "Windows",
             about,
             mem_mib,
+            keeps_old: !OLD_IS_USELESS.load(Ordering::Relaxed),
         }),
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
     }
@@ -145,6 +152,8 @@ pub(super) fn state() -> &'static str {
     match () {
         _ if is_saving() => "saving",
         _ if is_saved() => "saved",
+        // CranOS found no place for the new one, or its save comes.
+        _ if crate::vm_snapshot_store::has_slot(WINDOWS) => "older copy",
         _ => "no copy",
     }
 }
@@ -158,8 +167,16 @@ impl Drop for Frames {
     }
 }
 
-/// Loads the copy from the disk when it fits `container`.
+/// Loads the copy from the disk when it fits `container`. Its number of processors can differ from the setting. Programs
+/// use it until CranOS has the other copy, see [`windows_base`].
 pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
+    let result = load_fitting(container).await;
+    let useless = matches!(result, Err(Missing::Unfit | Missing::Useless(_)));
+    OLD_IS_USELESS.store(useless, Ordering::Relaxed);
+    result
+}
+
+async fn load_fitting(container: UefiVmLaunchConfig) -> Result<(), Missing> {
     // A click can come before the store is open. Without this wait the disk seems to have no copy.
     crate::vm_snapshot_store::opened().await;
     if system::disk_mib(WINDOWS).is_none() {
@@ -174,6 +191,7 @@ pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(
     let check = async |about: &[u8], bytes: usize| {
         let record = StoredWindows::decode(about).map_err(|_| Missing::Unfit)?;
         let fits = record.processor == processor()
+            && record.others.len() < MOST_PROCESSORS
             && record.agent.is_some() == container.agent_mode
             && record.network_card == (container.network != GuestNetwork::NoCard)
             && record.manifest.source.validate_for_restore(&wanted, false).is_ok();
@@ -224,7 +242,7 @@ async fn put_together(loaded: Loaded) -> Result<StoredGuest, Missing> {
     let picture = ram.split_off(manifest.ram_chunks.len());
     Ok(StoredGuest {
         manifest,
-        others: Vec::new(),
+        others: record.others,
         ram,
         picture,
         disks,

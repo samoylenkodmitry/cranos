@@ -16,6 +16,28 @@ use crate::registry::{File, Registry, Value};
 pub const CHANGES: &str = "In a container CranOS opens its own agent in place of the Windows desktop, adds the service \
     “CranOS” for the clock and stops automatic updates. The installed Windows stays as it is.";
 
+/// The most processors of a Windows container.
+pub const MOST_PROCESSORS: usize = 2;
+/// The number of processors when nobody chose one.
+pub const DEFAULT_PROCESSORS: usize = 1;
+
+/// Why Windows gets one processor and not the `wanted` ones. `cores`: how many cores of this computer can run a guest.
+/// With fewer cores than processors one processor would often wait for a lock of another one that has no core.
+pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
+    (wanted > cores && wanted > 1).then(|| {
+        let few = match cores {
+            0 => String::from("no core"),
+            1 => String::from("one core"),
+            cores => format!("{cores} cores"),
+        };
+        format!("this computer has {few} for containers, so Windows gets one processor and not {wanted}")
+    })
+}
+
+/// What the person reads about the number of processors, on the same page.
+pub const PROCESSORS: &str = "The number counts for all Windows programs. In the emulator two busy threads of a program did \
+    about twice the work with two processors. Windows at rest also used more of the computer there.";
+
 /// The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";
 const DISK: [u8; 16] = *b"CranOS WinAgent0";

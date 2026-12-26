@@ -29,7 +29,7 @@ pub use manifest::{
     WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, WinVcpuState, decode_manifest,
     encode_manifest, sha256_bytes,
 };
-pub use on_disk::StoredWindows;
+pub use on_disk::{StoredProcessor, StoredWindows};
 pub use store::{
     RestoredWinBase, WIN_DISK_HEADER_BYTES, WIN_NONCE_KIND_COW, WIN_NONCE_KIND_FB,
     WIN_NONCE_KIND_MANIFEST, WIN_NONCE_KIND_RAM, WinDiskHeader, WinSnapshotBlockDevice,

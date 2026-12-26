@@ -190,6 +190,7 @@ fn build_stream_config(include_profiles_and_apps: bool) -> SystemConfig {
             lock: false,
         },
         gpu_mode: GpuModePreference::NativeOnly,
+        windows_processors: Some(2),
         ..Default::default()
     };
     cfg.set_zone(Zone::find("Asia/Kolkata"));

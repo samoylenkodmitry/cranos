@@ -62,6 +62,7 @@ static CONFIG: SpinMutex<SystemConfig> = SpinMutex::new(SystemConfig {
     keyboard_switch: KeyboardSwitch::Standard,
     idle: IdleConfig::new(),
     gpu_mode: GpuModePreference::Auto,
+    windows_processors: None,
     containers: Vec::new(),
     muted: Vec::new(),
     intents: Vec::new(),
@@ -162,6 +163,8 @@ pub enum ConfigChange {
     /// An empty list goes back to the layouts that the system finds on the disks at its next start.
     SetKeyboardLayouts(Vec<Layout>),
     SetIdle(IdleConfig),
+    /// The processors of the Windows of all Windows programs.
+    SetWindowsProcessors(u8),
 }
 
 /// CranOS read the settings file, or the disk has none yet.
@@ -240,6 +243,11 @@ pub fn idle() -> IdleConfig {
 
 pub fn gpu_mode() -> GpuModePreference {
     GpuModePreference::from_u8(GPU_MODE_PREF.load(Ordering::Acquire))
+}
+
+/// The processors that Windows gets on a computer with enough cores.
+pub fn windows_processors() -> usize {
+    CONFIG.lock().windows_processors()
 }
 
 pub fn default_temporary(entry: &Entry) -> bool {
@@ -362,6 +370,7 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::SetNetworkTime(on) => cfg.set_network_time(on),
             ConfigChange::SetKeyboardLayouts(layouts) => cfg.set_keyboard_layouts(layouts),
             ConfigChange::SetIdle(idle) => cfg.set_idle(idle),
+            ConfigChange::SetWindowsProcessors(count) => cfg.set_windows_processors(Some(count))?,
         }
         cfg.vr.validate()?;
         cfg.audio.validate()
@@ -767,6 +776,7 @@ pub fn apply_json_patch(body: &str) -> Result<(), String> {
                 | "network_time"
                 | "keyboard_layouts"
                 | "gpu_mode"
+                | "windows_processors"
         ) {
             return Err(format!("unknown config field: {key}"));
         }
@@ -876,6 +886,14 @@ pub fn apply_json_patch(body: &str) -> Result<(), String> {
                 None => return Err("invalid gpu_mode"),
             };
             cfg.set_gpu_mode(mode);
+        }
+        if let Some(v) = obj.get("windows_processors") {
+            const INVALID: &str = "invalid windows_processors";
+            let count = match v {
+                serde_json::Value::Null => None,
+                count => Some(u8::try_from(count.as_u64().ok_or(INVALID)?).map_err(|_| INVALID)?),
+            };
+            cfg.set_windows_processors(count)?;
         }
         cfg.vr.validate()
     })?;

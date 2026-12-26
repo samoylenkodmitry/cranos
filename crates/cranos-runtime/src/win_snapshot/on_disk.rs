@@ -5,22 +5,87 @@
 
 use alloc::vec::Vec;
 
-use super::{BinReader, MAX_WIN_MANIFEST_BYTES, WinSnapshotManifest, decode_manifest, encode_manifest};
+use super::manifest::{put_lapic, put_vcpu, take_lapic, take_vcpu};
+use super::{
+    BinReader, BinWriter, MAX_WIN_MANIFEST_BYTES, MAX_WIN_XSAVE_BYTES, WIN_VMCB_SAVE_BYTES, WinSnapshotManifest,
+    WinVcpuState, decode_manifest, encode_manifest,
+};
+use crate::guest_apics::Start;
 use crate::guest_tcp::LocalTcpServer;
 use crate::virtual_nvme::CowRun;
+use crate::vlapic::VlapicState;
 
+/// The copy of a Windows with one processor. Each CranOS can read it.
 const VERSION: u32 = 1;
+/// Like [`VERSION`], and the other processors stand at the end. A CranOS that does not know it prepares Windows again.
+const MORE_PROCESSORS: u32 = 2;
+const MAX_OTHERS: usize = 63;
+const MAX_MTRR_BYTES: usize = 4096;
 const MAX_DISKS: usize = 4;
 const MAX_RUNS: usize = 1 << 20;
 const COW_RUN_WIRE_BYTES: usize = 13;
 /// 16 GiB.
 const MAX_PAGES: usize = 1 << 22;
 
+/// One processor after the first one. A processor that waits for its start message has no registers of worth.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredProcessor {
+    pub registers: WinVcpuState,
+    pub lapic: VlapicState,
+    pub mtrrs: Vec<u8>,
+    pub start: Start,
+    pub nmi: bool,
+    /// The page of Hyper-V for this processor.
+    pub assist_page: u64,
+}
+
+impl StoredProcessor {
+    fn put(&self, w: &mut BinWriter) -> Result<(), &'static str> {
+        let registers = &self.registers;
+        if registers.vmcb_save.len() != WIN_VMCB_SAVE_BYTES
+            || registers.xsave.len() > MAX_WIN_XSAVE_BYTES
+            || self.mtrrs.len() > MAX_MTRR_BYTES
+        {
+            return Err("the state of a processor is damaged");
+        }
+        put_vcpu(w, registers);
+        put_lapic(w, &self.lapic);
+        w.put_bytes(&self.mtrrs);
+        let (kind, page) = match self.start {
+            Start::Waits => (0, 0),
+            Start::At(page) => (1, page),
+            Start::Runs => (2, 0),
+        };
+        w.put_raw(&[kind, page]);
+        w.put_bool(self.nmi);
+        w.put_u64(self.assist_page);
+        Ok(())
+    }
+
+    fn take(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
+        Ok(Self {
+            registers: take_vcpu(r)?,
+            lapic: take_lapic(r)?,
+            mtrrs: r.take_bytes(MAX_MTRR_BYTES)?,
+            start: match r.take_array()? {
+                [0, 0] => Start::Waits,
+                [1, page] => Start::At(page),
+                [2, 0] => Start::Runs,
+                _ => return Err("the state of a processor is damaged"),
+            },
+            nmi: r.take_bool()?,
+            assist_page: r.take_u64()?,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StoredWindows {
     /// The hash of what the processor can do. Windows chose its code for it.
     pub processor: [u8; 32],
     pub manifest: WinSnapshotManifest,
+    /// The processors after the first one, which lies in `manifest`.
+    pub others: Vec<StoredProcessor>,
     pub network_card: bool,
     /// The connection of the agent.
     pub agent: Option<LocalTcpServer>,
@@ -48,11 +113,23 @@ impl StoredWindows {
             Vec::new()
         };
         let disks_bytes = validate_disks(&self.disks)?;
-        let exact_len = 4 + 32 + 4 + manifest_bytes.len() + 1 + 4 + agent_bytes.len() + disks_bytes;
+        let mut others = BinWriter::new();
+        if !self.others.is_empty() {
+            if self.others.len() > MAX_OTHERS {
+                return Err("too many processors");
+            }
+            others.put_u32(self.others.len() as u32);
+            self.others.iter().try_for_each(|one| one.put(&mut others))?;
+        }
+        let others = others.into_vec();
+        let exact_len = 4 + 32 + 4 + manifest_bytes.len() + 1 + 4 + agent_bytes.len() + disks_bytes + others.len();
 
         out.clear();
         out.reserve(exact_len);
+        let version = if others.is_empty() { VERSION } else { MORE_PROCESSORS };
+        out.extend_from_slice(&version.to_le_bytes());
         encode_body(out, &self.processor, &manifest_bytes, self.network_card, &agent_bytes, &self.disks);
+        out.extend_from_slice(&others);
         Ok(())
     }
 
@@ -64,7 +141,8 @@ impl StoredWindows {
 
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
         let mut reader = BinReader::new(bytes);
-        if reader.take_u32()? != VERSION {
+        let version = reader.take_u32()?;
+        if !matches!(version, VERSION | MORE_PROCESSORS) {
             return Err("the copy has another format");
         }
         let processor = reader.take_array()?;
@@ -81,8 +159,18 @@ impl StoredWindows {
         for _ in 0..count {
             disks.push(read_runs(&mut reader)?);
         }
+        let mut others = Vec::new();
+        if version == MORE_PROCESSORS {
+            let count = reader.take_u32()? as usize;
+            if !(1..=MAX_OTHERS).contains(&count) {
+                return Err("a wrong number of processors");
+            }
+            for _ in 0..count {
+                others.push(StoredProcessor::take(&mut reader)?);
+            }
+        }
         reader.finish()?;
-        Ok(Self { processor, manifest, network_card, agent, disks })
+        Ok(Self { processor, manifest, others, network_card, agent, disks })
     }
 }
 
@@ -94,7 +182,6 @@ fn encode_body(
     agent_bytes: &[u8],
     disks: &[Vec<CowRun>],
 ) {
-    out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(processor);
     out.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(manifest_bytes);

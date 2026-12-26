@@ -22,11 +22,11 @@ use cranos_runtime::guest_tcp::LocalTcpServer;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::page_copies::PageSet;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
-use cranos_runtime::vlapic::VlapicState;
 use cranos_runtime::win_platform::{AcpiPm, BochsVbe, HyperVState, Ps2Controller, VirtualCmos, VirtualHpet};
 use cranos_runtime::win_snapshot::{
     BinReader, BinWriter, TemplateOrigin, WIN_GUEST_LAYOUT_VERSION, WIN_VMCB_SAVE_BYTES, WinChunkDesc,
-    WinClockAnchor, WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, WinVcpuState, sha256_bytes,
+    StoredProcessor, WinClockAnchor, WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, WinVcpuState,
+    sha256_bytes,
 };
 
 use cranos_runtime::windows_container::partitions;
@@ -66,16 +66,6 @@ impl Drop for StoredGuest {
         mem::release_kept_guest_frames(&self.ram);
         mem::release_kept_guest_frames(&self.picture);
     }
-}
-
-/// One processor after the first one. A processor that waits for its start message has no registers of worth.
-struct StoredProcessor {
-    registers: WinVcpuState,
-    lapic: VlapicState,
-    mtrrs: Vec<u8>,
-    start: Start,
-    nmi: bool,
-    assist_page: u64,
 }
 
 /// The parts of a stopped guest that its loop owns.
@@ -166,6 +156,9 @@ pub(super) fn find(
     // The system in the memory has drivers for its cards. A card cannot appear or go.
     if copy.network_card != (wish.network != GuestNetwork::NoCard) {
         return Err(String::from("only one of them has a network card"));
+    }
+    if wish.processors.is_some_and(|count| count != copy.processors()) {
+        return Err(format!("the stored one has another number of processors: {}", copy.processors()));
     }
     let wanted = source_of(firmware, disk, ram_bytes)?;
     match copy.manifest.source.validate_for_restore(&wanted, false) {
@@ -520,9 +513,18 @@ pub fn is_there() -> bool {
     STORED.lock().is_some()
 }
 
-/// The copy needs no better one.
 pub fn is_quiet() -> bool {
     STORED.lock().as_ref().is_some_and(|copy| copy.quiet)
+}
+
+/// The copy needs no better one. `count`: the processors of the next Windows.
+pub(super) fn is_current(count: usize) -> bool {
+    STORED.lock().as_ref().is_some_and(|copy| copy.quiet && copy.processors() == count)
+}
+
+/// The number of processors of the copy.
+pub(super) fn processors() -> Option<usize> {
+    STORED.lock().as_ref().map(|copy| copy.processors())
 }
 
 pub(super) fn current() -> Option<Arc<StoredGuest>> {
@@ -565,6 +567,7 @@ pub fn status_json(with_hash: bool) -> String {
     let mut out = serde_json::json!({ "ok": true, "present": copy.is_some() });
     if let (Some(copy), Some(out)) = (copy, out.as_object_mut()) {
         out.insert(String::from("about"), serde_json::json!(copy.describe()));
+        out.insert(String::from("processors"), serde_json::json!(copy.processors()));
         out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
         out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
         out.insert(String::from("quiet"), serde_json::json!(copy.quiet));

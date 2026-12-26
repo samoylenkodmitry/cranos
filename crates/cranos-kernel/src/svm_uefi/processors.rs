@@ -11,15 +11,10 @@
 use core::sync::atomic::AtomicU32;
 
 use cranos_runtime::page_change::{Changes, Inside};
+use cranos_runtime::windows_container::{self, MOST_PROCESSORS};
 
 use super::*;
 
-pub(super) const MOST_PROCESSORS: usize = 2;
-
-/// What Windows containers get from now on, see [`read_setting`].
-static WANTED: AtomicU32 = AtomicU32::new(1);
-/// Windows gets more than one processor only when the computer has this many cores beside the desktop core.
-static CORES_FOR_MORE: AtomicU32 = AtomicU32::new(2);
 /// The control blocks of the other processors. Only one UEFI guest runs at a time.
 static MORE_BLOCKS: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
 
@@ -28,24 +23,51 @@ pub(super) static LOCK_WAITS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 pub(super) static LONGEST_LOCK_WAIT_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The desktop core reads the numbers at the start of the computer. The measurement of issue 415 gives the same
-/// CranOS one processor or two of them this way. A test can also ask for two on a computer with too few cores.
-pub fn read_setting() {
-    let text = crate::fat32::read_file("/esp/EFI/cranos/WINDOWS.CFG", 64).unwrap_or_default();
-    for word in core::str::from_utf8(&text).unwrap_or_default().split_whitespace() {
-        match word.split_once('=').map(|(name, number)| (name, number.parse())) {
-            Some(("processors", Ok(number))) => WANTED.store(number, Ordering::Relaxed),
-            Some(("cores", Ok(number))) => CORES_FOR_MORE.store(number, Ordering::Relaxed),
-            _ => {}
-        }
-    }
+/// The processors of the one stored Windows for all programs.
+pub struct Setting {
+    /// The choice of the person.
+    pub wanted: usize,
+    /// What the next Windows gets.
+    pub next: usize,
+    pub stored: Option<usize>,
+    /// Why the next Windows gets fewer than the wanted ones.
+    pub too_few: Option<String>,
 }
 
-/// The number of processors for a guest that starts its firmware.
-pub(super) fn count_for_firmware() -> usize {
-    let wanted = (WANTED.load(Ordering::Relaxed) as usize).clamp(1, MOST_PROCESSORS);
-    let cores = CORES_FOR_MORE.load(Ordering::Relaxed) as usize;
-    if svm_smp::shared_pool_capacity_aps() >= cores { wanted } else { 1 }
+pub fn setting() -> Setting {
+    let wanted = crate::system_config::windows_processors();
+    let too_few = windows_container::too_few_cores(wanted, crate::smp::guest_aps());
+    Setting { wanted, next: if too_few.is_some() { 1 } else { wanted }, stored: stored::processors(), too_few }
+}
+
+/// The number of processors for a guest that starts its firmware. A test asks for a number of its own, also on a
+/// computer with too few cores.
+pub(super) fn count_for_firmware(own: Option<usize>) -> usize {
+    if let Some(count) = own {
+        return count.clamp(1, MOST_PROCESSORS);
+    }
+    let Setting { next, too_few, .. } = setting();
+    if let Some(why) = too_few {
+        kprintln!("[uefi] {why}");
+    }
+    next
+}
+
+/// `running`: the number of the guest that runs now.
+pub(super) fn status_json(running: Option<usize>) -> serde_json::Value {
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed) / (cpu::tsc_hz() / 1_000_000).max(1);
+    let Setting { wanted, next, stored, too_few } = setting();
+    serde_json::json!({
+        "count": running,
+        "stored": stored,
+        "setting": wanted,
+        "next": next,
+        "too_few_cores": too_few.unwrap_or_default(),
+        "preparation": windows_base::last_end(),
+        "lock_waits": LOCK_WAITS.load(Ordering::Relaxed),
+        "lock_wait_us": us(&LOCK_WAIT_TICKS),
+        "longest_lock_wait_us": us(&LONGEST_LOCK_WAIT_TICKS),
+    })
 }
 
 /// The part of a guest that belongs to one processor. Its core uses it, or the holder of the lock while the

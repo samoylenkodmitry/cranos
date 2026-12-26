@@ -257,13 +257,13 @@ fn a_started_system_takes_no_place_of_a_person() {
     let kept = [("closed", false), (LINUX, false), ("fresh", true), ("later", true)];
     let mut index = index_of(&kept);
     // The prepared programs make place, and nothing else does.
-    let (at, removed) = index.clone().make_room_for_system(5 * UNIT, 2 * UNIT, SYSTEM).unwrap();
+    let (at, removed) = index.clone().make_room_for_system(5 * UNIT, 2 * UNIT, SYSTEM, false).unwrap();
     assert_eq!((at, removed), (3 * UNIT, vec!["fresh".to_string(), "later".to_string()]));
     let before = index.clone();
-    assert_eq!(index.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM), None);
+    assert_eq!(index.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM, false), None);
     assert_eq!(index, before);
 
-    let (at, removed) = index.make_room_for_system(8 * UNIT, 2 * UNIT, SYSTEM).unwrap();
+    let (at, removed) = index.make_room_for_system(8 * UNIT, 2 * UNIT, SYSTEM, false).unwrap();
     assert_eq!((at, removed), (5 * UNIT, vec![]));
     index.add(SnapshotStoreSlot { byte_len: 2 * UNIT, offset: at, ..slot(SYSTEM, 0, 2) });
     // A prepared program never takes the place of the system.
@@ -304,6 +304,32 @@ fn a_copy_in_free_space_moves_no_other_copy() {
     assert_eq!(index.free_place(9 * UNIT, UNIT, LINUX, true), None);
 }
 
+/// The copies of Windows with one processor and with two have the same name.
+#[test]
+fn an_older_system_of_use_stays_until_the_new_one_is_complete() {
+    let kept = [("closed", false), (SYSTEM, false), ("fresh", true), ("later", true)];
+    let index = index_of(&kept);
+    // The place of the older copy would be enough. It stays, and the prepared programs make place.
+    let mut next = index.clone();
+    let (at, removed) = next.make_room_for_system(5 * UNIT, 2 * UNIT, SYSTEM, true).unwrap();
+    assert_eq!((at, removed), (3 * UNIT, vec!["fresh".to_string(), "later".to_string()]));
+    assert_eq!(keys(&next), ["closed", SYSTEM]);
+    // A power cut now leaves the older copy. The complete one takes its name.
+    let stored = decode_store_index(&encode_store_index(&next).unwrap()).unwrap();
+    assert_eq!(stored.slots.iter().find(|slot| slot.app_key == SYSTEM).map(|slot| slot.offset), Some(2 * UNIT));
+    next.add(SnapshotStoreSlot { byte_len: 2 * UNIT, offset: at, ..slot(SYSTEM, 0, 2) });
+    assert_eq!(keys(&next), ["closed", SYSTEM]);
+    assert_eq!(next.slots[1].offset, 3 * UNIT);
+    // Without a place for both the older copy stays, and the index does not change.
+    let mut next = index.clone();
+    assert_eq!(next.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM, true), None);
+    assert_eq!(next, index);
+    // Nobody can use the older copy, for example after a change of the disk of Windows. Then it leaves first.
+    let (at, removed) = next.make_room_for_system(5 * UNIT, 3 * UNIT, SYSTEM, false).unwrap();
+    assert_eq!((at, removed), (2 * UNIT, vec!["fresh".to_string(), "later".to_string()]));
+    assert_eq!(keys(&next), ["closed"]);
+}
+
 #[test]
 fn a_refused_system_leaves_the_disk() {
     let refused = cranos_runtime::kept_memory::Rules::unknown().without_system(SYSTEM);
@@ -311,7 +337,7 @@ fn a_refused_system_leaves_the_disk() {
     // This disk never had the system, so the wipe has no reason.
     assert!(!index.needs_wipe(&refused));
 
-    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM).unwrap();
+    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM, false).unwrap();
     // A save that ends early leaves blocks without an entry.
     assert!(index.needs_wipe(&refused) && !index.needs_wipe(&cranos_runtime::kept_memory::Rules::unknown()));
     index.add(slot(SYSTEM, at / UNIT, 1));
@@ -330,7 +356,7 @@ fn a_refused_system_leaves_the_disk() {
 fn the_wipe_for_a_program_remembers_the_system() {
     let off = cranos_runtime::kept_memory::Rules::new(vec![("closed".into(), false)]);
     let mut index = index_of(&[("closed", false)]);
-    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM).unwrap();
+    let (at, _) = index.make_room_for_system(8 * UNIT, UNIT, SYSTEM, false).unwrap();
     index.add(slot(SYSTEM, at / UNIT, 1));
     assert_eq!(index.begin_wipe(&off).unwrap(), ["closed"]);
     index.wiping = false;

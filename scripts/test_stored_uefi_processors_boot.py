@@ -14,8 +14,8 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
    stops and stores the guest during such a read.
 6. Each processor rests for more than 100 ms without a timer until the other one wakes it. The interrupt comes at
    once, also in a container.
-7. With `--setting` the number comes from the setting of the person. With fewer than five `--cpus` the computer has too few
-   cores for two processors. The guest then gets one, and CranOS says so.
+7. With `--setting` the number comes from the setting of the person. With fewer than five `--cpus` the computer has
+   too few cores for two processors. The guest then gets one, and CranOS says so.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.

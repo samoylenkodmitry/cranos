@@ -4126,6 +4126,9 @@ impl NetStack {
         } else if method == "POST" && path_base == "/vm/vtx_zygote_probe" {
             let (status, body) = crate::vtx::run_vtx_zygote_probe();
             self.send_api_http_response(conn_idx, status, "application/json", &body);
+        } else if method == "POST" && path_base == "/vm/vtx_net_fb_probe" {
+            let (status, body) = crate::vtx::run_vtx_net_fb_probe();
+            self.send_api_http_response(conn_idx, status, "application/json", &body);
         } else if method == "POST" && path_base == "/vm/vtx_boot_linux" {
             let img_path = query_param(path, "path")
                 .unwrap_or_else(|| String::from(crate::build_service::DEFAULT_LINUX_KERNEL));

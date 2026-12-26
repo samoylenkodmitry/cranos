@@ -783,7 +783,7 @@ def main() -> None:
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
     args.add_argument("--two", action="store_true", help="choose two processors for a stored Windows with one. With --power-off CranOS "
-                      "prepares the new copy. With --programs it cannot do it, because of --cpus 4 or --memory 9216")
+                      "prepares the new copy. With --programs it cannot do it, because of --cpus 4 or --memory 9984")
     args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--hours-later", type=float, default=0, help="with --power-off: the time between the power-off and the next start")

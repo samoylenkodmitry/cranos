@@ -2657,6 +2657,176 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_f16_f32_group4(
+        w: *const u16,
+        qs: &[*const f32; 4],
+        g_cnt: usize,
+        len: usize,
+        out: &mut [f32; 4],
+    ) {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let f0 = _mm256_cvtph_ps(_mm_loadu_si128(w.add(i) as *const __m128i));
+            let f1 = _mm256_cvtph_ps(_mm_loadu_si128(w.add(i + 8) as *const __m128i));
+            acc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[0].add(i)), acc0);
+            acc0 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(qs[0].add(i + 8)), acc0);
+            if g_cnt >= 2 {
+                acc1 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[1].add(i)), acc1);
+                acc1 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(qs[1].add(i + 8)), acc1);
+            }
+            if g_cnt >= 3 {
+                acc2 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[2].add(i)), acc2);
+                acc2 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(qs[2].add(i + 8)), acc2);
+            }
+            if g_cnt >= 4 {
+                acc3 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[3].add(i)), acc3);
+                acc3 = _mm256_fmadd_ps(f1, _mm256_loadu_ps(qs[3].add(i + 8)), acc3);
+            }
+            i += 16;
+        }
+        while i + 8 <= len {
+            let f0 = _mm256_cvtph_ps(_mm_loadu_si128(w.add(i) as *const __m128i));
+            acc0 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[0].add(i)), acc0);
+            if g_cnt >= 2 {
+                acc1 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[1].add(i)), acc1);
+            }
+            if g_cnt >= 3 {
+                acc2 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[2].add(i)), acc2);
+            }
+            if g_cnt >= 4 {
+                acc3 = _mm256_fmadd_ps(f0, _mm256_loadu_ps(qs[3].add(i)), acc3);
+            }
+            i += 8;
+        }
+        out[0] = hsum_ps(acc0);
+        if g_cnt >= 2 {
+            out[1] = hsum_ps(acc1);
+        }
+        if g_cnt >= 3 {
+            out[2] = hsum_ps(acc2);
+        }
+        if g_cnt >= 4 {
+            out[3] = hsum_ps(acc3);
+        }
+        while i < len {
+            let fv = f16_bits_to_f32(*w.add(i));
+            out[0] += fv * *qs[0].add(i);
+            if g_cnt >= 2 {
+                out[1] += fv * *qs[1].add(i);
+            }
+            if g_cnt >= 3 {
+                out[2] += fv * *qs[2].add(i);
+            }
+            if g_cnt >= 4 {
+                out[3] += fv * *qs[3].add(i);
+            }
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn axpy_f16_f32_group4(
+        dsts: &[*mut f32; 4],
+        g_cnt: usize,
+        src_f16: *const u16,
+        scales: &[f32; 4],
+        len: usize,
+    ) {
+        let vs0 = _mm256_set1_ps(scales[0]);
+        let vs1 = _mm256_set1_ps(scales[1]);
+        let vs2 = _mm256_set1_ps(scales[2]);
+        let vs3 = _mm256_set1_ps(scales[3]);
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let f0 = _mm256_cvtph_ps(_mm_loadu_si128(src_f16.add(i) as *const __m128i));
+            let f1 = _mm256_cvtph_ps(_mm_loadu_si128(src_f16.add(i + 8) as *const __m128i));
+            _mm256_storeu_ps(
+                dsts[0].add(i),
+                _mm256_fmadd_ps(f0, vs0, _mm256_loadu_ps(dsts[0].add(i))),
+            );
+            _mm256_storeu_ps(
+                dsts[0].add(i + 8),
+                _mm256_fmadd_ps(f1, vs0, _mm256_loadu_ps(dsts[0].add(i + 8))),
+            );
+            if g_cnt >= 2 {
+                _mm256_storeu_ps(
+                    dsts[1].add(i),
+                    _mm256_fmadd_ps(f0, vs1, _mm256_loadu_ps(dsts[1].add(i))),
+                );
+                _mm256_storeu_ps(
+                    dsts[1].add(i + 8),
+                    _mm256_fmadd_ps(f1, vs1, _mm256_loadu_ps(dsts[1].add(i + 8))),
+                );
+            }
+            if g_cnt >= 3 {
+                _mm256_storeu_ps(
+                    dsts[2].add(i),
+                    _mm256_fmadd_ps(f0, vs2, _mm256_loadu_ps(dsts[2].add(i))),
+                );
+                _mm256_storeu_ps(
+                    dsts[2].add(i + 8),
+                    _mm256_fmadd_ps(f1, vs2, _mm256_loadu_ps(dsts[2].add(i + 8))),
+                );
+            }
+            if g_cnt >= 4 {
+                _mm256_storeu_ps(
+                    dsts[3].add(i),
+                    _mm256_fmadd_ps(f0, vs3, _mm256_loadu_ps(dsts[3].add(i))),
+                );
+                _mm256_storeu_ps(
+                    dsts[3].add(i + 8),
+                    _mm256_fmadd_ps(f1, vs3, _mm256_loadu_ps(dsts[3].add(i + 8))),
+                );
+            }
+            i += 16;
+        }
+        while i + 8 <= len {
+            let f0 = _mm256_cvtph_ps(_mm_loadu_si128(src_f16.add(i) as *const __m128i));
+            _mm256_storeu_ps(
+                dsts[0].add(i),
+                _mm256_fmadd_ps(f0, vs0, _mm256_loadu_ps(dsts[0].add(i))),
+            );
+            if g_cnt >= 2 {
+                _mm256_storeu_ps(
+                    dsts[1].add(i),
+                    _mm256_fmadd_ps(f0, vs1, _mm256_loadu_ps(dsts[1].add(i))),
+                );
+            }
+            if g_cnt >= 3 {
+                _mm256_storeu_ps(
+                    dsts[2].add(i),
+                    _mm256_fmadd_ps(f0, vs2, _mm256_loadu_ps(dsts[2].add(i))),
+                );
+            }
+            if g_cnt >= 4 {
+                _mm256_storeu_ps(
+                    dsts[3].add(i),
+                    _mm256_fmadd_ps(f0, vs3, _mm256_loadu_ps(dsts[3].add(i))),
+                );
+            }
+            i += 8;
+        }
+        while i < len {
+            let fv = f16_bits_to_f32(*src_f16.add(i));
+            *dsts[0].add(i) += fv * scales[0];
+            if g_cnt >= 2 {
+                *dsts[1].add(i) += fv * scales[1];
+            }
+            if g_cnt >= 3 {
+                *dsts[2].add(i) += fv * scales[2];
+            }
+            if g_cnt >= 4 {
+                *dsts[3].add(i) += fv * scales[3];
+            }
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn convert_f32_to_f16_slice(src: *const f32, dst: *mut u16, len: usize) {
         let mut i = 0usize;
         while i + 8 <= len {
@@ -3200,6 +3370,176 @@ pub fn axpy_f16_vec(dst: &mut [f32], src_f16: &[u16], scale: f32, caps: SimdCaps
     let _ = caps;
     for i in 0..dst.len() {
         dst[i] += f16_to_f32(src_f16[i]) * scale;
+    }
+}
+
+/// Computes up to 4 dot products `out[g] = dot(a_f16, qs[g])` while loading and converting
+/// `a_f16` once, cutting GQA KV-cache memory bandwidth and F16 decode work by up to 4x.
+pub fn dot_f16_vec_group4(a_f16: &[u16], qs: &[&[f32]], out: &mut [f32; 4], caps: SimdCaps) {
+    let g_cnt = qs.len().min(4);
+    if g_cnt == 0 {
+        return;
+    }
+    let mut len = a_f16.len();
+    for q in &qs[..g_cnt] {
+        len = len.min(q.len());
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma && caps.f16c {
+        let mut ptrs = [qs[0].as_ptr(); 4];
+        for g in 1..g_cnt {
+            ptrs[g] = qs[g].as_ptr();
+        }
+        unsafe { simd_x86::dot_f16_f32_group4(a_f16.as_ptr(), &ptrs, g_cnt, len, out) };
+        return;
+    }
+    let _ = caps;
+    let mut s = [0.0f32; 4];
+    let mut i = 0usize;
+    let mut kf = [0.0f32; 16];
+    if g_cnt == 4 {
+        let (q0, q1, q2, q3) = (qs[0], qs[1], qs[2], qs[3]);
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        while i + 16 <= len {
+            for j in 0..16 {
+                kf[j] = f16_to_f32(a_f16[i + j]);
+            }
+            let (p0, p1, p2, p3) = (
+                &q0[i..i + 16],
+                &q1[i..i + 16],
+                &q2[i..i + 16],
+                &q3[i..i + 16],
+            );
+            for j in 0..16 {
+                let kv = kf[j];
+                s0 += kv * p0[j];
+                s1 += kv * p1[j];
+                s2 += kv * p2[j];
+                s3 += kv * p3[j];
+            }
+            i += 16;
+        }
+        while i < len {
+            let fv = f16_to_f32(a_f16[i]);
+            s0 += fv * q0[i];
+            s1 += fv * q1[i];
+            s2 += fv * q2[i];
+            s3 += fv * q3[i];
+            i += 1;
+        }
+        out[0] = s0;
+        out[1] = s1;
+        out[2] = s2;
+        out[3] = s3;
+        return;
+    }
+    while i + 16 <= len {
+        for j in 0..16 {
+            kf[j] = f16_to_f32(a_f16[i + j]);
+        }
+        for g in 0..g_cnt {
+            let qg = &qs[g][i..i + 16];
+            let mut acc = 0.0f32;
+            for j in 0..16 {
+                acc += kf[j] * qg[j];
+            }
+            s[g] += acc;
+        }
+        i += 16;
+    }
+    while i < len {
+        let fv = f16_to_f32(a_f16[i]);
+        for g in 0..g_cnt {
+            s[g] += fv * qs[g][i];
+        }
+        i += 1;
+    }
+    out[..g_cnt].copy_from_slice(&s[..g_cnt]);
+}
+
+/// Accumulates `dsts[g][i] += scales[g] * f16_to_f32(src_f16[i])` for up to 4 GQA heads while
+/// loading and converting `src_f16` once.
+pub fn axpy_f16_vec_group4(
+    dsts: &mut [&mut [f32]],
+    src_f16: &[u16],
+    scales: &[f32; 4],
+    caps: SimdCaps,
+) {
+    let g_cnt = dsts.len().min(4);
+    if g_cnt == 0 {
+        return;
+    }
+    let mut len = src_f16.len();
+    for d in &dsts[..g_cnt] {
+        len = len.min(d.len());
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma && caps.f16c {
+        let mut ptrs = [dsts[0].as_mut_ptr(); 4];
+        for g in 1..g_cnt {
+            ptrs[g] = dsts[g].as_mut_ptr();
+        }
+        unsafe { simd_x86::axpy_f16_f32_group4(&ptrs, g_cnt, src_f16.as_ptr(), scales, len) };
+        return;
+    }
+    let _ = caps;
+    let mut i = 0usize;
+    let mut vf = [0.0f32; 16];
+    if g_cnt == 4 {
+        let (sc0, sc1, sc2, sc3) = (scales[0], scales[1], scales[2], scales[3]);
+        let (first, rest) = dsts.split_at_mut(1);
+        let (second, rest) = rest.split_at_mut(1);
+        let (third, fourth) = rest.split_at_mut(1);
+        let (d0, d1, d2, d3) = (
+            &mut first[0][..len],
+            &mut second[0][..len],
+            &mut third[0][..len],
+            &mut fourth[0][..len],
+        );
+        while i + 16 <= len {
+            for j in 0..16 {
+                vf[j] = f16_to_f32(src_f16[i + j]);
+            }
+            for j in 0..16 {
+                let v = vf[j];
+                d0[i + j] += v * sc0;
+                d1[i + j] += v * sc1;
+                d2[i + j] += v * sc2;
+                d3[i + j] += v * sc3;
+            }
+            i += 16;
+        }
+        while i < len {
+            let fv = f16_to_f32(src_f16[i]);
+            d0[i] += fv * sc0;
+            d1[i] += fv * sc1;
+            d2[i] += fv * sc2;
+            d3[i] += fv * sc3;
+            i += 1;
+        }
+        return;
+    }
+    while i + 16 <= len {
+        for j in 0..16 {
+            vf[j] = f16_to_f32(src_f16[i + j]);
+        }
+        for g in 0..g_cnt {
+            let sc = scales[g];
+            if sc != 0.0 {
+                let dg = &mut dsts[g][i..i + 16];
+                for j in 0..16 {
+                    dg[j] += vf[j] * sc;
+                }
+            }
+        }
+        i += 16;
+    }
+    while i < len {
+        let fv = f16_to_f32(src_f16[i]);
+        for g in 0..g_cnt {
+            dsts[g][i] += fv * scales[g];
+        }
+        i += 1;
     }
 }
 

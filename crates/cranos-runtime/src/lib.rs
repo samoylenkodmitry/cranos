@@ -88,6 +88,7 @@ pub mod host_nvenc;
 pub mod kept_close;
 pub mod nvenc_bridge;
 pub mod openai_sse;
+pub mod tool_json_hotpath;
 pub mod uefi_mmio;
 pub mod ui_frame_hotpath;
 pub mod venus_bridge;

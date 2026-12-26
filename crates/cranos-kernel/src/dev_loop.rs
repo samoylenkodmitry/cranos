@@ -19,6 +19,11 @@ use cranos_runtime::dev_loop::{
     DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to,
     hex_decode_32, hex_encode_32, restore_ledger_from,
 };
+use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
+use cranos_runtime::tool_json_hotpath::{
+    push_hex_u8, push_hex_u16, write_autonomy_policy_json_into, write_dev_receipt_json_into,
+    write_hex32_lower_into, write_opt_hex32_json_into,
+};
 use cranos_runtime::worker::Workspace;
 
 use crate::boot_slots;
@@ -538,46 +543,15 @@ pub fn poll() -> bool {
 }
 
 fn format_policy_json(p: AutonomyPolicy) -> String {
-    format!(
-        "{{\"allow_llm_build_and_test\":{},\"allow_llm_driver_trial\":{},\"allow_llm_driver_install\":{},\"allow_llm_pci_driver_install\":{},\"allow_llm_kernel_trial\":{},\"allow_llm_kernel_promote\":{},\"allow_llm_rollback\":{},\"revision\":{}}}",
-        p.allow_llm_build_and_test,
-        p.allow_llm_driver_trial,
-        p.allow_llm_driver_install,
-        p.allow_llm_pci_driver_install,
-        p.allow_llm_kernel_trial,
-        p.allow_llm_kernel_promote,
-        p.allow_llm_rollback,
-        p.revision
-    )
+    let mut out = String::with_capacity(240);
+    write_autonomy_policy_json_into(&mut out, p);
+    out
 }
 
 fn format_opt_hash(h: Option<[u8; 32]>) -> String {
-    match h {
-        Some(dig) => format!("\"{}\"", hex_encode_32(&dig)),
-        None => String::from("null"),
-    }
-}
-
-fn format_receipt_json(r: &DevReceipt) -> String {
-    let parent = r
-        .parent_receipt_id
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    format!(
-        "{{\"id\":{},\"timestamp_ns\":{},\"op\":\"{}\",\"caller\":\"{}\",\"ok\":{},\"policy_denied\":{},\"subject\":\"{}\",\"input_sha256\":{},\"artifact_sha256\":{},\"parent_receipt_id\":{},\"detail\":\"{}\",\"prev_hash\":\"{}\",\"entry_hash\":\"{}\"}}",
-        r.id,
-        r.timestamp_ns,
-        r.op.as_str(),
-        r.caller.as_str(),
-        r.ok,
-        r.policy_denied,
-        json_escape(&r.subject),
-        format_opt_hash(r.input_sha256),
-        format_opt_hash(r.artifact_sha256),
-        parent,
-        json_escape(&r.detail),
-        hex_encode_32(&r.prev_hash),
-        hex_encode_32(&r.entry_hash)
-    )
+    let mut out = String::with_capacity(if h.is_some() { 66 } else { 4 });
+    write_opt_hex32_json_into(&mut out, h.as_ref());
+    out
 }
 
 /// Formats status, chain validity, policy, and active job state as JSON (`GET /dev/status`).
@@ -587,31 +561,46 @@ pub fn status_json() -> String {
     let test_busy = test_slot().busy();
     let st = DEV_STATE.lock();
     let chain_valid = st.ledger.verify_chain().is_ok();
-    let head_hex = hex_encode_32(&st.ledger.chain_head_hash());
-    let bank_json = st
-        .active_bank
-        .map_or_else(|| String::from("null"), |b| format!("{b}"));
-    let store_available = st.store_unavailable.is_none();
-    let store_err_json = st
-        .store_unavailable
-        .as_deref()
-        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
-    format!(
-        "{{\"ok\":true,\"store_available\":{},\"store_error\":{},\"chain_valid\":{},\"chain_head_hash\":\"{}\",\"chain_anchor_id\":{},\"generation\":{},\"active_bank\":{},\"receipts_count\":{},\"snapshots_count\":{},\"build_busy\":{},\"test_busy\":{},\"allocated_bytes\":{},\"policy\":{}}}\n",
-        store_available,
-        store_err_json,
-        chain_valid,
-        head_hex,
-        st.ledger.chain_anchor_id(),
-        st.ledger.generation(),
-        bank_json,
-        st.ledger.receipts().len(),
-        st.snapshots.len(),
-        build_busy,
-        test_busy,
-        process::allocated(),
-        format_policy_json(st.ledger.policy())
-    )
+    let head = st.ledger.chain_head_hash();
+    let mut out = String::with_capacity(640);
+    out.push_str("{\"ok\":true,\"store_available\":");
+    out.push_str(if st.store_unavailable.is_none() { "true" } else { "false" });
+    out.push_str(",\"store_error\":");
+    match st.store_unavailable.as_deref() {
+        Some(err) => {
+            out.push('"');
+            push_json_escape_loose(&mut out, err);
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"chain_valid\":");
+    out.push_str(if chain_valid { "true" } else { "false" });
+    out.push_str(",\"chain_head_hash\":\"");
+    write_hex32_lower_into(&mut out, &head);
+    out.push_str("\",\"chain_anchor_id\":");
+    push_u64_dec(&mut out, st.ledger.chain_anchor_id());
+    out.push_str(",\"generation\":");
+    push_u64_dec(&mut out, st.ledger.generation());
+    out.push_str(",\"active_bank\":");
+    match st.active_bank {
+        Some(b) => push_u64_dec(&mut out, b as u64),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"receipts_count\":");
+    push_u64_dec(&mut out, st.ledger.receipts().len() as u64);
+    out.push_str(",\"snapshots_count\":");
+    push_u64_dec(&mut out, st.snapshots.len() as u64);
+    out.push_str(",\"build_busy\":");
+    out.push_str(if build_busy { "true" } else { "false" });
+    out.push_str(",\"test_busy\":");
+    out.push_str(if test_busy { "true" } else { "false" });
+    out.push_str(",\"allocated_bytes\":");
+    push_u64_dec(&mut out, process::allocated() as u64);
+    out.push_str(",\"policy\":");
+    write_autonomy_policy_json_into(&mut out, st.ledger.policy());
+    out.push_str("}\n");
+    out
 }
 
 /// Formats the full hash-chained receipt ledger (`GET /dev/receipts`).
@@ -619,23 +608,29 @@ pub fn receipts_json() -> String {
     let _ = flush_pending_driver_trial(true);
     let st = DEV_STATE.lock();
     let chain_valid = st.ledger.verify_chain().is_ok();
-    let head_hex = hex_encode_32(&st.ledger.chain_head_hash());
-    let anchor_hex = hex_encode_32(&st.ledger.chain_anchor_hash());
-    let items: Vec<String> = st
-        .ledger
-        .receipts()
-        .iter()
-        .map(format_receipt_json)
-        .collect();
-    format!(
-        "{{\"ok\":true,\"chain_valid\":{},\"chain_anchor_id\":{},\"chain_anchor_hash\":\"{}\",\"chain_head_hash\":\"{}\",\"generation\":{},\"receipts\":[{}]}}\n",
-        chain_valid,
-        st.ledger.chain_anchor_id(),
-        anchor_hex,
-        head_hex,
-        st.ledger.generation(),
-        items.join(",")
-    )
+    let head = st.ledger.chain_head_hash();
+    let anchor = st.ledger.chain_anchor_hash();
+    let receipts = st.ledger.receipts();
+    let mut out = String::with_capacity(256 + receipts.len() * 512);
+    out.push_str("{\"ok\":true,\"chain_valid\":");
+    out.push_str(if chain_valid { "true" } else { "false" });
+    out.push_str(",\"chain_anchor_id\":");
+    push_u64_dec(&mut out, st.ledger.chain_anchor_id());
+    out.push_str(",\"chain_anchor_hash\":\"");
+    write_hex32_lower_into(&mut out, &anchor);
+    out.push_str("\",\"chain_head_hash\":\"");
+    write_hex32_lower_into(&mut out, &head);
+    out.push_str("\",\"generation\":");
+    push_u64_dec(&mut out, st.ledger.generation());
+    out.push_str(",\"receipts\":[");
+    for (i, r) in receipts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_dev_receipt_json_into(&mut out, r);
+    }
+    out.push_str("]}\n");
+    out
 }
 
 /// Updates the user-authorized autonomy policy (`POST /dev/policy`, strictly `DevCaller::User`).
@@ -1155,49 +1150,17 @@ pub fn exec_op_json(caller: DevCaller, body: &str) -> Result<String, (u16, Strin
 }
 
 fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
-    let pci_devs: Vec<String> = pci::devices()
-        .iter()
-        .map(|d| {
-            format!(
-                "{{\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"class\":\"{:02x}:{:02x}:{:02x}\",\"name\":\"{}\"}}",
-                d.bus,
-                d.dev,
-                d.func,
-                d.vendor,
-                d.device,
-                d.class,
-                d.subclass,
-                d.prog_if,
-                json_escape(d.class_name())
-            )
-        })
-        .collect();
-    let usb_devs: Vec<String> = xhci::list_devices()
-        .iter()
-        .map(|u| {
-            format!(
-                "{{\"id\":\"{:04x}:{:04x}\",\"port\":{},\"speed\":{},\"class\":\"{:02x}:{:02x}:{:02x}\"}}",
-                u.vendor, u.product, u.port, u.speed, u.dev_class, u.dev_subclass, u.dev_proto
-            )
-        })
-        .collect();
-    let generic_usb: Vec<String> = xhci::generic_usb_devices()
-        .iter()
-        .map(|g| {
-            format!(
-                "{{\"instance_id\":{},\"id\":\"{:04x}:{:04x}\",\"iface\":{},\"class\":\"{:02x}:{:02x}:{:02x}\"}}",
-                g.instance_id, g.vendor_id, g.product_id, g.interface, g.class, g.subclass, g.protocol
-            )
-        })
-        .collect();
+    let pci_list = pci::devices();
+    let usb_list = xhci::list_devices();
+    let generic_list = xhci::generic_usb_devices();
     let iommu_hw = driver_host::iommu_hw_present();
     let iommu_iso = driver_host::iommu_pci_isolatable();
     let active_slot = boot_slots::active_slot_label();
     let detail = format!(
         "pci={} usb={} generic_usb={} iommu_iso={} slot={}",
-        pci_devs.len(),
-        usb_devs.len(),
-        generic_usb.len(),
+        pci_list.len(),
+        usb_list.len(),
+        generic_list.len(),
         iommu_iso,
         active_slot
     );
@@ -1213,16 +1176,86 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
         parent_receipt_id: None,
         detail: &detail,
     })?;
-    Ok(format!(
-        "{{\"ok\":true,\"op\":\"hardware.inspect\",\"receipt_id\":{},\"receipt_persisted\":true,\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"active_boot_slot\":\"{}\",\"pci\":[{}],\"usb\":[{}],\"mediated_usb\":[{}]}}\n",
-        receipt.id,
-        iommu_hw,
-        iommu_iso,
-        active_slot,
-        pci_devs.join(","),
-        usb_devs.join(","),
-        generic_usb.join(",")
-    ))
+    let mut out = String::with_capacity(
+        256 + pci_list.len() * 112 + usb_list.len() * 88 + generic_list.len() * 96,
+    );
+    out.push_str("{\"ok\":true,\"op\":\"hardware.inspect\",\"receipt_id\":");
+    push_u64_dec(&mut out, receipt.id);
+    out.push_str(",\"receipt_persisted\":true,\"iommu_hw_present\":");
+    out.push_str(if iommu_hw { "true" } else { "false" });
+    out.push_str(",\"iommu_pci_isolatable\":");
+    out.push_str(if iommu_iso { "true" } else { "false" });
+    out.push_str(",\"active_boot_slot\":\"");
+    out.push_str(active_slot);
+    out.push_str("\",\"pci\":[");
+    for (i, d) in pci_list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"bdf\":\"");
+        push_hex_u8(&mut out, d.bus);
+        out.push(':');
+        push_hex_u8(&mut out, d.dev);
+        out.push('.');
+        push_u64_dec(&mut out, u64::from(d.func));
+        out.push_str("\",\"id\":\"");
+        push_hex_u16(&mut out, d.vendor);
+        out.push(':');
+        push_hex_u16(&mut out, d.device);
+        out.push_str("\",\"class\":\"");
+        push_hex_u8(&mut out, d.class);
+        out.push(':');
+        push_hex_u8(&mut out, d.subclass);
+        out.push(':');
+        push_hex_u8(&mut out, d.prog_if);
+        out.push_str("\",\"name\":\"");
+        push_json_escape_loose(&mut out, d.class_name());
+        out.push_str("\"}");
+    }
+    out.push_str("],\"usb\":[");
+    for (i, u) in usb_list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":\"");
+        push_hex_u16(&mut out, u.vendor);
+        out.push(':');
+        push_hex_u16(&mut out, u.product);
+        out.push_str("\",\"port\":");
+        push_u64_dec(&mut out, u64::from(u.port));
+        out.push_str(",\"speed\":");
+        push_u64_dec(&mut out, u64::from(u.speed));
+        out.push_str(",\"class\":\"");
+        push_hex_u8(&mut out, u.dev_class);
+        out.push(':');
+        push_hex_u8(&mut out, u.dev_subclass);
+        out.push(':');
+        push_hex_u8(&mut out, u.dev_proto);
+        out.push_str("\"}");
+    }
+    out.push_str("],\"mediated_usb\":[");
+    for (i, g) in generic_list.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"instance_id\":");
+        push_u64_dec(&mut out, g.instance_id);
+        out.push_str(",\"id\":\"");
+        push_hex_u16(&mut out, g.vendor_id);
+        out.push(':');
+        push_hex_u16(&mut out, g.product_id);
+        out.push_str("\",\"iface\":");
+        push_u64_dec(&mut out, u64::from(g.interface));
+        out.push_str(",\"class\":\"");
+        push_hex_u8(&mut out, g.class);
+        out.push(':');
+        push_hex_u8(&mut out, g.subclass);
+        out.push(':');
+        push_hex_u8(&mut out, g.protocol);
+        out.push_str("\"}");
+    }
+    out.push_str("]}\n");
+    Ok(out)
 }
 
 fn handle_source_search(
@@ -1238,18 +1271,6 @@ fn handle_source_search(
     let limit = opt_u64_range(obj, "limit", 1, 25)?.map_or(10usize, |n| n as usize);
 
     let snap_hits = DEV_STATE.lock().snapshots.search(query, snapshot_id, limit);
-    let snap_json: Vec<String> = snap_hits
-        .iter()
-        .map(|h| {
-            format!(
-                "{{\"snapshot_id\":{},\"path\":\"{}\",\"line\":{},\"excerpt\":\"{}\"}}",
-                h.snapshot_id,
-                json_escape(&h.path),
-                h.line,
-                json_escape(&h.excerpt)
-            )
-        })
-        .collect();
     let zim_hits = if zim::archive_count() > 0 {
         zim::search(query, None, None, limit)
             .map(|(hits, _, _)| hits)
@@ -1257,17 +1278,6 @@ fn handle_source_search(
     } else {
         Vec::new()
     };
-    let zim_json: Vec<String> = zim_hits
-        .iter()
-        .map(|h| {
-            format!(
-                "{{\"archive\":\"{}\",\"title\":\"{}\",\"path\":\"{}\"}}",
-                json_escape(&h.archive),
-                json_escape(&h.title),
-                json_escape(&h.path)
-            )
-        })
-        .collect();
     let detail = format!(
         "query='{}' snap_hits={} zim_hits={}",
         query,
@@ -1286,13 +1296,42 @@ fn handle_source_search(
         parent_receipt_id: None,
         detail: &detail,
     })?;
-    Ok(format!(
-        "{{\"ok\":true,\"op\":\"source.search\",\"receipt_id\":{},\"receipt_persisted\":true,\"query\":\"{}\",\"snapshot_hits\":[{}],\"doc_hits\":[{}]}}\n",
-        receipt.id,
-        json_escape(query),
-        snap_json.join(","),
-        zim_json.join(",")
-    ))
+    let mut out =
+        String::with_capacity(192 + query.len() + snap_hits.len() * 140 + zim_hits.len() * 120);
+    out.push_str("{\"ok\":true,\"op\":\"source.search\",\"receipt_id\":");
+    push_u64_dec(&mut out, receipt.id);
+    out.push_str(",\"receipt_persisted\":true,\"query\":\"");
+    push_json_escape_loose(&mut out, query);
+    out.push_str("\",\"snapshot_hits\":[");
+    for (i, h) in snap_hits.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"snapshot_id\":");
+        push_u64_dec(&mut out, h.snapshot_id);
+        out.push_str(",\"path\":\"");
+        push_json_escape_loose(&mut out, &h.path);
+        out.push_str("\",\"line\":");
+        push_u64_dec(&mut out, h.line as u64);
+        out.push_str(",\"excerpt\":\"");
+        push_json_escape_loose(&mut out, &h.excerpt);
+        out.push_str("\"}");
+    }
+    out.push_str("],\"doc_hits\":[");
+    for (i, h) in zim_hits.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"archive\":\"");
+        push_json_escape_loose(&mut out, &h.archive);
+        out.push_str("\",\"title\":\"");
+        push_json_escape_loose(&mut out, &h.title);
+        out.push_str("\",\"path\":\"");
+        push_json_escape_loose(&mut out, &h.path);
+        out.push_str("\"}");
+    }
+    out.push_str("]}\n");
+    Ok(out)
 }
 
 fn handle_source_patch(
@@ -1325,37 +1364,46 @@ fn handle_source_patch(
     let snap = staged_snapshots
         .create_snapshot(parent_id, &patches)
         .map_err(|e| (422, e))?;
-    let sha_hex = hex_encode_32(&snap.sha256);
-    let file_names: Vec<String> = snap
-        .files
-        .keys()
-        .map(|k| format!("\"{}\"", json_escape(k)))
-        .collect();
     let detail = format!("snapshot={} files={}", snap.id, snap.files.len());
+    let mut subject = String::with_capacity(24);
+    subject.push_str("snap:");
+    push_u64_dec(&mut subject, snap.id);
     let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::SourcePatch,
         caller,
         ok: true,
         policy_denied: false,
-        subject: &format!("snap:{}", snap.id),
+        subject: &subject,
         input_sha256: None,
         artifact_sha256: Some(snap.sha256),
         parent_receipt_id: None,
         detail: &detail,
     })?;
     DEV_STATE.lock().snapshots = staged_snapshots;
-    let parent_json = snap
-        .parent_id
-        .map_or_else(|| String::from("null"), |p| format!("{p}"));
-    Ok(format!(
-        "{{\"ok\":true,\"op\":\"source.patch\",\"receipt_id\":{},\"receipt_persisted\":true,\"snapshot_id\":{},\"parent_id\":{},\"source_sha256\":\"{}\",\"files\":[{}]}}\n",
-        receipt.id,
-        snap.id,
-        parent_json,
-        sha_hex,
-        file_names.join(",")
-    ))
+    let mut out = String::with_capacity(224 + snap.files.len() * 32);
+    out.push_str("{\"ok\":true,\"op\":\"source.patch\",\"receipt_id\":");
+    push_u64_dec(&mut out, receipt.id);
+    out.push_str(",\"receipt_persisted\":true,\"snapshot_id\":");
+    push_u64_dec(&mut out, snap.id);
+    out.push_str(",\"parent_id\":");
+    match snap.parent_id {
+        Some(p) => push_u64_dec(&mut out, p),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"source_sha256\":\"");
+    write_hex32_lower_into(&mut out, &snap.sha256);
+    out.push_str("\",\"files\":[");
+    for (i, k) in snap.files.keys().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        push_json_escape_loose(&mut out, k);
+        out.push('"');
+    }
+    out.push_str("]}\n");
+    Ok(out)
 }
 
 fn handle_build_submit(
@@ -2398,8 +2446,16 @@ fn handle_rollback(
 fn inject_receipt_id(resp: &str, receipt_id: u64) -> String {
     let trimmed = resp.trim();
     if let Some(prefix) = trimmed.strip_suffix('}') {
-        format!("{prefix},\"receipt_id\":{receipt_id},\"receipt_persisted\":true}}\n")
+        let mut out = String::with_capacity(prefix.len() + 64);
+        out.push_str(prefix);
+        out.push_str(",\"receipt_id\":");
+        push_u64_dec(&mut out, receipt_id);
+        out.push_str(",\"receipt_persisted\":true}\n");
+        out
     } else {
-        format!("{trimmed}\n")
+        let mut out = String::with_capacity(trimmed.len() + 1);
+        out.push_str(trimmed);
+        out.push('\n');
+        out
     }
 }

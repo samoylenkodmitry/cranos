@@ -14,6 +14,12 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use cranos_runtime::openai_sse::push_u64_dec;
+use cranos_runtime::tool_json_hotpath::{
+    parse_underscored_f64, parse_underscored_i64_or_u64, parse_underscored_u64_radix,
+    write_cranscript_float_into, write_i64_dec_into,
+};
+
 use crate::acpi;
 use crate::cpu;
 use crate::ext4;
@@ -441,11 +447,12 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                         other => s.push(other as char),
                     }
                     i += 1;
-                } else if let Some(ch) = src[i..].chars().next() {
-                    s.push(ch);
-                    i += ch.len_utf8();
                 } else {
-                    break;
+                    let span_start = i;
+                    while i < b.len() && b[i] != q && b[i] != b'\\' {
+                        i += 1;
+                    }
+                    s.push_str(&src[span_start..i]);
                 }
             }
             if i >= b.len() {
@@ -466,9 +473,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             {
                 i += 1;
             }
-            let clean: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
-            let v = u64::from_str_radix(&clean, radix)
-                .map_err(|_| String::from("invalid hex/bin literal"))?;
+            let v = parse_underscored_u64_radix(&src[start..i], radix)
+                .ok_or_else(|| String::from("invalid hex/bin literal"))?;
             out.push(Tok::Int(v as i64));
             continue;
         }
@@ -485,15 +491,13 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
             }
-            let clean: String = src[start..i].chars().filter(|&ch| ch != '_').collect();
+            let raw = &src[start..i];
             if is_float {
-                let v = clean.parse::<f64>().map_err(|_| String::from("bad float"))?;
+                let v = parse_underscored_f64(raw).ok_or_else(|| String::from("bad float"))?;
                 out.push(Tok::Float(v));
             } else {
-                let v = clean
-                    .parse::<i64>()
-                    .or_else(|_| clean.parse::<u64>().map(|u| u as i64))
-                    .map_err(|_| String::from("bad integer"))?;
+                let v =
+                    parse_underscored_i64_or_u64(raw).ok_or_else(|| String::from("bad integer"))?;
                 out.push(Tok::Int(v));
             }
             continue;
@@ -1235,22 +1239,43 @@ impl Val {
         }
     }
 
+    pub(crate) fn write_display_into(&self, out: &mut String) {
+        match self {
+            Val::Int(v) => write_i64_dec_into(out, *v),
+            Val::Float(v) => write_cranscript_float_into(out, *v),
+            Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Val::Str(s) => out.push_str(s),
+            Val::List(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    item.write_display_into(out);
+                }
+                out.push(']');
+            }
+            Val::Opaque(id) => {
+                out.push_str("<handle:");
+                push_u64_dec(out, u64::from(*id));
+                out.push('>');
+            }
+            Val::Closure(_) => out.push_str("<closure>"),
+            Val::Null => out.push_str("null"),
+        }
+    }
+
     pub(crate) fn to_display(&self) -> String {
         match self {
-            Val::Int(v) => format!("{}", v),
-            Val::Float(v) => format!("{:.6}", v)
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .into(),
-            Val::Bool(b) => String::from(if *b { "true" } else { "false" }),
             Val::Str(s) => s.clone(),
-            Val::List(items) => {
-                let parts: Vec<String> = items.iter().map(Val::to_display).collect();
-                format!("[{}]", parts.join(", "))
-            }
-            Val::Opaque(id) => format!("<handle:{id}>"),
+            Val::Bool(b) => String::from(if *b { "true" } else { "false" }),
             Val::Closure(_) => String::from("<closure>"),
             Val::Null => String::from("null"),
+            other => {
+                let mut out = String::with_capacity(24);
+                other.write_display_into(&mut out);
+                out
+            }
         }
     }
 }
@@ -1264,6 +1289,7 @@ enum Flow {
 
 struct Vm {
     scopes: Vec<Vec<(String, Val)>>,
+    scope_pool: Vec<Vec<(String, Val)>>,
     funcs: Vec<(String, Vec<String>, Vec<Stmt>)>,
     output: String,
     steps: usize,
@@ -1280,6 +1306,7 @@ impl Vm {
         let seed = cpu::now_nanos() ^ 0x9E37_79B9_7F4A_7C15;
         Self {
             scopes: vec![Vec::new()],
+            scope_pool: Vec::new(),
             funcs: Vec::new(),
             output: String::new(),
             steps: 0,
@@ -1372,6 +1399,20 @@ impl Vm {
         Err(format!("undefined variable '{}'", name))
     }
 
+    fn push_scope(&mut self) {
+        let scope = self.scope_pool.pop().unwrap_or_default();
+        self.scopes.push(scope);
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(mut scope) = self.scopes.pop() {
+            scope.clear();
+            if self.scope_pool.len() < 32 {
+                self.scope_pool.push(scope);
+            }
+        }
+    }
+
     fn exec_block<'h>(
         &mut self,
         stmts: &[Stmt],
@@ -1379,22 +1420,28 @@ impl Vm {
         mut host: Option<&mut (dyn ScriptHost + 'h)>,
     ) -> Result<Flow, String> {
         if new_scope {
-            self.scopes.push(Vec::new());
+            self.push_scope();
         }
         let mut last = Val::Null;
         for st in stmts {
-            match self.exec_stmt(st, host.as_deref_mut())? {
-                Flow::Normal(v) => last = v,
-                other => {
+            match self.exec_stmt(st, host.as_deref_mut()) {
+                Ok(Flow::Normal(v)) => last = v,
+                Ok(other) => {
                     if new_scope {
-                        self.scopes.pop();
+                        self.pop_scope();
                     }
                     return Ok(other);
+                }
+                Err(err) => {
+                    if new_scope {
+                        self.pop_scope();
+                    }
+                    return Err(err);
                 }
             }
         }
         if new_scope {
-            self.scopes.pop();
+            self.pop_scope();
         }
         Ok(Flow::Normal(last))
     }
@@ -1450,18 +1497,36 @@ impl Vm {
             Stmt::ForRange(var, start_e, end_e, body) => {
                 let start = self.eval(start_e, host.as_deref_mut())?.as_i64()?;
                 let end = self.eval(end_e, host.as_deref_mut())?.as_i64()?;
-                let mut cur = start;
-                while cur < end {
-                    self.tick()?;
-                    self.scopes.push(vec![(var.clone(), Val::Int(cur))]);
-                    let res = self.exec_block(body, false, host.as_deref_mut());
-                    self.scopes.pop();
-                    match res? {
-                        Flow::Break => break,
-                        Flow::Return(v) => return Ok(Flow::Return(v)),
-                        Flow::Continue | Flow::Normal(_) => {}
+                if start < end {
+                    let mut scope = self.scope_pool.pop().unwrap_or_default();
+                    scope.push((var.clone(), Val::Int(start)));
+                    self.scopes.push(scope);
+                    let mut cur = start;
+                    while cur < end {
+                        if let Err(err) = self.tick() {
+                            self.pop_scope();
+                            return Err(err);
+                        }
+                        if let Some(top) = self.scopes.last_mut() {
+                            top.truncate(1);
+                            top[0].1 = Val::Int(cur);
+                        }
+                        let res = self.exec_block(body, false, host.as_deref_mut());
+                        match res {
+                            Ok(Flow::Break) => break,
+                            Ok(Flow::Return(v)) => {
+                                self.pop_scope();
+                                return Ok(Flow::Return(v));
+                            }
+                            Ok(Flow::Continue | Flow::Normal(_)) => {}
+                            Err(err) => {
+                                self.pop_scope();
+                                return Err(err);
+                            }
+                        }
+                        cur += 1;
                     }
-                    cur += 1;
+                    self.pop_scope();
                 }
                 Ok(Flow::Normal(Val::Null))
             }
@@ -1606,8 +1671,16 @@ impl Vm {
                 a.extend(b);
                 Ok(Val::List(a))
             }
-            (BinOp::Add, Val::Str(a), b) => Ok(Val::Str(format!("{}{}", a, b.to_display()))),
-            (BinOp::Add, a, Val::Str(b)) => Ok(Val::Str(format!("{}{}", a.to_display(), b))),
+            (BinOp::Add, Val::Str(mut a), b) => {
+                b.write_display_into(&mut a);
+                Ok(Val::Str(a))
+            }
+            (BinOp::Add, a, Val::Str(b)) => {
+                let mut out = String::with_capacity(b.len() + 24);
+                a.write_display_into(&mut out);
+                out.push_str(&b);
+                Ok(Val::Str(out))
+            }
             (BinOp::Add, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_add(b))),
             (BinOp::Sub, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_sub(b))),
             (BinOp::Mul, Val::Int(a), Val::Int(b)) => Ok(Val::Int(a.wrapping_mul(b))),

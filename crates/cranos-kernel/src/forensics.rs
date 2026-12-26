@@ -14,9 +14,14 @@ use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::ffi::c_void;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_boot_info::{BootInfo, MemoryKind, UefiBootEntry};
+use cranos_runtime::kernel_aux_hotpath::{
+    ForensicsBundleView, ForensicsModelView, UefiBootEntryView, write_forensics_bundle_json_into,
+    write_uefi_boot_entries_json_into,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -155,11 +160,12 @@ pub fn uefi_boot_entries_report() -> String {
     if entries.is_empty() {
         return format!("UEFI BootCurrent={:04X} (no BootOrder entries exported)", cur);
     }
-    let mut out = format!("UEFI Boot Entries (BootCurrent={:04X}):\n", cur);
+    let mut out = String::with_capacity(64 + entries.len() * 48);
+    let _ = writeln!(out, "UEFI Boot Entries (BootCurrent={:04X}):", cur);
     for e in entries {
         let star = if e.active != 0 { "*" } else { " " };
         let mark = if e.id == cur { " [CURRENT]" } else { "" };
-        out.push_str(&format!("  Boot{:04X}{} {}{}\n", e.id, star, e.name_str(), mark));
+        let _ = writeln!(out, "  Boot{:04X}{} {}{}", e.id, star, e.name_str(), mark);
     }
     out
 }
@@ -167,19 +173,17 @@ pub fn uefi_boot_entries_report() -> String {
 pub fn uefi_boot_entries_json() -> String {
     let cur = BOOT_CURRENT.load(Ordering::Acquire);
     let entries = unsafe { &*(&raw const UEFI_BOOT_ENTRIES) };
-    let mut out = format!("{{\"boot_current\":\"{:04X}\",\"entries\":[", cur);
-    for (i, e) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"id\":\"{:04X}\",\"active\":{},\"name\":\"{}\"}}",
-            e.id,
-            e.active != 0,
-            json_escape(e.name_str())
-        ));
-    }
-    out.push_str("]}\n");
+    let mut out = String::with_capacity(64 + entries.len() * 48);
+    write_uefi_boot_entries_json_into(
+        &mut out,
+        cur,
+        entries.iter().map(|e| UefiBootEntryView {
+            id: e.id,
+            active: e.active != 0,
+            name: e.name_str(),
+        }),
+        true,
+    );
     out
 }
 
@@ -283,10 +287,18 @@ pub fn mca_report() -> (String, usize, usize) {
         ext_max >= 0x8000_0007 && (__cpuid_count(0x8000_0007, 0).ebx & 1) != 0
     };
 
-    let mut out = format!(
-        "CPU MCA Crash-Bank Forensics ({} banks, {}, MCG_CAP={:#x}, MCG_STATUS={:#x}):\n",
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "CPU MCA Crash-Bank Forensics ({} banks, {}, MCG_CAP={:#x}, MCG_STATUS={:#x}):",
         bank_count,
-        if has_smca { "AMD SMCA" } else if amd { "AMD MCA" } else { "Intel/x86 MCA" },
+        if has_smca {
+            "AMD SMCA"
+        } else if amd {
+            "AMD MCA"
+        } else {
+            "Intel/x86 MCA"
+        },
         mcg_cap,
         mcg_status
     );
@@ -331,7 +343,8 @@ pub fn mca_report() -> (String, usize, usize) {
         } else {
             0
         };
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "  [bank {:02}] {} status={:#018x} code={:#06x}({}) ext={:#06x} flags={}{}{}{}",
             bank,
             if uc { "UNCORRECTED" } else { "corrected" },
@@ -343,12 +356,12 @@ pub fn mca_report() -> (String, usize, usize) {
             if en { "EN " } else { "" },
             if pcc { "PCC " } else { "" },
             if addrv { "ADDRV" } else { "" }
-        ));
+        );
         if addrv {
-            out.push_str(&format!(" addr={:#x}", addr_val));
+            let _ = write!(out, " addr={:#x}", addr_val);
         }
         if miscv {
-            out.push_str(&format!(" misc={:#x}", misc_val));
+            let _ = write!(out, " misc={:#x}", misc_val);
         }
         out.push('\n');
         active_lines += 1;
@@ -357,10 +370,11 @@ pub fn mca_report() -> (String, usize, usize) {
     if active_lines == 0 {
         out.push_str("  All MCA banks clean (0 logged machine-check errors)\n");
     } else {
-        out.push_str(&format!(
-            "  Summary: {} valid bank(s), {} uncorrected error(s)\n",
+        let _ = writeln!(
+            out,
+            "  Summary: {} valid bank(s), {} uncorrected error(s)",
             valid_cnt, uc_cnt
-        ));
+        );
     }
     (out, valid_cnt, uc_cnt)
 }
@@ -442,15 +456,18 @@ fn read_ecam_aer(bus: u8, dev: u8, func: u8) -> Option<(u32, u32)> {
 pub fn pcie_audit_report() -> (String, usize) {
     let devs = crate::pci::devices();
     let ecam = ECAM_BASE.load(Ordering::Acquire);
-    let mut out = format!(
-        "PCIe Link Health & AER Audit ({} PCI devices, ECAM={}):\n",
-        devs.len(),
-        if ecam != 0 {
-            format!("{:#x}", ecam)
-        } else {
-            String::from("none")
-        }
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "PCIe Link Health & AER Audit ({} PCI devices, ECAM=",
+        devs.len()
     );
+    if ecam != 0 {
+        let _ = write!(out, "{:#x}", ecam);
+    } else {
+        out.push_str("none");
+    }
+    out.push_str("):\n");
     let mut pcie_cnt = 0usize;
     let mut issues = 0usize;
 
@@ -498,7 +515,8 @@ pub fn pcie_audit_report() -> (String, usize) {
             } else {
                 "OK"
             };
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "  [{:8}] {:02x}:{:02x}.{} {:04x}:{:04x} cls={:02x}:{:02x} link={} x{} (max {} x{})",
                 tag,
                 d.bus,
@@ -512,22 +530,23 @@ pub fn pcie_audit_report() -> (String, usize) {
                 cur_w,
                 pcie_gen_str(max_spd),
                 max_w
-            ));
+            );
             if dev_err_bits != 0 {
-                out.push_str(&format!(" dev_sta={:#x}", dev_err_bits));
+                let _ = write!(out, " dev_sta={:#x}", dev_err_bits);
             }
             if let Some((u, c)) = aer
                 && (u != 0 || c != 0)
             {
-                out.push_str(&format!(" AER(uc={:#x},ce={:#x})", u, c));
+                let _ = write!(out, " AER(uc={:#x},ce={:#x})", u, c);
             }
             out.push('\n');
         }
     }
-    out.push_str(&format!(
-        "  Summary: {} PCIe device(s) audited, {} link/AER issue(s)\n",
+    let _ = writeln!(
+        out,
+        "  Summary: {} PCIe device(s) audited, {} link/AER issue(s)",
         pcie_cnt, issues
-    ));
+    );
     (out, issues)
 }
 
@@ -581,20 +600,20 @@ pub fn smbios_report() -> String {
         return String::from("SMBIOS: table pointer not provided by firmware");
     }
     let ep = unsafe { core::slice::from_raw_parts(ep_addr as *const u8, 32) };
-    let (table_addr, table_len, ver_str) = if &ep[0..5] == b"_SM3_" {
+    let (table_addr, table_len, ver_maj, ver_min) = if &ep[0..5] == b"_SM3_" {
         let maj = ep[7];
         let min = ep[8];
         let max_len = u32::from_le_bytes([ep[12], ep[13], ep[14], ep[15]]) as usize;
         let addr = u64::from_le_bytes([
             ep[16], ep[17], ep[18], ep[19], ep[20], ep[21], ep[22], ep[23],
         ]);
-        (addr, max_len.min(256 * 1024), format!("{}.{}", maj, min))
+        (addr, max_len.min(256 * 1024), maj, min)
     } else if &ep[0..4] == b"_SM_" {
         let maj = ep[6];
         let min = ep[7];
         let len = u16::from_le_bytes([ep[22], ep[23]]) as usize;
         let addr = u32::from_le_bytes([ep[24], ep[25], ep[26], ep[27]]) as u64;
-        (addr, len.min(256 * 1024), format!("{}.{}", maj, min))
+        (addr, len.min(256 * 1024), maj, min)
     } else {
         return format!("SMBIOS: unknown anchor @ {:#x}", ep_addr);
     };
@@ -604,7 +623,8 @@ pub fn smbios_report() -> String {
     }
 
     let raw = unsafe { core::slice::from_raw_parts(table_addr as *const u8, table_len) };
-    let mut out = format!("SMBIOS v{} Hardware & DIMM Inventory:\n", ver_str);
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "SMBIOS v{}.{} Hardware & DIMM Inventory:", ver_maj, ver_min);
     let mut dimms_populated = 0usize;
     let mut dimms_total = 0usize;
     let mut off = 0usize;
@@ -633,18 +653,18 @@ pub fn smbios_report() -> String {
                 let vendor = smbios_string(entry, len, entry[4]);
                 let ver = smbios_string(entry, len, entry[5]);
                 let date = smbios_string(entry, len, entry[8]);
-                out.push_str(&format!("  BIOS: {} ver='{}' date='{}'\n", vendor, ver, date));
+                let _ = writeln!(out, "  BIOS: {} ver='{}' date='{}'", vendor, ver, date);
             }
             1 if len >= 8 => {
                 let mfg = smbios_string(entry, len, entry[4]);
                 let prod = smbios_string(entry, len, entry[5]);
                 let ver = smbios_string(entry, len, entry[6]);
-                out.push_str(&format!("  System: {} '{}' ({})\n", mfg, prod, ver));
+                let _ = writeln!(out, "  System: {} '{}' ({})", mfg, prod, ver);
             }
             2 if len >= 8 => {
                 let mfg = smbios_string(entry, len, entry[4]);
                 let prod = smbios_string(entry, len, entry[5]);
-                out.push_str(&format!("  Board: {} '{}'\n", mfg, prod));
+                let _ = writeln!(out, "  Board: {} '{}'", mfg, prod);
             }
             17 if len >= 21 => {
                 dimms_total += 1;
@@ -683,12 +703,13 @@ pub fn smbios_report() -> String {
                 };
                 if size_mib > 0 {
                     dimms_populated += 1;
-                    out.push_str(&format!(
-                        "  DIMM [{} / {}]: {} MiB {} {} MT/s (cfg {} MT/s) {} {}\n",
+                    let _ = writeln!(
+                        out,
+                        "  DIMM [{} / {}]: {} MiB {} {} MT/s (cfg {} MT/s) {} {}",
                         loc, bank, size_mib, mtype, speed, cfg_speed, mfg, part
-                    ));
+                    );
                 } else {
-                    out.push_str(&format!("  DIMM [{} / {}]: empty\n", loc, bank));
+                    let _ = writeln!(out, "  DIMM [{} / {}]: empty", loc, bank);
                 }
             }
             127 => break,
@@ -696,10 +717,11 @@ pub fn smbios_report() -> String {
         }
         off = end;
     }
-    out.push_str(&format!(
-        "  Memory slots: {}/{} populated\n",
+    let _ = writeln!(
+        out,
+        "  Memory slots: {}/{} populated",
         dimms_populated, dimms_total
-    ));
+    );
     out
 }
 
@@ -797,28 +819,32 @@ pub fn ram_torture_report(req_mb: usize) -> String {
     let gb_s_x10 = (total_io_bytes * 10) / (elapsed_ns as u128);
     let errs = err_count.load(Ordering::Acquire);
 
-    let mut out = format!(
-        "Multi-Core DDR Torture ({} MiB @ {:#x}, {}, {} physical cores):\n",
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(
+        out,
+        "Multi-Core DDR Torture ({} MiB @ {:#x}, {}, {} physical cores):",
         test_bytes / (1024 * 1024),
         base_phys,
         region_label,
         cores
     );
-    out.push_str(&format!(
-        "  Result: {} ({} errors) | 3-pass 6x-traffic in {} ms | aggregate {}.{} GB/s\n",
+    let _ = writeln!(
+        out,
+        "  Result: {} ({} errors) | 3-pass 6x-traffic in {} ms | aggregate {}.{} GB/s",
         if errs == 0 { "PASS" } else { "FAIL" },
         errs,
         elapsed_ms,
         gb_s_x10 / 10,
         gb_s_x10 % 10
-    ));
+    );
     if errs > 0 {
-        out.push_str(&format!(
-            "  First bit-flip @ phys {:#x}: expected={:#018x} got={:#018x}\n",
+        let _ = writeln!(
+            out,
+            "  First bit-flip @ phys {:#x}: expected={:#018x} got={:#018x}",
             first_err_phys.load(Ordering::Acquire),
             first_err_exp.load(Ordering::Acquire),
             first_err_got.load(Ordering::Acquire)
-        ));
+        );
     }
     out
 }
@@ -827,83 +853,93 @@ pub fn ram_torture_report(req_mb: usize) -> String {
 // 5. Autonomous Triage Sweep & Structured JSON Snapshot Bundle
 // ============================================================================
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => {}
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn build_triage_report(nvme_health: &[nvme::ControllerHealth], nvme_gpt: &str) -> String {
-    let mut findings: Vec<String> = Vec::new();
-
     let pwr = power::snapshot();
+    let nvme_smart = nvme::format_smart_and_gpt(nvme_health, nvme_gpt);
+    let (mca_txt, mca_valid, mca_uc) = mca_report();
+    let (good, clock) = crate::cpu::clock_text();
+    let (pcie_txt, pcie_issues) = pcie_audit_report();
+    let acpi_txt = acpi::audit_tables_report();
+
+    let mut out = String::with_capacity(
+        4096 + nvme_smart.len() + mca_txt.len() + pcie_txt.len() + acpi_txt.len(),
+    );
+    let _ = writeln!(
+        out,
+        "=== {} Autonomous Bare-Metal Triage ===\nPrioritized Findings:",
+        crate::RELEASE
+    );
     if let Some(tc) = pwr.temp_c {
-        findings.push(thermal::cpu_line(tc, power::thermal_tier(), pwr.pstate_mhz, pwr.cpu_w, pwr.fan_duty));
+        out.push_str("  ");
+        out.push_str(&thermal::cpu_line(
+            tc,
+            power::thermal_tier(),
+            pwr.pstate_mhz,
+            pwr.cpu_w,
+            pwr.fan_duty,
+        ));
+        out.push('\n');
     }
     if let Some(gt) = pwr.gpu_temp_c {
         if gt >= 88 {
-            findings.push(format!("[WARN] GPU temperature elevated: {} C", gt));
+            let _ = writeln!(out, "  [WARN] GPU temperature elevated: {} C", gt);
         } else {
-            findings.push(format!("[OK] GPU thermal: {} C", gt));
+            let _ = writeln!(out, "  [OK] GPU thermal: {} C", gt);
         }
     }
-
-    let nvme_smart = nvme::format_smart_and_gpt(nvme_health, nvme_gpt);
     for a in nvme::format_smart_alerts(nvme_health) {
-        findings.push(a);
-    }
-
-    let (mca_txt, mca_valid, mca_uc) = mca_report();
-    if mca_uc > 0 {
-        findings.push(format!("[CRITICAL] CPU MCA logged {} uncorrected machine-check bank(s)", mca_uc));
-    } else if mca_valid > 0 {
-        findings.push(format!("[WARN] CPU MCA logged {} corrected error bank(s)", mca_valid));
-    } else {
-        findings.push(String::from("[OK] CPU MCA crash banks clean"));
-    }
-
-    let (good, clock) = crate::cpu::clock_text();
-    findings.push(format!("[{}] Processor clock: {clock}", if good { "OK" } else { "WARN" }));
-
-    let (pcie_txt, pcie_issues) = pcie_audit_report();
-    if pcie_issues > 0 {
-        findings.push(format!("[WARN] PCIe audit flagged {} link-width or AER error(s)", pcie_issues));
-    } else {
-        findings.push(String::from("[OK] PCIe links and AER error registers clean"));
-    }
-
-    let acpi_txt = acpi::audit_tables_report();
-    if acpi_txt.contains("0 checksum errors") {
-        findings.push(String::from("[OK] ACPI firmware table checksums verified"));
-    } else {
-        findings.push(String::from("[WARN] ACPI table checksum anomaly detected"));
-    }
-
-    if net::is_airgap() {
-        findings.push(String::from("[OK] Security: AIR-GAP MODE active (Ethernet hardware disabled)"));
-    } else if net::is_ready() {
-        findings.push(format!("[OK] Network: {}", net::summary_line()));
-    } else {
-        findings.push(String::from("[WARN] No active bare-metal Ethernet NIC"));
-    }
-    findings.push(format!("[OK] Volumes: {} | {}", crate::fat32::summary_line(), crate::ntfs::summary_line()));
-
-    let mut out = format!("=== {} Autonomous Bare-Metal Triage ===\nPrioritized Findings:\n", crate::RELEASE);
-    for f in &findings {
         out.push_str("  ");
-        out.push_str(f);
+        out.push_str(&a);
         out.push('\n');
     }
+    if mca_uc > 0 {
+        let _ = writeln!(
+            out,
+            "  [CRITICAL] CPU MCA logged {} uncorrected machine-check bank(s)",
+            mca_uc
+        );
+    } else if mca_valid > 0 {
+        let _ = writeln!(
+            out,
+            "  [WARN] CPU MCA logged {} corrected error bank(s)",
+            mca_valid
+        );
+    } else {
+        out.push_str("  [OK] CPU MCA crash banks clean\n");
+    }
+    let _ = writeln!(
+        out,
+        "  [{}] Processor clock: {clock}",
+        if good { "OK" } else { "WARN" }
+    );
+    if pcie_issues > 0 {
+        let _ = writeln!(
+            out,
+            "  [WARN] PCIe audit flagged {} link-width or AER error(s)",
+            pcie_issues
+        );
+    } else {
+        out.push_str("  [OK] PCIe links and AER error registers clean\n");
+    }
+    if acpi_txt.contains("0 checksum errors") {
+        out.push_str("  [OK] ACPI firmware table checksums verified\n");
+    } else {
+        out.push_str("  [WARN] ACPI table checksum anomaly detected\n");
+    }
+    if net::is_airgap() {
+        out.push_str("  [OK] Security: AIR-GAP MODE active (Ethernet hardware disabled)\n");
+    } else if net::is_ready() {
+        let _ = writeln!(out, "  [OK] Network: {}", net::summary_line());
+    } else {
+        out.push_str("  [WARN] No active bare-metal Ethernet NIC\n");
+    }
+    let _ = writeln!(
+        out,
+        "  [OK] Volumes: {} | {}",
+        crate::fat32::summary_line(),
+        crate::ntfs::summary_line()
+    );
+
     out.push('\n');
     out.push_str(&nvme_smart);
     out.push('\n');
@@ -951,40 +987,49 @@ fn format_bundle_json(triage: &str, models: &[ext4::DiscoveredModel]) -> String 
     let net_info = net::info_report();
     let esp_list = crate::fat32::summary_line();
     let ntfs_list = crate::ntfs::summary_line();
-    let mut models_json = String::from("[");
-    for (i, m) in models.iter().enumerate() {
-        if i > 0 {
-            models_json.push(',');
-        }
-        models_json.push_str(&format!(
-            "{{\"index\":{},\"title\":\"{}\",\"path\":\"{}\",\"arch\":\"{}\",\"size_mib\":{}}}",
-            i,
-            json_escape(&m.title),
-            json_escape(&m.path),
-            json_escape(&m.arch),
-            m.size_bytes / (1024 * 1024)
-        ));
-    }
-    models_json.push(']');
+    let cur = BOOT_CURRENT.load(Ordering::Acquire);
+    let entries = unsafe { &*(&raw const UEFI_BOOT_ENTRIES) };
 
-    format!(
-        "{{\"os\":\"{}\",\"airgap\":{},\"uptime_s\":{},\"cpu_c\":{},\"gpu_c\":{},\"cpu_mhz\":{},\"ram_mib\":{},\"arena_mib\":{},\"esp\":\"{}\",\"ntfs\":\"{}\",\"net\":\"{}\",\"models\":{},\"boot_entries\":{},\"triage\":\"{}\",\"logs\":\"{}\"}}\n",
-        crate::RELEASE,
-        net::is_airgap(),
-        cpu::now_nanos() / 1_000_000_000,
-        pwr.temp_c.unwrap_or(0),
-        pwr.gpu_temp_c.unwrap_or(0),
-        pwr.pstate_mhz,
-        mst.total_bytes / (1024 * 1024),
-        mst.model_arena_cap / (1024 * 1024),
-        json_escape(&esp_list),
-        json_escape(&ntfs_list),
-        json_escape(&net_info),
-        models_json,
-        uefi_boot_entries_json().trim(),
-        json_escape(triage),
-        json_escape(&logs)
-    )
+    let mut out = String::with_capacity(
+        1024 + triage.len()
+            + logs.len()
+            + net_info.len()
+            + esp_list.len()
+            + ntfs_list.len()
+            + models.len() * 128
+            + entries.len() * 48,
+    );
+    write_forensics_bundle_json_into(
+        &mut out,
+        &ForensicsBundleView {
+            os: crate::RELEASE,
+            airgap: net::is_airgap(),
+            uptime_s: cpu::now_nanos() / 1_000_000_000,
+            cpu_c: i32::from(pwr.temp_c.unwrap_or(0)),
+            gpu_c: i32::from(pwr.gpu_temp_c.unwrap_or(0)),
+            cpu_mhz: pwr.pstate_mhz,
+            ram_mib: mst.total_bytes / (1024 * 1024),
+            arena_mib: mst.model_arena_cap / (1024 * 1024),
+            esp: &esp_list,
+            ntfs: &ntfs_list,
+            net: &net_info,
+            boot_current: cur,
+            triage,
+            logs: &logs,
+        },
+        models.iter().map(|m| ForensicsModelView {
+            title: &m.title,
+            path: &m.path,
+            arch: &m.arch,
+            size_bytes: m.size_bytes,
+        }),
+        entries.iter().map(|e| UefiBootEntryView {
+            id: e.id,
+            active: e.active != 0,
+            name: e.name_str(),
+        }),
+    );
+    out
 }
 
 /// Builds a single structured JSON archive containing live hardware telemetry, triage, logs, and storage state.

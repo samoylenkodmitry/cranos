@@ -2,12 +2,12 @@
 //!
 //! `shell_ui` has the menu bar, the menus, the Control Center, the notifications and the dock.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::session_end::Goal;
 use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
@@ -356,7 +356,11 @@ impl ContainerEditorDraft {
         has_audio: bool,
         has_vfs_ro: bool,
     ) -> Self {
-        let mut label = String::new();
+        let mut label = String::with_capacity(if program.is_empty() {
+            image.len()
+        } else {
+            program.len()
+        });
         let mut chars = program.chars();
         if let Some(first) = chars.next() {
             for up in first.to_uppercase() {
@@ -768,113 +772,22 @@ pub fn CranosApp(handle: UiHandle) {
     });
     let handle = UiHandle(Rc::clone(&shared));
 
-    // Snapshot lightweight shared state in a single short RefCell borrow
-    let (
-        sys,
-        models,
-        active_model_idx,
-        gpu_ready,
-        gpu_status,
-        disks,
-        triage_report,
-        loading_progress,
-        load_error,
-        messages,
-        ai_scripts,
-        draft,
-        phase,
-        thinking,
-        tools_enabled,
-        ring0_unlocked,
-        loopcd_label,
-        power_label,
-        caret_visible,
-        visible_rects,
-        focused_app,
-        layout_mode,
-        active_input,
-        cursor,
-        win_flags,
-        ws_w,
-        ws_h,
-        kiwix_state,
-        files_state,
-        editor_state,
-        web_state,
-        term_state,
-    ) = {
+    // Snapshot only the workspace dimensions in the outer frame; per-window state is read
+    // lazily inside the visible-window loop so closed built-in apps incur zero per-frame clones.
+    let (ws_w, screen_h) = {
         let s = shared.borrow();
-        let flags = ALL_APPS.map(|id| {
-            let w = s.desktop.windows[id.index()];
-            (w.open, w.minimized, w.maximized, w.workspace)
-        });
         (
-            s.sys.clone(),
-            s.discovered_models.clone(),
-            s.active_model_idx,
-            s.gpu_ready,
-            s.gpu_status.clone(),
-            crate::files_ui::disks(&s),
-            s.triage_report.clone(),
-            s.loading_progress.clone(),
-            s.load_error.clone(),
-            s.messages.clone(),
-            s.ai_scripts.clone(),
-            s.draft.clone(),
-            s.phase,
-            s.thinking,
-            s.tools_enabled,
-            s.ring0_unlocked,
-            s.loopcd_label,
-            s.power_label.clone(),
-            s.caret_visible,
-            s.desktop.visible_rects(),
-            s.desktop.focused(),
-            s.desktop.layout,
-            s.desktop.active_input,
-            s.cursor(),
-            flags,
             s.desktop.workspace_w(),
-            s.desktop.workspace_h(),
-            s.kiwix.clone(),
-            s.files.clone(),
-            s.editor.clone(),
-            s.web.clone(),
-            s.terminal.clone(),
+            s.desktop.workspace_h() + TOP_BAR_H + DOCK_AREA_H,
         )
     };
 
-    let kiwix_total_bytes: u64 = kiwix_state.catalog.iter().map(|z| z.size_bytes).sum();
-    let kiwix_size_label = if kiwix_total_bytes >= 1024 * 1024 * 1024 {
-        format!("{} GiB", kiwix_total_bytes / (1024 * 1024 * 1024))
-    } else {
-        bytes_text(kiwix_total_bytes)
-    };
-
-    let screen_h = ws_h + TOP_BAR_H + DOCK_AREA_H;
     Box(
         Modifier::empty().fill_max_size(),
         BoxSpec::default(),
         move || {
             shell_ui::Wallpaper(ws_w, screen_h);
             let shared = Rc::clone(&shared);
-            let sys = sys.clone();
-            let visible_rects = visible_rects.clone();
-            let models = models.clone();
-            let gpu_status = gpu_status.clone();
-            let loading_progress = loading_progress.clone();
-            let load_error = load_error.clone();
-            let triage_report = triage_report.clone();
-            let messages = messages.clone();
-            let ai_scripts = ai_scripts.clone();
-            let draft = draft.clone();
-            let power_label = power_label.clone();
-            let kiwix_state = kiwix_state.clone();
-            let kiwix_size_label = kiwix_size_label.clone();
-            let files_state = files_state.clone();
-            let editor_state = editor_state.clone();
-            let web_state = web_state.clone();
-            let term_state = term_state.clone();
             let bar = handle.clone();
             Column(
                 Modifier::empty().fill_max_size(),
@@ -882,402 +795,468 @@ pub fn CranosApp(handle: UiHandle) {
                 move || {
                     shell_ui::MenuBar(rev.get(), bar.clone());
 
-            // Workspace: windows and the launcher
-            let s_ws = Rc::clone(&shared);
-            let rects = visible_rects.clone();
-            let sys_ws = sys.clone();
-            let models_ws = models.clone();
-            let gstat_ws = gpu_status.clone();
-            let lp_ws = loading_progress.clone();
-            let err_ws = load_error.clone();
-            let tri_ws = triage_report.clone();
-            let msgs_ws = messages.clone();
-            let scr_ws = ai_scripts.clone();
-            let drf_ws = draft.clone();
-            let pwr_ws = power_label.clone();
-            let kw_ws = kiwix_state.clone();
-            let kw_sz_ws = kiwix_size_label.clone();
-            let fs_ws = files_state.clone();
-            let ed_ws = editor_state.clone();
-            let wb_ws = web_state.clone();
-            let tm_ws = term_state.clone();
-
-            let s_bg = Rc::clone(&s_ws);
-            Box(
-                Modifier::empty()
-                    .fill_max_width()
-                    .weight(1.0)
-                    .clip_to_bounds()
-                    .pointer_input((), move |scope| {
-                        let s_bg = Rc::clone(&s_bg);
-                        async move {
-                            scope
-                                .await_pointer_event_scope(|await_scope| async move {
-                                    loop {
-                                        let ev = await_scope.await_pointer_event().await;
-                                        if ev.kind == PointerEventKind::ButtonDown(PointerButton::Secondary) {
-                                            let mut st = s_bg.borrow_mut();
-                                            st.desktop.open_context_menu(
-                                                ev.global_position.x,
-                                                ev.global_position.y,
+                    // Workspace: windows and the launcher
+                    let s_ws = Rc::clone(&shared);
+                    let s_bg = Rc::clone(&s_ws);
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .weight(1.0)
+                            .clip_to_bounds()
+                            .pointer_input((), move |scope| {
+                                let s_bg = Rc::clone(&s_bg);
+                                async move {
+                                    scope
+                                        .await_pointer_event_scope(|await_scope| async move {
+                                            loop {
+                                                let ev = await_scope.await_pointer_event().await;
+                                                if ev.kind
+                                                    == PointerEventKind::ButtonDown(
+                                                        PointerButton::Secondary,
+                                                    )
+                                                {
+                                                    let mut st = s_bg.borrow_mut();
+                                                    st.desktop.open_context_menu(
+                                                        ev.global_position.x,
+                                                        ev.global_position.y,
+                                                    );
+                                                    st.notify();
+                                                }
+                                            }
+                                        })
+                                        .await;
+                                }
+                            }),
+                        BoxSpec::default(),
+                        move || {
+                            // Snapshot lightweight desktop layout metadata once; heavy per-app
+                            // payloads are borrowed only for windows that are actually visible.
+                            let (
+                                rects,
+                                focused_app,
+                                floating,
+                                active_input,
+                                cursor,
+                                win_max,
+                                front,
+                            ) = {
+                                let s = s_ws.borrow();
+                                let max_flags =
+                                    ALL_APPS.map(|id| s.desktop.windows[id.index()].maximized);
+                                (
+                                    s.desktop.visible_rects(),
+                                    s.desktop.focused(),
+                                    s.desktop.layout == LayoutMode::Floating,
+                                    s.desktop.active_input,
+                                    s.cursor(),
+                                    max_flags,
+                                    s.desktop.active_native_window,
+                                )
+                            };
+                            let guest_ends = crate::live_window::common_window_ends();
+                            for &(id, rect) in &rects {
+                                if id == AppId::Guest && guest_ends {
+                                    continue;
+                                }
+                                let is_foc = focused_app == Some(id);
+                                // Only the field that gets the keys has the text cursor.
+                                let typing = move |target| {
+                                    (is_foc && active_input == target).then_some(cursor)
+                                };
+                                let is_max = win_max[id.index()];
+                                let files_disks = if id == AppId::Files {
+                                    Some(crate::files_ui::disks(&s_ws.borrow()))
+                                } else {
+                                    None
+                                };
+                                let subtitle = match id {
+                                    // The toolbar of the chat names the model.
+                                    AppId::Chat
+                                    | AppId::Web
+                                    | AppId::Models
+                                    | AppId::Triage
+                                    | AppId::Terminal => String::new(),
+                                    AppId::Kiwix => {
+                                        let s = s_ws.borrow();
+                                        let count = s.kiwix.catalog.len();
+                                        let total_bytes: u64 =
+                                            s.kiwix.catalog.iter().map(|z| z.size_bytes).sum();
+                                        let mut out = String::with_capacity(32);
+                                        push_u64_dec(&mut out, count as u64);
+                                        out.push_str(if count == 1 {
+                                            " archive, "
+                                        } else {
+                                            " archives, "
+                                        });
+                                        if total_bytes >= 1024 * 1024 * 1024 {
+                                            push_u64_dec(
+                                                &mut out,
+                                                total_bytes / (1024 * 1024 * 1024),
                                             );
-                                            st.notify();
+                                            out.push_str(" GiB");
+                                        } else {
+                                            out.push_str(&bytes_text(total_bytes));
+                                        }
+                                        out
+                                    }
+                                    AppId::Files => {
+                                        let s = s_ws.borrow();
+                                        crate::files_ui::title(
+                                            &s.files,
+                                            files_disks.expect("files disks"),
+                                        )
+                                    }
+                                    AppId::Editor => {
+                                        let s = s_ws.borrow();
+                                        if s.editor.dirty {
+                                            let mut out = String::with_capacity(
+                                                s.editor.filename.len() + 10,
+                                            );
+                                            out.push_str(&s.editor.filename);
+                                            out.push_str(" (changed)");
+                                            out
+                                        } else {
+                                            s.editor.filename.clone()
                                         }
                                     }
-                                })
-                                .await;
-                        }
-                    }),
-                BoxSpec::default(),
-                move || {
-                    // Render visible windows back-to-front in Z-order
-                    let floating = layout_mode == LayoutMode::Floating;
-                    let front = s_ws.borrow().desktop.active_native_window;
-                    let guest_ends = crate::live_window::common_window_ends();
-                    for &(id, rect) in &rects {
-                        if id == AppId::Guest && guest_ends {
-                            continue;
-                        }
-                        let is_foc = focused_app == Some(id);
-                        // Only the field that gets the keys has the text cursor.
-                        let typing = move |target| (is_foc && active_input == target).then_some(cursor);
-                        let is_max = win_flags[id.index()].2;
-                        let subtitle = match id {
-                            // The toolbar of the chat names the model.
-                            AppId::Chat => String::new(),
-                            AppId::Kiwix => format!(
-                                "{}, {}",
-                                crate::ui_kit::counted(kw_ws.catalog.len(), "archive", "archives"),
-                                kw_sz_ws
-                            ),
-                            AppId::Files => crate::files_ui::title(&fs_ws, disks),
-                            AppId::Editor => {
-                                format!("{}{}", ed_ws.filename, if ed_ws.dirty { " (changed)" } else { "" })
-                            }
-                            AppId::Web | AppId::Models | AppId::Triage | AppId::Terminal => String::new(),
-                            AppId::Guest => crate::live_window::subtitle(),
-                            AppId::ComposeApp => crate::compose_rt::active_app_name(),
-                            AppId::CranVr => {
-                                if crate::vr_runtime::is_connected() {
-                                    String::from("Headset connected")
-                                } else {
-                                    String::from("Waits for a headset")
-                                }
-                            }
-                        };
+                                    AppId::Guest => crate::live_window::subtitle(),
+                                    AppId::ComposeApp => crate::compose_rt::active_app_name(),
+                                    AppId::CranVr => {
+                                        if crate::vr_runtime::is_connected() {
+                                            String::from("Headset connected")
+                                        } else {
+                                            String::from("Waits for a headset")
+                                        }
+                                    }
+                                };
 
-                        let s_win = Rc::clone(&s_ws);
-                        let sc = win_scrolls[id.index()];
-                        key(id.index(), || match id {
-                            AppId::Guest => {
-                                let controls = Rc::clone(&s_win);
-                                WindowFrame(
-                                    id, rect, subtitle, is_foc, floating, is_max, s_win,
-                                    move || {
-                                        crate::live_window::GuestView(rev.get(), sc, Rc::clone(&controls));
-                                    },
-                                );
-                            }
-                            AppId::Chat => {
-                                let mc = msgs_ws.clone();
-                                let scc = scr_ws.clone();
-                                let dr = drf_ws.clone();
-                                let sy = sys_ws.clone();
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        ChatView(
-                                            ChatState {
-                                                messages: mc.clone(),
-                                                scripts: scc.clone(),
-                                                draft: dr.clone(),
-                                                phase,
-                                                thinking,
-                                                tools_enabled,
-                                                loop_label: loopcd_label,
-                                                sys: sy.clone(),
-                                                cursor: typing(InputTarget::ChatDraft),
+                                let s_win = Rc::clone(&s_ws);
+                                let sc = win_scrolls[id.index()];
+                                key(id.index(), || match id {
+                                    AppId::Guest => {
+                                        let controls = Rc::clone(&s_win);
+                                        WindowFrame(
+                                            id, rect, subtitle, is_foc, floating, is_max, s_win,
+                                            move || {
+                                                crate::live_window::GuestView(
+                                                    rev.get(),
+                                                    sc,
+                                                    Rc::clone(&controls),
+                                                );
                                             },
-                                            sc,
-                                            Rc::clone(&sh),
                                         );
-                                    },
-                                );
-                            }
-                            AppId::Kiwix => {
-                                let kw = kw_ws.clone();
-                                let hm = sys_ws.has_model;
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        KiwixView(
-                                            kw.clone(),
-                                            typing(InputTarget::KiwixQuery),
-                                            hm,
-                                            sc,
-                                            Rc::clone(&sh),
-                                        );
-                                    },
-                                );
-                            }
-                            AppId::Files => {
-                                let fs = fs_ws.clone();
-                                let hm = sys_ws.has_model;
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        crate::files_ui::FilesView(
-                                            fs.clone(),
-                                            disks,
-                                            crate::files_ui::Cursors {
-                                                search: typing(InputTarget::FilesSearch),
-                                                name: typing(InputTarget::FilesName),
+                                    }
+                                    AppId::Chat => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let state = {
+                                                    let s = sh.borrow();
+                                                    ChatState {
+                                                        messages: s.messages.clone(),
+                                                        scripts: s.ai_scripts.clone(),
+                                                        draft: s.draft.clone(),
+                                                        phase: s.phase,
+                                                        thinking: s.thinking,
+                                                        tools_enabled: s.tools_enabled,
+                                                        loop_label: s.loopcd_label,
+                                                        sys: s.sys.clone(),
+                                                        cursor: typing(InputTarget::ChatDraft),
+                                                    }
+                                                };
+                                                ChatView(state, sc, Rc::clone(&sh));
                                             },
-                                            hm,
-                                            rect.w,
-                                            sc_fs_prev,
-                                            UiHandle(Rc::clone(&sh)),
                                         );
-                                    },
-                                );
-                            }
-                            AppId::Editor => {
-                                let ed = ed_ws.clone();
-                                let hm = sys_ws.has_model;
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        EditorView(
-                                            ed.clone(),
-                                            typing(InputTarget::EditorName),
-                                            typing(InputTarget::EditorBody),
-                                            caret_visible,
-                                            hm,
-                                            sc,
-                                            Rc::clone(&sh),
-                                        );
-                                    },
-                                );
-                            }
-                            AppId::Web => {
-                                let wb = wb_ws.clone();
-                                let hm = sys_ws.has_model;
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        WebView(
-                                            wb.clone(),
-                                            typing(InputTarget::WebQuery),
-                                            hm,
-                                            sc,
-                                            Rc::clone(&sh),
-                                        );
-                                    },
-                                );
-                            }
-                            AppId::Models => {
-                                let md = models_ws.clone();
-                                let gs = gstat_ws.clone();
-                                let lp = lp_ws.clone();
-                                let er = err_ws.clone();
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        ModelsView(
-                                            ModelsState {
-                                                models: md.clone(),
-                                                active: active_model_idx,
-                                                gpu_ready,
-                                                gpu_status: gs.clone(),
-                                                loading: lp.clone(),
-                                                error: er.clone(),
-                                                scanned: sh.borrow().models_scanned,
+                                    }
+                                    AppId::Kiwix => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let (kw, hm) = {
+                                                    let s = sh.borrow();
+                                                    (s.kiwix.clone(), s.sys.has_model)
+                                                };
+                                                KiwixView(
+                                                    kw,
+                                                    typing(InputTarget::KiwixQuery),
+                                                    hm,
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
                                             },
-                                            sc,
-                                            Rc::clone(&sh),
                                         );
-                                    },
-                                );
-                            }
-                            AppId::Triage => {
-                                let tr = tri_ws.clone();
-                                let hm = sys_ws.has_model;
-                                let pl = pwr_ws.clone();
-                                let (sys_tab, stor_snap, cont_ed, inst_q, hk_rec, disp_out, virt_disp, wifi_ui) = {
-                                    let sh_b = s_ws.borrow();
-                                    (
-                                        sh_b.system_tab,
-                                        sh_b.storage_snapshot.clone(),
-                                        sh_b.container_editor.clone(),
-                                        sh_b.installer_query.clone(),
-                                        sh_b.hotkey_recording_id.clone(),
-                                        sh_b.display_outputs.clone(),
-                                        Rc::clone(&sh_b.virtual_displays),
-                                        sh_b.wifi.redacted_snapshot(),
-                                    )
-                                };
-                                let props = crate::system_ui::SystemViewProps {
-                                    tab: sys_tab,
-                                    cfg: crate::system_config::snapshot(),
-                                    storage: stor_snap,
-                                    container_editor: cont_ed,
-                                    installer_query: inst_q,
-                                    installer: Rc::new(crate::app_installer::snapshot()),
-                                    report: tr,
-                                    memory: crate::memory_check::report(),
-                                    has_model: hm,
-                                    sys: sys_ws.clone(),
-                                    power_label: pl,
-                                    ring0_unlocked,
-                                    vr_connected: crate::vr_runtime::is_connected(),
-                                    display_outputs: disp_out,
-                                    virtual_displays: virt_disp,
-                                    interfaces: crate::net::interface_summaries(),
-                                    wifi_info: crate::wifi::status_info(),
-                                    wifi_scans: crate::wifi::scan_results(),
-                                    wifi_saved: crate::wifi::saved_profiles(),
-                                    wifi_ui,
-                                    audio: crate::audio::snapshot(),
-                                    input: (active_input, cursor),
-                                    hotkey_recording_id: hk_rec,
-                                };
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        crate::system_ui::SystemWindowView(
-                                            props.clone(),
-                                            sc,
-                                            Rc::clone(&sh),
+                                    }
+                                    AppId::Files => {
+                                        let sh = Rc::clone(&s_ws);
+                                        let disks = files_disks.expect("files disks");
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let (fs, hm) = {
+                                                    let s = sh.borrow();
+                                                    (s.files.clone(), s.sys.has_model)
+                                                };
+                                                crate::files_ui::FilesView(
+                                                    fs,
+                                                    disks,
+                                                    crate::files_ui::Cursors {
+                                                        search: typing(InputTarget::FilesSearch),
+                                                        name: typing(InputTarget::FilesName),
+                                                    },
+                                                    hm,
+                                                    rect.w,
+                                                    sc_fs_prev,
+                                                    UiHandle(Rc::clone(&sh)),
+                                                );
+                                            },
                                         );
-                                    },
-                                );
-                            }
-                            AppId::Terminal => {
-                                let tm = tm_ws.clone();
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        TerminalView(
-                                            tm.clone(),
-                                            typing(InputTarget::TerminalCmd),
-                                            sc,
-                                            Rc::clone(&sh),
+                                    }
+                                    AppId::Editor => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let (ed, caret_visible, hm) = {
+                                                    let s = sh.borrow();
+                                                    (
+                                                        s.editor.clone(),
+                                                        s.caret_visible,
+                                                        s.sys.has_model,
+                                                    )
+                                                };
+                                                EditorView(
+                                                    ed,
+                                                    typing(InputTarget::EditorName),
+                                                    typing(InputTarget::EditorBody),
+                                                    caret_visible,
+                                                    hm,
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
+                                            },
                                         );
-                                    },
-                                );
-                            }
-                            AppId::ComposeApp => {
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        crate::compose_rt::ComposeAppsView(rev.get());
-                                    },
-                                );
-                            }
-                            AppId::CranVr => {
-                                let (vr_snap, page_id) = {
-                                    let sh_b = s_ws.borrow();
-                                    (Rc::clone(&sh_b.vr_menu), sh_b.vr_page_id.clone())
-                                };
-                                let sh = Rc::clone(&s_ws);
-                                WindowFrame(
-                                    id,
-                                    rect,
-                                    subtitle,
-                                    is_foc,
-                                    floating,
-                                    is_max,
-                                    s_win,
-                                    move || {
-                                        crate::cranvr_ui::CranVrWindowView(
-                                            Rc::clone(&vr_snap),
-                                            page_id.clone(),
-                                            sc,
-                                            Rc::clone(&sh),
+                                    }
+                                    AppId::Web => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let (wb, hm) = {
+                                                    let s = sh.borrow();
+                                                    (s.web.clone(), s.sys.has_model)
+                                                };
+                                                WebView(
+                                                    wb,
+                                                    typing(InputTarget::WebQuery),
+                                                    hm,
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
+                                            },
                                         );
-                                    },
-                                );
+                                    }
+                                    AppId::Models => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let state = {
+                                                    let s = sh.borrow();
+                                                    ModelsState {
+                                                        models: s.discovered_models.clone(),
+                                                        active: s.active_model_idx,
+                                                        gpu_ready: s.gpu_ready,
+                                                        gpu_status: s.gpu_status.clone(),
+                                                        loading: s.loading_progress.clone(),
+                                                        error: s.load_error.clone(),
+                                                        scanned: s.models_scanned,
+                                                    }
+                                                };
+                                                ModelsView(state, sc, Rc::clone(&sh));
+                                            },
+                                        );
+                                    }
+                                    AppId::Triage => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let props = {
+                                                    let sh_b = sh.borrow();
+                                                    crate::system_ui::SystemViewProps {
+                                                        tab: sh_b.system_tab,
+                                                        cfg: crate::system_config::snapshot(),
+                                                        storage: sh_b.storage_snapshot.clone(),
+                                                        container_editor: sh_b
+                                                            .container_editor
+                                                            .clone(),
+                                                        installer_query: sh_b
+                                                            .installer_query
+                                                            .clone(),
+                                                        installer: Rc::new(
+                                                            crate::app_installer::snapshot(),
+                                                        ),
+                                                        report: sh_b.triage_report.clone(),
+                                                        memory: crate::memory_check::report(),
+                                                        has_model: sh_b.sys.has_model,
+                                                        sys: sh_b.sys.clone(),
+                                                        power_label: sh_b.power_label.clone(),
+                                                        ring0_unlocked: sh_b.ring0_unlocked,
+                                                        vr_connected:
+                                                            crate::vr_runtime::is_connected(),
+                                                        display_outputs: sh_b
+                                                            .display_outputs
+                                                            .clone(),
+                                                        virtual_displays: Rc::clone(
+                                                            &sh_b.virtual_displays,
+                                                        ),
+                                                        interfaces:
+                                                            crate::net::interface_summaries(),
+                                                        wifi_info: crate::wifi::status_info(),
+                                                        wifi_scans: crate::wifi::scan_results(),
+                                                        wifi_saved: crate::wifi::saved_profiles(),
+                                                        wifi_ui: sh_b.wifi.redacted_snapshot(),
+                                                        audio: crate::audio::snapshot(),
+                                                        input: (active_input, cursor),
+                                                        hotkey_recording_id: sh_b
+                                                            .hotkey_recording_id
+                                                            .clone(),
+                                                    }
+                                                };
+                                                crate::system_ui::SystemWindowView(
+                                                    props,
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
+                                            },
+                                        );
+                                    }
+                                    AppId::Terminal => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let tm = sh.borrow().terminal.clone();
+                                                TerminalView(
+                                                    tm,
+                                                    typing(InputTarget::TerminalCmd),
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
+                                            },
+                                        );
+                                    }
+                                    AppId::ComposeApp => {
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                crate::compose_rt::ComposeAppsView(rev.get());
+                                            },
+                                        );
+                                    }
+                                    AppId::CranVr => {
+                                        let sh = Rc::clone(&s_ws);
+                                        WindowFrame(
+                                            id,
+                                            rect,
+                                            subtitle,
+                                            is_foc,
+                                            floating,
+                                            is_max,
+                                            s_win,
+                                            move || {
+                                                let (vr_snap, page_id) = {
+                                                    let sh_b = sh.borrow();
+                                                    (
+                                                        Rc::clone(&sh_b.vr_menu),
+                                                        sh_b.vr_page_id.clone(),
+                                                    )
+                                                };
+                                                crate::cranvr_ui::CranVrWindowView(
+                                                    vr_snap,
+                                                    page_id,
+                                                    sc,
+                                                    Rc::clone(&sh),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
                             }
-                        });
+
+                            crate::live_window::V2Windows(rev.get(), Rc::clone(&s_ws));
+                            crate::tasks::TaskWindows(crate::tasks::view_revision(), front);
+                            crate::compose_rt::ComposeWindows(
+                                crate::compose_rt::view_revision(),
+                                front,
+                            );
+                            crate::interactive::Windows(crate::interactive::revision(), front);
+                            crate::native::Windows(crate::native::revision(), front);
+                            crate::embedded_apps::mount_all();
+                        },
+                    );
+
+                    if !crate::live_window::has_focused_fullscreen_v2_window()
+                        || bar.0.borrow().desktop.has_popover()
+                    {
+                        crate::dock_ui::DockArea(rev.get(), bar.clone());
                     }
-
-                    crate::live_window::V2Windows(rev.get(), Rc::clone(&s_ws));
-                    crate::tasks::TaskWindows(crate::tasks::view_revision(), front);
-                    crate::compose_rt::ComposeWindows(crate::compose_rt::view_revision(), front);
-                    crate::interactive::Windows(crate::interactive::revision(), front);
-                    crate::native::Windows(crate::native::revision(), front);
-                    crate::embedded_apps::mount_all();
-
-                },
-            );
-
-            if !crate::live_window::has_focused_fullscreen_v2_window()
-                || bar.0.borrow().desktop.has_popover()
-            {
-                crate::dock_ui::DockArea(rev.get(), bar.clone());
-            }
                 },
             );
             crate::launcher::LauncherWindow(rev.get(), handle.clone());

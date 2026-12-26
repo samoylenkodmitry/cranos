@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""A program that follows a file sees each write, also when another program opens the file at that moment.
+"""A reader and a shared mapping must see the bytes accepted by the file server.
 
-The guest is its own file server. It holds a write until the other program has read the old text.
+The guest holds each write until a second opener reads the old text or edits a different byte.
 """
 import argparse
 from pathlib import Path
@@ -20,7 +20,7 @@ def main():
         tmp = Path(folder)
         with Machine(args, tsc_khz(tmp), 2, tmp, start_disk(tmp, "old_page.c")) as machine:
             machine.until("OLD-PAGE-DONE")
-    print("PASS an append and a change were in the open file of a second program")
+    print("PASS the open file kept the accepted bytes. Mapped edits survived a sync and reopen.")
 
 
 if __name__ == "__main__":

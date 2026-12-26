@@ -8,11 +8,11 @@
 //!   VRAM-to-PDISP scanout (`vkQueuePresentKHR` -> `nvgpu_ui::present_vram_rect`)
 //! - Native VirtIO-GPU Venus (`vn_protocol`) binary wire command stream decoder/executor.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu;
@@ -35,6 +35,7 @@ use crate::nvgpu_ui;
 use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
+use cranos_runtime::live_surface_batch::{FlatHandleMap, decode_hex_into, write_hex_lower};
 use cranos_runtime::vulkan::{
     AcquiredStereoEyePair, BandPresentOutcome, CommandBuffer, CompositeDestination, DisplayRect,
     PhysicalDeviceProperties, RecordedCmd, StereoSwapchain, SubmittedStereoFrame, SurfaceBinding,
@@ -131,8 +132,10 @@ pub struct NativeVulkanDevice {
     pub props: PhysicalDeviceProperties,
     pub state: VulkanDeviceState,
     vram: VramSlab,
-    pipelines: BTreeMap<VkPipeline, NativePipeline>,
+    pipelines: FlatHandleMap<NativePipeline>,
     next_pipeline: u64,
+    submit_pb: Vec<u32>,
+    submit_transient_vram: Vec<VkDeviceMemory>,
 }
 
 struct KernelVenusBackend<'a> {
@@ -225,8 +228,10 @@ impl NativeVulkanDevice {
             props: PhysicalDeviceProperties::turing_tu106m(vram_bytes, 256u64 << 20),
             state: VulkanDeviceState::new(),
             vram: VramSlab::new(slab.gpu_va, slab.size),
-            pipelines: BTreeMap::new(),
+            pipelines: FlatHandleMap::with_capacity(16),
             next_pipeline: 1,
+            submit_pb: Vec::with_capacity(192),
+            submit_transient_vram: Vec::new(),
         })
     }
 
@@ -320,7 +325,7 @@ impl NativeVulkanDevice {
         let handle = VkPipeline(self.next_pipeline);
         self.next_pipeline += 1;
         self.pipelines.insert(
-            handle,
+            handle.0,
             NativePipeline::Graphics {
                 vs_mem,
                 fs_mem,
@@ -472,7 +477,7 @@ impl NativeVulkanDevice {
         let handle = VkPipeline(self.next_pipeline);
         self.next_pipeline += 1;
         self.pipelines.insert(
-            handle,
+            handle.0,
             NativePipeline::Compute {
                 prog_mem,
                 prog_va,
@@ -486,7 +491,7 @@ impl NativeVulkanDevice {
     }
 
     pub fn destroy_pipeline(&mut self, pipeline: VkPipeline) -> bool {
-        let Some(p) = self.pipelines.remove(&pipeline) else {
+        let Some(p) = self.pipelines.remove(pipeline.0) else {
             return false;
         };
         match p {
@@ -705,8 +710,13 @@ impl NativeVulkanDevice {
             return Err(String::from("cannot submit recording CommandBuffer"));
         }
         let t0 = cpu::now_nanos();
-        let mut pb: Vec<u32> = Vec::with_capacity(192);
-        let mut transient_vram: Vec<VkDeviceMemory> = Vec::new();
+        let mut pb = core::mem::take(&mut self.submit_pb);
+        pb.clear();
+        if pb.capacity() < 192 {
+            pb.reserve(192);
+        }
+        let mut transient_vram = core::mem::take(&mut self.submit_transient_vram);
+        transient_vram.clear();
         let mut active_compute: Option<NativePipeline> = None;
         let mut render_passes = 0u64;
         let mut dispatches = 0u64;
@@ -780,7 +790,7 @@ impl NativeVulkanDevice {
                 } => {
                     let pipe = *self
                         .pipelines
-                        .get(&pipeline)
+                        .get(pipeline.0)
                         .ok_or_else(|| String::from("invalid VkPipeline"))?;
                     match (bind_point, pipe) {
                         (
@@ -1080,8 +1090,15 @@ impl NativeVulkanDevice {
         {
             exec_err = Some(e);
         }
-        for mem in transient_vram {
+        for mem in transient_vram.drain(..) {
             let _ = self.free_vram(mem);
+        }
+        pb.clear();
+        if pb.capacity() <= 8192 {
+            self.submit_pb = pb;
+        }
+        if transient_vram.capacity() <= 64 {
+            self.submit_transient_vram = transient_vram;
         }
         if let Some(e) = exec_err {
             return Err(e);
@@ -1190,13 +1207,24 @@ pub fn status_json() -> String {
     let gop = nvgpu_ui::gop_geometry();
     let head = nvgpu_ui::raster_head_pos();
     let slab_mib = VULKAN_SLAB.lock().map_or(0, |s| s.size >> 20);
-    format!(
-        "{{\"ready\":{},\"gpu_service_active\":{},\"vram_mode\":{:?},\"slab_mib\":{},\"gop_size\":{:?},\"pdisp_vline\":{},\"total_submits\":{},\"total_render_passes\":{},\"total_compute_dispatches\":{},\"total_dma_copies\":{},\"total_zero_copy_presents\":{},\"total_venus_cmds\":{},\"last_us\":{{\"render_3d\":{},\"compute\":{},\"dma_1mib\":{},\"present\":{},\"venus_roundtrip\":{}}}}}",
+    let mut out = String::with_capacity(384);
+    let _ = write!(
+        out,
+        "{{\"ready\":{},\"gpu_service_active\":{},\"vram_mode\":{:?},\"slab_mib\":{},\"gop_size\":\"",
         nvgpu_exec::is_compute_ready() && nvgpu_ui::is_ready(),
         gpu_leased_to_vm(),
         vram_arbiter::mode().as_str(),
         slab_mib,
-        gop.map(|(w, h, _, _)| format!("{w}x{h}")).unwrap_or_else(|| String::from("none")),
+    );
+    match gop {
+        Some((w, h, _, _)) => {
+            let _ = write!(out, "{w}x{h}");
+        }
+        None => out.push_str("none"),
+    }
+    let _ = write!(
+        out,
+        "\",\"pdisp_vline\":{},\"total_submits\":{},\"total_render_passes\":{},\"total_compute_dispatches\":{},\"total_dma_copies\":{},\"total_zero_copy_presents\":{},\"total_venus_cmds\":{},\"last_us\":{{\"render_3d\":{},\"compute\":{},\"dma_1mib\":{},\"present\":{},\"venus_roundtrip\":{}}}}}",
         head.map_or(0, |p| p.vline),
         TOTAL_SUBMITS.load(Ordering::Relaxed),
         TOTAL_RENDER_PASSES.load(Ordering::Relaxed),
@@ -1209,7 +1237,8 @@ pub fn status_json() -> String {
         LAST_DMA_US.load(Ordering::Relaxed),
         LAST_PRESENT_US.load(Ordering::Relaxed),
         LAST_VENUS_US.load(Ordering::Relaxed),
-    )
+    );
+    out
 }
 
 /// Runs a full bare-metal CranOS Vulkan 1.2 hardware proof on the live RTX 2070 (`TU106M`)
@@ -1667,40 +1696,22 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
 /// Decodes a hex-encoded VirtIO-GPU Venus wire stream and executes it natively on bare-metal
 /// CranOS Vulkan (`NativeVulkanDevice`) with zero Linux `gpu-service` VM.
 pub fn execute_venus_hex(hex: &str) -> Result<String, String> {
-    let hex = hex.trim();
-    if hex.is_empty() || !hex.len().is_multiple_of(2) || hex.len() > 131_072 {
-        return Err(String::from("invalid Venus hex command stream length"));
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    let raw = hex.as_bytes();
-    let hex_val = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    for pair in raw.chunks_exact(2) {
-        let hi = hex_val(pair[0]).ok_or_else(|| String::from("invalid hex nibble"))?;
-        let lo = hex_val(pair[1]).ok_or_else(|| String::from("invalid hex nibble"))?;
-        bytes.push((hi << 4) | lo);
-    }
+    let mut bytes = Vec::new();
+    decode_hex_into(hex, 131_072, &mut bytes).map_err(String::from)?;
     let _ = ensure_turing_ready()?;
     let mut dev = NativeVulkanDevice::create()?;
     let t0 = cpu::now_nanos();
     let (cmds, reply_bytes) = dev.execute_venus_stream(&bytes)?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
-    let mut reply_hex = String::with_capacity(reply_bytes.len() * 2);
-    for b in &reply_bytes {
-        use core::fmt::Write;
-        let _ = write!(&mut reply_hex, "{b:02x}");
-    }
-    Ok(format!(
-        "{{\"ok\":true,\"linux_gpu_vm_used\":false,\"cmds\":{},\"reply_bytes\":{},\"us\":{},\"reply_hex\":{:?}}}\n",
+    let mut out = String::with_capacity(112 + reply_bytes.len().saturating_mul(2));
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"linux_gpu_vm_used\":false,\"cmds\":{},\"reply_bytes\":{},\"us\":{},\"reply_hex\":\"",
         cmds,
         reply_bytes.len(),
         us,
-        reply_hex,
-    ))
+    );
+    write_hex_lower(&mut out, &reply_bytes);
+    out.push_str("\"}\n");
+    Ok(out)
 }

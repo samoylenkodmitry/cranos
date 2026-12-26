@@ -112,14 +112,14 @@ static void write_file(const char *path, const char *text) {
 }
 
 /* A program reads files while Linux has not sent all their writes. */
-static void read_unsent_files(const char *kind) {
+static void read_unsent_files(const char *kind, int cached) {
     fflush(stdout);
     pid_t program = fork();
     if (program == 0) {
-        int reads = 0;
-        const char *fault = chdir(in(g_files, "home")) ? "the home" : check_unsent_files(&reads);
+        int reads = 0, zeros = 0;
+        const char *fault = chdir(in(g_files, "home")) ? "the home" : check_unsent_files(&reads, cached ? NULL : &zeros);
         if (fault) fprintf(stderr, "test_vfs_layers: %s: %s: %s\n", kind, fault, strerror(errno));
-        else printf("test_vfs_layers: %s: %d reads of a growing log\n", kind, reads);
+        else printf("test_vfs_layers: %s: %d reads of a growing log, %d had zeros until a new open\n", kind, reads, zeros);
         fflush(stdout);
         _exit(fault != NULL);
     }
@@ -444,7 +444,7 @@ static void test_write_cache(int own_times) {
     assert(close(fd) == 0);
     SAME(on_disk("/home/movie"), "short end");
 
-    read_unsent_files("with the cache");
+    read_unsent_files("with the cache", 1);
 
     /* A folder outside the home has no cache for writes. */
     fd = open(in(g_files, "mounts/docs/letter"), O_WRONLY | O_CREAT, 0644);
@@ -466,7 +466,7 @@ static void test_write_cache(int own_times) {
         snprintf(path, sizeof(path), "home/%s", *name);
         assert(unlink(in(g_files, path)) == 0);
     }
-    read_unsent_files("without the cache");
+    read_unsent_files("without the cache", 0);
     stop();
 }
 

@@ -158,7 +158,7 @@ static void both(void) {
 static void sizes(void) {
     char text[32];
     int reads = 0;
-    const char *fault = check_unsent_files(&reads);
+    const char *fault = check_unsent_files(&reads, NULL);
     if (fault)
         fail(fault);
     int len = snprintf(text, sizeof(text), "%d\n", reads), file = open("sizes-done", O_WRONLY | O_CREAT | O_EXCL, 0600);

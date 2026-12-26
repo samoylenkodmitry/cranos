@@ -96,8 +96,18 @@ static const char *write_to_the_last_page(void) {
     return munmap(map, UNSENT_MIB) || close(file) ? "the end of a mapping" : NULL;
 }
 
-/* A process writes a log for 4 s. This process reads it to the end all the time with an open file and with a new one. */
-static const char *read_a_growing_log(int *reads) {
+/* The disk has this part of the log. A new open makes Linux read it again. */
+static int is_right_after_an_open(size_t at, size_t end) {
+    int file = open("growing", O_RDONLY), right = file >= 0 && !is_wrong(file, at, end, 1);
+    if (file >= 0) close(file);
+    return right;
+}
+
+/* A process writes a log for 4 s. This process reads it to the end all the time with an open file and with a new one.
+ * Without the write cache Linux can keep zeros at the new end: another open drops the page between the copy of the
+ * text and the request to the disk, and the next read brings the old page back (#415 point 140). `zeros` counts these
+ * reads. NULL allows none. */
+static const char *read_a_growing_log(int *reads, int *zeros) {
     int log = open("growing", O_RDONLY | O_CREAT | O_EXCL, 0600), status = 0, ended = 0;
     if (log < 0) return "a new log";
     pid_t writer = fork();
@@ -120,7 +130,8 @@ static const char *read_a_growing_log(int *reads) {
         } else if (is_wrong(log, size, (size_t)now.st_size, 1)) {
             /* Without the write cache Linux can tell a new size just before it has the text. The next read has it. */
             if (errno == ENODATA && !ended) continue;
-            fault = "the new end of a log";
+            if (zeros && errno == 0 && is_right_after_an_open(size, (size_t)now.st_size)) ++*zeros;
+            else fault = "the new end of a log";
         }
         size = (size_t)now.st_size;
         int again = open("growing", O_RDONLY);
@@ -158,12 +169,12 @@ static const char *sync_after_a_delete(void) {
     return close(home) ? "the close of a folder" : NULL;
 }
 
-/* Returns NULL or the first fault. errno has its error. */
-static const char *check_unsent_files(int *reads) {
+/* Returns NULL or the first fault. errno has its error. A folder with the write cache gives no `zeros`. */
+static const char *check_unsent_files(int *reads, int *zeros) {
     const char *fault = write_behind_a_hole();
     fault = fault ? fault : append_to_an_old_file();
     fault = fault ? fault : write_to_the_last_page();
     fault = fault ? fault : sync_after_a_delete();
-    return fault ? fault : read_a_growing_log(reads);
+    return fault ? fault : read_a_growing_log(reads, zeros);
 }
 #endif

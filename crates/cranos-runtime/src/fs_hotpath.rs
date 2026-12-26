@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! Zero-allocation ext4 and NTFS metadata parsing, binary-search extent lookup,
-//! contiguous extent coalescing, streaming data-run decoding, and UTF-16LE matching.
+//! Zero-allocation ext4, NTFS, FAT32, GPT, and block-DMA metadata parsing, binary-search
+//! extent lookup, contiguous run coalescing, streaming data-run decoding, and UTF-16LE matching.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -494,4 +494,586 @@ pub fn ntfs_index_find_child(node: &[u8], target: &str, hide_meta: bool) -> Opti
         pos += entry_len;
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// FAT32 zero-allocation LFN/8.3 directory search & contiguous cluster runs
+// ---------------------------------------------------------------------------
+
+const FAT32_DELETED: u8 = 0xE5;
+const FAT32_LONG_NAME: u8 = 0x0F;
+const FAT32_LFN_OFFS: [usize; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+
+/// Stack-allocated VFAT Long File Name accumulator holding up to 20 chunks (260 UTF-16 units)
+/// with zero heap allocations and no post-hoc sorting.
+#[derive(Clone, Debug)]
+pub struct Fat32LfnAccum {
+    units: [u16; 260],
+    lens: [u8; 20],
+    present_mask: u32,
+    total_units: u16,
+}
+
+impl Default for Fat32LfnAccum {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fat32LfnAccum {
+    /// Creates an empty VFAT LFN accumulator.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            units: [0; 260],
+            lens: [0; 20],
+            present_mask: 0,
+            total_units: 0,
+        }
+    }
+
+    /// Clears any accumulated LFN fragments.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.present_mask = 0;
+        self.total_units = 0;
+    }
+
+    /// Returns `true` when no LFN fragments are pending for the next short directory entry.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.present_mask == 0
+    }
+
+    /// Ingests one 32-byte raw VFAT LFN directory entry (`attr == 0x0F`).
+    ///
+    /// Entries with bit `0x40` reset prior fragments so power-loss orphans are discarded.
+    /// Out-of-range sequence numbers (`0` or `> 20`) are ignored fail-closed.
+    #[inline]
+    pub fn push_entry(&mut self, entry: &[u8]) {
+        if entry.len() < 32 {
+            return;
+        }
+        if (entry[0] & 0x40) != 0 {
+            self.clear();
+        }
+        let seq = entry[0] & 0x3F;
+        if seq == 0 || seq > 20 {
+            return;
+        }
+        let idx = (seq - 1) as usize;
+        let bit = 1u32 << idx;
+        let prev_len = if (self.present_mask & bit) != 0 {
+            usize::from(self.lens[idx])
+        } else {
+            0
+        };
+        let dst = &mut self.units[idx * 13..(idx + 1) * 13];
+        let mut len = 0usize;
+        for &o in &FAT32_LFN_OFFS {
+            let ch = le16(entry, o);
+            if ch == 0x0000 || ch == 0xFFFF {
+                break;
+            }
+            dst[len] = ch;
+            len += 1;
+        }
+        self.lens[idx] = len as u8;
+        self.present_mask |= bit;
+        self.total_units = (usize::from(self.total_units) - prev_len + len) as u16;
+    }
+
+    #[inline]
+    fn contiguous_slice(&self) -> Option<&[u16]> {
+        let count = self.present_mask.count_ones() as usize;
+        if count == 0 || self.present_mask != ((1u32 << count) - 1) {
+            return None;
+        }
+        let expected = (count - 1) * 13 + usize::from(self.lens[count - 1]);
+        if usize::from(self.total_units) == expected {
+            Some(&self.units[..expected])
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` when the accumulated LFN matches `target` ASCII case-insensitively with
+    /// zero heap allocations.
+    pub fn eq_ignore_ascii_case(&self, target: &str) -> bool {
+        if let Some(slice) = self.contiguous_slice() {
+            if target.is_ascii() {
+                if slice.len() != target.len() {
+                    return false;
+                }
+                return slice
+                    .iter()
+                    .zip(target.as_bytes())
+                    .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b));
+            }
+            return utf16_slice_eq_ignore_ascii_case(slice, target);
+        }
+
+        // General path for sparse/truncated out-of-spec LFN chunk sequences.
+        let mut mask = self.present_mask;
+        if target.is_ascii() {
+            if usize::from(self.total_units) != target.len() {
+                return false;
+            }
+            let tb = target.as_bytes();
+            let mut pos = 0usize;
+            while mask != 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let chunk = &self.units[idx * 13..idx * 13 + usize::from(self.lens[idx])];
+                for &u in chunk {
+                    if u > 0x7F || !(u as u8).eq_ignore_ascii_case(&tb[pos]) {
+                        return false;
+                    }
+                    pos += 1;
+                }
+            }
+            return pos == tb.len();
+        }
+
+        let mut compact = [0u16; 260];
+        let mut n = 0usize;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let len = usize::from(self.lens[idx]);
+            compact[n..n + len].copy_from_slice(&self.units[idx * 13..idx * 13 + len]);
+            n += len;
+        }
+        utf16_slice_eq_ignore_ascii_case(&compact[..n], target)
+    }
+
+    /// Returns `true` when the accumulated LFN is exactly `"."` or `".."`.
+    #[inline]
+    pub fn is_dot_entry(&self) -> bool {
+        self.eq_ignore_ascii_case(".") || self.eq_ignore_ascii_case("..")
+    }
+
+    /// Decodes the accumulated LFN directly into `out`, clearing prior contents and reusing
+    /// its capacity.
+    pub fn decode_into(&self, out: &mut String) {
+        out.clear();
+        if let Some(slice) = self.contiguous_slice() {
+            decode_utf16_units_into(slice, out);
+            return;
+        }
+        let mut compact = [0u16; 260];
+        let mut n = 0usize;
+        let mut mask = self.present_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let len = usize::from(self.lens[idx]);
+            compact[n..n + len].copy_from_slice(&self.units[idx * 13..idx * 13 + len]);
+            n += len;
+        }
+        decode_utf16_units_into(&compact[..n], out);
+    }
+
+    /// Decodes the accumulated LFN into a single pre-sized `String`.
+    pub fn decode_string(&self) -> String {
+        let mut out = String::with_capacity(usize::from(self.total_units));
+        self.decode_into(&mut out);
+        out
+    }
+}
+
+fn utf16_slice_eq_ignore_ascii_case(units: &[u16], target: &str) -> bool {
+    let mut decoded = core::char::decode_utf16(units.iter().copied());
+    let mut target_chars = target.chars();
+    loop {
+        match (decoded.next(), target_chars.next()) {
+            (None, None) => return true,
+            (Some(res), Some(tc)) => {
+                let dc = res.unwrap_or(char::REPLACEMENT_CHARACTER);
+                let matched = if dc.is_ascii() && tc.is_ascii() {
+                    (dc as u8).eq_ignore_ascii_case(&(tc as u8))
+                } else {
+                    dc == tc
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn decode_utf16_units_into(units: &[u16], out: &mut String) {
+    out.reserve(units.len());
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let u = units[idx];
+        if u >= 0x80 {
+            break;
+        }
+        out.push(u as u8 as char);
+        idx += 1;
+    }
+    if idx < units.len() {
+        for r in core::char::decode_utf16(units[idx..].iter().copied()) {
+            out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+}
+
+/// Formats an 11-byte FAT32 8.3 short directory entry name (`BASE[.EXT]`).
+pub fn fat32_format_short_name(raw: &[u8]) -> String {
+    if raw.len() < 11 {
+        return String::new();
+    }
+    let base = core::str::from_utf8(&raw[0..8]).unwrap_or("").trim_end();
+    let ext = core::str::from_utf8(&raw[8..11]).unwrap_or("").trim_end();
+    let mut out = String::with_capacity(base.len() + usize::from(!ext.is_empty()) + ext.len());
+    out.push_str(base);
+    if !ext.is_empty() {
+        out.push('.');
+        out.push_str(ext);
+    }
+    out
+}
+
+/// Zero-allocation equivalence check matching `fat32_format_short_name(raw).eq_ignore_ascii_case(target)`.
+#[inline]
+pub fn fat32_short_name_eq_ignore_ascii_case(raw: &[u8], target: &str) -> bool {
+    if raw.len() < 11 {
+        return target.is_empty();
+    }
+    let base = core::str::from_utf8(&raw[0..8]).unwrap_or("").trim_end();
+    let ext = core::str::from_utf8(&raw[8..11]).unwrap_or("").trim_end();
+    if ext.is_empty() {
+        return base.eq_ignore_ascii_case(target);
+    }
+    let need_len = base.len() + 1 + ext.len();
+    if target.len() != need_len || target.as_bytes()[base.len()] != b'.' {
+        return false;
+    }
+    base.eq_ignore_ascii_case(&target[..base.len()])
+        && ext.eq_ignore_ascii_case(&target[base.len() + 1..])
+}
+
+/// Compact metadata for one matched FAT32 directory entry (zero heap allocations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fat32RawEntry {
+    pub is_dir: bool,
+    pub first_cluster: u32,
+    pub size: u32,
+    pub entry_disk_byte: u64,
+}
+
+/// Outcome of scanning one FAT32 directory cluster for a target entry name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fat32DirSearch {
+    Found(Fat32RawEntry),
+    EndOfDir,
+    Continue,
+}
+
+/// Scans one FAT32 directory cluster buffer for `target` (ASCII case-insensitive) with zero
+/// heap allocations, updating `lfn` across cluster boundaries and skipping `"."` / `".."`.
+pub fn fat32_find_entry_in_cluster(
+    base_disk_byte: u64,
+    cbuf: &[u8],
+    lfn: &mut Fat32LfnAccum,
+    target: &str,
+) -> Fat32DirSearch {
+    let target_is_dot = target == "." || target == "..";
+    let (slots, _) = cbuf.as_chunks::<32>();
+    for (idx, d) in slots.iter().enumerate() {
+        if d[0] == 0x00 {
+            return Fat32DirSearch::EndOfDir;
+        }
+        if d[0] == FAT32_DELETED {
+            lfn.clear();
+            continue;
+        }
+        let attr = d[11];
+        if attr == FAT32_LONG_NAME {
+            lfn.push_entry(d);
+            continue;
+        }
+        if (attr & 0x08) != 0 {
+            lfn.clear();
+            continue;
+        }
+        let matched = if !lfn.is_empty() {
+            let hit = !target_is_dot && !lfn.is_dot_entry() && lfn.eq_ignore_ascii_case(target);
+            lfn.clear();
+            hit
+        } else {
+            !target_is_dot
+                && !fat32_short_name_eq_ignore_ascii_case(&d[0..11], ".")
+                && !fat32_short_name_eq_ignore_ascii_case(&d[0..11], "..")
+                && fat32_short_name_eq_ignore_ascii_case(&d[0..11], target)
+        };
+        if matched {
+            let hi = u32::from(le16(d, 20));
+            let lo = u32::from(le16(d, 26));
+            return Fat32DirSearch::Found(Fat32RawEntry {
+                is_dir: (attr & 0x10) != 0,
+                first_cluster: (hi << 16) | lo,
+                size: le32(d, 28),
+                entry_disk_byte: base_disk_byte.saturating_add((idx * 32) as u64),
+            });
+        }
+    }
+    Fat32DirSearch::Continue
+}
+
+/// One maximal contiguous run of FAT32 clusters (`start_cluster..start_cluster + count`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fat32ClusterRun {
+    pub start_cluster: u32,
+    pub count: usize,
+}
+
+/// Zero-allocation iterator coalescing adjacent FAT32 clusters into contiguous runs,
+/// optionally split at `max_run_clusters` per I/O transfer.
+#[derive(Clone, Debug)]
+pub struct Fat32ClusterRunIter<'a> {
+    chain: &'a [u32],
+    pos: usize,
+    max_run_clusters: usize,
+}
+
+impl<'a> Fat32ClusterRunIter<'a> {
+    /// Creates an iterator coalescing arbitrarily long contiguous cluster runs.
+    #[inline]
+    pub const fn new(chain: &'a [u32]) -> Self {
+        Self {
+            chain,
+            pos: 0,
+            max_run_clusters: usize::MAX,
+        }
+    }
+
+    /// Creates an iterator coalescing contiguous cluster runs up to `max_run_clusters` each
+    /// (clamped to at least 1).
+    #[inline]
+    pub fn with_max_run(chain: &'a [u32], max_run_clusters: usize) -> Self {
+        Self {
+            chain,
+            pos: 0,
+            max_run_clusters: max_run_clusters.max(1),
+        }
+    }
+}
+
+impl Iterator for Fat32ClusterRunIter<'_> {
+    type Item = Fat32ClusterRun;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.chain.len() {
+            return None;
+        }
+        let start_cluster = self.chain[self.pos];
+        let mut count = 1usize;
+        let mut prev = start_cluster;
+        while count < self.max_run_clusters && self.pos + count < self.chain.len() {
+            let next = self.chain[self.pos + count];
+            if prev.checked_add(1) != Some(next) {
+                break;
+            }
+            prev = next;
+            count += 1;
+        }
+        self.pos += count;
+        Some(Fat32ClusterRun {
+            start_cluster,
+            count,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPT header & partition entry parsing (zero allocations)
+// ---------------------------------------------------------------------------
+
+/// Parsed GPT header metadata bounded fail-closed for bare-metal partition scanning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptHeader {
+    pub part_lba: u64,
+    pub num_parts: usize,
+    pub entry_size: usize,
+}
+
+/// Parsed single GPT partition entry view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GptEntryView {
+    pub guid: [u8; 16],
+    pub kind: &'static str,
+    pub start_lba: u64,
+    pub end_lba: u64,
+}
+
+/// Validates and parses an LBA-1 GPT header sector fail-closed.
+#[inline]
+pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
+    if sector.len() < 92 || &sector[0..8] != b"EFI PART" {
+        return None;
+    }
+    let part_lba = le64(sector, 72);
+    let num_parts = le32(sector, 80).min(32) as usize;
+    let entry_size = le32(sector, 84).clamp(128, 512) as usize;
+    Some(GptHeader {
+        part_lba,
+        num_parts,
+        entry_size,
+    })
+}
+
+/// Maps a 16-byte mixed-endian GPT partition type GUID to its CranOS label.
+pub fn decode_gpt_type_guid(g: &[u8]) -> &'static str {
+    if g.len() < 16 {
+        return "Unknown";
+    }
+    const EFI_SYS: [u8; 16] = [
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+        0x3B,
+    ];
+    const LINUX_FS: [u8; 16] = [
+        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
+        0xE4,
+    ];
+    const LINUX_SWAP: [u8; 16] = [
+        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F,
+        0x4F,
+    ];
+    const MS_BASIC: [u8; 16] = [
+        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99,
+        0xC7,
+    ];
+    const MS_RES: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
+        0xAE,
+    ];
+    const MS_RECOV: [u8; 16] = [
+        0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6,
+        0xAC,
+    ];
+    let g16 = &g[0..16];
+    if g16 == EFI_SYS {
+        "EFI System"
+    } else if g16 == LINUX_FS {
+        "Linux Data"
+    } else if g16 == LINUX_SWAP {
+        "Linux Swap"
+    } else if g16 == MS_BASIC {
+        "Windows/NTFS"
+    } else if g16 == MS_RES {
+        "MS Reserved"
+    } else if g16 == MS_RECOV {
+        "Win Recovery"
+    } else {
+        "GPT Part"
+    }
+}
+
+/// Parses one raw GPT partition entry slice (`>= 128` bytes), returning `None` for unused entries.
+#[inline]
+pub fn parse_gpt_entry(entry: &[u8]) -> Option<GptEntryView> {
+    if entry.len() < 128 || entry[0..16].iter().all(|&x| x == 0) {
+        return None;
+    }
+    let mut guid = [0u8; 16];
+    guid.copy_from_slice(&entry[16..32]);
+    Some(GptEntryView {
+        guid,
+        kind: decode_gpt_type_guid(&entry[0..16]),
+        start_lba: le64(entry, 32),
+        end_lba: le64(entry, 40),
+    })
+}
+
+/// Appends the printable ASCII characters of a GPT partition entry's UTF-16LE name directly into
+/// `out` without allocating an intermediate `String`.
+pub fn gpt_entry_name_ascii_push(entry: &[u8], out: &mut String) {
+    for ch_i in 0..36 {
+        let off = 56 + ch_i * 2;
+        if off + 1 >= entry.len() {
+            break;
+        }
+        let code = le16(entry, off);
+        if code == 0 {
+            break;
+        }
+        if (0x20..=0x7E).contains(&code) {
+            out.push(code as u8 as char);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aligned-interior DMA transfer splitting (AHCI / block drivers)
+// ---------------------------------------------------------------------------
+
+/// Partition of a byte-granular block transfer `[byte_off .. byte_off + len)` into an optional
+/// bounce head, a direct-DMA sector-aligned interior, and an optional bounce tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectorTransferPlan {
+    pub head_bytes: usize,
+    pub aligned_lba: u64,
+    pub aligned_sectors: usize,
+    pub aligned_dst_off: usize,
+    pub tail_bytes: usize,
+}
+
+/// Plans a byte-granular DMA transfer so only unaligned edge sectors bounce while any
+/// sector-aligned interior whose physical destination is 4-byte aligned DMAs directly.
+///
+/// Guarantees `head_bytes + aligned_sectors * sector_size + tail_bytes == len` for all inputs.
+#[inline]
+pub fn plan_sector_dma_transfer(
+    byte_off: u64,
+    len: usize,
+    sector_size: usize,
+    dst_phys: u64,
+    dma_reachable: bool,
+) -> SectorTransferPlan {
+    let bounce_all = SectorTransferPlan {
+        head_bytes: len,
+        aligned_lba: 0,
+        aligned_sectors: 0,
+        aligned_dst_off: 0,
+        tail_bytes: 0,
+    };
+    if len == 0 || sector_size == 0 || !dma_reachable {
+        return bounce_all;
+    }
+    let ss = sector_size as u64;
+    let lead = (byte_off % ss) as usize;
+    let head_bytes = if lead == 0 {
+        0
+    } else {
+        (sector_size - lead).min(len)
+    };
+    let rem = len - head_bytes;
+    let aligned_sectors = rem / sector_size;
+    if aligned_sectors == 0 {
+        return bounce_all;
+    }
+    let Some(interior_off) = byte_off.checked_add(head_bytes as u64) else {
+        return bounce_all;
+    };
+    let Some(interior_dst_phys) = dst_phys.checked_add(head_bytes as u64) else {
+        return bounce_all;
+    };
+    if (interior_dst_phys & 3) != 0 {
+        return bounce_all;
+    }
+    let tail_bytes = rem - aligned_sectors * sector_size;
+    SectorTransferPlan {
+        head_bytes,
+        aligned_lba: interior_off / ss,
+        aligned_sectors,
+        aligned_dst_off: head_bytes,
+        tail_bytes,
+    }
 }

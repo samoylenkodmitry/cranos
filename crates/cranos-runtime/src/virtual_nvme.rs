@@ -9,13 +9,12 @@
 use alloc::boxed::Box;
 use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
-use crate::win_snapshot::bin::{BinReader, BinWriter};
+use crate::win_snapshot::bin::BinReader;
 
 pub const VIRTUAL_NVME_BAR0_GPA: u64 = 0xC200_0000;
 pub const VIRTUAL_NVME_BAR0_SIZE: u64 = 0x4000;
@@ -400,6 +399,13 @@ struct CowSlabPool {
     slab_max_pages: usize,
 }
 
+enum StagedEdge {
+    None,
+    Zero,
+    PreallocSlot { slot: u32, from_free: bool },
+    OwnedBuf(Box<[u8]>),
+}
+
 impl CowSlabPool {
     const fn new(slab_max_pages: usize) -> Self {
         Self {
@@ -427,9 +433,9 @@ impl CowSlabPool {
         self.free.len() + tail
     }
 
-    fn take_preallocated_slot(&mut self) -> u32 {
+    fn take_preallocated_slot_tracked(&mut self) -> (u32, bool) {
         if let Some(slot) = self.free.pop() {
-            return slot;
+            return (slot, true);
         }
         let (mut chunk_idx, mut next_page) = self.cursor;
         while chunk_idx < self.chunks.len()
@@ -440,7 +446,11 @@ impl CowSlabPool {
         }
         let slot = ((chunk_idx as u32) << 8) | (next_page as u32);
         self.cursor = (chunk_idx, next_page + 1);
-        slot
+        (slot, false)
+    }
+
+    fn take_preallocated_slot(&mut self) -> u32 {
+        self.take_preallocated_slot_tracked().0
     }
 
     fn init_new_page_slot(
@@ -448,21 +458,30 @@ impl CowSlabPool {
         page_idx: u64,
         first_page: u64,
         last_page: u64,
-        staged_first: &mut Option<Box<[u8]>>,
-        staged_last: &mut Option<Box<[u8]>>,
+        staged_first: &mut StagedEdge,
+        staged_last: &mut StagedEdge,
     ) -> u32 {
-        let slot = self.take_preallocated_slot();
-        let dst_page = self.slot_slice_mut(slot);
-        if page_idx == first_page
-            && let Some(p) = staged_first.take()
-        {
-            dst_page.copy_from_slice(&p);
-        } else if page_idx == last_page
-            && let Some(p) = staged_last.take()
-        {
-            dst_page.copy_from_slice(&p);
+        let edge = if page_idx == first_page {
+            core::mem::replace(staged_first, StagedEdge::None)
+        } else if page_idx == last_page {
+            core::mem::replace(staged_last, StagedEdge::None)
+        } else {
+            StagedEdge::None
+        };
+        match edge {
+            StagedEdge::PreallocSlot { slot, .. } => slot,
+            StagedEdge::Zero => {
+                let slot = self.take_preallocated_slot();
+                self.slot_slice_mut(slot).fill(0);
+                slot
+            }
+            StagedEdge::OwnedBuf(p) => {
+                let slot = self.take_preallocated_slot();
+                self.slot_slice_mut(slot).copy_from_slice(&p);
+                slot
+            }
+            StagedEdge::None => self.take_preallocated_slot(),
         }
-        slot
     }
 }
 
@@ -618,33 +637,88 @@ impl CowOverlay {
         }
 
         // 2. Stage clean partial edge pages before allocating slabs or mutating existing pages.
-        let mut stage_edge = |page_idx: u64| -> Result<Option<Box<[u8]>>, CowRejectReason> {
-            let need_backing = match self.pages.get(&page_idx) {
-                Some(&slot) if slot != COW_DROPPED => return Ok(None),
-                Some(_) => false,
-                None => true,
-            };
-            let mut page = try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
-            if need_backing
-                && !read_backing(page_idx.saturating_mul(COW_PAGE_BYTES as u64), &mut page)
-            {
-                return Err(CowRejectReason::BackingReadFailed);
+        let edge_state = |pages: &BTreeMap<u64, u32>, page_idx: u64| -> Option<bool> {
+            match pages.get(&page_idx) {
+                Some(&slot) if slot != COW_DROPPED => None,
+                Some(_) => Some(false),
+                None => Some(true),
             }
-            Ok(Some(page))
         };
         let first_off = (byte_off & 4095) as usize;
         let first_take = src.len().min(COW_PAGE_BYTES - first_off);
-        let mut staged_first = if first_off != 0 || first_take != COW_PAGE_BYTES {
-            stage_edge(first_page)?
+        let first_edge = if first_off != 0 || first_take != COW_PAGE_BYTES {
+            edge_state(&self.pages, first_page)
+        } else {
+            None
+        };
+        let last_len = ((end_off - 1) & 4095) as usize + 1;
+        let last_edge = if last_page != first_page && last_len < COW_PAGE_BYTES {
+            edge_state(&self.pages, last_page)
         } else {
             None
         };
 
-        let last_len = ((end_off - 1) & 4095) as usize + 1;
-        let mut staged_last = if last_page != first_page && last_len < COW_PAGE_BYTES {
-            stage_edge(last_page)?
-        } else {
-            None
+        let saved_cursor = self.slabs.cursor;
+        let can_use_prealloc_edges = self.slabs.free_slots()
+            >= usize::from(first_edge == Some(true)) + usize::from(last_edge == Some(true));
+
+        let mut stage_edge = |slabs: &mut CowSlabPool,
+                              page_idx: u64,
+                              kind: Option<bool>|
+         -> Result<StagedEdge, CowRejectReason> {
+            match kind {
+                None => Ok(StagedEdge::None),
+                Some(false) => Ok(StagedEdge::Zero),
+                Some(true) if can_use_prealloc_edges => {
+                    let (slot, from_free) = slabs.take_preallocated_slot_tracked();
+                    if !read_backing(
+                        page_idx.saturating_mul(COW_PAGE_BYTES as u64),
+                        slabs.slot_slice_mut(slot),
+                    ) {
+                        slabs.slot_slice_mut(slot).fill(0);
+                        if from_free {
+                            slabs.free.push(slot);
+                        }
+                        slabs.cursor = saved_cursor;
+                        return Err(CowRejectReason::BackingReadFailed);
+                    }
+                    Ok(StagedEdge::PreallocSlot { slot, from_free })
+                }
+                Some(true) => {
+                    let mut page =
+                        try_alloc_zeroed(COW_PAGE_BYTES).ok_or(CowRejectReason::AllocFailed)?;
+                    if !read_backing(page_idx.saturating_mul(COW_PAGE_BYTES as u64), &mut page) {
+                        return Err(CowRejectReason::BackingReadFailed);
+                    }
+                    Ok(StagedEdge::OwnedBuf(page))
+                }
+            }
+        };
+
+        let rollback_edges = |slabs: &mut CowSlabPool, a: StagedEdge, b: StagedEdge| {
+            let mut restored_cursor = false;
+            for edge in [b, a] {
+                if let StagedEdge::PreallocSlot { slot, from_free } = edge {
+                    slabs.slot_slice_mut(slot).fill(0);
+                    if from_free {
+                        slabs.free.push(slot);
+                    } else {
+                        restored_cursor = true;
+                    }
+                }
+            }
+            if restored_cursor {
+                slabs.cursor = saved_cursor;
+            }
+        };
+
+        let mut staged_first = stage_edge(&mut self.slabs, first_page, first_edge)?;
+        let mut staged_last = match stage_edge(&mut self.slabs, last_page, last_edge) {
+            Ok(s) => s,
+            Err(e) => {
+                rollback_edges(&mut self.slabs, staged_first, StagedEdge::None);
+                return Err(e);
+            }
         };
 
         // 3. Fallibly pre-allocate all slabs required for `new_pages` into a local staging vector
@@ -652,49 +726,66 @@ impl CowOverlay {
         let mut new_slabs: Vec<Box<[u8]>> = Vec::new();
         let mut added_slab_bytes = 0usize;
         if new_pages > 0 {
+            let staged_prealloc_used =
+                usize::from(matches!(staged_first, StagedEdge::PreallocSlot { .. }))
+                    + usize::from(matches!(staged_last, StagedEdge::PreallocSlot { .. }));
             let tail_free = self.slabs.free_slots();
-            let mut deficit = new_pages.saturating_sub(tail_free);
+            let needed_new_after_staged = new_pages.saturating_sub(staged_prealloc_used);
+            let mut deficit = needed_new_after_staged.saturating_sub(tail_free);
             let shared_rem = budget.max_pages.saturating_sub(budget.used_pages);
             let local_rem = self.max_pages.saturating_sub(self.page_count());
-            let mut rem_budget = shared_rem.min(local_rem).saturating_sub(tail_free);
+            let mut rem_budget = shared_rem
+                .min(local_rem)
+                .saturating_sub(tail_free.saturating_add(staged_prealloc_used));
             let index_bytes = new_pages.saturating_mul(COW_INDEX_BYTES_PER_PAGE);
 
             if deficit == 0 {
                 let need = budget.host_reserve_bytes.saturating_add(index_bytes);
                 if host_free_bytes() < need {
+                    rollback_edges(&mut self.slabs, staged_first, staged_last);
                     return Err(CowRejectReason::HostMemoryLow);
                 }
             } else {
                 while deficit > 0 {
                     let next_chunk_idx = self.slabs.chunks.len().saturating_add(new_slabs.len());
                     if next_chunk_idx >= COW_MAX_CHUNK_COUNT {
+                        rollback_edges(&mut self.slabs, staged_first, staged_last);
                         return Err(CowRejectReason::BudgetExceeded);
                     }
                     let ramp = (16usize << next_chunk_idx.min(4)).min(self.slabs.slab_max_pages);
                     let slab_pages = ramp.min(rem_budget).max(1);
-                    let slab_bytes = slab_pages
-                        .checked_mul(COW_PAGE_BYTES)
-                        .ok_or(CowRejectReason::AllocFailed)?;
+                    let slab_bytes = match slab_pages.checked_mul(COW_PAGE_BYTES) {
+                        Some(b) => b,
+                        None => {
+                            rollback_edges(&mut self.slabs, staged_first, staged_last);
+                            return Err(CowRejectReason::AllocFailed);
+                        }
+                    };
                     let need = budget
                         .host_reserve_bytes
                         .saturating_add(slab_bytes)
                         .saturating_add(index_bytes);
                     if host_free_bytes() < need {
+                        rollback_edges(&mut self.slabs, staged_first, staged_last);
                         return Err(CowRejectReason::HostMemoryLow);
                     }
-                    new_slabs
-                        .try_reserve(1)
-                        .map_err(|_| CowRejectReason::AllocFailed)?;
-                    let slab = try_alloc_zeroed(slab_bytes).ok_or(CowRejectReason::AllocFailed)?;
+                    if new_slabs.try_reserve(1).is_err() {
+                        rollback_edges(&mut self.slabs, staged_first, staged_last);
+                        return Err(CowRejectReason::AllocFailed);
+                    }
+                    let Some(slab) = try_alloc_zeroed(slab_bytes) else {
+                        rollback_edges(&mut self.slabs, staged_first, staged_last);
+                        return Err(CowRejectReason::AllocFailed);
+                    };
                     new_slabs.push(slab);
                     added_slab_bytes = added_slab_bytes.saturating_add(slab_bytes);
                     deficit = deficit.saturating_sub(slab_pages);
                     rem_budget = rem_budget.saturating_sub(slab_pages);
                 }
-                self.slabs
-                    .chunks
-                    .try_reserve(new_slabs.len())
-                    .map_err(|_| CowRejectReason::AllocFailed)?;
+                if self.slabs.chunks.try_reserve(new_slabs.len()).is_err() {
+                    rollback_edges(&mut self.slabs, staged_first, staged_last);
+                    return Err(CowRejectReason::AllocFailed);
+                }
             }
         }
 
@@ -795,6 +886,11 @@ impl CowOverlay {
                 true
             }
         }
+    }
+
+    /// Populates `out` with dirty/dropped runs in ascending page order reusing `out` capacity.
+    pub fn runs_into(&self, out: &mut Vec<CowRun>) {
+        collect_cow_runs_into(&self.pages, out);
     }
 
     /// Consumes this overlay and moves its `BTreeMap` and 1 MiB slabs directly into an immutable
@@ -898,36 +994,34 @@ impl FrozenCowLayer {
             .map(|(&page_idx, &slot)| (page_idx, self.slot_array(slot)))
     }
 
+    /// Populates `out` with runs in ascending page order reusing `out` capacity with zero
+    /// steady-state heap allocations.
+    pub fn runs_into(&self, out: &mut Vec<CowRun>) {
+        collect_cow_runs_into(&self.pages, out);
+    }
+
     /// The pages in the order of their numbers, as ranges.
     pub fn runs(&self) -> Vec<CowRun> {
-        let mut runs: Vec<CowRun> = Vec::new();
-        for (&page, &slot) in &self.pages {
-            let dropped = slot == COW_DROPPED;
-            match runs.last_mut() {
-                Some(run)
-                    if run.dropped == dropped
-                        && run.first + u64::from(run.pages) == page
-                        && run.pages < u32::MAX =>
-                {
-                    run.pages += 1;
-                }
-                _ => runs.push(CowRun {
-                    first: page,
-                    pages: 1,
-                    dropped,
-                }),
+        let mut runs = Vec::new();
+        self.runs_into(&mut runs);
+        runs
+    }
+
+    /// Populates `out` with physical slab indices in ascending page order reusing `out` capacity.
+    pub fn places_into(&self, out: &mut Vec<u32>) {
+        out.clear();
+        for &slot in self.pages.values() {
+            if slot != COW_DROPPED {
+                out.push(slot);
             }
         }
-        runs
     }
 
     /// The places of the pages with memory, in the order of their numbers. See [`Self::page_at`].
     pub fn places(&self) -> Vec<u32> {
-        self.pages
-            .values()
-            .copied()
-            .filter(|slot| *slot != COW_DROPPED)
-            .collect()
+        let mut out = Vec::with_capacity(self.pages.len());
+        self.places_into(&mut out);
+        out
     }
 
     pub fn page_at(&self, place: u32) -> &[u8; COW_PAGE_BYTES] {
@@ -946,6 +1040,27 @@ impl FrozenCowLayer {
         F: FnMut(u64, &mut [u8]) -> bool,
     {
         read_slab_map_range(&self.pages, &self.chunks, byte_off, dst, read_backing)
+    }
+}
+
+fn collect_cow_runs_into(pages: &BTreeMap<u64, u32>, out: &mut Vec<CowRun>) {
+    out.clear();
+    for (&page, &slot) in pages {
+        let dropped = slot == COW_DROPPED;
+        match out.last_mut() {
+            Some(run)
+                if run.dropped == dropped
+                    && run.first + u64::from(run.pages) == page
+                    && run.pages < u32::MAX =>
+            {
+                run.pages += 1;
+            }
+            _ => out.push(CowRun {
+                first: page,
+                pages: 1,
+                dropped,
+            }),
+        }
     }
 }
 
@@ -1347,12 +1462,27 @@ impl VirtualNvme {
         let specs = if ns_sectors.is_empty() {
             vec![NvmeNamespaceSpec::from_identity(0, b"cranos-default-ns-1")]
         } else {
+            let mut buf = [0u8; 40];
+            const PREFIX: &[u8] = b"cranos-default-ns-";
+            buf[..PREFIX.len()].copy_from_slice(PREFIX);
             ns_sectors
                 .into_iter()
                 .enumerate()
                 .map(|(i, sectors)| {
-                    let id = format!("cranos-default-ns-{}", i + 1);
-                    NvmeNamespaceSpec::from_identity(sectors, id.as_bytes())
+                    let mut n = i + 1;
+                    let mut rev = [0u8; 20];
+                    let mut rpos = rev.len();
+                    loop {
+                        rpos -= 1;
+                        rev[rpos] = b'0' + (n % 10) as u8;
+                        n /= 10;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    let dlen = rev.len() - rpos;
+                    buf[PREFIX.len()..PREFIX.len() + dlen].copy_from_slice(&rev[rpos..]);
+                    NvmeNamespaceSpec::from_identity(sectors, &buf[..PREFIX.len() + dlen])
                 })
                 .collect()
         };
@@ -2126,14 +2256,15 @@ impl VirtualNvme {
         // PRP2 points to a PRP List of 64-bit page addresses (chained at the last entry of a page).
         let mut list_gpa = prp2;
         let mut chain_hops = 0usize;
+        let mut list_batch = [0u8; 256];
         while remaining > 0 {
             let entry_in_page = ((list_gpa & 0xFFF) / 8) as usize;
-            let mut raw = [0u8; 8];
-            if !mem.read_gpa(list_gpa, &mut raw) {
-                return false;
-            }
-            let next_addr = u64::from_le_bytes(raw);
             if entry_in_page == 511 && remaining > 4096 {
+                let mut raw = [0u8; 8];
+                if !mem.read_gpa(list_gpa, &mut raw) {
+                    return false;
+                }
+                let next_addr = u64::from_le_bytes(raw);
                 chain_hops += 1;
                 if chain_hops > 64 || (next_addr & 7) != 0 {
                     return false;
@@ -2141,21 +2272,35 @@ impl VirtualNvme {
                 list_gpa = next_addr;
                 continue;
             }
-            if (next_addr & 0xFFF) != 0 {
-                return false;
-            }
-            let chunk = remaining.min(4096);
-            let ok = if to_guest {
-                mem.write_gpa(next_addr, &data[off..off + chunk])
+            let pages_left = remaining.div_ceil(4096);
+            let max_in_page = if entry_in_page < 511 {
+                511 - entry_in_page
             } else {
-                mem.read_gpa(next_addr, &mut data[off..off + chunk])
+                1
             };
-            if !ok {
+            let batch_entries = pages_left.min(max_in_page).min(32);
+            let batch_bytes = batch_entries * 8;
+            if !mem.read_gpa(list_gpa, &mut list_batch[..batch_bytes]) {
                 return false;
             }
-            off += chunk;
-            remaining -= chunk;
-            list_gpa += 8;
+            for e_bytes in list_batch[..batch_bytes].as_chunks::<8>().0 {
+                let next_addr = u64::from_le_bytes(*e_bytes);
+                if (next_addr & 0xFFF) != 0 {
+                    return false;
+                }
+                let chunk = remaining.min(4096);
+                let ok = if to_guest {
+                    mem.write_gpa(next_addr, &data[off..off + chunk])
+                } else {
+                    mem.read_gpa(next_addr, &mut data[off..off + chunk])
+                };
+                if !ok {
+                    return false;
+                }
+                off += chunk;
+                remaining -= chunk;
+                list_gpa += 8;
+            }
         }
         true
     }
@@ -2312,73 +2457,87 @@ impl VirtualNvme {
         }
     }
 
-    /// Serializes controller registers, queue pointers, pending AERs/CQEs, and namespace specs.
-    pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(512);
-        let put_q = |w: &mut BinWriter, q: &QueueState| {
-            w.put_u64(q.base_gpa);
-            w.put_u16(q.size);
-            w.put_u16(q.head);
-            w.put_u16(q.tail);
-            w.put_u16(q.cq_idx);
-            w.put_bool(q.phase);
-            w.put_bool(q.ien);
-            w.put_bool(q.enabled);
-        };
-        w.put_u32(self.namespaces.len() as u32);
-        for ns in &self.namespaces {
-            w.put_u64(ns.sectors);
-            w.put_raw(&ns.nguid);
-            w.put_raw(&ns.uuid);
+    /// Serializes controller state into caller-owned `out` with zero steady-state allocations
+    /// once `out` has capacity.
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        let needed = 512
+            + self.namespaces.len() * 40
+            + self.pending_aers.len() * 2
+            + self.pending_admin_cqes.len() * 10;
+        if out.capacity() < needed {
+            out.reserve(needed);
         }
-        w.put_u32(self.cc);
-        w.put_u32(self.csts);
-        w.put_u32(self.intms);
-        w.put_u32(self.aqa);
-        w.put_u64(self.asq);
-        w.put_u64(self.acq);
-        put_q(&mut w, &self.admin_sq);
-        put_q(&mut w, &self.admin_cq);
+        let put_q = |out: &mut Vec<u8>, q: &QueueState| {
+            out.extend_from_slice(&q.base_gpa.to_le_bytes());
+            out.extend_from_slice(&q.size.to_le_bytes());
+            out.extend_from_slice(&q.head.to_le_bytes());
+            out.extend_from_slice(&q.tail.to_le_bytes());
+            out.extend_from_slice(&q.cq_idx.to_le_bytes());
+            out.push(u8::from(q.phase));
+            out.push(u8::from(q.ien));
+            out.push(u8::from(q.enabled));
+        };
+        out.extend_from_slice(&(self.namespaces.len() as u32).to_le_bytes());
+        for ns in &self.namespaces {
+            out.extend_from_slice(&ns.sectors.to_le_bytes());
+            out.extend_from_slice(&ns.nguid);
+            out.extend_from_slice(&ns.uuid);
+        }
+        out.extend_from_slice(&self.cc.to_le_bytes());
+        out.extend_from_slice(&self.csts.to_le_bytes());
+        out.extend_from_slice(&self.intms.to_le_bytes());
+        out.extend_from_slice(&self.aqa.to_le_bytes());
+        out.extend_from_slice(&self.asq.to_le_bytes());
+        out.extend_from_slice(&self.acq.to_le_bytes());
+        put_q(out, &self.admin_sq);
+        put_q(out, &self.admin_cq);
         for q in &self.io_sq {
-            put_q(&mut w, q);
+            put_q(out, q);
         }
         for q in &self.io_cq {
-            put_q(&mut w, q);
+            put_q(out, q);
         }
         for &n in &self.next_sq {
-            w.put_u32(n as u32);
+            out.extend_from_slice(&(n as u32).to_le_bytes());
         }
         match self.num_queues_granted {
-            None => w.put_u8(0),
+            None => out.push(0),
             Some((a, b)) => {
-                w.put_u8(1);
-                w.put_u16(a);
-                w.put_u16(b);
+                out.push(1);
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
             }
         }
-        w.put_bool(self.io_queues_created);
-        w.put_u32(self.pending_aers.len() as u32);
+        out.push(u8::from(self.io_queues_created));
+        out.extend_from_slice(&(self.pending_aers.len() as u32).to_le_bytes());
         for &cid in &self.pending_aers {
-            w.put_u16(cid);
+            out.extend_from_slice(&cid.to_le_bytes());
         }
-        w.put_u32(self.pending_admin_cqes.len() as u32);
+        out.extend_from_slice(&(self.pending_admin_cqes.len() as u32).to_le_bytes());
         for &(sq_head, cid, dw0, status) in &self.pending_admin_cqes {
-            w.put_u16(sq_head);
-            w.put_u16(cid);
-            w.put_u32(dw0);
-            w.put_u16(status);
+            out.extend_from_slice(&sq_head.to_le_bytes());
+            out.extend_from_slice(&cid.to_le_bytes());
+            out.extend_from_slice(&dw0.to_le_bytes());
+            out.extend_from_slice(&status.to_le_bytes());
         }
-        w.put_u32(self.features.arbitration);
-        w.put_u32(self.features.power_mgmt);
-        w.put_u32(self.features.temp_thresh);
-        w.put_u32(self.features.error_recovery);
-        w.put_u32(self.features.irq_coalescing);
-        w.put_u32(self.features.irq_vec_cfg);
-        w.put_u32(self.features.write_atomicity);
-        w.put_u32(self.features.async_event_cfg);
-        w.put_u64(self.interrupting_cqe_posts);
-        w.put_bool(self.irq_pending);
-        w.into_vec()
+        out.extend_from_slice(&self.features.arbitration.to_le_bytes());
+        out.extend_from_slice(&self.features.power_mgmt.to_le_bytes());
+        out.extend_from_slice(&self.features.temp_thresh.to_le_bytes());
+        out.extend_from_slice(&self.features.error_recovery.to_le_bytes());
+        out.extend_from_slice(&self.features.irq_coalescing.to_le_bytes());
+        out.extend_from_slice(&self.features.irq_vec_cfg.to_le_bytes());
+        out.extend_from_slice(&self.features.write_atomicity.to_le_bytes());
+        out.extend_from_slice(&self.features.async_event_cfg.to_le_bytes());
+        out.extend_from_slice(&self.interrupting_cqe_posts.to_le_bytes());
+        out.push(u8::from(self.irq_pending));
+    }
+
+    /// Serializes controller registers, queue pointers, pending AERs/CQEs, and namespace specs.
+    pub fn encode_snapshot(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores a [`VirtualNvme`] controller from bytes produced by [`Self::encode_snapshot`].

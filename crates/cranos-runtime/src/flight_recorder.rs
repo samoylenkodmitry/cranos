@@ -170,6 +170,15 @@ impl FlightRecorder {
         }
     }
 
+    /// Reinitializes this recorder for `boot_id` reusing the existing 256-slot ring allocation.
+    pub fn reset(&mut self, boot_id: u64) {
+        self.boot_id = boot_id;
+        self.head = 0;
+        self.len = 0;
+        self.next_seq = 1;
+        self.dropped_events_before_wrap = 0;
+    }
+
     /// Monotonic boot identifier associated with this recorder instance.
     pub const fn boot_id(&self) -> u64 {
         self.boot_id
@@ -446,6 +455,7 @@ impl BootHistoryLedger {
     ) -> Result<(u64, Option<BootOutcome>, SafeModeDecision), FlightError> {
         policy.validate()?;
 
+        let mut recycled_tag = String::new();
         let mut prev_classified: Option<BootOutcome> = None;
         if let Some(mut prev) = self.active_boot.take() {
             let classified = if prev.outcome == BootOutcome::InProgress {
@@ -461,16 +471,26 @@ impl BootHistoryLedger {
             }
             prev_classified = Some(classified);
             if self.history.len() >= MAX_RETAINED_BOOT_RECORDS {
-                self.history.remove(0);
+                self.history.rotate_left(1);
+                if let Some(slot) = self.history.last_mut() {
+                    recycled_tag = core::mem::take(&mut slot.sanitized_tag);
+                    recycled_tag.clear();
+                    *slot = prev;
+                }
+            } else {
+                self.history.push(prev);
             }
-            self.history.push(prev);
 
             if classified.is_unclean() {
                 self.unclean_timestamps_secs.push(now_epoch_secs);
                 let cutoff = now_epoch_secs.saturating_sub(policy.window_secs);
                 self.unclean_timestamps_secs.retain(|&ts| ts >= cutoff);
-                while self.unclean_timestamps_secs.len() > MAX_UNCLEAN_TIMESTAMPS {
-                    self.unclean_timestamps_secs.remove(0);
+                let excess = self
+                    .unclean_timestamps_secs
+                    .len()
+                    .saturating_sub(MAX_UNCLEAN_TIMESTAMPS);
+                if excess > 0 {
+                    self.unclean_timestamps_secs.drain(..excess);
                 }
                 self.unclean_streak = self.unclean_timestamps_secs.len().min(255) as u8;
             } else {
@@ -506,7 +526,7 @@ impl BootHistoryLedger {
             ended_uptime_us: 0,
             outcome: BootOutcome::InProgress,
             safe_mode_entered: matches!(decision, SafeModeDecision::EnterSafeMode { .. }),
-            sanitized_tag: String::new(),
+            sanitized_tag: recycled_tag,
         });
         Ok((boot_id, prev_classified, decision))
     }
@@ -530,7 +550,7 @@ impl BootHistoryLedger {
         if let Some(active) = &mut self.active_boot {
             active.outcome = outcome;
             active.ended_uptime_us = uptime_us;
-            active.sanitized_tag = sanitize_diagnostic_tag(raw_tag);
+            sanitize_diagnostic_tag_into(raw_tag, &mut active.sanitized_tag);
         }
     }
 
@@ -668,14 +688,9 @@ impl FlightSnapshot {
         }
         out.extend_from_slice(&self.dropped_events_before_wrap.to_le_bytes());
         out.extend_from_slice(&(self.events.len() as u16).to_le_bytes());
-        let base = out.len();
-        out.resize(base + self.events.len() * 40, 0);
-        for (slot, ev) in out[base..]
-            .as_chunks_mut::<40>()
-            .0
-            .iter_mut()
-            .zip(&self.events)
-        {
+        out.reserve(self.events.len() * 40);
+        let mut slot = [0u8; 40];
+        for ev in &self.events {
             slot[0..8].copy_from_slice(&ev.seq.to_le_bytes());
             slot[8..16].copy_from_slice(&ev.uptime_us.to_le_bytes());
             slot[16..18].copy_from_slice(&ev.cpu_id.to_le_bytes());
@@ -684,6 +699,7 @@ impl FlightSnapshot {
             slot[20..24].copy_from_slice(&ev.code.to_le_bytes());
             slot[24..32].copy_from_slice(&ev.arg0.to_le_bytes());
             slot[32..40].copy_from_slice(&ev.arg1.to_le_bytes());
+            out.extend_from_slice(&slot);
         }
         let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -695,8 +711,37 @@ impl FlightSnapshot {
         Ok(())
     }
 
-    /// Strictly decodes and validates a CRC32-authenticated `CRNFLT01` binary envelope.
-    pub fn decode(raw: &[u8]) -> Result<Self, FlightError> {
+    /// Creates an empty snapshot with zero-capacity collections suitable for reuse via
+    /// [`Self::decode_into`] or [`Self::capture_into`].
+    pub const fn empty() -> Self {
+        Self {
+            generation: 0,
+            policy: SafeModePolicy {
+                unclean_streak_threshold: DEFAULT_BOOT_LOOP_THRESHOLD,
+                window_secs: DEFAULT_BOOT_LOOP_WINDOW_SECS,
+                stability_dwell_us: DEFAULT_STABILITY_DWELL_US,
+            },
+            ledger: BootHistoryLedger::new(),
+            events: Vec::new(),
+            dropped_events_before_wrap: 0,
+        }
+    }
+
+    /// Strictly decodes and validates a CRC32-authenticated `CRNFLT01` binary envelope into
+    /// caller-owned `out`, reusing existing `Vec`/`String` buffer capacities for zero steady-state
+    /// heap allocations.
+    pub fn decode_into(raw: &[u8], out: &mut Self) -> Result<(), FlightError> {
+        let res = Self::decode_into_inner(raw, out);
+        if res.is_err() {
+            out.ledger.active_boot = None;
+            out.ledger.history.clear();
+            out.ledger.unclean_timestamps_secs.clear();
+            out.events.clear();
+        }
+        res
+    }
+
+    fn decode_into_inner(raw: &[u8], out: &mut Self) -> Result<(), FlightError> {
         if raw.len() < 64 || raw.len() > MAX_FLIGHT_STORE_BYTES {
             return Err(FlightError::CorruptStore(String::from(
                 "flight snapshot length out of bounds",
@@ -750,20 +795,39 @@ impl FlightSnapshot {
                 "unclean timestamp count out of bounds",
             )));
         }
-        let mut unclean_timestamps_secs = Vec::with_capacity(ts_count);
+        out.ledger.unclean_timestamps_secs.clear();
+        out.ledger.unclean_timestamps_secs.reserve(ts_count);
         for _ in 0..ts_count {
-            unclean_timestamps_secs.push(cur.u64()?);
+            out.ledger.unclean_timestamps_secs.push(cur.u64()?);
         }
-        let active_boot = read_opt_boot_record(&mut cur)?;
+        match cur.u8()? {
+            0 => out.ledger.active_boot = None,
+            1 => match &mut out.ledger.active_boot {
+                Some(existing) => read_boot_record_into(&mut cur, existing)?,
+                None => out.ledger.active_boot = Some(read_boot_record(&mut cur)?),
+            },
+            _ => {
+                return Err(FlightError::CorruptStore(String::from(
+                    "invalid optional boot record tag",
+                )));
+            }
+        }
         let hist_count = usize::from(cur.u16()?);
         if hist_count > MAX_RETAINED_BOOT_RECORDS {
             return Err(FlightError::CorruptStore(String::from(
                 "boot history count out of bounds",
             )));
         }
-        let mut history = Vec::with_capacity(hist_count);
-        for _ in 0..hist_count {
-            history.push(read_boot_record(&mut cur)?);
+        out.ledger.history.truncate(hist_count);
+        out.ledger
+            .history
+            .reserve(hist_count.saturating_sub(out.ledger.history.len()));
+        for idx in 0..hist_count {
+            if let Some(slot) = out.ledger.history.get_mut(idx) {
+                read_boot_record_into(&mut cur, slot)?;
+            } else {
+                out.ledger.history.push(read_boot_record(&mut cur)?);
+            }
         }
         let dropped_events_before_wrap = cur.u64()?;
         let ev_count = usize::from(cur.u16()?);
@@ -772,7 +836,8 @@ impl FlightSnapshot {
                 "flight event count out of bounds",
             )));
         }
-        let mut events = Vec::with_capacity(ev_count);
+        out.events.clear();
+        out.events.reserve(ev_count);
         for _ in 0..ev_count {
             let seq = cur.u64()?;
             let uptime_us = cur.u64()?;
@@ -787,7 +852,7 @@ impl FlightSnapshot {
             let code = cur.u32()?;
             let arg0 = cur.u64()?;
             let arg1 = cur.u64()?;
-            events.push(FlightEvent {
+            out.events.push(FlightEvent {
                 seq,
                 uptime_us,
                 cpu_id,
@@ -802,59 +867,63 @@ impl FlightSnapshot {
                 "trailing bytes in flight snapshot",
             )));
         }
-        Ok(Self {
-            generation,
-            policy,
-            ledger: BootHistoryLedger {
-                last_boot_id,
-                active_boot,
-                history,
-                unclean_streak,
-                unclean_timestamps_secs,
-            },
-            events,
-            dropped_events_before_wrap,
-        })
+        out.generation = generation;
+        out.policy = policy;
+        out.ledger.last_boot_id = last_boot_id;
+        out.ledger.unclean_streak = unclean_streak;
+        out.dropped_events_before_wrap = dropped_events_before_wrap;
+        Ok(())
+    }
+
+    /// Strictly decodes and validates a CRC32-authenticated `CRNFLT01` binary envelope.
+    pub fn decode(raw: &[u8]) -> Result<Self, FlightError> {
+        let mut snap = Self::empty();
+        Self::decode_into(raw, &mut snap)?;
+        Ok(snap)
+    }
+
+    /// Populates `out` with a scrubbed post-mortem summary using a single pass over retained events
+    /// and reusing `out.last_completed_tag` capacity with zero steady-state allocations.
+    pub fn export_sanitized_summary_into(&self, out: &mut SanitizedPostMortem) {
+        let mut panic_count = 0u32;
+        let mut watchdog_count = 0u32;
+        let mut gpu_fault_count = 0u32;
+        for ev in &self.events {
+            match ev.kind {
+                FlightEventKind::KernelPanic => panic_count += 1,
+                FlightEventKind::WatchdogPreTimeout => watchdog_count += 1,
+                FlightEventKind::GpuFaultOrReset => gpu_fault_count += 1,
+                _ => {}
+            }
+        }
+        out.generation = self.generation;
+        out.last_boot_id = self.ledger.last_boot_id;
+        out.unclean_streak = self.ledger.unclean_streak;
+        if let Some(last) = self.ledger.history.last() {
+            out.last_completed_outcome = Some(last.outcome);
+            sanitize_diagnostic_tag_into(&last.sanitized_tag, &mut out.last_completed_tag);
+        } else {
+            out.last_completed_outcome = None;
+            out.last_completed_tag.clear();
+        }
+        out.retained_event_count = self.events.len() as u16;
+        out.dropped_events_before_wrap = self.dropped_events_before_wrap;
+        out.panic_event_count = panic_count;
+        out.watchdog_event_count = watchdog_count;
+        out.gpu_fault_event_count = gpu_fault_count;
     }
 
     /// Exports a strictly scrubbed post-mortem summary safe for external diagnostic bundles
     /// (numeric IDs, hashed symbols, and sanitized bounded ASCII tags only).
     pub fn export_sanitized_summary(&self) -> SanitizedPostMortem {
-        let last_completed = self.ledger.history.last();
-        let panic_count = self
-            .events
-            .iter()
-            .filter(|e| e.kind == FlightEventKind::KernelPanic)
-            .count() as u32;
-        let watchdog_count = self
-            .events
-            .iter()
-            .filter(|e| e.kind == FlightEventKind::WatchdogPreTimeout)
-            .count() as u32;
-        let gpu_fault_count = self
-            .events
-            .iter()
-            .filter(|e| e.kind == FlightEventKind::GpuFaultOrReset)
-            .count() as u32;
-        SanitizedPostMortem {
-            generation: self.generation,
-            last_boot_id: self.ledger.last_boot_id,
-            unclean_streak: self.ledger.unclean_streak,
-            last_completed_outcome: last_completed.map(|r| r.outcome),
-            last_completed_tag: last_completed
-                .map(|r| sanitize_diagnostic_tag(&r.sanitized_tag))
-                .unwrap_or_default(),
-            retained_event_count: self.events.len() as u16,
-            dropped_events_before_wrap: self.dropped_events_before_wrap,
-            panic_event_count: panic_count,
-            watchdog_event_count: watchdog_count,
-            gpu_fault_event_count: gpu_fault_count,
-        }
+        let mut out = SanitizedPostMortem::default();
+        self.export_sanitized_summary_into(&mut out);
+        out
     }
 }
 
 /// Strictly PII/secret-free diagnostic bundle summary exported from [`FlightSnapshot`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SanitizedPostMortem {
     /// Persisted two-bank generation number.
     pub generation: u64,
@@ -1083,14 +1152,23 @@ fn sanitize_tag_bytes(raw: &str) -> ([u8; MAX_SANITIZED_TAG_LEN], usize) {
     (buf, len)
 }
 
+/// Writes strictly scrubbed diagnostic tag text (max 32 safe ASCII bytes) into `out` without
+/// allocating when `out` has capacity.
+pub fn sanitize_diagnostic_tag_into(raw: &str, out: &mut String) {
+    out.clear();
+    let (buf, len) = sanitize_tag_bytes(raw);
+    if len == 0 {
+        return;
+    }
+    out.push_str(core::str::from_utf8(&buf[..len]).unwrap_or("redacted"));
+}
+
 /// Strictly scrubs diagnostic tag text to bounded safe ASCII (`[A-Za-z0-9_.-]`, max 32 bytes),
 /// redacting any input containing path separators, secrets, tokens, or credentials.
 pub fn sanitize_diagnostic_tag(raw: &str) -> String {
-    let (buf, len) = sanitize_tag_bytes(raw);
-    if len == 0 {
-        return String::new();
-    }
-    String::from(core::str::from_utf8(&buf[..len]).unwrap_or("redacted"))
+    let mut out = String::new();
+    sanitize_diagnostic_tag_into(raw, &mut out);
+    out
 }
 
 /// Summary produced by [`run_selftest`].
@@ -1342,17 +1420,10 @@ fn write_boot_record(out: &mut Vec<u8>, rec: &BootRecord) {
     out.extend_from_slice(&buf[..39 + tag_len]);
 }
 
-fn read_opt_boot_record(cur: &mut WireCursor<'_>) -> Result<Option<BootRecord>, FlightError> {
-    match cur.u8()? {
-        0 => Ok(None),
-        1 => Ok(Some(read_boot_record(cur)?)),
-        _ => Err(FlightError::CorruptStore(String::from(
-            "invalid optional boot record tag",
-        ))),
-    }
-}
-
-fn read_boot_record(cur: &mut WireCursor<'_>) -> Result<BootRecord, FlightError> {
+fn read_boot_record_into(
+    cur: &mut WireCursor<'_>,
+    out: &mut BootRecord,
+) -> Result<(), FlightError> {
     let boot_id = cur.u64()?;
     let started_epoch_secs = cur.u64()?;
     let ended_uptime_us = cur.u64()?;
@@ -1382,14 +1453,26 @@ fn read_boot_record(cur: &mut WireCursor<'_>) -> Result<BootRecord, FlightError>
     let tag_bytes = cur.take(tag_len)?;
     let raw_tag = core::str::from_utf8(tag_bytes)
         .map_err(|_| FlightError::CorruptStore(String::from("non-UTF-8 boot tag")))?;
-    Ok(BootRecord {
-        boot_id,
-        started_epoch_secs,
-        ended_uptime_us,
-        outcome,
-        safe_mode_entered,
-        sanitized_tag: sanitize_diagnostic_tag(raw_tag),
-    })
+    out.boot_id = boot_id;
+    out.started_epoch_secs = started_epoch_secs;
+    out.ended_uptime_us = ended_uptime_us;
+    out.outcome = outcome;
+    out.safe_mode_entered = safe_mode_entered;
+    sanitize_diagnostic_tag_into(raw_tag, &mut out.sanitized_tag);
+    Ok(())
+}
+
+fn read_boot_record(cur: &mut WireCursor<'_>) -> Result<BootRecord, FlightError> {
+    let mut rec = BootRecord {
+        boot_id: 0,
+        started_epoch_secs: 0,
+        ended_uptime_us: 0,
+        outcome: BootOutcome::InProgress,
+        safe_mode_entered: false,
+        sanitized_tag: String::new(),
+    };
+    read_boot_record_into(cur, &mut rec)?;
+    Ok(rec)
 }
 
 struct WireCursor<'a> {

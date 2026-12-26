@@ -191,9 +191,11 @@ impl GpuArbiterPolicy {
         Ok(())
     }
 
-    /// Encodes the policy into a deterministic CRC32-authenticated `CRNGPQ01` record.
-    pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
-        let mut buf = [0u8; ENCODED_POLICY_BYTES];
+    /// Encodes the policy into a deterministic CRC32-authenticated `CRNGPQ01` record into `buf`
+    /// with zero heap allocations.
+    #[inline]
+    pub fn encode_into(&self, buf: &mut [u8; ENCODED_POLICY_BYTES]) {
+        buf.fill(0);
         buf[0..8].copy_from_slice(&GPU_ARBITER_MAGIC);
         buf[8..10].copy_from_slice(&GPU_ARBITER_VERSION.to_le_bytes());
         buf[10..12].copy_from_slice(&self.driver_gsp_reserve_mib.to_le_bytes());
@@ -206,6 +208,13 @@ impl GpuArbiterPolicy {
         // bytes 25..28 reserved zero
         let crc = crc32_ieee(&buf[0..28]);
         buf[28..32].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes the policy into a deterministic CRC32-authenticated `CRNGPQ01` record.
+    #[inline]
+    pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
+        let mut buf = [0u8; ENCODED_POLICY_BYTES];
+        self.encode_into(&mut buf);
         buf
     }
 
@@ -377,8 +386,10 @@ pub struct GpuArbiterTelemetry {
 pub struct GpuArbiter {
     total_vram_mib: u32,
     policy: GpuArbiterPolicy,
+    tenant_mask: u32,
     tenants: [Option<VramGrant>; MAX_GPU_TENANTS],
     tenant_count: usize,
+    job_mask: [u64; 2],
     jobs: [Option<GpuJob>; MAX_QUEUED_JOBS],
     queued_jobs: usize,
     fg_consecutive_dispatches: u8,
@@ -402,8 +413,10 @@ impl GpuArbiter {
         Ok(Self {
             total_vram_mib,
             policy,
+            tenant_mask: 0,
             tenants: [None; MAX_GPU_TENANTS],
             tenant_count: 0,
+            job_mask: [0; 2],
             jobs: [None; MAX_QUEUED_JOBS],
             queued_jobs: 0,
             fg_consecutive_dispatches: 0,
@@ -439,9 +452,14 @@ impl GpuArbiter {
     pub fn telemetry(&self) -> GpuArbiterTelemetry {
         let mut total_pinned_mib = 0u32;
         let mut total_cache_mib = 0u32;
-        for grant in self.tenants.iter().flatten() {
-            total_pinned_mib = total_pinned_mib.saturating_add(grant.pinned_mib);
-            total_cache_mib = total_cache_mib.saturating_add(grant.cache_mib);
+        let mut mask = self.tenant_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(grant) = self.tenants[idx] {
+                total_pinned_mib = total_pinned_mib.saturating_add(grant.pinned_mib);
+                total_cache_mib = total_cache_mib.saturating_add(grant.cache_mib);
+            }
         }
         let reserve = u32::from(self.policy.driver_gsp_reserve_mib);
         let free_vram_mib = self
@@ -479,9 +497,10 @@ impl GpuArbiter {
         if self.find_tenant_idx(tenant_id).is_some() {
             return Err(GpuArbiterError::DuplicateTenant);
         }
-        let Some(slot_idx) = self.tenants.iter().position(Option::is_none) else {
+        if self.tenant_mask == u32::MAX {
             return Err(GpuArbiterError::TenantTableFull);
-        };
+        }
+        let slot_idx = (!self.tenant_mask).trailing_zeros() as usize;
 
         let usable = self.usable_vram_mib();
         let current_allocated = self.total_allocated_mib();
@@ -504,6 +523,7 @@ impl GpuArbiter {
             cache_mib: 0,
             max_elastic_cache_mib,
         });
+        self.tenant_mask |= 1u32 << slot_idx;
         self.tenant_count += 1;
 
         action_count += self.rebalance_vram_into(&mut out_actions[action_count..]);
@@ -588,14 +608,22 @@ impl GpuArbiter {
             return Err(GpuArbiterError::UnknownTenant);
         };
         self.tenants[idx] = None;
+        self.tenant_mask &= !(1u32 << idx);
         self.tenant_count -= 1;
 
-        for slot in &mut self.jobs {
-            if let Some(job) = *slot
-                && job.tenant_id == tenant_id
-            {
-                *slot = None;
-                self.queued_jobs -= 1;
+        for word in 0..2usize {
+            let mut m = self.job_mask[word];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let jidx = word * 64 + bit;
+                if let Some(job) = self.jobs[jidx]
+                    && job.tenant_id == tenant_id
+                {
+                    self.jobs[jidx] = None;
+                    self.job_mask[word] &= !(1u64 << bit);
+                    self.queued_jobs -= 1;
+                }
             }
         }
 
@@ -617,11 +645,11 @@ impl GpuArbiter {
                 if excess == 0 {
                     break;
                 }
-                for slot in &mut self.tenants {
-                    if excess == 0 {
-                        break;
-                    }
-                    let Some(grant) = slot.as_mut() else {
+                let mut mask = self.tenant_mask;
+                while mask != 0 && excess > 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let Some(grant) = self.tenants[idx].as_mut() else {
                         continue;
                     };
                     if grant.class.priority_rank() != rank || grant.cache_mib == 0 {
@@ -653,11 +681,11 @@ impl GpuArbiter {
                 if spare == 0 {
                     break;
                 }
-                for slot in &mut self.tenants {
-                    if spare == 0 {
-                        break;
-                    }
-                    let Some(grant) = slot.as_mut() else {
+                let mut mask = self.tenant_mask;
+                while mask != 0 && spare > 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let Some(grant) = self.tenants[idx].as_mut() else {
                         continue;
                     };
                     if grant.class.priority_rank() != rank
@@ -691,6 +719,7 @@ impl GpuArbiter {
     }
 
     /// Enqueues a GPU command submission for a registered tenant, enforcing per-tenant flood caps.
+    #[inline]
     pub fn submit_job(
         &mut self,
         job_id: GpuJobId,
@@ -707,17 +736,28 @@ impl GpuArbiter {
         };
         let class = self.tenants[t_idx].unwrap().class;
 
-        let tenant_queued = self
-            .jobs
-            .iter()
-            .flatten()
-            .filter(|j| j.tenant_id == tenant_id)
-            .count();
+        let mut tenant_queued = 0usize;
+        for word in 0..2usize {
+            let mut m = self.job_mask[word];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(job) = self.jobs[word * 64 + bit]
+                    && job.tenant_id == tenant_id
+                {
+                    tenant_queued += 1;
+                }
+            }
+        }
         if tenant_queued >= usize::from(self.policy.max_queued_jobs_per_tenant) {
             self.queue_flood_rejections = self.queue_flood_rejections.saturating_add(1);
             return Err(GpuArbiterError::TenantQueueFull);
         }
-        let Some(slot_idx) = self.jobs.iter().position(Option::is_none) else {
+        let slot_idx = if self.job_mask[0] != u64::MAX {
+            (!self.job_mask[0]).trailing_zeros() as usize
+        } else if self.job_mask[1] != u64::MAX {
+            64 + (!self.job_mask[1]).trailing_zeros() as usize
+        } else {
             return Err(GpuArbiterError::GlobalQueueFull);
         };
 
@@ -729,14 +769,49 @@ impl GpuArbiter {
             estimated_us,
             frame_deadline_us,
         });
+        self.job_mask[slot_idx / 64] |= 1u64 << (slot_idx % 64);
         self.queued_jobs += 1;
         Ok(())
     }
 
     /// Computes the live time-slice budget for `class` given currently active VR / Venus workloads.
+    #[inline]
     pub fn time_slice_budget(&self, class: GpuTenantClass, estimated_us: u32) -> TimeSliceBudget {
-        let vr_active = self.has_active_class(GpuTenantClass::VrRenderAndNvenc);
-        let venus_active = self.has_active_class(GpuTenantClass::ForegroundVenusApp);
+        let mut active_mask = 0u8;
+        let mut tmask = self.tenant_mask;
+        while tmask != 0 {
+            let idx = tmask.trailing_zeros() as usize;
+            tmask &= tmask - 1;
+            if let Some(g) = self.tenants[idx]
+                && g.total_mib() > 0
+            {
+                active_mask |= 1u8 << g.class.array_index();
+            }
+        }
+        for word in 0..2usize {
+            let mut m = self.job_mask[word];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if let Some(j) = self.jobs[word * 64 + bit] {
+                    active_mask |= 1u8 << j.class.array_index();
+                }
+            }
+        }
+        self.time_slice_budget_from_active(class, estimated_us, active_mask)
+    }
+
+    #[inline]
+    fn time_slice_budget_from_active(
+        &self,
+        class: GpuTenantClass,
+        estimated_us: u32,
+        active_mask: u8,
+    ) -> TimeSliceBudget {
+        let vr_active =
+            (active_mask & (1u8 << GpuTenantClass::VrRenderAndNvenc.array_index())) != 0;
+        let venus_active =
+            (active_mask & (1u8 << GpuTenantClass::ForegroundVenusApp.array_index())) != 0;
 
         let max_slice_us = match class {
             GpuTenantClass::DesktopCompositor => DESKTOP_SLICE_US,
@@ -767,50 +842,72 @@ impl GpuArbiter {
 
     /// Selects and dequeues the next GPU job with zero heap allocations, honoring strict
     /// Desktop/VR priority shielding, weighted Venus/LLM fair sharing, and anti-starvation aging.
+    #[inline]
     pub fn schedule_next(&mut self, now_us: u64) -> Option<DispatchDecision> {
         if self.queued_jobs == 0 {
             return None;
         }
 
-        // 1. Strict real-time priority shield: DesktopCompositor first, then VrRenderAndNvenc.
-        if let Some(idx) = self.pick_earliest_for_class(GpuTenantClass::DesktopCompositor) {
-            return Some(self.finalize_dispatch(idx, now_us, false));
-        }
-        if let Some(idx) = self.pick_earliest_for_class(GpuTenantClass::VrRenderAndNvenc) {
-            return Some(self.finalize_dispatch(idx, now_us, false));
-        }
-
-        // 2. Anti-starvation aging for LLM and Background workloads waiting >= starvation_age_us.
         let starvation_us = u64::from(self.policy.starvation_age_us);
+        // Single pass over occupied job slots collects per-class earliest picks, best aged pick,
+        // and active queued rank mask for preemption checks.
+        let mut best_by_class: [Option<(usize, u64, u64)>; 5] = [None; 5];
         let mut aged_pick: Option<(usize, u64)> = None;
-        for (idx, maybe_job) in self.jobs.iter().enumerate() {
-            let Some(job) = *maybe_job else { continue };
-            if !matches!(
-                job.class,
-                GpuTenantClass::LlmHybridCompute | GpuTenantClass::BackgroundVenusContainer
-            ) {
-                continue;
-            }
-            let wait_us = now_us.saturating_sub(job.submitted_at_us);
-            if wait_us >= starvation_us {
-                let better = match aged_pick {
+        let mut job_rank_counts = [0u16; 5];
+
+        for word in 0..2usize {
+            let mut m = self.job_mask[word];
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let idx = word * 64 + bit;
+                let Some(job) = self.jobs[idx] else { continue };
+                let c_idx = job.class.array_index();
+                let r_idx = usize::from(job.class.priority_rank());
+                job_rank_counts[r_idx] += 1;
+
+                let deadline_key = job.frame_deadline_us.unwrap_or(u64::MAX);
+                let better_cls = match best_by_class[c_idx] {
                     None => true,
-                    Some((_, best_wait)) => wait_us > best_wait,
+                    Some((_, best_dl, best_sub)) => {
+                        deadline_key < best_dl
+                            || (deadline_key == best_dl && job.submitted_at_us < best_sub)
+                    }
                 };
-                if better {
-                    aged_pick = Some((idx, wait_us));
+                if better_cls {
+                    best_by_class[c_idx] = Some((idx, deadline_key, job.submitted_at_us));
+                }
+
+                if matches!(
+                    job.class,
+                    GpuTenantClass::LlmHybridCompute | GpuTenantClass::BackgroundVenusContainer
+                ) {
+                    let wait_us = now_us.saturating_sub(job.submitted_at_us);
+                    if wait_us >= starvation_us && aged_pick.is_none_or(|(_, bw)| wait_us > bw) {
+                        aged_pick = Some((idx, wait_us));
+                    }
                 }
             }
         }
+
+        // 1. Strict real-time priority shield: DesktopCompositor first, then VrRenderAndNvenc.
+        if let Some((idx, _, _)) = best_by_class[GpuTenantClass::DesktopCompositor.array_index()] {
+            return Some(self.finalize_dispatch(idx, now_us, false, &job_rank_counts));
+        }
+        if let Some((idx, _, _)) = best_by_class[GpuTenantClass::VrRenderAndNvenc.array_index()] {
+            return Some(self.finalize_dispatch(idx, now_us, false, &job_rank_counts));
+        }
+
+        // 2. Anti-starvation aging for LLM and Background workloads waiting >= starvation_age_us.
         if let Some((idx, _)) = aged_pick {
             self.starvation_promotions = self.starvation_promotions.saturating_add(1);
             self.fg_consecutive_dispatches = 0;
-            return Some(self.finalize_dispatch(idx, now_us, true));
+            return Some(self.finalize_dispatch(idx, now_us, true, &job_rank_counts));
         }
 
         // 3. Weighted 2:1 fair sharing between ForegroundVenusApp and LlmHybridCompute.
-        let fg_pick = self.pick_earliest_for_class(GpuTenantClass::ForegroundVenusApp);
-        let llm_pick = self.pick_earliest_for_class(GpuTenantClass::LlmHybridCompute);
+        let fg_pick = best_by_class[GpuTenantClass::ForegroundVenusApp.array_index()].map(|x| x.0);
+        let llm_pick = best_by_class[GpuTenantClass::LlmHybridCompute.array_index()].map(|x| x.0);
 
         let chosen = match (fg_pick, llm_pick) {
             (Some(fg), Some(llm)) => {
@@ -833,11 +930,11 @@ impl GpuArbiter {
             }
             (None, None) => {
                 self.fg_consecutive_dispatches = 0;
-                self.pick_earliest_for_class(GpuTenantClass::BackgroundVenusContainer)
+                best_by_class[GpuTenantClass::BackgroundVenusContainer.array_index()].map(|x| x.0)
             }
         }?;
 
-        Some(self.finalize_dispatch(chosen, now_us, false))
+        Some(self.finalize_dispatch(chosen, now_us, false, &job_rank_counts))
     }
 
     fn finalize_dispatch(
@@ -845,16 +942,18 @@ impl GpuArbiter {
         idx: usize,
         now_us: u64,
         anti_starvation_boosted: bool,
+        job_rank_counts: &[u16; 5],
     ) -> DispatchDecision {
         let job = self.jobs[idx].take().expect("selected job slot occupied");
+        self.job_mask[idx / 64] &= !(1u64 << (idx % 64));
         self.queued_jobs -= 1;
 
+        let chosen_rank = usize::from(job.class.priority_rank());
+        let mut remaining_counts = *job_rank_counts;
+        remaining_counts[chosen_rank] = remaining_counts[chosen_rank].saturating_sub(1);
+
         let preempted_lower_priority = job.class.is_realtime_shielded()
-            && self
-                .jobs
-                .iter()
-                .flatten()
-                .any(|other| other.class.priority_rank() < job.class.priority_rank());
+            && remaining_counts[..chosen_rank].iter().any(|&c| c > 0);
         if preempted_lower_priority {
             self.realtime_preemptions = self.realtime_preemptions.saturating_add(1);
         }
@@ -862,7 +961,26 @@ impl GpuArbiter {
         self.dispatches_by_class[job.class.array_index()] =
             self.dispatches_by_class[job.class.array_index()].saturating_add(1);
 
-        let budget = self.time_slice_budget(job.class, job.estimated_us);
+        let mut active_mask = 0u8;
+        let mut tmask = self.tenant_mask;
+        while tmask != 0 {
+            let tidx = tmask.trailing_zeros() as usize;
+            tmask &= tmask - 1;
+            if let Some(g) = self.tenants[tidx]
+                && g.total_mib() > 0
+            {
+                active_mask |= 1u8 << g.class.array_index();
+            }
+        }
+        for (c_cls, r_cnt) in [
+            (GpuTenantClass::VrRenderAndNvenc, remaining_counts[3]),
+            (GpuTenantClass::ForegroundVenusApp, remaining_counts[2]),
+        ] {
+            if r_cnt > 0 {
+                active_mask |= 1u8 << c_cls.array_index();
+            }
+        }
+        let budget = self.time_slice_budget_from_active(job.class, job.estimated_us, active_mask);
         let wait_us = now_us.saturating_sub(job.submitted_at_us);
 
         DispatchDecision {
@@ -875,28 +993,6 @@ impl GpuArbiter {
         }
     }
 
-    fn pick_earliest_for_class(&self, class: GpuTenantClass) -> Option<usize> {
-        let mut best: Option<(usize, u64, u64)> = None;
-        for (idx, maybe_job) in self.jobs.iter().enumerate() {
-            let Some(job) = *maybe_job else { continue };
-            if job.class != class {
-                continue;
-            }
-            let deadline_key = job.frame_deadline_us.unwrap_or(u64::MAX);
-            let better = match best {
-                None => true,
-                Some((_, best_dl, best_sub)) => {
-                    deadline_key < best_dl
-                        || (deadline_key == best_dl && job.submitted_at_us < best_sub)
-                }
-            };
-            if better {
-                best = Some((idx, deadline_key, job.submitted_at_us));
-            }
-        }
-        best.map(|(idx, _, _)| idx)
-    }
-
     fn usable_vram_mib(&self) -> u32 {
         self.total_vram_mib
             .saturating_sub(u32::from(self.policy.driver_gsp_reserve_mib))
@@ -904,24 +1000,30 @@ impl GpuArbiter {
 
     fn total_allocated_mib(&self) -> u32 {
         let mut sum = 0u32;
-        for grant in self.tenants.iter().flatten() {
-            sum = sum.saturating_add(grant.total_mib());
+        let mut mask = self.tenant_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(grant) = self.tenants[idx] {
+                sum = sum.saturating_add(grant.total_mib());
+            }
         }
         sum
     }
 
+    #[inline]
     fn find_tenant_idx(&self, tenant_id: GpuTenantId) -> Option<usize> {
-        self.tenants
-            .iter()
-            .position(|slot| matches!(slot, Some(g) if g.tenant_id == tenant_id))
-    }
-
-    fn has_active_class(&self, class: GpuTenantClass) -> bool {
-        self.tenants
-            .iter()
-            .flatten()
-            .any(|g| g.class == class && g.total_mib() > 0)
-            || self.jobs.iter().flatten().any(|j| j.class == class)
+        let mut mask = self.tenant_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(g) = self.tenants[idx]
+                && g.tenant_id == tenant_id
+            {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn is_elastic_shrinkable_for(grant_class: GpuTenantClass, requester: GpuTenantClass) -> bool {
@@ -938,7 +1040,13 @@ impl GpuArbiter {
         exclude_tenant: Option<GpuTenantId>,
     ) -> u32 {
         let mut sum = 0u32;
-        for grant in self.tenants.iter().flatten() {
+        let mut mask = self.tenant_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(grant) = self.tenants[idx] else {
+                continue;
+            };
             if Some(grant.tenant_id) == exclude_tenant {
                 continue;
             }
@@ -961,11 +1069,11 @@ impl GpuArbiter {
             if needed == 0 {
                 break;
             }
-            for slot in &mut self.tenants {
-                if needed == 0 {
-                    break;
-                }
-                let Some(grant) = slot.as_mut() else {
+            let mut mask = self.tenant_mask;
+            while mask != 0 && needed > 0 {
+                let idx = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let Some(grant) = self.tenants[idx].as_mut() else {
                     continue;
                 };
                 if Some(grant.tenant_id) == exclude_tenant

@@ -1430,7 +1430,7 @@ impl RemoteAccessPolicyEngine {
     /// sessions and VNC/KVM sessions (honoring `allow_admin_vnc_when_locked`).
     pub fn set_lock_screen_active(&mut self, locked: bool) -> usize {
         self.lock_screen_active = locked;
-        if !locked {
+        if !locked || self.stats.active_sessions == 0 {
             return 0;
         }
         let mut revoked = 0usize;
@@ -1700,7 +1700,11 @@ impl RemoteAccessPolicyEngine {
     }
 
     /// Expire and reclaim all sessions whose idle time reached `session_idle_timeout_ms`.
+    #[inline]
     pub fn expire_idle_sessions(&mut self, now_ms: u64) -> usize {
+        if self.stats.active_sessions == 0 {
+            return 0;
+        }
         let timeout = self.config.session_idle_timeout_ms;
         let mut expired = 0usize;
         for slot in &mut self.sessions {
@@ -1708,10 +1712,11 @@ impl RemoteAccessPolicyEngine {
                 continue;
             };
             let idle_expired = now_ms.saturating_sub(session.last_activity_ms) >= timeout;
-            let token_dead = session
-                .token_id
-                .is_some_and(|tid| !self.tokens.is_token_live(tid, now_ms));
-            if idle_expired || token_dead {
+            let dead = idle_expired
+                || session
+                    .token_id
+                    .is_some_and(|tid| !self.tokens.is_token_live(tid, now_ms));
+            if dead {
                 *slot = None;
                 expired += 1;
             }
@@ -1722,6 +1727,9 @@ impl RemoteAccessPolicyEngine {
     }
 
     fn revoke_sessions_for_service(&mut self, service: RemoteServiceKind) -> usize {
+        if self.stats.active_sessions == 0 {
+            return 0;
+        }
         let mut revoked = 0usize;
         for slot in &mut self.sessions {
             if let Some(session) = *slot
@@ -1737,6 +1745,9 @@ impl RemoteAccessPolicyEngine {
     }
 
     fn revoke_sessions_for_token(&mut self, token_id: u32) -> usize {
+        if self.stats.active_sessions == 0 {
+            return 0;
+        }
         let mut revoked = 0usize;
         for slot in &mut self.sessions {
             if let Some(session) = *slot
@@ -1793,16 +1804,37 @@ pub struct PolicySnapshot {
     pub tokens: TokenRotationState,
 }
 
+const ENCODED_TOKEN_BODY_BYTES: usize = 4 + 32 + 1 + 8 + 1 + 8;
+const MAX_ENCODED_REMOTE_POLICY_BYTES: usize = 8
+    + 2
+    + 1
+    + 1
+    + 8
+    + 1
+    + 8
+    + 8
+    + 1
+    + MAX_ALLOWLIST_CIDRS * 5
+    + 8
+    + 4
+    + 2 * (1 + ENCODED_TOKEN_BODY_BYTES)
+    + 1
+    + MAX_SECONDARY_TOKENS * ENCODED_TOKEN_BODY_BYTES
+    + 4;
+
 impl PolicySnapshot {
-    /// Compute the IEEE CRC-32 checksum of the encoded `CRNRMT01` snapshot.
+    /// Compute the IEEE CRC-32 checksum of the encoded `CRNRMT01` snapshot with **zero heap
+    /// allocations** using a fixed stack buffer.
+    #[inline]
     pub fn crc32(&self) -> Result<u32, RemotePolicyCodecError> {
-        let bytes = encode_policy(self)?;
-        let tail = bytes.len().saturating_sub(4);
+        let mut stack_buf = [0u8; MAX_ENCODED_REMOTE_POLICY_BYTES];
+        let total = write_policy_bytes(self, &mut stack_buf)?;
+        let body_len = total.saturating_sub(4);
         Ok(u32::from_le_bytes([
-            bytes[tail],
-            bytes[tail + 1],
-            bytes[tail + 2],
-            bytes[tail + 3],
+            stack_buf[body_len],
+            stack_buf[body_len + 1],
+            stack_buf[body_len + 2],
+            stack_buf[body_len + 3],
         ]))
     }
 }
@@ -1828,60 +1860,166 @@ pub enum RemotePolicyCodecError {
     InvalidPolicyState,
 }
 
-/// Encode a `PolicySnapshot` into the deterministic CRC32-authenticated `CRNRMT01` format.
-pub fn encode_policy(snapshot: &PolicySnapshot) -> Result<Vec<u8>, RemotePolicyCodecError> {
+/// Returns the exact encoded `CRNRMT01` byte length for `snapshot` with zero allocations.
+#[inline]
+pub fn encoded_policy_len(snapshot: &PolicySnapshot) -> usize {
+    let allow_len = snapshot.config.allowlist_len();
+    let token_bytes = |t: Option<ScopedToken>| -> usize {
+        if t.is_some() {
+            1 + ENCODED_TOKEN_BODY_BYTES
+        } else {
+            1
+        }
+    };
+    let sec_count = snapshot.tokens.secondary_count();
+    8 + 2
+        + 1
+        + 1
+        + 8
+        + 1
+        + 8
+        + 8
+        + 1
+        + allow_len * 5
+        + 8
+        + 4
+        + token_bytes(snapshot.tokens.active)
+        + token_bytes(snapshot.tokens.previous)
+        + 1
+        + sec_count * ENCODED_TOKEN_BODY_BYTES
+        + 4
+}
+
+fn put_slice(buf: &mut [u8], pos: &mut usize, slice: &[u8]) {
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
+}
+
+fn write_token_into(
+    buf: &mut [u8],
+    pos: &mut usize,
+    tok: ScopedToken,
+) -> Result<(), RemotePolicyCodecError> {
+    if tok.token_id == 0 || tok.scopes.is_empty() {
+        return Err(RemotePolicyCodecError::InvalidPolicyState);
+    }
+    put_slice(buf, pos, &tok.token_id.to_le_bytes());
+    put_slice(buf, pos, tok.digest.as_bytes());
+    put_slice(buf, pos, &[tok.scopes.bits()]);
+    put_slice(buf, pos, &tok.created_at_ms.to_le_bytes());
+    match tok.expires_at_ms {
+        Some(exp) => {
+            put_slice(buf, pos, &[1]);
+            put_slice(buf, pos, &exp.to_le_bytes());
+        }
+        None => {
+            put_slice(buf, pos, &[0]);
+            put_slice(buf, pos, &0u64.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+fn write_policy_bytes(
+    snapshot: &PolicySnapshot,
+    buf: &mut [u8],
+) -> Result<usize, RemotePolicyCodecError> {
     if snapshot.config.validate().is_err() {
         return Err(RemotePolicyCodecError::InvalidPolicyState);
     }
-    let mut out = Vec::with_capacity(256);
-    out.extend_from_slice(&REMOTE_ACCESS_POLICY_MAGIC);
-    out.extend_from_slice(&REMOTE_ACCESS_POLICY_VERSION.to_le_bytes());
-    out.push(snapshot.config.mode as u8);
-
-    let mut flags = 0u8;
-    if snapshot.config.vnc_enabled {
-        flags |= 1 << 0;
-    }
-    if snapshot.config.debug_diagnostics_enabled {
-        flags |= 1 << 1;
-    }
-    if snapshot.config.allow_admin_vnc_when_locked {
-        flags |= 1 << 2;
-    }
-    out.push(flags);
-
-    out.extend_from_slice(&snapshot.config.session_idle_timeout_ms.to_le_bytes());
-    out.push(snapshot.config.backoff.max_failed_attempts);
-    out.extend_from_slice(&snapshot.config.backoff.base_backoff_ms.to_le_bytes());
-    out.extend_from_slice(&snapshot.config.backoff.max_backoff_ms.to_le_bytes());
-
     let allow_len = snapshot.config.allowlist_len();
     if allow_len > MAX_ALLOWLIST_CIDRS {
         return Err(RemotePolicyCodecError::InvalidPolicyState);
     }
-    out.push(allow_len as u8);
+    let need = encoded_policy_len(snapshot);
+    if buf.len() < need {
+        return Err(RemotePolicyCodecError::InvalidPolicyState);
+    }
+
+    let mut pos = 0usize;
+    put_slice(buf, &mut pos, &REMOTE_ACCESS_POLICY_MAGIC);
+    put_slice(buf, &mut pos, &REMOTE_ACCESS_POLICY_VERSION.to_le_bytes());
+    put_slice(buf, &mut pos, &[snapshot.config.mode as u8]);
+
+    let flags = u8::from(snapshot.config.vnc_enabled)
+        | (u8::from(snapshot.config.debug_diagnostics_enabled) << 1)
+        | (u8::from(snapshot.config.allow_admin_vnc_when_locked) << 2);
+    put_slice(buf, &mut pos, &[flags]);
+
+    put_slice(
+        buf,
+        &mut pos,
+        &snapshot.config.session_idle_timeout_ms.to_le_bytes(),
+    );
+    put_slice(
+        buf,
+        &mut pos,
+        &[snapshot.config.backoff.max_failed_attempts],
+    );
+    put_slice(
+        buf,
+        &mut pos,
+        &snapshot.config.backoff.base_backoff_ms.to_le_bytes(),
+    );
+    put_slice(
+        buf,
+        &mut pos,
+        &snapshot.config.backoff.max_backoff_ms.to_le_bytes(),
+    );
+    put_slice(buf, &mut pos, &[allow_len as u8]);
+
     for i in 0..allow_len {
         let Some(cidr) = snapshot.config.allowlist_entry(i) else {
             return Err(RemotePolicyCodecError::InvalidPolicyState);
         };
-        out.extend_from_slice(&cidr.network().octets());
-        out.push(cidr.prefix_len());
+        put_slice(buf, &mut pos, &cidr.network().octets());
+        put_slice(buf, &mut pos, &[cidr.prefix_len()]);
     }
 
-    out.extend_from_slice(&snapshot.tokens.rotation_count.to_le_bytes());
-    out.extend_from_slice(&snapshot.tokens.next_token_id.to_le_bytes());
+    put_slice(buf, &mut pos, &snapshot.tokens.rotation_count.to_le_bytes());
+    put_slice(buf, &mut pos, &snapshot.tokens.next_token_id.to_le_bytes());
 
-    encode_optional_token(&mut out, snapshot.tokens.active)?;
-    encode_optional_token(&mut out, snapshot.tokens.previous)?;
+    for opt_tok in [snapshot.tokens.active, snapshot.tokens.previous] {
+        match opt_tok {
+            Some(tok) => {
+                put_slice(buf, &mut pos, &[1]);
+                write_token_into(buf, &mut pos, tok)?;
+            }
+            None => put_slice(buf, &mut pos, &[0]),
+        }
+    }
 
     let sec_count = snapshot.tokens.secondary_count();
-    out.push(sec_count as u8);
+    put_slice(buf, &mut pos, &[sec_count as u8]);
     for tok in snapshot.tokens.secondary.iter().flatten() {
-        encode_token_body(&mut out, *tok)?;
+        write_token_into(buf, &mut pos, *tok)?;
     }
 
-    let crc = crc32_ieee(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
+    let crc = crc32_ieee(&buf[..pos]);
+    put_slice(buf, &mut pos, &crc.to_le_bytes());
+    Ok(pos)
+}
+
+/// Encode `PolicySnapshot` into caller buffer `out` with exact reservation and **zero heap
+/// allocations** once `out` has capacity (`<= 640` bytes).
+#[inline]
+pub fn encode_policy_into(
+    snapshot: &PolicySnapshot,
+    out: &mut Vec<u8>,
+) -> Result<(), RemotePolicyCodecError> {
+    let exact = encoded_policy_len(snapshot);
+    out.clear();
+    out.reserve(exact);
+    let mut stack_buf = [0u8; MAX_ENCODED_REMOTE_POLICY_BYTES];
+    let total = write_policy_bytes(snapshot, &mut stack_buf)?;
+    out.extend_from_slice(&stack_buf[..total]);
+    Ok(())
+}
+
+/// Encode a `PolicySnapshot` into the deterministic CRC32-authenticated `CRNRMT01` format.
+pub fn encode_policy(snapshot: &PolicySnapshot) -> Result<Vec<u8>, RemotePolicyCodecError> {
+    let mut out = Vec::with_capacity(encoded_policy_len(snapshot));
+    encode_policy_into(snapshot, &mut out)?;
     Ok(out)
 }
 
@@ -1997,43 +2135,6 @@ pub fn decode_policy_or_default(bytes: &[u8]) -> (PolicySnapshot, bool) {
         Ok(snap) => (snap, false),
         Err(_) => (PolicySnapshot::default(), true),
     }
-}
-
-fn encode_optional_token(
-    out: &mut Vec<u8>,
-    token: Option<ScopedToken>,
-) -> Result<(), RemotePolicyCodecError> {
-    match token {
-        Some(tok) => {
-            out.push(1);
-            encode_token_body(out, tok)
-        }
-        None => {
-            out.push(0);
-            Ok(())
-        }
-    }
-}
-
-fn encode_token_body(out: &mut Vec<u8>, tok: ScopedToken) -> Result<(), RemotePolicyCodecError> {
-    if tok.token_id == 0 || tok.scopes.is_empty() {
-        return Err(RemotePolicyCodecError::InvalidPolicyState);
-    }
-    out.extend_from_slice(&tok.token_id.to_le_bytes());
-    out.extend_from_slice(tok.digest.as_bytes());
-    out.push(tok.scopes.bits());
-    out.extend_from_slice(&tok.created_at_ms.to_le_bytes());
-    match tok.expires_at_ms {
-        Some(exp) => {
-            out.push(1);
-            out.extend_from_slice(&exp.to_le_bytes());
-        }
-        None => {
-            out.push(0);
-            out.extend_from_slice(&0u64.to_le_bytes());
-        }
-    }
-    Ok(())
 }
 
 fn decode_optional_token(

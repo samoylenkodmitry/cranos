@@ -3,7 +3,7 @@
 //! with instant user-interaction preemption, checkpoint resume, and `CRNMNT01` policy persistence
 //! (`#7`, `#274`, `#1`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
@@ -394,11 +394,14 @@ impl MaintPolicyConfig {
         Ok(())
     }
 
-    /// Encodes policy and overrides into a CRC32-authenticated `CRNMNT01` wire payload.
-    pub fn encode(&self) -> Result<Vec<u8>, MaintPolicyError> {
+    /// Encodes policy and overrides into caller buffer `out` with zero heap allocations once
+    /// `out` holds capacity.
+    #[inline]
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), MaintPolicyError> {
         self.validate()?;
         let total = CODEC_HEADER_LEN + self.override_count * CODEC_OVERRIDE_LEN + CODEC_CRC_LEN;
-        let mut out = Vec::with_capacity(total);
+        out.clear();
+        out.reserve(total);
         out.extend_from_slice(MAINT_CODEC_MAGIC);
         out.extend_from_slice(&MAINT_CODEC_VERSION.to_le_bytes());
 
@@ -419,8 +422,16 @@ impl MaintPolicyConfig {
             out.extend_from_slice(&[0u8; 3]); // reserved
             out.extend_from_slice(&item.interval_secs.to_le_bytes());
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encodes policy and overrides into a CRC32-authenticated `CRNMNT01` wire payload.
+    pub fn encode(&self) -> Result<Vec<u8>, MaintPolicyError> {
+        let total = CODEC_HEADER_LEN + self.override_count * CODEC_OVERRIDE_LEN + CODEC_CRC_LEN;
+        let mut out = Vec::with_capacity(total);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -524,7 +535,11 @@ impl MaintPolicyConfig {
         Self::decode(bytes).unwrap_or_else(|_| Self::default_const())
     }
 
+    #[inline]
     fn override_for(&self, id: MaintJobId) -> Option<MaintJobOverride> {
+        if self.override_count == 0 {
+            return None;
+        }
         self.overrides[..self.override_count]
             .iter()
             .flatten()
@@ -634,6 +649,7 @@ pub struct MaintSchedulerSnapshot {
 /// Deterministic zero-allocation background maintenance scheduler (`#7`, `#274`, `#1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaintScheduler {
+    occupied_mask: u16,
     jobs: [Option<JobSlot>; MAX_MAINT_JOBS],
     policy: MaintPolicyConfig,
 }
@@ -642,6 +658,7 @@ impl MaintScheduler {
     /// Creates an empty [`MaintScheduler`] with fixed inline capacity and conservative policy.
     pub const fn new() -> Self {
         Self {
+            occupied_mask: 0,
             jobs: [None; MAX_MAINT_JOBS],
             policy: MaintPolicyConfig::default_const(),
         }
@@ -651,6 +668,7 @@ impl MaintScheduler {
     pub fn with_policy(policy: MaintPolicyConfig) -> Result<Self, MaintPolicyError> {
         policy.validate()?;
         Ok(Self {
+            occupied_mask: 0,
             jobs: [None; MAX_MAINT_JOBS],
             policy,
         })
@@ -690,9 +708,10 @@ impl MaintScheduler {
         if self.find_slot(spec.id).is_some() {
             return Err(MaintPolicyError::AlreadyExists);
         }
-        let Some(free) = self.jobs.iter().position(|s| s.is_none()) else {
+        if self.occupied_mask == u16::MAX {
             return Err(MaintPolicyError::CapacityExceeded);
-        };
+        }
+        let free = (!self.occupied_mask).trailing_zeros() as usize;
         self.jobs[free] = Some(JobSlot {
             spec,
             state: MaintJobState::Idle,
@@ -703,6 +722,7 @@ impl MaintScheduler {
             preempt_count: 0,
             thermal_latched: false,
         });
+        self.occupied_mask |= 1u16 << free;
         Ok(())
     }
 
@@ -768,12 +788,27 @@ impl MaintScheduler {
     /// and dispatches highest-priority / overdue eligible jobs up to `max_concurrent_jobs`.
     ///
     /// Performs **zero heap allocations**.
+    #[inline]
     pub fn tick_into(&mut self, env: &SystemEnvSnapshot, out: &mut MaintActionBatch) {
         out.clear();
+        if self.occupied_mask == 0 {
+            return;
+        }
 
-        // Phase 1: Latch observation timestamps, update thermal hysteresis, and preempt violated running jobs.
+        let max_conc = usize::from(self.policy.max_concurrent_jobs);
         let mut running_count = 0usize;
-        for slot in self.jobs.iter_mut().flatten() {
+        let mut candidates: [Option<(u64, u8, u32)>; MAX_MAINT_JOBS] = [None; MAX_MAINT_JOBS];
+        let mut cand_mask = 0u16;
+
+        // Single pass evaluates thermal latch, preempts violated running jobs, and caches
+        // schedule scores for non-running eligible jobs so max_concurrent_jobs > 1 skips re-eval.
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(slot) = self.jobs[idx].as_mut() else {
+                continue;
+            };
             if slot.first_seen_secs.is_none() {
                 slot.first_seen_secs = Some(env.now_secs);
             }
@@ -802,45 +837,42 @@ impl MaintScheduler {
                             progress_permille: slot.progress_permille,
                             reason,
                         });
+                        // Newly checkpointed jobs are already gate-failed for this tick.
                     }
                 }
+            } else if evaluate_slot_gate(slot, env, &self.policy).is_ok()
+                && let Some(score) = job_schedule_score(slot, env.now_secs, &self.policy)
+            {
+                let checkpoint_bonus = u8::from(slot.state == MaintJobState::Checkpointed);
+                candidates[idx] = Some((score, checkpoint_bonus, slot.spec.id.0));
+                cand_mask |= 1u16 << idx;
             }
         }
 
-        // Phase 2: Dispatch overdue eligible jobs in priority + anti-starvation overdue order.
-        let max_conc = usize::from(self.policy.max_concurrent_jobs);
-        while running_count < max_conc {
+        while running_count < max_conc && cand_mask != 0 {
             let mut best: Option<(usize, u64, u8, u32)> = None;
-            for (idx, opt_slot) in self.jobs.iter().enumerate() {
-                let Some(slot) = opt_slot.as_ref() else {
-                    continue;
-                };
-                if slot.state == MaintJobState::Running {
-                    continue;
-                }
-                if evaluate_slot_gate(slot, env, &self.policy).is_err() {
-                    continue;
-                }
-                let Some(score) = job_schedule_score(slot, env.now_secs, &self.policy) else {
-                    continue;
-                };
-                let checkpoint_bonus = u8::from(slot.state == MaintJobState::Checkpointed);
-                let key = (idx, score, checkpoint_bonus, slot.spec.id.0);
-                let better = match best {
-                    None => true,
-                    Some(cur) => {
-                        (key.1, key.2) > (cur.1, cur.2)
-                            || ((key.1, key.2) == (cur.1, cur.2) && key.3 < cur.3)
+            let mut cm = cand_mask;
+            while cm != 0 {
+                let idx = cm.trailing_zeros() as usize;
+                cm &= cm - 1;
+                if let Some((score, checkpoint_bonus, id)) = candidates[idx] {
+                    let better = match best {
+                        None => true,
+                        Some(cur) => {
+                            (score, checkpoint_bonus) > (cur.1, cur.2)
+                                || ((score, checkpoint_bonus) == (cur.1, cur.2) && id < cur.3)
+                        }
+                    };
+                    if better {
+                        best = Some((idx, score, checkpoint_bonus, id));
                     }
-                };
-                if better {
-                    best = Some(key);
                 }
             }
 
             let Some((best_idx, _, _, _)) = best else {
                 break;
             };
+            cand_mask &= !(1u16 << best_idx);
             if let Some(slot) = self.jobs[best_idx].as_mut() {
                 let prev = slot.state;
                 slot.state = MaintJobState::Running;
@@ -866,29 +898,39 @@ impl MaintScheduler {
 
     /// Returns a point-in-time [`MaintSchedulerSnapshot`].
     pub fn snapshot(&self) -> MaintSchedulerSnapshot {
-        let mut total_jobs = 0usize;
         let mut running_jobs = 0usize;
         let mut checkpointed_jobs = 0usize;
-        for slot in self.jobs.iter().flatten() {
-            total_jobs += 1;
-            match slot.state {
-                MaintJobState::Running => running_jobs += 1,
-                MaintJobState::Checkpointed => checkpointed_jobs += 1,
-                MaintJobState::Idle => {}
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(slot) = self.jobs[idx] {
+                match slot.state {
+                    MaintJobState::Running => running_jobs += 1,
+                    MaintJobState::Checkpointed => checkpointed_jobs += 1,
+                    MaintJobState::Idle => {}
+                }
             }
         }
         MaintSchedulerSnapshot {
-            total_jobs,
+            total_jobs: self.occupied_mask.count_ones() as usize,
             running_jobs,
             checkpointed_jobs,
             policy: self.policy,
         }
     }
 
+    #[inline]
     fn find_slot(&self, id: MaintJobId) -> Option<usize> {
-        self.jobs
-            .iter()
-            .position(|slot| slot.is_some_and(|s| s.spec.id == id))
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.jobs[idx].is_some_and(|s| s.spec.id == id) {
+                return Some(idx);
+            }
+        }
+        None
     }
 }
 
@@ -914,16 +956,31 @@ pub struct MaintSelftestReport {
 }
 
 impl MaintSelftestReport {
+    /// Writes deterministic compact JSON into `out` with zero heap allocations once `out` has
+    /// capacity.
+    #[inline]
+    pub fn write_json_into(&self, out: &mut String) {
+        let bstr = |v: bool| if v { "true" } else { "false" };
+        out.clear();
+        out.reserve(160);
+        out.push_str("{\"ok\":");
+        out.push_str(bstr(self.ok));
+        out.push_str(",\"gating_and_hysteresis_ok\":");
+        out.push_str(bstr(self.gating_and_hysteresis_ok));
+        out.push_str(",\"checkpoint_resume_ok\":");
+        out.push_str(bstr(self.checkpoint_resume_ok));
+        out.push_str(",\"priority_fairness_ok\":");
+        out.push_str(bstr(self.priority_fairness_ok));
+        out.push_str(",\"codec_ok\":");
+        out.push_str(bstr(self.codec_ok));
+        out.push_str("}\n");
+    }
+
     /// Serializes this report as deterministic compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"gating_and_hysteresis_ok\":{},\"checkpoint_resume_ok\":{},\"priority_fairness_ok\":{},\"codec_ok\":{}}}\n",
-            self.ok,
-            self.gating_and_hysteresis_ok,
-            self.checkpoint_resume_ok,
-            self.priority_fairness_ok,
-            self.codec_ok,
-        )
+        let mut out = String::with_capacity(160);
+        self.write_json_into(&mut out);
+        out
     }
 }
 

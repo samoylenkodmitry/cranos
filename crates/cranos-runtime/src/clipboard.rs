@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Multi-MIME CranOS Clipboard Manager & Container Transfer Policy.
 //!
 //! Security & UX invariants:
@@ -14,10 +15,10 @@
 //!   (`text/plain;charset=utf-8`, `text/html`, `image/png`, `text/uri-list`, custom binary types)
 //!   round-trip losslessly over the compact `CLP1` binary wire format.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// Four-byte magic prefix for serialized multi-MIME clipboard bundles.
 pub const WIRE_MAGIC: [u8; 4] = *b"CLP1";
@@ -84,6 +85,13 @@ pub struct MimeOffering {
     pub data: Vec<u8>,
 }
 
+/// Borrowed MIME-typed data representation for zero-allocation `CLP1` wire serialization and decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MimeOfferingRef<'a> {
+    pub mime: &'a str,
+    pub data: &'a [u8],
+}
+
 /// One immutable snapshot stored in CranOS's clipboard history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClipboardEntry {
@@ -92,6 +100,20 @@ pub struct ClipboardEntry {
     pub source_binding: Option<u64>,
     pub timestamp_ns: u64,
     pub offerings: Vec<MimeOffering>,
+}
+
+fn short_mime_name(mime: &str) -> &str {
+    if mime.starts_with("text/plain") || mime == "UTF8_STRING" {
+        "text"
+    } else if mime == "text/html" {
+        "html"
+    } else if mime == "text/uri-list" {
+        "files"
+    } else if let Some(img) = mime.strip_prefix("image/") {
+        img
+    } else {
+        mime
+    }
 }
 
 impl ClipboardEntry {
@@ -124,32 +146,38 @@ impl ClipboardEntry {
         })
     }
 
-    /// Short human-readable summary of the offered MIME types.
-    pub fn mime_summary(&self) -> String {
-        let mut names: Vec<&str> = Vec::new();
-        for o in &self.offerings {
-            let short = if o.mime.starts_with("text/plain") || o.mime == "UTF8_STRING" {
-                "text"
-            } else if o.mime == "text/html" {
-                "html"
-            } else if o.mime == "text/uri-list" {
-                "files"
-            } else if let Some(img) = o.mime.strip_prefix("image/") {
-                img
-            } else {
-                o.mime.as_str()
-            };
-            if !names.contains(&short) {
-                names.push(short);
+    /// Writes a short human-readable summary of offered MIME types into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_mime_summary(&self, out: &mut String) {
+        out.clear();
+        let mut wrote_any = false;
+        for (idx, o) in self.offerings.iter().enumerate() {
+            let short = short_mime_name(&o.mime);
+            let seen = self.offerings[..idx]
+                .iter()
+                .any(|prev| short_mime_name(&prev.mime) == short);
+            if !seen {
+                if wrote_any {
+                    out.push_str(", ");
+                }
+                out.push_str(short);
+                wrote_any = true;
             }
         }
-        names.join(", ")
     }
 
-    /// Single-line UI preview string bounded to `max_chars`.
-    pub fn preview(&self, max_chars: usize) -> String {
+    /// Short human-readable summary of the offered MIME types.
+    pub fn mime_summary(&self) -> String {
+        let mut out = String::new();
+        self.write_mime_summary(&mut out);
+        out
+    }
+
+    /// Writes a single-line UI preview bounded to `max_chars` into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_preview(&self, max_chars: usize, out: &mut String) {
+        out.clear();
         if let Some(text) = self.primary_text() {
-            let mut out = String::new();
             let mut count = 0usize;
             for ch in text.chars() {
                 if count >= max_chars {
@@ -166,10 +194,16 @@ impl ClipboardEntry {
                 out.push(mapped);
                 count += 1;
             }
-            let trimmed = out.trim();
-            if !trimmed.is_empty() {
-                return String::from(trimmed);
+            let lead = out.len() - out.trim_start().len();
+            let trail = out.len() - out.trim_end().len();
+            if lead + trail < out.len() {
+                out.truncate(out.len() - trail);
+                if lead > 0 {
+                    out.drain(..lead);
+                }
+                return;
             }
+            out.clear();
         }
         let first_mime = self
             .offerings
@@ -177,16 +211,105 @@ impl ClipboardEntry {
             .map_or("binary", |o| o.mime.as_str());
         let bytes = self.total_bytes();
         if bytes >= 1024 {
-            format!("[{} · {} KiB]", first_mime, bytes / 1024)
+            let _ = write!(out, "[{first_mime} · {} KiB]", bytes / 1024);
         } else {
-            format!("[{} · {} B]", first_mime, bytes)
+            let _ = write!(out, "[{first_mime} · {bytes} B]");
         }
+    }
+
+    /// Single-line UI preview string bounded to `max_chars`.
+    pub fn preview(&self, max_chars: usize) -> String {
+        let mut out = String::new();
+        self.write_preview(max_chars, &mut out);
+        out
+    }
+
+    /// Serializes this entry into the caller's `out` buffer using `CLP1` binary wire format with
+    /// zero heap allocations once `out` has capacity.
+    pub fn encode_wire_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        encode_bundle_into(&self.offerings, out)
     }
 
     /// Serializes this entry into the `CLP1` binary wire format.
     pub fn encode_wire(&self) -> Result<Vec<u8>, &'static str> {
         encode_bundle(&self.offerings)
     }
+}
+
+fn validate_bundle_parts<'a, I>(count: usize, parts: I) -> Result<usize, &'static str>
+where
+    I: IntoIterator<Item = (&'a str, usize)>,
+{
+    if count == 0 || count > MAX_OFFERINGS {
+        return Err("invalid clipboard offering count");
+    }
+    let mut total = 8usize;
+    for (mime, data_len) in parts {
+        if !is_valid_mime(mime) {
+            return Err("invalid clipboard MIME type");
+        }
+        total = total
+            .checked_add(6)
+            .and_then(|n| n.checked_add(mime.len()))
+            .and_then(|n| n.checked_add(data_len))
+            .ok_or("clipboard bundle size overflow")?;
+    }
+    if total > MAX_ENTRY_BYTES {
+        return Err("clipboard bundle exceeds 4 MiB limit");
+    }
+    Ok(total)
+}
+
+fn write_bundle_parts<'a, I>(count: usize, total: usize, parts: I, out: &mut Vec<u8>)
+where
+    I: IntoIterator<Item = (&'a str, &'a [u8])>,
+{
+    out.clear();
+    out.reserve(total);
+    out.extend_from_slice(&WIRE_MAGIC);
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    for (mime, data) in parts {
+        out.extend_from_slice(&(mime.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(mime.as_bytes());
+        out.extend_from_slice(data);
+    }
+}
+
+/// Encodes MIME offerings into caller-provided `out` in `CLP1` binary wire format with zero heap
+/// allocations once `out` has capacity.
+pub fn encode_bundle_into(offerings: &[MimeOffering], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let total = validate_bundle_parts(
+        offerings.len(),
+        offerings.iter().map(|o| (o.mime.as_str(), o.data.len())),
+    )?;
+    write_bundle_parts(
+        offerings.len(),
+        total,
+        offerings.iter().map(|o| (o.mime.as_str(), o.data.as_slice())),
+        out,
+    );
+    Ok(())
+}
+
+/// Encodes borrowed MIME offerings into caller-provided `out` in `CLP1` binary wire format with
+/// zero heap allocations once `out` has capacity.
+pub fn encode_bundle_refs_into(
+    offerings: &[MimeOfferingRef<'_>],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    let total = validate_bundle_parts(
+        offerings.len(),
+        offerings.iter().map(|o| (o.mime, o.data.len())),
+    )?;
+    write_bundle_parts(
+        offerings.len(),
+        total,
+        offerings.iter().map(|o| (o.mime, o.data)),
+        out,
+    );
+    Ok(())
 }
 
 /// Encodes MIME offerings into the compact `CLP1` binary wire format.
@@ -201,38 +324,12 @@ impl ClipboardEntry {
 ///   - `[u8; mime_len]` MIME bytes
 ///   - `[u8; data_len]` raw payload bytes
 pub fn encode_bundle(offerings: &[MimeOffering]) -> Result<Vec<u8>, &'static str> {
-    if offerings.is_empty() || offerings.len() > MAX_OFFERINGS {
-        return Err("invalid clipboard offering count");
-    }
-    let mut total = 8usize;
-    for o in offerings {
-        if !is_valid_mime(&o.mime) {
-            return Err("invalid clipboard MIME type");
-        }
-        total = total
-            .checked_add(6)
-            .and_then(|n| n.checked_add(o.mime.len()))
-            .and_then(|n| n.checked_add(o.data.len()))
-            .ok_or("clipboard bundle size overflow")?;
-    }
-    if total > MAX_ENTRY_BYTES {
-        return Err("clipboard bundle exceeds 4 MiB limit");
-    }
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&WIRE_MAGIC);
-    out.extend_from_slice(&(offerings.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    for o in offerings {
-        out.extend_from_slice(&(o.mime.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(o.data.len() as u32).to_le_bytes());
-        out.extend_from_slice(o.mime.as_bytes());
-        out.extend_from_slice(&o.data);
-    }
+    let mut out = Vec::new();
+    encode_bundle_into(offerings, &mut out)?;
     Ok(out)
 }
 
-/// Decodes and validates a `CLP1` binary wire bundle.
-pub fn decode_bundle(raw: &[u8]) -> Result<Vec<MimeOffering>, &'static str> {
+fn decode_bundle_stack<'a>(raw: &'a [u8]) -> Result<([MimeOfferingRef<'a>; MAX_OFFERINGS], usize), &'static str> {
     if raw.len() < 8 || raw.len() > MAX_ENTRY_BYTES || raw[0..4] != WIRE_MAGIC {
         return Err("invalid clipboard bundle header");
     }
@@ -242,8 +339,8 @@ pub fn decode_bundle(raw: &[u8]) -> Result<Vec<MimeOffering>, &'static str> {
         return Err("invalid clipboard offering count");
     }
     let mut off = 8usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut slots = [MimeOfferingRef { mime: "", data: &[] }; MAX_OFFERINGS];
+    for idx in 0..count {
         if off + 6 > raw.len() {
             return Err("truncated clipboard offering header");
         }
@@ -262,17 +359,71 @@ pub fn decode_bundle(raw: &[u8]) -> Result<Vec<MimeOffering>, &'static str> {
         if !is_valid_mime(mime) {
             return Err("invalid clipboard MIME type");
         }
-        if out.iter().any(|existing: &MimeOffering| existing.mime == mime) {
+        if slots[..idx].iter().any(|existing| existing.mime == mime) {
             return Err("duplicate clipboard MIME offering");
         }
-        out.push(MimeOffering {
-            mime: String::from(mime),
-            data: raw[mime_end..data_end].to_vec(),
-        });
+        slots[idx] = MimeOfferingRef {
+            mime,
+            data: &raw[mime_end..data_end],
+        };
         off = data_end;
     }
     if off != raw.len() {
         return Err("trailing bytes in clipboard bundle");
+    }
+    Ok((slots, count))
+}
+
+/// Stack-held decoded `CLP1` bundle of borrowed [`MimeOfferingRef`] entries requiring zero heap
+/// allocations and releasing its borrow immediately when dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedBundleRefs<'a> {
+    slots: [MimeOfferingRef<'a>; MAX_OFFERINGS],
+    len: usize,
+}
+
+impl<'a> DecodedBundleRefs<'a> {
+    /// Returns the decoded MIME offerings slice.
+    pub fn as_slice(&self) -> &[MimeOfferingRef<'a>] {
+        &self.slots[..self.len]
+    }
+}
+
+impl<'a> core::ops::Deref for DecodedBundleRefs<'a> {
+    type Target = [MimeOfferingRef<'a>];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Decodes and validates a `CLP1` binary wire bundle onto the stack with zero heap allocations.
+pub fn decode_bundle_refs(raw: &[u8]) -> Result<DecodedBundleRefs<'_>, &'static str> {
+    let (slots, len) = decode_bundle_stack(raw)?;
+    Ok(DecodedBundleRefs { slots, len })
+}
+
+/// Decodes and validates a `CLP1` binary wire bundle into borrowed slices in `out`, performing
+/// zero heap allocations once `out` has capacity.
+pub fn decode_bundle_into<'a>(
+    raw: &'a [u8],
+    out: &mut Vec<MimeOfferingRef<'a>>,
+) -> Result<(), &'static str> {
+    out.clear();
+    let (slots, count) = decode_bundle_stack(raw)?;
+    out.extend_from_slice(&slots[..count]);
+    Ok(())
+}
+
+/// Decodes and validates a `CLP1` binary wire bundle.
+pub fn decode_bundle(raw: &[u8]) -> Result<Vec<MimeOffering>, &'static str> {
+    let (slots, count) = decode_bundle_stack(raw)?;
+    let mut out = Vec::with_capacity(count);
+    for slot in &slots[..count] {
+        out.push(MimeOffering {
+            mime: String::from(slot.mime),
+            data: slot.data.to_vec(),
+        });
     }
     Ok(out)
 }
@@ -307,6 +458,26 @@ impl ClipboardHistory {
         &self.entries
     }
 
+    fn front_matches_plain_text(&self, raw: &[u8]) -> bool {
+        self.entries.first().is_some_and(|front| {
+            front.offerings.len() == 2
+                && front.offerings[0].mime == "text/plain;charset=utf-8"
+                && front.offerings[0].data == raw
+                && front.offerings[1].mime == "text/plain"
+                && front.offerings[1].data == raw
+        })
+    }
+
+    fn insert_front_entry(&mut self, mut entry: ClipboardEntry) {
+        self.next_gen = self.next_gen.saturating_add(1);
+        entry.generation = self.next_gen;
+        while self.entries.len() >= MAX_HISTORY_ENTRIES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, entry);
+        self.enforce_limits();
+    }
+
     /// Pushes a validated multi-MIME entry onto the front of the history ring.
     ///
     /// Deduplicates identical consecutive offerings (preserving the existing generation so
@@ -318,27 +489,111 @@ impl ClipboardHistory {
         timestamp_ns: u64,
         offerings: Vec<MimeOffering>,
     ) -> Result<u64, &'static str> {
-        // Validate via wire budget rules before accepting.
-        let _ = encode_bundle(&offerings)?;
+        validate_bundle_parts(
+            offerings.len(),
+            offerings.iter().map(|o| (o.mime.as_str(), o.data.len())),
+        )?;
         if let Some(front) = self.entries.first()
             && front.offerings == offerings
         {
             return Ok(front.generation);
         }
-        self.next_gen = self.next_gen.saturating_add(1);
-        let generation = self.next_gen;
-        self.entries.insert(
-            0,
-            ClipboardEntry {
-                generation,
-                source,
-                source_binding,
-                timestamp_ns,
-                offerings,
+        self.insert_front_entry(ClipboardEntry {
+            generation: 0,
+            source,
+            source_binding,
+            timestamp_ns,
+            offerings,
+        });
+        Ok(self.next_gen)
+    }
+
+    /// Pushes borrowed multi-MIME offerings when they differ from the front entry, performing
+    /// zero heap allocations when identical. Returns `(generation, changed)`.
+    pub fn push_offering_refs_if_changed(
+        &mut self,
+        source: &str,
+        source_binding: Option<u64>,
+        timestamp_ns: u64,
+        offerings: &[MimeOfferingRef<'_>],
+    ) -> Result<(u64, bool), &'static str> {
+        validate_bundle_parts(
+            offerings.len(),
+            offerings.iter().map(|o| (o.mime, o.data.len())),
+        )?;
+        if let Some(front) = self.entries.first()
+            && front.offerings.len() == offerings.len()
+            && front
+                .offerings
+                .iter()
+                .zip(offerings)
+                .all(|(a, b)| a.mime == b.mime && a.data == b.data)
+        {
+            return Ok((front.generation, false));
+        }
+        let mut owned = Vec::with_capacity(offerings.len());
+        for o in offerings {
+            owned.push(MimeOffering {
+                mime: String::from(o.mime),
+                data: o.data.to_vec(),
+            });
+        }
+        self.insert_front_entry(ClipboardEntry {
+            generation: 0,
+            source: String::from(source),
+            source_binding,
+            timestamp_ns,
+            offerings: owned,
+        });
+        Ok((self.next_gen, true))
+    }
+
+    fn insert_plain_text(
+        &mut self,
+        make_source: impl FnOnce() -> String,
+        timestamp_ns: u64,
+        raw: &[u8],
+    ) -> Result<(u64, bool), &'static str> {
+        validate_bundle_parts(
+            2,
+            [
+                ("text/plain;charset=utf-8", raw.len()),
+                ("text/plain", raw.len()),
+            ],
+        )?;
+        if self.front_matches_plain_text(raw) {
+            return Ok((self.entries[0].generation, false));
+        }
+        let offerings = vec![
+            MimeOffering {
+                mime: String::from("text/plain;charset=utf-8"),
+                data: raw.to_vec(),
             },
-        );
-        self.enforce_limits();
-        Ok(generation)
+            MimeOffering {
+                mime: String::from("text/plain"),
+                data: raw.to_vec(),
+            },
+        ];
+        self.insert_front_entry(ClipboardEntry {
+            generation: 0,
+            source: make_source(),
+            source_binding: None,
+            timestamp_ns,
+            offerings,
+        });
+        Ok((self.next_gen, true))
+    }
+
+    /// Sets plain UTF-8 text from native CranOS apps (advertising `text/plain;charset=utf-8` and
+    /// `text/plain`) with zero heap allocations when identical to the front entry. Returns
+    /// `(generation, changed)`.
+    pub fn set_text_if_changed(
+        &mut self,
+        source: &str,
+        timestamp_ns: u64,
+        text: &str,
+    ) -> Result<(u64, bool), &'static str> {
+        self.insert_plain_text(|| String::from(source), timestamp_ns, text.as_bytes())
     }
 
     /// Convenience helper for plain UTF-8 text from native CranOS apps (advertises both
@@ -349,18 +604,8 @@ impl ClipboardHistory {
         timestamp_ns: u64,
         text: &str,
     ) -> Result<u64, &'static str> {
-        let bytes = text.as_bytes().to_vec();
-        let offerings = vec![
-            MimeOffering {
-                mime: String::from("text/plain;charset=utf-8"),
-                data: bytes.clone(),
-            },
-            MimeOffering {
-                mime: String::from("text/plain"),
-                data: bytes,
-            },
-        ];
-        self.push_offerings(source, None, timestamp_ns, offerings)
+        self.insert_plain_text(|| source, timestamp_ns, text.as_bytes())
+            .map(|(generation, _)| generation)
     }
 
     /// Promotes an older history entry to be the current active clipboard with a fresh generation

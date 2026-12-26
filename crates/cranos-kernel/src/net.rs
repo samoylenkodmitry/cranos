@@ -2239,7 +2239,11 @@ impl NetStack {
                 },
             );
             let rx_irqs = if irq.mode == IrqMode::Msi {
-                rx_irqs_total
+                if iface.kind == LinkKind::Wifi {
+                    irq.wakes
+                } else {
+                    rx_irqs_total
+                }
             } else {
                 0
             };
@@ -2280,6 +2284,11 @@ impl NetStack {
         let mut arms = 0u64;
         let mut wakes = 0u64;
         let mut races_caught = 0u64;
+        let mut wifi_mode = IrqMode::None;
+        let mut wifi_vector = 0u8;
+        let mut wifi_arms = 0u64;
+        let mut wifi_wakes = 0u64;
+        let mut wifi_races_caught = 0u64;
         for ki in &self.ifaces {
             let st = ki.hw.irq_stats();
             if st.mode == IrqMode::Msi {
@@ -2289,20 +2298,41 @@ impl NetStack {
             arms = arms.saturating_add(st.arms);
             wakes = wakes.saturating_add(st.wakes);
             races_caught = races_caught.saturating_add(st.races_caught);
+            if ki.hw.link_kind() == LinkKind::Wifi {
+                if st.mode == IrqMode::Msi {
+                    wifi_mode = IrqMode::Msi;
+                    wifi_vector = st.vector;
+                }
+                wifi_arms = wifi_arms.saturating_add(st.arms);
+                wifi_wakes = wifi_wakes.saturating_add(st.wakes);
+                wifi_races_caught = wifi_races_caught.saturating_add(st.races_caught);
+            }
         }
+        let rx_irqs_total = crate::idt::net_rx_irq_total();
         let rx_irqs = if mode == IrqMode::Msi {
-            crate::idt::net_rx_irq_total()
+            rx_irqs_total
+        } else {
+            0
+        };
+        let wifi_rx_irqs = if wifi_mode == IrqMode::Msi {
+            wifi_wakes
         } else {
             0
         };
         format!(
-            "{{\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"interfaces\":{}}}\n",
+            "{{\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"wifi_irq_mode\":\"{}\",\"wifi_irq_vector\":{},\"wifi_rx_irqs\":{},\"wifi_irq_arms\":{},\"wifi_irq_wakes\":{},\"wifi_irq_races_caught\":{},\"interfaces\":{}}}\n",
             mode.as_str(),
             vector,
             rx_irqs,
             arms,
             wakes,
             races_caught,
+            wifi_mode.as_str(),
+            wifi_vector,
+            wifi_rx_irqs,
+            wifi_arms,
+            wifi_wakes,
+            wifi_races_caught,
             self.interfaces_json(),
         )
     }
@@ -7338,12 +7368,12 @@ pub fn on_idle_wake() -> bool {
 
 /// Polls the NIC RX ring for ARP, incoming ICMP ping, HTTP/KVM/OpenAI API, and VNC (:5900).
 pub fn poll() {
+    if NET_IRQ_ARMED.load(Ordering::Acquire) || crate::idt::has_net_rx_irq_pending() {
+        let _ = on_idle_wake();
+    }
     crate::wifi::poll_tick();
     if !is_ready() {
         return;
-    }
-    if NET_IRQ_ARMED.load(Ordering::Acquire) || crate::idt::has_net_rx_irq_pending() {
-        let _ = on_idle_wake();
     }
     let forced;
     let sleep_due;

@@ -6,6 +6,10 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{Ordering, fence};
 
+use cranos_runtime::net_irq::{
+    AX200_CSR_INT_ACK_RX, AX200_CSR_INT_MASK_RX, AX200_INT_COALESCING_64US, ArmOutcome,
+    Ax200IrqGate, NicIrqOps, NicIrqStats, ax200_status_has_rx_irq,
+};
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::wifi::controller::{WifiHardware, WifiRxEvent};
 use cranos_runtime::wifi::frame::{
@@ -239,6 +243,55 @@ pub struct Ax200Hw {
     rx_replays: u64,
     rx_duplicates: u64,
     rx_replays_ooo: u64,
+    irq: Ax200IrqGate,
+}
+
+#[derive(Clone, Copy)]
+struct Ax200IrqRegView {
+    mmio: u64,
+    rx_stat_phys: u64,
+    rx_used_cur: usize,
+    rfh_primed: bool,
+    sw_rx_pending: bool,
+}
+
+impl NicIrqOps for Ax200IrqRegView {
+    fn clear_hw_irq_status(&self) {
+        let fh_int = r32(self.mmio, CSR_FH_INT_STATUS);
+        if fh_int != 0 && fh_int != u32::MAX && (fh_int & 0xFFFF_FFF0) != 0xA5A5_A5A0 {
+            w32(self.mmio, CSR_FH_INT_STATUS, fh_int);
+        }
+        w32(self.mmio, CSR_INT, AX200_CSR_INT_ACK_RX);
+    }
+
+    fn mask_hw_rx_irq(&self) {
+        w32(self.mmio, CSR_INT_MASK, 0);
+        let _ = r32(self.mmio, CSR_INT_MASK);
+    }
+
+    fn unmask_hw_rx_irq_and_flush(&self) {
+        w32(self.mmio, CSR_INT_MASK, AX200_CSR_INT_MASK_RX);
+        let _ = r32(self.mmio, CSR_INT_MASK);
+        fence(Ordering::SeqCst);
+    }
+
+    fn has_pending_rx_descriptor(&self) -> bool {
+        if self.sw_rx_pending {
+            return true;
+        }
+        if !self.rfh_primed {
+            return false;
+        }
+        let closed_rb = unsafe {
+            let stat = &*(self.rx_stat_phys as *const RbStatus);
+            u16::from_le(core::ptr::read_volatile(core::ptr::addr_of!(
+                stat.closed_rb_num
+            )))
+        };
+        fence(Ordering::Acquire);
+        let hw_idx = ((closed_rb & 0x0FFF) as usize) & (RX_RING_COUNT - 1);
+        hw_idx != self.rx_used_cur
+    }
 }
 
 pub struct Ax200PciProbe {
@@ -392,6 +445,7 @@ impl Ax200Hw {
             rx_replays: 0,
             rx_duplicates: 0,
             rx_replays_ooo: 0,
+            irq: Ax200IrqGate::new(),
         })
     }
 
@@ -417,6 +471,82 @@ impl Ax200Hw {
 
     pub fn counters(&self) -> (u64, u64) {
         (self.tx_packets, self.rx_packets)
+    }
+
+    fn irq_reg_view(&self, sw_rx_pending: bool) -> Ax200IrqRegView {
+        Ax200IrqRegView {
+            mmio: self.mmio,
+            rx_stat_phys: self.rx_stat_phys,
+            rx_used_cur: self.rx_ring.used_cur(),
+            rfh_primed: self.rfh_primed,
+            sw_rx_pending: sw_rx_pending || !self.deferred_events.is_empty(),
+        }
+    }
+
+    pub fn irq_stats(&self) -> NicIrqStats {
+        self.irq.stats()
+    }
+
+    pub fn arm_rx_irq_for_idle(&mut self, sw_rx_pending: bool) -> ArmOutcome {
+        let view = self.irq_reg_view(sw_rx_pending);
+        self.irq.arm_for_idle(&view)
+    }
+
+    pub fn disarm_rx_irq_on_wake(&mut self, irq_fired: bool) -> bool {
+        let view = self.irq_reg_view(false);
+        // On systems sharing NET_RX_IRQ_VECTOR across wired Ethernet and AX200, attribute an IRQ
+        // wake to AX200 only when AX200 hardware actually latched an RX interrupt or RX completion.
+        let ax200_woke = if irq_fired && self.irq.is_armed() {
+            let csr_int = r32(self.mmio, CSR_INT);
+            let fh_int = r32(self.mmio, CSR_FH_INT_STATUS);
+            ax200_status_has_rx_irq(csr_int, fh_int) || view.has_pending_rx_descriptor()
+        } else {
+            false
+        };
+        self.irq.disarm_on_wake(&view, ax200_woke)
+    }
+
+    pub fn suspend_rx_irq(&mut self) {
+        let view = self.irq_reg_view(false);
+        self.irq.on_suspend(&view);
+    }
+
+    /// Enables PCI MSI on AX200 after firmware ALIVE & MVM initialization completes, keeping
+    /// `CSR_INT_MASK = 0` during active polling and arming only for BSP idle sleeps.
+    pub fn enable_rx_msi(&mut self) {
+        if !self.alive_ok || !self.init_complete || !self.rfh_primed {
+            return;
+        }
+        w32(self.mmio, CSR_INT_MASK, 0);
+        let _ = r32(self.mmio, CSR_INT_MASK);
+        w32(self.mmio, CSR_FH_INT_STATUS, !0);
+        w32(self.mmio, CSR_INT, !0);
+        w8(self.mmio, CSR_INT_COALESCING, AX200_INT_COALESCING_64US);
+
+        let msi = pci::enable_msi(
+            self.pci_bus,
+            self.pci_dev,
+            self.pci_func,
+            crate::idt::NET_RX_IRQ_VECTOR,
+            crate::smp::bsp_apic_id(),
+        );
+        let view = self.irq_reg_view(false);
+        self.irq.on_firmware_ready(msi, &view);
+        if (r32(self.mmio, CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0 {
+            self.irq.on_rfkill_changed(true, &view);
+        }
+        if let Some(info) = msi {
+            kprintln!(
+                "[wifi] Intel AX200 MSI enabled (cap={:#x} 64bit={} pvm={} vec={:#x} apic={} coalescing_us=64)",
+                info.cap_offset,
+                info.is_64bit,
+                info.per_vector_masking,
+                info.vector,
+                info.dest_apic_id,
+            );
+        } else {
+            kprintln!("[wifi] Intel AX200: no PCI MSI capability (polling fallback)");
+        }
     }
 
     pub fn error_counters(&self) -> (u64, u64, u64) {
@@ -736,6 +866,11 @@ impl Ax200Hw {
     }
 
     pub fn start_firmware_load(&mut self, fw: &ParsedFirmware) -> Result<(), String> {
+        // Keep PCI MSI disabled while firmware boots and uses CSR_INT polling bits.
+        let view = self.irq_reg_view(false);
+        self.irq.begin_firmware_load(&view);
+        disable_pci_interrupts(self.pci_bus, self.pci_dev, self.pci_func);
+
         self.apm_init()?;
 
         // Select legacy MSI CSR status mode (PCI MSI itself remains masked for pure polling).
@@ -903,6 +1038,7 @@ impl Ax200Hw {
             self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SEC_KEY),
             self.lookup_cmd_ver(DATA_PATH_GROUP, DP_SCD_QUEUE_CONFIG)
         );
+        self.enable_rx_msi();
         Ok(())
     }
 
@@ -2221,6 +2357,12 @@ impl Ax200Hw {
                     "AX200 firmware error interrupt csr_int={csr_int:#x}"
                 )));
             }
+            if (csr_int & CSR_INT_BIT_RF_KILL) != 0 {
+                let blocked =
+                    (r32(self.mmio, CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0;
+                let view = self.irq_reg_view(false);
+                self.irq.on_rfkill_changed(blocked, &view);
+            }
         }
         let fh_int = r32(self.mmio, CSR_FH_INT_STATUS);
         if fh_int != 0 && fh_int != 0xFFFF_FFFF {
@@ -2626,8 +2768,11 @@ impl Ax200Hw {
     // ========================================================================
 
     pub fn shutdown_dma(&mut self) {
+        let view = self.irq_reg_view(false);
+        self.irq.on_suspend(&view);
         w32(self.mmio, CSR_INT_MASK, 0);
         w32(self.mmio, CSR_INT, !0);
+        pci::disable_msi(self.pci_bus, self.pci_dev, self.pci_func);
 
         if self.nic_lock() {
             self.write_prph_unlocked(RFH_RXF_DMA_CFG, 0);
@@ -2674,11 +2819,16 @@ impl Ax200Hw {
         clr_bits(self.mmio, CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
         self.sw_reset();
         w32(self.mmio, CSR_INT_MASK, 0);
+        pci::disable_msi(self.pci_bus, self.pci_dev, self.pci_func);
         pci::pci_disable_bus_master(self.pci_bus, self.pci_dev, self.pci_func);
         self.rx_ring.reset_empty();
         self.cmd_ring.reset();
         self.tx_ring.reset();
         self.rfh_primed = false;
+        self.alive_ok = false;
+        self.init_complete = false;
+        let reset_view = self.irq_reg_view(false);
+        self.irq.on_reset(&reset_view);
     }
 }
 

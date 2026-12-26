@@ -12,7 +12,6 @@
 //! over `AppShell<WgpuRenderer>`.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -32,6 +31,7 @@ use cranpose_services::{SystemTheme, set_platform_system_theme};
 pub use cranpose_ui::{Key, KeyEvent, KeyEventType, Modifiers};
 use cranpose_ui::{Point, PointerIcon, SemanticsNode, Size};
 
+use cranos_runtime::desktop_host_openai_hotpath::{ControlOwnerKind, write_control_owner_into};
 use cranos_runtime::ui_frame_hotpath::clip_control_rect;
 use cranos_shell::edge;
 
@@ -105,15 +105,17 @@ impl ControlWindow {
     fn new(win: &ManagedWindow) -> Self {
         let state = win.window.state();
         let guest = state.and_then(crate::live_window::v2_host_id_for_state);
-        let owner = if let Some(id) = guest {
-            format!("guest:{}", id.0)
+        let owner_kind = if let Some(id) = guest {
+            ControlOwnerKind::Guest(id.0)
         } else if let Some(surface) = state.and_then(crate::applications::surface_of) {
-            format!("app:{surface}")
+            ControlOwnerKind::App(surface)
         } else if let Some(app) = state.and_then(crate::desktop_apps::builtin_app_of) {
-            format!("desktop:{}", app.dock_label().to_ascii_lowercase())
+            ControlOwnerKind::Desktop(app.dock_label_lower())
         } else {
-            String::from("shell")
+            ControlOwnerKind::Shell
         };
+        let mut owner = String::with_capacity(24);
+        write_control_owner_into(&mut owner, owner_kind);
         Self {
             root: RootId::Window(win.id),
             title: win.title.clone(),
@@ -454,6 +456,7 @@ pub struct SyncWindowChanges {
     pub removed: Vec<NodeId>,
     pub transparency_changed: Vec<(NodeId, bool)>,
     pub layout_changed: bool,
+    pub(crate) any_changed: bool,
 }
 
 /// Renderer-agnostic declarative window manager and input router over `AppShell<R>`.
@@ -472,10 +475,13 @@ pub struct WindowRouter {
     pressed_root: Option<RootId>,
     pressed_buttons: u8,
     active_drag: Option<ActiveDrag>,
+    drag_req: Rc<Cell<bool>>,
+    resize_req: Rc<Cell<Option<WindowResizeDirection>>>,
     modifiers: Modifiers,
     pointer_icon: PointerIcon,
     removed_damage: Vec<PixelRect>,
     z_dirty: bool,
+    surfaces_dirty: bool,
     cascade_idx: u32,
     on_press: Option<PressCallback>,
 }
@@ -499,10 +505,13 @@ impl WindowRouter {
             pressed_root: None,
             pressed_buttons: 0,
             active_drag: None,
+            drag_req: Rc::new(Cell::new(false)),
+            resize_req: Rc::new(Cell::new(None)),
             modifiers: Modifiers::default(),
             pointer_icon: PointerIcon::default(),
             removed_damage: Vec::new(),
             z_dirty: false,
+            surfaces_dirty: true,
             cascade_idx: 0,
             on_press: None,
         }
@@ -796,11 +805,11 @@ impl WindowRouter {
                     return false;
                 };
                 let (nx, ny) = self.clamp_drag_position(idx, lx - grab_dx, ly - grab_dy);
-                let hw = self.windows[idx].window.clone();
                 self.windows[idx].outer_x = nx;
                 self.windows[idx].outer_y = ny;
                 self.windows[idx].host_position = Some((nx, ny));
                 sync_surface_screen_origin(shell, &self.windows[idx]);
+                let hw = &self.windows[idx].window;
                 self.window_host.in_scope(|| hw.notify_moved(nx, ny));
                 true
             }
@@ -881,7 +890,8 @@ impl WindowRouter {
                 let (now, noh) = self.windows[idx].outer_size();
                 let (cw_px, ch_px) = self.windows[idx].content_pixel_size(self.scale);
                 let (cx, cy) = self.windows[idx].content_origin();
-                let hw = self.windows[idx].window.clone();
+                self.surfaces_dirty = true;
+                let hw = &self.windows[idx].window;
                 self.window_host.in_scope(|| {
                     hw.set_frame_size(Size::new(now, noh));
                     if moved {
@@ -983,7 +993,7 @@ impl WindowRouter {
                 let rx = self.cursor_x - self.windows[idx].outer_x;
                 let ry = self.cursor_y - self.windows[idx].outer_y;
                 if ry < DECOR_TITLE_H && rx >= ow - DECOR_CLOSE_W {
-                    let hw = self.windows[idx].window.clone();
+                    let hw = &self.windows[idx].window;
                     self.window_host.in_scope(|| hw.notify_close_requested());
                     return true;
                 }
@@ -1022,11 +1032,11 @@ impl WindowRouter {
             }
             let _ = self.deliver_cursor(shell, target, self.cursor_x, self.cursor_y, false);
 
-            let drag_req = Rc::new(Cell::new(false));
-            let resize_req = Rc::new(Cell::new(None::<WindowResizeDirection>));
+            self.drag_req.set(false);
+            self.resize_req.set(None);
             let allow_window_ops =
                 matches!(target, RootId::Window(_)) && button == PointerButton::Primary;
-            let host = self.window_host.clone();
+            let host = &self.window_host;
             host.in_scope(|| {
                 let mut dispatch = || {
                     if let Some(mut surface) = shell.surface(target) {
@@ -1035,8 +1045,8 @@ impl WindowRouter {
                     }
                 };
                 if allow_window_ops {
-                    let d = Rc::clone(&drag_req);
-                    let r = Rc::clone(&resize_req);
+                    let d = Rc::clone(&self.drag_req);
+                    let r = Rc::clone(&self.resize_req);
                     host.with_interaction(
                         move || {
                             d.set(true);
@@ -1053,7 +1063,7 @@ impl WindowRouter {
                 && let Some(idx) = self.window_index(id)
             {
                 let w = &self.windows[idx];
-                if let Some(dir) = resize_req.get()
+                if let Some(dir) = self.resize_req.get()
                     && w.resizable
                 {
                     self.active_drag = Some(ActiveDrag::Resize {
@@ -1066,7 +1076,7 @@ impl WindowRouter {
                         orig_content_w: w.content_w,
                         orig_content_h: w.content_h,
                     });
-                } else if drag_req.get() {
+                } else if self.drag_req.get() {
                     self.active_drag = Some(ActiveDrag::Move {
                         id,
                         grab_dx: self.cursor_x - w.outer_x,
@@ -1173,15 +1183,25 @@ impl WindowRouter {
         mut open_surface: impl FnMut(&mut H, NodeId, (u32, u32), (f32, f32), bool),
         mut close_surface: impl FnMut(&mut H, NodeId),
     ) -> SyncWindowChanges {
+        if !self.window_host.has_windows() && self.windows.is_empty() {
+            let any_changed = core::mem::take(&mut self.surfaces_dirty);
+            return SyncWindowChanges {
+                removed: Vec::new(),
+                transparency_changed: Vec::new(),
+                layout_changed: false,
+                any_changed,
+            };
+        }
         let requests = self.window_host.windows();
         let mut removed = Vec::new();
         let mut transparency_changed = Vec::new();
         let mut layout_changed = false;
+        let mut any_changed = core::mem::take(&mut self.surfaces_dirty);
 
         let mut i = 0;
         while i < self.windows.len() {
             let id = self.windows[i].id;
-            if requests.iter().any(|req| req.id() == id) {
+            if self.window_host.contains(id) {
                 i += 1;
                 continue;
             }
@@ -1194,6 +1214,7 @@ impl WindowRouter {
             self.window_host.in_scope(|| close_surface(host_ctx, id));
             removed.push(id);
             layout_changed = true;
+            any_changed = true;
             self.z_dirty = true;
         }
 
@@ -1205,6 +1226,7 @@ impl WindowRouter {
                 if req.revision() == self.windows[idx].revision {
                     continue;
                 }
+                any_changed = true;
                 let prev_decor = self.windows[idx].decorations;
                 let prev_transparent = self.windows[idx].transparent;
                 let prev_level = self.windows[idx].level;
@@ -1218,7 +1240,6 @@ impl WindowRouter {
                 );
 
                 let win = &mut self.windows[idx];
-                win.window = req.clone();
                 win.revision = req.revision();
                 let req_title = req.title();
                 if win.title != req_title {
@@ -1275,12 +1296,11 @@ impl WindowRouter {
                     transparency_changed.push((id, transparent));
                 }
                 if moved || resized {
-                    let hw = req.clone();
                     let shell = shell_of(host_ctx);
                     self.window_host.in_scope(|| {
                         if resized {
-                            hw.set_layout_size(Size::new(cw, ch));
-                            hw.set_frame_size(Size::new(now, noh));
+                            req.set_layout_size(Size::new(cw, ch));
+                            req.set_frame_size(Size::new(now, noh));
                         }
                         if let Some(mut surface) = shell.surface(RootId::Window(id)) {
                             surface.set_screen_origin(Some(Point::new(cx, cy)));
@@ -1292,6 +1312,7 @@ impl WindowRouter {
                     });
                     layout_changed |= resized;
                 }
+                self.windows[idx].window = req;
                 if prev_level != level_now {
                     level_changed = true;
                 }
@@ -1312,6 +1333,7 @@ impl WindowRouter {
                 continue;
             }
 
+            any_changed = true;
             let req_size = req.requested_size();
             let req_pos = req.requested_position();
             let (ox, oy) = match req_pos {
@@ -1330,29 +1352,73 @@ impl WindowRouter {
                 }
             };
             let least = least_dim(&req);
-            let mut managed = ManagedWindow {
+            let req_title = String::from(req.title());
+            let decorations = req.decorations();
+            let transparent = req.transparent();
+            let shadow = req.shadow();
+            let resizable = req.resizable();
+            let visible = req.visible();
+            let level = req.level();
+            let focus = req.focus();
+            let revision = req.revision();
+            let min_w = req.min_size().map_or(least, |s| s.width.max(least));
+            let min_h = req.min_size().map_or(least, |s| s.height.max(least));
+            let max_w = req.max_size().map_or(f32::INFINITY, |s| s.width);
+            let max_h = req.max_size().map_or(f32::INFINITY, |s| s.height);
+            let content_w = req_size.width.max(least).clamp(min_w, max_w.max(min_w));
+            let content_h = req_size.height.max(least).clamp(min_h, max_h.max(min_h));
+            let (l, t, r, b) = if decorations {
+                (DECOR_BORDER, DECOR_TITLE_H, DECOR_BORDER, DECOR_BORDER)
+            } else {
+                (0.0, 0.0, 0.0, 0.0)
+            };
+            let (now, noh) = (content_w + l + r, content_h + t + b);
+            let (cx, cy) = (ox + l, oy + t);
+            let cw_px = libm::roundf(content_w * self.scale).max(1.0) as u32;
+            let ch_px = libm::roundf(content_h * self.scale).max(1.0) as u32;
+            self.window_host.in_scope(|| {
+                if let Some(state) = req.state()
+                    && state.position_non_reactive().is_none()
+                {
+                    state.set_position(Some(Point::new(ox, oy)));
+                }
+                req.set_layout_size(Size::new(content_w, content_h));
+                req.set_frame_size(Size::new(now, noh));
+                open_surface(
+                    host_ctx,
+                    id,
+                    (cw_px, ch_px),
+                    (content_w, content_h),
+                    transparent,
+                );
+                if let Some(mut surface) = shell_of(host_ctx).surface(RootId::Window(id)) {
+                    surface.set_pointer_source(PointerSource::Mouse);
+                    surface.set_screen_origin(Some(Point::new(cx, cy)));
+                }
+            });
+            let managed = ManagedWindow {
                 id,
                 native_host_id: cranos_runtime::focus_contract::HostWindowId(
                     NEXT_NATIVE_HOST_WINDOW_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
                 ),
-                window: req.clone(),
-                revision: req.revision(),
-                title: String::from(req.title()),
-                decorations: req.decorations(),
-                transparent: req.transparent(),
-                shadow: req.shadow(),
-                resizable: req.resizable(),
-                visible: req.visible(),
-                level: req.level(),
-                focus: req.focus(),
-                min_w: least,
-                min_h: least,
-                max_w: f32::INFINITY,
-                max_h: f32::INFINITY,
+                window: req,
+                revision,
+                title: req_title,
+                decorations,
+                transparent,
+                shadow,
+                resizable,
+                visible,
+                level,
+                focus,
+                min_w,
+                min_h,
+                max_w,
+                max_h,
                 outer_x: ox,
                 outer_y: oy,
-                content_w: req_size.width.max(least),
-                content_h: req_size.height.max(least),
+                content_w,
+                content_h,
                 last_req_pos: req_pos.or(Some(Point::new(ox, oy))),
                 last_req_size: req_size,
                 host_position: Some((ox, oy)),
@@ -1361,31 +1427,6 @@ impl WindowRouter {
                 prev_active: false,
                 presented: false,
             };
-            managed.sync_bounds_from_host_window(&req);
-            let (cw, ch) = managed.clamp_content_size(managed.content_w, managed.content_h);
-            managed.content_w = cw;
-            managed.content_h = ch;
-            let (now, noh) = managed.outer_size();
-            let (cx, cy) = managed.content_origin();
-            let (cw_px, ch_px) = managed.content_pixel_size(self.scale);
-            let focus = managed.focus;
-            let visible = managed.visible;
-            let level = managed.level;
-            let transparent = managed.transparent;
-            self.window_host.in_scope(|| {
-                if let Some(state) = req.state()
-                    && state.position_non_reactive().is_none()
-                {
-                    state.set_position(Some(Point::new(ox, oy)));
-                }
-                req.set_layout_size(Size::new(cw, ch));
-                req.set_frame_size(Size::new(now, noh));
-                open_surface(host_ctx, id, (cw_px, ch_px), (cw, ch), transparent);
-                if let Some(mut surface) = shell_of(host_ctx).surface(RootId::Window(id)) {
-                    surface.set_pointer_source(PointerSource::Mouse);
-                    surface.set_screen_origin(Some(Point::new(cx, cy)));
-                }
-            });
             let pos = self.insert_order_index(level);
             self.windows.insert(pos, managed);
             if visible && focus != WindowFocus::Never {
@@ -1409,11 +1450,14 @@ impl WindowRouter {
             removed,
             transparency_changed,
             layout_changed,
+            any_changed,
         }
     }
 
     pub fn debug_summary(&self) -> String {
-        let mut out = format!(
+        let mut out = String::with_capacity(64 + self.windows.len() * 48);
+        let _ = write!(
+            out,
             "active={:?} hovered={:?} icon={:?} count={} [",
             self.active_root,
             self.hovered_root,
@@ -2030,10 +2074,16 @@ impl CranposeHost {
 
     /// Hides the ring of the keyboard focus, as a press of the left button does.
     pub fn hide_ring(&mut self) {
-        let context = self.shell.app_context().clone();
-        let _scope = context.enter_scope();
-        if cranpose_ui::set_keyboard_focus_visible(false) {
-            cranpose_ui::request_render_invalidation();
+        let changed = {
+            let _scope = self.shell.app_context().enter_scope();
+            if cranpose_ui::set_keyboard_focus_visible(false) {
+                cranpose_ui::request_render_invalidation();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
             self.shell.mark_dirty();
         }
     }
@@ -2041,8 +2091,11 @@ impl CranposeHost {
     /// Lists the labelled controls of the desktop and of each visible window, front to back.
     /// Cranpose builds the semantics tree for this call only. Frames do not pay for it.
     pub fn controls(&mut self) -> Vec<ScreenControl> {
-        let visible = self.router.windows.iter().rev().filter(|w| w.visible);
-        let mut windows: Vec<ControlWindow> = visible.map(ControlWindow::new).collect();
+        let visible_count = self.router.windows.iter().filter(|w| w.visible).count();
+        let mut windows = Vec::with_capacity(visible_count + 1);
+        for w in self.router.windows.iter().rev().filter(|w| w.visible) {
+            windows.push(ControlWindow::new(w));
+        }
         let scale = self.router.scale;
         windows.push(ControlWindow {
             root: RootId::Primary,
@@ -2109,17 +2162,20 @@ impl CranposeHost {
                 surface.with_renderer(|r| r.set_transparent_background(transparent));
             }
         }
-        let scale = self.router.scale;
-        for w in &self.router.windows {
-            let (cw, ch) = w.content_pixel_size(scale);
-            let corner = w.corner_px(scale);
-            if let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == w.id) {
-                cached.ensure_size(cw, ch);
-                cached.set_corner(corner);
-            } else {
-                let mut cached = CachedSurface::new(cw, ch);
-                cached.set_corner(corner);
-                self.window_surfaces.push((w.id, cached));
+        if sync.any_changed || self.window_surfaces.len() != self.router.windows.len() {
+            let scale = self.router.scale;
+            for w in &self.router.windows {
+                let (cw, ch) = w.content_pixel_size(scale);
+                let corner = w.corner_px(scale);
+                if let Some((_, cached)) = self.window_surfaces.iter_mut().find(|(id, _)| *id == w.id)
+                {
+                    cached.ensure_size(cw, ch);
+                    cached.set_corner(corner);
+                } else {
+                    let mut cached = CachedSurface::new(cw, ch);
+                    cached.set_corner(corner);
+                    self.window_surfaces.push((w.id, cached));
+                }
             }
         }
         sync.layout_changed
@@ -2700,9 +2756,8 @@ fn build_key_event(
     let ckey = keycode_to_cranpose_key(shortcut)?;
     let text = match key {
         KeyCode::Char(c) if !suppress_text => {
-            let mut s = String::new();
-            s.push(c);
-            s
+            let mut buf = [0u8; 4];
+            String::from(c.encode_utf8(&mut buf))
         }
         _ => String::new(),
     };

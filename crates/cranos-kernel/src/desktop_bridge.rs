@@ -5,16 +5,19 @@
 //! catalog launch/close actions, and desktop toast notifications directly in-process to
 //! `cranos-kernel`. No Linux VM or game guest receives host desktop capture or input authority.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::desktop_host_openai_hotpath::{
+    CatalogReply, LiveContainerView, WindowDescRefBuf, clamp_window_rect_px,
+    resolve_container_action_direct, truncate_utf8_chars_slice, write_catalog_action_reply_into,
+};
 use cranos_runtime::focus_contract::HostWindowId;
 use cranos_runtime::host_desktop::{
     BridgeStatus, CatalogItem, CatalogKind, ContainerCommand, ContainerPersistence,
     DesktopPixelFormat, DisplayRectPx, HostDesktopPolicy, HostInputAction, RunningContainer,
-    TrackedWindow, WindowDescriptor, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES,
+    TrackedWindow, WindowDescriptorRef, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES,
     MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 use cranos_runtime::linux_app;
@@ -191,7 +194,6 @@ fn catalog_matches_live(
 struct BspSyncScratch {
     visible: Vec<(AppId, WinRect)>,
     emitted_live: Vec<Binding>,
-    descs: Vec<WindowDescriptor>,
 }
 
 impl BspSyncScratch {
@@ -199,7 +201,6 @@ impl BspSyncScratch {
         Self {
             visible: Vec::new(),
             emitted_live: Vec::new(),
-            descs: Vec::new(),
         }
     }
 }
@@ -400,45 +401,47 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         fb::sync_initial_desktop_snapshot_on_bsp();
     }
 
-    let pending: Vec<PendingBridgeAction> = {
-        let mut st = BRIDGE.lock();
-        core::mem::take(&mut st.pending)
-    };
     let mut changed = false;
-    let now = crate::cpu::now_nanos();
-    for action in pending {
-        match action {
-            PendingBridgeAction::FocusNative { app, open_gen } => {
-                let w = shared.desktop.windows[app.index()];
-                if w.open && w.open_gen == open_gen {
-                    shared.desktop.open_or_focus(app);
-                    changed = true;
-                }
-            }
-            PendingBridgeAction::FocusLiveSurface(binding) => {
-                if live_window::focus_live_surface(binding) {
-                    shared.desktop.open_or_focus(AppId::Guest);
-                    changed = true;
-                }
-            }
-            PendingBridgeAction::CloseLiveSurface(binding) => {
-                let remaining_other = live_window::list_live_surfaces()
-                    .iter()
-                    .any(|s| s.binding != binding);
-                if live_window::close_binding(binding) {
-                    if !remaining_other {
-                        shared.desktop.close(AppId::Guest);
+    if has_pending {
+        let pending: Vec<PendingBridgeAction> = {
+            let mut st = BRIDGE.lock();
+            core::mem::take(&mut st.pending)
+        };
+        let now = crate::cpu::now_nanos();
+        for action in pending {
+            match action {
+                PendingBridgeAction::FocusNative { app, open_gen } => {
+                    let w = shared.desktop.windows[app.index()];
+                    if w.open && w.open_gen == open_gen {
+                        shared.desktop.open_or_focus(app);
+                        changed = true;
                     }
+                }
+                PendingBridgeAction::FocusLiveSurface(binding) => {
+                    if live_window::focus_live_surface(binding) {
+                        shared.desktop.open_or_focus(AppId::Guest);
+                        changed = true;
+                    }
+                }
+                PendingBridgeAction::CloseLiveSurface(binding) => {
+                    let remaining_other = live_window::list_live_surfaces()
+                        .iter()
+                        .any(|s| s.binding != binding);
+                    if live_window::close_binding(binding) {
+                        if !remaining_other {
+                            shared.desktop.close(AppId::Guest);
+                        }
+                        changed = true;
+                    }
+                }
+                PendingBridgeAction::Ui(ui_action) => {
+                    shared.actions.push(ui_action);
                     changed = true;
                 }
-            }
-            PendingBridgeAction::Ui(ui_action) => {
-                shared.actions.push(ui_action);
-                changed = true;
-            }
-            PendingBridgeAction::Toast(msg) => {
-                shared.desktop.show_toast(msg, now);
-                changed = true;
+                PendingBridgeAction::Toast(msg) => {
+                    shared.desktop.show_toast(msg, now);
+                    changed = true;
+                }
             }
         }
     }
@@ -458,55 +461,37 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     let mut scratch_guard = BSP_SCRATCH.lock();
     let scratch = &mut *scratch_guard;
     shared.desktop.visible_rects_into(&mut scratch.visible);
-    scratch.descs.clear();
     scratch.emitted_live.clear();
+    let mut descs = WindowDescRefBuf::new();
 
     for (host_id, binding, title, rect) in &v2_windows {
         scratch.emitted_live.push(*binding);
-        let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
-        let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
-        let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
-        let h = (rect.h.max(0.0) as u32).min(disp_h.saturating_sub(y));
-        if w == 0 || h == 0 {
+        let Some(bounds) = clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h) else {
             continue;
-        }
-        scratch.descs.push(WindowDescriptor {
+        };
+        descs.push(WindowDescriptorRef {
             identity: WindowIdentity::HostWindow(*host_id),
-            title: title.clone(),
-            owner: String::from("Linux"),
-            bounds: DisplayRectPx {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
+            title: title.as_str(),
+            owner: "Linux",
+            bounds,
             isolated_surface: true,
         });
     }
     for &(app, rect) in scratch.visible.iter().rev() {
-        let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
-        let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
-        let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
-        let h = (rect.h.max(0.0) as u32).min(disp_h.saturating_sub(y));
-        if w == 0 || h == 0 {
+        let Some(bounds) = clamp_window_rect_px(rect.x, rect.y, rect.w, rect.h, TOP_BAR_H, disp_w, disp_h) else {
             continue;
-        }
+        };
         if app == AppId::Guest {
             let common = live_window::common_binding();
             if let Some(fg) = live_surfaces.iter().find(|live| Some(live.binding) == common)
                 && !scratch.emitted_live.contains(&fg.binding)
             {
                 scratch.emitted_live.push(fg.binding);
-                scratch.descs.push(WindowDescriptor {
+                descs.push(WindowDescriptorRef {
                     identity: WindowIdentity::LiveSurface(fg.binding),
-                    title: fg.title.clone(),
-                    owner: String::from("Linux"),
-                    bounds: DisplayRectPx {
-                        x,
-                        y,
-                        width: w,
-                        height: h,
-                    },
+                    title: fg.title.as_str(),
+                    owner: "Linux",
+                    bounds,
                     isolated_surface: true,
                 });
             }
@@ -516,19 +501,14 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         if open_gen == 0 {
             continue;
         }
-        scratch.descs.push(WindowDescriptor {
+        descs.push(WindowDescriptorRef {
             identity: WindowIdentity::Native {
                 app_index: app.index() as u8,
                 open_gen,
             },
-            title: String::from(app.title()),
-            owner: String::from("CranOS"),
-            bounds: DisplayRectPx {
-                x,
-                y,
-                width: w,
-                height: h,
-            },
+            title: app.title(),
+            owner: "CranOS",
+            bounds,
             isolated_surface: false,
         });
     }
@@ -539,10 +519,10 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         }
         let bw = surf.size.0.min(disp_w);
         let bh = surf.size.1.min(disp_h);
-        scratch.descs.push(WindowDescriptor {
+        descs.push(WindowDescriptorRef {
             identity: WindowIdentity::LiveSurface(surf.binding),
-            title: surf.title.clone(),
-            owner: String::from("Linux"),
+            title: surf.title.as_str(),
+            owner: "Linux",
             bounds: DisplayRectPx {
                 x: 0,
                 y: TOP_BAR_H as u32,
@@ -562,7 +542,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     let entries = live_window::catalog();
 
     let mut st = BRIDGE.lock();
-    st.policy.sync_windows(&scratch.descs);
+    st.policy.sync_windows_refs(descs.as_slice());
     if !catalog_matches_live(&st.catalog, native_open_mask, &entries, &live_surfaces) {
         let mut catalog = Vec::with_capacity(ALL_APPS.len() - 1 + entries.len());
         for app in ALL_APPS {
@@ -581,7 +561,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         st.catalog = catalog;
     }
     drop(st);
-    scratch.descs.clear();
+    drop(descs);
     drop(scratch_guard);
     if changed {
         shared.notify();
@@ -888,6 +868,50 @@ pub fn run_catalog_action(
     dispatch_catalog_action(&mut st, id, subject)
 }
 
+fn resolve_live_container_command(
+    id: &str,
+    subj: &str,
+    entries: &[linux_app::Entry],
+    live_surfaces: &[live_window::LiveSurfaceInfo],
+) -> Result<ContainerCommand, BridgeStatus> {
+    let mut stack_views = [LiveContainerView {
+        app_index: None,
+        binding: Binding {
+            instance: 0,
+            surface: 0,
+        },
+    }; 16];
+    let mut heap_views = Vec::new();
+    let views: &[LiveContainerView] = if live_surfaces.len() <= stack_views.len() {
+        for (slot, surf) in stack_views.iter_mut().zip(live_surfaces.iter()) {
+            *slot = LiveContainerView {
+                app_index: surf.app_index,
+                binding: surf.binding,
+            };
+        }
+        &stack_views[..live_surfaces.len()]
+    } else {
+        heap_views.reserve(live_surfaces.len());
+        for surf in live_surfaces {
+            heap_views.push(LiveContainerView {
+                app_index: surf.app_index,
+                binding: surf.binding,
+            });
+        }
+        heap_views.as_slice()
+    };
+    resolve_container_action_direct(id, subj, entries.len(), views, |idx| {
+        container_persistence(entries, live_surfaces, idx, &entries[idx])
+            == ContainerPersistence::SavedAvailable
+    })
+}
+
+fn format_catalog_reply(reply: CatalogReply<'_>) -> String {
+    let mut out = String::with_capacity(48);
+    write_catalog_action_reply_into(&mut out, reply);
+    out
+}
+
 fn dispatch_catalog_action(
     st: &mut BridgeState,
     id: &str,
@@ -899,19 +923,18 @@ fn dispatch_catalog_action(
             if let Some(name) = subj.strip_prefix("native:") {
                 let app = AppId::parse(name).ok_or(BridgeStatus::Invalid)?;
                 st.push_pending(PendingBridgeAction::Ui(UiAction::WinOpen(app)));
-                return Ok(format!("Opened {}", app.title()));
+                return Ok(format_catalog_reply(CatalogReply::Opened(app.title())));
             }
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(&entries, &live_surfaces);
-            match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
+            match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::LaunchSaved(idx) => {
-                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.clone();
+                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.as_str();
                     st.push_pending(PendingBridgeAction::Ui(UiAction::StartGuest(
                         Some(idx),
                         false,
                     )));
-                    Ok(format!("Starting {label} (Saved)"))
+                    Ok(format_catalog_reply(CatalogReply::StartingSaved(label)))
                 }
                 _ => Err(BridgeStatus::Invalid),
             }
@@ -920,15 +943,14 @@ fn dispatch_catalog_action(
             let subj = subject.ok_or(BridgeStatus::Invalid)?;
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(&entries, &live_surfaces);
-            match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
+            match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::LaunchTemporary(idx) => {
-                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.clone();
+                    let label = entries.get(idx).ok_or(BridgeStatus::Invalid)?.label.as_str();
                     st.push_pending(PendingBridgeAction::Ui(UiAction::StartGuest(
                         Some(idx),
                         true,
                     )));
-                    Ok(format!("Starting {label} (Temporary)"))
+                    Ok(format_catalog_reply(CatalogReply::StartingTemporary(label)))
                 }
                 _ => Err(BridgeStatus::Invalid),
             }
@@ -937,8 +959,7 @@ fn dispatch_catalog_action(
             let subj = subject.ok_or(BridgeStatus::Invalid)?;
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(&entries, &live_surfaces);
-            match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
+            match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::Focus(binding) => {
                     st.push_pending(PendingBridgeAction::FocusLiveSurface(binding));
                     Ok(String::from("Focused running container"))
@@ -951,12 +972,11 @@ fn dispatch_catalog_action(
             if let Some(name) = subj.strip_prefix("native:") {
                 let app = AppId::parse(name).ok_or(BridgeStatus::Invalid)?;
                 st.push_pending(PendingBridgeAction::Ui(UiAction::WinClose(app)));
-                return Ok(format!("Closed {}", app.title()));
+                return Ok(format_catalog_reply(CatalogReply::Closed(app.title())));
             }
             let entries = live_window::catalog();
             let live_surfaces = live_window::list_live_surfaces();
-            let container_catalog = build_container_catalog(&entries, &live_surfaces);
-            match CatalogItem::resolve_container_action(id, subj, &container_catalog)? {
+            match resolve_live_container_command(id, subj, &entries, &live_surfaces)? {
                 ContainerCommand::Stop(binding) => {
                     st.push_pending(PendingBridgeAction::CloseLiveSurface(binding));
                     Ok(String::from("Stopping container and returning to CranOS lobby"))
@@ -973,7 +993,7 @@ fn dispatch_catalog_action(
                 .and_then(|s| s.parse::<u8>().ok())
                 .ok_or(BridgeStatus::Invalid)?;
             st.push_pending(PendingBridgeAction::Ui(UiAction::SwitchWorkspace(ws.min(1))));
-            Ok(format!("Switched to workspace {}", ws.min(1) + 1))
+            Ok(format_catalog_reply(CatalogReply::SwitchedWorkspace(ws)))
         }
         _ => Err(BridgeStatus::Invalid),
     }
@@ -985,7 +1005,7 @@ pub fn show_host_toast(message: &str) {
     if message.is_empty() {
         return;
     }
-    let truncated: String = message.chars().take(MAX_NOTIFY_BYTES).collect();
+    let truncated = String::from(truncate_utf8_chars_slice(message, MAX_NOTIFY_BYTES));
     BRIDGE
         .lock()
         .push_pending(PendingBridgeAction::Toast(truncated));

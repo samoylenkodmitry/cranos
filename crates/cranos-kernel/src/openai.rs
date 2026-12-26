@@ -1,10 +1,12 @@
 //! OpenAI-compatible Chat Completions wire parser, JSON value reader, tool-call extractor,
 //! and SSE chunk formatter for bare-metal CranOS (`POST /v1/chat/completions`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::{ChatMessage, ChatRole, ChatToolCall};
+use cranos_runtime::desktop_host_openai_hotpath::{
+    JsonArena, JsonRef, parse_qwen_xml_tool_call_into, write_tool_call_id_into,
+};
 use cranos_runtime::openai_sse::{
     SseToolCall, SseUsage, push_json_escape_strict, write_completion_json_into,
     write_sse_content_chunk_into, write_sse_done_into, write_sse_role_chunk_into,
@@ -52,8 +54,8 @@ pub struct EmittedToolCall {
 #[derive(Clone, Debug)]
 pub enum JsonVal {
     Null,
-    Bool(bool),
-    Num(f64, String),
+    Bool,
+    Num(Option<u64>),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(Vec<(String, JsonVal)>),
@@ -74,23 +76,9 @@ impl JsonVal {
         }
     }
 
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            JsonVal::Bool(b) => Some(*b),
-            _ => None,
-        }
-    }
-
-    pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            JsonVal::Num(n, _) => Some(*n),
-            _ => None,
-        }
-    }
-
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            JsonVal::Num(_, raw) => raw.parse::<u64>().ok(),
+            JsonVal::Num(n) => *n,
             _ => None,
         }
     }
@@ -99,55 +87,6 @@ impl JsonVal {
         match self {
             JsonVal::Arr(v) => Some(v.as_slice()),
             _ => None,
-        }
-    }
-
-    pub fn as_obj(&self) -> Option<&[(String, JsonVal)]> {
-        match self {
-            JsonVal::Obj(v) => Some(v.as_slice()),
-            _ => None,
-        }
-    }
-
-    pub fn to_compact_json(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out);
-        out
-    }
-
-    fn write_json(&self, out: &mut String) {
-        match self {
-            JsonVal::Null => out.push_str("null"),
-            JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonVal::Num(_, raw) => out.push_str(raw),
-            JsonVal::Str(s) => {
-                out.push('"');
-                push_json_escape_strict(out, s);
-                out.push('"');
-            }
-            JsonVal::Arr(items) => {
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.write_json(out);
-                }
-                out.push(']');
-            }
-            JsonVal::Obj(entries) => {
-                out.push('{');
-                for (i, (k, v)) in entries.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push('"');
-                    push_json_escape_strict(out, k);
-                    out.push_str("\":");
-                    v.write_json(out);
-                }
-                out.push('}');
-            }
         }
     }
 }
@@ -159,255 +98,89 @@ pub fn json_escape_strict(s: &str) -> String {
     out
 }
 
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonParser<'a> {
-    fn new(s: &'a str) -> Self {
-        Self {
-            bytes: s.as_bytes(),
-            pos: 0,
+fn json_ref_to_val(v: JsonRef<'_>) -> JsonVal {
+    if v.is_null() {
+        JsonVal::Null
+    } else if v.as_bool().is_some() {
+        JsonVal::Bool
+    } else if let Some(s) = v.as_str() {
+        JsonVal::Str(String::from(s))
+    } else if v.as_f64().is_some() {
+        JsonVal::Num(v.as_u64())
+    } else if let Some(arr) = v.arr_iter() {
+        let mut items = Vec::with_capacity(v.arr_len().unwrap_or(0));
+        for elem in arr {
+            items.push(json_ref_to_val(elem));
         }
-    }
-
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\n' | b'\r' | b'\t' => self.pos += 1,
-                _ => break,
-            }
+        JsonVal::Arr(items)
+    } else if let Some(obj) = v.obj_iter() {
+        let mut entries = Vec::with_capacity(v.obj_len().unwrap_or(0));
+        for (k, val) in obj {
+            entries.push((String::from(k), json_ref_to_val(val)));
         }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn parse_val(&mut self, depth: usize) -> Option<JsonVal> {
-        if depth > 48 {
-            return None;
-        }
-        self.skip_ws();
-        match self.peek()? {
-            b'"' => self.parse_str().map(JsonVal::Str),
-            b'{' => self.parse_obj(depth + 1),
-            b'[' => self.parse_arr(depth + 1),
-            b't' => self.consume_lit(b"true").then_some(JsonVal::Bool(true)),
-            b'f' => self.consume_lit(b"false").then_some(JsonVal::Bool(false)),
-            b'n' => self.consume_lit(b"null").then_some(JsonVal::Null),
-            b'-' | b'0'..=b'9' => self.parse_num(),
-            _ => None,
-        }
-    }
-
-    fn consume_lit(&mut self, lit: &[u8]) -> bool {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Option<u16> {
-        if self.pos + 4 > self.bytes.len() {
-            return None;
-        }
-        let s = core::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).ok()?;
-        let v = u16::from_str_radix(s, 16).ok()?;
-        self.pos += 4;
-        Some(v)
-    }
-
-    fn parse_str(&mut self) -> Option<String> {
-        if self.peek() != Some(b'"') {
-            return None;
-        }
-        self.pos += 1;
-        // Fast path: scan unescaped string up to closing `"` for a single exact-size allocation.
-        let fast_start = self.pos;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                let s = core::str::from_utf8(&self.bytes[fast_start..self.pos]).ok()?;
-                self.pos += 1;
-                return Some(String::from(s));
-            }
-            if b == b'\\' {
-                break;
-            }
-            self.pos += 1;
-        }
-        let mut out = String::with_capacity((self.pos - fast_start) + 16);
-        if self.pos > fast_start {
-            let prefix = core::str::from_utf8(&self.bytes[fast_start..self.pos]).ok()?;
-            out.push_str(prefix);
-        }
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Some(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.bytes.get(self.pos)?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0C'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let u1 = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&u1)
-                            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-                        {
-                            self.pos += 2;
-                            let u2 = self.parse_hex4()?;
-                            if (0xDC00..=0xDFFF).contains(&u2) {
-                                let cp = 0x10000
-                                    + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
-                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                            } else {
-                                out.push('\u{FFFD}');
-                            }
-                        } else {
-                            out.push(char::from_u32(u1 as u32).unwrap_or('\u{FFFD}'));
-                        }
-                    }
-                    other => out.push(other as char),
-                }
-                continue;
-            }
-            let start = self.pos;
-            while self.pos < self.bytes.len()
-                && self.bytes[self.pos] != b'"'
-                && self.bytes[self.pos] != b'\\'
-            {
-                self.pos += 1;
-            }
-            let chunk = core::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-            out.push_str(chunk);
-        }
-        None
-    }
-
-    fn parse_num(&mut self) -> Option<JsonVal> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        while let Some(b) = self.peek() {
-            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        let raw = core::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-        let n = raw.parse::<f64>().ok()?;
-        Some(JsonVal::Num(n, String::from(raw)))
-    }
-
-    fn parse_arr(&mut self, depth: usize) -> Option<JsonVal> {
-        self.pos += 1; // '['
-        let mut items = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(JsonVal::Arr(items));
-        }
-        loop {
-            items.push(self.parse_val(depth)?);
-            self.skip_ws();
-            match self.peek()? {
-                b',' => self.pos += 1,
-                b']' => {
-                    self.pos += 1;
-                    return Some(JsonVal::Arr(items));
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_obj(&mut self, depth: usize) -> Option<JsonVal> {
-        self.pos += 1; // '{'
-        let mut entries = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(JsonVal::Obj(entries));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_str()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return None;
-            }
-            self.pos += 1;
-            let val = self.parse_val(depth)?;
-            entries.push((key, val));
-            self.skip_ws();
-            match self.peek()? {
-                b',' => self.pos += 1,
-                b'}' => {
-                    self.pos += 1;
-                    return Some(JsonVal::Obj(entries));
-                }
-                _ => return None,
-            }
-        }
+        JsonVal::Obj(entries)
+    } else {
+        JsonVal::Null
     }
 }
 
 /// Parses a JSON value from `input`.
 pub fn parse_json(input: &str) -> Option<JsonVal> {
-    let mut p = JsonParser::new(input);
-    let v = p.parse_val(0)?;
-    p.skip_ws();
-    Some(v)
+    let mut arena = JsonArena::with_capacity_for(input.len());
+    let root = arena.parse(input)?;
+    Some(json_ref_to_val(root))
 }
 
-fn render_content_val(v: Option<&JsonVal>) -> String {
-    match v {
-        None | Some(JsonVal::Null) => String::new(),
-        Some(JsonVal::Str(s)) => s.clone(),
-        Some(JsonVal::Arr(parts)) => {
-            let mut out = String::new();
-            for part in parts {
-                if let Some(s) = part.as_str() {
-                    out.push_str(s);
-                } else if let Some(ty) = part.get("type").and_then(JsonVal::as_str)
-                    && ty == "text"
-                    && let Some(t) = part.get("text").and_then(JsonVal::as_str)
-                {
-                    out.push_str(t);
-                }
-            }
-            out
-        }
-        Some(other) => other.to_compact_json(),
+fn render_content_ref(v: Option<JsonRef<'_>>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if v.is_null() {
+        return String::new();
     }
+    if let Some(s) = v.as_str() {
+        return String::from(s);
+    }
+    if let Some(parts) = v.arr_iter() {
+        let mut total = 0usize;
+        for part in v.arr_iter().unwrap() {
+            if let Some(s) = part.as_str() {
+                total += s.len();
+            } else if part.field("type").and_then(JsonRef::as_str) == Some("text")
+                && let Some(t) = part.field("text").and_then(JsonRef::as_str)
+            {
+                total += t.len();
+            }
+        }
+        let mut out = String::with_capacity(total);
+        for part in parts {
+            if let Some(s) = part.as_str() {
+                out.push_str(s);
+            } else if part.field("type").and_then(JsonRef::as_str) == Some("text")
+                && let Some(t) = part.field("text").and_then(JsonRef::as_str)
+            {
+                out.push_str(t);
+            }
+        }
+        return out;
+    }
+    let mut out = String::with_capacity(64);
+    v.write_compact_json_into(&mut out);
+    out
 }
 
-fn json_obj_to_params(v: &JsonVal) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if let Some(entries) = v.as_obj() {
+fn json_ref_obj_to_params(v: JsonRef<'_>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(v.obj_len().unwrap_or(0));
+    if let Some(entries) = v.obj_iter() {
         for (k, val) in entries {
-            let rendered = match val {
-                JsonVal::Str(s) => s.clone(),
-                other => other.to_compact_json(),
+            let rendered = if let Some(s) = val.as_str() {
+                String::from(s)
+            } else {
+                let mut buf = String::with_capacity(32);
+                val.write_compact_json_into(&mut buf);
+                buf
             };
-            out.push((k.clone(), rendered));
+            out.push((String::from(k), rendered));
         }
     }
     out
@@ -415,18 +188,18 @@ fn json_obj_to_params(v: &JsonVal) -> Vec<(String, String)> {
 
 /// Parses an OpenAI `POST /v1/chat/completions` JSON request body.
 pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str> {
-    let root = parse_json(body).ok_or("invalid JSON body")?;
-    let msgs_val = root
-        .get("messages")
-        .and_then(JsonVal::as_arr)
-        .ok_or("missing messages array")?;
-    if msgs_val.is_empty() {
+    let mut arena = JsonArena::with_capacity_for(body.len());
+    let root = arena.parse(body).ok_or("invalid JSON body")?;
+    let msgs_val = root.field("messages").ok_or("missing messages array")?;
+    let msg_count = msgs_val.arr_len().ok_or("missing messages array")?;
+    if msg_count == 0 {
         return Err("messages array is empty");
     }
 
-    let mut messages = Vec::with_capacity(msgs_val.len());
-    for mv in msgs_val {
-        let role_s = mv.get("role").and_then(JsonVal::as_str).unwrap_or("user");
+    let mut arg_arena = JsonArena::new();
+    let mut messages = Vec::with_capacity(msg_count);
+    for mv in msgs_val.arr_iter().ok_or("missing messages array")? {
+        let role_s = mv.field("role").and_then(JsonRef::as_str).unwrap_or("user");
         let role = match role_s {
             "system" => ChatRole::System,
             "developer" => ChatRole::Developer,
@@ -434,39 +207,45 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
             "tool" => ChatRole::Tool,
             _ => ChatRole::User,
         };
-        let content = render_content_val(mv.get("content"));
+        let content = render_content_ref(mv.field("content"));
         let reasoning = mv
-            .get("reasoning_content")
-            .or_else(|| mv.get("reasoning"))
-            .map(|v| render_content_val(Some(v)))
+            .field("reasoning_content")
+            .or_else(|| mv.field("reasoning"))
+            .map(|v| render_content_ref(Some(v)))
             .filter(|s| !s.is_empty());
         let mut tool_calls = Vec::new();
-        if let Some(arr) = mv.get("tool_calls").and_then(JsonVal::as_arr) {
+        if let Some(arr) = mv.field("tool_calls").and_then(JsonRef::arr_iter) {
             for tcv in arr {
                 let id = tcv
-                    .get("id")
-                    .and_then(JsonVal::as_str)
+                    .field("id")
+                    .and_then(JsonRef::as_str)
                     .map(String::from)
                     .unwrap_or_default();
-                let fn_v = tcv.get("function").unwrap_or(tcv);
+                let fn_v = tcv.field("function").unwrap_or(tcv);
                 let name = fn_v
-                    .get("name")
-                    .and_then(JsonVal::as_str)
+                    .field("name")
+                    .and_then(JsonRef::as_str)
                     .map(String::from)
                     .unwrap_or_default();
-                let (params, raw_arguments) = match fn_v.get("arguments") {
-                    Some(JsonVal::Str(s)) => {
-                        let parsed = parse_json(s)
-                            .map(|jv| json_obj_to_params(&jv))
+                let (params, raw_arguments) = match fn_v.field("arguments") {
+                    Some(arg_v) if arg_v.as_str().is_some() => {
+                        let s = arg_v.as_str().unwrap_or("");
+                        let parsed = arg_arena
+                            .parse(s)
+                            .map(json_ref_obj_to_params)
                             .unwrap_or_default();
                         let raw = if s.trim().is_empty() {
                             String::from("{}")
                         } else {
-                            s.clone()
+                            String::from(s)
                         };
                         (parsed, raw)
                     }
-                    Some(obj @ JsonVal::Obj(_)) => (json_obj_to_params(obj), obj.to_compact_json()),
+                    Some(obj) if obj.is_obj() => {
+                        let mut compact = String::with_capacity(64);
+                        obj.write_compact_json_into(&mut compact);
+                        (json_ref_obj_to_params(obj), compact)
+                    }
                     _ => (Vec::new(), String::from("{}")),
                 };
                 if !name.is_empty() {
@@ -480,8 +259,8 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
             }
         }
         let tool_call_id = mv
-            .get("tool_call_id")
-            .and_then(JsonVal::as_str)
+            .field("tool_call_id")
+            .and_then(JsonRef::as_str)
             .map(String::from);
         messages.push(ChatMessage {
             role,
@@ -492,69 +271,82 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
         });
     }
 
-    let tool_choice_none = root
-        .get("tool_choice")
-        .and_then(JsonVal::as_str)
+    let tool_choice = root.field("tool_choice");
+    let tool_choice_none = tool_choice
+        .and_then(JsonRef::as_str)
         .is_some_and(|s| s == "none");
-    let forced_name = root.get("tool_choice").and_then(|tc| {
-        tc.get("function")
-            .and_then(|f| f.get("name"))
-            .or_else(|| tc.get("name"))
-            .and_then(JsonVal::as_str)
+    let forced_name = tool_choice.and_then(|tc| {
+        tc.field("function")
+            .and_then(|f| f.field("name"))
+            .or_else(|| tc.field("name"))
+            .and_then(JsonRef::as_str)
             .map(String::from)
     });
     let tool_mode = if tool_choice_none {
         ToolMode::None
     } else {
-        match root.get("tools") {
-            Some(JsonVal::Bool(true)) => ToolMode::Builtin,
-            Some(arr @ JsonVal::Arr(items)) if !items.is_empty() => ToolMode::External {
-                tools_json: arr.to_compact_json(),
-                forced_name,
-            },
+        match root.field("tools") {
+            Some(v) if v.as_bool() == Some(true) => ToolMode::Builtin,
+            Some(arr) if arr.arr_len().is_some_and(|n| n > 0) => {
+                let mut tools_json = String::with_capacity(body.len().min(4096));
+                arr.write_compact_json_into(&mut tools_json);
+                ToolMode::External {
+                    tools_json,
+                    forced_name,
+                }
+            }
             _ => ToolMode::None,
         }
     };
 
-    let stream = root.get("stream").and_then(JsonVal::as_bool).unwrap_or(false);
+    let stream = root
+        .field("stream")
+        .and_then(JsonRef::as_bool)
+        .unwrap_or(false);
     let return_token_ids =
-        !stream && root.get("return_token_ids").and_then(JsonVal::as_bool) == Some(true);
+        !stream && root.field("return_token_ids").and_then(JsonRef::as_bool) == Some(true);
     let include_usage = root
-        .get("stream_options")
-        .and_then(|so| so.get("include_usage"))
-        .and_then(JsonVal::as_bool)
+        .field("stream_options")
+        .and_then(|so| so.field("include_usage"))
+        .and_then(JsonRef::as_bool)
         .unwrap_or(false);
     let max_tokens = root
-        .get("max_completion_tokens")
-        .or_else(|| root.get("max_tokens"))
-        .and_then(JsonVal::as_u64)
+        .field("max_completion_tokens")
+        .or_else(|| root.field("max_tokens"))
+        .and_then(JsonRef::as_u64)
         .map(|v| v as usize)
         .filter(|&n| n > 0);
     let temperature = root
-        .get("temperature")
-        .and_then(JsonVal::as_f64)
+        .field("temperature")
+        .and_then(JsonRef::as_f64)
         .map(|v| v as f32);
-    let top_p = root.get("top_p").and_then(JsonVal::as_f64).map(|v| v as f32);
-    let greedy = root.get("greedy").and_then(JsonVal::as_bool);
-    let seed = root.get("seed").and_then(JsonVal::as_u64);
-    let clear = root.get("clear").and_then(JsonVal::as_bool).unwrap_or(false);
+    let top_p = root.field("top_p").and_then(JsonRef::as_f64).map(|v| v as f32);
+    let greedy = root.field("greedy").and_then(JsonRef::as_bool);
+    let seed = root.field("seed").and_then(JsonRef::as_u64);
+    let clear = root
+        .field("clear")
+        .and_then(JsonRef::as_bool)
+        .unwrap_or(false);
     let enable_thinking = root
-        .get("enable_thinking")
+        .field("enable_thinking")
         .or_else(|| {
-            root.get("chat_template_kwargs")
-                .and_then(|k| k.get("enable_thinking"))
+            root.field("chat_template_kwargs")
+                .and_then(|k| k.field("enable_thinking"))
         })
-        .and_then(JsonVal::as_bool);
+        .and_then(JsonRef::as_bool);
     let reasoning_effort = root
-        .get("reasoning_effort")
-        .and_then(JsonVal::as_str)
+        .field("reasoning_effort")
+        .and_then(JsonRef::as_str)
         .map(String::from);
 
     let mut stop = Vec::new();
-    match root.get("stop") {
-        Some(JsonVal::Str(s)) if !s.is_empty() => stop.push(s.clone()),
-        Some(JsonVal::Arr(arr)) => {
-            for sv in arr.iter().take(8) {
+    if let Some(stop_val) = root.field("stop") {
+        if let Some(s) = stop_val.as_str() {
+            if !s.is_empty() {
+                stop.push(String::from(s));
+            }
+        } else if let Some(arr) = stop_val.arr_iter() {
+            for sv in arr.take(8) {
                 if let Some(s) = sv.as_str()
                     && !s.is_empty()
                 {
@@ -562,7 +354,6 @@ pub fn parse_chat_request(body: &str) -> Result<OpenAiChatRequest, &'static str>
                 }
             }
         }
-        _ => {}
     }
 
     Ok(OpenAiChatRequest {
@@ -591,73 +382,28 @@ pub fn parse_single_tool_call_body(body: &str) -> Option<(String, String)> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(fpos) = trimmed.find("<function=") {
-        let after = &trimmed[fpos + 10..];
-        let gt = after.find('>')?;
-        let name = after[..gt].trim();
-        if name.is_empty() {
-            return None;
-        }
-        let end = after.find("</function>").unwrap_or(after.len());
-        let mut cursor = &after[gt + 1..end];
-        let mut json = String::from("{");
-        let mut first = true;
-        while let Some(ppos) = cursor.find("<parameter=") {
-            let pafter = &cursor[ppos + 11..];
-            let Some(pgt) = pafter.find('>') else {
-                break;
-            };
-            let pkey = pafter[..pgt].trim();
-            let val_area = &pafter[pgt + 1..];
-            let (raw_val, rest) = if let Some(pend) = val_area.find("</parameter>") {
-                (&val_area[..pend], &val_area[pend + 12..])
-            } else {
-                (val_area, "")
-            };
-            // Qwen4 template wraps values with one leading and one trailing newline.
-            let val = raw_val
-                .strip_prefix('\n')
-                .unwrap_or(raw_val);
-            let val = val.strip_suffix('\n').unwrap_or(val);
-            if !first {
-                json.push(',');
-            }
-            first = false;
-            json.push('"');
-            push_json_escape_strict(&mut json, pkey);
-            json.push_str("\":");
-            let vt = val.trim();
-            let is_typed_json = (vt == "true" || vt == "false" || vt == "null")
-                || ((vt.starts_with('{') && vt.ends_with('}'))
-                    || (vt.starts_with('[') && vt.ends_with(']')))
-                    && parse_json(vt).is_some()
-                || (!vt.is_empty()
-                    && (vt.starts_with('-') || vt.as_bytes()[0].is_ascii_digit())
-                    && !(vt.len() > 1 && vt.starts_with('0') && vt.as_bytes()[1].is_ascii_digit())
-                    && vt.parse::<f64>().is_ok());
-            if is_typed_json {
-                json.push_str(vt);
-            } else {
-                json.push('"');
-                push_json_escape_strict(&mut json, val);
-                json.push('"');
-            }
-            cursor = rest;
-        }
-        json.push('}');
+    if trimmed.contains("<function=") {
+        let mut json = String::with_capacity(trimmed.len());
+        let name = parse_qwen_xml_tool_call_into(trimmed, &mut json)?;
         return Some((String::from(name), json));
     }
 
-    if trimmed.starts_with('{')
-        && let Some(jv) = parse_json(trimmed)
-        && let Some(name) = jv.get("name").and_then(JsonVal::as_str)
-    {
-        let args = match jv.get("arguments") {
-            Some(JsonVal::Str(s)) => s.clone(),
-            Some(other) => other.to_compact_json(),
-            None => String::from("{}"),
-        };
-        return Some((String::from(name), args));
+    if trimmed.starts_with('{') {
+        let mut arena = JsonArena::with_capacity_for(trimmed.len());
+        if let Some(jv) = arena.parse(trimmed)
+            && let Some(name) = jv.field("name").and_then(JsonRef::as_str)
+        {
+            let args = match jv.field("arguments") {
+                Some(v) if v.as_str().is_some() => String::from(v.as_str().unwrap_or("")),
+                Some(other) => {
+                    let mut out = String::with_capacity(trimmed.len());
+                    other.write_compact_json_into(&mut out);
+                    out
+                }
+                None => String::from("{}"),
+            };
+            return Some((String::from(name), args));
+        }
     }
     None
 }
@@ -668,6 +414,9 @@ pub fn extract_inline_tool_calls(
     id_prefix: u64,
     start_idx: usize,
 ) -> (String, Vec<EmittedToolCall>) {
+    if !text.contains("<tool_call>") {
+        return (String::from(text), Vec::new());
+    }
     let mut visible = String::with_capacity(text.len());
     let mut calls = Vec::new();
     let mut rest = text;
@@ -682,8 +431,10 @@ pub fn extract_inline_tool_calls(
         };
         let inner = &after[..close];
         if let Some((name, arguments_json)) = parse_single_tool_call_body(inner) {
+            let mut id = String::with_capacity(28);
+            write_tool_call_id_into(&mut id, id_prefix, idx);
             calls.push(EmittedToolCall {
-                id: format!("call_{}_{}", id_prefix, idx),
+                id,
                 name,
                 arguments_json,
             });
@@ -726,6 +477,11 @@ pub fn format_completion_json(
     usage: UsageStats,
     token_ids: Option<&[u32]>,
 ) -> String {
+    const EMPTY_TC: SseToolCall<'static> = SseToolCall {
+        id: "",
+        name: "",
+        arguments_json: "",
+    };
     let mut out = String::new();
     if tool_calls.is_empty() {
         write_completion_json_into(
@@ -735,6 +491,26 @@ pub fn format_completion_json(
             model,
             content,
             &[],
+            finish_reason,
+            usage.to_sse(),
+            token_ids,
+        );
+    } else if tool_calls.len() <= 16 {
+        let mut stack = [EMPTY_TC; 16];
+        for (slot, tc) in stack.iter_mut().zip(tool_calls.iter()) {
+            *slot = SseToolCall {
+                id: &tc.id,
+                name: &tc.name,
+                arguments_json: &tc.arguments_json,
+            };
+        }
+        write_completion_json_into(
+            &mut out,
+            req_id,
+            created,
+            model,
+            content,
+            &stack[..tool_calls.len()],
             finish_reason,
             usage.to_sse(),
             token_ids,

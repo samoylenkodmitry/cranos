@@ -9,6 +9,12 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::desktop_host_openai_hotpath::{
+    load_limited_lines_into, parse_app_id_index, parse_snap_zone_index,
+    truncate_utf8_chars_in_place, write_editor_status_into, write_parent_dir_into,
+    write_ring3_ok_into, write_terminal_ls_entry_into,
+};
+use cranos_runtime::kernel_aux_hotpath::contains_ascii_ignore_case;
 use cranos_runtime::openai_sse::{
     push_i32_dec, push_json_escape_loose, push_u64_dec, write_desktop_window_json_into,
 };
@@ -173,20 +179,7 @@ impl AppId {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "chat" | "ai" => Some(Self::Chat),
-            "kiwix" | "zim" | "wiki" => Some(Self::Kiwix),
-            "files" | "fs" | "search" => Some(Self::Files),
-            "editor" | "code" | "ide" | "studio" => Some(Self::Editor),
-            "web" | "browser" => Some(Self::Web),
-            "models" | "model" | "gpu" => Some(Self::Models),
-            "triage" | "system" | "sys" | "hw" | "diagnostics" => Some(Self::Triage),
-            "terminal" | "term" | "console" | "script" => Some(Self::Terminal),
-            "guest" | "linux" => Some(Self::Guest),
-            "apps" | "compose" | "composeapp" | "compose_app" => Some(Self::ComposeApp),
-            "vr" | "cranvr" | "quest" => Some(Self::CranVr),
-            _ => None,
-        }
+        parse_app_id_index(s).and_then(|idx| ALL_APPS.get(idx).copied())
     }
 
     pub const fn default_input(self) -> InputTarget {
@@ -258,14 +251,14 @@ pub enum SnapZone {
 
 impl SnapZone {
     pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "left" | "l" => Some(Self::Left),
-            "right" | "r" => Some(Self::Right),
-            "max" | "maximize" | "full" | "top" => Some(Self::Maximize),
-            "tl" | "top_left" | "topleft" => Some(Self::TopLeft),
-            "tr" | "top_right" | "topright" => Some(Self::TopRight),
-            "bl" | "bottom_left" | "bottomleft" => Some(Self::BottomLeft),
-            "br" | "bottom_right" | "bottomright" => Some(Self::BottomRight),
+        match parse_snap_zone_index(s)? {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Maximize),
+            3 => Some(Self::TopLeft),
+            4 => Some(Self::TopRight),
+            5 => Some(Self::BottomLeft),
+            6 => Some(Self::BottomRight),
             _ => None,
         }
     }
@@ -487,7 +480,7 @@ impl DesktopState {
             screen_w: ws_w,
             screen_h: screen_h.max(480.0),
             windows,
-            z_order: Vec::new(),
+            z_order: Vec::with_capacity(APP_COUNT),
             active_ws: 0,
             ws_layouts: [LayoutMode::Floating, LayoutMode::Floating],
             layout: LayoutMode::Floating,
@@ -1079,7 +1072,7 @@ impl KiwixUiState {
     pub fn new(catalog: Vec<ZimArchiveInfo>) -> Self {
         let selected = catalog
             .iter()
-            .find(|z| z.filename.to_ascii_lowercase().contains("wikipedia_en_all"))
+            .find(|z| contains_ascii_ignore_case(&z.filename, "wikipedia_en_all"))
             .or_else(|| catalog.first())
             .map(|z| z.filename.clone())
             .unwrap_or_else(|| String::from("all"));
@@ -1161,21 +1154,17 @@ impl Default for EditorUiState {
 impl EditorUiState {
     pub fn load_source(&mut self, name: &str, src: &str, is_asm: bool) {
         let clean_name = name.trim().trim_start_matches("/ram/");
-        self.filename = if clean_name.is_empty() {
-            String::from(if is_asm { "scratch.asm" } else { "scratch.cs" })
+        self.filename.clear();
+        self.filename.push_str(if clean_name.is_empty() {
+            if is_asm { "scratch.asm" } else { "scratch.cs" }
         } else {
-            String::from(clean_name)
-        };
-        let lines: Vec<_> = src.lines().take(crate::fields::PAGE.lines).collect();
-        self.source = lines.join("\n");
+            clean_name
+        });
+        let line_count = load_limited_lines_into(&mut self.source, src, crate::fields::PAGE.lines);
         self.is_asm = is_asm;
         self.dirty = true;
         self.last_error.clear();
-        self.status = alloc::format!(
-            "{} lines ({})",
-            lines.len(),
-            if is_asm { "x86" } else { "script" }
-        );
+        write_editor_status_into(&mut self.status, line_count, is_asm);
     }
 
     /// Names of the files that a restart deletes: the ones in memory and the changed text in the window.
@@ -1378,29 +1367,9 @@ pub fn list_any_dir(path: &str) -> Result<Vec<FsDirEntry>, String> {
 
 pub fn parent_dir(path: &str) -> String {
     let trimmed = path.trim().trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "/ram" || trimmed == "/esp0" || trimmed == "/data" {
-        return String::from(path);
-    }
-    if matches!(volume_kind(trimmed), Some("data" | "esp")) && trimmed.matches('/').count() <= 1 {
-        return alloc::format!("{}/", trimmed);
-    }
-    if let Some((vol, rel)) = trimmed.split_once(':') {
-        let r = rel.trim_end_matches('/');
-        if r.is_empty() {
-            return alloc::format!("{}:/", vol);
-        }
-        return match r.rfind('/') {
-            Some(0) | None => alloc::format!("{}:/", vol),
-            Some(i) => alloc::format!("{}:{}", vol, &r[..i]),
-        };
-    }
-    if volume_kind(trimmed) == Some("ntfs") && trimmed.matches('/').count() <= 1 {
-        return alloc::format!("{}/", trimmed);
-    }
-    match trimmed.rfind('/') {
-        Some(0) | None => String::from("/"),
-        Some(i) => String::from(&trimmed[..i]),
-    }
+    let mut out = String::with_capacity(path.len().saturating_add(2));
+    write_parent_dir_into(&mut out, path, volume_kind(trimmed));
+    out
 }
 
 pub fn read_any_text(path: &str) -> Result<String, String> {
@@ -1450,10 +1419,10 @@ pub fn read_any_bytes(path: &str, max_bytes: usize) -> Result<(Vec<u8>, u64), St
     if p.starts_with("/ram/") {
         let txt = crate::cranscript::ram_read(p)
             .ok_or_else(|| String::from("file not found in /ram"))?;
-        let raw = txt.into_bytes();
+        let mut raw = txt.into_bytes();
         let total = raw.len() as u64;
-        let take = raw.len().min(max_bytes);
-        return Ok((raw[..take].to_vec(), total));
+        raw.truncate(max_bytes);
+        return Ok((raw, total));
     }
     crate::storage_bridge::may_read_direct(p)?;
     if volume_kind(p) == Some("ntfs") {
@@ -1658,27 +1627,37 @@ fn terminal_ls_target(trimmed: &str) -> Option<&str> {
 fn format_terminal_ls(target: &str) -> (u8, String) {
     match list_any_dir(target) {
         Ok(ents) => {
-            let mut out = String::new();
+            let count = ents.len().min(60);
+            let mut out = String::with_capacity(count * 32 + 8);
             for e in ents.iter().take(60) {
-                if e.is_dir {
-                    out.push_str(&alloc::format!("[DIR]  {}/\n", e.name));
-                } else {
-                    out.push_str(&alloc::format!("[FILE] {} ({} B)\n", e.name, e.size));
-                }
+                write_terminal_ls_entry_into(&mut out, &e.name, e.is_dir, e.size);
             }
             if out.is_empty() {
                 out.push_str("(empty)");
             }
             (0, out)
         }
-        Err(e) => (3, alloc::format!("ls error: {}", e)),
+        Err(e) => {
+            let mut out = String::with_capacity(10 + e.len());
+            out.push_str("ls error: ");
+            out.push_str(&e);
+            (3, out)
+        }
     }
 }
 
 fn format_terminal_cat(path: &str) -> (u8, String) {
     match read_any_text(path) {
-        Ok(txt) => (0, txt.chars().take(2400).collect()),
-        Err(e) => (3, alloc::format!("cat error: {}", e)),
+        Ok(mut txt) => {
+            truncate_utf8_chars_in_place(&mut txt, 2400);
+            (0, txt)
+        }
+        Err(e) => {
+            let mut out = String::with_capacity(11 + e.len());
+            out.push_str("cat error: ");
+            out.push_str(&e);
+            (3, out)
+        }
     }
 }
 
@@ -1748,7 +1727,12 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
         let args = trimmed.get(3..).unwrap_or("").trim();
         return match crate::adb::exec_cli(args) {
             Ok(out) => (2, out, false, false),
-            Err(err) => (3, alloc::format!("adb error: {err}"), false, false),
+            Err(err) => {
+                let mut out = String::with_capacity(11 + err.len());
+                out.push_str("adb error: ");
+                out.push_str(&err);
+                (3, out, false, false)
+            }
         };
     }
     if trimmed.eq_ignore_ascii_case("sys") {
@@ -1784,7 +1768,12 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
     if trimmed.eq_ignore_ascii_case("uibench") {
         return match crate::nvgpu_ui::run_ui_bench() {
             Ok(j) => (2, j.trim().into(), false, false),
-            Err(e) => (3, alloc::format!("uibench error: {}", e), false, false),
+            Err(e) => {
+                let mut out = String::with_capacity(15 + e.len());
+                out.push_str("uibench error: ");
+                out.push_str(&e);
+                (3, out, false, false)
+            }
         };
     }
     if trimmed.eq_ignore_ascii_case("zims") {
@@ -1802,33 +1791,46 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
     if let Some(rest) = trimmed.strip_prefix("ping ") {
         return match crate::net::ping(rest.trim(), 2) {
             Ok(r) => (2, r, false, false),
-            Err(e) => (3, alloc::format!("ping error: {}", e), false, false),
+            Err(e) => {
+                let mut out = String::with_capacity(12 + e.len());
+                out.push_str("ping error: ");
+                out.push_str(&e);
+                (3, out, false, false)
+            }
         };
     }
     if let Some(code) = trimmed.strip_prefix("asm ") {
         let res = crate::sandbox::exec_x86_ring3(code.trim(), 0, 0, 0, 0, 250);
         return match res {
-            Ok(ok) => (
-                2,
-                alloc::format!("Ring-3 W^X OK: RAX={} ({:#x}) in {} ns", ok.rax, ok.rax, ok.elapsed_ns),
-                false,
-                false,
-            ),
+            Ok(ok) => {
+                let mut out = String::with_capacity(72);
+                write_ring3_ok_into(&mut out, ok.rax, ok.elapsed_ns);
+                (2, out, false, false)
+            }
             Err(e) => (3, alloc::format!("sandbox: {:?}", e), false, false),
         };
     }
     match crate::cranscript::run_script(trimmed, None) {
         Ok(r) => {
-            let mut msg = String::new();
+            let mut msg = String::with_capacity(r.output.len() + r.return_val.len() + 32);
             if !r.output.is_empty() {
                 msg.push_str(&r.output);
                 if !msg.ends_with('\n') {
                     msg.push('\n');
                 }
             }
-            msg.push_str(&alloc::format!("=> {} ({} us)", r.return_val, r.elapsed_us));
+            msg.push_str("=> ");
+            msg.push_str(&r.return_val);
+            msg.push_str(" (");
+            push_u64_dec(&mut msg, r.elapsed_us);
+            msg.push_str(" us)");
             (2, msg, r.drew_canvas, r.interactive_canvas)
         }
-        Err(e) => (3, alloc::format!("error: {}", e.message), e.drew_canvas, false),
+        Err(e) => {
+            let mut msg = String::with_capacity(7 + e.message.len());
+            msg.push_str("error: ");
+            msg.push_str(&e.message);
+            (3, msg, e.drew_canvas, false)
+        }
     }
 }

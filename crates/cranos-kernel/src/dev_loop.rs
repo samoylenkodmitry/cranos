@@ -15,14 +15,22 @@ use std::sync::Mutex;
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::builder::{BuildBackend, NativeBuildSpec, NativeLayout};
 use cranos_runtime::dev_loop::{
-    AutonomyPolicy, AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevPersistError, DevReceipt,
-    DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to,
-    hex_decode_32, hex_encode_32, restore_ledger_from,
+    AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevPersistError, DevReceipt, DevStoreIo,
+    MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to, hex_decode_32,
+    hex_encode_32, restore_ledger_from,
 };
 use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
 use cranos_runtime::tool_json_hotpath::{
     push_hex_u8, push_hex_u16, write_autonomy_policy_json_into, write_dev_receipt_json_into,
-    write_hex32_lower_into, write_opt_hex32_json_into,
+    write_hex32_lower_into,
+};
+use cranos_runtime::tools_script_mload_hotpath::{
+    DevBuildStatusView, DevTestStatusView, write_dev_build_running_json_into,
+    write_dev_build_status_json_into, write_dev_build_submit_json_into,
+    write_dev_cancel_idle_json_into, write_dev_error_json_into, write_dev_policy_ok_json_into,
+    write_dev_subject_u64_into, write_dev_test_running_json_into, write_dev_test_status_json_into,
+    write_dev_test_unknown_json_into, write_hardware_inspect_detail_into,
+    write_source_patch_detail_into, write_source_search_detail_into,
 };
 use cranos_runtime::worker::Workspace;
 
@@ -36,7 +44,6 @@ use crate::kprintln;
 use crate::pci;
 use crate::process;
 use crate::sync::SpinMutex;
-use crate::tools::json_escape;
 use crate::worker::{self, HeadlessProcess, WorkerConfig};
 use crate::xhci;
 use crate::zim;
@@ -542,18 +549,6 @@ pub fn poll() -> bool {
     busy
 }
 
-fn format_policy_json(p: AutonomyPolicy) -> String {
-    let mut out = String::with_capacity(240);
-    write_autonomy_policy_json_into(&mut out, p);
-    out
-}
-
-fn format_opt_hash(h: Option<[u8; 32]>) -> String {
-    let mut out = String::with_capacity(if h.is_some() { 66 } else { 4 });
-    write_opt_hex32_json_into(&mut out, h.as_ref());
-    out
-}
-
 /// Formats status, chain validity, policy, and active job state as JSON (`GET /dev/status`).
 pub fn status_json() -> String {
     let _ = flush_pending_driver_trial(true);
@@ -676,10 +671,9 @@ pub fn set_policy_user_json(body: &str) -> Result<String, (u16, String)> {
             let mut st = DEV_STATE.lock();
             st.ledger = staged;
             st.active_bank = Some(new_bank);
-            Ok(format!(
-                "{{\"ok\":true,\"policy\":{}}}\n",
-                format_policy_json(updated)
-            ))
+            let mut out = String::with_capacity(264);
+            write_dev_policy_ok_json_into(&mut out, updated);
+            Ok(out)
         }
         Err(DevPersistError::AbortedClean(err)) => {
             Err((500, format!("failed to persist autonomy policy: {err}")))
@@ -710,10 +704,9 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             let (id, snap_id, src_sha, backend) = {
                 let mut slot = build_slot();
                 let Some(running_id) = slot.running_id() else {
-                    return Ok(format!(
-                        "{{\"ok\":true,\"kind\":\"build\",\"cancelled\":false,\"allocated_bytes\":{}}}\n",
-                        process::allocated()
-                    ));
+                    let mut out = String::with_capacity(80);
+                    write_dev_cancel_idle_json_into(&mut out, "build", process::allocated());
+                    return Ok(out);
                 };
                 if req_id.is_some_and(|want| want != running_id) {
                     return Err((404, format!("build {running_id} does not match requested id")));
@@ -740,20 +733,21 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     error: Some(String::from("build cancelled")),
                 });
                 if !cancelled {
-                    return Ok(format!(
-                        "{{\"ok\":true,\"kind\":\"build\",\"cancelled\":false,\"allocated_bytes\":{}}}\n",
-                        process::allocated()
-                    ));
+                    let mut out = String::with_capacity(80);
+                    write_dev_cancel_idle_json_into(&mut out, "build", process::allocated());
+                    return Ok(out);
                 }
                 (running_id, sid, sha, bk)
             };
+            let mut subj = String::with_capacity(28);
+            write_dev_subject_u64_into(&mut subj, "build:", id);
             let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::BuildSubmit,
                 caller: DevCaller::User,
                 ok: false,
                 policy_denied: false,
-                subject: &format!("build:{id}"),
+                subject: &subj,
                 input_sha256: Some(src_sha),
                 artifact_sha256: None,
                 parent_receipt_id: None,
@@ -803,10 +797,9 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
             let (id, art_sha) = {
                 let mut slot = test_slot();
                 let Some(running_id) = slot.running_id() else {
-                    return Ok(format!(
-                        "{{\"ok\":true,\"kind\":\"test\",\"cancelled\":false,\"allocated_bytes\":{}}}\n",
-                        process::allocated()
-                    ));
+                    let mut out = String::with_capacity(80);
+                    write_dev_cancel_idle_json_into(&mut out, "test", process::allocated());
+                    return Ok(out);
                 };
                 if req_id.is_some_and(|want| want != running_id) {
                     return Err((404, format!("test {running_id} does not match requested id")));
@@ -828,20 +821,21 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     error: Some(String::from("test cancelled")),
                 });
                 if !cancelled {
-                    return Ok(format!(
-                        "{{\"ok\":true,\"kind\":\"test\",\"cancelled\":false,\"allocated_bytes\":{}}}\n",
-                        process::allocated()
-                    ));
+                    let mut out = String::with_capacity(80);
+                    write_dev_cancel_idle_json_into(&mut out, "test", process::allocated());
+                    return Ok(out);
                 }
                 (running_id, sha)
             };
+            let mut subj = String::with_capacity(28);
+            write_dev_subject_u64_into(&mut subj, "test:", id);
             let commit_res = commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
                 op: DevOp::TestRun,
                 caller: DevCaller::User,
                 ok: false,
                 policy_denied: false,
-                subject: &format!("test:{id}"),
+                subject: &subj,
                 input_sha256: Some(art_sha),
                 artifact_sha256: Some(art_sha),
                 parent_receipt_id: None,
@@ -988,46 +982,40 @@ pub(crate) fn authorize_llm_boot_slot_action(action: &str) -> Result<(), String>
 pub fn test_status_json(id: u64) -> String {
     let running = test_slot().running_id() == Some(id);
     if running {
-        return format!(
-            "{{\"ok\":true,\"id\":{},\"running\":true,\"allocated_bytes\":{}}}\n",
-            id,
-            process::allocated()
-        );
+        let mut out = String::with_capacity(80);
+        write_dev_test_running_json_into(&mut out, id, process::allocated());
+        return out;
     }
     let st = DEV_STATE.lock();
     let Some(rep) = st.tests.get(&id) else {
-        return format!("{{\"ok\":false,\"id\":{},\"error\":\"unknown test id\"}}\n", id);
+        let mut out = String::with_capacity(64);
+        write_dev_test_unknown_json_into(&mut out, id);
+        return out;
     };
-    let receipt_json = rep
-        .receipt_id
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    let receipt_err_json = rep
-        .receipt_error
-        .as_deref()
-        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
-    let fault_json = rep
-        .fault_vector
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    let err_json = rep
-        .error
-        .as_deref()
-        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
-    format!(
-        "{{\"ok\":{},\"id\":{},\"kind\":\"{}\",\"running\":false,\"exit_code\":{},\"fault_vector\":{},\"artifact_sha256\":\"{}\",\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
-        rep.ok,
-        rep.test_id,
-        rep.kind,
-        rep.exit_code,
-        fault_json,
-        hex_encode_32(&rep.artifact_sha256),
-        receipt_json,
-        rep.receipt_id.is_some(),
-        receipt_err_json,
-        json_escape(&rep.stdout),
-        json_escape(&rep.stderr),
-        err_json,
-        process::allocated()
-    )
+    let mut out = String::with_capacity(
+        320 + rep.stdout.len()
+            + rep.stderr.len()
+            + rep.error.as_deref().map_or(0, str::len)
+            + rep.receipt_error.as_deref().map_or(0, str::len),
+    );
+    write_dev_test_status_json_into(
+        &mut out,
+        &DevTestStatusView {
+            ok: rep.ok,
+            test_id: rep.test_id,
+            kind: rep.kind,
+            exit_code: rep.exit_code,
+            fault_vector: rep.fault_vector,
+            artifact_sha256: &rep.artifact_sha256,
+            receipt_id: rep.receipt_id,
+            receipt_error: rep.receipt_error.as_deref(),
+            stdout: &rep.stdout,
+            stderr: &rep.stderr,
+            error: rep.error.as_deref(),
+            allocated_bytes: process::allocated(),
+        },
+    );
+    out
 }
 
 fn check_policy_or_record_denial(
@@ -1090,7 +1078,8 @@ pub fn start_kernel_op_http(client: crate::net::HttpClient, caller: DevCaller, b
         match reply {
             Ok(json) => client.answer(&json),
             Err((code, err)) => {
-                let json = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                let mut json = String::with_capacity(32 + err.len());
+                write_dev_error_json_into(&mut json, &err);
                 client.answer_status(crate::net::dev_http_status(code), &json);
             }
         }
@@ -1156,13 +1145,14 @@ fn handle_hardware_inspect(caller: DevCaller) -> Result<String, (u16, String)> {
     let iommu_hw = driver_host::iommu_hw_present();
     let iommu_iso = driver_host::iommu_pci_isolatable();
     let active_slot = boot_slots::active_slot_label();
-    let detail = format!(
-        "pci={} usb={} generic_usb={} iommu_iso={} slot={}",
+    let mut detail = String::with_capacity(80 + active_slot.len());
+    write_hardware_inspect_detail_into(
+        &mut detail,
         pci_list.len(),
         usb_list.len(),
         generic_list.len(),
         iommu_iso,
-        active_slot
+        active_slot,
     );
     let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
@@ -1278,12 +1268,8 @@ fn handle_source_search(
     } else {
         Vec::new()
     };
-    let detail = format!(
-        "query='{}' snap_hits={} zim_hits={}",
-        query,
-        snap_hits.len(),
-        zim_hits.len()
-    );
+    let mut detail = String::with_capacity(48 + query.len());
+    write_source_search_detail_into(&mut detail, query, snap_hits.len(), zim_hits.len());
     let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::SourceSearch,
@@ -1364,10 +1350,10 @@ fn handle_source_patch(
     let snap = staged_snapshots
         .create_snapshot(parent_id, &patches)
         .map_err(|e| (422, e))?;
-    let detail = format!("snapshot={} files={}", snap.id, snap.files.len());
+    let mut detail = String::with_capacity(40);
+    write_source_patch_detail_into(&mut detail, snap.id, snap.files.len());
     let mut subject = String::with_capacity(24);
-    subject.push_str("snap:");
-    push_u64_dec(&mut subject, snap.id);
+    write_dev_subject_u64_into(&mut subject, "snap:", snap.id);
     let receipt = commit_new_receipt(NewReceipt {
         timestamp_ns: cpu::now_nanos(),
         op: DevOp::SourcePatch,
@@ -1594,13 +1580,9 @@ fn handle_build_submit(
         st.last_build_id = Some(build_id);
     }
 
-    Ok(format!(
-        "{{\"ok\":true,\"op\":\"build.submit\",\"build_id\":{},\"snapshot_id\":{},\"source_sha256\":\"{}\",\"backend\":\"{}\",\"running\":true}}\n",
-        build_id,
-        snap_id,
-        hex_encode_32(&src_sha),
-        backend.as_str()
-    ))
+    let mut out = String::with_capacity(192);
+    write_dev_build_submit_json_into(&mut out, build_id, snap_id, &src_sha, backend.as_str());
+    Ok(out)
 }
 
 fn handle_build_status(
@@ -1620,55 +1602,51 @@ fn handle_build_status(
     };
     if build_slot().running_id() == Some(id) {
         let info = DEV_STATE.lock().pending_build;
-        let (snap_id, src_hex, backend) = match info {
-            Some((_, sid, sha, b)) => (sid, hex_encode_32(&sha), b.as_str()),
-            None => (0, String::new(), "native_process"),
+        let (snap_id, sha_opt, backend) = match info {
+            Some((_, sid, sha, b)) => (sid, Some(sha), b.as_str()),
+            None => (0, None, "native_process"),
         };
-        return Ok(format!(
-            "{{\"ok\":true,\"op\":\"build.status\",\"build_id\":{},\"snapshot_id\":{},\"source_sha256\":\"{}\",\"backend\":\"{}\",\"running\":true,\"allocated_bytes\":{}}}\n",
+        let mut out = String::with_capacity(224);
+        write_dev_build_running_json_into(
+            &mut out,
             id,
             snap_id,
-            src_hex,
+            sha_opt.as_ref(),
             backend,
-            process::allocated()
-        ));
+            process::allocated(),
+        );
+        return Ok(out);
     }
     let st = DEV_STATE.lock();
     let Some(rep) = st.builds.get(&id) else {
         return Err((404, format!("unknown build_id {id}")));
     };
-    let art_name = rep
-        .artifact_name
-        .as_deref()
-        .map_or_else(|| String::from("null"), |n| format!("\"{}\"", json_escape(n)));
-    let err_json = rep
-        .error
-        .as_deref()
-        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
-    let rec_json = rep
-        .receipt_id
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    let rec_err_json = rep
-        .receipt_error
-        .as_deref()
-        .map_or_else(|| String::from("null"), |e| format!("\"{}\"", json_escape(e)));
-    Ok(format!(
-        "{{\"ok\":{},\"op\":\"build.status\",\"build_id\":{},\"snapshot_id\":{},\"source_sha256\":\"{}\",\"backend\":\"{}\",\"running\":false,\"artifact_name\":{},\"artifact_sha256\":{},\"receipt_id\":{},\"receipt_persisted\":{},\"receipt_error\":{},\"metrics\":\"{}\",\"log\":\"{}\",\"error\":{},\"allocated_bytes\":{}}}\n",
-        rep.ok,
-        rep.build_id,
-        rep.snapshot_id,
-        hex_encode_32(&rep.source_sha256),
-        rep.backend.as_str(),
-        art_name,
-        format_opt_hash(rep.artifact_sha256),
-        rec_json,
-        rep.receipt_id.is_some(),
-        rec_err_json,
-        json_escape(&rep.metrics),
-        json_escape(&rep.log),
-        err_json,
-        process::allocated()
-    ))
+    let mut out = String::with_capacity(
+        420 + rep.metrics.len()
+            + rep.log.len()
+            + rep.artifact_name.as_deref().map_or(0, str::len)
+            + rep.error.as_deref().map_or(0, str::len)
+            + rep.receipt_error.as_deref().map_or(0, str::len),
+    );
+    write_dev_build_status_json_into(
+        &mut out,
+        &DevBuildStatusView {
+            ok: rep.ok,
+            build_id: rep.build_id,
+            snapshot_id: rep.snapshot_id,
+            source_sha256: &rep.source_sha256,
+            backend: rep.backend.as_str(),
+            artifact_name: rep.artifact_name.as_deref(),
+            artifact_sha256: rep.artifact_sha256.as_ref(),
+            receipt_id: rep.receipt_id,
+            receipt_error: rep.receipt_error.as_deref(),
+            metrics: &rep.metrics,
+            log: &rep.log,
+            error: rep.error.as_deref(),
+            allocated_bytes: process::allocated(),
+        },
+    );
+    Ok(out)
 }
 
 fn handle_test_run(

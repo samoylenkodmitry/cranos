@@ -19,6 +19,10 @@ use cranos_runtime::tool_json_hotpath::{
     parse_underscored_f64, parse_underscored_i64_or_u64, parse_underscored_u64_radix,
     write_cranscript_float_into, write_i64_dec_into,
 };
+use cranos_runtime::tools_script_mload_hotpath::{
+    append_cranscript_print_line_into, write_cranscript_audio_played_into,
+    write_cranscript_hex_into,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -411,7 +415,7 @@ enum Tok {
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
     let b = src.as_bytes();
     let mut i = 0usize;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(b.len() / 4 + 4);
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -433,7 +437,20 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         if c == b'"' || c == b'\'' {
             let q = c;
             i += 1;
-            let mut s = String::new();
+            let fast_start = i;
+            while i < b.len() && b[i] != q && b[i] != b'\\' {
+                i += 1;
+            }
+            if i < b.len() && b[i] == q {
+                let s = String::from(&src[fast_start..i]);
+                i += 1;
+                out.push(Tok::Str(s));
+                continue;
+            }
+            let mut s = String::with_capacity((i - fast_start) + 16);
+            if i > fast_start {
+                s.push_str(&src[fast_start..i]);
+            }
             while i < b.len() && b[i] != q {
                 if b[i] == b'\\' && i + 1 < b.len() {
                     i += 1;
@@ -706,7 +723,7 @@ enum Stmt {
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     While(Expr, Vec<Stmt>),
     ForRange(String, Expr, Expr, Vec<Stmt>),
-    FnDef(String, Vec<String>, Vec<Stmt>),
+    FnDef(String, Rc<Vec<String>>, Rc<Vec<Stmt>>),
     Return(Option<Expr>),
     Break,
     Continue,
@@ -781,7 +798,7 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
-        match self.peek().clone() {
+        match self.peek() {
             Tok::KwLet => {
                 self.next();
                 let name = self.expect_ident()?;
@@ -803,7 +820,7 @@ impl Parser {
                 }
                 self.expect(&Tok::RParen)?;
                 let body = self.parse_block()?;
-                Ok(Stmt::FnDef(name, params, body))
+                Ok(Stmt::FnDef(name, Rc::new(params), Rc::new(body)))
             }
             Tok::KwIf => {
                 self.next();
@@ -857,7 +874,7 @@ impl Parser {
                 self.eat(&Tok::Semi);
                 Ok(Stmt::Continue)
             }
-            Tok::Ident(name) => {
+            Tok::Ident(_) => {
                 // Check assignment `x = expr`, compound `x +=/-=/*=//= expr`, or `x[i] = expr`
                 let compound_op = match self.toks.get(self.pos + 1) {
                     Some(Tok::PlusEq) => Some(BinOp::Add),
@@ -867,14 +884,16 @@ impl Parser {
                     _ => None,
                 };
                 if let Some(op) = compound_op {
-                    self.pos += 2;
+                    let name = self.expect_ident()?;
+                    self.pos += 1;
                     let rhs = self.parse_expr()?;
                     self.eat(&Tok::Semi);
                     let lhs = Expr::Var(name.clone());
                     return Ok(Stmt::Assign(name, Expr::Binary(op, Box::new(lhs), Box::new(rhs))));
                 }
                 if self.toks.get(self.pos + 1) == Some(&Tok::Eq) {
-                    self.pos += 2;
+                    let name = self.expect_ident()?;
+                    self.pos += 1;
                     let e = self.parse_expr()?;
                     self.eat(&Tok::Semi);
                     return Ok(Stmt::Assign(name, e));
@@ -885,6 +904,10 @@ impl Parser {
                     let idx_e = self.parse_expr()?;
                     if self.eat(&Tok::RBracket) {
                         if self.eat(&Tok::Eq) {
+                            let name = match &self.toks[save] {
+                                Tok::Ident(s) => s.clone(),
+                                _ => unreachable!(),
+                            };
                             let val_e = self.parse_expr()?;
                             self.eat(&Tok::Semi);
                             return Ok(Stmt::IndexAssign(name, idx_e, val_e));
@@ -897,6 +920,10 @@ impl Parser {
                             _ => None,
                         };
                         if let Some(op) = idx_op {
+                            let name = match &self.toks[save] {
+                                Tok::Ident(s) => s.clone(),
+                                _ => unreachable!(),
+                            };
                             self.next();
                             let rhs = self.parse_expr()?;
                             self.eat(&Tok::Semi);
@@ -1161,12 +1188,14 @@ impl Parser {
 // CranScript Runtime Values & Evaluator
 // ============================================================================
 
+type ScriptFuncEntry = (String, Rc<Vec<String>>, Rc<Vec<Stmt>>);
+
 #[derive(Clone, Debug)]
 pub(crate) struct ScriptClosure {
     params: Vec<String>,
     body: Rc<Vec<Stmt>>,
     captured: Vec<(String, Val)>,
-    funcs: Rc<Vec<(String, Vec<String>, Vec<Stmt>)>>,
+    funcs: Rc<Vec<ScriptFuncEntry>>,
 }
 
 pub(crate) trait ScriptHost {
@@ -1290,7 +1319,7 @@ enum Flow {
 struct Vm {
     scopes: Vec<Vec<(String, Val)>>,
     scope_pool: Vec<Vec<(String, Val)>>,
-    funcs: Vec<(String, Vec<String>, Vec<Stmt>)>,
+    funcs: Vec<ScriptFuncEntry>,
     output: String,
     steps: usize,
     shared_steps: Option<Rc<Cell<usize>>>,
@@ -1532,10 +1561,11 @@ impl Vm {
             }
             Stmt::FnDef(name, params, body) => {
                 if let Some(slot) = self.funcs.iter_mut().find(|(n, _, _)| n == name) {
-                    slot.1 = params.clone();
-                    slot.2 = body.clone();
+                    slot.1 = Rc::clone(params);
+                    slot.2 = Rc::clone(body);
                 } else {
-                    self.funcs.push((name.clone(), params.clone(), body.clone()));
+                    self.funcs
+                        .push((name.clone(), Rc::clone(params), Rc::clone(body)));
                 }
                 Ok(Flow::Normal(Val::Null))
             }
@@ -1756,7 +1786,10 @@ impl Vm {
                     KeyCode::Left => String::from("LEFT"),
                     KeyCode::Right => String::from("RIGHT"),
                     KeyCode::Char(' ') => String::from("SPACE"),
-                    KeyCode::Char(c) => format!("{}", c),
+                    KeyCode::Char(c) => {
+                        let mut buf = [0u8; 4];
+                        String::from(c.encode_utf8(&mut buf))
+                    }
                     _ => String::new(),
                 };
             }
@@ -1777,18 +1810,25 @@ impl Vm {
             return res;
         }
         // 1. User-defined functions or local closures
-        if let Some((_, params, body)) = self.funcs.iter().find(|(n, _, _)| n == name).cloned() {
+        if let Some((_, params, body)) = self
+            .funcs
+            .iter()
+            .find(|(n, _, _)| n == name)
+            .map(|(n, p, b)| (n, Rc::clone(p), Rc::clone(b)))
+        {
             if self.depth >= 32 {
                 return Err(String::from("recursion depth exceeded"));
             }
             self.depth += 1;
-            let mut frame = Vec::new();
-            for (i, p) in params.iter().enumerate() {
-                frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+            let mut frame = self.scope_pool.pop().unwrap_or_default();
+            frame.reserve(params.len().saturating_sub(frame.len()));
+            let mut arg_iter = args.into_iter();
+            for p in params.iter() {
+                frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
             }
             self.scopes.push(frame);
             let res = self.exec_block(&body, false, host);
-            self.scopes.pop();
+            self.pop_scope();
             self.depth -= 1;
             return match res? {
                 Flow::Return(v) | Flow::Normal(v) => Ok(v),
@@ -1800,14 +1840,17 @@ impl Vm {
                 return Err(String::from("recursion depth exceeded"));
             }
             let saved_scopes = core::mem::replace(&mut self.scopes, vec![cl.captured]);
-            let mut frame = Vec::new();
-            for (i, p) in cl.params.iter().enumerate() {
-                frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+            let mut frame = self.scope_pool.pop().unwrap_or_default();
+            frame.reserve(cl.params.len().saturating_sub(frame.len()));
+            let mut arg_iter = args.into_iter();
+            for p in cl.params.iter() {
+                frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
             }
             self.scopes.push(frame);
             self.depth += 1;
             let res = self.exec_block(&cl.body, false, host);
             self.depth -= 1;
+            self.pop_scope();
             self.scopes = saved_scopes;
             return match res? {
                 Flow::Return(v) | Flow::Normal(v) => Ok(v),
@@ -1821,16 +1864,16 @@ impl Vm {
         }
         match name {
             "print" | "println" => {
-                let line: Vec<String> = args.iter().map(Val::to_display).collect();
-                if self.output.len() < 3200 {
-                    self.output.push_str(&line.join(" "));
-                    self.output.push('\n');
-                }
+                append_cranscript_print_line_into(&mut self.output, 3200, &args, |val, dst| {
+                    val.write_display_into(dst);
+                });
                 Ok(Val::Null)
             }
             "hex" => {
                 let v = args.first().ok_or("hex(n)")?.as_i64()? as u64;
-                Ok(Val::Str(format!("{:#x}", v)))
+                let mut out = String::with_capacity(18);
+                write_cranscript_hex_into(&mut out, v);
+                Ok(Val::Str(out))
             }
             "str" => Ok(Val::Str(
                 args.first().map(Val::to_display).unwrap_or_default(),
@@ -1843,17 +1886,18 @@ impl Vm {
                 _ => Ok(Val::Int(0)),
             },
             "push" => {
-                let mut list = match args.first() {
-                    Some(Val::List(v)) => v.clone(),
+                let mut iter = args.into_iter();
+                let mut list = match iter.next() {
+                    Some(Val::List(v)) => v,
                     _ => return Err(String::from("push(list, val) expects list")),
                 };
-                let val = args.get(1).cloned().unwrap_or(Val::Null);
+                let val = iter.next().unwrap_or(Val::Null);
                 list.push(val);
                 Ok(Val::List(list))
             }
             "pop" => {
-                let mut list = match args.first() {
-                    Some(Val::List(v)) => v.clone(),
+                let mut list = match args.into_iter().next() {
+                    Some(Val::List(v)) => v,
                     _ => return Err(String::from("pop(list) expects list")),
                 };
                 list.pop();
@@ -2431,7 +2475,9 @@ impl Vm {
                 let w = args.get(1).map(Val::to_display).unwrap_or_else(|| String::from("sine"));
                 let (n, dur) = hda::play_melody(&melody, hda::WaveKind::parse(&w))
                     .map_err(String::from)?;
-                Ok(Val::Str(format!("played {} steps ({}ms)", n, dur)))
+                let mut out = String::with_capacity(32);
+                write_cranscript_audio_played_into(&mut out, n, dur);
+                Ok(Val::Str(out))
             }
             "audio_stop" => {
                 hda::stop();
@@ -2561,8 +2607,9 @@ pub(crate) fn invoke_closure_hosted(
     vm.funcs = (*closure.funcs).clone();
     vm.scopes = vec![closure.captured.clone()];
     let mut frame = Vec::with_capacity(closure.params.len());
-    for (i, p) in closure.params.iter().enumerate() {
-        frame.push((p.clone(), args.get(i).cloned().unwrap_or(Val::Null)));
+    let mut arg_iter = args.into_iter();
+    for p in closure.params.iter() {
+        frame.push((p.clone(), arg_iter.next().unwrap_or(Val::Null)));
     }
     vm.scopes.push(frame);
     let flow = vm.exec_block(&closure.body, false, Some(host))?;

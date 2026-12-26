@@ -1,6 +1,7 @@
 //! Files window: state, history, selection and menus. `cranos_shell::files` draws it and
 //! `crate::file_ops` changes the disks.
 
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -16,6 +17,9 @@ use cranos_runtime::file_ops::{Change, Clash, Place as DiskPlace, Seen, Way, is_
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler};
 use cranos_runtime::sticks::{Row as StickRow, is_stick};
 use cranos_runtime::text_edit::TextEdit;
+use cranos_runtime::ui_frame_hotpath::{
+    full_path_cow, normalized_path_starts_with_root, path_matches_entry, write_prefixed_u64_into,
+};
 use cranos_shell::controls::{Action, ButtonKind};
 use cranos_shell::files::{Browser, BrowserView, Hit, Item, Notice, OnRow, Place, Press, Preview, Search, crumbs, footer};
 use cranos_shell::icons::{FileKind, Symbol};
@@ -41,6 +45,7 @@ const HISTORY: usize = 64;
 const SHOW_WORK_NS: u64 = 400_000_000;
 /// Time between two looks at the facts that change without the window.
 const SETTLE_NS: u64 = 500_000_000;
+const DEFAULT_PATH: &str = "vol0:/";
 
 /// Shared list that compares by its place in memory. A new listing is a new list.
 pub struct Listing<T>(Rc<Vec<T>>);
@@ -145,7 +150,7 @@ pub struct FilesUiState {
 impl Default for FilesUiState {
     fn default() -> Self {
         Self {
-            current_path: String::from("vol0:/"),
+            current_path: String::from(DEFAULT_PATH),
             entries: Vec::new().into(),
             show_hidden: false,
             selected_path: String::new(),
@@ -186,7 +191,7 @@ pub enum Step {
 impl FilesUiState {
     /// The window showed no folder yet.
     fn is_new(&self) -> bool {
-        self.entries.is_empty() && self.current_path == FilesUiState::default().current_path
+        self.entries.is_empty() && self.current_path == DEFAULT_PATH
     }
 
     /// Shows a folder and remembers the last one.
@@ -365,7 +370,13 @@ impl FilesUiState {
     pub fn open_selected(&self) -> Option<UiAction> {
         // The preview and its path follow the selection one step later.
         let one = self.selection.names().len() == 1;
-        let entry = self.visible().find(|e| if one { self.selection.has(&e.name) } else { self.path_of(e) == self.selected_path })?;
+        let entry = self.visible().find(|e| {
+            if one {
+                self.selection.has(&e.name)
+            } else {
+                path_matches_entry(&self.current_path, &e.name, &self.selected_path)
+            }
+        })?;
         Some(open_action(self.path_of(entry), entry.is_dir))
     }
 
@@ -465,20 +476,8 @@ pub fn load_first(s: &mut UiShared) {
 }
 
 /// Full form of the short names `/data` and `/esp`, and one form for the two names of a stick.
-fn full_path(path: &str) -> String {
-    if let Some((vol, rest)) = path.split_once(":/")
-        && is_stick(vol)
-    {
-        return format!("/{vol}/{rest}");
-    }
-    for (short, full) in [("/data", "/data0"), ("/esp", "/esp0")] {
-        if let Some(rest) = path.strip_prefix(short)
-            && (rest.is_empty() || rest.starts_with('/'))
-        {
-            return format!("{full}{rest}");
-        }
-    }
-    String::from(path)
+fn full_path(path: &str) -> Cow<'_, str> {
+    full_path_cow(path, is_stick)
 }
 
 /// True when the folder above `path` can be read and has no entry with this name.
@@ -833,7 +832,7 @@ fn preview(state: &FilesUiState, has_model: bool, shared: &UiHandle) -> Option<P
     if state.selection.names().len() > 1 {
         return None;
     }
-    let entry = state.entries.iter().find(|e| state.path_of(e) == path);
+    let entry = state.entries.iter().find(|e| path_matches_entry(&state.current_path, &e.name, &path));
     let is_dir = found.media == MediaType::Directory;
     let mut detail = String::from(if is_dir { "Folder" } else { found.media.category() });
     if let Some(entry) = entry.filter(|_| !is_dir) {
@@ -924,15 +923,18 @@ fn download_places(state: &FilesUiState, here: Option<&DiskPlace>, shared: &UiHa
                     (false, edit(shared, move |s| s.files.bar = Some(Bar::Said(why.clone()))))
                 }
             };
-            Place { tag: format!("files:downloads:{index}"), name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None }
+            let mut tag = String::with_capacity(24);
+            write_prefixed_u64_into(&mut tag, "files:downloads:", index as u64);
+            Place { tag, name: row.label.clone(), symbol: Symbol::Download, selected, open, eject: None }
         })
         .collect()
 }
 
 /// The disk of a path.
 fn volume_of<'a>(volumes: &'a [Volume], path: &str) -> Option<&'a Volume> {
-    let here = format!("{}/", full_path(path).trim_end_matches('/'));
-    volumes.iter().find(|volume| here.starts_with(&format!("{}/", volume.root.trim_end_matches('/'))))
+    volumes
+        .iter()
+        .find(|volume| normalized_path_starts_with_root(path, &volume.root, is_stick))
 }
 
 /// The disk and the folders down to the folder of the window, each with its path.
@@ -951,8 +953,16 @@ fn steps(state: &FilesUiState, volume: Option<&Volume>) -> Vec<(String, String)>
 /// Text in the title bar, like `PHOTOS/pictures`.
 pub fn title(state: &FilesUiState, disks: Disks) -> String {
     let volumes = volumes(disks, sticks::rows());
-    let names: Vec<String> = steps(state, volume_of(&volumes, &state.current_path)).into_iter().map(|(name, _)| name).collect();
-    names.join("/")
+    let parts = steps(state, volume_of(&volumes, &state.current_path));
+    let cap: usize = parts.iter().map(|(n, _)| n.len() + 1).sum();
+    let mut out = String::with_capacity(cap);
+    for (i, (name, _)) in parts.into_iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(&name);
+    }
+    out
 }
 
 /// The Trash behind the last row of the sidebar: the one of this disk, or else the one of the first
@@ -970,17 +980,21 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
     let place = state.place();
     let downloads = download_places(state, place.as_ref(), shared);
     let in_downloads = downloads.iter().any(|place| place.selected);
-    let mut places: Vec<Place> = volumes
-        .iter()
-        .map(|v| Place {
-            tag: format!("files:place:{}", v.root.trim_matches(['/', ':'])),
+    let mut places: Vec<Place> = Vec::with_capacity(volumes.len() + 1);
+    for v in &volumes {
+        let trimmed = v.root.trim_matches(['/', ':']);
+        let mut tag = String::with_capacity(12 + trimmed.len());
+        tag.push_str("files:place:");
+        tag.push_str(trimmed);
+        places.push(Place {
+            tag,
             name: v.name.clone(),
             symbol: v.symbol,
             selected: state.level == Level::Folder && !in_downloads && volume.is_some_and(|here| here.root == v.root),
             open: act(shared, UiAction::FilesNavigate(v.root.clone())),
             eject: v.eject.clone().map(|vol| edit(shared, move |_| sticks::start_eject(&vol))),
-        })
-        .collect();
+        });
+    }
     if let Some(trash) = trash_place(state, place.as_ref(), disks) {
         places.push(Place {
             tag: "files:trash".into(),
@@ -995,20 +1009,20 @@ fn browser(state: &FilesUiState, disks: Disks, cursors: Cursors, has_model: bool
     let path: Vec<(String, Action)> =
         steps(state, volume).into_iter().map(|(name, full)| (name, act(shared, UiAction::FilesNavigate(full)))).collect();
 
-    let items: Vec<Item> = state
-        .visible()
-        .map(|entry| {
-            let media = media_of(entry);
-            Item {
-                name: entry.name.clone(),
-                kind: kind_of(media),
-                kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
-                bytes: (!entry.is_dir).then_some(entry.size),
-                selected: state.selection.has(&entry.name) || (state.selection.names().is_empty() && state.path_of(entry) == state.selected_path),
-                edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name, ui_kit::type_into(&shared.0, InputTarget::FilesName))),
-            }
-        })
-        .collect();
+    let empty_sel = state.selection.names().is_empty();
+    let mut items: Vec<Item> = Vec::with_capacity(state.entries.len());
+    for entry in state.visible() {
+        let media = media_of(entry);
+        items.push(Item {
+            name: entry.name.clone(),
+            kind: kind_of(media),
+            kind_name: if is_unfinished(&entry.name) { "Unfinished copy" } else { media.category() },
+            bytes: (!entry.is_dir).then_some(entry.size),
+            selected: state.selection.has(&entry.name)
+                || (empty_sel && path_matches_entry(&state.current_path, &entry.name, &state.selected_path)),
+            edit: state.rename.as_ref().filter(|(name, _)| *name == entry.name).map(|(_, text)| (text.clone(), cursors.name, ui_kit::type_into(&shared.0, InputTarget::FilesName))),
+        });
+    }
     let hidden = state.entries.len() - items.len();
     let chosen = state.selection.names().len();
     let matches = match &state.search {
@@ -1462,13 +1476,19 @@ static SETTLED: AtomicU64 = AtomicU64::new(0);
 
 /// Reads the facts that change without the window: the state of the disk and the programs.
 fn settle(s: &mut UiShared) {
-    let before = (s.files.level, s.files.live, s.files.closed.clone());
+    let before_level = s.files.level;
+    let before_live = s.files.live;
+    let before_closed = s.files.closed.clone();
     let live = s.files.live;
     s.files.locate();
     // The list on the screen does not change here, so its reader stays the same.
     s.files.live = live;
     let downloads = downloads::rows(&programs());
-    if before != (s.files.level, live, s.files.closed.clone()) || downloads != s.files.downloads {
+    if before_level != s.files.level
+        || before_live != live
+        || before_closed != s.files.closed
+        || downloads != s.files.downloads
+    {
         s.files.downloads = downloads;
         s.notify();
     }

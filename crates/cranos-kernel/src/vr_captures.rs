@@ -16,11 +16,15 @@ use std::io::Cursor;
 use std::sync::{Mutex, MutexGuard};
 
 use cranos_runtime::capture_storage::{
-    CaptureSaveOutcome, CaptureStore, CaptureTarget, MAX_CAPTURE_STORE_BYTES,
-    MAX_SINGLE_CAPTURE_BYTES, PendingCapture, RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR,
-    SavedCaptureNote, choose_capture_target, classify_capture_file, is_safe_capture_filename,
+    CaptureSaveOutcome, CaptureStore, CaptureTarget, MAX_SINGLE_CAPTURE_BYTES, PendingCapture,
+    RECORDINGS_SUBDIR, SCREENSHOTS_SUBDIR, SavedCaptureNote, choose_capture_target,
+    classify_capture_file, is_safe_capture_filename,
 };
 use cranos_runtime::host_desktop::DesktopPixelFormat;
+use cranos_runtime::vr_host_hotpath::{
+    AnnexBCodec, ends_with_ascii_ignore_case, inspect_annex_b_bitstream, write_capture_answer_json,
+    write_capture_list_json, write_capture_retry_all_json,
+};
 use cranos_runtime::work_state::{SaveToken, WorkState};
 use cranvr_host_core::{
     CutoutOutput, Mp4Summary, Mp4VideoCodec, Mp4Writer, PackedImage, PixelFormat, cut_from_packed,
@@ -99,7 +103,7 @@ pub fn load_paired_keys() -> Vec<[u8; KEY_LEN]> {
 
 /// Persists the list of approved headset Ed25519 public keys to ESP FAT32.
 pub fn save_paired_keys(keys: &[[u8; KEY_LEN]]) {
-    let mut text = String::new();
+    let mut text = String::with_capacity(keys.len().saturating_mul(KEY_LEN * 2 + 1));
     for key in keys {
         text.push_str(&to_hex(key));
         text.push('\n');
@@ -362,17 +366,9 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
         Then::Toast(verb) => crate::cranpose_services_host::show_toast(saved.user_note(verb)),
         Then::Headset(kind, verb) => lock(&HEADSET_NOTES).push_back((kind, saved.user_note(verb))),
         Then::Answer(client) => {
-            let body = serde_json::json!({
-                "ok": true,
-                "name": saved.name,
-                "bytes": saved.bytes,
-                "persisted": saved.persisted_path.is_some(),
-                "path": saved.persisted_path,
-                "persist_error": saved.persist_error,
-                "note": saved.user_note("Saved"),
-                "url": format!("/vr/captures/{}", saved.name),
-            });
-            answer(client, body);
+            let mut body = String::with_capacity(256 + saved.name.len() * 2);
+            write_capture_answer_json(&mut body, &saved, "Saved");
+            client.answer(&body);
         }
         Then::AnswerAll(client) => {
             let key = (client.conn_idx, client.token);
@@ -396,18 +392,11 @@ fn tell(saved: SavedCapture, then: Then, last_try: bool) {
     }
 }
 
-fn answer(client: HttpClient, body: serde_json::Value) {
-    client.answer(&format!("{body}\n"));
-}
-
 fn answer_all(client: HttpClient, (persisted, failed): (usize, usize)) {
-    let body = serde_json::json!({
-        "ok": failed == 0,
-        "persisted": persisted,
-        "failed": failed,
-        "storage_root": active_storage_root(),
-    });
-    answer(client, body);
+    let root = active_storage_root();
+    let mut body = String::with_capacity(128 + root.as_deref().map_or(0, str::len));
+    write_capture_retry_all_json(&mut body, persisted, failed, root.as_deref());
+    client.answer(&body);
 }
 
 /// Waits for the captures. The desktop stands still for this time. Returns false when some of them are
@@ -453,36 +442,10 @@ pub fn list_captures_json() -> String {
     ensure_hydrated();
     let storage_root = active_storage_root();
     let st = store_lock();
-    let ram_only_count = st.ram_only_count();
-    let store_work = st.work_state();
-    let items: Vec<serde_json::Value> = st
-        .entries()
-        .iter()
-        .map(|e| {
-            serde_json::json!({
-                "name": e.name,
-                "kind": e.kind,
-                "content_type": e.content_type,
-                "bytes": e.size_bytes,
-                "persisted": e.is_persisted(),
-                "work_state": e.work_state().as_str(),
-                "path": e.persisted_path,
-                "persist_error": e.persist_error,
-                "created_ns": e.created_ns,
-                "url": format!("/vr/captures/{}", e.name),
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "count": items.len(),
-        "ram_only_count": ram_only_count,
-        "work_state": store_work.as_str(),
-        "storage_root": storage_root,
-        "total_bytes": st.ram_bytes(),
-        "limit_bytes": MAX_CAPTURE_STORE_BYTES,
-        "captures": items,
-    })
-    .to_string()
+    let est = 192 + st.entries().len().saturating_mul(256);
+    let mut out = String::with_capacity(est);
+    write_capture_list_json(&mut out, &st, storage_root.as_deref());
+    out
 }
 
 /// Retrieves one stored capture by exact sanitized filename for `GET /vr/captures/<name>`.
@@ -595,66 +558,22 @@ pub fn inspect_annex_b(
     params: &mut ParameterSets,
     scratch: &mut Vec<u8>,
 ) -> AnnexBInfo {
-    scratch.clear();
-    let mut keyframe = false;
-    let mut pos = 0usize;
-    while let Some((start, sc_len)) = find_start_code(bitstream, pos) {
-        let body_start = start + sc_len;
-        let next = find_start_code(bitstream, body_start).map_or(bitstream.len(), |(s, _)| s);
-        if body_start < next {
-            let first = bitstream[body_start];
-            match codec {
-                Codec::Hevc => {
-                    let nt = (first >> 1) & 0x3F;
-                    if matches!(nt, 32..=34) {
-                        scratch.extend_from_slice(&[0, 0, 0, 1]);
-                        scratch.extend_from_slice(&bitstream[body_start..next]);
-                    } else if matches!(nt, 19..=21) {
-                        keyframe = true;
-                    }
-                }
-                Codec::H264 => {
-                    let nt = first & 0x1F;
-                    if matches!(nt, 7 | 8) {
-                        scratch.extend_from_slice(&[0, 0, 0, 1]);
-                        scratch.extend_from_slice(&bitstream[body_start..next]);
-                    } else if nt == 5 {
-                        keyframe = true;
-                    }
-                }
-                _ => {}
-            }
+    let mapped = match codec {
+        Codec::Hevc => AnnexBCodec::Hevc,
+        Codec::H264 => AnnexBCodec::H264,
+        _ => {
+            scratch.clear();
+            return AnnexBInfo {
+                keyframe: false,
+                params_changed: false,
+            };
         }
-        pos = next;
-    }
-
-    let params_changed = if !scratch.is_empty() && scratch.as_slice() != params.bytes.as_slice() {
-        params.bytes.clear();
-        params.bytes.extend_from_slice(scratch);
-        true
-    } else {
-        false
     };
+    let scan = inspect_annex_b_bitstream(mapped, bitstream, &mut params.bytes, scratch);
     AnnexBInfo {
-        keyframe,
-        params_changed,
+        keyframe: scan.keyframe,
+        params_changed: scan.params_changed,
     }
-}
-
-fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
-    let mut i = from;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if data[i + 2] == 1 {
-                return Some((i, 3));
-            }
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                return Some((i, 4));
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 // ============================================================================
@@ -940,10 +859,11 @@ impl BareMetalClientCaptureReceiver {
 }
 
 fn choose_ext_and_mime(kind: CaptureKind, hint: &str) -> (&'static str, &'static str) {
-    let lower = hint.to_ascii_lowercase();
     match kind {
         CaptureKind::Screenshot => {
-            if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            if ends_with_ascii_ignore_case(hint, ".jpg")
+                || ends_with_ascii_ignore_case(hint, ".jpeg")
+            {
                 ("jpg", "image/jpeg")
             } else {
                 ("png", "image/png")

@@ -27,6 +27,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      host: ${{ steps.plan.outputs.host }}
       efi: ${{ steps.plan.outputs.efi }}
       boot: ${{ steps.plan.outputs.boot }}
       gpu: ${{ steps.plan.outputs.gpu }}
@@ -40,6 +41,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/plan.py
+      - name: Check local guide links and architecture sections
+        run: python3 .github/scripts/check-guides.py
 
   offline-sources:
     needs: plan
@@ -386,6 +389,8 @@ jobs:
           python3 .github/scripts/cargo-cache.py target/release/build target/x86_64-cranos/release/build
 
   host:
+    needs: plan
+    if: needs.plan.outputs.host != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

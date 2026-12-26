@@ -9,8 +9,9 @@
 //! - Rejects non-matching stream preambles (such as HTTP/WebSocket probes) on the very first
 //!   mismatching byte so the transport resets the socket immediately.
 
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::win_lifecycle::{PendingAppLaunch, WindowContinuityProof};
@@ -277,10 +278,22 @@ impl<'a> Cursor<'a> {
         ]))
     }
 
-    fn string(&mut self) -> Option<String> {
+    fn string_into(&mut self, out: &mut String) -> Option<()> {
         let len = usize::from(self.u16()?);
         let bytes = self.take(len)?;
-        Some(String::from_utf8_lossy(bytes).into_owned())
+        out.clear();
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            out.push_str(s);
+        } else {
+            out.push_str(&String::from_utf8_lossy(bytes));
+        }
+        Some(())
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let mut out = String::new();
+        self.string_into(&mut out)?;
+        Some(out)
     }
 
     fn proof(&mut self) -> Option<WindowContinuityProof> {
@@ -329,10 +342,87 @@ impl From<&PendingAppLaunch> for AgentFrame {
 }
 
 impl AgentFrame {
-    /// Encodes one length-prefixed frame (without the leading 8-byte stream magic).
-    pub fn encode(&self) -> Vec<u8> {
-        let mut payload = Vec::new();
-        let msg_type = match self {
+    /// Returns the encoded payload byte length (excluding [`FRAME_HDR_BYTES`]).
+    pub fn encoded_payload_len(&self) -> usize {
+        self.wire_meta().1
+    }
+
+    /// Returns the total encoded wire frame byte length (including [`FRAME_HDR_BYTES`]).
+    pub fn encoded_len(&self) -> usize {
+        FRAME_HDR_BYTES + self.encoded_payload_len()
+    }
+
+    fn wire_meta(&self) -> (u16, usize) {
+        match self {
+            Self::Hello {
+                live_windows,
+                completed_receipts,
+                ..
+            } => {
+                let win_count = live_windows.len().min(MAX_HELLO_WINDOWS);
+                let rec_count = completed_receipts.len().min(MAX_HELLO_RECEIPTS);
+                (MSG_HELLO, 32 + win_count * 40 + rec_count * 8)
+            }
+            Self::HelloAck { .. } => (MSG_HELLO_ACK, 12),
+            Self::SessionState { .. } => (MSG_SESSION_STATE, 16),
+            Self::WinMeta { .. } => (MSG_WIN_META, WindowMetaV2::WIRE_BYTES + 32),
+            Self::WinMapped { .. } => (MSG_WIN_MAPPED, 32),
+            Self::WinFrame { request, data, .. } => {
+                if *request != 0 {
+                    (MSG_WIN_FRAME_V2, 36 + data.len())
+                } else {
+                    (MSG_WIN_FRAME, 32 + data.len())
+                }
+            }
+            Self::WinEvent { .. } => (MSG_WIN_EVENT, 40),
+            Self::LaunchApp {
+                exe_path,
+                args,
+                working_dir,
+                ..
+            } => {
+                let args_len: usize = args
+                    .iter()
+                    .take(64)
+                    .map(|a| 2 + a.len().min(u16::MAX as usize))
+                    .sum();
+                let payload_len = 16
+                    + 2
+                    + exe_path.len().min(u16::MAX as usize)
+                    + 2
+                    + working_dir.len().min(u16::MAX as usize)
+                    + 2
+                    + args_len;
+                (MSG_LAUNCH_APP, payload_len)
+            }
+            Self::LaunchResult { outcome, .. } => {
+                let extra = match outcome {
+                    LaunchOutcome::Started { .. } => 8,
+                    LaunchOutcome::Adopted { .. } => 12,
+                    LaunchOutcome::Failed { message, .. } => {
+                        10 + message.len().min(u16::MAX as usize)
+                    }
+                };
+                (MSG_LAUNCH_RESULT, 16 + extra)
+            }
+            Self::RunExited { .. } => (MSG_RUN_EXITED, 12),
+            Self::Heartbeat { .. } => (MSG_HEARTBEAT, 8),
+            Self::HeartbeatAck { .. } => (MSG_HEARTBEAT_ACK, 8),
+            Self::Look { .. } => (MSG_LOOK, 1),
+        }
+    }
+
+    /// Encodes one length-prefixed frame directly into caller-owned `out` (`out.clear()` first),
+    /// performing zero intermediate allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let (msg_type, payload_len) = self.wire_meta();
+        out.clear();
+        out.reserve(FRAME_HDR_BYTES + payload_len);
+        out.extend_from_slice(&msg_type.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+
+        match self {
             Self::Hello {
                 proto_ver,
                 caps,
@@ -342,43 +432,43 @@ impl AgentFrame {
                 live_windows,
                 completed_receipts,
             } => {
-                payload.extend_from_slice(&proto_ver.to_le_bytes());
-                payload.extend_from_slice(&0u16.to_le_bytes());
-                payload.extend_from_slice(&caps.to_le_bytes());
-                payload.extend_from_slice(&win_session_id.to_le_bytes());
-                payload.extend_from_slice(&(live_windows.len().min(MAX_HELLO_WINDOWS) as u16).to_le_bytes());
-                payload.extend_from_slice(&(completed_receipts.len().min(MAX_HELLO_RECEIPTS) as u16).to_le_bytes());
-                payload.extend_from_slice(&user_sid_hash.to_le_bytes());
-                payload.extend_from_slice(&agent_boot_nonce.to_le_bytes());
+                out.extend_from_slice(&proto_ver.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&caps.to_le_bytes());
+                out.extend_from_slice(&win_session_id.to_le_bytes());
+                out.extend_from_slice(
+                    &(live_windows.len().min(MAX_HELLO_WINDOWS) as u16).to_le_bytes(),
+                );
+                out.extend_from_slice(
+                    &(completed_receipts.len().min(MAX_HELLO_RECEIPTS) as u16).to_le_bytes(),
+                );
+                out.extend_from_slice(&user_sid_hash.to_le_bytes());
+                out.extend_from_slice(&agent_boot_nonce.to_le_bytes());
                 for &(run_id, proof) in live_windows.iter().take(MAX_HELLO_WINDOWS) {
-                    payload.extend_from_slice(&run_id.to_le_bytes());
-                    push_proof(&mut payload, proof);
+                    out.extend_from_slice(&run_id.to_le_bytes());
+                    push_proof(out, proof);
                 }
                 for &req_id in completed_receipts.iter().take(MAX_HELLO_RECEIPTS) {
-                    payload.extend_from_slice(&req_id.to_le_bytes());
+                    out.extend_from_slice(&req_id.to_le_bytes());
                 }
-                MSG_HELLO
             }
             Self::HelloAck { agent_gen, caps } => {
-                payload.extend_from_slice(&agent_gen.to_le_bytes());
-                payload.extend_from_slice(&caps.to_le_bytes());
-                MSG_HELLO_ACK
+                out.extend_from_slice(&agent_gen.to_le_bytes());
+                out.extend_from_slice(&caps.to_le_bytes());
             }
             Self::SessionState {
                 state,
                 win_session_id,
                 user_sid_hash,
             } => {
-                payload.push(*state as u8);
-                payload.extend_from_slice(&[0u8; 3]);
-                payload.extend_from_slice(&win_session_id.to_le_bytes());
-                payload.extend_from_slice(&user_sid_hash.to_le_bytes());
-                MSG_SESSION_STATE
+                out.push(*state as u8);
+                out.extend_from_slice(&[0u8; 3]);
+                out.extend_from_slice(&win_session_id.to_le_bytes());
+                out.extend_from_slice(&user_sid_hash.to_le_bytes());
             }
             Self::WinMeta { meta, proof } => {
-                payload.extend_from_slice(&meta.to_bytes());
-                push_proof(&mut payload, *proof);
-                MSG_WIN_META
+                out.extend_from_slice(&meta.to_bytes());
+                push_proof(out, *proof);
             }
             Self::WinMapped {
                 local_win_id,
@@ -386,12 +476,11 @@ impl AgentFrame {
                 host_token,
                 min_commit_seq,
             } => {
-                payload.extend_from_slice(&local_win_id.to_le_bytes());
-                payload.extend_from_slice(&0u32.to_le_bytes());
-                payload.extend_from_slice(&host_id.to_le_bytes());
-                payload.extend_from_slice(&host_token.to_le_bytes());
-                payload.extend_from_slice(&min_commit_seq.to_le_bytes());
-                MSG_WIN_MAPPED
+                out.extend_from_slice(&local_win_id.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&host_id.to_le_bytes());
+                out.extend_from_slice(&host_token.to_le_bytes());
+                out.extend_from_slice(&min_commit_seq.to_le_bytes());
             }
             Self::WinFrame {
                 local_win_id,
@@ -403,24 +492,17 @@ impl AgentFrame {
                 request,
                 data,
             } => {
-                let with_request = *request != 0;
-                payload.reserve(if with_request { 36 } else { 32 } + data.len());
-                payload.extend_from_slice(&local_win_id.to_le_bytes());
-                payload.push(*encoding as u8);
-                payload.extend_from_slice(&[0u8; 3]);
-                payload.extend_from_slice(&host_token.to_le_bytes());
-                payload.extend_from_slice(&commit_seq.to_le_bytes());
-                payload.extend_from_slice(&width.to_le_bytes());
-                payload.extend_from_slice(&height.to_le_bytes());
-                if with_request {
-                    payload.extend_from_slice(&request.to_le_bytes());
+                out.extend_from_slice(&local_win_id.to_le_bytes());
+                out.push(*encoding as u8);
+                out.extend_from_slice(&[0u8; 3]);
+                out.extend_from_slice(&host_token.to_le_bytes());
+                out.extend_from_slice(&commit_seq.to_le_bytes());
+                out.extend_from_slice(&width.to_le_bytes());
+                out.extend_from_slice(&height.to_le_bytes());
+                if *request != 0 {
+                    out.extend_from_slice(&request.to_le_bytes());
                 }
-                payload.extend_from_slice(data);
-                if with_request {
-                    MSG_WIN_FRAME_V2
-                } else {
-                    MSG_WIN_FRAME
-                }
+                out.extend_from_slice(data);
             }
             Self::WinEvent {
                 kind,
@@ -431,15 +513,14 @@ impl AgentFrame {
                 scale_milli,
                 state_flags,
             } => {
-                payload.extend_from_slice(&kind.to_le_bytes());
-                payload.extend_from_slice(&0u16.to_le_bytes());
-                payload.extend_from_slice(&a.to_le_bytes());
-                payload.extend_from_slice(&b.to_le_bytes());
-                payload.extend_from_slice(&local_win_id.to_le_bytes());
-                payload.extend_from_slice(&host_token.to_le_bytes());
-                payload.extend_from_slice(&scale_milli.to_le_bytes());
-                payload.extend_from_slice(&state_flags.to_le_bytes());
-                MSG_WIN_EVENT
+                out.extend_from_slice(&kind.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&a.to_le_bytes());
+                out.extend_from_slice(&b.to_le_bytes());
+                out.extend_from_slice(&local_win_id.to_le_bytes());
+                out.extend_from_slice(&host_token.to_le_bytes());
+                out.extend_from_slice(&scale_milli.to_le_bytes());
+                out.extend_from_slice(&state_flags.to_le_bytes());
             }
             Self::LaunchApp {
                 req_id,
@@ -448,73 +529,65 @@ impl AgentFrame {
                 args,
                 working_dir,
             } => {
-                payload.extend_from_slice(&req_id.to_le_bytes());
-                payload.extend_from_slice(&run_id.to_le_bytes());
-                push_str(&mut payload, exe_path);
-                push_str(&mut payload, working_dir);
+                out.extend_from_slice(&req_id.to_le_bytes());
+                out.extend_from_slice(&run_id.to_le_bytes());
+                push_str(out, exe_path);
+                push_str(out, working_dir);
                 let argc = args.len().min(64) as u16;
-                payload.extend_from_slice(&argc.to_le_bytes());
+                out.extend_from_slice(&argc.to_le_bytes());
                 for arg in args.iter().take(64) {
-                    push_str(&mut payload, arg);
+                    push_str(out, arg);
                 }
-                MSG_LAUNCH_APP
             }
             Self::LaunchResult {
                 req_id,
                 run_id,
                 outcome,
             } => {
-                payload.extend_from_slice(&req_id.to_le_bytes());
-                payload.extend_from_slice(&run_id.to_le_bytes());
+                out.extend_from_slice(&req_id.to_le_bytes());
+                out.extend_from_slice(&run_id.to_le_bytes());
                 match outcome {
                     LaunchOutcome::Started { pid } => {
-                        payload.push(0);
-                        payload.extend_from_slice(&[0u8; 3]);
-                        payload.extend_from_slice(&pid.to_le_bytes());
+                        out.push(0);
+                        out.extend_from_slice(&[0u8; 3]);
+                        out.extend_from_slice(&pid.to_le_bytes());
                     }
                     LaunchOutcome::Adopted { existing_run_id } => {
-                        payload.push(1);
-                        payload.extend_from_slice(&[0u8; 3]);
-                        payload.extend_from_slice(&existing_run_id.to_le_bytes());
+                        out.push(1);
+                        out.extend_from_slice(&[0u8; 3]);
+                        out.extend_from_slice(&existing_run_id.to_le_bytes());
                     }
                     LaunchOutcome::Failed { code, message } => {
-                        payload.push(2);
-                        payload.extend_from_slice(&[0u8; 3]);
-                        payload.extend_from_slice(&code.to_le_bytes());
-                        push_str(&mut payload, message);
+                        out.push(2);
+                        out.extend_from_slice(&[0u8; 3]);
+                        out.extend_from_slice(&code.to_le_bytes());
+                        push_str(out, message);
                     }
                 }
-                MSG_LAUNCH_RESULT
             }
             Self::RunExited { run_id, exit_code } => {
-                payload.extend_from_slice(&run_id.to_le_bytes());
-                payload.extend_from_slice(&exit_code.to_le_bytes());
-                MSG_RUN_EXITED
+                out.extend_from_slice(&run_id.to_le_bytes());
+                out.extend_from_slice(&exit_code.to_le_bytes());
             }
-            Self::Heartbeat { millis } => {
-                payload.extend_from_slice(&millis.to_le_bytes());
-                MSG_HEARTBEAT
-            }
-            Self::HeartbeatAck { millis } => {
-                payload.extend_from_slice(&millis.to_le_bytes());
-                MSG_HEARTBEAT_ACK
+            Self::Heartbeat { millis } | Self::HeartbeatAck { millis } => {
+                out.extend_from_slice(&millis.to_le_bytes());
             }
             Self::Look { dark } => {
-                payload.push(u8::from(*dark));
-                MSG_LOOK
+                out.push(u8::from(*dark));
             }
-        };
+        }
+    }
 
-        let mut frame = Vec::with_capacity(FRAME_HDR_BYTES + payload.len());
-        frame.extend_from_slice(&msg_type.to_le_bytes());
-        frame.extend_from_slice(&0u16.to_le_bytes());
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        frame.extend_from_slice(&payload);
+    /// Encodes one length-prefixed frame (without the leading 8-byte stream magic).
+    pub fn encode(&self) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut frame);
         frame
     }
 
-    /// Decodes a validated `(msg_type, payload)` pair.
-    pub fn decode(msg_type: u16, payload: &[u8]) -> Result<Self, StreamError> {
+    /// Decodes a validated `(msg_type, payload)` pair in-place into `out`, reusing owned buffers
+    /// when `out` matches the incoming frame variant.
+    pub fn decode_into(msg_type: u16, payload: &[u8], out: &mut Self) -> Result<(), StreamError> {
         let mut c = Cursor::new(payload);
         match msg_type {
             MSG_HELLO => {
@@ -529,20 +602,34 @@ impl AgentFrame {
                 if win_count > MAX_HELLO_WINDOWS || rec_count > MAX_HELLO_RECEIPTS {
                     return Err(StreamError::MalformedPayload);
                 }
-                let mut live_windows = Vec::with_capacity(win_count);
+                let need = win_count * 40 + rec_count * 8;
+                if c.buf.len().saturating_sub(c.pos) != need {
+                    return Err(StreamError::MalformedPayload);
+                }
+                let (mut live_windows, mut completed_receipts) = match out {
+                    Self::Hello {
+                        live_windows,
+                        completed_receipts,
+                        ..
+                    } => (
+                        core::mem::take(live_windows),
+                        core::mem::take(completed_receipts),
+                    ),
+                    _ => (Vec::new(), Vec::new()),
+                };
+                live_windows.clear();
+                live_windows.reserve(win_count);
                 for _ in 0..win_count {
                     let run_id = c.u64().ok_or(StreamError::MalformedPayload)?;
                     let proof = c.proof().ok_or(StreamError::MalformedPayload)?;
                     live_windows.push((run_id, proof));
                 }
-                let mut completed_receipts = Vec::with_capacity(rec_count);
+                completed_receipts.clear();
+                completed_receipts.reserve(rec_count);
                 for _ in 0..rec_count {
                     completed_receipts.push(c.u64().ok_or(StreamError::MalformedPayload)?);
                 }
-                if !c.is_eof() {
-                    return Err(StreamError::MalformedPayload);
-                }
-                Ok(Self::Hello {
+                *out = Self::Hello {
                     proto_ver,
                     caps,
                     win_session_id,
@@ -550,7 +637,8 @@ impl AgentFrame {
                     agent_boot_nonce,
                     live_windows,
                     completed_receipts,
-                })
+                };
+                Ok(())
             }
             MSG_HELLO_ACK => {
                 let agent_gen = c.u64().ok_or(StreamError::MalformedPayload)?;
@@ -558,7 +646,8 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::HelloAck { agent_gen, caps })
+                *out = Self::HelloAck { agent_gen, caps };
+                Ok(())
             }
             MSG_SESSION_STATE => {
                 let st_u8 = c.u8().ok_or(StreamError::MalformedPayload)?;
@@ -570,22 +659,25 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::SessionState {
+                *out = Self::SessionState {
                     state,
                     win_session_id,
                     user_sid_hash,
-                })
+                };
+                Ok(())
             }
             MSG_WIN_META => {
                 let meta_raw = c
                     .take(WindowMetaV2::WIRE_BYTES)
                     .ok_or(StreamError::MalformedPayload)?;
-                let meta = WindowMetaV2::from_bytes(meta_raw).ok_or(StreamError::MalformedPayload)?;
+                let meta =
+                    WindowMetaV2::from_bytes(meta_raw).ok_or(StreamError::MalformedPayload)?;
                 let proof = c.proof().ok_or(StreamError::MalformedPayload)?;
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::WinMeta { meta, proof })
+                *out = Self::WinMeta { meta, proof };
+                Ok(())
             }
             MSG_WIN_MAPPED => {
                 let local_win_id = c.u32().ok_or(StreamError::MalformedPayload)?;
@@ -596,12 +688,13 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::WinMapped {
+                *out = Self::WinMapped {
                     local_win_id,
                     host_id,
                     host_token,
                     min_commit_seq,
-                })
+                };
+                Ok(())
             }
             MSG_WIN_FRAME | MSG_WIN_FRAME_V2 => {
                 let local_win_id = c.u32().ok_or(StreamError::MalformedPayload)?;
@@ -628,8 +721,14 @@ impl AgentFrame {
                 {
                     return Err(StreamError::MalformedPayload);
                 }
-                let data = c.rest().to_vec();
-                Ok(Self::WinFrame {
+                let src = c.rest();
+                let mut data = match out {
+                    Self::WinFrame { data, .. } => core::mem::take(data),
+                    _ => Vec::new(),
+                };
+                data.clear();
+                data.extend_from_slice(src);
+                *out = Self::WinFrame {
                     local_win_id,
                     host_token,
                     commit_seq,
@@ -638,7 +737,8 @@ impl AgentFrame {
                     encoding,
                     request,
                     data,
-                })
+                };
+                Ok(())
             }
             MSG_WIN_EVENT => {
                 let kind = c.u16().ok_or(StreamError::MalformedPayload)?;
@@ -652,7 +752,7 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::WinEvent {
+                *out = Self::WinEvent {
                     kind,
                     a,
                     b,
@@ -660,7 +760,8 @@ impl AgentFrame {
                     host_token,
                     scale_milli,
                     state_flags,
-                })
+                };
+                Ok(())
             }
             MSG_LAUNCH_APP => {
                 let req_id = c.u64().ok_or(StreamError::MalformedPayload)?;
@@ -678,13 +779,14 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::LaunchApp {
+                *out = Self::LaunchApp {
                     req_id,
                     run_id,
                     exe_path,
                     args,
                     working_dir,
-                })
+                };
+                Ok(())
             }
             MSG_LAUNCH_RESULT => {
                 let req_id = c.u64().ok_or(StreamError::MalformedPayload)?;
@@ -710,11 +812,12 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::LaunchResult {
+                *out = Self::LaunchResult {
                     req_id,
                     run_id,
                     outcome,
-                })
+                };
+                Ok(())
             }
             MSG_RUN_EXITED => {
                 let run_id = c.u64().ok_or(StreamError::MalformedPayload)?;
@@ -722,58 +825,76 @@ impl AgentFrame {
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::RunExited { run_id, exit_code })
+                *out = Self::RunExited { run_id, exit_code };
+                Ok(())
             }
             MSG_HEARTBEAT => {
                 let millis = c.u64().ok_or(StreamError::MalformedPayload)?;
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::Heartbeat { millis })
+                *out = Self::Heartbeat { millis };
+                Ok(())
             }
             MSG_HEARTBEAT_ACK => {
                 let millis = c.u64().ok_or(StreamError::MalformedPayload)?;
                 if !c.is_eof() {
                     return Err(StreamError::MalformedPayload);
                 }
-                Ok(Self::HeartbeatAck { millis })
+                *out = Self::HeartbeatAck { millis };
+                Ok(())
             }
             other => Err(StreamError::UnknownMsgType(other)),
         }
     }
+
+    /// Decodes a validated `(msg_type, payload)` pair.
+    pub fn decode(msg_type: u16, payload: &[u8]) -> Result<Self, StreamError> {
+        let mut frame = Self::Heartbeat { millis: 0 };
+        Self::decode_into(msg_type, payload, &mut frame)?;
+        Ok(frame)
+    }
+}
+
+/// Encodes tightly packed BGRA8 pixels into caller-owned `out` as 5-byte RLE spans
+/// `[count-1, B, G, R, A]` (`out.clear()` first), returning `false` on non-multiple-of-4 input.
+pub fn encode_rle_bgra_into(bgra: &[u8], out: &mut Vec<u8>) -> bool {
+    out.clear();
+    if !bgra.len().is_multiple_of(4) {
+        return false;
+    }
+    let pixels = bgra.as_chunks::<4>().0;
+    out.reserve(pixels.len() / 2 + 16);
+    let mut i = 0usize;
+    while i < pixels.len() {
+        let px = pixels[i];
+        let max_run = (pixels.len() - i).min(256);
+        let mut run = 1usize;
+        while run < max_run && pixels[i + run] == px {
+            run += 1;
+        }
+        out.extend_from_slice(&[(run - 1) as u8, px[0], px[1], px[2], px[3]]);
+        i += run;
+    }
+    true
 }
 
 /// Encodes tightly packed BGRA8 pixels into bounded 5-byte RLE spans `[count-1, B, G, R, A]`.
 pub fn encode_rle_bgra(bgra: &[u8]) -> Vec<u8> {
-    if !bgra.len().is_multiple_of(4) {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(bgra.len() / 8 + 16);
-    let mut i = 0usize;
-    while i < bgra.len() {
-        let px = [bgra[i], bgra[i + 1], bgra[i + 2], bgra[i + 3]];
-        let mut run = 1usize;
-        while run < 256
-            && i + run * 4 + 4 <= bgra.len()
-            && bgra[i + run * 4..i + run * 4 + 4] == px
-        {
-            run += 1;
-        }
-        out.push((run - 1) as u8);
-        out.extend_from_slice(&px);
-        i += run * 4;
-    }
+    let mut out = Vec::new();
+    let _ = encode_rle_bgra_into(bgra, &mut out);
     out
 }
 
-/// Decodes a `WinFrame` payload (`RawBgra` or `RleBgra`) into tightly packed opaque RGBA8
-/// pixels (`width * height * 4` bytes) suitable for `live_window::present_v2`.
-pub fn decode_frame_to_rgba8(
+/// Decodes a `WinFrame` payload (`RawBgra` or `RleBgra`) directly into caller-owned `out` as
+/// tightly packed opaque RGBA8 pixels (`width * height * 4` bytes).
+pub fn decode_frame_to_rgba8_into(
     width: u32,
     height: u32,
     encoding: FrameEncoding,
     data: &[u8],
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Option<()> {
     if width == 0 || height == 0 || width > MAX_AGENT_FRAME_W || height > MAX_AGENT_FRAME_H {
         return None;
     }
@@ -787,58 +908,82 @@ pub fn decode_frame_to_rgba8(
             if data.len() != expected_bytes {
                 return None;
             }
-            let mut out = vec![0u8; expected_bytes];
-            for (dst, src) in out
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(data.as_chunks::<4>().0.iter())
-            {
-                dst[0] = src[2];
-                dst[1] = src[1];
-                dst[2] = src[0];
-                dst[3] = 0xFF;
+            out.clear();
+            out.reserve(expected_bytes);
+            let (batches, rem) = data.as_chunks::<4>().0.as_chunks::<16>();
+            for batch in batches {
+                let mut tmp = [0u8; 64];
+                for (dst, src) in tmp.as_chunks_mut::<4>().0.iter_mut().zip(batch.iter()) {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 0xFF;
+                }
+                out.extend_from_slice(&tmp);
             }
-            Some(out)
+            for src in rem {
+                out.extend_from_slice(&[src[2], src[1], src[0], 0xFF]);
+            }
+            Some(())
         }
         FrameEncoding::RleBgra => {
             if !data.len().is_multiple_of(5) {
                 return None;
             }
-            let mut out = Vec::with_capacity(expected_bytes);
-            let mut pixels_written = 0usize;
-            for span in data.as_chunks::<5>().0 {
-                let run = usize::from(span[0]) + 1;
-                if pixels_written.checked_add(run)? > expected_pixels {
-                    return None;
-                }
-                let rgba = [span[3], span[2], span[1], 0xFF];
-                for _ in 0..run {
-                    out.extend_from_slice(&rgba);
-                }
-                pixels_written += run;
+            let spans = data.as_chunks::<5>().0;
+            let mut total_pixels = 0usize;
+            for span in spans {
+                total_pixels = total_pixels.checked_add(usize::from(span[0]) + 1)?;
             }
-            if pixels_written != expected_pixels {
+            if total_pixels != expected_pixels {
                 return None;
             }
-            Some(out)
+            out.clear();
+            out.reserve(expected_bytes);
+            for span in spans {
+                let mut run = usize::from(span[0]) + 1;
+                let px = [span[3], span[2], span[1], 0xFF];
+                if run < 4 {
+                    for _ in 0..run {
+                        out.extend_from_slice(&px);
+                    }
+                } else {
+                    let mut block = [0u8; 64];
+                    for dst in block.as_chunks_mut::<4>().0 {
+                        *dst = px;
+                    }
+                    while run >= 16 {
+                        out.extend_from_slice(&block);
+                        run -= 16;
+                    }
+                    if run > 0 {
+                        out.extend_from_slice(&block[..run * 4]);
+                    }
+                }
+            }
+            Some(())
         }
     }
+}
+
+/// Decodes a `WinFrame` payload (`RawBgra` or `RleBgra`) into tightly packed opaque RGBA8
+/// pixels (`width * height * 4` bytes) suitable for `live_window::present_v2`.
+pub fn decode_frame_to_rgba8(
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    data: &[u8],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_frame_to_rgba8_into(width, height, encoding, data, &mut out)?;
+    Some(out)
 }
 
 fn max_payload_for(msg_type: u16) -> Result<usize, StreamError> {
     match msg_type {
         MSG_WIN_FRAME | MSG_WIN_FRAME_V2 => Ok(MAX_PIXEL_PAYLOAD),
-        MSG_HELLO
-        | MSG_HELLO_ACK
-        | MSG_SESSION_STATE
-        | MSG_WIN_META
-        | MSG_WIN_MAPPED
-        | MSG_WIN_EVENT
-        | MSG_LAUNCH_APP
-        | MSG_LAUNCH_RESULT
-        | MSG_RUN_EXITED
-        | MSG_HEARTBEAT
+        MSG_HELLO | MSG_HELLO_ACK | MSG_SESSION_STATE | MSG_WIN_META | MSG_WIN_MAPPED
+        | MSG_WIN_EVENT | MSG_LAUNCH_APP | MSG_LAUNCH_RESULT | MSG_RUN_EXITED | MSG_HEARTBEAT
         | MSG_HEARTBEAT_ACK => Ok(MAX_CONTROL_PAYLOAD),
         other => Err(StreamError::UnknownMsgType(other)),
     }
@@ -898,9 +1043,16 @@ impl AgentStreamDecoder {
             }
         }
         if !chunk.is_empty() {
-            if self.read_off > 0 && self.read_off == self.buf.len() {
-                self.buf.clear();
-                self.read_off = 0;
+            if self.read_off > 0 {
+                if self.read_off == self.buf.len() {
+                    self.buf.clear();
+                    self.read_off = 0;
+                } else if self.buf.capacity() - self.buf.len() < chunk.len() {
+                    let rem = self.buf.len() - self.read_off;
+                    self.buf.copy_within(self.read_off.., 0);
+                    self.buf.truncate(rem);
+                    self.read_off = 0;
+                }
             }
             if self.buffered_bytes().saturating_add(chunk.len())
                 > MAX_PIXEL_PAYLOAD + FRAME_HDR_BYTES + 64 * 1024
@@ -916,8 +1068,7 @@ impl AgentStreamDecoder {
         self.buf.len().saturating_sub(self.read_off)
     }
 
-    /// Pops at most one complete decoded frame from the stream buffer.
-    pub fn pop_frame(&mut self) -> Result<Option<AgentFrame>, StreamError> {
+    fn next_frame_meta(&self) -> Result<Option<(u16, usize)>, StreamError> {
         if self.magic_matched < AGENT_STREAM_MAGIC.len() {
             return Ok(None);
         }
@@ -940,16 +1091,44 @@ impl AgentStreamDecoder {
         if avail < total {
             return Ok(None);
         }
-        let payload = &self.buf[self.read_off + FRAME_HDR_BYTES..self.read_off + total];
-        let frame = AgentFrame::decode(msg_type, payload)?;
-        self.read_off += total;
+        Ok(Some((msg_type, payload_len)))
+    }
+
+    fn advance_read_cursor(&mut self, consumed: usize) {
+        self.read_off += consumed;
         if self.read_off == self.buf.len() {
             self.buf.clear();
             self.read_off = 0;
         } else if self.read_off >= 64 * 1024 {
-            self.buf.drain(..self.read_off);
+            let rem = self.buf.len() - self.read_off;
+            self.buf.copy_within(self.read_off.., 0);
+            self.buf.truncate(rem);
             self.read_off = 0;
         }
+    }
+
+    /// Pops at most one complete frame into caller-owned `out`, reusing `WinFrame`/`Hello`
+    /// allocations across steady-state frames. Returns `Ok(false)` when no full frame is buffered.
+    pub fn pop_frame_into(&mut self, out: &mut AgentFrame) -> Result<bool, StreamError> {
+        let Some((msg_type, payload_len)) = self.next_frame_meta()? else {
+            return Ok(false);
+        };
+        let total = FRAME_HDR_BYTES + payload_len;
+        let payload = &self.buf[self.read_off + FRAME_HDR_BYTES..self.read_off + total];
+        AgentFrame::decode_into(msg_type, payload, out)?;
+        self.advance_read_cursor(total);
+        Ok(true)
+    }
+
+    /// Pops at most one complete decoded frame from the stream buffer.
+    pub fn pop_frame(&mut self) -> Result<Option<AgentFrame>, StreamError> {
+        let Some((msg_type, payload_len)) = self.next_frame_meta()? else {
+            return Ok(None);
+        };
+        let total = FRAME_HDR_BYTES + payload_len;
+        let payload = &self.buf[self.read_off + FRAME_HDR_BYTES..self.read_off + total];
+        let frame = AgentFrame::decode(msg_type, payload)?;
+        self.advance_read_cursor(total);
         Ok(Some(frame))
     }
 }

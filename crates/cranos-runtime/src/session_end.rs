@@ -9,9 +9,11 @@
 //! signal to end, then its guest writes its files without it, then the guest stops. A silent guest also
 //! gets the time to write its files, because it can wait for a slow disk.
 
-use alloc::format;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 const SECOND: u64 = 1_000_000_000;
 /// From here on the panel says that a guest writes slowly, and a click allows the next step.
@@ -46,7 +48,9 @@ pub const CLOSED_NS: u64 = SECOND;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goal {
     /// The firmware starts `entry` next. A cancelled restart forgets it.
-    Restart { entry: Option<u16> },
+    Restart {
+        entry: Option<u16>,
+    },
     PowerOff,
     /// One program ends and the computer goes on. The caller passes only this program.
     Quit,
@@ -108,6 +112,33 @@ pub struct Program {
     pub picture: Option<u64>,
 }
 
+/// Borrowed per-pass snapshot of a running program for zero-allocation [`SessionEnd::update_refs_into`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgramRef<'a> {
+    pub id: u64,
+    pub name: &'a str,
+    pub way: Way,
+    pub alive_ns: u64,
+    pub open: bool,
+    pub ignores_end: bool,
+    pub picture: Option<u64>,
+}
+
+impl<'a> From<&'a Program> for ProgramRef<'a> {
+    #[inline]
+    fn from(program: &'a Program) -> Self {
+        Self {
+            id: program.id,
+            name: program.name.as_str(),
+            way: program.way,
+            alive_ns: program.alive_ns,
+            open: program.open,
+            ignores_end: program.ignores_end,
+            picture: program.picture,
+        }
+    }
+}
+
 /// Why the volumes cannot save yet. Each reason ends by itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hold {
@@ -124,24 +155,45 @@ pub enum Hold {
 }
 
 impl Hold {
-    fn what(&self) -> String {
+    fn write_what(&self, out: &mut String) {
         match self {
-            Self::Copy(name) => format!("{name} is being saved and comes back at the next start."),
-            Self::List => "CranOS saves the list of the closed programs.".into(),
-            Self::OldMemory => "CranOS deletes old memory of closed programs from the disk.".into(),
-            Self::File => "CranOS makes room on the disk for the memory of closed programs.".into(),
-            Self::Prepared => "CranOS ends a program that it started in the background.".into(),
+            Self::Copy(name) => {
+                out.push_str(name);
+                out.push_str(" is being saved and comes back at the next start.");
+            }
+            Self::List => out.push_str("CranOS saves the list of the closed programs."),
+            Self::OldMemory => {
+                out.push_str("CranOS deletes old memory of closed programs from the disk.");
+            }
+            Self::File => {
+                out.push_str("CranOS makes room on the disk for the memory of closed programs.");
+            }
+            Self::Prepared => {
+                out.push_str("CranOS ends a program that it started in the background.");
+            }
         }
     }
 
-    /// The panel also says what a click on "Restart Anyway" leaves behind.
-    fn line(&self) -> String {
-        let rest = match self {
-            Self::List => " Without this a program that has quit can come back.",
-            Self::OldMemory => " Without this a part of it stays there.",
-            Self::Copy(_) | Self::File | Self::Prepared => "",
-        };
-        self.what() + rest
+    fn write_line(&self, out: &mut String) {
+        self.write_what(out);
+        match self {
+            Self::List => out.push_str(" Without this a program that has quit can come back."),
+            Self::OldMemory => out.push_str(" Without this a part of it stays there."),
+            Self::Copy(_) | Self::File | Self::Prepared => {}
+        }
+    }
+
+    fn what(&self) -> String {
+        let mut out = String::new();
+        self.write_what(&mut out);
+        out
+    }
+
+    fn assign_into(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::Copy(dst_name), Self::Copy(src_name)) => dst_name.clone_from(src_name),
+            (dst, src) => *dst = src.clone(),
+        }
     }
 }
 
@@ -156,6 +208,27 @@ pub enum Disks {
     Saving,
     /// A text for the person.
     Failed(String),
+}
+
+impl Disks {
+    fn assign_from(&mut self, src: &Self) {
+        match (self, src) {
+            (Self::Held(dst), Self::Held(src_holds)) => {
+                for (d, s) in dst.iter_mut().zip(src_holds.iter()) {
+                    d.assign_into(s);
+                }
+                if dst.len() > src_holds.len() {
+                    dst.truncate(src_holds.len());
+                } else {
+                    for s in &src_holds[dst.len()..] {
+                        dst.push(s.clone());
+                    }
+                }
+            }
+            (Self::Failed(dst), Self::Failed(src_msg)) => dst.clone_from(src_msg),
+            (dst, src) => *dst = src.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,9 +258,9 @@ pub enum Step {
 enum Stage {
     New,
     Asked,
-    /// A silent guest has the order to write its files.
+    // A silent guest has the order to write its files.
     Waking { since: u64 },
-    /// The guest gets a copy of its memory and ends.
+    // The guest gets a copy of its memory and ends.
     Keeping { since: u64 },
     Saving { since: u64 },
     Ending { since: u64 },
@@ -198,43 +271,68 @@ enum Stage {
 struct Member {
     program: Program,
     stage: Stage,
-    /// The person saw this name and clicked "Restart Anyway". The next step uses this up.
+    // The person saw this name and clicked "Restart Anyway". The next step uses this up.
     consent: bool,
-    /// The time without a sign of life, and without a window. See [`PASS_NS`].
+    // The time without a sign of life, and without a window. See `PASS_NS`.
     silent_ns: u64,
     closed_ns: u64,
-    /// The time in which only the person can decide, and the picture at its begin.
+    // The time in which only the person can decide, and the picture at its begin.
     waits_ns: u64,
     seen: Option<u64>,
 }
 
 impl Member {
-    fn new(program: Program) -> Self {
-        let seen = program.picture;
-        Self { program, stage: Stage::New, consent: false, silent_ns: 0, closed_ns: 0, waits_ns: 0, seen }
+    fn new_from_ref(program: ProgramRef<'_>) -> Self {
+        Self {
+            program: Program {
+                id: program.id,
+                name: String::from(program.name),
+                way: program.way,
+                alive_ns: program.alive_ns,
+                open: program.open,
+                ignores_end: program.ignores_end,
+                picture: program.picture,
+            },
+            stage: Stage::New,
+            consent: false,
+            silent_ns: 0,
+            closed_ns: 0,
+            waits_ns: 0,
+            seen: program.picture,
+        }
     }
 
-    fn take(&mut self, now: u64, passed: u64, program: Program) {
+    fn take_ref(&mut self, now: u64, passed: u64, program: ProgramRef<'_>) {
         if program.alive_ns > self.program.alive_ns {
             self.silent_ns = 0;
         }
         self.silent_ns = (self.silent_ns + passed).min(now.saturating_sub(program.alive_ns));
-        self.closed_ns = if program.open { 0 } else { self.closed_ns + passed };
+        self.closed_ns = if program.open {
+            0
+        } else {
+            self.closed_ns + passed
+        };
         self.waits_ns += passed;
-        self.program = program;
+        self.program.id = program.id;
+        if self.program.name != program.name {
+            self.program.name.clear();
+            self.program.name.push_str(program.name);
+        }
+        self.program.way = program.way;
+        self.program.alive_ns = program.alive_ns;
+        self.program.open = program.open;
+        self.program.ignores_end = program.ignores_end;
+        self.program.picture = program.picture;
     }
 
-    /// The program has closed, and nothing in its guest ends the guest.
     fn is_left_over(&self) -> bool {
         self.program.ignores_end && !self.program.open
     }
 
-    /// The desktop can show this program to the person, who decides about it.
     fn can_show(&self) -> bool {
         self.is_undecided() && self.program.open && self.program.picture.is_some()
     }
 
-    /// A program with a question draws it, also when it is slow.
     fn does_not_react(&self) -> bool {
         self.stage == Stage::Asked
             && self.waits_ns >= REACT_NS
@@ -265,11 +363,15 @@ impl Member {
             }
             // CranOS cannot keep the memory after all. The program runs on and gets a request, if it can
             // take one. Without a window the guest ends now.
-            (Stage::Keeping { .. }, way) if way != (Way::Snapshot { kept: true }) && self.program.open => {
+            (Stage::Keeping { .. }, way)
+                if way != (Way::Snapshot { kept: true }) && self.program.open =>
+            {
                 self.stage = Stage::New;
                 return None;
             }
-            (Stage::Ending { .. } | Stage::Keeping { .. } | Stage::Saving { .. }, _) => return None,
+            (Stage::Ending { .. } | Stage::Keeping { .. } | Stage::Saving { .. }, _) => {
+                return None;
+            }
             // The guest answers again and writes its files. From here on only a click ends it.
             (Stage::Waking { since }, _) if !consent && self.program.alive_ns > since => {
                 self.stage = Stage::Saving { since };
@@ -301,26 +403,21 @@ impl Member {
         Some(step)
     }
 
-    /// A step that began gets [`SLOW_SAVE_NS`], so a double click allows one step only.
     fn takes_consent(&self, now: u64) -> bool {
         match self.stage {
             Stage::New | Stage::Asked => !self.consent,
             Stage::Waking { since }
             | Stage::Ending { since }
             | Stage::Keeping { since }
-            | Stage::Saving { since } => {
-                !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS
-            }
+            | Stage::Saving { since } => !self.consent && now.saturating_sub(since) >= SLOW_SAVE_NS,
             Stage::Stopped => false,
         }
     }
 
-    /// The person can still keep this program.
     fn is_undecided(&self) -> bool {
         !self.consent && matches!(self.stage, Stage::New | Stage::Asked)
     }
 
-    /// The line about the only program. The title has its name.
     fn quit_status(&self, now: u64) -> &'static str {
         match (self.stage, self.program.way) {
             (Stage::Stopped, _) => "It ends now.",
@@ -362,13 +459,24 @@ impl Member {
             (_, Way::Nothing) => "still runs. CranOS cannot ask it to end",
         }
     }
+
+    fn write_view_line(&self, now: u64, out: &mut String) {
+        out.clear();
+        out.push_str(&self.program.name);
+        out.push(' ');
+        out.push_str(self.status(now));
+        out.push('.');
+    }
 }
 
 #[derive(Clone, Debug)]
 enum Phase {
     Programs,
-    /// `drop_copies`: the click was about [`Disks::Held`]. The volumes still save.
-    Disks { since: u64, anyway: bool, drop_copies: bool },
+    Disks {
+        since: u64,
+        anyway: bool,
+        drop_copies: bool,
+    },
     Finished,
 }
 
@@ -377,13 +485,10 @@ struct Run {
     goal: Goal,
     origin: Origin,
     began: u64,
-    /// The time of the last pass.
     seen: u64,
-    /// The last time when something closed or a person used the computer.
     moved: u64,
     phase: Phase,
     members: Vec<Member>,
-    /// The program that came to the front last.
     front: Option<u64>,
     disks: Disks,
 }
@@ -435,8 +540,14 @@ impl Area {
 /// leaves no corner free.
 pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f32, f32) {
     let (right, bottom) = (desk.x + desk.w - w, desk.y + desk.h - h);
-    let corners = [(right, desk.y), (desk.x, desk.y), (right, bottom), (desk.x, bottom)];
-    let is_free = |&(x, y): &(f32, f32)| window.is_none_or(|window| !window.covers(&Area { x, y, w, h }));
+    let corners = [
+        (right, desk.y),
+        (desk.x, desk.y),
+        (right, bottom),
+        (desk.x, bottom),
+    ];
+    let is_free =
+        |&(x, y): &(f32, f32)| window.is_none_or(|window| !window.covers(&Area { x, y, w, h }));
     corners.into_iter().find(is_free).unwrap_or(corners[0])
 }
 
@@ -444,13 +555,17 @@ pub fn panel_corner(desk: Area, (w, h): (f32, f32), window: Option<Area>) -> (f3
 pub struct SessionEnd {
     run: Option<Run>,
     outcome: Outcome,
-    /// For the person at the computer, see [`Self::take_message`].
+    // For the person at the computer, see `Self::take_message`.
     message: Option<String>,
 }
 
 impl SessionEnd {
     pub const fn new() -> Self {
-        Self { run: None, outcome: Outcome::None, message: None }
+        Self {
+            run: None,
+            outcome: Outcome::None,
+            message: None,
+        }
     }
 
     /// No program and no service may start while this is true.
@@ -462,11 +577,37 @@ impl SessionEnd {
         &self.outcome
     }
 
+    /// Iterates over the names of the programs that still run without heap allocation.
+    pub fn waiting_names(&self) -> impl Iterator<Item = &str> {
+        self.run
+            .as_ref()
+            .map_or(&[][..], |run| run.members.as_slice())
+            .iter()
+            .map(|member| member.program.name.as_str())
+    }
+
+    /// Copies the names of the programs that still run into `out`, reusing existing `String`
+    /// capacities when present.
+    pub fn waiting_for_into(&self, out: &mut Vec<String>) {
+        let Some(run) = &self.run else {
+            out.clear();
+            return;
+        };
+        let count = run.members.len();
+        out.truncate(count);
+        for (dst, member) in out.iter_mut().zip(run.members.iter()) {
+            dst.clone_from(&member.program.name);
+        }
+        for member in &run.members[out.len()..] {
+            out.push(member.program.name.clone());
+        }
+    }
+
     /// The names of the programs that still run.
     pub fn waiting_for(&self) -> Vec<String> {
-        self.run.as_ref().map_or_else(Vec::new, |run| {
-            run.members.iter().map(|member| member.program.name.clone()).collect()
-        })
+        let mut out = Vec::new();
+        self.waiting_for_into(&mut out);
+        out
     }
 
     /// Tells the person one time why the computer goes on after a request without a person.
@@ -483,7 +624,10 @@ impl SessionEnd {
 
     /// The time until CranOS gives up. `None`: it waits without a limit, or it goes on in every case.
     pub fn gives_up_ns(&self, now: u64) -> Option<u64> {
-        let run = self.run.as_ref().filter(|run| run.origin == Origin::Remote && run.can_cancel())?;
+        let run = self
+            .run
+            .as_ref()
+            .filter(|run| run.origin == Origin::Remote && run.can_cancel())?;
         Some((run.moved + UNATTENDED_NS).saturating_sub(now))
     }
 
@@ -524,27 +668,43 @@ impl SessionEnd {
         Ok(())
     }
 
-    /// Keeps everything that still runs. A program that already saves and ends does not come back.
-    pub fn cancel(&mut self) -> Vec<Step> {
-        self.leave(Outcome::Cancelled)
+    /// Keeps everything that still runs into `steps` without reallocating when `steps` has capacity.
+    pub fn cancel_into(&mut self, steps: &mut Vec<Step>) {
+        self.leave_into(Outcome::Cancelled, steps);
     }
 
-    fn leave(&mut self, outcome: Outcome) -> Vec<Step> {
+    /// Keeps everything that still runs. A program that already saves and ends does not come back.
+    pub fn cancel(&mut self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.cancel_into(&mut steps);
+        steps
+    }
+
+    fn leave_into(&mut self, outcome: Outcome, steps: &mut Vec<Step>) {
+        steps.clear();
         let can = self.run.as_ref().is_some_and(Run::can_cancel);
-        let Some(run) = self.run.take_if(|_| can) else { return Vec::new() };
+        let Some(run) = self.run.take_if(|_| can) else {
+            return;
+        };
         self.outcome = outcome;
-        run.members
-            .iter()
-            .filter(|member| member.stage == Stage::Asked)
-            .map(|member| Step::GoOn(member.program.id))
-            .collect()
+        steps.extend(
+            run.members
+                .iter()
+                .filter(|member| member.stage == Stage::Asked)
+                .map(|member| Step::GoOn(member.program.id)),
+        );
     }
 
     /// The person accepts the loss for everything on the panel. A program that appears later gets a
     /// request first.
     pub fn anyway(&mut self, now: u64) {
         let Some(run) = &mut self.run else { return };
-        if let Phase::Disks { anyway, drop_copies, .. } = &mut run.phase {
+        if let Phase::Disks {
+            anyway,
+            drop_copies,
+            ..
+        } = &mut run.phase
+        {
             let copies = matches!(run.disks, Disks::Held(_));
             *(if copies { drop_copies } else { anyway }) = true;
         }
@@ -563,61 +723,250 @@ impl SessionEnd {
         self.run.as_ref()?.front()
     }
 
-    /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
-    /// this order.
-    pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
-        let Some(run) = &mut self.run else { return Vec::new() };
-        run.disks = disks;
-        run.take(now, programs);
+    /// Updates from borrowed [`ProgramRef`] slices and appends resulting steps into `steps` with
+    /// zero steady-state heap allocations.
+    pub fn update_refs_into(
+        &mut self,
+        now: u64,
+        programs: &[ProgramRef<'_>],
+        disks: &Disks,
+        steps: &mut Vec<Step>,
+    ) {
+        steps.clear();
+        let Some(run) = &mut self.run else { return };
+        run.disks.assign_from(disks);
+        run.take_refs(now, programs);
         let elapsed = now.saturating_sub(run.began);
         if run.goal == Goal::Quit
             && elapsed >= QUIT_NS
             && !run.members.is_empty()
             && run.members.iter().all(Member::is_undecided)
         {
-            return self.leave(Outcome::OutOfTime(Vec::new()));
+            self.leave_into(Outcome::OutOfTime(Vec::new()), steps);
+            return;
         }
         match run.origin {
-            Origin::Remote if now.saturating_sub(run.moved) >= UNATTENDED_NS && run.can_cancel() => {
+            Origin::Remote
+                if now.saturating_sub(run.moved) >= UNATTENDED_NS && run.can_cancel() =>
+            {
                 let open = run.open();
                 self.message = Some(run.gave_up());
-                return self.leave(Outcome::OutOfTime(open));
+                self.leave_into(Outcome::OutOfTime(open), steps);
+                return;
             }
             Origin::Watchdog if elapsed >= UNATTENDED_NS => {
                 run.accept(now);
             }
             _ => {}
         }
-        run.advance(now, run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS)
+        run.advance_into(
+            now,
+            run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS,
+            steps,
+        );
+    }
+
+    /// Takes borrowed [`Program`] slices and writes resulting steps into `steps`.
+    pub fn update_into(
+        &mut self,
+        now: u64,
+        programs: &[Program],
+        disks: Disks,
+        steps: &mut Vec<Step>,
+    ) {
+        steps.clear();
+        let Some(run) = &mut self.run else { return };
+        run.disks = disks;
+        run.take_programs(now, programs);
+        let elapsed = now.saturating_sub(run.began);
+        if run.goal == Goal::Quit
+            && elapsed >= QUIT_NS
+            && !run.members.is_empty()
+            && run.members.iter().all(Member::is_undecided)
+        {
+            self.leave_into(Outcome::OutOfTime(Vec::new()), steps);
+            return;
+        }
+        match run.origin {
+            Origin::Remote
+                if now.saturating_sub(run.moved) >= UNATTENDED_NS && run.can_cancel() =>
+            {
+                let open = run.open();
+                self.message = Some(run.gave_up());
+                self.leave_into(Outcome::OutOfTime(open), steps);
+                return;
+            }
+            Origin::Watchdog if elapsed >= UNATTENDED_NS => {
+                run.accept(now);
+            }
+            _ => {}
+        }
+        run.advance_into(
+            now,
+            run.origin == Origin::Watchdog && elapsed >= WATCHDOG_NS,
+            steps,
+        );
+    }
+
+    /// Takes the programs that run now and the state of the disks. The caller carries out the steps in
+    /// this order.
+    pub fn update(&mut self, now: u64, programs: Vec<Program>, disks: Disks) -> Vec<Step> {
+        let mut steps = Vec::new();
+        self.update_into(now, &programs, disks, &mut steps);
+        steps
+    }
+
+    /// Populates `slot` with the active panel view, reusing `title`, `lines`, and `show` string
+    /// capacities across steady-state passes.
+    pub fn view_into(&self, now: u64, slot: &mut Option<View>) {
+        let Some(run) = &self.run else {
+            *slot = None;
+            return;
+        };
+        if run.goal == Goal::Quit {
+            if !run.quit_view_into(now, slot) {
+                *slot = None;
+            }
+            return;
+        }
+        let target = slot.get_or_insert_with(|| View {
+            goal: run.goal,
+            title: String::new(),
+            lines: Vec::new(),
+            cancel: None,
+            show: None,
+            anyway: None,
+        });
+        run.write_view_into(now, target);
     }
 
     /// Returns nothing while a program can still close by itself.
     pub fn view(&self, now: u64) -> Option<View> {
-        let run = self.run.as_ref()?;
-        if run.goal == Goal::Quit { run.quit_view(now) } else { Some(run.view(now)) }
+        let mut slot = None;
+        self.view_into(now, &mut slot);
+        slot
+    }
+
+    /// Formats the `GET /reboot` status JSON directly into `out` with zero intermediate heap
+    /// allocations when `out` has capacity.
+    pub fn write_status_json_into(&self, now: u64, out: &mut String) {
+        out.clear();
+        let outcome = match &self.outcome {
+            Outcome::None => "none",
+            Outcome::Cancelled => "cancelled",
+            Outcome::OutOfTime(_) => "out_of_time",
+        };
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"active\":{},\"outcome\":\"{}\",\"waiting_for\":[",
+            self.is_active(),
+            outcome
+        );
+        match &self.outcome {
+            Outcome::None => {
+                if let Some(run) = &self.run {
+                    for (idx, member) in run.members.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_json_str_into(out, &member.program.name);
+                    }
+                }
+            }
+            Outcome::Cancelled => {}
+            Outcome::OutOfTime(names) => {
+                for (idx, name) in names.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_json_str_into(out, name);
+                }
+            }
+        }
+        out.push_str("],\"lines\":[");
+        if let Some(run) = &self.run {
+            run.write_view_json_lines_into(now, out);
+        }
+        out.push_str("],\"gives_up_in_s\":");
+        match self.gives_up_ns(now) {
+            Some(left) => {
+                let _ = write!(out, "{}", left.div_ceil(SECOND));
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
     }
 }
 
 impl Run {
     fn accept(&mut self, now: u64) {
-        for member in self.members.iter_mut().filter(|member| member.takes_consent(now)) {
+        for member in self
+            .members
+            .iter_mut()
+            .filter(|member| member.takes_consent(now))
+        {
             member.consent = true;
         }
     }
 
-    fn take(&mut self, now: u64, programs: Vec<Program>) {
+    fn take_programs(&mut self, now: u64, programs: &[Program]) {
+        self.take_iter(now, programs.len(), |i| ProgramRef::from(&programs[i]));
+    }
+
+    fn take_refs(&mut self, now: u64, programs: &[ProgramRef<'_>]) {
+        self.take_iter(now, programs.len(), |i| programs[i]);
+    }
+
+    fn take_iter<'a>(&mut self, now: u64, len: usize, get: impl Fn(usize) -> ProgramRef<'a>) {
         let passed = now.saturating_sub(self.seen).min(PASS_NS);
         self.seen = now;
         let before = self.members.len();
-        self.members.retain(|member| programs.iter().any(|program| program.id == member.program.id));
-        let mut closed = self.members.len() < before;
-        for program in programs {
-            match self.members.iter_mut().find(|member| member.program.id == program.id) {
-                Some(member) => {
-                    closed |= member.program.open && !program.open;
-                    member.take(now, passed, program);
+        let mut seen_bits = [0u64; 4]; // Inline 256-slot bitset covers common desktops with 0 heap allocs.
+        let mut overflow_seen = if len > 256 {
+            alloc::vec![false; len]
+        } else {
+            Vec::new()
+        };
+        let mut closed = false;
+        let mut write_idx = 0usize;
+        for read_idx in 0..before {
+            let id = self.members[read_idx].program.id;
+            let mut matched = None;
+            for j in 0..len {
+                let prog = get(j);
+                if prog.id == id {
+                    matched = Some((j, prog));
+                    break;
                 }
-                None => self.members.push(Member::new(program)),
+            }
+            if let Some((j, prog)) = matched {
+                if j < 256 {
+                    seen_bits[j >> 6] |= 1u64 << (j & 63);
+                } else {
+                    overflow_seen[j] = true;
+                }
+                let member = &mut self.members[read_idx];
+                closed |= member.program.open && !prog.open;
+                member.take_ref(now, passed, prog);
+                if write_idx != read_idx {
+                    self.members.swap(write_idx, read_idx);
+                }
+                write_idx += 1;
+            } else {
+                closed = true;
+            }
+        }
+        if write_idx < before {
+            self.members.truncate(write_idx);
+        }
+        for j in 0..len {
+            let already = if j < 256 {
+                (seen_bits[j >> 6] & (1u64 << (j & 63))) != 0
+            } else {
+                overflow_seen[j]
+            };
+            if !already {
+                self.members.push(Member::new_from_ref(get(j)));
             }
         }
         if closed {
@@ -626,48 +975,66 @@ impl Run {
     }
 
     fn gave_up(&self) -> String {
-        let what = if matches!(self.goal, Goal::PowerOff) { "shut down" } else { "restart" };
-        let names = |names: &[String]| match names {
-            [] => String::from("A program"),
-            [one] => one.clone(),
-            [one, other] => format!("{one} and {other}"),
-            [one, rest @ ..] => format!("{one} and {} more programs", rest.len()),
+        let what = if matches!(self.goal, Goal::PowerOff) {
+            "shut down"
+        } else {
+            "restart"
         };
         let open = self.open();
-        let why = match (&self.phase, &self.disks) {
-            (Phase::Disks { .. }, Disks::Failed(why)) => why.clone(),
-            (Phase::Disks { .. }, Disks::Held(holds)) => match holds.iter().find(|hold| !matches!(hold, Hold::Copy(_))) {
-                Some(hold) => hold.what(),
-                None => format!("CranOS still saves {}.", names(&open)),
-            },
-            _ => format!("{} still {}.", names(&open), if open.len() > 1 { "run" } else { "runs" }),
-        };
-        format!("The computer did not {what}. {why}")
+        let mut out = String::with_capacity(96);
+        let _ = write!(out, "The computer did not {what}. ");
+        match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => out.push_str(why),
+            (Phase::Disks { .. }, Disks::Held(holds)) => {
+                match holds.iter().find(|hold| !matches!(hold, Hold::Copy(_))) {
+                    Some(hold) => hold.write_what(&mut out),
+                    None => {
+                        out.push_str("CranOS still saves ");
+                        push_joined_names(&mut out, &open);
+                        out.push('.');
+                    }
+                }
+            }
+            _ => {
+                push_joined_names(&mut out, &open);
+                out.push_str(if open.len() > 1 {
+                    " still run."
+                } else {
+                    " still runs."
+                });
+            }
+        }
+        out
     }
 
-    /// The programs take turns. The last one that came to the front is the last one in the order.
     fn next_to_show(&self) -> Option<&Member> {
-        let front = self.members.iter().position(|member| Some(member.program.id) == self.front);
+        let front = self
+            .members
+            .iter()
+            .position(|member| Some(member.program.id) == self.front);
         let (first, rest) = self.members.split_at(front.map_or(0, |at| at + 1));
         rest.iter().chain(first).find(|member| member.can_show())
     }
 
     fn front(&self) -> Option<u64> {
-        self.members.iter().find(|member| Some(member.program.id) == self.front && member.can_show())?;
+        self.members
+            .iter()
+            .find(|member| Some(member.program.id) == self.front && member.can_show())?;
         self.front
     }
 
-    /// One program at a time comes to the front without a click.
     fn show(&mut self) -> Option<Step> {
         if self.front().is_some() {
             return None;
         }
-        let next = self.members.iter().find(|member| member.can_show() && member.waits_ns >= SHOW_NS)?;
+        let next = self
+            .members
+            .iter()
+            .find(|member| member.can_show() && member.waits_ns >= SHOW_NS)?;
         self.front = Some(next.program.id);
         self.front.map(Step::Show)
     }
 
-    /// Volumes that are on their way out cannot come back.
     fn can_cancel(&self) -> bool {
         match self.phase {
             Phase::Programs => true,
@@ -680,33 +1047,51 @@ impl Run {
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => return alloc::vec![why.clone()],
             (Phase::Disks { .. }, Disks::Held(holds)) => {
-                let name = |hold: &Hold| if let Hold::Copy(name) = hold { name.clone() } else { hold.what() };
-                return holds.iter().map(name).collect();
+                return holds
+                    .iter()
+                    .map(|hold| match hold {
+                        Hold::Copy(name) => name.clone(),
+                        _ => hold.what(),
+                    })
+                    .collect();
             }
             _ => {}
         }
-        self.members.iter().map(|member| member.program.name.clone()).collect()
+        self.members
+            .iter()
+            .map(|member| member.program.name.clone())
+            .collect()
     }
 
-    fn advance(&mut self, now: u64, last_moment: bool) -> Vec<Step> {
-        let mut steps = Vec::new();
+    fn advance_into(&mut self, now: u64, last_moment: bool, steps: &mut Vec<Step>) {
         if matches!(self.phase, Phase::Finished) {
-            return steps;
+            return;
         }
         // Also a program that appears while the disks save has to end first.
-        steps.extend(self.members.iter_mut().filter_map(|member| member.advance(now)));
+        steps.extend(
+            self.members
+                .iter_mut()
+                .filter_map(|member| member.advance(now)),
+        );
         steps.extend(self.show());
         if !self.members.is_empty() && !last_moment {
-            return steps;
+            return;
         }
         if matches!(self.phase, Phase::Programs) {
-            self.phase = Phase::Disks { since: now, anyway: false, drop_copies: false };
+            self.phase = Phase::Disks {
+                since: now,
+                anyway: false,
+                drop_copies: false,
+            };
             if self.disks == Disks::InUse {
                 self.disks = Disks::Saving;
                 steps.push(Step::Eject);
             }
         }
-        if let Phase::Disks { since, drop_copies, .. } = &mut self.phase {
+        if let Phase::Disks {
+            since, drop_copies, ..
+        } = &mut self.phase
+        {
             let clicked = core::mem::take(drop_copies);
             if matches!(self.disks, Disks::Held(_)) {
                 // The time of a slow disk starts after the copies.
@@ -719,65 +1104,237 @@ impl Run {
             self.phase = Phase::Finished;
             steps.push(Step::Finish(self.goal));
         }
-        steps
     }
 
-    fn quit_view(&self, now: u64) -> Option<View> {
-        let member = self.members.first()?;
+    fn quit_view_into(&self, now: u64, slot: &mut Option<View>) -> bool {
+        let Some(member) = self.members.first() else {
+            return false;
+        };
         let asks = member.program.way == Way::Request;
         let early = now.saturating_sub(self.began) < QUIET_NS;
         if early && (asks || !member.is_undecided()) {
-            return None;
+            return false;
         }
-        Some(View {
+        let target = slot.get_or_insert_with(|| View {
             goal: Goal::Quit,
-            title: member.program.name.clone(),
-            lines: alloc::vec![member.quit_status(now).into()],
-            cancel: member.is_undecided().then_some("Cancel"),
-            show: member.can_show().then(|| member.program.name.clone()),
-            anyway: member.takes_consent(now).then_some("Force Quit"),
-        })
+            title: String::new(),
+            lines: Vec::new(),
+            cancel: None,
+            show: None,
+            anyway: None,
+        });
+        target.goal = Goal::Quit;
+        target.title.clone_from(&member.program.name);
+        set_single_line(&mut target.lines, member.quit_status(now));
+        target.cancel = member.is_undecided().then_some("Cancel");
+        if member.can_show() {
+            match &mut target.show {
+                Some(s) => s.clone_from(&member.program.name),
+                None => target.show = Some(member.program.name.clone()),
+            }
+        } else {
+            target.show = None;
+        }
+        target.anyway = member.takes_consent(now).then_some("Force Quit");
+        true
     }
 
-    fn view(&self, now: u64) -> View {
+    fn write_view_into(&self, now: u64, view: &mut View) {
         let restart = matches!(self.goal, Goal::Restart { .. });
-        let force = if restart { "Restart Anyway" } else { "Shut Down Anyway" };
-        let mut view = View {
-            goal: self.goal,
-            title: if restart { "The computer restarts" } else { "The computer shuts down" }.into(),
-            lines: Vec::new(),
-            cancel: self.can_cancel().then_some("Cancel"),
-            show: self.next_to_show().map(|member| member.program.name.clone()),
-            anyway: None,
+        let force = if restart {
+            "Restart Anyway"
+        } else {
+            "Shut Down Anyway"
         };
+        view.goal = self.goal;
+        view.title.clear();
+        view.title.push_str(if restart {
+            "The computer restarts"
+        } else {
+            "The computer shuts down"
+        });
+        view.cancel = self.can_cancel().then_some("Cancel");
+        match self.next_to_show() {
+            Some(member) => match &mut view.show {
+                Some(s) => s.clone_from(&member.program.name),
+                None => view.show = Some(member.program.name.clone()),
+            },
+            None => view.show = None,
+        }
+        view.anyway = None;
         if !self.members.is_empty() {
-            view.lines = self
+            let count = self.members.len();
+            view.lines.truncate(count);
+            for (dst, member) in view.lines.iter_mut().zip(self.members.iter()) {
+                member.write_view_line(now, dst);
+            }
+            for member in &self.members[view.lines.len()..] {
+                let mut line = String::new();
+                member.write_view_line(now, &mut line);
+                view.lines.push(line);
+            }
+            view.anyway = self
                 .members
                 .iter()
-                .map(|member| format!("{} {}.", member.program.name, member.status(now)))
-                .collect();
-            view.anyway = self.members.iter().any(|member| member.takes_consent(now)).then_some(force);
-            return view;
+                .any(|member| member.takes_consent(now))
+                .then_some(force);
+            return;
         }
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => {
-                view.lines.push(why.clone());
+                set_single_line(&mut view.lines, why);
                 view.anyway = Some(force);
             }
             (Phase::Disks { .. }, Disks::Held(holds)) => {
-                view.lines.extend(holds.iter().map(Hold::line));
+                let count = holds.len();
+                view.lines.truncate(count);
+                for (dst, hold) in view.lines.iter_mut().zip(holds.iter()) {
+                    dst.clear();
+                    hold.write_line(dst);
+                }
+                for hold in &holds[view.lines.len()..] {
+                    let mut line = String::new();
+                    hold.write_line(&mut line);
+                    view.lines.push(line);
+                }
                 view.anyway = Some(force);
             }
             (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {
-                if now.saturating_sub(*since) >= SLOW_DISK_NS {
-                    view.lines.push("A disk is slow and still saves. Without it the last changes are lost.".into());
-                    view.anyway = Some(force);
+                let msg = if now.saturating_sub(*since) >= SLOW_DISK_NS {
+                    "A disk is slow and still saves. Without it the last changes are lost."
                 } else {
-                    view.lines.push("The disks save.".into());
+                    "The disks save."
+                };
+                set_single_line(&mut view.lines, msg);
+                if now.saturating_sub(*since) >= SLOW_DISK_NS {
+                    view.anyway = Some(force);
                 }
+            }
+            _ => view.lines.clear(),
+        }
+    }
+
+    fn write_view_json_lines_into(&self, now: u64, out: &mut String) {
+        if self.goal == Goal::Quit {
+            let Some(member) = self.members.first() else {
+                return;
+            };
+            let asks = member.program.way == Way::Request;
+            let early = now.saturating_sub(self.began) < QUIET_NS;
+            if early && (asks || !member.is_undecided()) {
+                return;
+            }
+            write_json_str_into(out, member.quit_status(now));
+            return;
+        }
+        if !self.members.is_empty() {
+            for (idx, member) in self.members.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                write_json_escaped_chars(out, &member.program.name);
+                out.push(' ');
+                out.push_str(member.status(now));
+                out.push_str(".\"");
+            }
+            return;
+        }
+        match (&self.phase, &self.disks) {
+            (Phase::Disks { .. }, Disks::Failed(why)) => {
+                write_json_str_into(out, why);
+            }
+            (Phase::Disks { .. }, Disks::Held(holds)) => {
+                for (idx, hold) in holds.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    write_hold_json_line_into(hold, out);
+                    out.push('"');
+                }
+            }
+            (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {
+                let msg = if now.saturating_sub(*since) >= SLOW_DISK_NS {
+                    "A disk is slow and still saves. Without it the last changes are lost."
+                } else {
+                    "The disks save."
+                };
+                write_json_str_into(out, msg);
             }
             _ => {}
         }
-        view
+    }
+}
+
+fn push_joined_names(out: &mut String, names: &[String]) {
+    match names {
+        [] => out.push_str("A program"),
+        [one] => out.push_str(one),
+        [one, other] => {
+            out.push_str(one);
+            out.push_str(" and ");
+            out.push_str(other);
+        }
+        [one, rest @ ..] => {
+            let _ = write!(out, "{one} and {} more programs", rest.len());
+        }
+    }
+}
+
+fn set_single_line(lines: &mut Vec<String>, text: &str) {
+    if let Some(first) = lines.first_mut() {
+        first.clear();
+        first.push_str(text);
+        lines.truncate(1);
+    } else {
+        lines.push(String::from(text));
+    }
+}
+
+fn write_hold_json_line_into(hold: &Hold, out: &mut String) {
+    match hold {
+        Hold::Copy(name) => {
+            write_json_escaped_chars(out, name);
+            out.push_str(" is being saved and comes back at the next start.");
+        }
+        Hold::List => {
+            out.push_str(
+                "CranOS saves the list of the closed programs. Without this a program that has quit can come back.",
+            );
+        }
+        Hold::OldMemory => {
+            out.push_str(
+                "CranOS deletes old memory of closed programs from the disk. Without this a part of it stays there.",
+            );
+        }
+        Hold::File => {
+            out.push_str("CranOS makes room on the disk for the memory of closed programs.");
+        }
+        Hold::Prepared => {
+            out.push_str("CranOS ends a program that it started in the background.");
+        }
+    }
+}
+
+fn write_json_str_into(out: &mut String, s: &str) {
+    out.push('"');
+    write_json_escaped_chars(out, s);
+    out.push('"');
+}
+
+fn write_json_escaped_chars(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
     }
 }

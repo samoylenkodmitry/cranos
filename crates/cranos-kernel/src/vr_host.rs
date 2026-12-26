@@ -29,6 +29,10 @@ use cranos_runtime::host_nvenc::HostNvencEvent;
 use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
 use cranos_runtime::video_meter::VideoMeter;
 use cranos_runtime::vr_bus::Codec as BusCodec;
+use cranos_runtime::vr_host_hotpath::{
+    ByteBufPool, MenuStatusFields, UdpPacketArena, downsample_32bpp_into, write_ipv6_link_local,
+    write_menu_status_json,
+};
 use cranos_runtime::vr_presentation::{
     FrameTimingStats, GameHorizon, GamePredictor, MotionPose, StreamPreferences,
 };
@@ -61,7 +65,9 @@ use cranvr_proto::wire::{Codec, Motion, Pose, Rect};
 
 use crate::desktop_bridge::{self, DesktopStateView};
 use crate::gpu_bridge::{self, HostVrServiceLease};
-use crate::net::{self, CRANVR_MEDIA_PORT, CRANVR_PORT, IfaceId, LinkKind, UdpSubId, VrNetEvent};
+use crate::net::{
+    self, CRANVR_MEDIA_PORT, CRANVR_PORT, IfaceId, LinkKind, UdpDatagram, UdpSubId, VrNetEvent,
+};
 use crate::vr_bench::{self, BENCH_CHANNEL, BenchOutcome, RecommendBench};
 use crate::vr_captures::{
     self, ActiveMp4Recording, BareMetalClientCaptureReceiver, ClientCaptureNotice, ParameterSets,
@@ -113,6 +119,134 @@ enum Ipv4Outbound {
         dst_port: u16,
         payloads: Vec<Vec<u8>>,
     },
+}
+
+struct Ipv4Outbox {
+    items: Vec<Ipv4Outbound>,
+    pkt_pool: ByteBufPool,
+    batch_pool: Vec<Vec<Vec<u8>>>,
+}
+
+impl Ipv4Outbox {
+    const fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            pkt_pool: ByteBufPool::new(128, 16_384),
+            batch_pool: Vec::new(),
+        }
+    }
+
+    fn push_tcp_slice(&mut self, conn_id: u32, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let buf = self.pkt_pool.take_copy(data);
+        self.items.push(Ipv4Outbound::TcpSend { conn_id, data: buf });
+    }
+
+    fn push_tcp_owned(&mut self, conn_id: u32, data: Vec<u8>) {
+        if data.is_empty() {
+            self.pkt_pool.recycle(data);
+            return;
+        }
+        self.items.push(Ipv4Outbound::TcpSend { conn_id, data });
+    }
+
+    fn push_tcp_close(&mut self, conn_id: u32) {
+        self.items.push(Ipv4Outbound::TcpClose { conn_id });
+    }
+
+    fn push_udp_owned(
+        &mut self,
+        iface: IfaceId,
+        dst_ip: [u8; 4],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payload: Vec<u8>,
+    ) {
+        self.items.push(Ipv4Outbound::UdpSend {
+            iface,
+            dst_ip,
+            dst_mac,
+            src_port,
+            dst_port,
+            payload,
+        });
+    }
+
+    fn push_udp_arena(
+        &mut self,
+        iface: IfaceId,
+        dst_ip: [u8; 4],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        arena: &UdpPacketArena,
+    ) {
+        if arena.is_empty() {
+            return;
+        }
+        let mut payloads = self.batch_pool.pop().unwrap_or_default();
+        payloads.clear();
+        if payloads.capacity() < arena.len() {
+            payloads.reserve(arena.len() - payloads.len());
+        }
+        for pkt in arena.iter() {
+            payloads.push(self.pkt_pool.take_copy(pkt));
+        }
+        self.items.push(Ipv4Outbound::UdpSendBatch {
+            iface,
+            dst_ip,
+            dst_mac,
+            src_port,
+            dst_port,
+            payloads,
+        });
+    }
+}
+
+struct PollIoScratch {
+    ipv4_disc_udp: Vec<UdpDatagram>,
+    ipv4_media_udp: Vec<UdpDatagram>,
+    ipv4_events: Vec<VrNetEvent>,
+    outbox: Ipv4Outbox,
+}
+
+impl PollIoScratch {
+    const fn new() -> Self {
+        Self {
+            ipv4_disc_udp: Vec::new(),
+            ipv4_media_udp: Vec::new(),
+            ipv4_events: Vec::new(),
+            outbox: Ipv4Outbox::new(),
+        }
+    }
+
+    fn clear_bounded(&mut self) {
+        self.ipv4_disc_udp.clear();
+        if self.ipv4_disc_udp.capacity() > 64 {
+            self.ipv4_disc_udp.shrink_to(64);
+        }
+        self.ipv4_media_udp.clear();
+        if self.ipv4_media_udp.capacity() > 256 {
+            self.ipv4_media_udp.shrink_to(256);
+        }
+        self.ipv4_events.clear();
+        if self.ipv4_events.capacity() > 64 {
+            self.ipv4_events.shrink_to(64);
+        }
+        self.outbox.items.clear();
+        if self.outbox.items.capacity() > 64 {
+            self.outbox.items.shrink_to(64);
+        }
+    }
+}
+
+impl Default for PollIoScratch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,10 +565,16 @@ struct VrHostState {
     // reopen immediately whenever `fb::content_seq()` advances or a keyframe is requested.
     desktop_idle_slept_seq: u64,
 
-    // Persistent reusable pixel & NAL scratch buffers (zero steady-state frame allocations).
+    // Persistent reusable pixel, NAL, transport, and outbound scratch buffers (zero steady-state
+    // frame/packet heap allocations).
     capture_scratch: Vec<u8>,
     scale_scratch: Vec<u8>,
     nal_scratch: Vec<u8>,
+    cached_params_scratch: Vec<u8>,
+    tcp_scratch: Vec<u8>,
+    udp_arena: UdpPacketArena,
+    usb_events_scratch: Vec<UsbIpv6Event>,
+    outbound_scratch: vr_runtime::VrOutboundBatch,
 
     // Diagnostic counters, unified `cranvr-host-core` settings, and RTX NVENC benchmark state.
     stream_prefs: StreamPreferences,
@@ -480,6 +620,11 @@ impl VrHostState {
             capture_scratch: Vec::new(),
             scale_scratch: Vec::new(),
             nal_scratch: Vec::new(),
+            cached_params_scratch: Vec::new(),
+            tcp_scratch: Vec::new(),
+            udp_arena: UdpPacketArena::new(),
+            usb_events_scratch: Vec::new(),
+            outbound_scratch: vr_runtime::VrOutboundBatch::default(),
             stream_prefs: StreamPreferences::new(),
             active_game_prefs: None,
             last_game_running: false,
@@ -621,14 +766,15 @@ impl VrHostState {
         transport: PeerTransport,
         data: Vec<u8>,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         if data.is_empty() {
+            outbox.pkt_pool.recycle(data);
             return;
         }
         match transport {
             PeerTransport::Ipv4 { conn_id, .. } => {
-                outbox.push(Ipv4Outbound::TcpSend { conn_id, data });
+                outbox.push_tcp_owned(conn_id, data);
             }
             PeerTransport::UsbIpv6 { conn_id, .. } => {
                 if let Some(stack) = self.usb_stack.as_mut()
@@ -642,19 +788,45 @@ impl VrHostState {
                         s.tcp_failed = true;
                     }
                 }
+                outbox.pkt_pool.recycle(data);
             }
         }
     }
 
-    fn close_peer(
+    fn emit_tcp_slice_to_peer(
         &mut self,
         transport: PeerTransport,
+        data: &[u8],
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
+        if data.is_empty() {
+            return;
+        }
         match transport {
             PeerTransport::Ipv4 { conn_id, .. } => {
-                outbox.push(Ipv4Outbound::TcpClose { conn_id });
+                outbox.push_tcp_slice(conn_id, data);
+            }
+            PeerTransport::UsbIpv6 { conn_id, .. } => {
+                if let Some(stack) = self.usb_stack.as_mut()
+                    && !stack.tcp_send(conn_id, data, now_ns)
+                {
+                    stack.tcp_close(conn_id, now_ns);
+                    self.usb_tcp_rejected = self.usb_tcp_rejected.saturating_add(1);
+                    if let Some(s) = self.session.as_mut()
+                        && s.transport.matches_usb_conn(conn_id)
+                    {
+                        s.tcp_failed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn close_peer(&mut self, transport: PeerTransport, now_ns: u64, outbox: &mut Ipv4Outbox) {
+        match transport {
+            PeerTransport::Ipv4 { conn_id, .. } => {
+                outbox.push_tcp_close(conn_id);
             }
             PeerTransport::UsbIpv6 { conn_id, .. } => {
                 if let Some(stack) = self.usb_stack.as_mut() {
@@ -680,48 +852,13 @@ impl VrHostState {
         self.usb_udp_rejected = self.usb_udp_rejected.saturating_add(rejected as u64);
     }
 
-    fn emit_udp_to_peer(
+    fn emit_udp_arena_to_peer(
         &mut self,
         transport: PeerTransport,
-        payload: &[u8],
-        outbox: &mut Vec<Ipv4Outbound>,
+        arena: &UdpPacketArena,
+        outbox: &mut Ipv4Outbox,
     ) {
-        match transport {
-            PeerTransport::Ipv4 {
-                iface,
-                peer_ip,
-                peer_mac,
-                udp_port: Some(port),
-                ..
-            } => {
-                outbox.push(Ipv4Outbound::UdpSend {
-                    iface,
-                    dst_ip: peer_ip,
-                    dst_mac: Some(peer_mac),
-                    src_port: CRANVR_MEDIA_PORT,
-                    dst_port: port,
-                    payload: payload.to_vec(),
-                });
-            }
-            PeerTransport::UsbIpv6 {
-                peer_ip,
-                peer_mac,
-                udp_port: Some(port),
-                ..
-            } => {
-                self.send_usb_udp(peer_ip, peer_mac, CRANVR_MEDIA_PORT, port, &[payload]);
-            }
-            _ => {}
-        }
-    }
-
-    fn emit_udp_batch_to_peer(
-        &mut self,
-        transport: PeerTransport,
-        payloads: Vec<Vec<u8>>,
-        outbox: &mut Vec<Ipv4Outbound>,
-    ) {
-        if payloads.is_empty() {
+        if arena.is_empty() {
             return;
         }
         match transport {
@@ -732,14 +869,14 @@ impl VrHostState {
                 udp_port: Some(port),
                 ..
             } => {
-                outbox.push(Ipv4Outbound::UdpSendBatch {
+                outbox.push_udp_arena(
                     iface,
-                    dst_ip: peer_ip,
-                    dst_mac: Some(peer_mac),
-                    src_port: CRANVR_MEDIA_PORT,
-                    dst_port: port,
-                    payloads,
-                });
+                    peer_ip,
+                    Some(peer_mac),
+                    CRANVR_MEDIA_PORT,
+                    port,
+                    arena,
+                );
             }
             PeerTransport::UsbIpv6 {
                 peer_ip,
@@ -747,13 +884,15 @@ impl VrHostState {
                 udp_port: Some(port),
                 ..
             } => {
-                self.send_usb_udp(peer_ip, peer_mac, CRANVR_MEDIA_PORT, port, &payloads);
+                arena.for_each_slice_chunk::<128>(|chunk| {
+                    self.send_usb_udp(peer_ip, peer_mac, CRANVR_MEDIA_PORT, port, chunk);
+                });
             }
             _ => {}
         }
     }
 
-    fn teardown_session(&mut self, reason: &str, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn teardown_session(&mut self, reason: &str, now_ns: u64, outbox: &mut Ipv4Outbox) {
         if let Some(mut sess) = self.session.take() {
             kprintln!(
                 "[vr] session closed ({}, reason={}, frames={})",
@@ -855,7 +994,7 @@ impl VrHostState {
         src_mac: [u8; 6],
         src_port: u16,
         payload: &[u8],
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let Some(reply) = Answer::reply_to(
             payload,
@@ -869,14 +1008,14 @@ impl VrHostState {
         if let Some(sess) = self.session.as_mut() {
             sess.discovery_replies_session = sess.discovery_replies_session.wrapping_add(1);
         }
-        outbox.push(Ipv4Outbound::UdpSend {
+        outbox.push_udp_owned(
             iface,
-            dst_ip: src_ip,
-            dst_mac: Some(src_mac),
-            src_port: CRANVR_PORT,
-            dst_port: src_port,
-            payload: reply,
-        });
+            src_ip,
+            Some(src_mac),
+            CRANVR_PORT,
+            src_port,
+            reply,
+        );
     }
 
     fn handle_discovery_udp_usb(
@@ -902,7 +1041,7 @@ impl VrHostState {
         &mut self,
         transport: PeerTransport,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         if self.session.is_some() {
             kprintln!(
@@ -925,7 +1064,7 @@ impl VrHostState {
         transport_match: impl Fn(PeerTransport) -> bool,
         bytes: &[u8],
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let matches = self
             .session
@@ -934,14 +1073,20 @@ impl VrHostState {
         if !matches {
             return;
         }
-        let mut out_tcp = Vec::new();
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
         let (transport, events_res) = {
             let sess = self.session.as_mut().expect("checked");
             let tr = sess.transport;
             let res = sess.core.feed_tcp(bytes, &mut out_tcp);
             (tr, res)
         };
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
+        }
+        self.tcp_scratch = out_tcp;
         match events_res {
             Ok(events) => {
                 for ev in events {
@@ -965,38 +1110,53 @@ impl VrHostState {
         src_port: u16,
         mut payload: Vec<u8>,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
-        let Some(sess) = self.session.as_mut() else {
-            return;
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
+        let ev = {
+            let Some(sess) = self.session.as_mut() else {
+                self.tcp_scratch = out_tcp;
+                return;
+            };
+            let PeerTransport::Ipv4 {
+                iface: sess_iface,
+                peer_ip,
+                ..
+            } = sess.transport
+            else {
+                self.tcp_scratch = out_tcp;
+                return;
+            };
+            if sess_iface != iface || peer_ip != src_ip {
+                self.tcp_scratch = out_tcp;
+                return;
+            }
+            let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
+                Ok(ev) => ev,
+                Err(_) => {
+                    self.tcp_scratch = out_tcp;
+                    return;
+                }
+            };
+            if let PeerTransport::Ipv4 {
+                peer_mac: pm,
+                udp_port,
+                ..
+            } = &mut sess.transport
+            {
+                *pm = src_mac;
+                *udp_port = Some(src_port);
+            }
+            (sess.transport, ev)
         };
-        let PeerTransport::Ipv4 {
-            iface: sess_iface,
-            peer_ip,
-            ..
-        } = sess.transport
-        else {
-            return;
-        };
-        if sess_iface != iface || peer_ip != src_ip {
-            return;
+        let (transport, ev) = ev;
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
         }
-        let mut out_tcp = Vec::new();
-        let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
-            Ok(ev) => ev,
-            Err(_) => return,
-        };
-        if let PeerTransport::Ipv4 {
-            peer_mac: pm,
-            udp_port,
-            ..
-        } = &mut sess.transport
-        {
-            *pm = src_mac;
-            *udp_port = Some(src_port);
-        }
-        let transport = sess.transport;
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.tcp_scratch = out_tcp;
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1009,33 +1169,48 @@ impl VrHostState {
         src_port: u16,
         mut payload: Vec<u8>,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
-        let Some(sess) = self.session.as_mut() else {
-            return;
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
+        let ev = {
+            let Some(sess) = self.session.as_mut() else {
+                self.tcp_scratch = out_tcp;
+                return;
+            };
+            let PeerTransport::UsbIpv6 { peer_ip, .. } = sess.transport else {
+                self.tcp_scratch = out_tcp;
+                return;
+            };
+            if peer_ip != src_ip {
+                self.tcp_scratch = out_tcp;
+                return;
+            }
+            let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
+                Ok(ev) => ev,
+                Err(_) => {
+                    self.tcp_scratch = out_tcp;
+                    return;
+                }
+            };
+            if let PeerTransport::UsbIpv6 {
+                peer_mac: pm,
+                udp_port,
+                ..
+            } = &mut sess.transport
+            {
+                *pm = src_mac;
+                *udp_port = Some(src_port);
+            }
+            (sess.transport, ev)
         };
-        let PeerTransport::UsbIpv6 { peer_ip, .. } = sess.transport else {
-            return;
-        };
-        if peer_ip != src_ip {
-            return;
+        let (transport, ev) = ev;
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
         }
-        let mut out_tcp = Vec::new();
-        let ev = match sess.core.feed_udp(&mut payload, &mut out_tcp) {
-            Ok(ev) => ev,
-            Err(_) => return,
-        };
-        if let PeerTransport::UsbIpv6 {
-            peer_mac: pm,
-            udp_port,
-            ..
-        } = &mut sess.transport
-        {
-            *pm = src_mac;
-            *udp_port = Some(src_port);
-        }
-        let transport = sess.transport;
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.tcp_scratch = out_tcp;
         if let Some(event) = ev {
             self.handle_session_event(event, now_ns, outbox);
         }
@@ -1045,7 +1220,7 @@ impl VrHostState {
         &mut self,
         caps: ClientCaps,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let active_prefs = self.effective_stream_prefs();
         let Some(sess) = self.session.as_mut() else {
@@ -1108,7 +1283,7 @@ impl VrHostState {
         }
     }
 
-    fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn on_media_ready(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let active_prefs = self.effective_stream_prefs();
         let Some(sess) = self.session.as_mut() else {
             return;
@@ -1218,7 +1393,7 @@ impl VrHostState {
         &mut self,
         event: HostSessionEvent,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         match event {
             HostSessionEvent::Authenticated { client_key, caps } => {
@@ -1276,7 +1451,7 @@ impl VrHostState {
         &mut self,
         msg: ClientMsg,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         match msg {
             ClientMsg::Bye => {
@@ -1395,7 +1570,7 @@ impl VrHostState {
         &mut self,
         dg: ClientDatagram,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         match dg {
             ClientDatagram::Ping(ping) => {
@@ -1609,27 +1784,38 @@ impl VrHostState {
         &mut self,
         dg: &HostDatagram,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
-        let mut out_tcp = Vec::new();
-        let mut udp_pkt: Option<Vec<u8>> = None;
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
+        let mut udp_arena = core::mem::take(&mut self.udp_arena);
+        udp_arena.clear();
         let transport = {
             let Some(sess) = self.session.as_mut() else {
+                self.tcp_scratch = out_tcp;
+                self.udp_arena = udp_arena;
                 return;
             };
             if sess
                 .core
-                .send_datagram(dg, &mut out_tcp, |raw| udp_pkt = Some(raw.to_vec()))
+                .send_datagram(dg, &mut out_tcp, |raw| udp_arena.push(raw))
                 .is_err()
             {
+                self.tcp_scratch = out_tcp;
+                self.udp_arena = udp_arena;
                 return;
             }
             sess.transport
         };
-        if let Some(pkt) = udp_pkt {
-            self.emit_udp_to_peer(transport, &pkt, outbox);
+        self.emit_udp_arena_to_peer(transport, &udp_arena, outbox);
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        udp_arena.clear_bounded(256 * 1024, 512);
+        self.udp_arena = udp_arena;
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
         }
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
+        self.tcp_scratch = out_tcp;
     }
 
     fn handle_display_wish(
@@ -1637,7 +1823,7 @@ impl VrHostState {
         stream: u8,
         wish: DesktopWish,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         if stream == DESKTOP_STREAM {
             if let Some(sess) = self.session.as_mut() {
@@ -1700,7 +1886,7 @@ impl VrHostState {
         &mut self,
         req: WindowRequest,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
             return;
@@ -1775,7 +1961,7 @@ impl VrHostState {
         layout_gen: u64,
         is_host_window: bool,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) -> Result<String, String> {
         let Some(sess) = self.session.as_mut() else {
             return Err(String::from("Connect a Quest headset to lift windows into VR."));
@@ -1828,7 +2014,7 @@ impl VrHostState {
         &mut self,
         window_id: u32,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) -> Result<String, String> {
         let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
             return Err(String::from("Connect a Quest headset to lift windows into VR."));
@@ -1856,7 +2042,7 @@ impl VrHostState {
         self.lift_window_clipped(win, clipped, state.layout_gen, is_host_window, now_ns, outbox)
     }
 
-    fn drop_window_by_id(&mut self, window_id: u32, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn drop_window_by_id(&mut self, window_id: u32, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let mut dropped_slot = None;
         let mut out_tcp = Vec::new();
         let mut transport = None;
@@ -1890,7 +2076,7 @@ impl VrHostState {
         &mut self,
         req: cranvr_proto::message::CutoutRequest,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let Some(grant) = self.session.as_ref().and_then(|s| s.desktop_grant_id) else {
             return;
@@ -1966,7 +2152,7 @@ impl VrHostState {
         }
     }
 
-    fn handle_console_request(&mut self, raw: &str, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn handle_console_request(&mut self, raw: &str, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
             return;
         };
@@ -1980,7 +2166,7 @@ impl VrHostState {
         &mut self,
         req: Request,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) -> Option<String> {
         let mut out_tcp = Vec::new();
         let mut notice: Option<String> = None;
@@ -2423,7 +2609,7 @@ impl VrHostState {
         notice: Option<String>,
         mut out_tcp: Vec<u8>,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         if notice.is_some() {
             self.local_notice = notice.clone();
@@ -2499,7 +2685,7 @@ impl VrHostState {
         )
     }
 
-    fn poll_recommend_bench(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn poll_recommend_bench(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         if !self.channels[BENCH_CHANNEL].is_idle() {
             return;
         }
@@ -2514,7 +2700,7 @@ impl VrHostState {
         &mut self,
         outcome: BenchOutcome,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         match outcome {
             BenchOutcome::Running => {}
@@ -2835,7 +3021,7 @@ impl VrHostState {
         &mut self,
         ev: cranvr_proto::message::ClientCaptureEvent,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let Some(sess) = self.session.as_mut() else {
             return;
@@ -2913,7 +3099,7 @@ impl VrHostState {
     }
 
     /// Tells the headset that a capture is on the disk, or why not.
-    fn send_capture_notes(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn send_capture_notes(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         while let Some((kind, note)) = vr_captures::take_headset_note() {
             self.local_notice = Some(note.clone());
             let Some(sess) = self.session.as_mut() else { continue };
@@ -3044,7 +3230,7 @@ impl VrHostState {
         }
     }
 
-    fn poll_nvenc_events(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn poll_nvenc_events(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         while let Some(ev) = gpu_bridge::pop_host_nvenc_event() {
             if self.recommend_bench.is_some() {
                 let is_bench_ev = match &ev {
@@ -3203,6 +3389,12 @@ impl VrHostState {
                         self.drive_channel_close(channel);
                         continue;
                     }
+                    let needs_cached_params = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.active_recording.is_some());
+                    let mut cached_params = core::mem::take(&mut self.cached_params_scratch);
+                    cached_params.clear();
                     let mut encoded_ready = None;
                     if let ChannelPhase::Ready {
                         cfg,
@@ -3230,13 +3422,14 @@ impl VrHostState {
                                 } else {
                                     None
                                 };
-                                let cached_params = params.as_bytes().to_vec();
+                                if needs_cached_params {
+                                    cached_params.extend_from_slice(params.as_bytes());
+                                }
                                 encoded_ready = Some((
                                     *cfg,
                                     frame_index as u32,
                                     info.keyframe,
                                     send_cfg,
-                                    cached_params,
                                     frame.bitstream,
                                 ));
                             }
@@ -3246,9 +3439,7 @@ impl VrHostState {
                             }
                         }
                     }
-                    if let Some((cfg, frame_idx, keyframe, send_cfg, cached_params, bitstream)) =
-                        encoded_ready
-                    {
+                    if let Some((cfg, frame_idx, keyframe, send_cfg, bitstream)) = encoded_ready {
                         self.deliver_encoded_channel_frame(
                             cfg,
                             frame_idx,
@@ -3260,6 +3451,8 @@ impl VrHostState {
                             outbox,
                         );
                     }
+                    cached_params.clear();
+                    self.cached_params_scratch = cached_params;
                 }
                 HostNvencEvent::SlotFreed {
                     channel, slot_id, ..
@@ -3289,7 +3482,7 @@ impl VrHostState {
         &mut self,
         cfg: ChannelConfig,
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
         let Some(sess) = self.session.as_mut() else {
             return;
@@ -3327,14 +3520,18 @@ impl VrHostState {
         cached_params: &[u8],
         bitstream: &[u8],
         now_ns: u64,
-        outbox: &mut Vec<Ipv4Outbound>,
+        outbox: &mut Ipv4Outbox,
     ) {
-        let mut out_tcp = Vec::new();
-        let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
+        let mut udp_arena = core::mem::take(&mut self.udp_arena);
+        udp_arena.clear();
         let mut auto_finish_crop = false;
         let mut send_failed = false;
         let transport = {
             let Some(sess) = self.session.as_mut() else {
+                self.tcp_scratch = out_tcp;
+                self.udp_arena = udp_arena;
                 return;
             };
             if cfg.is_crop_recorder() {
@@ -3379,7 +3576,7 @@ impl VrHostState {
                     bitstream,
                     &sess.parity,
                     &mut out_tcp,
-                    |raw| udp_pkts.push(raw.to_vec()),
+                    |raw| udp_arena.push(raw),
                 );
                 if result.is_err() {
                     send_failed = true;
@@ -3412,8 +3609,15 @@ impl VrHostState {
         if auto_finish_crop {
             self.toggle_recording(now_ns, &mut out_tcp);
         }
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
-        self.emit_udp_batch_to_peer(transport, udp_pkts, outbox);
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        self.emit_udp_arena_to_peer(transport, &udp_arena, outbox);
+        udp_arena.clear_bounded(256 * 1024, 512);
+        self.udp_arena = udp_arena;
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
+        }
+        self.tcp_scratch = out_tcp;
     }
 
     fn desired_channel_config(&self, ch: usize) -> Option<ChannelConfig> {
@@ -3704,7 +3908,7 @@ impl VrHostState {
         }
     }
 
-    fn poll_cursor_and_session_updates(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn poll_cursor_and_session_updates(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         // 1. Pairing approval timeout
         let timed_out = self.session.as_ref().is_some_and(|s| {
             s.pending_approval
@@ -3760,19 +3964,23 @@ impl VrHostState {
 
         // 3. Universal VR bus outbound eye frames, audio, haptics, and game state
         let auto_bitrate = self.effective_stream_prefs().bitrate_mbps.is_none();
-        let outbound = vr_runtime::take_outbound(now_ns);
-        let mut out_tcp = Vec::new();
-        let mut udp_pkts: Vec<Vec<u8>> = Vec::new();
-        let mut closed_slots: Vec<usize> = Vec::new();
+        let mut outbound = core::mem::take(&mut self.outbound_scratch);
+        vr_runtime::take_outbound_into(now_ns, &mut outbound);
+        let mut out_tcp = core::mem::take(&mut self.tcp_scratch);
+        out_tcp.clear();
+        let mut udp_arena = core::mem::take(&mut self.udp_arena);
+        udp_arena.clear();
+        let mut closed_slots = [0usize; MAX_LIFTED_SLOTS];
+        let mut closed_len = 0usize;
         let transport = {
             let sess = self.session.as_mut().expect("checked");
-            if let Some(updated) = outbound.eye_stream_update {
+            if let Some(updated) = outbound.eye_stream_update.take() {
                 sess.stream = Some(updated.clone());
                 let _ = sess
                     .core
                     .send_control(&HostMsg::StreamUpdate(updated), &mut out_tcp);
             }
-            if let Some(runs) = outbound.game_runs {
+            if let Some(runs) = outbound.game_runs.take() {
                 sess.eyes.restart(now_ns);
                 sess.timing.reset();
                 sess.game_horizon.clear();
@@ -3786,22 +3994,22 @@ impl VrHostState {
                     .core
                     .send_control(&HostMsg::GameRuns(runs), &mut out_tcp);
             }
-            if let Some(screen) = outbound.game_screen {
+            if let Some(screen) = outbound.game_screen.take() {
                 let _ = sess
                     .core
                     .send_control(&HostMsg::GameScreen(screen), &mut out_tcp);
             }
-            if let Some(wish) = outbound.tracking_wish {
+            if let Some(wish) = outbound.tracking_wish.take() {
                 let _ = sess
                     .core
                     .send_control(&HostMsg::TrackingWish(wish), &mut out_tcp);
             }
-            if let Some(mic) = outbound.mic_wanted {
+            if let Some(mic) = outbound.mic_wanted.take() {
                 let _ = sess
                     .core
                     .send_control(&HostMsg::Microphone(mic), &mut out_tcp);
             }
-            if let Some((codec, config)) = outbound.eye_config {
+            if let Some((codec, config)) = outbound.eye_config.take() {
                 sess.eye_config_bytes = config.clone();
                 let _ = sess.core.send_control(
                     &HostMsg::DecoderConfig {
@@ -3812,7 +4020,7 @@ impl VrHostState {
                     &mut out_tcp,
                 );
             }
-            for eye in outbound.eye_frames {
+            for eye in outbound.eye_frames.drain(..) {
                 // Never discard an already-encoded NVENC eye P-frame on sub-ms delivery jitter:
                 // dropping a P-frame breaks the GOP, triggers an IDR storm, and halves bitrate.
                 // Capture/encoder pacing runs on the producer; track send timing cleanly here.
@@ -3839,29 +4047,35 @@ impl VrHostState {
                     &eye.bitstream,
                     &sess.parity,
                     &mut out_tcp,
-                    |raw| udp_pkts.push(raw.to_vec()),
+                    |raw| udp_arena.push(raw),
                 );
                 if result.is_err() {
                     let _ = vr_runtime::request_eye_recovery_at(now_ns, Some(eye.meta.frame));
                 }
                 sess.eyes.record(result.ok().map(|stats| stats.bytes));
             }
-            for hap in outbound.haptics {
+            for hap in outbound.haptics.drain(..) {
                 let _ = sess
                     .core
                     .send_datagram(&HostDatagram::Haptics(hap), &mut out_tcp, |raw| {
-                        udp_pkts.push(raw.to_vec())
+                        udp_arena.push(raw);
                     });
             }
-            for aud in outbound.audio {
+            for aud in &mut outbound.audio {
                 if let Some(rec) = sess.active_recording.as_mut() {
                     rec.push_audio(&aud.pcm);
                 }
-                let _ = sess
-                    .core
-                    .send_datagram(&HostDatagram::Audio(aud), &mut out_tcp, |raw| {
-                        udp_pkts.push(raw.to_vec())
-                    });
+                let dg = HostDatagram::Audio(cranvr_proto::message::Audio {
+                    sequence: aud.sequence,
+                    host_time: aud.host_time,
+                    pcm: core::mem::take(&mut aud.pcm),
+                });
+                let _ = sess.core.send_datagram(&dg, &mut out_tcp, |raw| {
+                    udp_arena.push(raw);
+                });
+                if let HostDatagram::Audio(returned) = dg {
+                    aud.pcm = returned.pcm;
+                }
             }
 
             // 4. Lifted window live bounds/close tracking
@@ -3899,7 +4113,10 @@ impl VrHostState {
                         kept.push(entry);
                     } else {
                         changed = true;
-                        closed_slots.push(entry.slot);
+                        if closed_len < closed_slots.len() {
+                            closed_slots[closed_len] = entry.slot;
+                            closed_len += 1;
+                        }
                         let _ = sess.core.send_control(
                             &HostMsg::DisplayStream {
                                 stream: window_stream(entry.slot as u8),
@@ -3974,14 +4191,23 @@ impl VrHostState {
             sess.transport
         };
 
-        for slot in closed_slots {
+        for &slot in &closed_slots[..closed_len] {
             self.begin_channel_close(1 + slot);
         }
-        self.emit_tcp_to_peer(transport, out_tcp, now_ns, outbox);
-        self.emit_udp_batch_to_peer(transport, udp_pkts, outbox);
+        self.emit_tcp_slice_to_peer(transport, &out_tcp, now_ns, outbox);
+        self.emit_udp_arena_to_peer(transport, &udp_arena, outbox);
+        vr_runtime::recycle_audio_bufs(&mut outbound.audio);
+        self.outbound_scratch = outbound;
+        udp_arena.clear_bounded(256 * 1024, 512);
+        self.udp_arena = udp_arena;
+        out_tcp.clear();
+        if out_tcp.capacity() > 64 * 1024 {
+            out_tcp.shrink_to(64 * 1024);
+        }
+        self.tcp_scratch = out_tcp;
     }
 
-    fn poll_usb_transport(&mut self, now_ns: u64, outbox: &mut Vec<Ipv4Outbound>) {
+    fn poll_usb_transport(&mut self, now_ns: u64, outbox: &mut Ipv4Outbox) {
         let attached = net::usb::is_attached();
         if attached && self.usb_stack.is_none() {
             net::usb::set_host_active(true);
@@ -4006,7 +4232,8 @@ impl VrHostState {
             return;
         }
 
-        let mut events = Vec::new();
+        let mut events = core::mem::take(&mut self.usb_events_scratch);
+        events.clear();
         if let Some(stack) = self.usb_stack.as_mut() {
             for _ in 0..128 {
                 let Some(frame) = net::usb::host_recv() else {
@@ -4020,7 +4247,7 @@ impl VrHostState {
             }
         }
 
-        for ev in events {
+        for ev in events.drain(..) {
             match ev {
                 UsbIpv6Event::Udp {
                     src_ip,
@@ -4066,6 +4293,10 @@ impl VrHostState {
                 }
             }
         }
+        if events.capacity() > 128 {
+            events.shrink_to(128);
+        }
+        self.usb_events_scratch = events;
 
         self.flush_usb_tx();
     }
@@ -4090,8 +4321,15 @@ fn with_host<R>(f: impl FnOnce(&mut VrHostState) -> R) -> R {
     f(st)
 }
 
-fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
-    for item in outbox {
+static POLL_IO_SCRATCH: Mutex<PollIoScratch> = Mutex::new(PollIoScratch::new());
+
+fn flush_ipv4_outbox(outbox: &mut Ipv4Outbox) {
+    let Ipv4Outbox {
+        items,
+        pkt_pool,
+        batch_pool,
+    } = outbox;
+    for item in items.drain(..) {
         match item {
             Ipv4Outbound::TcpSend { conn_id, data } => {
                 if !net::vr_tcp_send(conn_id, &data) {
@@ -4105,6 +4343,7 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                         }
                     });
                 }
+                pkt_pool.recycle(data);
             }
             Ipv4Outbound::TcpClose { conn_id } => {
                 net::vr_tcp_close(conn_id);
@@ -4125,6 +4364,7 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                     dst_port,
                     core::slice::from_ref(&payload),
                 );
+                pkt_pool.recycle(payload);
             }
             Ipv4Outbound::UdpSendBatch {
                 iface,
@@ -4132,9 +4372,15 @@ fn flush_ipv4_outbox(outbox: Vec<Ipv4Outbound>) {
                 dst_mac,
                 src_port,
                 dst_port,
-                payloads,
+                mut payloads,
             } => {
                 net::vr_udp_send_batch(iface, dst_ip, dst_mac, src_port, dst_port, &payloads);
+                for pkt in payloads.drain(..) {
+                    pkt_pool.recycle(pkt);
+                }
+                if payloads.capacity() > 0 && payloads.capacity() <= 256 && batch_pool.len() < 8 {
+                    batch_pool.push(payloads);
+                }
             }
         }
     }
@@ -4158,40 +4404,43 @@ pub fn poll() {
             VR_MEDIA_SUB_ID.store(id.0, Ordering::Release);
         }
     }
-    let mut ipv4_disc_udp = Vec::new();
+    let mut scratch = {
+        let mut guard = POLL_IO_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut *guard)
+    };
+    scratch.clear_bounded();
+
     let disc_sub = VR_DISC_SUB_ID.load(Ordering::Acquire);
     if disc_sub != 0 {
-        net::drain_udp(UdpSubId(disc_sub), &mut ipv4_disc_udp);
+        net::drain_udp(UdpSubId(disc_sub), &mut scratch.ipv4_disc_udp);
     }
-    let mut ipv4_media_udp = Vec::new();
     let media_sub = VR_MEDIA_SUB_ID.load(Ordering::Acquire);
     if media_sub != 0 {
-        net::drain_udp(UdpSubId(media_sub), &mut ipv4_media_udp);
+        net::drain_udp(UdpSubId(media_sub), &mut scratch.ipv4_media_udp);
     }
-    let mut ipv4_events = Vec::new();
-    net::drain_vr_events(&mut ipv4_events);
+    net::drain_vr_events(&mut scratch.ipv4_events);
 
     let now_ns = cpu::now_nanos();
     gpu_bridge::pump_vr_bus(now_ns);
-    let mut outbox = Vec::new();
 
     with_host(|st| {
+        let outbox = &mut scratch.outbox;
         // The protocol has already sealed the refused TCP record. Later
         // records cannot repair that gap. Retire only the affected session.
         if st.session.as_ref().is_some_and(|s| s.tcp_failed) {
-            st.teardown_session("TCP transmit rejected", now_ns, &mut outbox);
+            st.teardown_session("TCP transmit rejected", now_ns, outbox);
         }
-        for dgram in ipv4_disc_udp {
+        for dgram in scratch.ipv4_disc_udp.drain(..) {
             st.handle_discovery_udp_ipv4(
                 dgram.iface,
                 dgram.src_ip,
                 dgram.src_mac,
                 dgram.src_port,
                 &dgram.payload,
-                &mut outbox,
+                outbox,
             );
         }
-        for dgram in ipv4_media_udp {
+        for dgram in scratch.ipv4_media_udp.drain(..) {
             st.feed_session_udp_ipv4(
                 dgram.iface,
                 dgram.src_ip,
@@ -4199,10 +4448,10 @@ pub fn poll() {
                 dgram.src_port,
                 dgram.payload,
                 now_ns,
-                &mut outbox,
+                outbox,
             );
         }
-        for ev in ipv4_events {
+        for ev in scratch.ipv4_events.drain(..) {
             match ev {
                 VrNetEvent::TcpAccepted {
                     iface,
@@ -4221,7 +4470,7 @@ pub fn poll() {
                             udp_port: None,
                         },
                         now_ns,
-                        &mut outbox,
+                        outbox,
                     );
                 }
                 VrNetEvent::TcpData { conn_id, data } => {
@@ -4229,7 +4478,7 @@ pub fn poll() {
                         |tr| tr.matches_ipv4_conn(conn_id),
                         &data,
                         now_ns,
-                        &mut outbox,
+                        outbox,
                     );
                 }
                 VrNetEvent::TcpClosed { conn_id } => {
@@ -4240,26 +4489,31 @@ pub fn poll() {
                         .map(|s| s.transport.label())
                     {
                         let reason = format!("{label} TCP closed");
-                        st.teardown_session(&reason, now_ns, &mut outbox);
+                        st.teardown_session(&reason, now_ns, outbox);
                     }
                 }
             }
         }
 
-        st.poll_usb_transport(now_ns, &mut outbox);
+        st.poll_usb_transport(now_ns, outbox);
         st.sync_game_exit_override();
         st.poll_gpu_lease(now_ns);
-        st.poll_nvenc_events(now_ns, &mut outbox);
-        st.poll_recommend_bench(now_ns, &mut outbox);
+        st.poll_nvenc_events(now_ns, outbox);
+        st.poll_recommend_bench(now_ns, outbox);
         st.pump_nvenc_channels(now_ns);
-        st.send_capture_notes(now_ns, &mut outbox);
-        st.poll_cursor_and_session_updates(now_ns, &mut outbox);
+        st.send_capture_notes(now_ns, outbox);
+        st.poll_cursor_and_session_updates(now_ns, outbox);
 
         // Flush any USB frames queued during session/NVENC work.
         st.flush_usb_tx();
     });
 
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut scratch.outbox);
+    scratch.clear_bounded();
+    {
+        let mut guard = POLL_IO_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = scratch;
+    }
     gpu_bridge::pump_vr_bus(cpu::now_nanos());
 }
 
@@ -4281,7 +4535,7 @@ pub fn is_busy() -> bool {
 /// match), persists the headset public key to ESP FAT32, and starts streaming immediately.
 pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, String> {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let res = with_host(|st| {
         let Some(sess) = st.session.as_mut() else {
             return Err(String::from("No headset awaiting approval."));
@@ -4307,14 +4561,14 @@ pub fn approve_pending_pairing(expected_code: Option<u32>) -> Result<String, Str
     });
     // NOTE: when invoked from HTTP inside `NET_STATE`, the outbox flush must happen outside
     // `NET_STATE`, so `approve_pending_pairing` is invoked from `PendingHttpAction` on BSP!
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
     res
 }
 
 /// Denies a pending Quest 3 pairing request and closes the connection.
 pub fn deny_pending_pairing() -> Result<String, String> {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let res = with_host(|st| {
         let Some(sess) = st.session.as_mut() else {
             return Err(String::from("No headset awaiting approval."));
@@ -4330,7 +4584,7 @@ pub fn deny_pending_pairing() -> Result<String, String> {
         st.flush_usb_tx();
         Ok(String::from("Denied pending headset pairing."))
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
     res
 }
 
@@ -4340,11 +4594,9 @@ pub fn status_json() -> String {
     with_host(|st| {
         let fp = to_hex(&st.fingerprint());
         let usb_ip = st.usb_stack.as_ref().map(|s| {
-            let ip = s.host_ip();
-            format!(
-                "{:02x}{:02x}::{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}:{:02x}{:02x}",
-                ip[0], ip[1], ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]
-            )
+            let mut out = String::with_capacity(28);
+            write_ipv6_link_local(&mut out, s.host_ip());
+            out
         });
         let rt = vr_runtime::summary();
         let active_channels = st.channels.iter().filter(|c| !c.is_idle()).count();
@@ -4472,7 +4724,7 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
         }
     }
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let res = with_host(|st| {
         let mut next = st.stream_prefs;
         if let Some(v) = obj.get("scale_pct") {
@@ -4575,7 +4827,7 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
             format!("{answer}\n")
         }))
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
     res
 }
 
@@ -4839,7 +5091,7 @@ pub fn respond_local_pairing(allow: bool) -> Option<String> {
 
 pub fn trigger_local_recording() {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     with_host(|st| {
         let mut out_tcp = Vec::new();
         st.toggle_recording(now_ns, &mut out_tcp);
@@ -4848,12 +5100,12 @@ pub fn trigger_local_recording() {
         }
         st.flush_usb_tx();
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
 }
 
 pub fn trigger_local_screenshot() {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     with_host(|st| {
         let mut out_tcp = Vec::new();
         st.take_screenshot(&mut out_tcp);
@@ -4862,12 +5114,12 @@ pub fn trigger_local_screenshot() {
         }
         st.flush_usb_tx();
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
 }
 
 pub fn open_local_headset_menu() {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     with_host(|st| {
         let mut out_tcp = Vec::new();
         let transport = st.session.as_mut().and_then(|s| {
@@ -4882,7 +5134,7 @@ pub fn open_local_headset_menu() {
         }
         st.flush_usb_tx();
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
 }
 
 pub fn apply_local_controls(change: cranvr_menu_ui::ControlsChange) {
@@ -4936,13 +5188,13 @@ pub fn apply_menu_request_json(payload: &str) -> Result<String, String> {
     let req = Request::from_json(&val)
         .ok_or_else(|| String::from("Invalid cranvr menu request JSON."))?;
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let (notice, recommend_json) = with_host(|st| {
         let notice = st.apply_unified_request(req, now_ns, &mut outbox);
         st.flush_usb_tx();
         (notice, vr_bench::recommend_state_json(&st.recommend))
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
     Ok(serde_json::json!({
         "ok": true,
         "notice": notice,
@@ -4954,19 +5206,19 @@ pub fn apply_menu_request_json(payload: &str) -> Result<String, String> {
 /// Applies a `cranvr_common::menu::Request` triggered from the standalone CranOS `CranVR` app.
 pub fn apply_local_menu_request(req: Request) -> Option<String> {
     let now_ns = cpu::now_nanos();
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let note = with_host(|st| {
         let res = st.apply_unified_request(req, now_ns, &mut outbox);
         st.flush_usb_tx();
         res
     });
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
     note
 }
 
 /// Applies persisted VR stream and floor preferences from `system_config` to any live session.
 pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
-    let mut outbox = Vec::new();
+    let mut outbox = Ipv4Outbox::new();
     let now_ns = cpu::now_nanos();
     {
         let mut guard = host_lock();
@@ -5014,7 +5266,7 @@ pub fn sync_from_system_config(vr: &cranos_runtime::system_config::VrConfig) {
         }
         st.flush_usb_tx();
     }
-    flush_ipv4_outbox(outbox);
+    flush_ipv4_outbox(&mut outbox);
 }
 
 // ============================================================================
@@ -5043,27 +5295,7 @@ fn downsample_32bpp(
     dst_h: u32,
     dst: &mut Vec<u8>,
 ) {
-    let need = (dst_w as usize) * (dst_h as usize) * 4;
-    if dst.len() < need {
-        dst.resize(need, 0);
-    }
-    let sw = src_w.max(1) as usize;
-    let sh = src_h.max(1) as usize;
-    let dw = dst_w.max(1) as usize;
-    let dh = dst_h.max(1) as usize;
-    for dy in 0..dh {
-        let sy = (dy * sh) / dh;
-        let srow = sy * src_stride;
-        let drow = dy * dw * 4;
-        for dx in 0..dw {
-            let sx = (dx * sw) / dw;
-            let si = srow + sx * 4;
-            let di = drow + dx * 4;
-            if si + 4 <= src.len() {
-                dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-            }
-        }
-    }
+    downsample_32bpp_into(src, src_w, src_h, src_stride, dst_w, dst_h, dst);
 }
 
 fn primary_display_rect(state: &DesktopStateView) -> DisplayRect {
@@ -5122,16 +5354,24 @@ fn build_menu_status_json(sess: &ActiveSession) -> String {
         .stream
         .as_ref()
         .map(|s| (s.bitrate_bps as f32) / 1_000_000.0);
-    serde_json::json!({
-        "refresh": refresh,
-        "fps": video.fps,
-        "game_fps": if rt.game_runs { sess.eyes.input_fps } else { 0.0 },
-        "latency_ms": if rt.game_runs { sess.timing.mean_pose_to_display_ms() } else { None },
-        "mbps": Some(video.mbps),
-        "mbps_set": mbps_set,
-        "game": rt.game_name,
-    })
-    .to_string()
+    let mut out = String::with_capacity(192);
+    write_menu_status_json(
+        &mut out,
+        &MenuStatusFields {
+            refresh,
+            fps: video.fps,
+            game_fps: if rt.game_runs { sess.eyes.input_fps } else { 0.0 },
+            latency_ms: if rt.game_runs {
+                sess.timing.mean_pose_to_display_ms()
+            } else {
+                None
+            },
+            mbps: video.mbps,
+            mbps_set,
+            game: rt.game_name.as_deref(),
+        },
+    );
+    out
 }
 
 fn detected_gpu_name() -> String {
@@ -5158,6 +5398,14 @@ fn session_menu_view(sess: Option<&ActiveSession>) -> SessionMenuView<'_> {
                 Codec::Eac => cranvr_common::codec::StreamCodec::Eac,
                 Codec::H264 | Codec::Av1 => cranvr_common::codec::StreamCodec::Auto,
             });
+            let mut lifted_window_ids = [0u32; 4];
+            let mut lifted_window_count = 0usize;
+            for l in &s.lifted {
+                if lifted_window_count < lifted_window_ids.len() {
+                    lifted_window_ids[lifted_window_count] = l.window_id;
+                    lifted_window_count += 1;
+                }
+            }
             SessionMenuView {
                 connected,
                 is_cable,
@@ -5165,7 +5413,8 @@ fn session_menu_view(sess: Option<&ActiveSession>) -> SessionMenuView<'_> {
                 headset_name: s.caps.as_ref().map(|c| c.name.as_str()),
                 link_kbps: (connected && is_cable).then_some(5_000_000),
                 desktop_enabled: Some(s.desktop_wish.enabled),
-                lifted_window_ids: s.lifted.iter().map(|l| l.window_id).collect(),
+                lifted_window_ids,
+                lifted_window_count,
                 recording_running: s.recording_state.running,
                 pending_approval: s
                     .pending_approval
@@ -5180,7 +5429,8 @@ fn session_menu_view(sess: Option<&ActiveSession>) -> SessionMenuView<'_> {
             headset_name: None,
             link_kbps: None,
             desktop_enabled: None,
-            lifted_window_ids: Vec::new(),
+            lifted_window_ids: [0u32; 4],
+            lifted_window_count: 0,
             recording_running: false,
             pending_approval: None,
         },

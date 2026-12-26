@@ -20,10 +20,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::{crc32_ieee, crc32_ieee_update};
 
 /// Fixed number of span samples retained in [`PerfProfilerRing`].
 pub const SPAN_RING_CAPACITY: usize = 512;
+const SPAN_RING_MASK: usize = SPAN_RING_CAPACITY - 1;
 /// Number of distinct tracked CranOS runtime/kernel subsystems.
 pub const SUBSYSTEM_COUNT: usize = 10;
 /// Default 60 Hz frame budget in microseconds (`16.667 ms`).
@@ -318,38 +319,27 @@ impl PerfProfilerRing {
             start_us,
             duration_us,
         };
-        self.head = (self.head + 1) % SPAN_RING_CAPACITY;
+        self.head = (self.head + 1) & SPAN_RING_MASK;
         seq
+    }
+
+    #[inline]
+    fn ordered_slice_pair(&self) -> (&[SpanSample], &[SpanSample]) {
+        if self.len < SPAN_RING_CAPACITY {
+            (&self.slots[..self.len], &[])
+        } else {
+            (&self.slots[self.head..], &self.slots[..self.head])
+        }
     }
 
     /// Computes exact per-subsystem `count`, `total_us`, `p50_us`, `p95_us`, `p99_us`, and
     /// `max_us` over retained spans without allocating on the heap.
     pub fn subsystem_stats(&self, subsystem: PerfSubsystem) -> SubsystemStats {
         let mut scratch = [0u64; SPAN_RING_CAPACITY];
-        self.subsystem_stats_with_scratch(subsystem, &mut scratch)
-    }
-
-    /// Computes exact per-subsystem statistics for every tracked subsystem using a single stack
-    /// scratch buffer and zero heap allocations.
-    pub fn all_subsystem_stats(&self) -> [SubsystemStats; SUBSYSTEM_COUNT] {
-        let mut scratch = [0u64; SPAN_RING_CAPACITY];
-        let mut out = [SubsystemStats::default(); SUBSYSTEM_COUNT];
-        for sub in PerfSubsystem::ALL {
-            out[sub.index()] = self.subsystem_stats_with_scratch(sub, &mut scratch);
-        }
-        out
-    }
-
-    fn subsystem_stats_with_scratch(
-        &self,
-        subsystem: PerfSubsystem,
-        scratch: &mut [u64; SPAN_RING_CAPACITY],
-    ) -> SubsystemStats {
         let mut count = 0usize;
         let mut total_us = 0u64;
-        for i in 0..self.len {
-            let slot_idx = self.ordered_slot_index(i);
-            let sample = self.slots[slot_idx];
+        let (s1, s2) = self.ordered_slice_pair();
+        for sample in s1.iter().chain(s2.iter()) {
             if sample.subsystem == subsystem {
                 scratch[count] = sample.duration_us;
                 total_us = total_us.saturating_add(sample.duration_us);
@@ -375,6 +365,61 @@ impl PerfProfilerRing {
         }
     }
 
+    /// Computes exact per-subsystem statistics for every tracked subsystem in a single partition
+    /// pass using one stack scratch buffer and zero heap allocations.
+    pub fn all_subsystem_stats(&self) -> [SubsystemStats; SUBSYSTEM_COUNT] {
+        let mut out = [SubsystemStats::default(); SUBSYSTEM_COUNT];
+        for (idx, sub) in PerfSubsystem::ALL.iter().enumerate() {
+            out[idx].subsystem = *sub;
+        }
+        if self.len == 0 {
+            return out;
+        }
+
+        let (s1, s2) = self.ordered_slice_pair();
+        let mut counts = [0usize; SUBSYSTEM_COUNT];
+        let mut totals = [0u64; SUBSYSTEM_COUNT];
+        for sample in s1.iter().chain(s2.iter()) {
+            let sub_idx = sample.subsystem.index();
+            counts[sub_idx] += 1;
+            totals[sub_idx] = totals[sub_idx].saturating_add(sample.duration_us);
+        }
+
+        let mut offsets = [0usize; SUBSYSTEM_COUNT];
+        let mut acc = 0usize;
+        for i in 0..SUBSYSTEM_COUNT {
+            offsets[i] = acc;
+            acc += counts[i];
+        }
+        let mut cursors = offsets;
+        let mut scratch = [0u64; SPAN_RING_CAPACITY];
+        for sample in s1.iter().chain(s2.iter()) {
+            let sub_idx = sample.subsystem.index();
+            let pos = cursors[sub_idx];
+            scratch[pos] = sample.duration_us;
+            cursors[sub_idx] = pos + 1;
+        }
+
+        for sub_idx in 0..SUBSYSTEM_COUNT {
+            let count = counts[sub_idx];
+            if count == 0 {
+                continue;
+            }
+            let values = &mut scratch[offsets[sub_idx]..cursors[sub_idx]];
+            values.sort_unstable();
+            out[sub_idx] = SubsystemStats {
+                subsystem: PerfSubsystem::ALL[sub_idx],
+                count,
+                total_us: totals[sub_idx],
+                p50_us: nearest_rank(values, 50),
+                p95_us: nearest_rank(values, 95),
+                p99_us: nearest_rank(values, 99),
+                max_us: values[count - 1],
+            };
+        }
+        out
+    }
+
     /// Attributes overlap blame for `window` into `out` with zero heap allocations.
     ///
     /// Every retained span overlapping `[window.start_us, window.end_us]` is clamped to the frame
@@ -394,12 +439,11 @@ impl PerfProfilerRing {
         }
 
         let mut intervals = [(0u64, 0u64); SPAN_RING_CAPACITY];
-        let mut iv_count = 0usize;
         let mut sites = [(0u64, 0u64); SPAN_RING_CAPACITY];
-        let mut site_count = 0usize;
+        let mut iv_count = 0usize;
 
-        for i in 0..self.len {
-            let sample = self.slots[self.ordered_slot_index(i)];
+        let (s1, s2) = self.ordered_slice_pair();
+        for sample in s1.iter().chain(s2.iter()) {
             let lo = sample.start_us.max(window.start_us);
             let hi = sample.end_us().min(window.end_us);
             if hi <= lo {
@@ -412,17 +456,8 @@ impl PerfProfilerRing {
                 out.subsystem_overlap_us[sub_idx].saturating_add(overlap);
 
             intervals[iv_count] = (lo, hi);
+            sites[iv_count] = (sample.site_hash, overlap);
             iv_count += 1;
-
-            if let Some(entry) = sites[..site_count]
-                .iter_mut()
-                .find(|(h, _)| *h == sample.site_hash)
-            {
-                entry.1 = entry.1.saturating_add(overlap);
-            } else {
-                sites[site_count] = (sample.site_hash, overlap);
-                site_count += 1;
-            }
         }
 
         if iv_count == 0 {
@@ -464,14 +499,29 @@ impl PerfProfilerRing {
         out.dominant_subsystem = best_sub;
         out.dominant_overlap_us = best_sub_us;
 
-        // Dominant call-site hash (deterministic tie-break by smallest hash).
+        // Sort site overlaps in O(K log K) and accumulate consecutive matching site hashes.
+        // Ascending `site_hash` order preserves smallest-hash tie-break automatically on strict `>`.
+        let site_slice = &mut sites[..iv_count];
+        site_slice.sort_unstable_by_key(|&(h, _)| h);
         let mut best_site = 0u64;
         let mut best_site_us = 0u64;
-        for &(hash, ov) in &sites[..site_count] {
-            if ov > best_site_us || (ov == best_site_us && ov > 0 && hash < best_site) {
-                best_site_us = ov;
-                best_site = hash;
+        let mut run_hash = site_slice[0].0;
+        let mut run_ov = site_slice[0].1;
+        for &(hash, ov) in &site_slice[1..] {
+            if hash == run_hash {
+                run_ov = run_ov.saturating_add(ov);
+            } else {
+                if run_ov > best_site_us {
+                    best_site_us = run_ov;
+                    best_site = run_hash;
+                }
+                run_hash = hash;
+                run_ov = ov;
             }
+        }
+        if run_ov > best_site_us {
+            best_site_us = run_ov;
+            best_site = run_hash;
         }
         out.dominant_site_hash = best_site;
         out.dominant_site_overlap_us = best_site_us;
@@ -484,33 +534,47 @@ impl PerfProfilerRing {
         out
     }
 
+    /// Appends all retained spans in chronological order into caller-owned `out` (`out.clear()` first),
+    /// allocating zero times when `out` has capacity.
+    pub fn ordered_spans_into(&self, out: &mut Vec<SpanSample>) {
+        out.clear();
+        out.reserve(self.len);
+        let (s1, s2) = self.ordered_slice_pair();
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+    }
+
     /// Returns all retained spans in chronological order (oldest to newest).
     pub fn ordered_spans(&self) -> Vec<SpanSample> {
         let mut out = Vec::with_capacity(self.len);
-        for i in 0..self.len {
-            out.push(self.slots[self.ordered_slot_index(i)]);
-        }
+        self.ordered_spans_into(&mut out);
         out
+    }
+
+    /// Copies up to `limit` most recent spans in chronological order into caller-owned `out`
+    /// (`out.clear()` first), performing zero allocations when `out` has capacity.
+    pub fn latest_spans_into(&self, limit: usize, out: &mut Vec<SpanSample>) {
+        out.clear();
+        let take = self.len.min(limit);
+        if take == 0 {
+            return;
+        }
+        out.reserve(take);
+        let skip = self.len - take;
+        let (s1, s2) = self.ordered_slice_pair();
+        if skip < s1.len() {
+            out.extend_from_slice(&s1[skip..]);
+            out.extend_from_slice(s2);
+        } else {
+            out.extend_from_slice(&s2[skip - s1.len()..]);
+        }
     }
 
     /// Returns up to `limit` most recent spans in chronological order.
     pub fn latest_spans(&self, limit: usize) -> Vec<SpanSample> {
-        let take = self.len.min(limit);
-        let skip = self.len - take;
-        let mut out = Vec::with_capacity(take);
-        for i in skip..self.len {
-            out.push(self.slots[self.ordered_slot_index(i)]);
-        }
+        let mut out = Vec::with_capacity(self.len.min(limit));
+        self.latest_spans_into(limit, &mut out);
         out
-    }
-
-    #[inline]
-    const fn ordered_slot_index(&self, chronological_idx: usize) -> usize {
-        if self.len < SPAN_RING_CAPACITY {
-            chronological_idx
-        } else {
-            (self.head + chronological_idx) % SPAN_RING_CAPACITY
-        }
     }
 }
 
@@ -768,6 +832,20 @@ pub fn evaluate_abab(pairs: &[AbabPair], min_effect_ppm: u64, noise_floor_ppm: u
         };
     }
 
+    if pairs.len() <= 32 {
+        let mut stack_deltas = [0i64; 32];
+        let slice = &mut stack_deltas[..pairs.len()];
+        for (dst, p) in slice.iter_mut().zip(pairs.iter()) {
+            if p.baseline_a == 0 {
+                return AbabVerdict::InvalidInput("baseline_a must be > 0");
+            }
+            let diff = (p.candidate_b as i128) - (p.baseline_a as i128);
+            let ppm = diff.saturating_mul(1_000_000i128) / (p.baseline_a as i128);
+            *dst = ppm.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        }
+        return evaluate_abab_deltas(slice, min_effect_ppm, noise_floor_ppm);
+    }
+
     let mut deltas = Vec::with_capacity(pairs.len());
     for p in pairs {
         if p.baseline_a == 0 {
@@ -777,7 +855,14 @@ pub fn evaluate_abab(pairs: &[AbabPair], min_effect_ppm: u64, noise_floor_ppm: u
         let ppm = diff.saturating_mul(1_000_000i128) / (p.baseline_a as i128);
         deltas.push(ppm.clamp(i64::MIN as i128, i64::MAX as i128) as i64);
     }
+    evaluate_abab_deltas(&mut deltas, min_effect_ppm, noise_floor_ppm)
+}
 
+fn evaluate_abab_deltas(
+    deltas: &mut [i64],
+    min_effect_ppm: u64,
+    noise_floor_ppm: u64,
+) -> AbabVerdict {
     deltas.sort_unstable();
     let n = deltas.len();
     let median_delta_ppm = if n % 2 == 1 {
@@ -930,34 +1015,81 @@ impl PerfProfilerPolicy {
         Ok(())
     }
 
-    /// Encodes this policy and its steady-frame ledger rows into a CRC32-authenticated `CRNPRF01`
-    /// binary blob.
-    pub fn encode(&self) -> Result<Vec<u8>, PerfProfilerError> {
+    /// Returns exact encoded byte length of this policy in `CRNPRF01` wire format.
+    pub fn encoded_len(&self) -> usize {
+        58 + self
+            .ledger_rows
+            .iter()
+            .map(|r| 57 + r.row_id.len())
+            .sum::<usize>()
+    }
+
+    fn header_bytes(&self) -> [u8; 54] {
+        let mut hdr = [0u8; 54];
+        hdr[0..8].copy_from_slice(&PERF_POLICY_MAGIC);
+        hdr[8..10].copy_from_slice(&PERF_POLICY_VERSION.to_le_bytes());
+        hdr[10..12].copy_from_slice(&0u16.to_le_bytes());
+        hdr[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        hdr[20..28].copy_from_slice(&self.frame_budget_us.to_le_bytes());
+        hdr[28..36].copy_from_slice(&self.severe_jank_us.to_le_bytes());
+        hdr[36..44].copy_from_slice(&self.abab_min_effect_ppm.to_le_bytes());
+        hdr[44..52].copy_from_slice(&self.abab_noise_floor_ppm.to_le_bytes());
+        hdr[52..54].copy_from_slice(&(self.ledger_rows.len() as u16).to_le_bytes());
+        hdr
+    }
+
+    fn row_metrics_bytes(row: &PerfLedgerRow) -> [u8; 56] {
+        let mut buf = [0u8; 56];
+        buf[0..8].copy_from_slice(&row.baseline_p99_us.to_le_bytes());
+        buf[8..16].copy_from_slice(&row.max_p99_budget_us.to_le_bytes());
+        buf[16..24].copy_from_slice(&row.baseline_max_us.to_le_bytes());
+        buf[24..32].copy_from_slice(&row.max_pause_budget_us.to_le_bytes());
+        buf[32..40].copy_from_slice(&row.baseline_rss_kib.to_le_bytes());
+        buf[40..48].copy_from_slice(&row.max_rss_budget_kib.to_le_bytes());
+        buf[48..52].copy_from_slice(&row.baseline_min_fps_x100.to_le_bytes());
+        buf[52..56].copy_from_slice(&row.min_fps_budget_x100.to_le_bytes());
+        buf
+    }
+
+    /// Computes the `CRNPRF01` IEEE CRC32 digest on the stack with zero heap allocations.
+    pub fn crc32(&self) -> Result<u32, PerfProfilerError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(64 + self.ledger_rows.len() * 80);
-        out.extend_from_slice(&PERF_POLICY_MAGIC);
-        out.extend_from_slice(&PERF_POLICY_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.frame_budget_us.to_le_bytes());
-        out.extend_from_slice(&self.severe_jank_us.to_le_bytes());
-        out.extend_from_slice(&self.abab_min_effect_ppm.to_le_bytes());
-        out.extend_from_slice(&self.abab_noise_floor_ppm.to_le_bytes());
-        out.extend_from_slice(&(self.ledger_rows.len() as u16).to_le_bytes());
+        let hdr = self.header_bytes();
+        let mut crc = crc32_ieee_update(0, &hdr);
+        for row in &self.ledger_rows {
+            let id_len = [row.row_id.len() as u8];
+            crc = crc32_ieee_update(crc, &id_len);
+            crc = crc32_ieee_update(crc, row.row_id.as_bytes());
+            let metrics = Self::row_metrics_bytes(row);
+            crc = crc32_ieee_update(crc, &metrics);
+        }
+        Ok(crc)
+    }
+
+    /// Encodes this policy directly into caller-owned `out` (`out.clear()` first) with zero heap
+    /// allocations when `out` has capacity for [`Self::encoded_len`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PerfProfilerError> {
+        self.validate()?;
+        let exact = self.encoded_len();
+        out.clear();
+        out.reserve(exact);
+        out.extend_from_slice(&self.header_bytes());
         for row in &self.ledger_rows {
             out.push(row.row_id.len() as u8);
             out.extend_from_slice(row.row_id.as_bytes());
-            out.extend_from_slice(&row.baseline_p99_us.to_le_bytes());
-            out.extend_from_slice(&row.max_p99_budget_us.to_le_bytes());
-            out.extend_from_slice(&row.baseline_max_us.to_le_bytes());
-            out.extend_from_slice(&row.max_pause_budget_us.to_le_bytes());
-            out.extend_from_slice(&row.baseline_rss_kib.to_le_bytes());
-            out.extend_from_slice(&row.max_rss_budget_kib.to_le_bytes());
-            out.extend_from_slice(&row.baseline_min_fps_x100.to_le_bytes());
-            out.extend_from_slice(&row.min_fps_budget_x100.to_le_bytes());
+            out.extend_from_slice(&Self::row_metrics_bytes(row));
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), exact);
+        Ok(())
+    }
+
+    /// Encodes this policy and its steady-frame ledger rows into a CRC32-authenticated `CRNPRF01`
+    /// binary blob.
+    pub fn encode(&self) -> Result<Vec<u8>, PerfProfilerError> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 

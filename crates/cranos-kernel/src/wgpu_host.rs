@@ -328,8 +328,8 @@ impl CranposeWgpuHost {
             if let Some(mut surface) = self.shell.surface(RootId::Window(id)) {
                 surface.with_renderer(|r| r.set_transparent_background(transparent));
             }
-            if let Some(slot) = self.win_targets.iter_mut().find(|wt| wt.id == id) {
-                slot.target.force_redraw = true;
+            if let Ok(idx) = self.win_targets.binary_search_by_key(&id.0, |wt| wt.id.0) {
+                self.win_targets[idx].target.force_redraw = true;
             }
         }
         sync.layout_changed
@@ -350,15 +350,18 @@ impl CranposeWgpuHost {
     ) -> (usize, bool) {
         let w = width.max(1);
         let h = height.max(1);
-        if let Some(idx) = win_targets.iter().position(|wt| wt.id == id) {
-            if win_targets[idx].target.width != w || win_targets[idx].target.height != h {
-                win_targets[idx] = GpuWindowTarget::new(device, format, id, w, h);
-                return (idx, true);
+        match win_targets.binary_search_by_key(&id.0, |wt| wt.id.0) {
+            Ok(idx) => {
+                if win_targets[idx].target.width != w || win_targets[idx].target.height != h {
+                    win_targets[idx] = GpuWindowTarget::new(device, format, id, w, h);
+                    return (idx, true);
+                }
+                (idx, false)
             }
-            (idx, false)
-        } else {
-            win_targets.push(GpuWindowTarget::new(device, format, id, w, h));
-            (win_targets.len() - 1, true)
+            Err(idx) => {
+                win_targets.insert(idx, GpuWindowTarget::new(device, format, id, w, h));
+                (idx, true)
+            }
         }
     }
 
@@ -389,9 +392,10 @@ impl CranposeWgpuHost {
         }
 
         for layer in &plan.layers {
-            let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+            let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
                 continue;
             };
+            let win = &win_targets[idx];
             if layer.transparent {
                 if let Some(enc) = encoder.take() {
                     queue.submit([enc.finish()]);
@@ -439,9 +443,10 @@ impl CranposeWgpuHost {
             composite_texture_over(back_tex, primary_tex, 0, 0, false)?;
             let mut composited = 0u64;
             for layer in all_layers {
-                let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+                let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
                     continue;
                 };
+                let win = &win_targets[idx];
                 composite_texture_over(
                     back_tex,
                     &win.target.texture,
@@ -455,9 +460,10 @@ impl CranposeWgpuHost {
         }
         let mut composited = 0u64;
         for layer in &plan.layers {
-            let Some(win) = win_targets.iter().find(|wt| wt.id.0 as u64 == layer.id) else {
+            let Ok(idx) = win_targets.binary_search_by_key(&layer.id, |wt| wt.id.0 as u64) else {
                 continue;
             };
+            let win = &win_targets[idx];
             composite_texture_over(
                 back_tex,
                 &win.target.texture,

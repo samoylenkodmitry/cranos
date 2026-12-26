@@ -281,10 +281,7 @@ pub(super) fn compile_wgsl_to_spirv(
     let words = spv::write_vec(&eff_mod, &eff_info, &spv_opts, Some(&pipe_opts))
         .map_err(|err| WgslPipelineError::SpirvEmitError(format!("{err}")))?;
 
-    let mut spirv = Vec::with_capacity(words.len() * 4);
-    for w in words {
-        spirv.extend_from_slice(&w.to_le_bytes());
-    }
+    let spirv = cranos_runtime::wgpu_batch::encode_spirv_words_le(&words);
 
     let _ = validate_spirv_binary(&spirv, Some(stage), Some(entry), policy)?;
     Ok(SpirvLowering { spirv, naga_hash })

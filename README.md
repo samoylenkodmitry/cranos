@@ -1,18 +1,19 @@
 # CranOS
 
-CranOS is a bare-metal x86_64 operating system written in Rust and assembly for the post-ASI era. Everything native executes directly on hardware with full GPU and CPU acceleration: a Stage-1 UEFI loader and monolithic kernel (`dist/cranos.efi`) boot straight into a native [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop, bare-metal local GGUF LLM inference (`nvgpu` GSP-RM `570.144` `sm_75` + AVX2/AVX-VNNI), [CranVR](https://github.com/samoylenkodmitry/cranvr) streaming, capability-isolated Ring-3 applications/drivers, and an offline native Rust toolchain (`cargo_pipeline` + `cranos-ld`).
+CranOS is a bare-metal x86_64 operating system written in Rust and assembly. The goal for the post-ASI era is personal software that runs directly on the hardware. Native apps come first. Legacy Linux and Windows apps fill gaps until a native app exists.
 
-Legacy Linux and Windows software runs strictly inside **isolated Zygote containers** to fill remaining gaps until native replacements exist.
+The UEFI image (`dist/cranos.efi`) starts the [Cranpose](https://github.com/samoylenkodmitry/Cranpose) desktop. CranOS runs the offline model itself. One driver serves the model and accelerated windows on the [same GPU](docs/architecture.md#shared-gpu). Either can start first. A pause must keep the display and the conversation alive.
 
-## Non-Negotiable Zygote Container Architecture
+## The container model
 
-- **Prewarmed base snapshots on NVMe**: CranOS boots one common Linux guest (`base:@linux`, `CRANSNP1` / `CRANDSK3`) and prepares one signed-in Windows guest (`base:@windows`) in the background, persisting state to NVMe so cold launches fork existing memory instead of booting a guest OS.
-- **Instant CoW fork or compatible group reuse**: Every legacy launch either attaches to a compatible running container group or forks copy-on-write 2 MiB frames (`8–28 us` under AMD SVM/NPT, `103 us` Ring-3 fork under Intel VT-x/EPT).
-- **Per-app windows regardless of container sharing**: Even when multiple apps share a container group, CranOS draws independent native desktop windows for each app (`app_catalog_policy`); closing an editor keeps sibling windows alive and responsive.
-- **Dynamic CPU and RAM pools**: Containers scale across the shared `FramePool` (reclaimed via `virtio-balloon`) and shared AP `vcpu_pool` with zero hardcoded static core counts or fixed RAM allocations by default.
-- **Zero host-Linux chroot/mount runtime**: CranOS must never mount or `chroot` into an installed host Linux distribution (such as Arch Linux) as its container runtime (`own_system` enforces this rule). An installed Windows partition may supply file storage and a prewarmed container backing image (opened strictly read-only whenever hibernation, Fast Startup, or an unclean log is detected).
+CranOS adapts Android's Zygote approach to whole guest systems. **An app launch must never boot Linux or Windows.** This rule includes the first click after a cold power-on and the first launch of a new app.
 
-See [`docs/architecture.md`](docs/architecture.md#the-container-model) for the full lifecycle and [`#implementation-gaps`](docs/architecture.md#implementation-gaps).
+- **One stored system per OS.** CranOS prepares one booted Linux (`base:@linux`) and one signed-in Windows (`base:@windows`) on NVMe. Each snapshot can be empty of apps. Neither needs to stay in RAM. An app install or update leaves the common snapshot valid.
+- **Dedicated or shared containers.** Every legacy app runs in a container. CranOS reuses a compatible group or forks the stored system with copy-on-write memory. The container attaches the app image and home as needed. The app then starts or resumes. Separate containers have private changes. Apps in one group share a guest and its permissions.
+- **Native window controls.** CranOS owns the frame and tracks each window separately. Closing an editor keeps a viewer in the same group responsive. A cancelled restore preserves the last usable session.
+- **Storage boundaries.** An installed Windows system may supply storage and the prewarmed guest. Guest writes go to a separate layer. A Linux partition may hold CranOS files under `cranos/`. CranOS must never use the installed Arch Linux root as an app runtime through a mount or `chroot`.
+
+The launcher must report a failed restore. The system repairs a missing or incompatible base in the background. The [architecture](docs/architecture.md#the-container-model) defines the rules. The [cold power-on tests](docs/architecture.md#cold-power-on-test) and [implementation gaps](docs/architecture.md#implementation-gaps) distinguish the target from current support.
 
 ```mermaid
 flowchart TB
@@ -45,9 +46,9 @@ flowchart TB
     GSVC <-->|"Shared compute queue"| LLM
 ```
 
-## Verified SOTA Hardware Numbers
+## Measurements
 
-Measured on bare-metal reference hardware (**AMD Ryzen 9 3950X** 16c / 64 GiB DDR4, **NVIDIA RTX 2070 Mobile** 8 GiB GDDR6 `352 GB/s`, Gen4 NVMe + SATA SSD, Realtek RTL8168 GbE + Intel AX200 Wi-Fi 6) and **12th-Gen Intel Core i5-12400** (nested KVM for Intel VT-x/EPT).
+The AMD tests ran on a Ryzen 9 3950X with 64 GiB of RAM and an RTX 2070 Mobile with 8 GiB of VRAM. The Intel VT-x tests used nested KVM on a Core i5-12400. The rows below cover different builds and workloads.
 
 ### System, Boot, Containers & Snapshots
 
@@ -56,11 +57,11 @@ Measured on bare-metal reference hardware (**AMD Ryzen 9 3950X** 16c / 64 GiB DD
 | UEFI to first desktop frame (`desktop_interactive`) | **`193 ms`** (`54 ms`) | Full cold-boot path; `315.4 ms` snapshot store ready, `903.0 ms` ready (`74–99 ms` fast deferred desktop path) |
 | Clean menu restart (2 saved Linux apps) | **`2.32 s`** | Cooperative app hibernate + `CRANDSK3` flush + clean ACPI reboot (`0` hangs) |
 | 16-core physical SMP spin barrier | **`1.42 us`** | Dual-CCD cache-line barrier with `MONITOR`/`MWAIT` C1 idle |
-| Shared-GPU `Bf16_V21` (`Q8_0`) dense LLM decode | **`56.90 tok/s`** | Non-blocking dense token fence beside two moving WebGL windows (`12.3 ms` median max desktop pause) |
+| [Offline 2B model and a Linux Venus window](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745) | **87.12 tokens/s** | The model started first on `9755465c`. The window recorded 112 commits during 260 tokens. Both launch orders kept the longest desktop pause below 11 ms. |
 | `Qwen4-35B-A3B` (`Q2_K`, `25.1 GiB`, `moe_spec=0`) | **`156.6`–`183.6 tok/s`** | RTX 2070 `sm_75` + 40L LFU-LRU expert cache + `DFlash2 Q4_0` (`456.4 GB/s` effective BW, `20.4x` vs 16c CPU) |
 | `Qwen4-35B-A3B` (`Q4_K_M`, `35.6 GiB` / 12K Needle) | **`83.5 tok/s`** / **`72.5 tok/s`** | `DFlash2 Q4_0` (`54.0 tok/s` lossless `Q8_0`); `ZeroApp-2B Q8_0` GPU `92.9 tok/s` (`338.8 GB/s` peak GEMV) |
-| Windows 11 launch in shared core pool (`vcpu_pool`) | **`1.50 s`** median | `1.4955 s` vs `2.4430 s` single-core baseline (**`-38.78%` / `1.63x`**, 4-boot ABBA) |
-| Windows 11 launch beside active `56.9 tok/s` GPU LLM | **`1.64 s`** | Cooperative BSP disk service (`0.10–0.11 ms` NVMe reads, **`137x`** faster reads than blocking decode) |
+| Windows 11 from a stored copy aged 5 to 7 hours | **1.50 s** median | [The shared CPU pool](https://github.com/samoylenkodmitry/cranos/pull/806) served 12 starts. The first launches on two boots took 2.06 and 2.29 s to show a picture. |
+| Windows 11 during GPU inference | **1.742 and 2.049 s** | [The merged build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745) restored the stored copy twice. The model continued writing through both launches. Cooling later reduced the 750-token average to 35.65 tokens/s. |
 | Google Chrome session restore (`CRANDSK`) | **`60.8 ms`** (`64.7 ms` cold) | `28 us` AMD SVM NPT CoW fork + `SIGHUP` cached canvas (`14–23 ms` hibernate close, `96.7 ms` Calculator) |
 | Bare-metal PCI MSI `0x43` NAPI networking | **`-0.075 ms`** / **`+0.304 ms`** | Idle vs active ping delta: RTL8168 GbE (`3.313 vs 3.388 ms`) and AX200 Wi-Fi 6 (`3.992 vs 3.688 ms`, `64 us` coalescing) |
 | Intel VT-x + EPT multi-core & `VtxVirtioBalloon` | **`103 us`** fork / **`9.26x`** bundle | Simultaneous dual-AP 2-vCPU Linux `6.18.65` SMP; `CRNVTXP1` cold reload (`128 -> 13.8 MiB`); `16 MiB` reclaimed in `256 us`; 2 MiB EPT CoW split (`137.1x` setup) |

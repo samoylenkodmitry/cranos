@@ -212,15 +212,22 @@ mod nvme {
         pub sector_size: usize,
     }
 
-    pub fn gpt_partitions() -> Vec<GptPartition> {
-        vec![GptPartition {
-            guid: [1; 16],
-            disk_idx: 0,
+    pub const MOST_NAMESPACES: usize = 8;
+
+    pub fn late_controllers() -> usize {
+        0
+    }
+
+    pub fn gpt_partitions(first: usize) -> Vec<GptPartition> {
+        (first..1).map(|disk_idx| GptPartition {
+            guid: [1 + disk_idx as u8; 16],
+            disk_idx,
             part_num: 1,
             kind: "EFI System",
             start_lba: 0,
             sector_size: SECTOR,
-        }]
+        })
+        .collect()
     }
 
     pub mod background {
@@ -265,8 +272,13 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
         new.media.insert((data + cluster_sectors + sector) as u64, [b'x'; SECTOR]);
     }
     *DRIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
-    assert_eq!(fat32::init(), 1);
+    mount();
     guard
+}
+
+fn mount() {
+    fat32::init(0);
+    assert_eq!(fat32::esp_count(), 1);
 }
 
 fn read(path: &str) -> Option<Vec<u8>> {
@@ -343,7 +355,7 @@ fn cut_everywhere(name: &str, change: impl Fn() -> Result<(), &'static str>, che
     });
     let restore = |cut| {
         drive(|d| *d = Drive { cut, writes: 0, flushes: 0, ..start.clone() });
-        assert_eq!(fat32::init(), 1);
+        mount();
     };
     restore(None);
     change().unwrap();
@@ -359,7 +371,7 @@ fn cut_everywhere(name: &str, change: impl Fn() -> Result<(), &'static str>, che
                 assert!(d.off && d.cache.is_empty());
                 (d.off, d.cut) = (false, None);
             });
-            assert_eq!(fat32::init(), 1);
+            mount();
             check_filesystem();
             check(done);
             assert_eq!(done, cut == commands, "{name}: cut {cut}");

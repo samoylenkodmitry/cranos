@@ -17,6 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_unique_short_name};
 use cranos_runtime::fs_hotpath::{
+    MOST_GPT_PARTITIONS,
     Fat32ClusterRunIter, Fat32DirSearch, Fat32LfnAccum, Fat32RawEntry,
     fat32_find_entry_in_cluster, fat32_format_short_name, fat32_short_name_eq_ignore_ascii_case,
 };
@@ -1150,10 +1151,16 @@ fn make_backup_name(file_name: &str) -> String {
 }
 
 /// Discovers and mounts all FAT32 EFI System Partitions and writable FAT32 data partitions across NVMe disks.
-pub fn init() -> usize {
-    let mut mounted = Vec::new();
-    let mut data_mounted = Vec::new();
-    for p in nvme::gpt_partitions() {
+/// Mounts the volumes of the NVMe disks from `first` on.
+pub fn init(first: usize) {
+    let (mounted, data_mounted) = unsafe { (&mut *(&raw mut ESP_VOLUMES), &mut *(&raw mut DATA_VOLUMES)) };
+    mounted.retain(|v| v.disk_idx < first);
+    data_mounted.retain(|v| v.disk_idx < first);
+    // Each user of a volume keeps its place in memory. A volume of a late disk must not move the lists.
+    let late = nvme::late_controllers() * nvme::MOST_NAMESPACES * MOST_GPT_PARTITIONS;
+    mounted.reserve(late);
+    data_mounted.reserve(late);
+    for p in nvme::gpt_partitions(first) {
         let start_byte = p.start_lba.saturating_mul(p.sector_size as u64);
         if p.kind == "EFI System" {
             if let Some(v) = try_mount_fat32(p.disk_idx, p.part_num, start_byte, p.guid) {
@@ -1179,12 +1186,10 @@ pub fn init() -> usize {
             data_mounted.push(v);
         }
     }
-    let count = mounted.len();
-    unsafe {
-        ESP_VOLUMES = mounted;
-        DATA_VOLUMES = data_mounted;
-    }
-    count
+}
+
+pub fn esp_count() -> usize {
+    unsafe { (*(&raw const ESP_VOLUMES)).len() }
 }
 
 pub fn data_count() -> usize {

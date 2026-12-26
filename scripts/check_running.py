@@ -45,7 +45,7 @@ ERRORS = re.compile(r"PANIC|CPU EXCEPTION|compute timeout|card lost|\[snap-abort
 # The unit, the direction of a better value, and by how much and by which part the middle value may get worse.
 LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 2, 0.15), "MiB": ("low", 64, 0.1)}
 PARTS = ("linux", "windows", "model")
-START_STEPS = re.compile(r"\[start\] (first picture after .* processors worked \d+ ms)")
+START_STEPS = re.compile(r"\[start\] (first picture after (\d+) ms: .* processors worked \d+ ms)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
@@ -108,7 +108,7 @@ class Live(Machine):
         self.d.client = LiveClient(args.host, args.port, args.token)
         self.steps = LiveSteps(self.d, folder, args.pictures)
         self.windows_runs = self.model_runs = False
-        self.before, self.not_ours, self.other_windows = None, set(), set()
+        self.before, self.not_ours, self.other_windows, self.inside = None, set(), set(), None
 
     def answers(self):
         try:
@@ -170,7 +170,10 @@ class Live(Machine):
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
         log = self.log_after(mark)
-        if steps := START_STEPS.search(log):
+        # The seconds also hold the answers of the network interface, and a desktop at rest answers later.
+        steps = START_STEPS.search(log)
+        self.inside = steps and int(steps[2]) / 1000
+        if steps:
             self.steps.note(steps[1])
         source = container_source(log, entry["image"])
         if source == "kept program" and not copy:
@@ -391,7 +394,10 @@ def linux_program(m, args):
         m.cool()
         surface, host, seconds = m.start(args.linux)
         # The first start reads the program from the disk.
-        steps.value(f"{m.kind}, {'later' if number else 'first'} start", seconds, "s")
+        name = f"{m.kind}, {'later' if number else 'first'} start"
+        steps.value(name, seconds, "s")
+        if m.inside:
+            steps.value(f"{name}, by the log of CranOS", m.inside, "s")
         if number < args.starts:
             steps.value("end of a Linux program", m.end(surface), "s")
     m.shows_text(surface, host)

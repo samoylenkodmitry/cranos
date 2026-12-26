@@ -498,13 +498,14 @@ pub fn shutdown_controllers_concurrent<T>(
 /// Advances all NVMe controllers concurrently from `Disabling` (`CC.EN = 0`) through
 /// `on_disabled` (`CC.EN = 1`) to `Ready` (`CSTS.RDY = 1`) with `10..=250 us` exponential
 /// backoff. A slow or failing controller never delays another controller's `Disabling ->
-/// Enabling -> Ready` transition.
+/// Enabling -> Ready` transition. `wait` gets the states and a time in us. It ends the polling with `false`, and a
+/// later call goes on from the same states.
 pub fn poll_boot_controllers<T>(
     items: &mut [(T, BootPollState)],
     mut read_csts: impl FnMut(&T) -> u32,
     mut on_disabled: impl FnMut(&mut T) -> Option<u64>,
     mut now_ns: impl FnMut() -> u64,
-    mut sleep_us: impl FnMut(u64),
+    mut wait: impl FnMut(&mut [(T, BootPollState)], u64) -> bool,
 ) {
     let mut backoff_us = 10u64;
     loop {
@@ -555,7 +556,9 @@ pub fn poll_boot_controllers<T>(
         if !remaining {
             break;
         }
-        sleep_us(backoff_us);
+        if !wait(items, backoff_us) {
+            break;
+        }
         backoff_us = (backoff_us * 2).min(250);
     }
 }
@@ -612,9 +615,10 @@ mod boot_wait_tests {
                 Some(now + 1_000_000)
             },
             || clock.get(),
-            |us| {
+            |_, us| {
                 sleeps.push(us);
                 clock.set(clock.get() + us * 1_000);
+                true
             },
         );
         assert_eq!(items[0].1, BootPollState::DisableTimeout);
@@ -659,7 +663,10 @@ mod boot_wait_tests {
                 Some(clock.get() + 2_000_000)
             },
             || clock.get(),
-            |us| clock.set(clock.get() + us * 1_000),
+            |_, us| {
+                clock.set(clock.get() + us * 1_000);
+                true
+            },
         );
         assert_eq!(items[0].1, BootPollState::Fatal(FATAL));
         assert_eq!(items[1].1, BootPollState::Ready);
@@ -700,7 +707,10 @@ mod boot_wait_tests {
                 Some(now + 5_000_000)
             },
             || clock.get(),
-            |us| clock.set(clock.get() + us * 1_000),
+            |_, us| {
+                clock.set(clock.get() + us * 1_000);
+                true
+            },
         );
         assert_eq!(items[0].1, BootPollState::Ready);
         assert_eq!(items[1].1, BootPollState::Ready);
@@ -776,5 +786,47 @@ mod boot_wait_tests {
             "expected immediate exit, got {} polls",
             polls2.get()
         );
+    }
+}
+
+#[cfg(test)]
+mod late_disk_tests {
+    use super::*;
+    use core::cell::Cell;
+
+    /// The first disk works after 2 ms and the second one after 35 ms.
+    #[test]
+    fn the_start_goes_on_with_the_first_disk_and_gets_the_second_one_later() {
+        let clock = Cell::new(0u64);
+        let started = [Cell::new(false), Cell::new(false)];
+        let mut disks = [0usize, 1].map(|id| (id, BootPollState::Disabling { deadline: 1_000_000_000 }));
+        let mut poll = |disks: &mut [_], wait: &mut dyn FnMut(&mut [(usize, BootPollState)], u64) -> bool| {
+            poll_boot_controllers(
+                disks,
+                |&id| if started[id].get() && clock.get() >= [2_000_000, 35_000_000][id] { READY } else { 0 },
+                |id| {
+                    assert!(!started[*id].replace(true), "a disk starts once");
+                    Some(1_000_000_000)
+                },
+                || clock.get(),
+                wait,
+            )
+        };
+        poll(&mut disks, &mut |disks, us| {
+            clock.set(clock.get() + us * 1_000);
+            disks[0].1 != BootPollState::Ready
+        });
+        assert!(clock.get() < 3_000_000, "the start waited {} us", clock.get() / 1_000);
+        assert!(matches!(disks[1].1, BootPollState::Enabling { .. }));
+
+        // The desktop looks once in each pass.
+        let mut passes = 0;
+        while disks[1].1 != BootPollState::Ready {
+            poll(&mut disks, &mut |_, _| false);
+            clock.set(clock.get() + 1_000_000);
+            passes += 1;
+        }
+        assert!((30..40).contains(&passes), "{passes} passes");
+        assert_eq!(disks[0].1, BootPollState::Ready);
     }
 }

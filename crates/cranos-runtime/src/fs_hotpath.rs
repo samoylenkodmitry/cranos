@@ -897,6 +897,9 @@ impl Iterator for Fat32ClusterRunIter<'_> {
 // GPT header & partition entry parsing (zero allocations)
 // ---------------------------------------------------------------------------
 
+/// CranOS looks at this many partitions of a disk.
+pub const MOST_GPT_PARTITIONS: usize = 32;
+
 /// Parsed GPT header metadata bounded fail-closed for bare-metal partition scanning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GptHeader {
@@ -921,7 +924,7 @@ pub fn parse_gpt_header(sector: &[u8]) -> Option<GptHeader> {
         return None;
     }
     let part_lba = le64(sector, 72);
-    let num_parts = le32(sector, 80).min(32) as usize;
+    let num_parts = le32(sector, 80).min(MOST_GPT_PARTITIONS as u32) as usize;
     let entry_size = le32(sector, 84).clamp(128, 512) as usize;
     Some(GptHeader {
         part_lba,

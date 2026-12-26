@@ -53,6 +53,17 @@ struct NvmeNamespace {
 
 static mut NVME_CTRLS: Vec<NvmeController> = Vec::new();
 static mut NVME_DISKS: Vec<NvmeNamespace> = Vec::new();
+static mut STARTING: Starting = Starting { controllers: Vec::new(), added: 0, pci_devices: 0 };
+
+/// CranOS looks at this many namespaces of a controller.
+pub const MOST_NAMESPACES: usize = 8;
+
+/// The controllers of [`init`] in the order of the PCI bus. The first `added` ones have an end of their start.
+struct Starting {
+    controllers: Vec<(PendingController, BootPollState)>,
+    added: usize,
+    pci_devices: usize,
+}
 
 /// Reports each change in the recovery of a controller.
 fn log((bus, dev, func): (u8, u8, u8), event: Event) {
@@ -83,6 +94,10 @@ pub fn shutdown() {
             cpu::now_nanos,
             250_000_000,
         );
+        let starting = &*(&raw const STARTING);
+        for (p, _) in starting.controllers.iter().skip(starting.added) {
+            pci_disable_bus_master(p.pci_loc.0, p.pci_loc.1, p.pci_loc.2);
+        }
     }
 }
 
@@ -287,7 +302,7 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Result<NvmeController, &'stati
     } else {
         256 * 1024
     };
-    let nn = u32::from_le_bytes(id_bytes[516..520].try_into().unwrap()).clamp(1, 8);
+    let nn = u32::from_le_bytes(id_bytes[516..520].try_into().unwrap()).clamp(1, MOST_NAMESPACES as u32);
     ctrl.firmware = firmware;
     // Keep the old maximum read size when possible. A smaller allocation
     // still supports every sector size on machines with fragmented memory.
@@ -354,10 +369,10 @@ fn did_not_start(pci: (u8, u8, u8), why: impl core::fmt::Display) {
     crate::block::did_not_start(Place { pci, sata_port: None }, why);
 }
 
-/// Initializes every PCIe NVMe SSD controller in the boot inventory, overlapping
-/// controller disable/enable waits across multiple SSDs while preserving PCI scan order.
-/// Returns the number of active NVMe disk namespaces discovered.
-pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
+/// Starts every PCIe NVMe SSD controller in the boot inventory at the same time. It returns when the disk with
+/// `boot_partition` and each disk before it work. [`add_late_disks`] adds the others. A boot partition of zeros or on
+/// another kind of disk waits for all of them.
+pub fn init(pml4_phys: u64, all_pci: &[Device], boot_partition: [u8; 16]) {
     let mut pending = Vec::new();
     for dev in all_pci {
         if dev.class == 0x01 && dev.subclass == 0x08 && dev.prog_if == 0x02 {
@@ -368,10 +383,40 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
         }
     }
 
-    // Drive every controller concurrently through Disabling -> Enabling -> Ready so a
-    // slow or failing controller never delays another controller's reset or enablement.
+    unsafe {
+        // Each user of a disk keeps its place in memory. A late disk must not move the lists.
+        NVME_CTRLS = Vec::with_capacity(pending.len());
+        NVME_DISKS = Vec::with_capacity(pending.len() * MOST_NAMESPACES);
+        STARTING = Starting { controllers: pending, added: 0, pci_devices: all_pci.len() };
+    }
+    let mut looked = 0;
+    drive_start(|| {
+        let first = core::mem::replace(&mut looked, disk_count());
+        first == looked || boot_partition == [0; 16] || !gpt_partitions(first).iter().any(|p| p.guid == boot_partition)
+    });
+}
+
+/// Adds the disks that were not ready in [`init`]. It does not wait. True: all disks are there.
+pub fn add_late_disks() -> bool {
+    drive_start(|| false);
+    late_controllers() == 0
+}
+
+/// The controllers that still start.
+pub fn late_controllers() -> usize {
+    let starting = unsafe { &*(&raw const STARTING) };
+    starting.controllers.len() - starting.added
+}
+
+/// Drives every controller concurrently through Disabling -> Enabling -> Ready, so a slow or failing controller never
+/// delays another controller's reset or enablement. `waits` tells after each look whether the caller can wait.
+fn drive_start(mut waits: impl FnMut() -> bool) {
+    let Starting { controllers, added, pci_devices } = unsafe { &mut *(&raw mut STARTING) };
+    if *added == controllers.len() {
+        return;
+    }
     poll_boot_controllers(
-        &mut pending,
+        controllers,
         |p| {
             let csts = rd32(p.bar + 0x1C);
             if p.ctrl.is_some() && csts & 1 != 0 {
@@ -381,15 +426,34 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
         },
         allocate_and_enable_nvme,
         cpu::now_nanos,
-        cpu::busy_wait_us,
+        |controllers, us| {
+            add_ready(controllers, added);
+            let waits = waits();
+            if waits {
+                cpu::busy_wait_us(us);
+            }
+            waits
+        },
     );
+    add_ready(controllers, added);
+    if *added == controllers.len() {
+        kprintln!(
+            "[nvme] PCI scan: {pci_devices} devices | {} NVMe controller(s), {} namespace(s)",
+            unsafe { (*(&raw const NVME_CTRLS)).len() },
+            disk_count()
+        );
+    }
+}
 
-    let mut ctrls = Vec::new();
-    let mut disks = Vec::new();
-    for (p, state) in pending {
+/// Adds the controllers with an end of their start. The order of the disks is the order on the PCI bus, so a disk
+/// waits for each disk before it.
+fn add_ready(controllers: &mut [(PendingController, BootPollState)], added: &mut usize) {
+    let (ctrls, disks) = unsafe { (&mut *(&raw mut NVME_CTRLS), &mut *(&raw mut NVME_DISKS)) };
+    for (p, state) in &mut controllers[*added..] {
         let asked = cpu::now_nanos();
-        let started = match state {
-            BootPollState::Ready => p.ctrl.ok_or(NO_MEMORY).and_then(finish_nvme_setup),
+        let started = match *state {
+            BootPollState::Disabling { .. } | BootPollState::Enabling { .. } => break,
+            BootPollState::Ready => p.ctrl.take().ok_or(NO_MEMORY).and_then(finish_nvme_setup),
             BootPollState::EnableAllocFailed => Err(NO_MEMORY),
             BootPollState::DisableTimeout => Err("disable timeout"),
             BootPollState::ReadyTimeout => Err("ready timeout"),
@@ -397,8 +461,8 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
                 kprintln!("[nvme] fatal status CSTS={csts:#x}");
                 Err("fatal status")
             }
-            BootPollState::Disabling { .. } | BootPollState::Enabling { .. } => Err("its start did not end"),
         };
+        *added += 1;
         match started {
             Ok(ctrl) if ctrl.namespaces.is_empty() => {}
             Ok(ctrl) => {
@@ -422,20 +486,6 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
             Err(why) => did_not_start(p.pci_loc, why),
         }
     }
-
-    let disk_count = disks.len();
-    kprintln!(
-        "[nvme] PCI scan: {} devices | {} NVMe controller(s), {} namespace(s)",
-        all_pci.len(),
-        ctrls.len(),
-        disk_count
-    );
-
-    unsafe {
-        NVME_CTRLS = ctrls;
-        NVME_DISKS = disks;
-    }
-    disk_count
 }
 
 pub fn disk_count() -> usize {
@@ -445,7 +495,9 @@ pub fn disk_count() -> usize {
 /// Returns PCI `(bus, dev, func)` coordinates for every kernel-claimed NVMe controller so
 /// isolated Ring-3 PCI drivers can never attach to boot or host-mounted NVMe disks.
 pub fn claimed_pci_bdfs() -> Vec<(u8, u8, u8)> {
-    unsafe { (*(&raw const NVME_CTRLS)).iter().map(|c| c.pci_loc).collect() }
+    let (ctrls, starting) = unsafe { (&*(&raw const NVME_CTRLS), &*(&raw const STARTING)) };
+    let late = starting.controllers[starting.added..].iter().map(|(p, _)| p.pci_loc);
+    ctrls.iter().map(|c| c.pci_loc).chain(late).collect()
 }
 
 pub fn disk_info(disk_idx: usize) -> Option<NvmeDiskInfo> {
@@ -476,15 +528,15 @@ pub struct GptPartition {
     pub sector_size: usize,
 }
 
-/// Enumerates all GPT partitions across every NVMe namespace.
-pub fn gpt_partitions() -> Vec<GptPartition> {
+/// Enumerates all GPT partitions of the NVMe namespaces from `first` on.
+pub fn gpt_partitions(first: usize) -> Vec<GptPartition> {
     use cranos_runtime::fs_hotpath::{parse_gpt_entry, parse_gpt_header};
 
     let mut parts = Vec::new();
     let count = disk_count();
     let mut stack_buf = [0u8; 4096];
     let mut heap_buf = Vec::new();
-    for di in 0..count {
+    for di in first..count {
         let Some(info) = disk_info(di) else {
             continue;
         };

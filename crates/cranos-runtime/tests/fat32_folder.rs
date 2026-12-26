@@ -7,6 +7,7 @@ extern crate alloc;
 mod fat32;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
 macro_rules! kprintln {
@@ -65,9 +66,12 @@ mod cpu {
     }
 }
 
+/// The number of the NVMe disks. A second one is a mirror of the first.
+static DISKS: AtomicUsize = AtomicUsize::new(1);
+
 /// The part of the driver that the writer uses. Each write is on the disk when it returns.
 mod nvme {
-    use super::{SECTOR, disk};
+    use super::{DISKS, Relaxed, SECTOR, disk};
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
     type Result<T> = core::result::Result<T, &'static str>;
@@ -111,15 +115,22 @@ mod nvme {
         pub sector_size: usize,
     }
 
-    pub fn gpt_partitions() -> Vec<GptPartition> {
-        vec![GptPartition {
-            guid: [1; 16],
-            disk_idx: 0,
+    pub const MOST_NAMESPACES: usize = 8;
+
+    pub fn late_controllers() -> usize {
+        usize::from(DISKS.load(Relaxed) == 1)
+    }
+
+    pub fn gpt_partitions(first: usize) -> Vec<GptPartition> {
+        (first..DISKS.load(Relaxed)).map(|disk_idx| GptPartition {
+            guid: [1 + disk_idx as u8; 16],
+            disk_idx,
             part_num: 1,
             kind: "EFI System",
             start_lba: 0,
             sector_size: SECTOR,
-        }]
+        })
+        .collect()
     }
 
     pub struct OpenDisk;
@@ -160,6 +171,25 @@ mod nvme {
     }
 }
 
+fn mount() {
+    fat32::init(0);
+    assert_eq!(fat32::esp_count(), 1);
+}
+
+#[test]
+fn a_late_disk_comes_after_the_volumes_from_before() {
+    let _guard = format(1);
+    DISKS.store(2, Relaxed);
+    fat32::init(1);
+    let (count, first, late) = (fat32::esp_count(), fat32::mounted_esp([1; 16]), fat32::mounted_esp([2; 16]));
+    // A new look at a disk replaces its volumes.
+    fat32::init(1);
+    let again = fat32::esp_count();
+    DISKS.store(1, Relaxed);
+    assert_eq!((count, first, late, again), (2, Some(0), Some(1), 2));
+    mount();
+}
+
 /// A new filesystem with the folder `EFI`.
 fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     let guard = TEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,7 +222,7 @@ fn format(cluster_sectors: usize) -> MutexGuard<'static, ()> {
     // A used disk has old bytes in its free clusters.
     new.write(DATA + new.cluster, &[b'x'; 400 * SECTOR]);
     *DISK.lock().unwrap_or_else(|e| e.into_inner()) = Some(new);
-    assert_eq!(fat32::init(), 1);
+    mount();
     fat32::ensure_dir("/esp/EFI").unwrap();
     guard
 }
@@ -361,7 +391,7 @@ fn cut_everywhere(change: impl Fn() -> Result<(), &'static str>, check: impl Fn(
     let start = disk(|d| d.clone());
     let restore = |cut| {
         disk(|d| *d = Disk { cut, writes: 0, ..start.clone() });
-        assert_eq!(fat32::init(), 1);
+        mount();
     };
     restore(None);
     change().unwrap();
@@ -373,7 +403,7 @@ fn cut_everywhere(change: impl Fn() -> Result<(), &'static str>, check: impl Fn(
             let done = change().is_ok();
             assert_eq!(done, cut == writes, "cut {cut}");
             disk(|d| d.cut = None);
-            assert_eq!(fat32::init(), 1);
+            mount();
             check(done);
         }
     }
@@ -407,7 +437,7 @@ fn old_folder(cluster_sectors: usize, saves: &[usize]) -> (MutexGuard<'static, (
         write_folder("OLD", &other);
     }
     write_folder("EFI", &data);
-    assert_eq!(fat32::init(), 1);
+    mount();
     (guard, visible)
 }
 
@@ -544,7 +574,7 @@ fn unknown_bytes_after_the_end_of_a_folder_stay() {
             let mut data = folder_bytes("EFI");
             change(&mut data[cluster_sectors * SECTOR..]);
             write_folder("EFI", &data);
-            assert_eq!(fat32::init(), 1);
+            mount();
             let table = bytes(RESERVED * SECTOR, 2 * FAT_SECTORS * SECTOR);
             let error = save(&path(91), &contents(91, 700)).unwrap_err();
             assert_eq!(error, "the folder on the EFI partition has unknown bytes after its end", "{name}");

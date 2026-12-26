@@ -2,7 +2,7 @@
 //! between probes. A configured boot can drain the same sequence before use.
 
 use crate::{
-    ahci, block, boot_trace::Trace, cpu, exfat, ext4, hda, iso9660, kprintln, net, ntfs, pci,
+    ahci, block, boot_trace::Trace, cpu, exfat, ext4, fat32, hda, iso9660, kprintln, net, ntfs, nvme, pci,
     ui::UiShared, wifi, xhci,
 };
 use cranos_boot_info::BootInfo;
@@ -15,6 +15,7 @@ use cranos_runtime::wifi::init::WifiInitOutcome;
 #[derive(Default)]
 enum Probe {
     #[default]
+    Disks,
     Sata,
     CoreVolumes,
     Audio,
@@ -99,6 +100,14 @@ impl Startup {
 
     fn step_with(&mut self, info: &BootInfo, trace: &mut Trace, blocking_settle: bool) {
         self.next = match self.next {
+            Probe::Disks => {
+                let first = nvme::disk_count();
+                let all = nvme::add_late_disks();
+                if nvme::disk_count() > first {
+                    fat32::init(first);
+                }
+                if all { Probe::Sata } else { Probe::Disks }
+            }
             Probe::Sata => {
                 // NVMe (0..nvme) and SATA (nvme..nvme+sata) stay at fixed block indices;
                 // USB disks append at `usb_disk_start` after xHCI finishes.
@@ -213,7 +222,7 @@ impl Startup {
     pub fn input_summary(&self) -> String {
         let scanning = matches!(
             self.next,
-            Probe::Sata | Probe::CoreVolumes | Probe::Audio | Probe::Ethernet | Probe::Usb { .. }
+            Probe::Disks | Probe::Sata | Probe::CoreVolumes | Probe::Audio | Probe::Ethernet | Probe::Usb { .. }
         );
         let mut out = String::new();
         let (ctrls, hids) = if scanning {
@@ -225,7 +234,8 @@ impl Startup {
         out
     }
 
-    pub fn storage_summary(&self, nvme: usize, esp: usize) -> String {
+    pub fn storage_summary(&self) -> String {
+        let (nvme, esp) = (nvme::disk_count(), fat32::esp_count());
         let mut out = String::new();
         write_startup_storage_summary_into(
             self.pending(),

@@ -1,14 +1,16 @@
 //! Kernel status and self-test diagnostics wrapper for
 //! [`cranos_runtime::snapshot_retention_policy`].
 
-use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::snapshot_retention_policy::{
-    MIB, SNAPSHOT_RETENTION_VERSION, SnapshotClass, SnapshotRetentionPolicy,
-    SnapshotRetentionSelftestReport, StoreGeometry, plan_compaction, run_selftest,
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    SnapshotRetentionKernelView, parse_snapshot_store_summary,
+    write_snapshot_retention_selftest_json, write_snapshot_retention_status_json,
 };
-use serde_json::{Value, json};
+use cranos_runtime::snapshot_retention_policy::{
+    MIB, SnapshotRetentionPolicy, SnapshotRetentionSelftestReport, StoreGeometry, plan_compaction,
+    run_selftest,
+};
 
 use crate::sync::SpinMutex;
 use crate::{storage_bridge, vm_snapshot_store};
@@ -52,139 +54,51 @@ pub fn status_json() -> String {
     let store_open = vm_snapshot_store::is_open();
     let notes_count = vm_snapshot_store::notes().len();
     let vol0_writable = storage_bridge::active_service_vol("vol0").map(|(_, writable)| writable);
-    let raw_store: Option<Value> = serde_json::from_str(&vm_snapshot_store::status_json()).ok();
-
-    let mounted = raw_store
-        .as_ref()
-        .and_then(|v| v.get("mounted"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let capacity_mib = raw_store
-        .as_ref()
-        .and_then(|v| v.get("capacity_mib"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let wipes = raw_store
-        .as_ref()
-        .and_then(|v| v.get("wipes"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let open_copies = raw_store
-        .as_ref()
-        .and_then(|v| v.get("open_copies"))
-        .and_then(Value::as_u64);
-
-    let mut live_bytes = 0u64;
-    let mut slot_count = 0usize;
-    let mut protected_user_slots = 0usize;
-    let mut prewarm_base_slots = 0usize;
-    let mut optional_prewarm_slots = 0usize;
-
-    if let Some(slots) = raw_store
-        .as_ref()
-        .and_then(|v| v.get("slots"))
-        .and_then(Value::as_array)
-    {
-        slot_count = slots.len();
-        for s in slots {
-            let app_key = s.get("app_key").and_then(Value::as_str).unwrap_or("");
-            let prepared = s.get("prepared").and_then(Value::as_bool).unwrap_or(false);
-            let mib = s.get("mib").and_then(Value::as_u64).unwrap_or(0);
-            live_bytes = live_bytes.saturating_add(mib.saturating_mul(MIB));
-
-            let class = if prepared {
-                if app_key.starts_with("base:") {
-                    SnapshotClass::PinnedPrewarmBase
-                } else {
-                    SnapshotClass::OptionalPrewarmCache
-                }
-            } else {
-                SnapshotClass::classify_slot_key(app_key, false, false, false)
-            };
-            match class {
-                SnapshotClass::FactoryRecovery
-                | SnapshotClass::EncryptedLockedUserMemory
-                | SnapshotClass::UserSavedAppState => protected_user_slots += 1,
-                SnapshotClass::PinnedPrewarmBase => prewarm_base_slots += 1,
-                _ => optional_prewarm_slots += 1,
-            }
-        }
-    }
-
-    let (queries, policy, last_selftest) = {
-        let mut st = SNAPSHOT_RETENTION_STATE.lock();
-        st.queries = st.queries.saturating_add(1);
-        let selftest = st.last_selftest.as_ref().map(|r| {
-            json!({
-                "passed": r.passed,
-                "reclaim_priority_order_verified": r.reclaim_priority_order_verified,
-                "user_memory_protection_verified": r.user_memory_protection_verified,
-                "compaction_budget_verified": r.compaction_budget_verified,
-                "safe_growth_guard_verified": r.safe_growth_guard_verified,
-                "promotion_integrity_verified": r.promotion_integrity_verified,
-                "codec_crc_verified": r.codec_crc_verified,
-                "detail": r.detail,
-            })
-        });
-        (st.queries, st.policy, selftest)
-    };
+    let raw_store = vm_snapshot_store::status_json();
+    let summary = parse_snapshot_store_summary(&raw_store);
 
     let geometry = StoreGeometry {
-        capacity_mib,
-        live_bytes,
+        capacity_mib: summary.capacity_mib,
+        live_bytes: summary.live_bytes,
         dead_reclaimable_bytes: 0,
-        free_contiguous_bytes: capacity_mib.saturating_mul(MIB).saturating_sub(live_bytes),
+        free_contiguous_bytes: summary
+            .capacity_mib
+            .saturating_mul(MIB)
+            .saturating_sub(summary.live_bytes),
         host_volume_free_mib: 0,
-        store_wipes_in_progress: wipes,
-        open_copies_sealing: open_copies.is_some_and(|c| c > 0),
-    };
-    let compaction = match plan_compaction(&geometry, &policy, false) {
-        cranos_runtime::snapshot_retention_policy::CompactionAction::NoCompactionNeeded => {
-            "none_needed"
-        }
-        cranos_runtime::snapshot_retention_policy::CompactionAction::Deferred(_) => "deferred",
-        cranos_runtime::snapshot_retention_policy::CompactionAction::CompactDeadChunks {
-            ..
-        } => "compact_dead_chunks",
+        store_wipes_in_progress: summary.wipes,
+        open_copies_sealing: summary.open_copies.is_some_and(|c| c > 0),
     };
 
-    let out = json!({
-        "ok": true,
-        "queries": queries,
-        "codec": {
-            "magic": "CRNSNP01",
-            "version": SNAPSHOT_RETENTION_VERSION,
-            "generation": policy.generation,
-        },
-        "policy": {
-            "keep_revisions_per_app": policy.keep_revisions_per_app,
-            "compaction_threshold_ppm": policy.compaction_threshold_ppm,
-            "max_compaction_chunks_per_tick": policy.max_compaction_chunks_per_tick,
-            "grow_step_mib": policy.grow_step_mib,
-            "max_store_capacity_mib": policy.max_store_capacity_mib,
-            "min_host_free_reserve_mib": policy.min_host_free_reserve_mib,
-            "auto_evict_optional_prewarm": policy.auto_evict_optional_prewarm,
-        },
-        "store": {
-            "open": store_open,
-            "mounted": mounted,
-            "vol0_writable": vol0_writable,
-            "capacity_mib": capacity_mib,
-            "live_bytes": live_bytes,
-            "dead_ratio_ppm": geometry.dead_ratio_ppm(),
-            "wipes_in_progress": wipes,
-            "open_copies_sealing": open_copies,
-            "slot_count": slot_count,
-            "protected_user_slots": protected_user_slots,
-            "prewarm_base_slots": prewarm_base_slots,
-            "optional_prewarm_slots": optional_prewarm_slots,
-            "notes_count": notes_count,
-            "compaction_action": compaction,
-        },
-        "last_selftest": last_selftest,
-    })
-    .to_string();
-    format!("{out}\n")
+    let mut out = String::new();
+    {
+        let mut st = SNAPSHOT_RETENTION_STATE.lock();
+        st.queries = st.queries.saturating_add(1);
+        let compaction = match plan_compaction(&geometry, &st.policy, false) {
+            cranos_runtime::snapshot_retention_policy::CompactionAction::NoCompactionNeeded => {
+                "none_needed"
+            }
+            cranos_runtime::snapshot_retention_policy::CompactionAction::Deferred(_) => "deferred",
+            cranos_runtime::snapshot_retention_policy::CompactionAction::CompactDeadChunks {
+                ..
+            } => "compact_dead_chunks",
+        };
+        write_snapshot_retention_status_json(
+            &mut out,
+            &SnapshotRetentionKernelView {
+                queries: st.queries,
+                policy: st.policy,
+                store_open,
+                vol0_writable,
+                summary,
+                geometry,
+                notes_count,
+                compaction_action: compaction,
+                last_selftest: st.last_selftest.as_ref(),
+            },
+        );
+    }
+    out
 }
 
 /// Runs the built-in snapshot retention, compaction, growth-reserve, promotion, and `CRNSNP01`
@@ -192,7 +106,8 @@ pub fn status_json() -> String {
 pub fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let passed = report.passed;
-    let body = format!("{}\n", report.to_json());
+    let mut body = String::new();
+    write_snapshot_retention_selftest_json(&mut body, &report);
     {
         let mut st = SNAPSHOT_RETENTION_STATE.lock();
         st.last_selftest = Some(report);

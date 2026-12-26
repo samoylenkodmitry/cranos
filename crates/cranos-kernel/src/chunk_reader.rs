@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_runtime::frame_pool::SparseVmId;
+use cranos_runtime::kernel_policy_tail_hotpath::total_chunk_parts;
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::packed_chunk::{self, BLOCK};
 use cranos_runtime::sealed::SaveKey;
@@ -94,7 +95,9 @@ impl Memory {
         assert!(at + bytes.len() <= to.len && to.len <= CHUNK);
         if to.len < CHUNK {
             let mut packed = to.packed.lock();
-            packed.resize(to.len, 0);
+            if packed.is_empty() {
+                packed.resize(to.len, 0);
+            }
             packed[at..][..bytes.len()].copy_from_slice(bytes);
         } else {
             // SAFETY: the frame has the size of a chunk and belongs to `self`. No other answer has this part.
@@ -228,7 +231,13 @@ impl ChunkReader {
     pub fn new(disk: OpenDisk, chunks: &[ChunkPlaces], key: Option<Arc<SaveKey>>) -> Result<Self, Fault> {
         let stream = Stream::new(disk);
         let piece = stream.piece().map_err(|_| Fault::Read)?;
-        let mut left = Vec::new();
+        let part_cap = total_chunk_parts(
+            chunks
+                .iter()
+                .flat_map(|c| c.places.iter().map(|&(_, len)| len)),
+            piece,
+        );
+        let mut left = Vec::with_capacity(part_cap);
         let mut memory = Memory {
             id: mem::next_sparse_vm_id(),
             chunks: Vec::with_capacity(chunks.len()),
@@ -258,7 +267,13 @@ impl ChunkReader {
             });
         }
         left.reverse();
-        Ok(Self { memory: Arc::new(memory), stream, left, running: Vec::new() })
+        let running_cap = WAITING.min(left.len());
+        Ok(Self {
+            memory: Arc::new(memory),
+            stream,
+            left,
+            running: Vec::with_capacity(running_cap),
+        })
     }
 
     /// Works without a wait. Returns true when each chunk is there and has the right hash. A person waits for
@@ -292,7 +307,8 @@ impl ChunkReader {
     }
 
     fn take_answers(&mut self) -> Result<(), Fault> {
-        let (mut index, mut works) = (0, Vec::new());
+        let mut index = 0usize;
+        let mut works = Vec::new();
         while let Some((ticket, part)) = self.running.get_mut(index) {
             let Some(answer) = ticket.poll() else {
                 index += 1;
@@ -303,7 +319,9 @@ impl ChunkReader {
             works.push(Work::new(move || memory.copy(chunk, at, answer)));
             self.running.swap_remove(index);
         }
-        spare_work::give(works);
+        if !works.is_empty() {
+            spare_work::give(works);
+        }
         Ok(())
     }
 

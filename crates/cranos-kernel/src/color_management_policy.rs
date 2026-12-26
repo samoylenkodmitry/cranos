@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::string::String;
 
 use cranos_runtime::color_management_policy::{
-    COLOR_POLICY_WIRE_BYTES, ColorEvaluationContext, ColorManagementEngine,
-    ColorManagementSelftestReport, ColorSpace, DisplayColorConfig, DisplayId, DisplayKind,
-    DisplayPowerState, MAX_MANAGED_DISPLAYS, run_selftest,
+    ColorEvaluationContext, ColorManagementEngine, ColorManagementSelftestReport, ColorSpace,
+    DisplayColorConfig, DisplayId, DisplayKind, DisplayPowerState, MAX_MANAGED_DISPLAYS,
+    run_selftest,
+};
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    ColorDisplayEvalView, ColorPolicyKernelView, write_color_policy_selftest_json,
+    write_color_policy_status_json,
 };
 
 use crate::sync::SpinMutex;
@@ -33,17 +37,6 @@ impl ColorKernelState {
 
 static COLOR_POLICY_STATE: SpinMutex<ColorKernelState> = SpinMutex::new(ColorKernelState::new());
 
-fn selftest_json_obj(report: &ColorManagementSelftestReport) -> serde_json::Value {
-    serde_json::json!({
-        "passed": report.passed,
-        "night_light_ramp_passed": report.night_light_ramp_passed,
-        "smart_bypass_passed": report.smart_bypass_passed,
-        "blackout_guard_passed": report.blackout_guard_passed,
-        "brightness_smoother_passed": report.brightness_smoother_passed,
-        "persistence_passed": report.persistence_passed,
-    })
-}
-
 /// Returns active per-display color space, Night-Light status, and blackout-safe brightness
 /// telemetry (`GET /desktop/color/policy`).
 pub fn policy_json() -> String {
@@ -56,7 +49,21 @@ pub fn policy_json() -> String {
         [None; MAX_MANAGED_DISPLAYS];
     let count = eng.copy_displays(&mut slots);
 
-    let mut displays_json = Vec::with_capacity(count);
+    let dummy = ColorDisplayEvalView {
+        display_id: 0,
+        kind: "",
+        color_space: "",
+        gamma_milli: 0,
+        sdr_white_nits: 0,
+        max_luminance_nits: 0,
+        sdr_white_scale_permille: 0,
+        effective_kelvin: 0,
+        bypass_reason: "",
+        final_gain_permille: [0; 3],
+        icc_profile_hash: 0,
+    };
+    let mut evals = [dummy; MAX_MANAGED_DISPLAYS];
+    let mut evals_len = 0usize;
     for cfg in slots[..count].iter().flatten() {
         let eval = eng.evaluate_display_color(ColorEvaluationContext {
             display_id: cfg.display_id,
@@ -77,19 +84,20 @@ pub fn policy_json() -> String {
                 [cfg.user_gain.r, cfg.user_gain.g, cfg.user_gain.b],
             ),
         };
-        displays_json.push(serde_json::json!({
-            "display_id": cfg.display_id.0,
-            "kind": cfg.kind.as_str(),
-            "color_space": cfg.color_space.as_str(),
-            "gamma_milli": cfg.gamma_milli,
-            "sdr_white_nits": cfg.sdr_white_nits,
-            "max_luminance_nits": cfg.max_luminance_nits,
-            "sdr_white_scale_permille": cfg.sdr_white_scale_permille(),
-            "effective_kelvin": kelvin,
-            "bypass_reason": bypass,
-            "final_gain_permille": gain,
-            "icc_profile_hash": cfg.icc_profile_hash,
-        }));
+        evals[evals_len] = ColorDisplayEvalView {
+            display_id: cfg.display_id.0,
+            kind: cfg.kind.as_str(),
+            color_space: cfg.color_space.as_str(),
+            gamma_milli: cfg.gamma_milli,
+            sdr_white_nits: cfg.sdr_white_nits,
+            max_luminance_nits: cfg.max_luminance_nits,
+            sdr_white_scale_permille: cfg.sdr_white_scale_permille(),
+            effective_kelvin: kelvin,
+            bypass_reason: bypass,
+            final_gain_permille: gain,
+            icc_profile_hash: cfg.icc_profile_hash,
+        };
+        evals_len += 1;
     }
 
     let primary_sample = DisplayColorConfig {
@@ -99,46 +107,33 @@ pub fn policy_json() -> String {
         ..DisplayColorConfig::default()
     };
 
-    let out = serde_json::json!({
-        "ok": true,
-        "policy_wire_bytes": COLOR_POLICY_WIRE_BYTES,
-        "night_light": {
-            "enabled": nl.enabled,
-            "sunset_minute_of_day": nl.sunset_minute_of_day,
-            "sunrise_minute_of_day": nl.sunrise_minute_of_day,
-            "ramp_mins": nl.ramp_mins,
-            "target_kelvin": nl.target_kelvin,
-            "bypass_on_fullscreen_game": nl.bypass_on_fullscreen_game,
+    let mut out = String::new();
+    write_color_policy_status_json(
+        &mut out,
+        &ColorPolicyKernelView {
+            night_light: nl,
+            current_pct: eng.brightness().current_pct(),
+            target_pct: eng.brightness().target_pct(),
+            user_target_pct: eng.brightness().user_target_pct(),
+            default_gamma_milli: primary_sample.gamma_milli,
+            evaluations: eng.evaluations(),
+            bypassed_evaluations: eng.bypassed_evaluations(),
+            displays: &evals[..evals_len],
+            selftest_runs,
+            last_selftest,
         },
-        "brightness": {
-            "current_pct": eng.brightness().current_pct(),
-            "target_pct": eng.brightness().target_pct(),
-            "user_target_pct": eng.brightness().user_target_pct(),
-        },
-        "default_gamma_milli": primary_sample.gamma_milli,
-        "evaluations": eng.evaluations(),
-        "bypassed_evaluations": eng.bypassed_evaluations(),
-        "displays": displays_json,
-        "selftest_runs": selftest_runs,
-        "last_selftest": last_selftest.as_ref().map(selftest_json_obj),
-    });
-    format!("{out}\n")
+    );
+    out
 }
 
 /// Runs deterministic Night-Light ramp, smart bypass, blackout prevention, brightness smoother,
 /// and `CRNCLR01` verification (`POST /desktop/color/selftest`).
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let report_obj = selftest_json_obj(&report);
-    let passed = report.passed;
+    let mut out = String::new();
+    write_color_policy_selftest_json(&mut out, &report);
     let mut guard = COLOR_POLICY_STATE.lock();
     guard.selftest_runs = guard.selftest_runs.saturating_add(1);
     guard.last_selftest = Some(report);
-    format!(
-        "{}\n",
-        serde_json::json!({
-            "ok": passed,
-            "report": report_obj,
-        })
-    )
+    out
 }

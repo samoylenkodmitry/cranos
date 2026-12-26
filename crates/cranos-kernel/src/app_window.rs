@@ -3,6 +3,7 @@
 use alloc::rc::Rc;
 use alloc::string::String;
 
+use cranos_runtime::kernel_policy_tail_hotpath::{compute_first_window_place, is_double_press_hit};
 use cranos_shell::chrome::{Bar, FramedBody, LightActions, ResizeEdges, WindowSetup, WindowSurface};
 use cranos_shell::controls::Action;
 use cranos_shell::theme::palette;
@@ -47,10 +48,8 @@ fn work_area() -> Size {
 /// clear of the menu bar and the dock when it fits between them.
 pub fn first_place(step: f32, width: f32, height: f32) -> Point {
     let area = work_area();
-    Point::new(
-        step.min(area.width - width).max(0.0),
-        step.min(TOP_BAR_H + area.height - height).max(TOP_BAR_H),
-    )
+    let (x, y) = compute_first_window_place(step, width, height, area.width, area.height, TOP_BAR_H);
+    Point::new(x, y)
 }
 
 /// Runs an action after two presses of the primary button within 400 ms. Both are at one place of the
@@ -67,12 +66,9 @@ pub fn on_double_press(modifier: Modifier, key: u64, run: Rc<dyn Fn()>) -> Modif
                         if ev.kind == PointerEventKind::Down
                             && ev.buttons.contains(PointerButton::Primary)
                         {
-                            let (now, (x, y)) = (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
-                            let double = last.is_some_and(|(at, (old_x, old_y))| {
-                                now.saturating_sub(at) < 400_000_000
-                                    && x.abs_diff(old_x).max(y.abs_diff(old_y)) <= 6
-                            });
-                            last = (!double).then_some((now, (x, y)));
+                            let (now, pos) = (crate::cpu::now_nanos(), crate::fb::live_cursor_pos());
+                            let double = is_double_press_hit(last, now, pos);
+                            last = (!double).then_some((now, pos));
                             if double {
                                 run();
                             }

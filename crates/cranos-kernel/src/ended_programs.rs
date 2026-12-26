@@ -1,14 +1,18 @@
 //! The panels for programs that ended without a wish of the person, for programs whose home is closed,
 //! and for guests that wait for memory. See [`cranos_runtime::ended_program`].
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::ended_program::{End, Notice, Panel, Panels, is_clean};
+use cranos_runtime::kernel_policy_tail_hotpath::{
+    write_closed_home_text_into, write_container_early_exit_reason_into, write_waiting_title_into,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::surface::Binding;
-use cranos_runtime::user_message::{app_ended, app_launch_failure, home_closed, memory_refusal};
+use cranos_runtime::user_message::{
+    app_ended_into, app_launch_failure, app_launch_failure_into, home_closed_into, memory_refusal,
+};
 
 use crate::sync::SpinMutex;
 use crate::{live_window, session_end, storage_bridge, tools, zygote_bridge};
@@ -80,20 +84,43 @@ pub struct Shown {
 
 pub fn panels() -> Vec<Shown> {
     let shown = |panel: &Panel<Entry>| {
-        let (title, text, button) = match &panel.closed_home {
-            Some(why) => (home_closed(&panel.name), format!("{why} A temporary session opens without these files and keeps no changes."), "Open Temporary"),
-            None => (app_ended(&panel.name), "Changes that it did not save are lost.".into(), "Open Again"),
+        let mut title = String::new();
+        let (text, button) = match &panel.closed_home {
+            Some(why) => {
+                home_closed_into(&panel.name, &mut title);
+                let mut text = String::new();
+                write_closed_home_text_into(why, &mut text);
+                (text, "Open Temporary")
+            }
+            None => {
+                app_ended_into(&panel.name, &mut title);
+                (String::from("Changes that it did not save are lost."), "Open Again")
+            }
         };
         Shown { id: panel.id, title, text, button: panel.program.is_some().then_some(button) }
     };
-    let mut panels: Vec<_> = PANELS.lock().iter().map(shown).collect();
-    panels.extend(WAITING.lock().iter().filter(|one| !one.seen).map(|one| Shown {
-        id: waiting_id(one.guest),
-        title: format!("{} stands still", one.name),
-        text: "The memory is full. Close another program and it goes on. If you end it, its changes that are not saved are lost.".into(),
-        button: Some("End It"),
-    }));
-    panels.extend(REFUSED.lock().clone());
+    let mut panels: Vec<Shown> = {
+        let guard = PANELS.lock();
+        let mut out = Vec::with_capacity(guard.iter().count() + 1);
+        out.extend(guard.iter().map(shown));
+        out
+    };
+    {
+        let waiting = WAITING.lock();
+        for one in waiting.iter().filter(|one| !one.seen) {
+            let mut title = String::new();
+            write_waiting_title_into(&one.name, &mut title);
+            panels.push(Shown {
+                id: waiting_id(one.guest),
+                title,
+                text: String::from("The memory is full. Close another program and it goes on. If you end it, its changes that are not saved are lost."),
+                button: Some("End It"),
+            });
+        }
+    }
+    if let Some(refused) = REFUSED.lock().as_ref() {
+        panels.push(refused.clone());
+    }
     panels
 }
 
@@ -202,7 +229,10 @@ pub fn launch_ended(guest: Binding, launch: u32, exit_code: i32) {
     if notice == Notice::Ended {
         add(name, app.and_then(|app| catalog.get(app).cloned()));
     } else {
-        let reason = format!("Linux container '{name}' exited with status 14: ended before a frame");
-        zygote_bridge::set_notice(app_launch_failure(&name, &reason));
+        let mut reason = String::new();
+        write_container_early_exit_reason_into(&name, &mut reason);
+        let mut notice = String::new();
+        app_launch_failure_into(&name, &reason, &mut notice);
+        zygote_bridge::set_notice(notice);
     }
 }

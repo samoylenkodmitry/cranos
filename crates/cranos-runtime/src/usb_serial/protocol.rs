@@ -1,6 +1,10 @@
-use alloc::{vec, vec::Vec};
+#![forbid(unsafe_code)]
+
+use alloc::vec::Vec;
 
 use super::descriptor::{FtdiVariant, SerialChipset, SerialError, UsbSerialPortDesc};
+
+const FTDI_SUB_INT_INV: [u8; 8] = [0, 4, 2, 1, 3, 5, 6, 7];
 
 /// Supported UART baud rate bounds enforced before touching hardware control pipes.
 pub const SERIAL_MIN_BAUD: u32 = 300;
@@ -210,28 +214,110 @@ impl UsbControlOp {
     }
 }
 
+/// Zero-allocation stack-allocated USB EP0 control transfer frame (`Copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UsbControlFrame {
+    pub setup: [u8; 8],
+    data: [u8; 8],
+    len: u8,
+    pub data_in_len: usize,
+}
+
+impl Default for UsbControlFrame {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl UsbControlFrame {
+    /// Returns an empty zero-initialized control frame placeholder.
+    pub const fn empty() -> Self {
+        Self {
+            setup: [0; 8],
+            data: [0; 8],
+            len: 0,
+            data_in_len: 0,
+        }
+    }
+
+    const fn out_empty(bm_req: u8, b_req: u8, w_value: u16, w_index: u16) -> Self {
+        let val = w_value.to_le_bytes();
+        let idx = w_index.to_le_bytes();
+        Self {
+            setup: [bm_req, b_req, val[0], val[1], idx[0], idx[1], 0, 0],
+            data: [0; 8],
+            len: 0,
+            data_in_len: 0,
+        }
+    }
+
+    fn out_bytes(bm_req: u8, b_req: u8, w_value: u16, w_index: u16, payload: &[u8]) -> Self {
+        let val = w_value.to_le_bytes();
+        let idx = w_index.to_le_bytes();
+        let len_le = (payload.len() as u16).to_le_bytes();
+        let mut data = [0u8; 8];
+        let copy_len = payload.len().min(8);
+        data[..copy_len].copy_from_slice(&payload[..copy_len]);
+        Self {
+            setup: [
+                bm_req, b_req, val[0], val[1], idx[0], idx[1], len_le[0], len_le[1],
+            ],
+            data,
+            len: copy_len as u8,
+            data_in_len: 0,
+        }
+    }
+
+    /// Borrowed OUT payload bytes (`0..=8` bytes).
+    pub fn payload(&self) -> &[u8] {
+        &self.data[..usize::from(self.len)]
+    }
+
+    /// Converts this stack-backed frame into an owned [`UsbControlOp`].
+    pub fn to_usb_control_op(&self) -> UsbControlOp {
+        UsbControlOp {
+            setup: self.setup,
+            data_out: if self.len == 0 {
+                Vec::new()
+            } else {
+                self.payload().to_vec()
+            },
+            data_in_len: self.data_in_len,
+        }
+    }
+}
+
+/// Encodes CDC-ACM `SET_LINE_CODING` into a zero-allocation [`UsbControlFrame`].
+pub fn cdc_set_line_coding_frame(
+    comm_iface: u8,
+    coding: &LineCoding,
+) -> Result<UsbControlFrame, SerialError> {
+    coding.validate()?;
+    let baud = coding.baud_rate.to_le_bytes();
+    let payload = [
+        baud[0],
+        baud[1],
+        baud[2],
+        baud[3],
+        coding.stop_bits.code(),
+        coding.parity.code(),
+        coding.data_bits,
+    ];
+    Ok(UsbControlFrame::out_bytes(
+        0x21,
+        CDC_REQ_SET_LINE_CODING,
+        0,
+        u16::from(comm_iface),
+        &payload,
+    ))
+}
+
 /// Encodes CDC-ACM `SET_LINE_CODING` (`bmRequestType=0x21`, 7-byte payload).
 pub fn cdc_set_line_coding(
     comm_iface: u8,
     coding: &LineCoding,
 ) -> Result<UsbControlOp, SerialError> {
-    coding.validate()?;
-    let baud = coding.baud_rate.to_le_bytes();
-    Ok(UsbControlOp::out(
-        0x21,
-        CDC_REQ_SET_LINE_CODING,
-        0,
-        u16::from(comm_iface),
-        vec![
-            baud[0],
-            baud[1],
-            baud[2],
-            baud[3],
-            coding.stop_bits.code(),
-            coding.parity.code(),
-            coding.data_bits,
-        ],
-    ))
+    Ok(cdc_set_line_coding_frame(comm_iface, coding)?.to_usb_control_op())
 }
 
 /// Encodes CDC-ACM `GET_LINE_CODING` (`bmRequestType=0xA1`, 7-byte IN).
@@ -323,11 +409,8 @@ pub fn ftdi_decode_baud_rate(variant: FtdiVariant, w_value: u16, w_index: u16, c
         return 2_000_000;
     }
     let int_part = (raw_div & 0x3FFF) as u64;
-    let sub_code = ((raw_div >> 14) & 7) as u16;
-    let frac_eighth = FTDI_SUB_INT_CODES
-        .iter()
-        .position(|&c| c == sub_code)
-        .unwrap_or(0) as u64;
+    let sub_code = ((raw_div >> 14) & 7) as usize;
+    let frac_eighth = u64::from(FTDI_SUB_INT_INV[sub_code]);
     let div_x8 = (int_part << 3) | frac_eighth;
     if div_x8 == 0 {
         return 0;
@@ -392,12 +475,24 @@ pub fn ftdi_set_modem_ctrl(channel: u8, modem: ModemLines) -> UsbControlOp {
     )
 }
 
+/// Prepends the 2-byte FTDI hardware modem + line status header directly into `out` with zero
+/// heap allocations once `out` has capacity.
+pub fn ftdi_encode_rx_packet_into(
+    modem_status: u8,
+    line_status: u8,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(2 + payload.len());
+    out.extend_from_slice(&[modem_status, line_status]);
+    out.extend_from_slice(payload);
+}
+
 /// Prepends the 2-byte FTDI hardware modem + line status header onto a Bulk IN UART slice.
 pub fn ftdi_encode_rx_packet(modem_status: u8, line_status: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + payload.len());
-    out.push(modem_status);
-    out.push(line_status);
-    out.extend_from_slice(payload);
+    ftdi_encode_rx_packet_into(modem_status, line_status, payload, &mut out);
     out
 }
 
@@ -422,20 +517,28 @@ pub fn cp210x_ifc_enable(iface: u8, enable: bool) -> UsbControlOp {
     )
 }
 
-/// Encodes CP210x `SET_BAUDRATE` (`bmRequestType=0x41`, 4-byte LE `u32`).
-pub fn cp210x_set_baudrate(iface: u8, baud_rate: u32) -> Result<UsbControlOp, SerialError> {
+/// Encodes CP210x `SET_BAUDRATE` into a zero-allocation [`UsbControlFrame`].
+pub fn cp210x_set_baudrate_frame(
+    iface: u8,
+    baud_rate: u32,
+) -> Result<UsbControlFrame, SerialError> {
     if !(SERIAL_MIN_BAUD..=SERIAL_MAX_BAUD).contains(&baud_rate) {
         return Err(SerialError::InvalidLineCoding(
             "baud rate out of 300..=3_000_000 range",
         ));
     }
-    Ok(UsbControlOp::out(
+    Ok(UsbControlFrame::out_bytes(
         0x41,
         CP210X_REQ_SET_BAUDRATE,
         0,
         u16::from(iface),
-        baud_rate.to_le_bytes().to_vec(),
+        &baud_rate.to_le_bytes(),
     ))
+}
+
+/// Encodes CP210x `SET_BAUDRATE` (`bmRequestType=0x41`, 4-byte LE `u32`).
+pub fn cp210x_set_baudrate(iface: u8, baud_rate: u32) -> Result<UsbControlOp, SerialError> {
+    Ok(cp210x_set_baudrate_frame(iface, baud_rate)?.to_usb_control_op())
 }
 
 /// Encodes CP210x `SET_LINE_CTL` (`wValue = (data_bits << 8) | (parity << 4) | stop_code`).
@@ -482,6 +585,94 @@ pub fn cp210x_set_mhs(iface: u8, modem: ModemLines) -> UsbControlOp {
     )
 }
 
+/// Builds the ordered sequence of mediated USB control frames directly into caller stack array
+/// `out` with zero heap allocations, returning the number of frames written (`2..=4`).
+pub fn build_line_config_sequence_into(
+    port: &UsbSerialPortDesc,
+    coding: &LineCoding,
+    include_open_reset: bool,
+    out: &mut [UsbControlFrame; 4],
+) -> Result<usize, SerialError> {
+    coding.validate_for(port.chipset)?;
+    match port.chipset {
+        SerialChipset::CdcAcm => {
+            out[0] = cdc_set_line_coding_frame(port.control_interface, coding)?;
+            out[1] = UsbControlFrame::out_empty(
+                0x21,
+                CDC_REQ_SET_CONTROL_LINE_STATE,
+                coding.modem.bits(),
+                u16::from(port.control_interface),
+            );
+            Ok(2)
+        }
+        SerialChipset::Ftdi(variant) => {
+            let channel = if port.device_interface_count <= 1 {
+                0
+            } else {
+                port.control_interface.saturating_add(1)
+            };
+            let mut n = 0usize;
+            if include_open_reset {
+                out[n] = UsbControlFrame::out_empty(0x40, FTDI_REQ_RESET, 0, u16::from(channel));
+                n += 1;
+            }
+            let (w_val, w_idx) = ftdi_encode_baud_divisor(variant, coding.baud_rate, channel)?;
+            out[n] = UsbControlFrame::out_empty(0x40, FTDI_REQ_SET_BAUD_RATE, w_val, w_idx);
+            n += 1;
+            let stop_bit = if matches!(coding.stop_bits, StopBits::Two) {
+                1u16 << 11
+            } else {
+                0
+            };
+            let data_w_val =
+                u16::from(coding.data_bits) | (u16::from(coding.parity.code()) << 8) | stop_bit;
+            out[n] =
+                UsbControlFrame::out_empty(0x40, FTDI_REQ_SET_DATA, data_w_val, u16::from(channel));
+            n += 1;
+            out[n] = UsbControlFrame::out_empty(
+                0x40,
+                FTDI_REQ_SET_MODEM_CTRL,
+                0x0300 | coding.modem.bits(),
+                u16::from(channel),
+            );
+            n += 1;
+            Ok(n)
+        }
+        SerialChipset::Cp210x => {
+            let mut n = 0usize;
+            if include_open_reset {
+                out[n] = UsbControlFrame::out_empty(
+                    0x41,
+                    CP210X_REQ_IFC_ENABLE,
+                    1,
+                    u16::from(port.control_interface),
+                );
+                n += 1;
+            }
+            out[n] = cp210x_set_baudrate_frame(port.control_interface, coding.baud_rate)?;
+            n += 1;
+            let w_value = (u16::from(coding.data_bits) << 8)
+                | (u16::from(coding.parity.code()) << 4)
+                | u16::from(coding.stop_bits.code());
+            out[n] = UsbControlFrame::out_empty(
+                0x41,
+                CP210X_REQ_SET_LINE_CTL,
+                w_value,
+                u16::from(port.control_interface),
+            );
+            n += 1;
+            out[n] = UsbControlFrame::out_empty(
+                0x41,
+                CP210X_REQ_SET_MHS,
+                0x0300 | coding.modem.bits(),
+                u16::from(port.control_interface),
+            );
+            n += 1;
+            Ok(n)
+        }
+    }
+}
+
 /// Builds the full ordered sequence of mediated USB control requests to program `coding` onto
 /// `port`, verifying chipset compatibility before issuing any EP0 transfer.
 pub fn build_line_config_sequence(
@@ -489,39 +680,11 @@ pub fn build_line_config_sequence(
     coding: &LineCoding,
     include_open_reset: bool,
 ) -> Result<Vec<UsbControlOp>, SerialError> {
-    coding.validate_for(port.chipset)?;
-    match port.chipset {
-        SerialChipset::CdcAcm => Ok(vec![
-            cdc_set_line_coding(port.control_interface, coding)?,
-            cdc_set_control_line_state(port.control_interface, coding.modem),
-        ]),
-        SerialChipset::Ftdi(variant) => {
-            let channel = if port.device_interface_count <= 1 {
-                0
-            } else {
-                port.control_interface.saturating_add(1)
-            };
-            let mut ops = Vec::with_capacity(4);
-            if include_open_reset {
-                ops.push(ftdi_reset_setup(channel, 0));
-            }
-            ops.push(ftdi_set_baudrate(variant, channel, coding.baud_rate)?);
-            ops.push(ftdi_set_data(channel, coding)?);
-            ops.push(ftdi_set_modem_ctrl(channel, coding.modem));
-            Ok(ops)
-        }
-        SerialChipset::Cp210x => {
-            let mut ops = Vec::with_capacity(4);
-            if include_open_reset {
-                ops.push(cp210x_ifc_enable(port.control_interface, true));
-            }
-            ops.push(cp210x_set_baudrate(
-                port.control_interface,
-                coding.baud_rate,
-            )?);
-            ops.push(cp210x_set_line_ctl(port.control_interface, coding)?);
-            ops.push(cp210x_set_mhs(port.control_interface, coding.modem));
-            Ok(ops)
-        }
+    let mut frames = [UsbControlFrame::empty(); 4];
+    let n = build_line_config_sequence_into(port, coding, include_open_reset, &mut frames)?;
+    let mut ops = Vec::with_capacity(n);
+    for frame in &frames[..n] {
+        ops.push(frame.to_usb_control_op());
     }
+    Ok(ops)
 }

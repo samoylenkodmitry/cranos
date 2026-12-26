@@ -6,8 +6,7 @@
 //! the host validates and copies only the explicitly selected file into the
 //! guest's temporary `CRWS0001` workspace (`open/<sanitized_name>`).
 
-use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
+use alloc::{string::String, vec::Vec};
 
 use crate::linux_app::Entry;
 use crate::program_types::{Opens, ProgramTypes, opens_of};
@@ -271,7 +270,11 @@ impl MediaType {
             Self::AudioFlac | Self::AudioMp3 | Self::AudioWav | Self::AudioOgg | Self::AudioAac => {
                 "Audio"
             }
-            Self::Pdf | Self::TextDocument | Self::Spreadsheet | Self::Presentation | Self::Ebook => "Document",
+            Self::Pdf
+            | Self::TextDocument
+            | Self::Spreadsheet
+            | Self::Presentation
+            | Self::Ebook => "Document",
             Self::Archive => "Archive",
             Self::WebLink | Self::MailLink => "Link",
             Self::Directory => "Folder",
@@ -426,12 +429,16 @@ impl IntentTarget {
     /// Writes the encoded target string directly into `out` without allocating an intermediate `String`.
     pub fn write_encoded(&self, out: &mut impl core::fmt::Write) -> Result<(), &'static str> {
         match self {
-            Self::Native(h) => write!(out, "native:{}", h.id()).map_err(|_| "format error"),
+            Self::Native(h) => {
+                out.write_str("native:").map_err(|_| "format error")?;
+                out.write_str(h.id()).map_err(|_| "format error")
+            }
             Self::Container { key } => {
                 if !valid_container_key(key) {
                     return Err("invalid intent container key");
                 }
-                write!(out, "container:{key}").map_err(|_| "format error")
+                out.write_str("container:").map_err(|_| "format error")?;
+                out.write_str(key).map_err(|_| "format error")
             }
         }
     }
@@ -510,6 +517,7 @@ pub struct DefaultIntent {
 pub struct IntentScratch {
     spare: Vec<IntentCandidate>,
     default_key_buf: String,
+    scored_scratch: Vec<(u8, usize)>,
 }
 
 impl IntentScratch {
@@ -518,6 +526,7 @@ impl IntentScratch {
         Self {
             spare: Vec::new(),
             default_key_buf: String::new(),
+            scored_scratch: Vec::new(),
         }
     }
 }
@@ -530,20 +539,12 @@ fn stash_default_key(target: &mut IntentTarget, buf: &mut String) {
     }
 }
 
-fn assign_default_native(
-    target: &mut IntentTarget,
-    buf: &mut String,
-    handler: NativeHandler,
-) {
+fn assign_default_native(target: &mut IntentTarget, buf: &mut String, handler: NativeHandler) {
     stash_default_key(target, buf);
     *target = IntentTarget::Native(handler);
 }
 
-fn assign_default_container_key(
-    target: &mut IntentTarget,
-    buf: &mut String,
-    new_key: &str,
-) {
+fn assign_default_container_key(target: &mut IntentTarget, buf: &mut String, new_key: &str) {
     match target {
         IntentTarget::Container { key } => assign_str_clear(key, new_key),
         _ => {
@@ -564,6 +565,7 @@ fn assign_str_clear(dst: &mut String, s: &str) {
 
 fn recycle_native_candidate(
     spare: &mut Vec<IntentCandidate>,
+    default_key_buf: &mut String,
     handler: NativeHandler,
     detail: &str,
 ) -> IntentCandidate {
@@ -572,6 +574,15 @@ fn recycle_native_candidate(
         .rposition(|c| matches!(c.target, IntentTarget::Native(_)))
     {
         let mut cand = spare.swap_remove(pos);
+        cand.target = IntentTarget::Native(handler);
+        assign_str_clear(&mut cand.label, handler.label());
+        assign_str_clear(&mut cand.detail, detail);
+        cand.is_default = false;
+        cand.is_user_override = false;
+        return cand;
+    }
+    if let Some(mut cand) = spare.pop() {
+        stash_default_key(&mut cand.target, default_key_buf);
         cand.target = IntentTarget::Native(handler);
         assign_str_clear(&mut cand.label, handler.label());
         assign_str_clear(&mut cand.detail, detail);
@@ -595,6 +606,7 @@ fn recycle_native_candidate(
 
 fn recycle_container_candidate(
     spare: &mut Vec<IntentCandidate>,
+    default_key_buf: &mut String,
     entry: &Entry,
     label: &str,
     media: MediaType,
@@ -609,6 +621,22 @@ fn recycle_container_candidate(
             key.clear();
             let _ = write_container_key(entry, key);
         }
+        assign_str_clear(&mut cand.label, label);
+        cand.detail.clear();
+        write_container_detail(entry.program(), media, score, &mut cand.detail);
+        cand.is_default = false;
+        cand.is_user_override = false;
+        return cand;
+    }
+    if let Some(mut cand) = spare.pop() {
+        let mut key = core::mem::take(default_key_buf);
+        let needed = (entry.image().len() + entry.program().len() + 24).max(64);
+        if key.capacity() < needed {
+            key.reserve(needed);
+        }
+        key.clear();
+        let _ = write_container_key(entry, &mut key);
+        cand.target = IntentTarget::Container { key };
         assign_str_clear(&mut cand.label, label);
         cand.detail.clear();
         write_container_detail(entry.program(), media, score, &mut cand.detail);
@@ -633,6 +661,7 @@ fn recycle_container_candidate(
 
 fn recycle_container_override_candidate(
     spare: &mut Vec<IntentCandidate>,
+    default_key_buf: &mut String,
     key_str: &str,
     label: &str,
 ) -> IntentCandidate {
@@ -644,6 +673,20 @@ fn recycle_container_override_candidate(
         if let IntentTarget::Container { ref mut key } = cand.target {
             assign_str_clear(key, key_str);
         }
+        assign_str_clear(&mut cand.label, label);
+        assign_str_clear(&mut cand.detail, "Linux container (saved default)");
+        cand.is_default = true;
+        cand.is_user_override = true;
+        return cand;
+    }
+    if let Some(mut cand) = spare.pop() {
+        let mut key = core::mem::take(default_key_buf);
+        let needed = key_str.len().max(64);
+        if key.capacity() < needed {
+            key.reserve(needed);
+        }
+        assign_str_clear(&mut key, key_str);
+        cand.target = IntentTarget::Container { key };
         assign_str_clear(&mut cand.label, label);
         assign_str_clear(&mut cand.detail, "Linux container (saved default)");
         cand.is_default = true;
@@ -666,13 +709,15 @@ fn recycle_container_override_candidate(
 }
 
 fn write_container_detail(program: &str, media: MediaType, score: u8, out: &mut String) {
-    let _ = if media.is_link() {
-        write!(out, "Linux container ({program})")
+    out.push_str("Linux container (");
+    out.push_str(program);
+    if media.is_link() {
+        out.push(')');
     } else if score >= 2 {
-        write!(out, "Linux container ({program}, live zero-copy grant)")
+        out.push_str(", live zero-copy grant)");
     } else {
-        write!(out, "Linux container ({program}, live capability grant)")
-    };
+        out.push_str(", live capability grant)");
+    }
 }
 
 fn same_container_key(a: &Entry, b: &Entry) -> bool {
@@ -736,7 +781,7 @@ pub fn resolve_default_media(
     let verb = verb.unwrap_or_else(|| IntentVerb::default_for(media));
     let mut best_score = 0u8;
     let mut best_idx = None;
-    let mut eligible_stack = [0usize; 32];
+    let mut eligible_stack = [0usize; 64];
     let mut eligible_len = 0usize;
     let mut overflow_seen: Vec<usize> = Vec::new();
 
@@ -744,7 +789,7 @@ pub fn resolve_default_media(
         let Some(score) = score_catalog_entry(media, verb, entry, programs) else {
             continue;
         };
-        let already = if idx < 32 && overflow_seen.is_empty() {
+        let already = if overflow_seen.is_empty() {
             eligible_stack[..eligible_len]
                 .iter()
                 .any(|&prev| same_container_key(&catalog[prev], entry))
@@ -911,14 +956,19 @@ pub fn resolve_media_into(
     scratch.spare.append(&mut out.candidates);
 
     let push_native = |candidates: &mut Vec<IntentCandidate>,
-                       spare: &mut Vec<IntentCandidate>,
+                       scratch: &mut IntentScratch,
                        h: NativeHandler,
                        detail: &str| {
         if !candidates
             .iter()
             .any(|c| matches!(c.target, IntentTarget::Native(existing) if existing == h))
         {
-            candidates.push(recycle_native_candidate(spare, h, detail));
+            candidates.push(recycle_native_candidate(
+                &mut scratch.spare,
+                &mut scratch.default_key_buf,
+                h,
+                detail,
+            ));
         }
     };
 
@@ -927,13 +977,13 @@ pub fn resolve_media_into(
         MediaType::KiwixZim => {
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::KiwixReader,
                 "Read and search the archive",
             );
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::FilesPreview,
                 "Facts about the archive",
             );
@@ -941,13 +991,13 @@ pub fn resolve_media_into(
         MediaType::GgufModel => {
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::ModelsLoader,
                 "Load the model",
             );
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::FilesPreview,
                 "Facts about the model",
             );
@@ -955,19 +1005,19 @@ pub fn resolve_media_into(
         MediaType::PlainText | MediaType::SourceCode | MediaType::Markdown | MediaType::Html => {
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::FilesPreview,
                 "Read the text",
             );
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::CodeEditor,
                 "Change the text",
             );
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::AiChat,
                 "Ask about the text",
             );
@@ -975,14 +1025,14 @@ pub fn resolve_media_into(
         MediaType::Directory => {
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::FilesPreview,
                 "Open the folder",
             );
         }
         MediaType::WebLink => push_native(
             &mut out.candidates,
-            &mut scratch.spare,
+            scratch,
             NativeHandler::WebReader,
             "Read the text of the page",
         ),
@@ -990,7 +1040,7 @@ pub fn resolve_media_into(
         _ => {
             push_native(
                 &mut out.candidates,
-                &mut scratch.spare,
+                scratch,
                 NativeHandler::FilesPreview,
                 "Facts and first bytes of the file",
             );
@@ -999,14 +1049,14 @@ pub fn resolve_media_into(
     if verb == IntentVerb::Edit {
         push_native(
             &mut out.candidates,
-            &mut scratch.spare,
+            scratch,
             NativeHandler::CodeEditor,
             "Change the text",
         );
     } else if verb == IntentVerb::AskAi {
         push_native(
             &mut out.candidates,
-            &mut scratch.spare,
+            scratch,
             NativeHandler::AiChat,
             "Ask about the text",
         );
@@ -1015,34 +1065,42 @@ pub fn resolve_media_into(
     // 2. Installed Linux containers (skipping dedicated VR headset game entries by default).
     let mut stack_scored = [(0u8, 0usize); 32];
     let mut stack_len = 0usize;
-    let mut overflow_scored: Vec<(u8, usize)> = Vec::new();
+    scratch.scored_scratch.clear();
     for (idx, entry) in catalog.iter().enumerate() {
         let Some(score) = score_catalog_entry(media, verb, entry, programs) else {
             continue;
         };
-        let dup = stack_scored[..stack_len]
-            .iter()
-            .chain(overflow_scored.iter())
-            .any(|&(_, prev)| same_container_key(&catalog[prev], entry));
+        let dup = if scratch.scored_scratch.is_empty() {
+            stack_scored[..stack_len]
+                .iter()
+                .any(|&(_, prev)| same_container_key(&catalog[prev], entry))
+        } else {
+            scratch
+                .scored_scratch
+                .iter()
+                .any(|&(_, prev)| same_container_key(&catalog[prev], entry))
+        };
         if dup {
             continue;
         }
-        if overflow_scored.is_empty() && stack_len < stack_scored.len() {
+        if scratch.scored_scratch.is_empty() && stack_len < stack_scored.len() {
             stack_scored[stack_len] = (score, idx);
             stack_len += 1;
         } else {
-            if overflow_scored.is_empty() {
-                overflow_scored.extend_from_slice(&stack_scored[..stack_len]);
+            if scratch.scored_scratch.is_empty() {
+                scratch
+                    .scored_scratch
+                    .extend_from_slice(&stack_scored[..stack_len]);
                 stack_len = 0;
             }
-            overflow_scored.push((score, idx));
+            scratch.scored_scratch.push((score, idx));
         }
     }
 
-    let scored_slice: &mut [(u8, usize)] = if overflow_scored.is_empty() {
+    let scored_slice: &mut [(u8, usize)] = if scratch.scored_scratch.is_empty() {
         &mut stack_scored[..stack_len]
     } else {
-        overflow_scored.as_mut_slice()
+        scratch.scored_scratch.as_mut_slice()
     };
     scored_slice.sort_by_key(|item| core::cmp::Reverse(item.0));
     let best_container_idx = scored_slice
@@ -1053,6 +1111,7 @@ pub fn resolve_media_into(
         let entry = &catalog[idx];
         out.candidates.push(recycle_container_candidate(
             &mut scratch.spare,
+            &mut scratch.default_key_buf,
             entry,
             &entry.label,
             media,
@@ -1078,6 +1137,7 @@ pub fn resolve_media_into(
             let cand = match &binding.target {
                 IntentTarget::Native(h) => recycle_native_candidate(
                     &mut scratch.spare,
+                    &mut scratch.default_key_buf,
                     *h,
                     "Native CranOS app (saved default)",
                 ),
@@ -1086,7 +1146,12 @@ pub fn resolve_media_into(
                         .iter()
                         .find(|e| container_key_eq(e, key))
                         .map_or(key.as_str(), |e| e.label.as_str());
-                    recycle_container_override_candidate(&mut scratch.spare, key, label)
+                    recycle_container_override_candidate(
+                        &mut scratch.spare,
+                        &mut scratch.default_key_buf,
+                        key,
+                        label,
+                    )
                 }
             };
             out.candidates.insert(0, cand);
@@ -1170,8 +1235,7 @@ pub fn resolve_media_into(
     if let Some(pos) = out.candidates.iter().position(|c| c.is_default)
         && pos != 0
     {
-        let top = out.candidates.remove(pos);
-        out.candidates.insert(0, top);
+        out.candidates[..=pos].rotate_right(1);
     }
 }
 
@@ -1222,7 +1286,15 @@ pub fn resolve_media(
         is_user_override: false,
         candidates: Vec::new(),
     };
-    resolve_media_into(media, verb, bindings, catalog, programs, &mut scratch, &mut out);
+    resolve_media_into(
+        media,
+        verb,
+        bindings,
+        catalog,
+        programs,
+        &mut scratch,
+        &mut out,
+    );
     out
 }
 
@@ -1233,8 +1305,8 @@ fn target_available(target: &IntentTarget, catalog: &[Entry]) -> bool {
     }
 }
 
-/// How well a program fits a file: 3 for a listed type, 2 for a type that every browser shows,
-/// 1 for another type and 0 for a program that takes no file.
+// How well a program fits a file: 3 for a listed type, 2 for a type that every browser shows,
+// 1 for another type and 0 for a program that takes no file.
 fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
     if *opens == Opens::Nothing {
         0
@@ -1244,9 +1316,17 @@ fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
         && (media.is_image()
             || matches!(
                 media,
-                MediaType::Html | MediaType::Pdf | MediaType::Directory | MediaType::PlainText
-                    | MediaType::VideoMp4 | MediaType::VideoWebm | MediaType::AudioFlac
-                    | MediaType::AudioMp3 | MediaType::AudioWav | MediaType::AudioOgg | MediaType::AudioAac
+                MediaType::Html
+                    | MediaType::Pdf
+                    | MediaType::Directory
+                    | MediaType::PlainText
+                    | MediaType::VideoMp4
+                    | MediaType::VideoWebm
+                    | MediaType::AudioFlac
+                    | MediaType::AudioMp3
+                    | MediaType::AudioWav
+                    | MediaType::AudioOgg
+                    | MediaType::AudioAac
             ))
     {
         2
@@ -1255,7 +1335,7 @@ fn package_affinity(media: MediaType, opens: &Opens) -> u8 {
     }
 }
 
-/// A link is offered only to a program that opens its scheme. A web page also needs the network.
+// A link is offered only to a program that opens its scheme. A web page also needs the network.
 fn opens_link(media: MediaType, score: u8, entry: &Entry) -> bool {
     score >= 3 && (media != MediaType::WebLink || entry.web)
 }
@@ -1270,64 +1350,100 @@ fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-/// Guesses from the program name. Only an image from an older builder needs this.
-fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
-    let prog = entry.program();
-    let label = &entry.label;
-    let is_browser = contains_ascii_ignore_case(prog, "chrome")
+fn is_browser_entry(prog: &str, label: &str) -> bool {
+    contains_ascii_ignore_case(prog, "chrome")
         || contains_ascii_ignore_case(prog, "chromium")
         || contains_ascii_ignore_case(prog, "firefox")
         || contains_ascii_ignore_case(prog, "web")
         || contains_ascii_ignore_case(label, "chrome")
-        || contains_ascii_ignore_case(label, "browser");
-    let is_audio = contains_ascii_ignore_case(prog, "audacious")
-        || contains_ascii_ignore_case(prog, "mpv")
-        || contains_ascii_ignore_case(prog, "vlc")
-        || contains_ascii_ignore_case(label, "audio")
-        || contains_ascii_ignore_case(label, "music");
-    let is_video = contains_ascii_ignore_case(prog, "mpv")
-        || contains_ascii_ignore_case(prog, "vlc")
-        || contains_ascii_ignore_case(prog, "ffplay")
-        || is_browser;
-    let is_image = contains_ascii_ignore_case(prog, "gimp")
-        || contains_ascii_ignore_case(prog, "feh")
-        || contains_ascii_ignore_case(prog, "eog")
-        || contains_ascii_ignore_case(prog, "loupe")
-        || contains_ascii_ignore_case(prog, "imv")
-        || is_browser;
-    let is_pdf = contains_ascii_ignore_case(prog, "evince")
-        || contains_ascii_ignore_case(prog, "zathura")
-        || contains_ascii_ignore_case(prog, "okular")
-        || is_browser;
-    let is_editor = contains_ascii_ignore_case(prog, "code")
+        || contains_ascii_ignore_case(label, "browser")
+}
+
+fn is_editor_entry(prog: &str) -> bool {
+    contains_ascii_ignore_case(prog, "code")
         || contains_ascii_ignore_case(prog, "vim")
         || contains_ascii_ignore_case(prog, "nvim")
         || contains_ascii_ignore_case(prog, "gedit")
-        || contains_ascii_ignore_case(prog, "kate");
-    let is_file_manager = contains_ascii_ignore_case(prog, "ranger")
-        || contains_ascii_ignore_case(prog, "mc")
-        || contains_ascii_ignore_case(prog, "yazi")
-        || contains_ascii_ignore_case(prog, "lf")
-        || contains_ascii_ignore_case(prog, "vifm")
-        || contains_ascii_ignore_case(prog, "nautilus")
-        || contains_ascii_ignore_case(prog, "dolphin")
-        || contains_ascii_ignore_case(prog, "thunar")
-        || contains_ascii_ignore_case(label, "file manager")
-        || contains_ascii_ignore_case(label, "ranger");
+        || contains_ascii_ignore_case(prog, "kate")
+}
 
-    if verb == IntentVerb::Edit && is_editor {
+// Guesses from the program name. Only an image from an older builder needs this.
+fn container_affinity(media: MediaType, verb: IntentVerb, entry: &Entry) -> u8 {
+    let prog = entry.program();
+    let label = &entry.label;
+
+    if verb == IntentVerb::Edit && is_editor_entry(prog) {
         return 3;
     }
     match media {
-        MediaType::Directory if is_file_manager => 3,
-        MediaType::Directory if is_browser => 2,
-        MediaType::Html | MediaType::WebLink if is_browser => 3,
-        MediaType::Pdf if is_pdf => 3,
-        m if m.is_audio() && is_audio => 3,
-        m if m.is_audio() && is_browser => 2,
-        m if m.is_video() && is_video => 3,
-        m if m.is_image() && is_image => 2,
-        MediaType::SourceCode | MediaType::PlainText | MediaType::Markdown if is_editor => 2,
+        MediaType::Directory => {
+            let is_file_manager = contains_ascii_ignore_case(prog, "ranger")
+                || contains_ascii_ignore_case(prog, "mc")
+                || contains_ascii_ignore_case(prog, "yazi")
+                || contains_ascii_ignore_case(prog, "lf")
+                || contains_ascii_ignore_case(prog, "vifm")
+                || contains_ascii_ignore_case(prog, "nautilus")
+                || contains_ascii_ignore_case(prog, "dolphin")
+                || contains_ascii_ignore_case(prog, "thunar")
+                || contains_ascii_ignore_case(label, "file manager")
+                || contains_ascii_ignore_case(label, "ranger");
+            if is_file_manager {
+                3
+            } else if is_browser_entry(prog, label) {
+                2
+            } else {
+                1
+            }
+        }
+        MediaType::Html | MediaType::WebLink => {
+            if is_browser_entry(prog, label) {
+                3
+            } else {
+                1
+            }
+        }
+        MediaType::Pdf => {
+            let is_pdf = contains_ascii_ignore_case(prog, "evince")
+                || contains_ascii_ignore_case(prog, "zathura")
+                || contains_ascii_ignore_case(prog, "okular")
+                || is_browser_entry(prog, label);
+            if is_pdf { 3 } else { 1 }
+        }
+        m if m.is_audio() => {
+            let is_audio = contains_ascii_ignore_case(prog, "audacious")
+                || contains_ascii_ignore_case(prog, "mpv")
+                || contains_ascii_ignore_case(prog, "vlc")
+                || contains_ascii_ignore_case(label, "audio")
+                || contains_ascii_ignore_case(label, "music");
+            if is_audio {
+                3
+            } else if is_browser_entry(prog, label) {
+                2
+            } else {
+                1
+            }
+        }
+        m if m.is_video() => {
+            let is_video = contains_ascii_ignore_case(prog, "mpv")
+                || contains_ascii_ignore_case(prog, "vlc")
+                || contains_ascii_ignore_case(prog, "ffplay")
+                || is_browser_entry(prog, label);
+            if is_video { 3 } else { 1 }
+        }
+        m if m.is_image() => {
+            let is_image = contains_ascii_ignore_case(prog, "gimp")
+                || contains_ascii_ignore_case(prog, "feh")
+                || contains_ascii_ignore_case(prog, "eog")
+                || contains_ascii_ignore_case(prog, "loupe")
+                || contains_ascii_ignore_case(prog, "imv")
+                || is_browser_entry(prog, label);
+            if is_image { 2 } else { 1 }
+        }
+        MediaType::SourceCode | MediaType::PlainText | MediaType::Markdown
+            if is_editor_entry(prog) =>
+        {
+            2
+        }
         _ => 1,
     }
 }
@@ -1430,6 +1546,46 @@ pub fn sanitize_open_filename(path: &str) -> Result<String, &'static str> {
     Ok(out)
 }
 
+fn push_u64_dec(out: &mut String, mut v: u64) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        digits[len] = b'0' + (v % 10) as u8;
+        len += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut ordered = [0u8; 20];
+    for i in 0..len {
+        ordered[i] = digits[len - 1 - i];
+    }
+    if let Ok(s) = core::str::from_utf8(&ordered[..len]) {
+        out.push_str(s);
+    }
+}
+
+fn push_u16_hex_prefixed(out: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 6];
+    let mut started = false;
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut len = 2usize;
+    for shift in [12u32, 8, 4, 0] {
+        let nib = ((v >> shift) & 0x0F) as usize;
+        if nib != 0 || started || shift == 0 {
+            started = true;
+            buf[len] = HEX[nib];
+            len += 1;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+        out.push_str(s);
+    }
+}
+
 /// Writes a clean, human-readable native metadata preview for binary, image, media, and archive
 /// files directly into `out` without intermediate `format!` allocations.
 pub fn describe_binary_preview_into(
@@ -1441,100 +1597,137 @@ pub fn describe_binary_preview_into(
 ) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.clear();
-    let _ = writeln!(
-        out,
-        "File: {path}\nType: {} ({})\nSize: {total_size} bytes",
-        media.mime(),
-        media.category()
-    );
+    out.reserve(256 + head.len().min(128) * 5);
+    out.push_str("File: ");
+    out.push_str(path);
+    out.push_str("\nType: ");
+    out.push_str(media.mime());
+    out.push_str(" (");
+    out.push_str(media.category());
+    out.push_str(")\nSize: ");
+    push_u64_dec(out, total_size);
+    out.push_str(" bytes\n");
+
     match media {
         MediaType::ImagePng => {
-            if head.len() >= 24 && head.starts_with(b"\x89PNG\r\n\x1a\n") && &head[12..16] == b"IHDR"
+            if head.len() >= 24
+                && head.starts_with(b"\x89PNG\r\n\x1a\n")
+                && &head[12..16] == b"IHDR"
             {
                 let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
                 let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
                 let depth = head.get(24).copied().unwrap_or(0);
                 let color = head.get(25).copied().unwrap_or(0);
-                let _ = writeln!(
-                    out,
-                    "PNG IHDR: {w} x {h} px, bit_depth={depth}, color_type={color}"
-                );
+                out.push_str("PNG IHDR: ");
+                push_u64_dec(out, u64::from(w));
+                out.push_str(" x ");
+                push_u64_dec(out, u64::from(h));
+                out.push_str(" px, bit_depth=");
+                push_u64_dec(out, u64::from(depth));
+                out.push_str(", color_type=");
+                push_u64_dec(out, u64::from(color));
+                out.push('\n');
             }
         }
         MediaType::ImageBmp => {
             if head.len() >= 26 && head.starts_with(b"BM") {
                 let w = i32::from_le_bytes([head[18], head[19], head[20], head[21]]);
                 let h = i32::from_le_bytes([head[22], head[23], head[24], head[25]]).abs();
-                let _ = writeln!(out, "BMP DIB: {w} x {h} px");
+                out.push_str("BMP DIB: ");
+                if w < 0 {
+                    out.push('-');
+                    push_u64_dec(out, w.unsigned_abs() as u64);
+                } else {
+                    push_u64_dec(out, w as u64);
+                }
+                out.push_str(" x ");
+                push_u64_dec(out, h as u64);
+                out.push_str(" px\n");
             }
         }
         MediaType::ImageJpeg => {
             if let Some((w, h)) = parse_jpeg_dimensions(head) {
-                let _ = writeln!(out, "JPEG SOF: {w} x {h} px");
+                out.push_str("JPEG SOF: ");
+                push_u64_dec(out, u64::from(w));
+                out.push_str(" x ");
+                push_u64_dec(out, u64::from(h));
+                out.push_str(" px\n");
             }
         }
         MediaType::ElfBinary => {
             if head.len() >= 20 && head.starts_with(b"\x7fELF") {
                 let class = if head[4] == 2 { "ELF64" } else { "ELF32" };
                 let machine = u16::from_le_bytes([head[18], head[19]]);
-                let _ = writeln!(out, "ELF Header: {class}, e_machine={machine:#x}");
+                out.push_str("ELF Header: ");
+                out.push_str(class);
+                out.push_str(", e_machine=");
+                push_u16_hex_prefixed(out, machine);
+                out.push('\n');
             }
         }
         MediaType::Pdf => {
             if let Some(first_line) = head.split(|&b| b == b'\n' || b == b'\r').next()
                 && let Ok(hdr) = core::str::from_utf8(first_line)
             {
-                let _ = writeln!(out, "PDF Header: {hdr}");
+                out.push_str("PDF Header: ");
+                out.push_str(hdr);
+                out.push('\n');
             }
         }
         MediaType::VideoMp4 if head.len() >= 12 && &head[4..8] == b"ftyp" => {
             let brand = core::str::from_utf8(&head[8..12]).unwrap_or("????");
-            let _ = writeln!(out, "ISO BMFF ftyp brand: '{brand}'");
+            out.push_str("ISO BMFF ftyp brand: '");
+            out.push_str(brand);
+            out.push_str("'\n");
         }
         _ => {}
     }
     let dump_len = head.len().min(128);
     if dump_len > 0 {
         out.push_str("\nHeader Hex:\n");
+        let mut row = [b' '; 73];
         for (row_idx, chunk) in head[..dump_len].chunks(16).enumerate() {
             let off = row_idx * 16;
-            let row_hdr = [
-                HEX[(off >> 12) & 0x0F],
-                HEX[(off >> 8) & 0x0F],
-                HEX[(off >> 4) & 0x0F],
-                HEX[off & 0x0F],
-                b':',
-                b' ',
-            ];
-            if let Ok(s) = core::str::from_utf8(&row_hdr) {
-                out.push_str(s);
-            }
+            row[0] = HEX[(off >> 12) & 0x0F];
+            row[1] = HEX[(off >> 8) & 0x0F];
+            row[2] = HEX[(off >> 4) & 0x0F];
+            row[3] = HEX[off & 0x0F];
+            row[4] = b':';
+            row[5] = b' ';
+            let mut pos = 6usize;
             for &b in chunk {
-                let hex_byte = [HEX[(b >> 4) as usize], HEX[(b & 0x0F) as usize], b' '];
-                if let Ok(s) = core::str::from_utf8(&hex_byte) {
-                    out.push_str(s);
-                }
+                row[pos] = HEX[(b >> 4) as usize];
+                row[pos + 1] = HEX[(b & 0x0F) as usize];
+                row[pos + 2] = b' ';
+                pos += 3;
             }
-            for _ in chunk.len()..16 {
-                out.push_str("   ");
+            while pos < 54 {
+                row[pos] = b' ';
+                pos += 1;
             }
-            out.push('|');
+            row[pos] = b'|';
+            pos += 1;
             for &b in chunk {
-                let ch = if (0x20..0x7f).contains(&b) {
-                    b as char
-                } else {
-                    '.'
-                };
-                out.push(ch);
+                row[pos] = if (0x20..0x7f).contains(&b) { b } else { b'.' };
+                pos += 1;
             }
-            out.push_str("|\n");
+            row[pos] = b'|';
+            row[pos + 1] = b'\n';
+            if let Ok(line) = core::str::from_utf8(&row[..pos + 2]) {
+                out.push_str(line);
+            }
         }
     }
 }
 
 /// Produces a clean, human-readable native metadata preview for binary, image, media,
 /// and archive files (never garbled lossy UTF-8).
-pub fn describe_binary_preview(path: &str, media: MediaType, total_size: u64, head: &[u8]) -> String {
+pub fn describe_binary_preview(
+    path: &str,
+    media: MediaType,
+    total_size: u64,
+    head: &[u8],
+) -> String {
     let mut out = String::with_capacity(256 + head.len().min(128) * 5);
     describe_binary_preview_into(path, media, total_size, head, &mut out);
     out
@@ -1579,7 +1772,11 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u16, u16)> {
 }
 
 fn extension_slice(path: &str) -> Option<&str> {
-    let base = path.trim().trim_end_matches('/').rsplit(['/', ':']).next()?;
+    let base = path
+        .trim()
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()?;
     let (_, ext) = base.rsplit_once('.')?;
     if ext.is_empty() || ext.len() > 16 {
         return None;
@@ -1610,16 +1807,23 @@ pub struct KeptOpen {
 
 impl KeptOpen {
     pub fn file(name: &str) -> Self {
-        Self { name: Some(name.into()), until_ns: None }
+        Self {
+            name: Some(name.into()),
+            until_ns: None,
+        }
     }
 
     pub fn address() -> Self {
-        Self { name: None, until_ns: None }
+        Self {
+            name: None,
+            until_ns: None,
+        }
     }
 
     /// The guest runs again. Before this moment its programs stand still and have no GPU.
     pub fn wake(&mut self, now_ns: u64) {
-        self.until_ns.get_or_insert(now_ns.saturating_add(KEPT_OPEN_NS));
+        self.until_ns
+            .get_or_insert(now_ns.saturating_add(KEPT_OPEN_NS));
     }
 
     pub fn is_awake(&self) -> bool {
@@ -1630,11 +1834,26 @@ impl KeptOpen {
         self.until_ns.is_some_and(|until| now_ns >= until)
     }
 
-    pub fn lost_text(&self, program: &str) -> String {
+    /// Writes the lost-item notice directly into caller buffer `out` with zero heap allocations
+    /// once `out` has capacity.
+    pub fn lost_text_into(&self, program: &str, out: &mut String) {
         let (what, again) = match &self.name {
             Some(name) => (name.as_str(), "file"),
             None => ("the address", "address"),
         };
-        format!("{program} came back as you left it and cannot open {what}. Quit it, then open the {again} again.")
+        out.clear();
+        out.reserve(program.len() + what.len() + 72);
+        out.push_str(program);
+        out.push_str(" came back as you left it and cannot open ");
+        out.push_str(what);
+        out.push_str(". Quit it, then open the ");
+        out.push_str(again);
+        out.push_str(" again.");
+    }
+
+    pub fn lost_text(&self, program: &str) -> String {
+        let mut out = String::new();
+        self.lost_text_into(program, &mut out);
+        out
     }
 }

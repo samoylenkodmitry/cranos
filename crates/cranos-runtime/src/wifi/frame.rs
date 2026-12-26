@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure `no_std + alloc` IEEE 802.11 management and data frame codecs, RSN IE parsing,
 //! channel/frequency mapping (2.4 GHz & 5 GHz including DFS), and LLC/SNAP Ethernet bridging.
 
@@ -198,24 +199,33 @@ impl RsnInfo {
         }
     }
 
-    /// Builds the STA's WPA2-PSK CCMP-128 RSN IE (including tag `48` and length `20`) matching
-    /// the AP's advertised group cipher suite.
-    pub fn build_sta_wpa2_ie(group_cipher: [u8; 4]) -> Vec<u8> {
-        let mut ie = Vec::with_capacity(22);
-        ie.push(48); // RSN Element ID
-        ie.push(20); // Length
-        ie.extend_from_slice(&1u16.to_le_bytes()); // Version 1
+    /// Writes the STA's WPA2-PSK CCMP-128 RSN IE (`22` bytes) directly into `out` without
+    /// allocating when `out` has capacity.
+    pub fn write_sta_wpa2_ie_into(group_cipher: [u8; 4], out: &mut Vec<u8>) {
+        out.clear();
         let gc = if group_cipher[..3] == RSN_OUI {
             group_cipher
         } else {
             CIPHER_CCMP_128
         };
-        ie.extend_from_slice(&gc);
-        ie.extend_from_slice(&1u16.to_le_bytes()); // 1 pairwise cipher
-        ie.extend_from_slice(&CIPHER_CCMP_128);
-        ie.extend_from_slice(&1u16.to_le_bytes()); // 1 AKM
-        ie.extend_from_slice(&AKM_PSK);
-        ie.extend_from_slice(&0u16.to_le_bytes()); // RSN capabilities
+        let mut ie = [0u8; 22];
+        ie[0] = 48; // RSN Element ID
+        ie[1] = 20; // Length
+        ie[2..4].copy_from_slice(&1u16.to_le_bytes()); // Version 1
+        ie[4..8].copy_from_slice(&gc);
+        ie[8..10].copy_from_slice(&1u16.to_le_bytes()); // 1 pairwise cipher
+        ie[10..14].copy_from_slice(&CIPHER_CCMP_128);
+        ie[14..16].copy_from_slice(&1u16.to_le_bytes()); // 1 AKM
+        ie[16..20].copy_from_slice(&AKM_PSK);
+        ie[20..22].copy_from_slice(&0u16.to_le_bytes()); // RSN capabilities
+        out.extend_from_slice(&ie);
+    }
+
+    /// Builds the STA's WPA2-PSK CCMP-128 RSN IE (including tag `48` and length `20`) matching
+    /// the AP's advertised group cipher suite.
+    pub fn build_sta_wpa2_ie(group_cipher: [u8; 4]) -> Vec<u8> {
+        let mut ie = Vec::with_capacity(22);
+        Self::write_sta_wpa2_ie_into(group_cipher, &mut ie);
         ie
     }
 }
@@ -338,18 +348,18 @@ impl AssocLinkConfig {
         let mut mask = 0u16;
         for &raw in supported_rates {
             let bit = match raw & 0x7F {
-                2 => Some(0),   // 1 Mbps
-                4 => Some(1),   // 2 Mbps
-                11 => Some(2),  // 5.5 Mbps
-                22 => Some(3),  // 11 Mbps
-                12 => Some(4),  // 6 Mbps
-                18 => Some(5),  // 9 Mbps
-                24 => Some(6),  // 12 Mbps
-                36 => Some(7),  // 18 Mbps
-                48 => Some(8),  // 24 Mbps
-                72 => Some(9),  // 36 Mbps
-                96 => Some(10), // 48 Mbps
-                108 => Some(11),// 54 Mbps
+                2 => Some(0),    // 1 Mbps
+                4 => Some(1),    // 2 Mbps
+                11 => Some(2),   // 5.5 Mbps
+                22 => Some(3),   // 11 Mbps
+                12 => Some(4),   // 6 Mbps
+                18 => Some(5),   // 9 Mbps
+                24 => Some(6),   // 12 Mbps
+                36 => Some(7),   // 18 Mbps
+                48 => Some(8),   // 24 Mbps
+                72 => Some(9),   // 36 Mbps
+                96 => Some(10),  // 48 Mbps
+                108 => Some(11), // 54 Mbps
                 _ => None,
             };
             if let Some(b) = bit {
@@ -383,7 +393,11 @@ impl AssocLinkConfig {
                 ampdu_params: r_ht.ampdu_params,
                 rx_mcs_mask: r_ht.rx_mcs_mask,
                 has_op: r_ht.has_op || b_ht.has_op,
-                primary_channel: if r_ht.has_op { r_ht.primary_channel } else { b_ht.primary_channel },
+                primary_channel: if r_ht.has_op {
+                    r_ht.primary_channel
+                } else {
+                    b_ht.primary_channel
+                },
                 secondary_channel: if r_ht.has_op {
                     r_ht.secondary_channel
                 } else {
@@ -611,34 +625,88 @@ impl ScanTable {
     }
 
     pub fn upsert(&mut self, info: BssInfo) {
-        if let Some(existing) = self.entries.iter_mut().find(|e| e.bssid == info.bssid) {
-            if info.ssid.is_empty() && !existing.ssid.is_empty() {
-                let kept_ssid = core::mem::take(&mut existing.ssid);
-                *existing = info;
-                existing.ssid = kept_ssid;
-            } else {
-                *existing = info;
+        if let Some(pos) = self.entries.iter().position(|e| e.bssid == info.bssid) {
+            let mut updated = info;
+            if updated.ssid.is_empty() && !self.entries[pos].ssid.is_empty() {
+                updated.ssid = core::mem::take(&mut self.entries[pos].ssid);
             }
-        } else {
-            if self.entries.len() >= MAX_SCAN_ENTRIES
-                && let Some((worst_idx, _)) = self
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, e)| e.rssi_dbm)
-            {
-                if info.rssi_dbm <= self.entries[worst_idx].rssi_dbm {
-                    return;
-                }
-                self.entries.swap_remove(worst_idx);
-            }
-            self.entries.push(info);
+            self.entries[pos] = updated;
+            self.reposition_after_update(pos);
+            return;
         }
-        self.entries.sort_by(|a, b| {
-            b.rssi_dbm
-                .cmp(&a.rssi_dbm)
-                .then_with(|| a.bssid.cmp(&b.bssid))
+        if self.entries.len() >= MAX_SCAN_ENTRIES {
+            let min_rssi = self.entries[self.entries.len() - 1].rssi_dbm;
+            if info.rssi_dbm <= min_rssi {
+                return;
+            }
+            let worst_idx = self.entries.partition_point(|e| e.rssi_dbm > min_rssi);
+            self.entries.remove(worst_idx);
+        }
+        let insert_idx = self.entries.partition_point(|e| {
+            e.rssi_dbm > info.rssi_dbm || (e.rssi_dbm == info.rssi_dbm && e.bssid < info.bssid)
         });
+        self.entries.insert(insert_idx, info);
+    }
+
+    /// Parses and inserts/updates a Beacon or Probe Response directly in-place, recycling existing
+    /// BSSID entry buffers (`ssid`, `rsn_ie`, `supported_rates`) with zero heap allocations on refresh.
+    pub fn upsert_beacon(
+        &mut self,
+        frame: &[u8],
+        rx_freq_mhz: u16,
+        rssi_dbm: i8,
+        now_ns: u64,
+    ) -> Option<()> {
+        let hdr = parse_beacon_header(frame)?;
+        if let Some(pos) = self.entries.iter().position(|e| e.bssid == hdr.bssid) {
+            let existing = &mut self.entries[pos];
+            existing.rssi_dbm = rssi_dbm;
+            existing.beacon_interval = hdr.beacon_interval;
+            existing.capability_info = hdr.capability_info;
+            existing.last_seen_ns = now_ns;
+            let ies = parse_beacon_ies_into(&frame[36..], &mut existing.supported_rates);
+            if let Some(s) = ies.ssid {
+                existing.ssid.clear();
+                existing.ssid.push_str(s);
+            }
+            existing.rsn_ie.clear();
+            if let Some(r) = ies.rsn_slice {
+                existing.rsn_ie.extend_from_slice(r);
+            }
+            let (channel, freq_mhz, security, group_cipher) = finalize_beacon_meta(
+                rx_freq_mhz,
+                ies.ds_channel,
+                ies.link_ies.ht_channel,
+                hdr.privacy,
+                ies.rsn_parsed,
+            );
+            existing.channel = channel;
+            existing.freq_mhz = freq_mhz;
+            existing.security = security;
+            existing.group_cipher = group_cipher;
+            existing.wmm = ies.link_ies.wmm;
+            existing.ht = ies.link_ies.ht;
+            existing.vht = ies.link_ies.vht;
+            self.reposition_after_update(pos);
+            return Some(());
+        }
+        let info = parse_beacon_or_probe(frame, rx_freq_mhz, rssi_dbm, now_ns)?;
+        self.upsert(info);
+        Some(())
+    }
+
+    fn reposition_after_update(&mut self, pos: usize) {
+        let mut cur = pos;
+        while cur > 0 && bss_cmp_desc(&self.entries[cur], &self.entries[cur - 1]).is_lt() {
+            self.entries.swap(cur, cur - 1);
+            cur -= 1;
+        }
+        while cur + 1 < self.entries.len()
+            && bss_cmp_desc(&self.entries[cur + 1], &self.entries[cur]).is_lt()
+        {
+            self.entries.swap(cur, cur + 1);
+            cur += 1;
+        }
     }
 
     pub fn best_for_ssid(&self, ssid: &str, require_wpa2: bool) -> Option<&BssInfo> {
@@ -660,13 +728,122 @@ struct ParsedLinkIes {
     ht_channel: Option<u8>,
 }
 
-fn parse_link_ies(ies: &[u8]) -> ParsedLinkIes {
-    let mut wmm = false;
-    let mut ht_cap: Option<(u16, u8, [u8; 2])> = None;
-    let mut ht_op: Option<(u8, SecondaryChannel, bool)> = None;
-    let mut vht_cap: Option<(u32, u16)> = None;
-    let mut vht_op: Option<(u8, u8)> = None;
-    let mut ht_channel: Option<u8> = None;
+struct BeaconHeader {
+    bssid: [u8; 6],
+    beacon_interval: u16,
+    capability_info: u16,
+    privacy: bool,
+}
+
+fn bss_cmp_desc(a: &BssInfo, b: &BssInfo) -> core::cmp::Ordering {
+    b.rssi_dbm
+        .cmp(&a.rssi_dbm)
+        .then_with(|| a.bssid.cmp(&b.bssid))
+}
+
+fn parse_beacon_header(frame: &[u8]) -> Option<BeaconHeader> {
+    if frame.len() < 36 {
+        return None;
+    }
+    let fc = u16::from_le_bytes([frame[0], frame[1]]);
+    if (fc & 0x000C) != FC_TYPE_MGMT {
+        return None;
+    }
+    let subtype = fc & 0x00F0;
+    if subtype != FC_SUBTYPE_BEACON && subtype != FC_SUBTYPE_PROBE_RESP {
+        return None;
+    }
+    let mut bssid = [0u8; 6];
+    bssid.copy_from_slice(&frame[16..22]);
+    let beacon_interval = u16::from_le_bytes([frame[32], frame[33]]);
+    let capability_info = u16::from_le_bytes([frame[34], frame[35]]);
+    Some(BeaconHeader {
+        bssid,
+        beacon_interval,
+        capability_info,
+        privacy: (capability_info & 0x0010) != 0,
+    })
+}
+
+struct ParsedBeaconIes<'a> {
+    ssid: Option<&'a str>,
+    ds_channel: Option<u8>,
+    rsn_slice: Option<&'a [u8]>,
+    rsn_parsed: Option<RsnInfo>,
+    link_ies: ParsedLinkIes,
+}
+
+#[derive(Default)]
+struct LinkIeAccum {
+    wmm: bool,
+    ht_cap: Option<(u16, u8, [u8; 2])>,
+    ht_op: Option<(u8, SecondaryChannel, bool)>,
+    vht_cap: Option<(u32, u16)>,
+    vht_op: Option<(u8, u8)>,
+    ht_channel: Option<u8>,
+}
+
+impl LinkIeAccum {
+    #[inline]
+    fn feed(&mut self, id: u8, body: &[u8]) {
+        let len = body.len();
+        match id {
+            45 if len >= 26 => {
+                let cap_info = u16::from_le_bytes([body[0], body[1]]);
+                let ampdu_params = body[2];
+                let rx_mcs_mask = [body[3], body[4]];
+                self.ht_cap = Some((cap_info, ampdu_params, rx_mcs_mask));
+            }
+            61 if len >= 1 => {
+                self.ht_channel = Some(body[0]);
+                if len >= 22 {
+                    let secondary = match body[1] & 0x03 {
+                        1 => SecondaryChannel::Above,
+                        3 => SecondaryChannel::Below,
+                        _ => SecondaryChannel::None,
+                    };
+                    let sta_width_40 = (body[1] & 0x04) != 0;
+                    self.ht_op = Some((body[0], secondary, sta_width_40));
+                }
+            }
+            191 if len >= 12 => {
+                let cap_info = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                let rx_mcs_map = u16::from_le_bytes([body[4], body[5]]);
+                self.vht_cap = Some((cap_info, rx_mcs_map));
+            }
+            192 if len >= 5 => {
+                self.vht_op = Some((body[0], body[1]));
+            }
+            221 if len >= 7
+                && body[0..4] == WMM_OUI_TYPE
+                && (body[4] == 0x00 || body[4] == 0x01)
+                && body[5] == 0x01 =>
+            {
+                self.wmm = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> ParsedLinkIes {
+        build_parsed_link_ies(
+            self.wmm,
+            self.ht_cap,
+            self.ht_op,
+            self.vht_cap,
+            self.vht_op,
+            self.ht_channel,
+        )
+    }
+}
+
+fn parse_beacon_ies_into<'a>(ies: &'a [u8], supported_rates: &mut Vec<u8>) -> ParsedBeaconIes<'a> {
+    supported_rates.clear();
+    let mut ssid: Option<&'a str> = None;
+    let mut ds_channel: Option<u8> = None;
+    let mut rsn_slice: Option<&'a [u8]> = None;
+    let mut rsn_parsed: Option<RsnInfo> = None;
+    let mut link = LinkIeAccum::default();
 
     let mut off = 0usize;
     while off + 2 <= ies.len() {
@@ -677,44 +854,78 @@ fn parse_link_ies(ies: &[u8]) -> ParsedLinkIes {
         }
         let body = &ies[off + 2..off + 2 + len];
         match id {
-            45 if len >= 26 => {
-                let cap_info = u16::from_le_bytes([body[0], body[1]]);
-                let ampdu_params = body[2];
-                let rx_mcs_mask = [body[3], body[4]];
-                ht_cap = Some((cap_info, ampdu_params, rx_mcs_mask));
-            }
-            61 if len >= 1 => {
-                ht_channel = Some(body[0]);
-                if len >= 22 {
-                    let secondary = match body[1] & 0x03 {
-                        1 => SecondaryChannel::Above,
-                        3 => SecondaryChannel::Below,
-                        _ => SecondaryChannel::None,
-                    };
-                    let sta_width_40 = (body[1] & 0x04) != 0;
-                    ht_op = Some((body[0], secondary, sta_width_40));
+            0 if len <= 32 => {
+                if !body.iter().all(|&b| b == 0)
+                    && let Ok(s) = core::str::from_utf8(body)
+                {
+                    ssid = Some(s);
                 }
             }
-            191 if len >= 12 => {
-                let cap_info = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-                let rx_mcs_map = u16::from_le_bytes([body[4], body[5]]);
-                vht_cap = Some((cap_info, rx_mcs_map));
+            1 | 50 => {
+                let rem = 16usize.saturating_sub(supported_rates.len());
+                let take = body.len().min(rem);
+                if take > 0 {
+                    if supported_rates.capacity() == 0 {
+                        supported_rates.reserve(take.max(8));
+                    }
+                    supported_rates.extend_from_slice(&body[..take]);
+                }
             }
-            192 if len >= 5 => {
-                vht_op = Some((body[0], body[1]));
+            3 if len == 1 => {
+                ds_channel = Some(body[0]);
             }
-            221 if len >= 7
-                && body[0..4] == WMM_OUI_TYPE
-                && (body[4] == 0x00 || body[4] == 0x01)
-                && body[5] == 0x01 =>
-            {
-                wmm = true;
+            48 => {
+                if let Some(parsed) = RsnInfo::parse(body) {
+                    rsn_slice = Some(&ies[off..off + 2 + len]);
+                    rsn_parsed = Some(parsed);
+                }
             }
-            _ => {}
+            _ => link.feed(id, body),
         }
         off += 2 + len;
     }
 
+    ParsedBeaconIes {
+        ssid,
+        ds_channel,
+        rsn_slice,
+        rsn_parsed,
+        link_ies: link.finish(),
+    }
+}
+
+fn finalize_beacon_meta(
+    rx_freq_mhz: u16,
+    ds_channel: Option<u8>,
+    ht_channel: Option<u8>,
+    privacy: bool,
+    rsn_parsed: Option<RsnInfo>,
+) -> (u8, u16, SecurityKind, [u8; 4]) {
+    let channel = freq_mhz_to_channel(rx_freq_mhz)
+        .or(ds_channel)
+        .or(ht_channel)
+        .unwrap_or(0);
+    let freq_mhz = if rx_freq_mhz != 0 {
+        rx_freq_mhz
+    } else {
+        channel_to_freq_mhz(channel).unwrap_or(0)
+    };
+    let (security, group_cipher) = match rsn_parsed {
+        Some(rsn) => (rsn.security_kind(), rsn.group_cipher),
+        None if !privacy => (SecurityKind::Open, [0; 4]),
+        None => (SecurityKind::Unsupported, [0; 4]),
+    };
+    (channel, freq_mhz, security, group_cipher)
+}
+
+fn build_parsed_link_ies(
+    wmm: bool,
+    ht_cap: Option<(u16, u8, [u8; 2])>,
+    ht_op: Option<(u8, SecondaryChannel, bool)>,
+    vht_cap: Option<(u32, u16)>,
+    vht_op: Option<(u8, u8)>,
+    ht_channel: Option<u8>,
+) -> ParsedLinkIes {
     let ht = ht_cap.map(|(cap_info, ampdu_params, rx_mcs_mask)| {
         let (has_op, primary_channel, secondary_channel, sta_chan_width_40) = match ht_op {
             Some((pri, sec, w40)) => (true, pri, sec, w40),
@@ -752,6 +963,21 @@ fn parse_link_ies(ies: &[u8]) -> ParsedLinkIes {
     }
 }
 
+fn parse_link_ies(ies: &[u8]) -> ParsedLinkIes {
+    let mut link = LinkIeAccum::default();
+    let mut off = 0usize;
+    while off + 2 <= ies.len() {
+        let id = ies[off];
+        let len = ies[off + 1] as usize;
+        if off + 2 + len > ies.len() {
+            break;
+        }
+        link.feed(id, &ies[off + 2..off + 2 + len]);
+        off += 2 + len;
+    }
+    link.finish()
+}
+
 /// Parses an 802.11 Beacon or Probe Response management frame (without FCS).
 pub fn parse_beacon_or_probe(
     frame: &[u8],
@@ -759,97 +985,40 @@ pub fn parse_beacon_or_probe(
     rssi_dbm: i8,
     now_ns: u64,
 ) -> Option<BssInfo> {
-    if frame.len() < 36 {
-        return None;
-    }
-    let fc = u16::from_le_bytes([frame[0], frame[1]]);
-    if (fc & 0x000C) != FC_TYPE_MGMT {
-        return None;
-    }
-    let subtype = fc & 0x00F0;
-    if subtype != FC_SUBTYPE_BEACON && subtype != FC_SUBTYPE_PROBE_RESP {
-        return None;
-    }
-    let mut bssid = [0u8; 6];
-    bssid.copy_from_slice(&frame[16..22]);
-    let beacon_interval = u16::from_le_bytes([frame[32], frame[33]]);
-    let capability_info = u16::from_le_bytes([frame[34], frame[35]]);
-    let privacy = (capability_info & 0x0010) != 0;
-
-    let mut ssid = String::new();
-    let mut ds_channel: Option<u8> = None;
-    let mut rsn_raw: Vec<u8> = Vec::new();
-    let mut rsn_parsed: Option<RsnInfo> = None;
-    let mut supported_rates: Vec<u8> = Vec::new();
-
-    let mut off = 36usize;
-    while off + 2 <= frame.len() {
-        let id = frame[off];
-        let len = frame[off + 1] as usize;
-        if off + 2 + len > frame.len() {
-            break;
-        }
-        let body = &frame[off + 2..off + 2 + len];
-        match id {
-            0 if len <= 32 => {
-                if !body.iter().all(|&b| b == 0)
-                    && let Ok(s) = core::str::from_utf8(body)
-                {
-                    ssid = String::from(s);
-                }
-            }
-            1 | 50 => {
-                for &r in body {
-                    if supported_rates.len() < 16 {
-                        supported_rates.push(r);
-                    }
-                }
-            }
-            3 if len == 1 => {
-                ds_channel = Some(body[0]);
-            }
-            48 => {
-                if let Some(parsed) = RsnInfo::parse(body) {
-                    rsn_raw = frame[off..off + 2 + len].to_vec();
-                    rsn_parsed = Some(parsed);
-                }
-            }
-            _ => {}
-        }
-        off += 2 + len;
-    }
-    let link_ies = parse_link_ies(&frame[36..]);
-
-    let channel = freq_mhz_to_channel(rx_freq_mhz)
-        .or(ds_channel)
-        .or(link_ies.ht_channel)
-        .unwrap_or(0);
-    let freq_mhz = if rx_freq_mhz != 0 {
-        rx_freq_mhz
-    } else {
-        channel_to_freq_mhz(channel).unwrap_or(0)
+    let hdr = parse_beacon_header(frame)?;
+    let mut supported_rates = Vec::new();
+    let ies = parse_beacon_ies_into(&frame[36..], &mut supported_rates);
+    let ssid = match ies.ssid {
+        Some(s) => String::from(s),
+        None => String::new(),
     };
-    let (security, group_cipher) = match rsn_parsed {
-        Some(rsn) => (rsn.security_kind(), rsn.group_cipher),
-        None if !privacy => (SecurityKind::Open, [0; 4]),
-        None => (SecurityKind::Unsupported, [0; 4]),
+    let rsn_ie = match ies.rsn_slice {
+        Some(r) => r.to_vec(),
+        None => Vec::new(),
     };
+    let (channel, freq_mhz, security, group_cipher) = finalize_beacon_meta(
+        rx_freq_mhz,
+        ies.ds_channel,
+        ies.link_ies.ht_channel,
+        hdr.privacy,
+        ies.rsn_parsed,
+    );
 
     Some(BssInfo {
-        bssid,
+        bssid: hdr.bssid,
         ssid,
         channel,
         freq_mhz,
         rssi_dbm,
-        beacon_interval,
-        capability_info,
+        beacon_interval: hdr.beacon_interval,
+        capability_info: hdr.capability_info,
         security,
         group_cipher,
-        rsn_ie: rsn_raw,
+        rsn_ie,
         supported_rates,
-        wmm: link_ies.wmm,
-        ht: link_ies.ht,
-        vht: link_ies.vht,
+        wmm: ies.link_ies.wmm,
+        ht: ies.link_ies.ht,
+        vht: ies.link_ies.vht,
         last_seen_ns: now_ns,
     })
 }
@@ -862,51 +1031,61 @@ fn push_mgmt_hdr(
     bssid: [u8; 6],
     seq: u16,
 ) {
-    out.extend_from_slice(&(FC_TYPE_MGMT | subtype).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // duration
-    out.extend_from_slice(&dst);
-    out.extend_from_slice(&src);
-    out.extend_from_slice(&bssid);
-    out.extend_from_slice(&(seq << 4).to_le_bytes());
+    let mut hdr = [0u8; 24];
+    hdr[0..2].copy_from_slice(&(FC_TYPE_MGMT | subtype).to_le_bytes());
+    hdr[4..10].copy_from_slice(&dst);
+    hdr[10..16].copy_from_slice(&src);
+    hdr[16..22].copy_from_slice(&bssid);
+    hdr[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    out.extend_from_slice(&hdr);
+}
+
+/// Writes an 802.11 Open System Authentication Request (`30` bytes) directly into `out`.
+pub fn build_auth_req_into(bssid: [u8; 6], sta_mac: [u8; 6], seq: u16, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(30);
+    push_mgmt_hdr(out, FC_SUBTYPE_AUTH, bssid, sta_mac, bssid, seq);
+    out.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
 }
 
 /// Builds an 802.11 Open System Authentication Request (algorithm=0, seq=1, status=0).
 pub fn build_auth_req(bssid: [u8; 6], sta_mac: [u8; 6], seq: u16) -> Vec<u8> {
     let mut frame = Vec::with_capacity(30);
-    push_mgmt_hdr(&mut frame, FC_SUBTYPE_AUTH, bssid, sta_mac, bssid, seq);
-    frame.extend_from_slice(&0u16.to_le_bytes()); // Open System
-    frame.extend_from_slice(&1u16.to_le_bytes()); // Transaction seq 1
-    frame.extend_from_slice(&0u16.to_le_bytes()); // Status code 0
+    build_auth_req_into(bssid, sta_mac, seq, &mut frame);
     frame
 }
 
-/// Builds an 802.11 Association Request frame for either Open or WPA2-PSK CCMP networks.
-pub fn build_assoc_req(
+/// Builds an 802.11 Association Request frame directly into `out` without allocating when `out`
+/// holds capacity.
+pub fn build_assoc_req_into(
     bss: &BssInfo,
     sta_mac: [u8; 6],
     seq: u16,
     sta_rsn_ie: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(96);
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(128);
     push_mgmt_hdr(
-        &mut frame,
+        out,
         FC_SUBTYPE_ASSOC_REQ,
         bss.bssid,
         sta_mac,
         bss.bssid,
         seq,
     );
-    let cap: u16 = 0x0421 | if sta_rsn_ie.is_some() { 0x0010 } else { 0 }; // ESS | ShortPreamble | ShortSlot [| Privacy]
-    frame.extend_from_slice(&cap.to_le_bytes());
-    frame.extend_from_slice(&10u16.to_le_bytes()); // Listen interval
+    let cap: u16 = 0x0421 | if sta_rsn_ie.is_some() { 0x0010 } else { 0 };
+    let mut fixed = [0u8; 4];
+    fixed[0..2].copy_from_slice(&cap.to_le_bytes());
+    fixed[2..4].copy_from_slice(&10u16.to_le_bytes());
+    out.extend_from_slice(&fixed);
 
-    // SSID IE (0)
     let ssid_b = bss.ssid.as_bytes();
-    frame.push(0);
-    frame.push(ssid_b.len().min(32) as u8);
-    frame.extend_from_slice(&ssid_b[..ssid_b.len().min(32)]);
+    let ssid_len = ssid_b.len().min(32);
+    out.push(0);
+    out.push(ssid_len as u8);
+    out.extend_from_slice(&ssid_b[..ssid_len]);
 
-    // Supported Rates IE (1) & Extended Supported Rates IE (50)
     let default_rates: &[u8] = if bss.freq_mhz >= 5000 {
         &[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C]
     } else {
@@ -918,25 +1097,24 @@ pub fn build_assoc_req(
         &bss.supported_rates
     };
     let first_len = rates.len().min(8);
-    frame.push(1);
-    frame.push(first_len as u8);
-    frame.extend_from_slice(&rates[..first_len]);
+    out.push(1);
+    out.push(first_len as u8);
+    out.extend_from_slice(&rates[..first_len]);
     if rates.len() > 8 {
         let ext = &rates[8..rates.len().min(16)];
-        frame.push(50);
-        frame.push(ext.len() as u8);
-        frame.extend_from_slice(ext);
+        out.push(50);
+        out.push(ext.len() as u8);
+        out.extend_from_slice(ext);
     }
 
     if let Some(rsn) = sta_rsn_ie {
-        frame.extend_from_slice(rsn);
+        out.extend_from_slice(rsn);
     }
 
-    // Advertise HT Capabilities (IE 45) when the AP advertises 802.11n HT.
     if bss.ht.is_some() {
         let mut ht_ie = [0u8; 28];
-        ht_ie[0] = 45; // HT Capabilities Element ID
-        ht_ie[1] = 26; // Fixed body length
+        ht_ie[0] = 45;
+        ht_ie[1] = 26;
         let ht_cap: u16 = HT_CAP_LDPC
             | HT_CAP_SUPP_WIDTH_40
             | HT_CAP_SMPS_DISABLED
@@ -945,44 +1123,62 @@ pub fn build_assoc_req(
             | HT_CAP_TX_STBC
             | HT_CAP_RX_STBC_1SS;
         ht_ie[2..4].copy_from_slice(&ht_cap.to_le_bytes());
-        // Max A-MPDU exponent = 3 (64 KiB), min MPDU spacing = 5 (4 us).
         ht_ie[4] = (5 << 2) | 3;
-        // Supported MCS 0..15 (2 spatial streams).
         ht_ie[5] = 0xFF;
         ht_ie[6] = 0xFF;
-        frame.extend_from_slice(&ht_ie);
+        out.extend_from_slice(&ht_ie);
     }
 
-    // Advertise VHT Capabilities (IE 191) on 5 GHz when the AP advertises 802.11ac VHT.
     if bss.freq_mhz >= 5000 && bss.ht.is_some() && bss.vht.is_some() {
         let mut vht_ie = [0u8; 14];
-        vht_ie[0] = 191; // VHT Capabilities Element ID
-        vht_ie[1] = 12;  // Fixed body length
+        vht_ie[0] = 191;
+        vht_ie[1] = 12;
         let vht_cap: u32 = VHT_CAP_RX_LDPC
             | VHT_CAP_SGI_80
             | VHT_CAP_TX_STBC
             | VHT_CAP_RX_STBC_1SS
             | (7 << VHT_CAP_MAX_AMPDU_SHIFT);
         vht_ie[2..6].copy_from_slice(&vht_cap.to_le_bytes());
-        // RX & TX MCS maps: NSS 1 = MCS 0..9 (2), NSS 2 = MCS 0..9 (2), NSS 3..8 = unsupported (3).
         vht_ie[6..8].copy_from_slice(&0xFFFAu16.to_le_bytes());
         vht_ie[10..12].copy_from_slice(&0xFFFAu16.to_le_bytes());
-        frame.extend_from_slice(&vht_ie);
+        out.extend_from_slice(&vht_ie);
     }
 
-    // Advertise WMM Information Element (IE 221) whenever the AP supports WMM or HT/VHT.
     if bss.wmm || bss.ht.is_some() {
-        frame.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00]);
+        out.extend_from_slice(&[221, 7, 0x00, 0x50, 0xF2, 0x02, 0x00, 0x01, 0x00]);
     }
+}
 
+/// Builds an 802.11 Association Request frame for either Open or WPA2-PSK CCMP networks.
+pub fn build_assoc_req(
+    bss: &BssInfo,
+    sta_mac: [u8; 6],
+    seq: u16,
+    sta_rsn_ie: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(128);
+    build_assoc_req_into(bss, sta_mac, seq, sta_rsn_ie, &mut frame);
     frame
+}
+
+/// Builds an 802.11 Deauthentication frame directly into `out`.
+pub fn build_deauth_into(
+    bssid: [u8; 6],
+    sta_mac: [u8; 6],
+    seq: u16,
+    reason_code: u16,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(26);
+    push_mgmt_hdr(out, FC_SUBTYPE_DEAUTH, bssid, sta_mac, bssid, seq);
+    out.extend_from_slice(&reason_code.to_le_bytes());
 }
 
 /// Builds an 802.11 Deauthentication frame (default reason 3 = STA leaving BSS).
 pub fn build_deauth(bssid: [u8; 6], sta_mac: [u8; 6], seq: u16, reason_code: u16) -> Vec<u8> {
     let mut frame = Vec::with_capacity(26);
-    push_mgmt_hdr(&mut frame, FC_SUBTYPE_DEAUTH, bssid, sta_mac, bssid, seq);
-    frame.extend_from_slice(&reason_code.to_le_bytes());
+    build_deauth_into(bssid, sta_mac, seq, reason_code, &mut frame);
     frame
 }
 
@@ -1067,6 +1263,62 @@ pub fn parse_mgmt_response(frame: &[u8]) -> Option<MgmtResponse> {
     }
 }
 
+/// Zero-allocation Ethernet II slice view yielded from a decapsulated 802.11 Data / A-MSDU frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecappedEthFrameRef<'a> {
+    pub dst_mac: &'a [u8],
+    pub src_mac: &'a [u8],
+    pub eth_type_and_payload: &'a [u8],
+}
+
+impl<'a> DecappedEthFrameRef<'a> {
+    /// Writes this Ethernet II frame directly into `out` without allocating when `out` has capacity.
+    #[inline]
+    pub fn write_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        let mut hdr = [0u8; 12];
+        hdr[0..6].copy_from_slice(self.dst_mac);
+        hdr[6..12].copy_from_slice(self.src_mac);
+        out.reserve(12 + self.eth_type_and_payload.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(self.eth_type_and_payload);
+    }
+}
+
+/// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP QoS Data frame inside
+/// caller buffer `out` with zero heap allocations once `out` has capacity.
+#[inline]
+pub fn encap_eth_to_80211_qos_data_into(
+    bssid: [u8; 6],
+    eth_frame: &[u8],
+    seq: u16,
+    tid: u8,
+    protected: bool,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if eth_frame.len() < 14 {
+        return None;
+    }
+    let payload = &eth_frame[14..];
+    let fc =
+        FC_TYPE_DATA | FC_SUBTYPE_QOS_DATA | FC_TO_DS | if protected { FC_PROTECTED } else { 0 };
+    let mut hdr = [0u8; 34];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(&bssid);
+    hdr[10..16].copy_from_slice(&eth_frame[6..12]);
+    hdr[16..22].copy_from_slice(&eth_frame[0..6]);
+    hdr[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    hdr[24..26].copy_from_slice(&((tid & 0x0F) as u16).to_le_bytes());
+    hdr[26..32].copy_from_slice(&LLC_SNAP_HDR);
+    hdr[32..34].copy_from_slice(&eth_frame[12..14]);
+
+    out.clear();
+    out.reserve(34 + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    Some(())
+}
+
 /// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP QoS Data frame (26-byte
 /// MAC header + LLC/SNAP) required for 802.11n HT and 802.11ac VHT transmission.
 pub fn encap_eth_to_80211_qos_data(
@@ -1079,24 +1331,39 @@ pub fn encap_eth_to_80211_qos_data(
     if eth_frame.len() < 14 {
         return None;
     }
-    let dst_mac = &eth_frame[0..6];
-    let src_mac = &eth_frame[6..12];
-    let eth_type = &eth_frame[12..14];
-    let payload = &eth_frame[14..];
-
-    let mut out = Vec::with_capacity(26 + 8 + payload.len());
-    let fc = FC_TYPE_DATA | FC_SUBTYPE_QOS_DATA | FC_TO_DS | if protected { FC_PROTECTED } else { 0 };
-    out.extend_from_slice(&fc.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&bssid); // Addr1 = RA / BSSID
-    out.extend_from_slice(src_mac); // Addr2 = TA / SA
-    out.extend_from_slice(dst_mac); // Addr3 = DA
-    out.extend_from_slice(&(seq << 4).to_le_bytes());
-    out.extend_from_slice(&((tid & 0x0F) as u16).to_le_bytes()); // QoS Control
-    out.extend_from_slice(&LLC_SNAP_HDR);
-    out.extend_from_slice(eth_type);
-    out.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(26 + 8 + (eth_frame.len() - 14));
+    encap_eth_to_80211_qos_data_into(bssid, eth_frame, seq, tid, protected, &mut out)?;
     Some(out)
+}
+
+/// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP Data frame directly into
+/// caller buffer `out` with zero heap allocations once `out` has capacity.
+pub fn encap_eth_to_80211_data_into(
+    bssid: [u8; 6],
+    eth_frame: &[u8],
+    seq: u16,
+    protected: bool,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if eth_frame.len() < 14 {
+        return None;
+    }
+    let payload = &eth_frame[14..];
+    let fc = FC_TYPE_DATA | FC_TO_DS | if protected { FC_PROTECTED } else { 0 };
+    let mut hdr = [0u8; 32];
+    hdr[0..2].copy_from_slice(&fc.to_le_bytes());
+    hdr[4..10].copy_from_slice(&bssid);
+    hdr[10..16].copy_from_slice(&eth_frame[6..12]);
+    hdr[16..22].copy_from_slice(&eth_frame[0..6]);
+    hdr[22..24].copy_from_slice(&(seq << 4).to_le_bytes());
+    hdr[24..30].copy_from_slice(&LLC_SNAP_HDR);
+    hdr[30..32].copy_from_slice(&eth_frame[12..14]);
+
+    out.clear();
+    out.reserve(32 + payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+    Some(())
 }
 
 /// Encapsulates a standard Ethernet II frame into an IEEE 802.11 STA->AP Data frame with LLC/SNAP.
@@ -1109,50 +1376,35 @@ pub fn encap_eth_to_80211_data(
     if eth_frame.len() < 14 {
         return None;
     }
-    let dst_mac = &eth_frame[0..6];
-    let src_mac = &eth_frame[6..12];
-    let eth_type = &eth_frame[12..14];
-    let payload = &eth_frame[14..];
-
-    let mut out = Vec::with_capacity(24 + 8 + payload.len());
-    let fc = FC_TYPE_DATA | FC_TO_DS | if protected { FC_PROTECTED } else { 0 };
-    out.extend_from_slice(&fc.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&bssid); // Addr1 = RA / BSSID
-    out.extend_from_slice(src_mac); // Addr2 = TA / SA
-    out.extend_from_slice(dst_mac); // Addr3 = DA
-    out.extend_from_slice(&(seq << 4).to_le_bytes());
-    out.extend_from_slice(&LLC_SNAP_HDR);
-    out.extend_from_slice(eth_type);
-    out.extend_from_slice(payload);
+    let mut out = Vec::with_capacity(24 + 8 + (eth_frame.len() - 14));
+    encap_eth_to_80211_data_into(bssid, eth_frame, seq, protected, &mut out)?;
     Some(out)
 }
 
-/// Decapsulates a decrypted IEEE 802.11 AP->STA Data or QoS Data frame (including 802.11n/ac/ax
-/// A-MSDU aggregates) into one or more standard Ethernet II frames.
-pub fn decap_80211_data_to_eth_frames(frame: &[u8]) -> Vec<Vec<u8>> {
+/// Decapsulates an IEEE 802.11 AP->STA Data or QoS Data frame (including A-MSDU aggregates)
+/// without any heap allocations by streaming zero-copy [`DecappedEthFrameRef`] slices to `on_frame`.
+#[inline]
+pub fn visit_decap_80211_data_to_eth_refs<'a>(
+    frame: &'a [u8],
+    mut on_frame: impl FnMut(DecappedEthFrameRef<'a>),
+) -> usize {
     if frame.len() < 24 + 8 {
-        return Vec::new();
+        return 0;
     }
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
-    if (fc & 0x000C) != FC_TYPE_DATA {
-        return Vec::new();
-    }
-    // Expect infrastructure AP -> STA (FromDS=1, ToDS=0)
-    if (fc & (FC_TO_DS | FC_FROM_DS)) != FC_FROM_DS {
-        return Vec::new();
+    if (fc & 0x000C) != FC_TYPE_DATA || (fc & (FC_TO_DS | FC_FROM_DS)) != FC_FROM_DS {
+        return 0;
     }
     let subtype = fc & 0x00F0;
-    // Ignore Null Data frames (subtype 4 or 12)
     if (subtype & 0x0040) != 0 {
-        return Vec::new();
+        return 0;
     }
     let is_qos = (subtype & FC_SUBTYPE_QOS_DATA) != 0;
     let mut hdr_len = 24usize;
     let mut is_amsdu = false;
     if is_qos {
         if frame.len() < 26 {
-            return Vec::new();
+            return 0;
         }
         let qos_ctrl = u16::from_le_bytes([frame[24], frame[25]]);
         is_amsdu = (qos_ctrl & 0x0080) != 0;
@@ -1162,15 +1414,13 @@ pub fn decap_80211_data_to_eth_frames(frame: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     if frame.len() < hdr_len + 8 {
-        return Vec::new();
+        return 0;
     }
 
     if is_amsdu {
-        let mut out = Vec::new();
+        let mut count = 0usize;
         let mut off = hdr_len;
-        while off + 14 + 8 <= frame.len() && out.len() < 64 {
-            let da = &frame[off..off + 6];
-            let sa = &frame[off + 6..off + 12];
+        while off + 14 + 8 <= frame.len() && count < 64 {
             let msdu_len = u16::from_be_bytes([frame[off + 12], frame[off + 13]]) as usize;
             let body_start = off + 14;
             let body_end = body_start.saturating_add(msdu_len);
@@ -1178,11 +1428,12 @@ pub fn decap_80211_data_to_eth_frames(frame: &[u8]) -> Vec<Vec<u8>> {
                 break;
             }
             if frame[body_start..body_start + 6] == LLC_SNAP_HDR {
-                let mut eth = Vec::with_capacity(14 + msdu_len - 8);
-                eth.extend_from_slice(da);
-                eth.extend_from_slice(sa);
-                eth.extend_from_slice(&frame[body_start + 6..body_end]);
-                out.push(eth);
+                on_frame(DecappedEthFrameRef {
+                    dst_mac: &frame[off..off + 6],
+                    src_mac: &frame[off + 6..off + 12],
+                    eth_type_and_payload: &frame[body_start + 6..body_end],
+                });
+                count += 1;
             }
             let sub_total = 14 + msdu_len;
             let padded = (sub_total + 3) & !3;
@@ -1191,31 +1442,73 @@ pub fn decap_80211_data_to_eth_frames(frame: &[u8]) -> Vec<Vec<u8>> {
                 _ => break,
             }
         }
-        return out;
+        return count;
     }
 
     let snap = &frame[hdr_len..hdr_len + 8];
     if snap[..6] != LLC_SNAP_HDR {
-        return Vec::new();
+        return 0;
     }
-    let dst_mac = &frame[4..10]; // Addr1 = DA
-    let src_mac = &frame[16..22]; // Addr3 = SA
-    let payload = &frame[hdr_len + 8..];
+    on_frame(DecappedEthFrameRef {
+        dst_mac: &frame[4..10],
+        src_mac: &frame[16..22],
+        eth_type_and_payload: &frame[hdr_len + 6..],
+    });
+    1
+}
 
-    let mut eth = Vec::with_capacity(14 + payload.len());
-    eth.extend_from_slice(dst_mac);
-    eth.extend_from_slice(src_mac);
-    eth.extend_from_slice(&snap[6..8]);
-    eth.extend_from_slice(payload);
-    alloc::vec![eth]
+/// Decapsulates a decrypted IEEE 802.11 AP->STA Data or QoS Data frame (including A-MSDU) into
+/// `out` while recycling pre-allocated Ethernet buffers via `spare` (`0` steady-state allocations).
+pub fn decap_80211_data_to_eth_frames_into(
+    frame: &[u8],
+    out: &mut Vec<Vec<u8>>,
+    spare: &mut Vec<Vec<u8>>,
+) {
+    spare.append(out);
+    visit_decap_80211_data_to_eth_refs(frame, |eth_ref| {
+        let mut buf = spare.pop().unwrap_or_default();
+        eth_ref.write_into(&mut buf);
+        out.push(buf);
+    });
+}
+
+/// Decapsulates a decrypted IEEE 802.11 AP->STA Data or QoS Data frame (including 802.11n/ac/ax
+/// A-MSDU aggregates) into one or more standard Ethernet II frames.
+pub fn decap_80211_data_to_eth_frames(frame: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    visit_decap_80211_data_to_eth_refs(frame, |eth_ref| {
+        let mut eth = Vec::with_capacity(12 + eth_ref.eth_type_and_payload.len());
+        eth_ref.write_into(&mut eth);
+        out.push(eth);
+    });
+    out
+}
+
+/// Decapsulates a single non-A-MSDU (or 1-subframe A-MSDU) 802.11 Data frame directly into `out`
+/// with zero heap allocations once `out` has capacity.
+#[inline]
+pub fn decap_80211_data_to_eth_into(frame: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let mut matched: Option<DecappedEthFrameRef<'_>> = None;
+    let mut count = 0usize;
+    visit_decap_80211_data_to_eth_refs(frame, |eth_ref| {
+        count += 1;
+        if count == 1 {
+            matched = Some(eth_ref);
+        }
+    });
+    if count == 1
+        && let Some(eth_ref) = matched
+    {
+        eth_ref.write_into(out);
+        Some(())
+    } else {
+        None
+    }
 }
 
 /// Convenience helper decapsulating a single non-A-MSDU 802.11 Data frame to Ethernet II.
 pub fn decap_80211_data_to_eth(frame: &[u8]) -> Option<Vec<u8>> {
-    let mut frames = decap_80211_data_to_eth_frames(frame);
-    if frames.len() == 1 {
-        frames.pop()
-    } else {
-        None
-    }
+    let mut out = Vec::new();
+    decap_80211_data_to_eth_into(frame, &mut out)?;
+    Some(out)
 }

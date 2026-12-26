@@ -326,12 +326,23 @@ pub fn parse_uvc_config(cfg: &[u8]) -> Result<UvcDeviceDescriptor, UvcError> {
     let mut vc_iface: Option<u8> = None;
     let mut vc_version: Option<UvcVersion> = None;
     let mut vc_clock_hz = 0u32;
-    let mut vc_linked_vs: Vec<u8> = Vec::new();
+    let mut vc_linked_stack = [0u8; 32];
+    let mut vc_linked_len = 0usize;
+    let mut vc_linked_overflow: Vec<u8> = Vec::new();
     let mut vs_iface: Option<u8> = None;
     let mut vs_input_ep: Option<u8> = None;
-    let mut endpoints: Vec<UvcStreamEndpoint> = Vec::new();
-    let mut formats: Vec<UvcFormatDesc> = Vec::new();
+    let mut endpoints: Vec<UvcStreamEndpoint> = Vec::with_capacity(2);
+    let mut formats: Vec<UvcFormatDesc> = Vec::with_capacity(2);
     let mut active_format_idx: Option<usize> = None;
+
+    let linked_contains = |stack: &[u8; 32], slen: usize, over: &[u8], iface: u8| -> bool {
+        if over.is_empty() {
+            stack[..slen].contains(&iface)
+        } else {
+            over.contains(&iface)
+        }
+    };
+    let linked_empty = |slen: usize, over: &[u8]| -> bool { slen == 0 && over.is_empty() };
 
     let mut pos = 0usize;
     while pos < cfg.len() {
@@ -363,7 +374,13 @@ pub fn parse_uvc_config(cfg: &[u8]) -> Result<UvcDeviceDescriptor, UvcError> {
                     active = ActiveIface::Vc(iface_num);
                 } else if cls == USB_CLASS_VIDEO && sub == UVC_SUBCLASS_STREAMING {
                     if vs_iface.is_none()
-                        && (vc_linked_vs.is_empty() || vc_linked_vs.contains(&iface_num))
+                        && (linked_empty(vc_linked_len, &vc_linked_overflow)
+                            || linked_contains(
+                                &vc_linked_stack,
+                                vc_linked_len,
+                                &vc_linked_overflow,
+                                iface_num,
+                            ))
                     {
                         vs_iface = Some(iface_num);
                     }
@@ -400,8 +417,15 @@ pub fn parse_uvc_config(cfg: &[u8]) -> Result<UvcDeviceDescriptor, UvcError> {
                             }
                             vc_version = Some(ver);
                             vc_clock_hz = clock;
-                            vc_linked_vs.clear();
-                            vc_linked_vs.extend_from_slice(&desc[12..12 + in_collection]);
+                            let list = &desc[12..12 + in_collection];
+                            vc_linked_overflow.clear();
+                            if list.len() <= vc_linked_stack.len() {
+                                vc_linked_stack[..list.len()].copy_from_slice(list);
+                                vc_linked_len = list.len();
+                            } else {
+                                vc_linked_len = 0;
+                                vc_linked_overflow.extend_from_slice(list);
+                            }
                         }
                     }
                     ActiveIface::Vs { iface, .. } if vs_iface == Some(iface) => match subtype {
@@ -576,7 +600,14 @@ pub fn parse_uvc_config(cfg: &[u8]) -> Result<UvcDeviceDescriptor, UvcError> {
     let version = vc_version.ok_or(UvcError::MalformedDescriptor("missing VC_HEADER"))?;
     let vc_interface = vc_iface.ok_or(UvcError::MalformedDescriptor("missing VC interface"))?;
     let vs_interface = vs_iface.ok_or(UvcError::MalformedDescriptor("missing VS interface"))?;
-    if !vc_linked_vs.is_empty() && !vc_linked_vs.contains(&vs_interface) {
+    if !linked_empty(vc_linked_len, &vc_linked_overflow)
+        && !linked_contains(
+            &vc_linked_stack,
+            vc_linked_len,
+            &vc_linked_overflow,
+            vs_interface,
+        )
+    {
         return Err(UvcError::MalformedDescriptor(
             "VS interface not listed in VC_HEADER collection",
         ));
@@ -1571,12 +1602,20 @@ impl UvcReplayDevice {
             .map_err(|_| UvcError::Unauthorized)
     }
 
-    fn owned_endpoint_addrs(&self) -> Vec<u8> {
-        self.parsed_uvc
-            .endpoints
-            .iter()
-            .map(|e| e.ep_addr)
-            .collect()
+    fn collect_endpoint_addrs(&self, stack: &mut [u8; 16], overflow: &mut Vec<u8>) -> usize {
+        let eps = &self.parsed_uvc.endpoints;
+        if eps.len() <= stack.len() {
+            for (i, e) in eps.iter().enumerate() {
+                stack[i] = e.ep_addr;
+            }
+            eps.len()
+        } else {
+            overflow.reserve(eps.len());
+            for e in eps {
+                overflow.push(e.ep_addr);
+            }
+            0
+        }
     }
 }
 
@@ -1589,11 +1628,9 @@ impl MediatedUsbHost for UvcReplayDevice {
         {
             return Err(ENODEV);
         }
-        let endpoints = self
-            .parsed_uvc
-            .endpoints
-            .iter()
-            .map(|e| UsbEndpointDesc {
+        let mut endpoints = Vec::with_capacity(self.parsed_uvc.endpoints.len());
+        for e in &self.parsed_uvc.endpoints {
+            endpoints.push(UsbEndpointDesc {
                 ep_addr: e.ep_addr,
                 attrs: match e.mode {
                     UvcTransferMode::Bulk => 2,
@@ -1602,8 +1639,8 @@ impl MediatedUsbHost for UvcReplayDevice {
                 mps: e.max_packet_size,
                 burst: 0,
                 interval: 0,
-            })
-            .collect();
+            });
+        }
         self.grants.record_granted();
         Ok(UsbInterfaceDesc {
             vendor_id: vid,
@@ -1632,16 +1669,23 @@ impl MediatedUsbHost for UvcReplayDevice {
         if !self.connected || pinned != Some(self.instance_id) {
             return Err(ENODEV);
         }
-        let eps = self.owned_endpoint_addrs();
-        let validated =
-            match validate_usb_control_setup(setup, iface, &eps, self.device_iface_count) {
-                Ok(v) => v,
-                Err(EACCES) => {
-                    self.grants.record_unauthorized();
-                    return Err(EACCES);
-                }
-                Err(e) => return Err(e),
-            };
+        let mut ep_stack = [0u8; 16];
+        let mut ep_overflow = Vec::new();
+        let stack_len = self.collect_endpoint_addrs(&mut ep_stack, &mut ep_overflow);
+        let eps: &[u8] = if ep_overflow.is_empty() {
+            &ep_stack[..stack_len]
+        } else {
+            ep_overflow.as_slice()
+        };
+        let validated = match validate_usb_control_setup(setup, iface, eps, self.device_iface_count)
+        {
+            Ok(v) => v,
+            Err(EACCES) => {
+                self.grants.record_unauthorized();
+                return Err(EACCES);
+            }
+            Err(e) => return Err(e),
+        };
         if validated.dir_in {
             if data_in.len() < validated.w_length {
                 return Err(EINVAL);
@@ -1893,17 +1937,20 @@ impl UvcCameraDriver {
                 "config descriptor exceeds mediated EP0 control cap",
             ));
         }
-        let mut cfg_buf = vec![0u8; total_len];
+        let need_len = total_len.max(USB_MAX_BULK_LEN);
+        if self.pkt_buf.len() < need_len {
+            self.pkt_buf.resize(need_len, 0);
+        }
         let len_le = (total_len as u16).to_le_bytes();
         let full_setup = [0x80, 6, 0, DESC_TYPE_CONFIG, 0, 0, len_le[0], len_le[1]];
         let got_full = host
-            .usb_control(self.handle, full_setup, &[], &mut cfg_buf)
+            .usb_control(self.handle, full_setup, &[], &mut self.pkt_buf[..total_len])
             .map_err(map_usb_errno)?;
         if got_full != total_len {
             return Err(UvcError::MalformedDescriptor("truncated config descriptor"));
         }
 
-        let uvc = parse_uvc_config(&cfg_buf)?;
+        let uvc = parse_uvc_config(&self.pkt_buf[..total_len])?;
         if uvc.vs_interface != iface_desc.interface {
             return Err(UvcError::MalformedDescriptor(
                 "parsed VS interface mismatches granted interface",
@@ -2166,9 +2213,13 @@ pub struct UvcConfigSpec {
     pub clock_hz: u32,
 }
 
-/// Builds a standards-compliant USB configuration descriptor for a UVC 1.1 or 1.5 camera
-/// advertising the given formats and streaming endpoint (useful for deterministic replay tests).
-pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDesc]) -> Vec<u8> {
+/// Builds a standards-compliant USB configuration descriptor into caller buffer `out` with zero
+/// intermediate allocations (`1` exact buffer instead of `3` allocations).
+pub fn build_uvc_config_descriptor_into(
+    spec: &UvcConfigSpec,
+    formats: &[UvcFormatDesc],
+    out: &mut Vec<u8>,
+) {
     let UvcConfigSpec {
         version,
         vc_iface,
@@ -2182,9 +2233,35 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         UvcVersion::V1_1 => UVC_PROTO_11,
         UvcVersion::V1_5 => UVC_PROTO_15,
     };
-    let mut body = Vec::new();
-    // IAD associating VC + VS interfaces
-    body.extend_from_slice(&[
+    let cs_est: usize = formats
+        .iter()
+        .map(|f| {
+            let hdr = match f.pixel_format {
+                UvcPixelFormat::Yuy2 => 27,
+                UvcPixelFormat::Mjpeg => 11,
+            };
+            hdr + f.frames.len() * 30
+        })
+        .sum();
+    let in_hdr_len = 13 + formats.len();
+    let est_total = 9
+        + 8
+        + 9
+        + 13
+        + 9
+        + in_hdr_len
+        + cs_est
+        + if mode == UvcTransferMode::Isochronous {
+            9
+        } else {
+            0
+        }
+        + 7;
+    out.clear();
+    out.reserve(est_total);
+
+    out.extend_from_slice(&[9, DESC_TYPE_CONFIG, 0, 0, 2, 1, 0, 0x80, 250]);
+    out.extend_from_slice(&[
         8,
         DESC_TYPE_IAD,
         vc_iface,
@@ -2194,8 +2271,7 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         proto,
         0,
     ]);
-    // VC interface (alt 0, 0 eps)
-    body.extend_from_slice(&[
+    out.extend_from_slice(&[
         9,
         DESC_TYPE_INTERFACE,
         vc_iface,
@@ -2206,10 +2282,9 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         proto,
         0,
     ]);
-    // VC_HEADER (13 bytes: 1 streaming interface in collection)
     let bcd = version.bcd().to_le_bytes();
     let clk = clock_hz.to_le_bytes();
-    body.extend_from_slice(&[
+    out.extend_from_slice(&[
         13,
         DESC_TYPE_CS_INTERFACE,
         VC_HEADER,
@@ -2225,9 +2300,8 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         vs_iface,
     ]);
 
-    // VS interface alt 0 (for Bulk, endpoint sits on alt 0; for Iso, alt 0 is 0-bw and alt 1 carries ep)
     let alt0_eps = if mode == UvcTransferMode::Bulk { 1 } else { 0 };
-    body.extend_from_slice(&[
+    out.extend_from_slice(&[
         9,
         DESC_TYPE_INTERFACE,
         vs_iface,
@@ -2239,8 +2313,24 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         0,
     ]);
 
-    // Build VS class-specific format/frame descriptors first so VS_INPUT_HEADER.wTotalLength is exact.
-    let mut vs_cs = Vec::new();
+    let in_hdr_pos = out.len();
+    out.extend_from_slice(&[
+        in_hdr_len as u8,
+        DESC_TYPE_CS_INTERFACE,
+        VS_INPUT_HEADER,
+        formats.len() as u8,
+        0,
+        0,
+        ep_addr,
+        0,
+        1, // bTerminalLink
+        0,
+        0,
+        0,
+        1, // bControlSize
+    ]);
+    out.resize(out.len() + formats.len(), 0);
+
     for fmt in formats {
         match fmt.pixel_format {
             UvcPixelFormat::Yuy2 => {
@@ -2253,7 +2343,7 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
                 d[5..21].copy_from_slice(&UVC_GUID_YUY2);
                 d[21] = 16;
                 d[22] = fmt.default_frame_index;
-                vs_cs.extend_from_slice(&d);
+                out.extend_from_slice(&d);
                 for fr in &fmt.frames {
                     let mut f = [0u8; 30];
                     f[0] = 30;
@@ -2266,7 +2356,7 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
                     f[21..25].copy_from_slice(&fr.default_interval_100ns.to_le_bytes());
                     f[25] = 1;
                     f[26..30].copy_from_slice(&fr.default_interval_100ns.to_le_bytes());
-                    vs_cs.extend_from_slice(&f);
+                    out.extend_from_slice(&f);
                 }
             }
             UvcPixelFormat::Mjpeg => {
@@ -2276,9 +2366,9 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
                 d[2] = VS_FORMAT_MJPEG;
                 d[3] = fmt.format_index;
                 d[4] = fmt.frames.len() as u8;
-                d[5] = 0x01; // fixed size samples
+                d[5] = 0x01;
                 d[6] = fmt.default_frame_index;
-                vs_cs.extend_from_slice(&d);
+                out.extend_from_slice(&d);
                 for fr in &fmt.frames {
                     let mut f = [0u8; 30];
                     f[0] = 30;
@@ -2291,35 +2381,17 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
                     f[21..25].copy_from_slice(&fr.default_interval_100ns.to_le_bytes());
                     f[25] = 1;
                     f[26..30].copy_from_slice(&fr.default_interval_100ns.to_le_bytes());
-                    vs_cs.extend_from_slice(&f);
+                    out.extend_from_slice(&f);
                 }
             }
         }
     }
 
-    let in_hdr_len = 13 + formats.len();
-    let vs_total = (in_hdr_len + vs_cs.len()) as u16;
-    let vs_total_le = vs_total.to_le_bytes();
-    body.extend_from_slice(&[
-        in_hdr_len as u8,
-        DESC_TYPE_CS_INTERFACE,
-        VS_INPUT_HEADER,
-        formats.len() as u8,
-        vs_total_le[0],
-        vs_total_le[1],
-        ep_addr,
-        0,
-        1, // bTerminalLink
-        0,
-        0,
-        0,
-        1, // bControlSize
-    ]);
-    body.extend(core::iter::repeat_n(0, formats.len()));
-    body.extend_from_slice(&vs_cs);
+    let vs_total = (out.len() - in_hdr_pos) as u16;
+    out[in_hdr_pos + 4..in_hdr_pos + 6].copy_from_slice(&vs_total.to_le_bytes());
 
     if mode == UvcTransferMode::Isochronous {
-        body.extend_from_slice(&[
+        out.extend_from_slice(&[
             9,
             DESC_TYPE_INTERFACE,
             vs_iface,
@@ -2336,7 +2408,7 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         UvcTransferMode::Isochronous => 0x05,
     };
     let mps_le = max_packet_size.to_le_bytes();
-    body.extend_from_slice(&[
+    out.extend_from_slice(&[
         7,
         DESC_TYPE_ENDPOINT,
         ep_addr,
@@ -2346,21 +2418,142 @@ pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDes
         1,
     ]);
 
-    let total = 9 + body.len();
-    let total_le = (total as u16).to_le_bytes();
-    let mut cfg = vec![
-        9,
-        DESC_TYPE_CONFIG,
-        total_le[0],
-        total_le[1],
-        2,
-        1,
-        0,
-        0x80,
-        250,
-    ];
-    cfg.extend_from_slice(&body);
+    let total_le = (out.len() as u16).to_le_bytes();
+    out[2..4].copy_from_slice(&total_le);
+}
+
+/// Builds a standards-compliant USB configuration descriptor for a UVC 1.1 or 1.5 camera
+/// advertising the given formats and streaming endpoint (useful for deterministic replay tests).
+pub fn build_uvc_config_descriptor(spec: &UvcConfigSpec, formats: &[UvcFormatDesc]) -> Vec<u8> {
+    let mut cfg = Vec::new();
+    build_uvc_config_descriptor_into(spec, formats, &mut cfg);
     cfg
+}
+
+#[inline]
+fn uvc_packet_header_template(
+    fid: bool,
+    pts: Option<u32>,
+    scr: Option<(u32, u16)>,
+) -> ([u8; 12], usize, u8) {
+    let mut hdr = [0u8; 12];
+    let mut info = UVC_HDR_EOH | if fid { UVC_HDR_FID } else { 0 };
+    let mut len = 2usize;
+    if let Some(p) = pts {
+        info |= UVC_HDR_PTS;
+        hdr[len..len + 4].copy_from_slice(&p.to_le_bytes());
+        len += 4;
+    }
+    if let Some((stc, sof)) = scr {
+        info |= UVC_HDR_SCR;
+        hdr[len..len + 4].copy_from_slice(&stc.to_le_bytes());
+        hdr[len + 4..len + 6].copy_from_slice(&sof.to_le_bytes());
+        len += 6;
+    }
+    hdr[0] = len as u8;
+    hdr[1] = info;
+    (hdr, len, info)
+}
+
+/// Streams UVC payload packets for `frame_bytes` via `scratch` with zero heap allocations once
+/// `scratch` is sized to `max_packet_bytes`.
+#[inline]
+pub fn visit_uvc_packets_with_scratch(
+    frame_bytes: &[u8],
+    max_packet_bytes: usize,
+    fid: bool,
+    pts: Option<u32>,
+    scr: Option<(u32, u16)>,
+    scratch: &mut Vec<u8>,
+    mut on_packet: impl FnMut(&[u8]),
+) -> usize {
+    let (mut hdr, hdr_len, base_info) = uvc_packet_header_template(fid, pts, scr);
+    let chunk_cap = max_packet_bytes.saturating_sub(hdr_len).max(1);
+    if frame_bytes.is_empty() {
+        hdr[1] = base_info | UVC_HDR_EOF;
+        on_packet(&hdr[..hdr_len]);
+        return 1;
+    }
+    let total_chunks = frame_bytes.len().div_ceil(chunk_cap);
+    for (idx, chunk) in frame_bytes.chunks(chunk_cap).enumerate() {
+        hdr[1] = if idx + 1 == total_chunks {
+            base_info | UVC_HDR_EOF
+        } else {
+            base_info
+        };
+        scratch.clear();
+        scratch.reserve(hdr_len + chunk.len());
+        scratch.extend_from_slice(&hdr[..hdr_len]);
+        scratch.extend_from_slice(chunk);
+        on_packet(scratch.as_slice());
+    }
+    total_chunks
+}
+
+#[inline]
+fn packetize_uvc_frame_core(
+    frame_bytes: &[u8],
+    max_packet_bytes: usize,
+    fid: bool,
+    pts: Option<u32>,
+    scr: Option<(u32, u16)>,
+    out: &mut Vec<Vec<u8>>,
+    mut spare: Option<&mut Vec<Vec<u8>>>,
+) {
+    let (mut hdr, hdr_len, base_info) = uvc_packet_header_template(fid, pts, scr);
+    let chunk_cap = max_packet_bytes.saturating_sub(hdr_len).max(1);
+    if frame_bytes.is_empty() {
+        hdr[1] = base_info | UVC_HDR_EOF;
+        let mut pkt = spare
+            .and_then(|s| s.pop())
+            .unwrap_or_else(|| Vec::with_capacity(hdr_len));
+        pkt.clear();
+        pkt.extend_from_slice(&hdr[..hdr_len]);
+        out.push(pkt);
+        return;
+    }
+    let total_chunks = frame_bytes.len().div_ceil(chunk_cap);
+    out.reserve(total_chunks);
+    for (idx, chunk) in frame_bytes.chunks(chunk_cap).enumerate() {
+        hdr[1] = if idx + 1 == total_chunks {
+            base_info | UVC_HDR_EOF
+        } else {
+            base_info
+        };
+        let mut pkt = spare
+            .as_deref_mut()
+            .and_then(Vec::pop)
+            .unwrap_or_else(|| Vec::with_capacity(hdr_len + chunk.len()));
+        pkt.clear();
+        pkt.reserve(hdr_len + chunk.len());
+        pkt.extend_from_slice(&hdr[..hdr_len]);
+        pkt.extend_from_slice(chunk);
+        out.push(pkt);
+    }
+}
+
+/// Splits one raw YUY2 or MJPEG frame into `out` while recycling packet vectors through `spare`
+/// with zero heap allocations in steady state.
+#[inline]
+pub fn packetize_uvc_frame_into(
+    frame_bytes: &[u8],
+    max_packet_bytes: usize,
+    fid: bool,
+    pts: Option<u32>,
+    scr: Option<(u32, u16)>,
+    out: &mut Vec<Vec<u8>>,
+    spare: &mut Vec<Vec<u8>>,
+) {
+    spare.append(out);
+    packetize_uvc_frame_core(
+        frame_bytes,
+        max_packet_bytes,
+        fid,
+        pts,
+        scr,
+        out,
+        Some(spare),
+    );
 }
 
 /// Splits one raw YUY2 or MJPEG frame into standards-compliant UVC payload packets with optional
@@ -2372,55 +2565,15 @@ pub fn packetize_uvc_frame(
     pts: Option<u32>,
     scr: Option<(u32, u16)>,
 ) -> Vec<Vec<u8>> {
-    let hdr_len = 2 + if pts.is_some() { 4 } else { 0 } + if scr.is_some() { 6 } else { 0 };
-    let chunk_cap = max_packet_bytes.saturating_sub(hdr_len).max(1);
     let mut packets = Vec::new();
-    if frame_bytes.is_empty() {
-        let mut pkt = Vec::with_capacity(hdr_len);
-        let mut info = UVC_HDR_EOH | UVC_HDR_EOF | if fid { UVC_HDR_FID } else { 0 };
-        if pts.is_some() {
-            info |= UVC_HDR_PTS;
-        }
-        if scr.is_some() {
-            info |= UVC_HDR_SCR;
-        }
-        pkt.push(hdr_len as u8);
-        pkt.push(info);
-        if let Some(p) = pts {
-            pkt.extend_from_slice(&p.to_le_bytes());
-        }
-        if let Some((stc, sof)) = scr {
-            pkt.extend_from_slice(&stc.to_le_bytes());
-            pkt.extend_from_slice(&sof.to_le_bytes());
-        }
-        packets.push(pkt);
-        return packets;
-    }
-    let total_chunks = frame_bytes.len().div_ceil(chunk_cap);
-    for (idx, chunk) in frame_bytes.chunks(chunk_cap).enumerate() {
-        let is_last = idx + 1 == total_chunks;
-        let mut pkt = Vec::with_capacity(hdr_len + chunk.len());
-        let mut info = UVC_HDR_EOH | if fid { UVC_HDR_FID } else { 0 };
-        if is_last {
-            info |= UVC_HDR_EOF;
-        }
-        if pts.is_some() {
-            info |= UVC_HDR_PTS;
-        }
-        if scr.is_some() {
-            info |= UVC_HDR_SCR;
-        }
-        pkt.push(hdr_len as u8);
-        pkt.push(info);
-        if let Some(p) = pts {
-            pkt.extend_from_slice(&p.to_le_bytes());
-        }
-        if let Some((stc, sof)) = scr {
-            pkt.extend_from_slice(&stc.to_le_bytes());
-            pkt.extend_from_slice(&sof.to_le_bytes());
-        }
-        pkt.extend_from_slice(chunk);
-        packets.push(pkt);
-    }
+    packetize_uvc_frame_core(
+        frame_bytes,
+        max_packet_bytes,
+        fid,
+        pts,
+        scr,
+        &mut packets,
+        None,
+    );
     packets
 }

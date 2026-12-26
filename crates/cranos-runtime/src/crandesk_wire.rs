@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure `no_std` + `alloc` CranDesk v1 wire protocol, peer-gossip discovery, postcard
 //! control/input codec, and dirty-tile LZ4 reassembler/decoder for bare-metal CranOS.
 //!
@@ -174,6 +175,40 @@ pub fn encode_peers_query(nonce: u64) -> [u8; QUERY_LEN] {
     buf
 }
 
+/// Encodes `KIND_DISC_ANSWER` directly into caller buffer `out` with zero heap allocations once
+/// `out` has capacity.
+pub fn encode_discovery_answer_into(
+    nonce: u64,
+    local_ip: [u8; 4],
+    port: u16,
+    fingerprint: [u8; 8],
+    name: &str,
+    out: &mut Vec<u8>,
+) {
+    let name_bytes = &name.as_bytes()[..name.len().min(MAX_NAME)];
+    out.clear();
+    out.reserve(38 + name_bytes.len());
+    let mut hdr = [0u8; 30];
+    hdr[0..4].copy_from_slice(&MAGIC);
+    hdr[4] = KIND_DISC_ANSWER;
+    hdr[5..7].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    hdr[7..15].copy_from_slice(&nonce.to_le_bytes());
+    hdr[15..17].copy_from_slice(&port.to_le_bytes());
+    hdr[17..25].copy_from_slice(&fingerprint);
+    hdr[25..29].copy_from_slice(&CRANOS_CAPS.to_le_bytes());
+    hdr[29] = name_bytes.len() as u8;
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(name_bytes);
+    let mut tail = [0u8; 8];
+    tail[0] = 1;
+    tail[1] = PathKind::Lan as u8;
+    tail[2..4].copy_from_slice(&port.to_le_bytes());
+    tail[4] = 4;
+    tail[5..8].copy_from_slice(&local_ip[0..3]);
+    out.extend_from_slice(&tail);
+    out.push(local_ip[3]);
+}
+
 pub fn encode_discovery_answer(
     nonce: u64,
     local_ip: [u8; 4],
@@ -181,43 +216,51 @@ pub fn encode_discovery_answer(
     fingerprint: [u8; 8],
     name: &str,
 ) -> Vec<u8> {
-    let name_bytes = &name.as_bytes()[..name.len().min(MAX_NAME)];
     let mut out = Vec::with_capacity(64);
-    out.extend_from_slice(&MAGIC);
-    out.push(KIND_DISC_ANSWER);
-    out.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-    out.extend_from_slice(&nonce.to_le_bytes());
-    out.extend_from_slice(&port.to_le_bytes());
-    out.extend_from_slice(&fingerprint);
-    out.extend_from_slice(&CRANOS_CAPS.to_le_bytes());
-    out.push(name_bytes.len() as u8);
-    out.extend_from_slice(name_bytes);
-    out.push(1);
-    out.push(PathKind::Lan as u8);
-    out.extend_from_slice(&port.to_le_bytes());
-    out.push(4);
-    out.extend_from_slice(&local_ip);
+    encode_discovery_answer_into(nonce, local_ip, port, fingerprint, name, &mut out);
     out
 }
 
-pub fn decode_discovery_answer(bytes: &[u8], expected_nonce: u64) -> Option<DiscoveryAnswer> {
+/// Decodes a `KIND_DISC_ANSWER` packet directly into `out`, reusing existing `name` and
+/// `candidates_v4` capacities for zero steady-state allocations.
+pub fn decode_discovery_answer_into(
+    bytes: &[u8],
+    expected_nonce: u64,
+    out: &mut DiscoveryAnswer,
+) -> bool {
     if bytes.len() < 31 || bytes[0..4] != MAGIC || bytes[4] != KIND_DISC_ANSWER {
-        return None;
+        return false;
     }
-    let nonce = u64::from_le_bytes(bytes[7..15].try_into().ok()?);
+    let Ok(nonce_arr) = bytes[7..15].try_into() else {
+        return false;
+    };
+    let nonce = u64::from_le_bytes(nonce_arr);
     if expected_nonce != 0 && nonce != expected_nonce {
-        return None;
+        return false;
     }
     let port = u16::from_le_bytes([bytes[15], bytes[16]]);
-    let fingerprint: [u8; 8] = bytes[17..25].try_into().ok()?;
-    let caps = u32::from_le_bytes(bytes[25..29].try_into().ok()?);
+    let Ok(fingerprint) = bytes[17..25].try_into() else {
+        return false;
+    };
+    let Ok(caps_arr) = bytes[25..29].try_into() else {
+        return false;
+    };
+    let caps = u32::from_le_bytes(caps_arr);
     let name_len = bytes[29] as usize;
     if name_len > MAX_NAME || 30 + name_len > bytes.len() {
-        return None;
+        return false;
     }
-    let name = core::str::from_utf8(&bytes[30..30 + name_len]).ok()?;
+    let Ok(name) = core::str::from_utf8(&bytes[30..30 + name_len]) else {
+        return false;
+    };
+    out.port = port;
+    out.fingerprint = fingerprint;
+    out.caps = caps;
+    out.name.clear();
+    out.name.push_str(name);
+    out.candidates_v4.clear();
+
     let mut at = 30 + name_len;
-    let mut candidates_v4 = Vec::new();
     if at < bytes.len() {
         let count = (bytes[at] as usize).min(MAX_CANDIDATES);
         at += 1;
@@ -237,7 +280,7 @@ pub fn decode_discovery_answer(bytes: &[u8], expected_nonce: u64) -> Option<Disc
                     let ip = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
                     at += 4;
                     if ip[0] != 127 && ip != [0, 0, 0, 0] {
-                        candidates_v4.push(CandidateV4 {
+                        out.candidates_v4.push(CandidateV4 {
                             ip,
                             port: cport,
                             kind,
@@ -254,26 +297,40 @@ pub fn decode_discovery_answer(bytes: &[u8], expected_nonce: u64) -> Option<Disc
             }
         }
     }
-    Some(DiscoveryAnswer {
-        port,
-        fingerprint,
-        caps,
-        name: String::from(name),
-        candidates_v4,
-    })
+    true
 }
 
-pub fn decode_peers_answer(bytes: &[u8], expected_nonce: u64) -> Option<Vec<PeerHintV4>> {
+pub fn decode_discovery_answer(bytes: &[u8], expected_nonce: u64) -> Option<DiscoveryAnswer> {
+    let mut out = DiscoveryAnswer {
+        port: 0,
+        fingerprint: [0; 8],
+        caps: 0,
+        name: String::new(),
+        candidates_v4: Vec::with_capacity(4),
+    };
+    decode_discovery_answer_into(bytes, expected_nonce, &mut out).then_some(out)
+}
+
+/// Decodes `KIND_DISC_PEERS_ANSWER` into caller vector `out` with zero heap allocations once `out`
+/// has capacity.
+pub fn decode_peers_answer_into(
+    bytes: &[u8],
+    expected_nonce: u64,
+    out: &mut Vec<PeerHintV4>,
+) -> bool {
     if bytes.len() < 16 || bytes[0..4] != MAGIC || bytes[4] != KIND_DISC_PEERS_ANSWER {
-        return None;
+        return false;
     }
-    let nonce = u64::from_le_bytes(bytes[7..15].try_into().ok()?);
+    let Ok(nonce_arr) = bytes[7..15].try_into() else {
+        return false;
+    };
+    let nonce = u64::from_le_bytes(nonce_arr);
     if expected_nonce != 0 && nonce != expected_nonce {
-        return None;
+        return false;
     }
+    out.clear();
     let count = (bytes[15] as usize).min(MAX_PEER_HINTS);
     let mut at = 16;
-    let mut out = Vec::new();
     for _ in 0..count {
         if at + 3 > bytes.len() {
             break;
@@ -301,7 +358,12 @@ pub fn decode_peers_answer(bytes: &[u8], expected_nonce: u64) -> Option<Vec<Peer
             _ => break,
         }
     }
-    Some(out)
+    true
+}
+
+pub fn decode_peers_answer(bytes: &[u8], expected_nonce: u64) -> Option<Vec<PeerHintV4>> {
+    let mut out = Vec::with_capacity(4);
+    decode_peers_answer_into(bytes, expected_nonce, &mut out).then_some(out)
 }
 
 // ============================================================================
@@ -536,21 +598,32 @@ impl WireKey {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputAction {
-    PointerMoveAbs { x: f32, y: f32 },
-    PointerMoveRel { dx: i32, dy: i32 },
+    PointerMoveAbs {
+        x: f32,
+        y: f32,
+    },
+    PointerMoveRel {
+        dx: i32,
+        dy: i32,
+    },
     PointerButton {
         button: MouseButton,
         pressed: bool,
         x: f32,
         y: f32,
     },
-    Scroll { dx: f32, dy: f32 },
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
     Key {
         key: WireKey,
         pressed: bool,
         modifiers: u8,
     },
-    Text { text: String },
+    Text {
+        text: String,
+    },
     PointerDragStart {
         button: MouseButton,
         x: f32,
@@ -612,6 +685,36 @@ impl InputAction {
     }
 }
 
+/// Encodes `ControlMsg::ClientHello` directly into `out` with zero allocations once `out` has capacity.
+#[expect(clippy::too_many_arguments)]
+pub fn encode_client_hello_into(
+    client_name: &str,
+    caps: u32,
+    candidates: &[CandidateV4],
+    preferred_codec: CodecMode,
+    max_fps: u32,
+    bitrate_bps: u64,
+    client_nonce: &[u8; 32],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(64 + client_name.len() + candidates.len() * 12);
+    push_varint_u32(out, 0); // ControlMsg::ClientHello
+    push_str(out, client_name);
+    push_varint_u32(out, caps);
+    push_varint_u64(out, candidates.len() as u64);
+    for c in candidates {
+        push_varint_u32(out, 0); // IpAddr::V4
+        out.extend_from_slice(&c.ip);
+        push_varint_u16(out, c.port);
+        push_varint_u32(out, c.kind as u32);
+    }
+    push_varint_u32(out, preferred_codec as u32);
+    push_varint_u32(out, max_fps);
+    push_varint_u64(out, bitrate_bps);
+    out.extend_from_slice(client_nonce);
+}
+
 /// Encodes `ControlMsg::ClientHello` matching `crandesk-proto` postcard layout.
 pub fn encode_client_hello(
     client_name: &str,
@@ -623,20 +726,16 @@ pub fn encode_client_hello(
     client_nonce: &[u8; 32],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
-    push_varint_u32(&mut out, 0); // ControlMsg::ClientHello
-    push_str(&mut out, client_name);
-    push_varint_u32(&mut out, caps);
-    push_varint_u64(&mut out, candidates.len() as u64);
-    for c in candidates {
-        push_varint_u32(&mut out, 0); // IpAddr::V4
-        out.extend_from_slice(&c.ip);
-        push_varint_u16(&mut out, c.port);
-        push_varint_u32(&mut out, c.kind as u32);
-    }
-    push_varint_u32(&mut out, preferred_codec as u32);
-    push_varint_u32(&mut out, max_fps);
-    push_varint_u64(&mut out, bitrate_bps);
-    out.extend_from_slice(client_nonce);
+    encode_client_hello_into(
+        client_name,
+        caps,
+        candidates,
+        preferred_codec,
+        max_fps,
+        bitrate_bps,
+        client_nonce,
+        &mut out,
+    );
     out
 }
 
@@ -644,22 +743,41 @@ pub fn encode_request_keyframe() -> Vec<u8> {
     vec![7u8] // ControlMsg::RequestKeyFrame
 }
 
+/// Encodes `ControlMsg::ReliableInput` directly into `out` without allocating once `out` has capacity.
+pub fn encode_reliable_input_into(
+    seq: u32,
+    t_input_ns: u64,
+    action: &InputAction,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(32);
+    push_varint_u32(out, 9);
+    push_varint_u32(out, seq);
+    push_varint_u64(out, t_input_ns);
+    action.encode_postcard(out);
+}
+
 pub fn encode_reliable_input(seq: u32, t_input_ns: u64, action: &InputAction) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
-    push_varint_u32(&mut out, 9); // ControlMsg::ReliableInput
-    push_varint_u32(&mut out, seq);
-    push_varint_u64(&mut out, t_input_ns);
-    action.encode_postcard(&mut out);
+    encode_reliable_input_into(seq, t_input_ns, action, &mut out);
     out
+}
+
+/// Encodes `ControlMsg::Pong` directly into `out`.
+pub fn encode_pong_into(seq: u32, t0_ns: u64, t1_ns: u64, t2_ns: u64, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(36);
+    push_varint_u32(out, 12);
+    push_varint_u32(out, seq);
+    push_varint_u64(out, t0_ns);
+    push_varint_u64(out, t1_ns);
+    push_varint_u64(out, t2_ns);
 }
 
 pub fn encode_pong(seq: u32, t0_ns: u64, t1_ns: u64, t2_ns: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
-    push_varint_u32(&mut out, 12); // ControlMsg::Pong
-    push_varint_u32(&mut out, seq);
-    push_varint_u64(&mut out, t0_ns);
-    push_varint_u64(&mut out, t1_ns);
-    push_varint_u64(&mut out, t2_ns);
+    encode_pong_into(seq, t0_ns, t1_ns, t2_ns, &mut out);
     out
 }
 
@@ -667,11 +785,18 @@ pub fn encode_bye() -> Vec<u8> {
     vec![13u8] // ControlMsg::Bye
 }
 
+/// Encodes `ControlMsg::ViewportSize` directly into `out`.
+pub fn encode_viewport_size_into(width_px: u32, height_px: u32, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(12);
+    push_varint_u32(out, 18);
+    push_varint_u32(out, width_px);
+    push_varint_u32(out, height_px);
+}
+
 pub fn encode_viewport_size(width_px: u32, height_px: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(12);
-    push_varint_u32(&mut out, 18); // ControlMsg::ViewportSize
-    push_varint_u32(&mut out, width_px);
-    push_varint_u32(&mut out, height_px);
+    encode_viewport_size_into(width_px, height_px, &mut out);
     out
 }
 
@@ -826,16 +951,35 @@ pub fn decode_probe_ack(buf: &[u8]) -> Option<ProbeAck> {
     })
 }
 
+/// Encodes a UDP `KIND_INPUT` datagram directly into caller buffer `out` with zero heap
+/// allocations once `out` has capacity.
+pub fn encode_input_datagram_into(
+    seq: u32,
+    t_input_ns: u64,
+    action: &InputAction,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(32);
+    let mut hdr = [0u8; 13];
+    hdr[0] = KIND_INPUT;
+    hdr[1..5].copy_from_slice(&seq.to_le_bytes());
+    hdr[5..13].copy_from_slice(&t_input_ns.to_le_bytes());
+    out.extend_from_slice(&hdr);
+    action.encode_postcard(out);
+}
+
 pub fn encode_input_datagram(seq: u32, t_input_ns: u64, action: &InputAction) -> Vec<u8> {
     let mut out = Vec::with_capacity(32);
-    out.push(KIND_INPUT);
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&t_input_ns.to_le_bytes());
-    action.encode_postcard(&mut out);
+    encode_input_datagram_into(seq, t_input_ns, action, &mut out);
     out
 }
 
-pub fn encode_feedback(last_complete_frame: u32, request_keyframe: bool, lost_packets: u16) -> [u8; FEEDBACK_LEN] {
+pub fn encode_feedback(
+    last_complete_frame: u32,
+    request_keyframe: bool,
+    lost_packets: u16,
+) -> [u8; FEEDBACK_LEN] {
     let mut out = [0u8; FEEDBACK_LEN];
     out[0] = KIND_FEEDBACK;
     out[1] = u8::from(request_keyframe);
@@ -936,10 +1080,13 @@ struct PartialTile {
     seen: Vec<(usize, usize)>,
 }
 
+const MAX_SPARE_PARTIALS: usize = 8;
+
 /// Reassembles fragmented `KIND_TILE` UDP datagrams and decodes LZ4/raw dirty tiles
 /// straight into an RGBA8 framebuffer suitable for Cranpose `ImageBitmap::from_rgba8`.
 pub struct TileReceiver {
     partials: BTreeMap<(u32, u16, u16), PartialTile>,
+    spare_partials: Vec<PartialTile>,
     max_frame_seq: u32,
     scratch: Vec<u8>,
     pub width: u32,
@@ -957,6 +1104,7 @@ impl TileReceiver {
     pub fn new() -> Self {
         Self {
             partials: BTreeMap::new(),
+            spare_partials: Vec::new(),
             max_frame_seq: 0,
             scratch: Vec::new(),
             width: 0,
@@ -965,8 +1113,23 @@ impl TileReceiver {
         }
     }
 
+    fn recycle_partial(&mut self, mut p: PartialTile) {
+        if self.spare_partials.len() < MAX_SPARE_PARTIALS
+            && p.data.capacity() <= MAX_TILE_PAYLOAD_BYTES
+        {
+            p.data.clear();
+            p.seen.clear();
+            p.received = 0;
+            self.spare_partials.push(p);
+        }
+    }
+
     pub fn reset(&mut self) {
-        self.partials.clear();
+        while let Some(key) = self.partials.keys().next().copied() {
+            if let Some(p) = self.partials.remove(&key) {
+                self.recycle_partial(p);
+            }
+        }
         self.max_frame_seq = 0;
         self.width = 0;
         self.height = 0;
@@ -994,7 +1157,14 @@ impl TileReceiver {
         if hdr.frame_seq > self.max_frame_seq {
             self.max_frame_seq = hdr.frame_seq;
             let min_keep = hdr.frame_seq.saturating_sub(8);
-            self.partials.retain(|&(seq, _, _), _| seq >= min_keep);
+            while let Some((&first_key, _)) = self.partials.first_key_value() {
+                if first_key.0 >= min_keep {
+                    break;
+                }
+                if let Some(stale) = self.partials.remove(&first_key) {
+                    self.recycle_partial(stale);
+                }
+            }
         }
 
         if offset == 0 && frag.len() == total {
@@ -1002,19 +1172,31 @@ impl TileReceiver {
             return Ok(Some((hdr.flags & TILE_FLAG_FRAME_END) != 0));
         }
 
-        if self.partials.len() >= MAX_PARTIAL_TILES {
-            if let Some(first_key) = self.partials.keys().next().copied() {
-                self.partials.remove(&first_key);
-            }
-        }
         let key = (hdr.frame_seq, hdr.x, hdr.y);
-        let entry = self.partials.entry(key).or_insert_with(|| PartialTile {
-            data: vec![0u8; total],
-            received: 0,
-            seen: Vec::new(),
-        });
+        if !self.partials.contains_key(&key) {
+            if self.partials.len() >= MAX_PARTIAL_TILES
+                && let Some(first_key) = self.partials.keys().next().copied()
+                && let Some(evicted) = self.partials.remove(&first_key)
+            {
+                self.recycle_partial(evicted);
+            }
+            let mut tile = self.spare_partials.pop().unwrap_or_else(|| PartialTile {
+                data: Vec::new(),
+                received: 0,
+                seen: Vec::with_capacity(8),
+            });
+            tile.data.clear();
+            tile.data.resize(total, 0);
+            tile.received = 0;
+            tile.seen.clear();
+            self.partials.insert(key, tile);
+        }
+
+        let entry = self.partials.get_mut(&key).ok_or("missing partial tile")?;
         if entry.data.len() != total {
-            self.partials.remove(&key);
+            if let Some(bad) = self.partials.remove(&key) {
+                self.recycle_partial(bad);
+            }
             return Err("tile fragment size mismatch");
         }
         let end = offset + frag.len();
@@ -1025,7 +1207,9 @@ impl TileReceiver {
         }
         if entry.received >= total {
             let done = self.partials.remove(&key).ok_or("missing partial tile")?;
-            self.apply_tile(&hdr, &done.data)?;
+            let res = self.apply_tile(&hdr, &done.data);
+            self.recycle_partial(done);
+            res?;
             return Ok(Some((hdr.flags & TILE_FLAG_FRAME_END) != 0));
         }
         Ok(None)
@@ -1060,8 +1244,10 @@ impl TileReceiver {
             .and_then(|p| p.checked_mul(4))
             .ok_or("tile pixel overflow")?;
         let raw: &[u8] = if hdr.encoding.is_lz4() {
-            self.scratch.resize(expected, 0);
-            let n = lz4_flex::block::decompress_into(payload, &mut self.scratch)
+            if self.scratch.len() < expected {
+                self.scratch.resize(expected, 0);
+            }
+            let n = lz4_flex::block::decompress_into(payload, &mut self.scratch[..expected])
                 .map_err(|_| "lz4 tile decompress failed")?;
             if n != expected {
                 return Err("lz4 tile decoded length mismatch");
@@ -1077,6 +1263,16 @@ impl TileReceiver {
         let dst_stride = fw as usize * 4;
         let row_bytes = tw * 4;
         let is_bgra = hdr.encoding.is_bgra();
+        if tw as u32 == fw && hdr.x == 0 {
+            let dst_off = hdr.y as usize * dst_stride;
+            let dst_slice = &mut self.rgba[dst_off..dst_off + expected];
+            if is_bgra {
+                swizzle_bgra_opaque(raw, dst_slice);
+            } else {
+                copy_rgba_opaque(raw, dst_slice);
+            }
+            return Ok(());
+        }
         for row in 0..th {
             let dy = hdr.y as usize + row;
             let dst_off = dy * dst_stride + hdr.x as usize * 4;
@@ -1084,20 +1280,28 @@ impl TileReceiver {
             let src_row = &raw[src_off..src_off + row_bytes];
             let dst_row = &mut self.rgba[dst_off..dst_off + row_bytes];
             if is_bgra {
-                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
+                swizzle_bgra_opaque(src_row, dst_row);
             } else {
-                dst_row.copy_from_slice(src_row);
-                for d in dst_row.chunks_exact_mut(4) {
-                    d[3] = 255;
-                }
+                copy_rgba_opaque(src_row, dst_row);
             }
         }
         Ok(())
+    }
+}
+
+fn swizzle_bgra_opaque(src: &[u8], dst: &mut [u8]) {
+    let (src_px, _) = src.as_chunks::<4>();
+    let (dst_px, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+        *d = [s[2], s[1], s[0], 255];
+    }
+}
+
+fn copy_rgba_opaque(src: &[u8], dst: &mut [u8]) {
+    dst.copy_from_slice(src);
+    let (dst_px, _) = dst.as_chunks_mut::<4>();
+    for d in dst_px {
+        d[3] = 255;
     }
 }
 
@@ -1125,13 +1329,12 @@ pub fn build_android_shell_host_cmd(cranos_pubkey_hex: &str, port: u16) -> Strin
     )
 }
 
-/// Parses the `CRANDESK_ANDROID_OK:<model>:<ipv4>` marker emitted by
-/// [`build_android_shell_host_cmd`].
-pub fn parse_android_shell_launch_output(out: &str) -> Result<(String, Option<[u8; 4]>), String> {
+/// Zero-allocation parser for `CRANDESK_ANDROID_OK:<model>:<ipv4>` borrowing the model slice.
+pub fn parse_android_shell_launch_output_ref(
+    out: &str,
+) -> Result<(&str, Option<[u8; 4]>), &'static str> {
     if out.contains("NO_APK") {
-        return Err(String::from(
-            "CranDesk APK (dev.crandesk.app) is not installed on the USB Android device",
-        ));
+        return Err("CranDesk APK (dev.crandesk.app) is not installed on the USB Android device");
     }
     for line in out.lines().rev() {
         let trimmed = line.trim();
@@ -1140,19 +1343,18 @@ pub fn parse_android_shell_launch_output(out: &str) -> Result<(String, Option<[u
             let model = parts.next().unwrap_or("Android").trim();
             let ip_str = parts.next().unwrap_or("").trim();
             let ip = parse_ipv4_str(ip_str);
-            return Ok((
-                if model.is_empty() {
-                    String::from("Android")
-                } else {
-                    String::from(model)
-                },
-                ip,
-            ));
+            return Ok((if model.is_empty() { "Android" } else { model }, ip));
         }
     }
-    Err(String::from(
-        "Android CranDesk host launcher did not confirm startup",
-    ))
+    Err("Android CranDesk host launcher did not confirm startup")
+}
+
+/// Parses the `CRANDESK_ANDROID_OK:<model>:<ipv4>` marker emitted by
+/// [`build_android_shell_host_cmd`].
+pub fn parse_android_shell_launch_output(out: &str) -> Result<(String, Option<[u8; 4]>), String> {
+    parse_android_shell_launch_output_ref(out)
+        .map(|(m, ip)| (String::from(m), ip))
+        .map_err(String::from)
 }
 
 pub fn parse_ipv4_str(s: &str) -> Option<[u8; 4]> {
@@ -1244,11 +1446,7 @@ mod tests {
             Ok(None)
         );
         assert_eq!(
-            rx.push_tile_datagram(&make_pkt(
-                split,
-                &compressed[split..],
-                TILE_FLAG_FRAME_END
-            )),
+            rx.push_tile_datagram(&make_pkt(split, &compressed[split..], TILE_FLAG_FRAME_END)),
             Ok(Some(true))
         );
         assert_eq!((rx.width, rx.height), (8, 8));
@@ -1267,7 +1465,15 @@ mod tests {
             port: 9970,
             kind: PathKind::Lan,
         }];
-        let hello = encode_client_hello("CranOS", CRANOS_CAPS, &cand, CodecMode::Tiles, 60, 20_000_000, &nonce);
+        let hello = encode_client_hello(
+            "CranOS",
+            CRANOS_CAPS,
+            &cand,
+            CodecMode::Tiles,
+            60,
+            20_000_000,
+            &nonce,
+        );
         assert_eq!(hello[0], 0); // ControlMsg::ClientHello
         assert_eq!(&hello[1..8], b"\x06CranOS");
         assert_eq!(&hello[hello.len() - 32..], &nonce);

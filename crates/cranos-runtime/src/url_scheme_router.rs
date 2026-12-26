@@ -9,8 +9,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -558,39 +556,77 @@ impl UrlSchemeRouter {
         })
     }
 
-    /// Encodes policy toggles and registered route rules into CRC32-signed `CRNURL01` text.
-    pub fn encode_policy(&self) -> String {
-        let mut body = format!(
-            "POLICY {} {} {} {}\n",
-            bool_bit(self.policy.confirm_custom_schemes),
-            bool_bit(self.policy.block_http_on_airgap),
-            bool_bit(self.policy.block_all_while_locked),
-            self.policy.max_launches_per_10s,
-        );
+    /// Encodes policy toggles and registered route rules into CRC32-signed `CRNURL01` text
+    /// reusing `byte_scratch` and `out` with zero heap allocations once warmed.
+    pub fn encode_policy_into(&self, byte_scratch: &mut Vec<u8>, out: &mut String) {
+        self.encode_policy_bytes_into(byte_scratch);
+        out.clear();
+        if let Ok(text) = core::str::from_utf8(byte_scratch) {
+            out.reserve(text.len());
+            out.push_str(text);
+        }
+    }
+
+    /// Encodes policy toggles and rules directly into a single CRC32-signed byte buffer with zero
+    /// intermediate buffers and zero allocations once `out` has capacity.
+    #[inline]
+    pub fn encode_policy_bytes_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(32 + self.rules.len() * 48);
+        out.extend_from_slice(b"CRNURL01\ncrc32=00000000\n");
+        let body_start = out.len();
+        out.extend_from_slice(b"POLICY ");
+        out.push(bool_byte(self.policy.confirm_custom_schemes));
+        out.push(b' ');
+        out.push(bool_byte(self.policy.block_http_on_airgap));
+        out.push(b' ');
+        out.push(bool_byte(self.policy.block_all_while_locked));
+        out.push(b' ');
+        push_u32_dec_bytes(out, self.policy.max_launches_per_10s);
+        out.push(b'\n');
         for r in &self.rules {
             let suffix = r
                 .host_suffix
                 .as_ref()
                 .map_or("-", HostSuffixPattern::as_str);
-            let (tkind, tval) = match r.target {
-                UrlRouteTarget::HostOwnerShell => ("host_owner", String::from("-")),
-                UrlRouteTarget::NativeApp(id) => ("native_app", format!("{id}")),
-                UrlRouteTarget::ContainerInstance(id) => ("container", format!("{id}")),
-                UrlRouteTarget::ContainerGroup(lbl) => ("group", String::from(lbl.as_str())),
-            };
-            body.push_str(&format!(
-                "RULE {} {} {} {} {} {} {}\n",
-                r.rule_id,
-                r.scheme.as_str(),
-                suffix,
-                tkind,
-                tval,
-                bool_bit(r.is_external_network),
-                bool_bit(r.force_owner_confirm),
-            ));
+            out.extend_from_slice(b"RULE ");
+            push_u32_dec_bytes(out, r.rule_id);
+            out.push(b' ');
+            out.extend_from_slice(r.scheme.as_str().as_bytes());
+            out.push(b' ');
+            out.extend_from_slice(suffix.as_bytes());
+            out.push(b' ');
+            match r.target {
+                UrlRouteTarget::HostOwnerShell => out.extend_from_slice(b"host_owner -"),
+                UrlRouteTarget::NativeApp(id) => {
+                    out.extend_from_slice(b"native_app ");
+                    push_u32_dec_bytes(out, id);
+                }
+                UrlRouteTarget::ContainerInstance(id) => {
+                    out.extend_from_slice(b"container ");
+                    push_u32_dec_bytes(out, id);
+                }
+                UrlRouteTarget::ContainerGroup(lbl) => {
+                    out.extend_from_slice(b"group ");
+                    out.extend_from_slice(lbl.as_str().as_bytes());
+                }
+            }
+            out.push(b' ');
+            out.push(bool_byte(r.is_external_network));
+            out.push(b' ');
+            out.push(bool_byte(r.force_owner_confirm));
+            out.push(b'\n');
         }
-        let crc = crc32_ieee(body.as_bytes());
-        format!("{POLICY_MAGIC}\ncrc32={crc:08x}\n{body}")
+        let crc = crc32_ieee(&out[body_start..]);
+        let hex = u32_hex8_bytes(crc);
+        out[15..23].copy_from_slice(&hex);
+    }
+
+    /// Encodes policy toggles and registered route rules into CRC32-signed `CRNURL01` text.
+    pub fn encode_policy(&self) -> String {
+        let mut bytes = Vec::with_capacity(64 + self.rules.len() * 48);
+        self.encode_policy_bytes_into(&mut bytes);
+        String::from_utf8(bytes).unwrap_or_default()
     }
 
     /// Replaces the active policy and route rules with a validated [`PersistedUrlRouterPolicy`].
@@ -602,15 +638,16 @@ impl UrlSchemeRouter {
         if persisted.rules.len() > MAX_ROUTE_RULES {
             return Err(UrlDenyReason::TooManyRoutes);
         }
-        let mut seen_ids = BTreeSet::new();
-        for r in &persisted.rules {
+        let mut seen_ids = [0u32; MAX_ROUTE_RULES];
+        for (seen_len, r) in persisted.rules.iter().enumerate() {
             if r.rule_id == 0
                 || r.scheme.is_dangerous()
                 || r.scheme.as_str() == "file"
-                || !seen_ids.insert(r.rule_id)
+                || seen_ids[..seen_len].contains(&r.rule_id)
             {
                 return Err(UrlDenyReason::InvalidRouteConfig);
             }
+            seen_ids[seen_len] = r.rule_id;
         }
         self.policy = persisted.policy;
         self.rules.clear();
@@ -654,47 +691,43 @@ impl UrlSchemeRouter {
         now_ms: u64,
     ) -> Result<u32, UrlDenyReason> {
         let limit = self.policy.max_launches_per_10s;
-        if let Some(idx) = self
-            .rate_slots
-            .iter()
-            .position(|s| s.occupied && s.caller == caller)
-        {
-            let slot = &mut self.rate_slots[idx];
-            if now_ms < slot.window_start_ms
-                || now_ms.saturating_sub(slot.window_start_ms) >= RATE_WINDOW_MS
+        let mut empty_or_expired: Option<usize> = None;
+        let mut oldest_nonthrottled: Option<(usize, u64)> = None;
+        let mut oldest_any: (usize, u64) = (0, u64::MAX);
+
+        for (idx, slot) in self.rate_slots.iter().enumerate() {
+            if slot.occupied && slot.caller == caller {
+                let s = &mut self.rate_slots[idx];
+                if now_ms < s.window_start_ms
+                    || now_ms.saturating_sub(s.window_start_ms) >= RATE_WINDOW_MS
+                {
+                    s.window_start_ms = now_ms;
+                    s.count = 0;
+                }
+                s.last_seen_ms = now_ms;
+                if s.count >= limit {
+                    return Err(UrlDenyReason::PopupRateLimited);
+                }
+                s.count += 1;
+                return Ok(limit - s.count);
+            }
+            if empty_or_expired.is_none()
+                && (!slot.occupied || now_ms.saturating_sub(slot.window_start_ms) >= RATE_WINDOW_MS)
             {
-                slot.window_start_ms = now_ms;
-                slot.count = 0;
+                empty_or_expired = Some(idx);
             }
-            slot.last_seen_ms = now_ms;
-            if slot.count >= limit {
-                return Err(UrlDenyReason::PopupRateLimited);
+            if slot.count < limit && oldest_nonthrottled.is_none_or(|(_, t)| slot.last_seen_ms < t)
+            {
+                oldest_nonthrottled = Some((idx, slot.last_seen_ms));
             }
-            slot.count += 1;
-            return Ok(limit - slot.count);
+            if slot.last_seen_ms < oldest_any.1 {
+                oldest_any = (idx, slot.last_seen_ms);
+            }
         }
 
-        // Reuse any empty or expired slot first; otherwise evict the oldest non-throttled slot
-        // (preserving active rate-limited entries longer so abusers cannot flush their own bucket).
-        let target_idx = self
-            .rate_slots
-            .iter()
-            .position(|s| !s.occupied || now_ms.saturating_sub(s.window_start_ms) >= RATE_WINDOW_MS)
-            .or_else(|| {
-                self.rate_slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.count < limit)
-                    .min_by_key(|(_, s)| s.last_seen_ms)
-                    .map(|(idx, _)| idx)
-            })
-            .unwrap_or_else(|| {
-                self.rate_slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, s)| s.last_seen_ms)
-                    .map_or(0, |(idx, _)| idx)
-            });
+        let target_idx = empty_or_expired
+            .or_else(|| oldest_nonthrottled.map(|(idx, _)| idx))
+            .unwrap_or(oldest_any.0);
 
         self.rate_slots[target_idx] = CallerRateSlot {
             occupied: true,
@@ -712,20 +745,28 @@ pub fn parse_url_zero_alloc<'a>(raw_url: &'a str) -> Result<ParsedUrlView<'a>, U
     if raw_url.is_empty() || raw_url.len() > MAX_URL_BYTES {
         return Err(UrlDenyReason::UrlLengthInvalid);
     }
-    for ch in raw_url.chars() {
-        if ch.is_control()
-            || ch.is_whitespace()
-            || matches!(
-                ch,
-                '`' | '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-        {
-            return Err(UrlDenyReason::UnsafeControlOrBidi);
+    if raw_url.is_ascii() {
+        for &b in raw_url.as_bytes() {
+            if b <= 0x20 || b == 0x7F || b == b'`' {
+                return Err(UrlDenyReason::UnsafeControlOrBidi);
+            }
+        }
+    } else {
+        for ch in raw_url.chars() {
+            if ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '`' | '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+            {
+                return Err(UrlDenyReason::UnsafeControlOrBidi);
+            }
         }
     }
 
@@ -831,8 +872,25 @@ fn validate_port(port_str: &str) -> Result<(), UrlDenyReason> {
     Ok(())
 }
 
-/// Decodes and validates a CRC32-authenticated `CRNURL01` policy document.
-pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReason> {
+fn split_exact_fields<const N: usize>(line: &str) -> Result<[&str; N], UrlDenyReason> {
+    let mut out = [""; N];
+    let mut iter = line.split(' ');
+    for slot in &mut out {
+        *slot = iter.next().ok_or(UrlDenyReason::CorruptLedger)?;
+    }
+    if iter.next().is_some() {
+        return Err(UrlDenyReason::CorruptLedger);
+    }
+    Ok(out)
+}
+
+/// Decodes and validates a CRC32-authenticated `CRNURL01` policy document into `out_rules` with
+/// zero heap allocations once `out_rules` has capacity.
+pub fn decode_policy_into(
+    raw: &str,
+    out_rules: &mut Vec<SchemeRouteRule>,
+) -> Result<UrlRouterPolicy, UrlDenyReason> {
+    out_rules.clear();
     let mut lines = raw.lines();
     let Some(magic) = lines.next() else {
         return Err(UrlDenyReason::CorruptLedger);
@@ -866,8 +924,8 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReaso
     let Some(policy_line) = lines.next() else {
         return Err(UrlDenyReason::CorruptLedger);
     };
-    let pfields: Vec<&str> = policy_line.split(' ').collect();
-    if pfields.len() != 5 || pfields[0] != "POLICY" {
+    let pfields = split_exact_fields::<5>(policy_line)?;
+    if pfields[0] != "POLICY" {
         return Err(UrlDenyReason::CorruptLedger);
     }
     let policy = UrlRouterPolicy {
@@ -880,25 +938,27 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReaso
     };
     policy.validate()?;
 
-    let mut rules = Vec::new();
-    let mut seen_ids = BTreeSet::new();
+    let mut seen_ids = [0u32; MAX_ROUTE_RULES];
+    let mut seen_len = 0usize;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 8 || fields[0] != "RULE" {
+        let fields = split_exact_fields::<8>(line)?;
+        if fields[0] != "RULE" {
             return Err(UrlDenyReason::CorruptLedger);
         }
-        if rules.len() >= MAX_ROUTE_RULES {
+        if out_rules.len() >= MAX_ROUTE_RULES {
             return Err(UrlDenyReason::TooManyRoutes);
         }
         let rule_id = fields[1]
             .parse::<u32>()
             .map_err(|_| UrlDenyReason::CorruptLedger)?;
-        if rule_id == 0 || !seen_ids.insert(rule_id) {
+        if rule_id == 0 || seen_ids[..seen_len].contains(&rule_id) {
             return Err(UrlDenyReason::CorruptLedger);
         }
+        seen_ids[seen_len] = rule_id;
+        seen_len += 1;
         let scheme = SchemeName::parse(fields[2]).map_err(|_| UrlDenyReason::CorruptLedger)?;
         if scheme.is_dangerous() || scheme.as_str() == "file" {
             return Err(UrlDenyReason::CorruptLedger);
@@ -923,7 +983,7 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReaso
             ),
             _ => return Err(UrlDenyReason::CorruptLedger),
         };
-        rules.push(SchemeRouteRule {
+        out_rules.push(SchemeRouteRule {
             rule_id,
             scheme,
             host_suffix,
@@ -933,6 +993,13 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReaso
         });
     }
 
+    Ok(policy)
+}
+
+/// Decodes and validates a CRC32-authenticated `CRNURL01` policy document.
+pub fn decode_policy(raw: &str) -> Result<PersistedUrlRouterPolicy, UrlDenyReason> {
+    let mut rules = Vec::with_capacity(8);
+    let policy = decode_policy_into(raw, &mut rules)?;
     Ok(PersistedUrlRouterPolicy { policy, rules })
 }
 
@@ -1057,8 +1124,34 @@ pub fn run_selftest() -> Result<UrlSelftestSummary, UrlDenyReason> {
     })
 }
 
-const fn bool_bit(val: bool) -> &'static str {
-    if val { "1" } else { "0" }
+const fn bool_byte(val: bool) -> u8 {
+    if val { b'1' } else { b'0' }
+}
+
+fn push_u32_dec_bytes(out: &mut Vec<u8>, mut v: u32) {
+    let mut buf = [0u8; 10];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[idx..]);
+}
+
+const fn u32_hex8_bytes(v: u32) -> [u8; 8] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 8];
+    let mut i = 0usize;
+    while i < 8 {
+        let shift = (7 - i) * 4;
+        out[i] = HEX[((v >> shift) & 0x0F) as usize];
+        i += 1;
+    }
+    out
 }
 
 fn parse_bool_bit(raw: &str) -> Result<bool, UrlDenyReason> {

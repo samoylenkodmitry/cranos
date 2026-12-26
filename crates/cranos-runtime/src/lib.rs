@@ -265,6 +265,7 @@ pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
 pub mod start_record;
+pub mod stbridge_vfs_iommu_hotpath;
 pub mod stick;
 pub mod sticks;
 pub mod storage_driver_sdk;

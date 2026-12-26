@@ -4,14 +4,20 @@
 //! in both standalone `2833:5013` and composite NCM+ADB `2833:5018` modes) without
 //! needing Linux or a host `adb` server.
 
-use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use cranos_runtime::kernel_aux_hotpath::{
     AdbStatusView, encode_sync_data_into, encode_sync_send_into, write_adb_status_json_into,
+};
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    format_adb_dest_stack, write_adb_auth_wait_err_into, write_adb_cnxn_recv_err_into,
+    write_adb_cnxn_timeout_err_into, write_adb_devices_line_into, write_adb_ext4_vol_path_into,
+    write_adb_home_key_path_into, write_adb_launch_cmd_into, write_adb_logcat_cmd_into,
+    write_adb_pushed_summary_into, write_adb_read_timeout_err_into,
+    write_adb_unexpected_cmd_err_into, write_adb_uploaded_summary_into,
+    write_storage_text_parts_into,
 };
 use cranos_runtime::usb_adb::{
     A_AUTH, A_CLSE, A_CNXN, A_OKAY, A_OPEN, A_WRTE, ADB_AUTH_RSAPUBLICKEY, ADB_AUTH_SIGNATURE,
@@ -121,10 +127,10 @@ fn parse_key_pair(
     })
 }
 
-fn try_load_ext4_key(path: &str) -> Option<AdbKeyMaterial> {
+fn try_load_ext4_key(path: &str, pub_path: &mut String) -> Option<AdbKeyMaterial> {
     let pem = crate::ext4::read_file_all(path, MAX_KEY_BYTES).ok()?;
-    let pub_path = format!("{path}.pub");
-    let pub_bytes = crate::ext4::read_file_all(&pub_path, MAX_KEY_BYTES).ok();
+    write_storage_text_parts_into(path, ".pub", "", pub_path);
+    let pub_bytes = crate::ext4::read_file_all(pub_path, MAX_KEY_BYTES).ok();
     parse_key_pair(&pem, pub_bytes.as_deref(), String::from(path)).ok()
 }
 
@@ -140,12 +146,17 @@ fn ensure_key_loaded(st: &mut AdbState) {
     }
     st.key_searched = true;
 
+    let mut path_buf = String::with_capacity(64);
+    let mut pub_buf = String::with_capacity(68);
+
     // 1. Explicit persistent ESP keys (`/EFI/cranos/adbkey`, `/ADBKEY`).
     for esp_path in ["/EFI/cranos/adbkey", "/ADBKEY"] {
         if let Ok(pem) = crate::fat32::read_file(esp_path, MAX_KEY_BYTES) {
-            let pub_path = format!("{esp_path}.pub");
-            let pub_bytes = crate::fat32::read_file(&pub_path, MAX_KEY_BYTES).ok();
-            if let Ok(mat) = parse_key_pair(&pem, pub_bytes.as_deref(), format!("esp:{esp_path}")) {
+            write_storage_text_parts_into(esp_path, ".pub", "", &mut pub_buf);
+            let pub_bytes = crate::fat32::read_file(&pub_buf, MAX_KEY_BYTES).ok();
+            let mut src = String::new();
+            write_storage_text_parts_into("esp:", esp_path, "", &mut src);
+            if let Ok(mat) = parse_key_pair(&pem, pub_bytes.as_deref(), src) {
                 push_unique_key(&mut st.keys, mat);
             }
         }
@@ -153,27 +164,36 @@ fn ensure_key_loaded(st: &mut AdbState) {
 
     // 2. Host ext4 volumes: explicit `/cranos/adbkey`, then user homes (`/home/*/.android/adbkey`),
     //    and `/root/.android/adbkey` last so user-authorized workstation keys are always tried first.
-    let mut candidates = vec![String::from("/cranos/adbkey")];
+    if let Some(mat) = try_load_ext4_key("/cranos/adbkey", &mut pub_buf) {
+        push_unique_key(&mut st.keys, mat);
+    }
     let vols = crate::ext4::volume_count();
     for vol_idx in 0..vols {
-        candidates.push(format!("vol{vol_idx}:/cranos/adbkey"));
+        write_adb_ext4_vol_path_into(vol_idx, "/cranos/adbkey", &mut path_buf);
+        if let Some(mat) = try_load_ext4_key(&path_buf, &mut pub_buf) {
+            push_unique_key(&mut st.keys, mat);
+        }
     }
+    let mut home_dir = String::with_capacity(24);
     for vol_idx in 0..vols {
-        let home_dir = format!("vol{vol_idx}:/home");
+        write_adb_ext4_vol_path_into(vol_idx, "/home", &mut home_dir);
         if let Ok(entries) = crate::ext4::list_dir(&home_dir) {
             for e in entries {
                 if e.is_dir && e.name != "." && e.name != ".." {
-                    candidates.push(format!("vol{vol_idx}:/home/{}/.android/adbkey", e.name));
+                    write_adb_home_key_path_into(vol_idx, &e.name, &mut path_buf);
+                    if let Some(mat) = try_load_ext4_key(&path_buf, &mut pub_buf) {
+                        push_unique_key(&mut st.keys, mat);
+                    }
                 }
             }
         }
     }
-    candidates.push(String::from("/root/.android/adbkey"));
-    for vol_idx in 0..vols {
-        candidates.push(format!("vol{vol_idx}:/root/.android/adbkey"));
+    if let Some(mat) = try_load_ext4_key("/root/.android/adbkey", &mut pub_buf) {
+        push_unique_key(&mut st.keys, mat);
     }
-    for cand in candidates {
-        if let Some(mat) = try_load_ext4_key(&cand) {
+    for vol_idx in 0..vols {
+        write_adb_ext4_vol_path_into(vol_idx, "/root/.android/adbkey", &mut path_buf);
+        if let Some(mat) = try_load_ext4_key(&path_buf, &mut pub_buf) {
             push_unique_key(&mut st.keys, mat);
         }
     }
@@ -207,7 +227,9 @@ fn read_exact_into(dst: &mut [u8], timeout_ms: u64) -> Result<(), String> {
     while got < len {
         let now = crate::cpu::now_nanos();
         if now >= deadline {
-            return Err(format!("USB ADB read_exact timed out ({got}/{len} bytes)"));
+            let mut msg = String::new();
+            write_adb_read_timeout_err_into(got, len, &mut msg);
+            return Err(msg);
         }
         let rem_ms = ((deadline - now) / 1_000_000).max(1);
         let n = crate::xhci::adb_read(&mut dst[got..], rem_ms)?;
@@ -265,6 +287,15 @@ fn recv_pkt_into(
 
 fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, String> {
     let info = crate::xhci::adb_info().ok_or_else(|| String::from("no USB ADB device attached"))?;
+    if st.connected_to.as_ref().is_some_and(|cur| {
+        cur.port == info.port
+            && cur.route == info.route
+            && cur.vendor == info.vendor
+            && cur.product == info.product
+            && cur.serial == info.serial
+    }) {
+        return Ok(info.out_mps);
+    }
     let cur_id = AttachedId {
         port: info.port,
         route: info.route,
@@ -272,9 +303,6 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
         product: info.product,
         serial: info.serial.clone(),
     };
-    if st.connected_to.as_ref() == Some(&cur_id) {
-        return Ok(info.out_mps);
-    }
 
     ensure_key_loaded(st);
 
@@ -302,11 +330,12 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
     loop {
         let now = crate::cpu::now_nanos();
         if now >= deadline {
-            let msg = if sent_pub {
-                String::from("awaiting USB debugging authorization tap on device")
+            let mut msg = String::new();
+            if sent_pub {
+                msg.push_str("awaiting USB debugging authorization tap on device");
             } else {
-                format!("ADB CNXN handshake timed out (tokens={tokens_seen} sigs={sig_idx})")
-            };
+                write_adb_cnxn_timeout_err_into(tokens_seen, sig_idx, &mut msg);
+            }
             st.last_error = msg.clone();
             return Err(msg);
         }
@@ -314,14 +343,13 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
         let hdr = match recv_pkt_into(&mut st.rx_scratch, ADB_MAX_DATA, rem_ms) {
             Ok(v) => v,
             Err(err) => {
-                let msg = if sent_pub && err.contains("timed out") {
+                let mut msg = String::new();
+                if sent_pub && err.contains("timed out") {
                     let src = st.keys.first().map_or("", |k| k.source.as_str());
-                    format!(
-                        "awaiting USB debugging authorization tap on device (key={src}, tried {sig_idx} sig(s))"
-                    )
+                    write_adb_auth_wait_err_into(src, sig_idx, &mut msg);
                 } else {
-                    format!("{err} (tokens={tokens_seen} sigs={sig_idx} sent_pub={sent_pub})")
-                };
+                    write_adb_cnxn_recv_err_into(&err, tokens_seen, sig_idx, sent_pub, &mut msg);
+                }
                 crate::kprintln!("[adb] CNXN failed: {}", msg);
                 st.last_error = msg.clone();
                 return Err(msg);
@@ -406,7 +434,8 @@ fn ensure_connected_locked(st: &mut AdbState, timeout_ms: u64) -> Result<u16, St
             // Drain stray packets from a prior session before CNXN completes.
             A_CLSE | A_OKAY | A_WRTE => {}
             other => {
-                let msg = format!("unexpected ADB command {other:#010x} during CNXN");
+                let mut msg = String::new();
+                write_adb_unexpected_cmd_err_into(other, &mut msg);
                 st.last_error = msg.clone();
                 return Err(msg);
             }
@@ -439,7 +468,9 @@ fn open_stream_locked(
     loop {
         let now = crate::cpu::now_nanos();
         if now >= deadline {
-            return Err(format!("ADB OPEN '{dest}' timed out"));
+            let mut msg = String::new();
+            write_storage_text_parts_into("ADB OPEN '", dest, "' timed out", &mut msg);
+            return Err(msg);
         }
         let rem_ms = ((deadline - now) / 1_000_000).max(1);
         let max_data = st.max_data;
@@ -447,7 +478,9 @@ fn open_stream_locked(
         match hdr.command {
             A_OKAY if hdr.arg1 == local_id => return Ok((local_id, hdr.arg0)),
             A_CLSE if hdr.arg1 == local_id => {
-                return Err(format!("ADB device refused stream '{dest}'"));
+                let mut msg = String::new();
+                write_storage_text_parts_into("ADB device refused stream '", dest, "'", &mut msg);
+                return Err(msg);
             }
             A_WRTE if hdr.arg1 != local_id => {
                 let _ = send_pkt(A_CLSE, hdr.arg1, hdr.arg0, &[], out_mps, 1_000);
@@ -468,14 +501,12 @@ pub fn connect(timeout_ms: u64) -> Result<String, String> {
 pub fn shell(cmd: &str, timeout_ms: u64) -> Result<String, String> {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let out_mps = ensure_connected_locked(&mut st, 8_000)?;
-    let (local_id, remote_id) = if cmd.len() <= 249 {
-        let mut dest_buf = [0u8; 255];
-        dest_buf[..6].copy_from_slice(b"shell:");
-        dest_buf[6..6 + cmd.len()].copy_from_slice(cmd.as_bytes());
-        let dest = core::str::from_utf8(&dest_buf[..6 + cmd.len()]).unwrap_or("shell:");
+    let mut dest_buf = [0u8; 255];
+    let (local_id, remote_id) = if let Some(dest) = format_adb_dest_stack("shell:", cmd, &mut dest_buf) {
         open_stream_locked(&mut st, dest, out_mps, 5_000)?
     } else {
-        let dest = format!("shell:{cmd}");
+        let mut dest = String::new();
+        write_storage_text_parts_into("shell:", cmd, "", &mut dest);
         open_stream_locked(&mut st, &dest, out_mps, 5_000)?
     };
 
@@ -658,10 +689,18 @@ pub fn push_host_file(src_path: &str, remote_path: &str) -> Result<usize, String
 pub fn reboot_device(target: &str) -> Result<String, String> {
     let mut st = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let out_mps = ensure_connected_locked(&mut st, 8_000)?;
-    let dest = format!("reboot:{target}");
-    let _ = open_stream_locked(&mut st, &dest, out_mps, 5_000)?;
+    let mut dest_buf = [0u8; 255];
+    if let Some(dest) = format_adb_dest_stack("reboot:", target, &mut dest_buf) {
+        let _ = open_stream_locked(&mut st, dest, out_mps, 5_000)?;
+    } else {
+        let mut dest = String::new();
+        write_storage_text_parts_into("reboot:", target, "", &mut dest);
+        let _ = open_stream_locked(&mut st, &dest, out_mps, 5_000)?;
+    }
     st.connected_to = None;
-    Ok(format!("Reboot command sent to device (target='{target}')"))
+    let mut msg = String::new();
+    write_storage_text_parts_into("Reboot command sent to device (target='", target, "')", &mut msg);
+    Ok(msg)
 }
 
 /// Returns JSON status of the bare-metal USB ADB transport and session.
@@ -723,24 +762,23 @@ pub fn exec_cli(args: &str) -> Result<String, String> {
             };
             let _ = connect(5_000);
             let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = if st.connected_to.is_some() {
-                "device"
-            } else {
-                "unauthorized"
-            };
-            let id = if info.serial.is_empty() {
-                format!("{:04x}:{:04x}", info.vendor, info.product)
-            } else {
-                info.serial
-            };
-            Ok(format!(
-                "List of devices attached\n{}\t{}\tusb:{:04x}:{:04x} ncm={} {}",
-                id, state, info.vendor, info.product, info.composite_ncm, st.banner
-            ))
+            let mut out = String::new();
+            write_adb_devices_line_into(
+                &info.serial,
+                info.vendor,
+                info.product,
+                st.connected_to.is_some(),
+                info.composite_ncm,
+                &st.banner,
+                &mut out,
+            );
+            Ok(out)
         }
         "connect" => {
             let banner = connect(15_000)?;
-            Ok(format!("ADB connected: {banner}"))
+            let mut out = String::new();
+            write_storage_text_parts_into("ADB connected: ", &banner, "", &mut out);
+            Ok(out)
         }
         "shell" => {
             if rest.is_empty() {
@@ -749,13 +787,8 @@ pub fn exec_cli(args: &str) -> Result<String, String> {
             shell(rest, 15_000)
         }
         "logcat" => {
-            let cmd = if rest.is_empty() {
-                String::from("logcat -d -t 80")
-            } else if rest.contains("-d") {
-                format!("logcat {rest}")
-            } else {
-                format!("logcat -d {rest}")
-            };
+            let mut cmd = String::new();
+            write_adb_logcat_cmd_into(rest, &mut cmd);
             shell(&cmd, 15_000)
         }
         "push" => {
@@ -764,7 +797,9 @@ pub fn exec_cli(args: &str) -> Result<String, String> {
                 return Err(String::from("usage: adb push <host_path> <remote_path>"));
             };
             let n = push_host_file(src, dst)?;
-            Ok(format!("Pushed {n} bytes: {src} -> {dst}"))
+            let mut out = String::new();
+            write_adb_pushed_summary_into(n, src, dst, &mut out);
+            Ok(out)
         }
         "install" => {
             if rest.is_empty() {
@@ -772,23 +807,29 @@ pub fn exec_cli(args: &str) -> Result<String, String> {
             }
             let tmp = "/data/local/tmp/cranos_install.apk";
             let n = push_host_file(rest, tmp)?;
-            let out = shell(&format!("pm install -r {tmp} && rm -f {tmp}"), 60_000)?;
-            Ok(format!("Uploaded {n} bytes\n{out}"))
+            let shell_out = shell("pm install -r /data/local/tmp/cranos_install.apk && rm -f /data/local/tmp/cranos_install.apk", 60_000)?;
+            let mut out = String::new();
+            write_adb_uploaded_summary_into(n, &shell_out, &mut out);
+            Ok(out)
         }
         "launch" => {
             if rest.is_empty() {
                 return Err(String::from("usage: adb launch <package_or_component>"));
             }
-            let cmd = if rest.contains('/') {
-                format!("am start -n {rest}")
-            } else {
-                format!("monkey -p {rest} -c android.intent.category.LAUNCHER 1")
-            };
+            let mut cmd = String::new();
+            write_adb_launch_cmd_into(rest, &mut cmd);
             shell(&cmd, 10_000)
         }
         "reboot" => reboot_device(rest),
-        other => Err(format!(
-            "unknown adb subcommand '{other}' (try `adb help`)"
-        )),
+        other => {
+            let mut msg = String::new();
+            write_storage_text_parts_into(
+                "unknown adb subcommand '",
+                other,
+                "' (try `adb help`)",
+                &mut msg,
+            );
+            Err(msg)
+        }
     }
 }

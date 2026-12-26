@@ -13,10 +13,13 @@
 //! capability-authorized writes forward through [`crate::storage_bridge::execute_vfs2_rpc`]
 //! so host RO caches are bypassed and concurrent containers share one POSIX VFS safely.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    write_u64_string_into, write_vfs_grant_path_into, write_vfs_service_path_into,
+};
 use cranos_runtime::storage_vfs_hotpath::{
     format_vol_name_stack, parse_canonical_service_vol_tail, service_tail_holds,
     target_vol_and_tail,
@@ -56,7 +59,10 @@ pub struct PendingGrant {
 impl PendingGrant {
     /// The path of this file in the guest that starts with it.
     pub fn guest_path(&self) -> String {
-        format!("/grants/{}/{}", self.number, sanitize_grant_display_name(&self.host_path, self.is_dir))
+        let name = sanitize_grant_display_name(&self.host_path, self.is_dir);
+        let mut out = String::new();
+        write_vfs_grant_path_into(self.number, &name, &mut out);
+        out
     }
 }
 
@@ -356,7 +362,10 @@ pub fn open_files() -> Vec<OpenFile> {
     let files = guard.iter().flat_map(|s| s.grants.iter().filter(|g| !g.is_dir).map(move |g| (s, g)));
     files
         .map(|(s, g)| {
-            let path = g.target.service_path().map(|(vol, path)| format!("/{vol}{path}")).unwrap_or_default();
+            let mut path = String::new();
+            if let Some((vol, tail)) = target_vol_and_tail(&g.target) {
+                write_vfs_service_path_into(vol, tail, &mut path);
+            }
             OpenFile { guest: s.id, grant: g.id, name: g.display_name.clone(), path, change: s.changes(g.id) }
         })
         .collect()
@@ -400,7 +409,9 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         .iter()
         .find(|g| g.target == target && g.is_dir == is_dir)
     {
-        let (grant, path) = (existing.id, format!("/grants/{}/{}", existing.id, existing.display_name));
+        let grant = existing.id;
+        let mut path = String::new();
+        write_vfs_grant_path_into(existing.id, &existing.display_name, &mut path);
         if change {
             sess.allow_changes(grant);
         }
@@ -417,9 +428,11 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
         sess.stop_changes(sess.grants[at].id);
         sess.grants.remove(at);
     }
+    let mut out = String::new();
+    write_vfs_grant_path_into(gid, &display_name, &mut out);
     sess.grants.push(DynamicGrant {
         id: gid,
-        display_name: display_name.clone(),
+        display_name,
         target,
         is_dir,
         writable: false,
@@ -427,7 +440,7 @@ pub fn add_live_grant(id: Binding, grant: &PendingGrant) -> Result<String, Strin
     if change {
         sess.allow_changes(gid);
     }
-    Ok(format!("/grants/{gid}/{display_name}"))
+    Ok(out)
 }
 
 struct SessionSnapshot {
@@ -1162,8 +1175,10 @@ fn prepare_document_locked(
         && session.documents.iter().any(|d| first.is_some_and(|(grant, _)| d.grant == grant))
     {
         session.old_bridge = true;
-        let open: Vec<u64> = session.documents.iter().map(|d| d.grant).collect();
-        open.into_iter().for_each(|grant| session.stop_changes(grant));
+        for idx in (0..session.documents.len()).rev() {
+            let grant = session.documents[idx].grant;
+            session.stop_changes(grant);
+        }
         crate::documents::tell_old_bridge(guest);
         return None;
     }
@@ -1284,36 +1299,24 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
 
 fn ambient_root_entries() -> Vec<VfsDirEntry> {
     let mut out = Vec::new();
-    for vi in 0..crate::ext4::volume_count() {
-        out.push(VfsDirEntry {
-            name: format!("vol{vi}"),
-            is_dir: true,
-            size: 0,
-        });
-    }
-    for ni in 0..crate::ntfs::volume_count() {
-        out.push(VfsDirEntry {
-            name: format!("ntfs{ni}"),
-            is_dir: true,
-            size: 0,
-        });
-    }
-    for ei in 0..crate::exfat::volume_count() {
-        out.push(VfsDirEntry {
-            name: format!("exfat{ei}"),
-            is_dir: true,
-            size: 0,
-        });
-    }
-    for ii in 0..crate::iso9660::volume_count() {
-        out.push(VfsDirEntry {
-            name: format!("iso{ii}"),
-            is_dir: true,
-            size: 0,
-        });
+    let mut name_buf = [0u8; 24];
+    for (prefix, count) in [
+        ("vol", crate::ext4::volume_count()),
+        ("ntfs", crate::ntfs::volume_count()),
+        ("exfat", crate::exfat::volume_count()),
+        ("iso", crate::iso9660::volume_count()),
+    ] {
+        for idx in 0..count {
+            if let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf) {
+                out.push(VfsDirEntry {
+                    name: String::from(name),
+                    is_dir: true,
+                    size: 0,
+                });
+            }
+        }
     }
     // Include any additional multi-FS volumes (`btrfs*`, `xfs*`, `vfat*`, `f2fs*`) mounted by `storage-service`.
-    let mut name_buf = [0u8; 24];
     for prefix in ["btrfs", "xfs", "vfat", "f2fs"] {
         for idx in 0..8usize {
             if let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf)
@@ -1385,10 +1388,14 @@ fn list_scoped(snap: &SessionSnapshot, acc: &ScopedAccess) -> Result<Vec<VfsDirE
         ScopedVfsTarget::GrantsRoot => Ok(snap
             .grants
             .iter()
-            .map(|g| VfsDirEntry {
-                name: format!("{}", g.id),
-                is_dir: true,
-                size: 0,
+            .map(|g| {
+                let mut name = String::new();
+                write_u64_string_into(g.id, &mut name);
+                VfsDirEntry {
+                    name,
+                    is_dir: true,
+                    size: 0,
+                }
             })
             .collect()),
         ScopedVfsTarget::GrantIdDir { id } => {

@@ -4,9 +4,8 @@
 //! adding `INT 0x81` host syscalls, dynamic anonymous `mmap`/`munmap`, `FS_BASE` TLS,
 //! scoped workspace file I/O, bounded recursive child spawning, and leak-free drop cancellation.
 
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, string::String, vec, vec::Vec};
 use core::arch::asm;
-use core::fmt::Write as _;
 
 use cranos_runtime::driver_sdk::GrantTable;
 use cranos_runtime::driver_service::ServiceChannel;
@@ -14,6 +13,13 @@ use cranos_runtime::kernel_aux_hotpath::{
     WorkerCompletedView, WorkerStatsView, encode_environ_into, format_cwd_stack,
     write_worker_completed_status_json_into, write_worker_error_status_json_into,
     write_worker_stats_json_into,
+};
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    write_storage_text_parts_into, write_worker_cancelled_json_into,
+    write_worker_cancelled_status_json_into, write_worker_mem_limit_err_into,
+    write_worker_read_elf_err_into, write_worker_running_json_into, write_worker_seed_err_into,
+    write_worker_seed_inline_err_into, write_worker_started_json_into,
+    write_worker_unknown_id_json_into,
 };
 use cranos_runtime::process::BASE;
 use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
@@ -209,10 +215,9 @@ impl HeadlessProcess {
         let required = worker_image_min_bytes_with_stack(&image, stack_len)
             .ok_or_else(|| String::from("worker initial image size overflow"))?;
         if required > cfg.memory_limit {
-            return Err(format!(
-                "worker initial image ({required} bytes) exceeds memory limit ({} bytes)",
-                cfg.memory_limit
-            ));
+            let mut msg = String::new();
+            write_worker_mem_limit_err_into(required, cfg.memory_limit, &mut msg);
+            return Err(msg);
         }
         let mut space = Space::new()?;
         let exit = space.map(EXIT_TRAMPOLINE_VA, PAGE, 0)?;
@@ -847,8 +852,13 @@ impl HeadlessProcess {
                 if let Some(cwd_wire) = format_cwd_stack(&self.cwd, &mut stack_buf) {
                     write_sized_reply(&mut self.space, cwd_wire, a0, a1)
                 } else {
-                    let cwd_wire = format!("/{}", self.cwd);
-                    write_sized_reply(&mut self.space, cwd_wire.as_bytes(), a0, a1)
+                    self.io_scratch.clear();
+                    self.io_scratch.reserve(1 + self.cwd.len());
+                    self.io_scratch.push(b'/');
+                    self.io_scratch.extend_from_slice(self.cwd.as_bytes());
+                    let res = write_sized_reply(&mut self.space, &self.io_scratch, a0, a1);
+                    self.trim_io_scratch();
+                    res
                 }
             }
             SYS_CHDIR => match self.read_scoped_path(a0, a1) {
@@ -1131,8 +1141,15 @@ pub fn stats_json() -> String {
 }
 
 async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
-    let path = format!("/esp/EFI/cranos/{elf_name}");
-    crate::fat32::read_complete_later(&path, WORKER_IMAGE_LIMIT).await.map_err(|e| format!("cannot read {path}: {e}"))
+    let mut path = String::new();
+    write_storage_text_parts_into("/esp/EFI/cranos/", elf_name, "", &mut path);
+    crate::fat32::read_complete_later(&path, WORKER_IMAGE_LIMIT)
+        .await
+        .map_err(|e| {
+            let mut msg = String::new();
+            write_worker_read_elf_err_into(&path, e, &mut msg);
+            msg
+        })
 }
 
 enum WorkerSource {
@@ -1280,23 +1297,29 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         WorkerSource::Artifact(bytes) => bytes,
                     };
                     if seed_self {
-                        workspace
-                            .insert("bin/worker.elf", elf.clone())
-                            .map_err(|e| format!("seed bin/worker.elf failed: {e}"))?;
+                        workspace.insert("bin/worker.elf", elf.clone()).map_err(|e| {
+                            let mut msg = String::new();
+                            write_worker_seed_err_into("bin/worker.elf", e, &mut msg);
+                            msg
+                        })?;
                     }
                     for (ws_path, data) in inline_files {
-                        workspace
-                            .insert(&ws_path, data)
-                            .map_err(|e| format!("seed inline {ws_path} failed: {e}"))?;
+                        workspace.insert(&ws_path, data).map_err(|e| {
+                            let mut msg = String::new();
+                            write_worker_seed_inline_err_into(&ws_path, e, &mut msg);
+                            msg
+                        })?;
                     }
                     if input_bytes > 0 {
                         let mut buf = vec![0u8; input_bytes];
                         for (i, b) in buf.iter_mut().enumerate() {
                             *b = (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
                         }
-                        workspace
-                            .insert("input.bin", buf)
-                            .map_err(|e| format!("seed input.bin failed: {e}"))?;
+                        workspace.insert("input.bin", buf).map_err(|e| {
+                            let mut msg = String::new();
+                            write_worker_seed_err_into("input.bin", e, &mut msg);
+                            msg
+                        })?;
                     }
                     let cfg = WorkerConfig {
                         args,
@@ -1341,11 +1364,9 @@ pub fn start_json(body: &str) -> Result<String, String> {
             })
         })
         .map_err(String::from)?;
-    Ok(format!(
-        "{{\"ok\":true,\"id\":{},\"allocated_bytes\":{}}}\n",
-        receipt.id,
-        process::allocated()
-    ))
+    let mut out = String::with_capacity(72);
+    write_worker_started_json_into(receipt.id, process::allocated(), &mut out);
+    Ok(out)
 }
 
 pub fn cancel_json(id: u64) -> String {
@@ -1357,12 +1378,9 @@ pub fn cancel_json(id: u64) -> String {
         workspace_files: Vec::new(),
         child_preview: None,
     });
-    format!(
-        "{{\"ok\":true,\"id\":{},\"cancelled\":{},\"allocated_bytes\":{}}}\n",
-        id,
-        cancelled,
-        process::allocated()
-    )
+    let mut out = String::with_capacity(96);
+    write_worker_cancelled_json_into(id, cancelled, process::allocated(), &mut out);
+    out
 }
 
 pub fn status_json(id: u64) -> String {
@@ -1370,20 +1388,12 @@ pub fn status_json(id: u64) -> String {
     let allocated = process::allocated();
     let Some(ticket) = slot.lookup(id) else {
         let mut out = String::with_capacity(96);
-        let _ = write!(
-            out,
-            "{{\"ok\":false,\"error\":\"unknown worker id\",\"allocated_bytes\":{allocated}}}\n"
-        );
+        write_worker_unknown_id_json_into(allocated, &mut out);
         return out;
     };
     let Some(report) = ticket.result() else {
         let mut out = String::with_capacity(128);
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"id\":{id},\"running\":true,\"polls\":{},\"longest_us\":{},\"allocated_bytes\":{allocated}}}\n",
-            slot.polls,
-            slot.longest_ns / 1000
-        );
+        write_worker_running_json_into(id, slot.polls, slot.longest_ns / 1000, allocated, &mut out);
         return out;
     };
     if let Some(err) = report.error.as_deref() {
@@ -1393,10 +1403,7 @@ pub fn status_json(id: u64) -> String {
     }
     if report.cancelled {
         let mut out = String::with_capacity(96);
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"id\":{id},\"running\":false,\"cancelled\":true,\"allocated_bytes\":{allocated}}}\n"
-        );
+        write_worker_cancelled_status_json_into(id, allocated, &mut out);
         return out;
     }
     let out_res = report.outcome.as_ref().expect("completed worker outcome");

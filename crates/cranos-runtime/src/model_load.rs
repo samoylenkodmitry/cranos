@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Stepped model disk-extent cursor and foreground/background GPU upload pacing (`#415`).
 //!
 //! Keeps model streaming, sparse-gap zeroing, and incremental GPU weight upload within bounded
@@ -36,10 +38,45 @@ pub enum StreamStep {
         copy_len: usize,
     },
     /// Zero-fill `len` bytes starting at `file_off` in the physical model arena.
-    Zero {
-        file_off: u64,
-        len: usize,
-    },
+    Zero { file_off: u64, len: usize },
+}
+
+fn normalize_extents_in_place(
+    extents: &mut Vec<DiskExtent>,
+    total_bytes: u64,
+    disk_bytes: u64,
+) -> bool {
+    if !extents.is_sorted_by_key(|e| e.file_off) {
+        extents.sort_by_key(|e| e.file_off);
+    }
+    let mut prev_end = 0u64;
+    let mut write_idx = 0usize;
+    for read_idx in 0..extents.len() {
+        let mut ext = extents[read_idx];
+        if ext.len == 0 || ext.file_off >= total_bytes {
+            continue;
+        }
+        if ext.file_off < prev_end {
+            return false;
+        }
+        ext.len = ext.len.min(total_bytes - ext.file_off);
+        if !ext.zero {
+            let Some(end) = ext.disk_off.checked_add(ext.len) else {
+                return false;
+            };
+            if end > disk_bytes {
+                return false;
+            }
+        }
+        let Some(next_end) = ext.file_off.checked_add(ext.len) else {
+            return false;
+        };
+        prev_end = next_end;
+        extents[write_idx] = ext;
+        write_idx += 1;
+    }
+    extents.truncate(write_idx);
+    true
 }
 
 /// Slices a sorted extent list (including implicit holes and unaligned tails) into bounded,
@@ -52,6 +89,7 @@ pub struct ExtentCursor {
     total_bytes: u64,
     disk_bytes: u64,
     sector_bytes: usize,
+    sector_shift: Option<u32>,
     max_piece_bytes: usize,
     zero_step_bytes: usize,
 }
@@ -76,36 +114,72 @@ impl ExtentCursor {
         if aligned_piece == 0 {
             return None;
         }
-        extents.sort_by_key(|e| e.file_off);
-        let mut prev_end = 0u64;
-        let mut normalized = Vec::with_capacity(extents.len());
-        for mut ext in extents {
-            if ext.len == 0 || ext.file_off >= total_bytes {
-                continue;
-            }
-            if ext.file_off < prev_end {
-                return None;
-            }
-            ext.len = ext.len.min(total_bytes - ext.file_off);
-            if !ext.zero {
-                let end = ext.disk_off.checked_add(ext.len)?;
-                if end > disk_bytes {
-                    return None;
-                }
-            }
-            prev_end = ext.file_off.checked_add(ext.len)?;
-            normalized.push(ext);
+        if !normalize_extents_in_place(&mut extents, total_bytes, disk_bytes) {
+            return None;
         }
+        let sector_shift = sector_bytes
+            .is_power_of_two()
+            .then_some(sector_bytes.trailing_zeros());
         Some(Self {
-            extents: normalized,
+            extents,
             ext_idx: 0,
             file_pos: 0,
             total_bytes,
             disk_bytes,
             sector_bytes,
+            sector_shift,
             max_piece_bytes: aligned_piece,
             zero_step_bytes: zero_step_bytes.max(4096),
         })
+    }
+
+    /// Reinitializes `self` from `extents`, reusing the internal extent buffer capacity.
+    ///
+    /// Returns `false` and clears the cursor to empty if any parameter or extent is invalid.
+    pub fn reset(
+        &mut self,
+        extents: &[DiskExtent],
+        total_bytes: u64,
+        disk_bytes: u64,
+        sector_bytes: usize,
+        max_piece_bytes: usize,
+        zero_step_bytes: usize,
+    ) -> bool {
+        if sector_bytes == 0 || max_piece_bytes < sector_bytes {
+            self.extents.clear();
+            self.ext_idx = 0;
+            self.file_pos = 0;
+            self.total_bytes = 0;
+            return false;
+        }
+        let aligned_piece = (max_piece_bytes / sector_bytes) * sector_bytes;
+        if aligned_piece == 0 {
+            self.extents.clear();
+            self.ext_idx = 0;
+            self.file_pos = 0;
+            self.total_bytes = 0;
+            return false;
+        }
+        self.extents.clear();
+        self.extents.extend_from_slice(extents);
+        if !normalize_extents_in_place(&mut self.extents, total_bytes, disk_bytes) {
+            self.extents.clear();
+            self.ext_idx = 0;
+            self.file_pos = 0;
+            self.total_bytes = 0;
+            return false;
+        }
+        self.ext_idx = 0;
+        self.file_pos = 0;
+        self.total_bytes = total_bytes;
+        self.disk_bytes = disk_bytes;
+        self.sector_bytes = sector_bytes;
+        self.sector_shift = sector_bytes
+            .is_power_of_two()
+            .then_some(sector_bytes.trailing_zeros());
+        self.max_piece_bytes = aligned_piece;
+        self.zero_step_bytes = zero_step_bytes.max(4096);
+        true
     }
 
     #[inline]
@@ -123,8 +197,30 @@ impl ExtentCursor {
         self.file_pos >= self.total_bytes
     }
 
+    /// Visits up to `max_steps` emitted [`StreamStep`] items in order, stopping early if `f`
+    /// returns `false` or the cursor reaches `total_bytes`. Returns the number of visited steps.
+    #[inline]
+    pub fn visit_steps(
+        &mut self,
+        max_steps: usize,
+        mut f: impl FnMut(StreamStep) -> bool,
+    ) -> usize {
+        let mut count = 0usize;
+        while count < max_steps {
+            let Some(step) = self.next_step() else {
+                break;
+            };
+            count += 1;
+            if !f(step) {
+                break;
+            }
+        }
+        count
+    }
+
     /// Emits the next bounded sector-aligned read or zero-fill slice, or `None` once all bytes
     /// up to `total_bytes` have been emitted.
+    #[inline]
     pub fn next_step(&mut self) -> Option<StreamStep> {
         while self.ext_idx < self.extents.len() {
             let ext = self.extents[self.ext_idx];
@@ -138,7 +234,10 @@ impl ExtentCursor {
                 let take = (ext.file_off - self.file_pos).min(self.zero_step_bytes as u64) as usize;
                 let file_off = self.file_pos;
                 self.file_pos += take as u64;
-                return Some(StreamStep::Zero { file_off, len: take });
+                return Some(StreamStep::Zero {
+                    file_off,
+                    len: take,
+                });
             }
             let in_ext = self.file_pos - ext.file_off;
             let rem = ext.len - in_ext;
@@ -146,22 +245,43 @@ impl ExtentCursor {
                 let take = rem.min(self.zero_step_bytes as u64) as usize;
                 let file_off = self.file_pos;
                 self.file_pos += take as u64;
-                return Some(StreamStep::Zero { file_off, len: take });
+                return Some(StreamStep::Zero {
+                    file_off,
+                    len: take,
+                });
             }
             let raw_disk = ext.disk_off + in_ext;
-            let sec = self.sector_bytes as u64;
-            let skip = (raw_disk % sec) as usize;
-            let aligned_disk = raw_disk - skip as u64;
-            let max_copy = self.max_piece_bytes - skip;
-            let copy_len = (rem.min(max_copy as u64)) as usize;
-            let mut read_len = (skip + copy_len).next_multiple_of(self.sector_bytes);
-            if aligned_disk + read_len as u64 > self.disk_bytes {
-                // Clamp to whole sectors remaining on the disk (valid because `raw_disk + copy_len <= disk_bytes`).
-                read_len = ((self.disk_bytes - aligned_disk) as usize / self.sector_bytes) * self.sector_bytes;
-                if read_len < skip + copy_len {
-                    return None;
+            let (aligned_disk, skip, copy_len, read_len) = if let Some(shift) = self.sector_shift {
+                let mask_u64 = (1u64 << shift) - 1;
+                let mask_usize = mask_u64 as usize;
+                let skip = (raw_disk & mask_u64) as usize;
+                let aligned_disk = raw_disk & !mask_u64;
+                let max_copy = self.max_piece_bytes - skip;
+                let copy_len = (rem.min(max_copy as u64)) as usize;
+                let mut read_len = ((skip + copy_len) + mask_usize) & !mask_usize;
+                if aligned_disk + read_len as u64 > self.disk_bytes {
+                    read_len = ((self.disk_bytes - aligned_disk) as usize) & !mask_usize;
+                    if read_len < skip + copy_len {
+                        return None;
+                    }
                 }
-            }
+                (aligned_disk, skip, copy_len, read_len)
+            } else {
+                let sec = self.sector_bytes as u64;
+                let skip = (raw_disk % sec) as usize;
+                let aligned_disk = raw_disk - skip as u64;
+                let max_copy = self.max_piece_bytes - skip;
+                let copy_len = (rem.min(max_copy as u64)) as usize;
+                let mut read_len = (skip + copy_len).next_multiple_of(self.sector_bytes);
+                if aligned_disk + read_len as u64 > self.disk_bytes {
+                    read_len = ((self.disk_bytes - aligned_disk) as usize / self.sector_bytes)
+                        * self.sector_bytes;
+                    if read_len < skip + copy_len {
+                        return None;
+                    }
+                }
+                (aligned_disk, skip, copy_len, read_len)
+            };
             let file_off = self.file_pos;
             self.file_pos += copy_len as u64;
             return Some(StreamStep::Read {
@@ -177,7 +297,10 @@ impl ExtentCursor {
             let take = (self.total_bytes - self.file_pos).min(self.zero_step_bytes as u64) as usize;
             let file_off = self.file_pos;
             self.file_pos += take as u64;
-            return Some(StreamStep::Zero { file_off, len: take });
+            return Some(StreamStep::Zero {
+                file_off,
+                len: take,
+            });
         }
         None
     }

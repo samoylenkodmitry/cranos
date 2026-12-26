@@ -47,6 +47,9 @@ class Fake:
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
 
+    def opened(self, item):
+        return "late" not in self.faults or time.monotonic() - item["began"] > 11
+
     def drawn(self, item):
         return time.monotonic() - item["began"] > self.delay
 
@@ -74,7 +77,7 @@ class Fake:
                 for p in self.programs.values()]
         if own:
             rows.append(dict(host_id=windows["host"], commit_seq=1, focused=True))
-        front = next((s for s, p in self.programs.items() if p["focused"]), 0)
+        front = next((s for s, p in self.programs.items() if p["focused"] and self.opened(p)), OWNER)
         return {
             "/health": lambda: dict(os="CranOS", uptime_s=60, cpu_c=70, model=self.model, loading=False,
                                     inference=dict(backend="cpu" if "no card" in self.faults else "gpu")),
@@ -91,7 +94,8 @@ class Fake:
                 elapsed_ms=(time.monotonic() - windows["began"]) * 1000 if windows else 0, in_pool=True,
                 unseen_events=0, win_agent=dict(frames_decoded=1 + self.frames, launches_succeeded=1)),
             "/vm/window": lambda: dict(active=True, surface_id=front, presented=0, focused=True, v2_windows=rows,
-                                       sessions=[dict(surface_id=surface) for surface in self.programs]),
+                                       sessions=[dict(surface_id=s, saved=s == OWNER) for s, p in self.programs.items()
+                                                 if s == OWNER or self.opened(p)]),
             "/config": lambda: dict(catalog=[dict(label=LINUX, image="tools", kind="linux")]),
             "/vr/desktop/status": lambda: dict(granted=False),
             "/desktop": lambda: dict(windows=[dict(app=app, open=app in self.open)
@@ -260,7 +264,7 @@ def states(folder):
 def hurry():
     """The imitation answers at once, so the waits of the script need no real time."""
     time.sleep = lambda seconds: WAIT(min(seconds, 0.06))
-    c.wait_for = lambda what, ready, seconds=30, pause=0.1: READY(what, ready, min(seconds, 2.5), pause)
+    c.wait_for = lambda what, ready, seconds=30, pause=0.1: READY(what, ready, min(seconds, 4), pause)
 
 
 def compares():
@@ -312,6 +316,7 @@ def versions():
 
 FAULTS = (
     ("cold", ALL, "a Linux program", "fail", "came from: cold"),
+    ("late", ["--linux", LINUX], "a Linux program", "fail", "no new session"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),
     ("nothing stored", ALL, "stored systems", "fail", "no stored Linux"),

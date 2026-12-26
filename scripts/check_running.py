@@ -132,7 +132,16 @@ class Live(Machine):
         if self.d.get("/vr/desktop/status")["granted"]:
             raise NotRun("a headset uses the desktop")
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
-        surface = start_entry(self.d, found[0])
+        sessions = self.sessions()
+        try:
+            surface = start_entry(self.d, found[0])
+        except AssertionError:
+            # A slow start can still open its session. The programs of a person are seldom temporary.
+            late = wait_for(f"session of {label}", lambda: [
+                s["surface_id"] for s in self.d.get("/vm/window")["sessions"]
+                if s["surface_id"] not in sessions and not s["saved"]], 60)
+            self.mine.update(late)
+            raise
         self.mine.add(surface)
 
         def drawn():

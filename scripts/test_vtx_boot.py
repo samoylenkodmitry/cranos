@@ -1595,6 +1595,82 @@ def run_test(
                     flush=True,
                 )
 
+            # 26. Intel VT-x Phase 27: 4-Core Shared-GPU Time-Sliced Arbiter, Calibrated Dual-Sensor
+            #     Thermal Governor & Capability-Gated Capture Ring (CRNVTX27) on Live Intel Silicon!
+            p27_code, raw_p27 = client.post_json("/vm/vtx_gpu_shared_arbiter_capture_probe", {})
+            p27_resp = json.loads(raw_p27)
+            print(
+                f"POST /vm/vtx_gpu_shared_arbiter_capture_probe -> HTTP {p27_code}: {json.dumps(p27_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p27_code == 200, (p27_code, p27_resp)
+                assert p27_resp["supported"] is True, p27_resp
+                assert p27_resp["ok"] is True, p27_resp
+                assert p27_resp["error"] is None, p27_resp
+                assert p27_resp["arena_bytes_mid"] == 0, p27_resp
+                assert p27_resp["all_4_simultaneous"] is True, p27_resp
+                p27_apics = [
+                    p27_resp["interactive_host_apic"],
+                    p27_resp["ovmf_host_apic"],
+                    p27_resp["thermal_llm_host_apic"],
+                    p27_resp["capture_fault_host_apic"],
+                ]
+                assert len(set(p27_apics)) == 4, p27_resp
+                assert p27_resp["interactive_vpid"] > 0, p27_resp
+                assert p27_resp["ovmf_vpid"] > 0, p27_resp
+                assert p27_resp["interactive_vpid"] != p27_resp["ovmf_vpid"], p27_resp
+                assert p27_resp["interactive_ok"] is True, p27_resp
+                assert p27_resp["ovmf_ok"] is True, p27_resp
+                assert p27_resp["ovmf_pid"] == 4001, p27_resp
+                assert 0 < p27_resp["interactive_p99_us"] < 16_600, p27_resp
+                assert p27_resp["interactive_budget_violations"] == 0, p27_resp
+                assert p27_resp["display_frames_ok"] >= 60, p27_resp
+                assert p27_resp["vr_frames_ok"] >= 90, p27_resp
+                assert p27_resp["llm_quanta_ok"] >= 60, p27_resp
+                assert p27_resp["llm_preemptions"] >= 10, p27_resp
+                assert p27_resp["thermal_pauses_ge_1s"] == 0, p27_resp
+                assert 0 < p27_resp["max_calibrated_c_tenths"] <= 890, p27_resp
+                assert p27_resp["min_work_share_bps"] < 10_000, p27_resp
+                assert p27_resp["max_work_share_bps"] == 10_000, p27_resp
+                assert p27_resp["active_pacing_verified"] is True, p27_resp
+                assert p27_resp["thermal_invalid_rejected"] >= 4, p27_resp
+                assert p27_resp["crnvtx27_receipt_ok"] is True, p27_resp
+                assert p27_resp["crnvtx27_tamper_rejected"] is True, p27_resp
+                assert p27_resp["valid_captures_ok"] >= 300, p27_resp
+                assert p27_resp["invalid_probes_rejected"] >= 1000, p27_resp
+                assert p27_resp["unauthorized_accesses"] == 0, p27_resp
+                assert p27_resp["gpu_fault_recoveries_ok"] >= 100, p27_resp
+                assert p27_resp["gpu_crash_trapped"] is True, p27_resp
+                assert p27_resp["leaked_vram_handles"] == 0, p27_resp
+                assert p27_resp["leaked_capture_grants"] == 0, p27_resp
+                assert p27_resp["arena_bytes_after"] == 0, p27_resp
+                print(
+                    f"PASS Intel VT-x Phase 27 Shared-GPU Arbiter + Dual-Sensor Thermal + Capture Ring (CRNVTX27): "
+                    f"real_linux={p27_resp['real_linux_present']} ovmf={p27_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p27_apics}) p99={p27_resp['interactive_p99_us']}us(<16.6ms) "
+                    f"gpu=(disp:{p27_resp['display_frames_ok']},vr:{p27_resp['vr_frames_ok']},"
+                    f"llm:{p27_resp['llm_quanta_ok']},preempt:{p27_resp['llm_preemptions']}) "
+                    f"thermal=(max:{p27_resp['max_calibrated_c_tenths']/10:.1f}C,pauses>=1s:0,"
+                    f"bps:{p27_resp['min_work_share_bps']}..{p27_resp['max_work_share_bps']},rcpt:True) "
+                    f"cap=(valid:{p27_resp['valid_captures_ok']},rej:{p27_resp['invalid_probes_rejected']},"
+                    f"breaches:0,recoveries:{p27_resp['gpu_fault_recoveries_ok']},crash:True,"
+                    f"leaks:0v/0c) arena=(mid:{p27_resp['arena_bytes_mid']},after:{p27_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p27_code == 501, (p27_code, p27_resp)
+                assert p27_resp["supported"] is False, p27_resp
+                assert p27_resp["ok"] is False, p27_resp
+                assert isinstance(p27_resp["error"], str) and p27_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p27_resp
+                print(
+                    f"PASS Intel VT-x Phase 27 Shared-GPU/Thermal/Capture probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p27_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

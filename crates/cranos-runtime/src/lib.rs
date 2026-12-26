@@ -134,6 +134,7 @@ pub mod vtx_bootstrap_driver_sandbox;
 pub mod vtx_devices;
 pub mod vtx_ept;
 pub mod vtx_fs_pool;
+pub mod vtx_gpu_shared_arbiter_capture;
 pub mod vtx_gpu_snap;
 pub mod vtx_host_services;
 pub mod vtx_input;

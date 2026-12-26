@@ -2,6 +2,9 @@
 use super::queue::{NO_NAMESPACE, NvmeCmd, NvmeQueue, Q_DEPTH};
 use super::bulk::{self, Bulk};
 use super::{background, cpu, kprintln, log, pci_read32, pci_write32, rd32, wr32, wr64};
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    nvme_identity_matches, nvme_identity_slices, nvme_namespace_geometry,
+};
 use cranos_runtime::nvme_recovery::{
     Controller, Epoch, FATAL, Fault, Health, Lost, READY, Recovery, Setup,
 };
@@ -97,20 +100,13 @@ const NAMESPACES: usize = 6;
 
 /// Serial number and model from an Identify Controller reply.
 pub(super) fn identity(reply: &[u8]) -> (String, String) {
-    let text = |bytes| core::str::from_utf8(bytes).unwrap_or("").trim();
-    let model = match text(&reply[24..64]) {
-        "" => "NVMe SSD",
-        model => model,
-    };
-    (text(&reply[4..24]).into(), model.into())
+    let (serial, model) = nvme_identity_slices(reply);
+    (String::from(serial), String::from(model))
 }
 
 /// Sector size and number of sectors from an Identify Namespace reply.
 pub(super) fn geometry(reply: &[u8]) -> Option<(usize, u64)> {
-    let sectors = u64::from_le_bytes(reply[..8].try_into().unwrap());
-    let format = (reply[26] & 0x0F) as usize;
-    let shift = reply[128 + format * 4 + 2];
-    (sectors != 0 && (9..=12).contains(&shift)).then(|| (1usize << shift, sectors))
+    nvme_namespace_geometry(reply)
 }
 
 /// Reads the answer to an Identify Namespace command at the power-on. `None`: no namespace has this number.
@@ -218,7 +214,7 @@ impl NvmeController {
             _ => result?,
         };
         let same = match step {
-            IDENTIFY => identity(self.admin_reply()) == (self.serial.clone(), self.model.clone()),
+            IDENTIFY => nvme_identity_matches(self.admin_reply(), &self.serial, &self.model),
             COMPLETION_QUEUE | SUBMISSION_QUEUE => true,
             _ => {
                 let (_, sector, count) = self.namespaces[step - NAMESPACES];

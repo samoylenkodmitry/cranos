@@ -9,6 +9,10 @@ use cranos_runtime::acpi_sleep::{
     SleepType, WAKE_STATUS, facs_address as parse_facs_address, find_s3, find_s5, parse_facs,
     sleep_writes, validate_waking_vector,
 };
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    AcpiTableAuditRow, write_acpi_audit_header_into, write_acpi_audit_row_into,
+    write_acpi_audit_summary_into,
+};
 
 use crate::kprintln;
 use crate::pci::{inw, outw};
@@ -49,8 +53,10 @@ pub fn find_table_bytes(sig: &[u8; 4]) -> Option<Vec<u8>> {
 /// Returns a checksum-verified copy of the `index`-th firmware ACPI table matching `sig` (including `DSDT`).
 pub fn find_table_bytes_nth(sig: &[u8; 4], index: usize) -> Option<Vec<u8>> {
     let rsdp = RSDP_PHYS.load(Ordering::Acquire);
-    let phys = collect_table_addrs(rsdp)
-        .into_iter()
+    let (addrs, count) = collect_table_addrs(rsdp);
+    let phys = addrs[..count]
+        .iter()
+        .copied()
         .filter(|&addr| {
             let h = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
             &h.signature == sig
@@ -82,14 +88,15 @@ fn fadt_dsdt_addr(facp: u64) -> Option<u64> {
     if dsdt != 0 { Some(dsdt) } else { None }
 }
 
-fn collect_table_addrs(rsdp_addr: u64) -> Vec<u64> {
-    let mut addrs = Vec::new();
+fn collect_table_addrs(rsdp_addr: u64) -> ([u64; 65], usize) {
+    let mut addrs = [0u64; 65];
+    let mut len = 0usize;
     if rsdp_addr == 0 {
-        return addrs;
+        return (addrs, 0);
     }
     let rsdp1 = unsafe { core::ptr::read_unaligned(rsdp_addr as *const RsdpV1) };
     if &rsdp1.signature != b"RSD PTR " {
-        return addrs;
+        return (addrs, 0);
     }
     let hdr_size = core::mem::size_of::<SdtHeader>();
     if rsdp1.revision >= 2 {
@@ -102,13 +109,14 @@ fn collect_table_addrs(rsdp_addr: u64) -> Vec<u64> {
                 for i in 0..count {
                     let a = unsafe { core::ptr::read_unaligned(entries.add(i)) };
                     if a != 0 {
-                        addrs.push(a);
+                        addrs[len] = a;
+                        len += 1;
                     }
                 }
             }
         }
     }
-    if addrs.is_empty() && rsdp1.rsdt_addr != 0 {
+    if len == 0 && rsdp1.rsdt_addr != 0 {
         let rsdt = rsdp1.rsdt_addr as u64;
         let hdr = unsafe { core::ptr::read_unaligned(rsdt as *const SdtHeader) };
         if (hdr.length as usize) > hdr_size {
@@ -117,13 +125,14 @@ fn collect_table_addrs(rsdp_addr: u64) -> Vec<u64> {
             for i in 0..count {
                 let a = unsafe { core::ptr::read_unaligned(entries.add(i)) } as u64;
                 if a != 0 {
-                    addrs.push(a);
+                    addrs[len] = a;
+                    len += 1;
                 }
             }
         }
     }
     let mut dsdt_found = None;
-    for &addr in &addrs {
+    for &addr in &addrs[..len] {
         let h = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
         if &h.signature == b"FACP" {
             dsdt_found = fadt_dsdt_addr(addr);
@@ -131,11 +140,13 @@ fn collect_table_addrs(rsdp_addr: u64) -> Vec<u64> {
         }
     }
     if let Some(dsdt) = dsdt_found
-        && !addrs.contains(&dsdt)
+        && !addrs[..len].contains(&dsdt)
+        && len < addrs.len()
     {
-        addrs.push(dsdt);
+        addrs[len] = dsdt;
+        len += 1;
     }
-    addrs
+    (addrs, len)
 }
 
 fn parse_fadt_reset(rsdp_addr: u64) -> Option<(u8, u64, u8)> {
@@ -400,56 +411,29 @@ pub fn audit_tables_report() -> String {
     if &rsdp1.signature != b"RSD PTR " {
         return format!("ACPI RSDP invalid signature @ {:#x}", rsdp_addr);
     }
-    let clean_ascii = |bytes: &[u8]| -> String {
-        bytes
-            .iter()
-            .copied()
-            .filter(|&b| (0x20..=0x7E).contains(&b))
-            .map(|b| b as char)
-            .collect::<String>()
-            .trim()
-            .into()
-    };
-    let oem = clean_ascii(&rsdp1.oem_id);
-    let mut out = format!(
-        "ACPI RSDP rev={} oem='{}' @ {:#x}:\n",
-        rsdp1.revision, oem, rsdp_addr
-    );
-    let table_addrs = collect_table_addrs(rsdp_addr);
+    let (table_addrs, table_count) = collect_table_addrs(rsdp_addr);
+    let mut out = String::with_capacity(128 + table_count * 84);
+    write_acpi_audit_header_into(&mut out, rsdp1.revision, &rsdp1.oem_id, rsdp_addr);
     let mut bad_csum = 0usize;
     let mut ssdt_idx = 0usize;
-    for addr in table_addrs.iter().take(64) {
-        let h = unsafe { core::ptr::read_unaligned(*addr as *const SdtHeader) };
-        let raw_sig = clean_ascii(&h.signature);
-        let sig = if raw_sig == "SSDT" {
-            let label = format!("SSDT[{ssdt_idx}]");
-            ssdt_idx += 1;
-            label
-        } else {
-            raw_sig
-        };
-        let t_oem = clean_ascii(&h.oem_id);
-        let tid = clean_ascii(&h.oem_table_id);
-        let ok = verify_checksum(*addr, h.length as usize);
+    for &addr in table_addrs[..table_count].iter().take(64) {
+        let h = unsafe { core::ptr::read_unaligned(addr as *const SdtHeader) };
+        let ok = verify_checksum(addr, h.length as usize);
         if !ok {
             bad_csum += 1;
         }
-        out.push_str(&format!(
-            "  {:<8} rev={} len={:<6} @ {:#x} oem='{}/{}' csum={}\n",
-            sig,
-            h.revision,
-            { h.length },
-            addr,
-            t_oem,
-            tid,
-            if ok { "OK" } else { "BAD" }
-        ));
+        let row = AcpiTableAuditRow {
+            signature: h.signature,
+            revision: h.revision,
+            length: h.length,
+            phys_addr: addr,
+            oem_id: h.oem_id,
+            oem_table_id: h.oem_table_id,
+            checksum_ok: ok,
+        };
+        write_acpi_audit_row_into(&mut out, &row, &mut ssdt_idx);
     }
-    out.push_str(&format!(
-        "  Summary: {} tables audited, {} checksum errors\n",
-        table_addrs.len(),
-        bad_csum
-    ));
+    write_acpi_audit_summary_into(&mut out, table_count, bad_csum);
     out
 }
 

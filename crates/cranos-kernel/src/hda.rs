@@ -17,7 +17,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use cranos_runtime::kernel_io_drivers_hotpath::{
-    HdaSummaryView, HdaVisitedSet, expand_hda_conn_list_into, write_hda_summary_line_into,
+    HdaSummaryView, HdaVisitedSet, write_hda_summary_line_into,
+};
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
+    HdaConnList, HdaPinCandidates, HdaWidgetPath,
 };
 use cranos_runtime::process::is_device_range;
 
@@ -337,7 +340,7 @@ impl HdaController {
         self.verb(nid, 0xF0000 | (param as u32)).unwrap_or(0)
     }
 
-    fn get_conn_list(&mut self, nid: u8) -> Vec<u8> {
+    fn get_conn_list(&mut self, nid: u8) -> HdaConnList {
         let raw_len = self.get_param(nid, 0x0E);
         let long_form = (raw_len & 0x80) != 0;
         let count = (raw_len & 0x7F) as usize;
@@ -358,9 +361,7 @@ impl HdaController {
             }
             idx += step;
         }
-        let mut out = Vec::with_capacity(count);
-        expand_hda_conn_list_into(&raw_nodes[..count], long_form, &mut out);
-        out
+        HdaConnList::expand(&raw_nodes[..count], long_form)
     }
 
     fn find_dac_path(
@@ -368,7 +369,7 @@ impl HdaController {
         nid: u8,
         depth: u8,
         visited: &mut HdaVisitedSet,
-    ) -> Option<Vec<(u8, u8)>> {
+    ) -> Option<HdaWidgetPath> {
         if depth > 4 || visited.contains(nid) {
             return None;
         }
@@ -376,27 +377,27 @@ impl HdaController {
         let wcaps = self.get_param(nid, 0x09);
         let wtype = (wcaps >> 20) & 0xF;
         if wtype == 0x0 && depth > 0 {
-            return Some(Vec::new());
+            return Some(HdaWidgetPath::empty());
         }
         let conns = self.get_conn_list(nid);
-        for (idx, &child) in conns.iter().enumerate() {
+        for (idx, &child) in conns.as_slice().iter().enumerate() {
             let c_wcaps = self.get_param(child, 0x09);
             let c_type = (c_wcaps >> 20) & 0xF;
             if c_type == 0x0 {
                 // Direct Audio Output DAC (prefer analog over digital if possible)
                 if (c_wcaps & (1 << 9)) == 0 {
-                    return Some(alloc::vec![(child, idx as u8)]);
+                    return Some(HdaWidgetPath::single(child, idx as u8));
                 }
             }
         }
-        for (idx, &child) in conns.iter().enumerate() {
+        for (idx, &child) in conns.as_slice().iter().enumerate() {
             let c_wcaps = self.get_param(child, 0x09);
             let c_type = (c_wcaps >> 20) & 0xF;
             // Recurse through Audio Mixers (0x2) and Audio Selectors (0x3)
             if matches!(c_type, 0x2 | 0x3)
                 && let Some(mut sub) = self.find_dac_path(child, depth + 1, visited)
+                && sub.push_front(child, idx as u8)
             {
-                sub.insert(0, (child, idx as u8));
                 return Some(sub);
             }
         }
@@ -474,14 +475,14 @@ impl HdaController {
         nid: u8,
         depth: u8,
         visited: &mut HdaVisitedSet,
-    ) -> Option<(u8, Vec<(u8, u8)>)> {
+    ) -> Option<(u8, HdaWidgetPath)> {
         if depth > 4 || visited.contains(nid) {
             return None;
         }
         visited.insert(nid);
         let conns = self.get_conn_list(nid);
-        let mut best: Option<(u8, Vec<(u8, u8)>)> = None;
-        for (idx, &child) in conns.iter().enumerate() {
+        let mut best: Option<(u8, HdaWidgetPath)> = None;
+        for (idx, &child) in conns.as_slice().iter().enumerate() {
             let c_wcaps = self.get_param(child, 0x09);
             let c_type = (c_wcaps >> 20) & 0xF;
             let candidate = if c_type == 0x4 {
@@ -502,14 +503,12 @@ impl HdaController {
                             (0x9, _) => Some(3u8), // Aux-in
                             _ => None,
                         };
-                        prio.map(|p| (p, alloc::vec![(child, idx as u8)]))
+                        prio.map(|p| (p, HdaWidgetPath::single(child, idx as u8)))
                     }
                 }
             } else if matches!(c_type, 0x2 | 0x3) {
-                self.find_input_pin_path(child, depth + 1, visited).map(|(p, mut sub)| {
-                    sub.insert(0, (child, idx as u8));
-                    (p, sub)
-                })
+                self.find_input_pin_path(child, depth + 1, visited)
+                    .and_then(|(p, mut sub)| sub.push_front(child, idx as u8).then_some((p, sub)))
             } else {
                 None
             };
@@ -630,7 +629,7 @@ impl HdaController {
         if self.sd_in_base.is_none() {
             return;
         }
-        let mut candidates: Vec<(u8, u8, Vec<(u8, u8)>)> = Vec::new();
+        let mut best: Option<(u8, u8, HdaWidgetPath)> = None;
         for nid in w_start..w_start.saturating_add(w_count) {
             let wcaps = self.get_param(nid, 0x09);
             let wtype = (wcaps >> 20) & 0xF;
@@ -638,12 +637,13 @@ impl HdaController {
                 continue; // Not an analog Audio Input (ADC)
             }
             let mut visited = HdaVisitedSet::new();
-            if let Some((prio, path)) = self.find_input_pin_path(nid, 0, &mut visited) {
-                candidates.push((prio, nid, path));
+            if let Some((prio, path)) = self.find_input_pin_path(nid, 0, &mut visited)
+                && best.as_ref().is_none_or(|(bp, _, _)| prio < *bp)
+            {
+                best = Some((prio, nid, path));
             }
         }
-        candidates.sort_by_key(|c| c.0);
-        let Some((_, adc_nid, path)) = candidates.into_iter().next() else {
+        let Some((_, adc_nid, path)) = best else {
             return;
         };
         let (Some(bdl_phys), Some(pcm_phys)) = (
@@ -652,7 +652,9 @@ impl HdaController {
         ) else {
             return;
         };
-        if let Some((pin_nid, channels, fmt)) = self.configure_input_path(afg_nid, adc_nid, &path) {
+        if let Some((pin_nid, channels, fmt)) =
+            self.configure_input_path(afg_nid, adc_nid, path.as_slice())
+        {
             self.mic_bdl_phys = bdl_phys;
             self.mic_pcm_phys = pcm_phys;
             self.mic_channels = channels;
@@ -1079,7 +1081,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         let sub = ctrl.get_param(afg, 0x04);
         let w_start = ((sub >> 16) & 0xFF) as u8;
         let w_count = (sub & 0xFF) as u8;
-        let mut candidate_pins: Vec<(u8, u8, u32)> = Vec::new(); // (priority, nid, pincap)
+        let mut candidate_pins = HdaPinCandidates::new();
         for nid in w_start..w_start.saturating_add(w_count) {
             let wcaps = ctrl.get_param(nid, 0x09);
             let wtype = (wcaps >> 20) & 0xF;
@@ -1102,14 +1104,15 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
                 0x2 => 2u8, // Headphone Out
                 _ => continue,
             };
-            candidate_pins.push((prio, nid, pincap));
+            candidate_pins.push(prio, nid, pincap);
         }
-        candidate_pins.sort_by_key(|p| p.0);
+        candidate_pins.sort_by_priority();
 
-        for (_, pin_nid, pincap) in candidate_pins {
+        for &(_, pin_nid, pincap) in candidate_pins.as_slice() {
             let mut visited = HdaVisitedSet::new();
             if let Some(path) = ctrl.find_dac_path(pin_nid, 0, &mut visited)
-                && let Some((dac, nsteps)) = ctrl.configure_output_path(pin_nid, pincap, &path)
+                && let Some((dac, nsteps)) =
+                    ctrl.configure_output_path(pin_nid, pincap, path.as_slice())
             {
                 if !ctrl.pin_nids.contains(&pin_nid) {
                     ctrl.pin_nids.push(pin_nid);

@@ -25,6 +25,10 @@ use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::disk_look::{self, Look};
 use cranos_runtime::document;
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
+    build_guest_folder_child_payload_into, build_guest_folder_rename_payload_into,
+    format_storage_service_image_path_into,
+};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     validate_readdir_page, write_disk_fallback_name_into, write_host_vfs_path_ok_json_into,
     write_host_vfs_stat_json_into, write_host_vfs_statfs_json_into,
@@ -53,7 +57,6 @@ use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
     OP_OPEN_VOLUME, OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
     OP_REPLACE, OP_UNLINK, OP_WRITE, REPLACE_LATER, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
-    parse_host_path,
 };
 use cranos_runtime::windows_disk::WindowsDisk;
 
@@ -894,9 +897,10 @@ pub fn why_read_only(vol: &str) -> String {
 
 /// Says why a program cannot have its home in this folder, when the service only reads there.
 pub fn why_home_is_closed(folder: &str) -> Option<String> {
-    let (vol, _) = parse_host_path(folder).ok()?.service_path()?;
-    let (_, writes) = active_service_vol(&vol)?;
-    (!writes).then(|| why_read_only(&vol))
+    let mut svc_path = String::with_capacity(folder.len().saturating_add(4));
+    let (vol_len, writes) = parse_live_service_target_into(folder, &mut svc_path)?;
+    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)?;
+    (!writes).then(|| why_read_only(vol))
 }
 
 /// Returns true when the running service follows no link that a guest made.
@@ -1918,13 +1922,19 @@ pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), St
     Ok(())
 }
 
+fn parse_live_service_target_into(host_path: &str, svc_path: &mut String) -> Option<(usize, bool)> {
+    let vol_len = normalize_service_host_path_into(host_path, svc_path).ok()?;
+    let (vol_slice, _) = split_normalized_service_path(svc_path, vol_len)?;
+    let (_, rw) = active_service_vol(vol_slice)?;
+    Some((vol_len, rw))
+}
+
 /// Normalizes a CranOS host path (`/ntfs2/foo`, `/vol0/bar`, `vol0:/bar`, `/btrfs0/baz`) to
 /// `(vol_name, service_path, rw)` when that volume is actively owned by `storage-service`.
 pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, bool)> {
     let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
-    let vol_len = normalize_service_host_path_into(host_path, &mut svc_path).ok()?;
+    let (vol_len, rw) = parse_live_service_target_into(host_path, &mut svc_path)?;
     let (vol_slice, _) = split_normalized_service_path(&svc_path, vol_len)?;
-    let (_, rw) = active_service_vol(vol_slice)?;
     let vol = String::from(vol_slice);
     Some((vol, svc_path, rw))
 }
@@ -1941,14 +1951,16 @@ pub fn may_read_direct(host_path: &str) -> Result<(), String> {
 
 /// Lists a directory live via `storage-service` when `host_path` lives on a service-owned volume.
 pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDirEntry>, String>> {
-    let Some((vol, svc_path, _)) = parse_live_service_target(host_path) else {
+    let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
+    let Some((vol_len, _)) = parse_live_service_target_into(host_path, &mut svc_path) else {
         return may_read_direct(host_path).err().map(Err);
     };
+    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)?;
     let mut out = Vec::new();
     let mut cursor = 0u64;
     for _ in 0..64 {
         let rep = match execute_vfs2_rpc(
-            &vol,
+            vol,
             false,
             OP_READDIR,
             cursor,
@@ -1989,12 +2001,14 @@ pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDi
 
 /// Reads UTF-8 text preview live via `storage-service` when `host_path` lives on a service-owned volume.
 pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<String, String>> {
-    let Some((vol, svc_path, _)) = parse_live_service_target(host_path) else {
+    let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
+    let Some((vol_len, _)) = parse_live_service_target_into(host_path, &mut svc_path) else {
         return may_read_direct(host_path).err().map(Err);
     };
+    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)?;
     let want = max_bytes.min(MAX_VFS_BULK_PAYLOAD_BYTES) as u32;
     let rep = match execute_vfs2_rpc(
-        &vol,
+        vol,
         false,
         OP_READ,
         0,
@@ -2030,12 +2044,7 @@ pub fn find_live_container_image(image: &str) -> Option<(String, String, u64)> {
         if p.owner != "storage_service" || p.esp {
             continue;
         }
-        svc_path.clear();
-        svc_path.push('/');
-        svc_path.push_str(&p.vol);
-        svc_path.push_str("/cranos/images/");
-        svc_path.push_str(image);
-        svc_path.push_str(".img");
+        format_storage_service_image_path_into(&p.vol, image, &mut svc_path);
         if let Ok(rep) = execute_vfs2_rpc(
             &p.vol,
             false,
@@ -2095,7 +2104,7 @@ pub fn read_file_range(
 
 /// Reads a file of the storage service while the desktop goes on. The data ends at the end of the file.
 pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize) -> Result<Vec<u8>, &'static str> {
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(len.min(MAX_VFS_BULK_PAYLOAD_BYTES));
     while data.len() < len {
         let want = (len - data.len()).min(MAX_VFS_BULK_PAYLOAD_BYTES);
         let at = offset.saturating_add(data.len() as u64);
@@ -2118,11 +2127,14 @@ pub async fn read_file_later(vol: String, path: String, offset: u64, len: usize)
 /// Executes one host-initiated POSIX `VFS2` operation (`stat`, `readdir`, `read`, `mkdir`,
 /// `rename`, `unlink`, `rmdir`, `statfs`) on a partition mounted by `storage-service`.
 pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<String, String> {
-    let Some((vol, svc_path, rw)) = parse_live_service_target(path) else {
+    let mut svc_path = String::with_capacity(path.len().saturating_add(4));
+    let Some((vol_len, rw)) = parse_live_service_target_into(path, &mut svc_path) else {
         return Err(String::from(
             "path is not on a partition mounted by storage-service",
         ));
     };
+    let (vol, _) = split_normalized_service_path(&svc_path, vol_len)
+        .ok_or_else(|| String::from("path is not on a partition mounted by storage-service"))?;
     let op_failed = |prefix: &str, st: i16| {
         let mut msg = String::new();
         write_storage_status_err_into(prefix, st, ")", &mut msg);
@@ -2135,18 +2147,18 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
     };
     match action {
         "stat" => {
-            let rep = execute_vfs2_rpc(&vol, false, OP_STAT, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, false, OP_STAT, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
                 .map_err(|st| op_failed("stat failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("stat status ", rep.status));
             }
             let is_dir = (rep.arg1 & FLAG_IS_DIR) != 0;
             let mut out = String::new();
-            write_host_vfs_stat_json_into(&vol, rw, rep.arg0, is_dir, rep.aux0, rep.aux1, &mut out);
+            write_host_vfs_stat_json_into(vol, rw, rep.arg0, is_dir, rep.aux0, rep.aux1, &mut out);
             Ok(out)
         }
         "statfs" => {
-            let rep = execute_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
                 .map_err(|st| op_failed("statfs failed (", st))?;
             if rep.status != STATUS_OK || rep.payload.len() < 48 {
                 return Err(op_status("statfs status ", rep.status));
@@ -2159,7 +2171,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let bsize = rd64(40);
             let mut out = String::new();
             write_host_vfs_statfs_json_into(
-                &vol,
+                vol,
                 rw,
                 blocks.saturating_mul(bsize) >> 20,
                 bavail.saturating_mul(bsize) >> 20,
@@ -2173,7 +2185,7 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let mut out = String::with_capacity(96 + entries.len().saturating_mul(64));
             write_host_vfs_readdir_json(
                 &mut out,
-                &vol,
+                vol,
                 rw,
                 entries.iter().map(|e| ReaddirWireEntry {
                     name: &e.name,
@@ -2187,57 +2199,60 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let txt = try_read_text_live(path, MAX_VFS_BULK_PAYLOAD_BYTES)
                 .ok_or_else(|| String::from("volume not owned by storage-service"))??;
             let mut out = String::with_capacity(64 + txt.len());
-            write_host_vfs_read_json(&mut out, &vol, &txt);
+            write_host_vfs_read_json(&mut out, vol, &txt);
             Ok(out)
         }
         "mkdir" => {
-            let rep = execute_vfs2_rpc(&vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
                 .map_err(|st| op_failed("mkdir failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("mkdir status ", rep.status));
             }
             let mut out = String::new();
-            write_host_vfs_path_ok_json_into(&vol, "created", &svc_path, &mut out);
+            write_host_vfs_path_ok_json_into(vol, "created", &svc_path, &mut out);
             Ok(out)
         }
         "rename" => {
             let dst = path2.ok_or_else(|| String::from("rename requires 'dst'"))?;
-            let Some((vol2, svc_dst, _)) = parse_live_service_target(dst) else {
+            let mut svc_dst = String::with_capacity(dst.len().saturating_add(4));
+            let Some((vol2_len, _)) = parse_live_service_target_into(dst, &mut svc_dst) else {
                 return Err(String::from("rename destination is not on storage-service"));
             };
+            let (vol2, _) = split_normalized_service_path(&svc_dst, vol2_len)
+                .ok_or_else(|| String::from("rename destination is not on storage-service"))?;
             if vol2 != vol {
                 return Err(String::from("cross-volume rename is not supported (EXDEV)"));
             }
             let mut pay = Vec::with_capacity(svc_path.len() + svc_dst.len());
             pay.extend_from_slice(svc_path.as_bytes());
             pay.extend_from_slice(svc_dst.as_bytes());
-            let rep = execute_vfs2_rpc(&vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
+            let rep = execute_vfs2_rpc(vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
                 .map_err(|st| op_failed("rename failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("rename status ", rep.status));
             }
             let mut out = String::new();
-            write_host_vfs_path_ok_json_into(&vol, "dst", &svc_dst, &mut out);
+            write_host_vfs_path_ok_json_into(vol, "dst", &svc_dst, &mut out);
             Ok(out)
         }
         "unlink" => {
-            let rep = execute_vfs2_rpc(&vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
                 .map_err(|st| op_failed("unlink failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("unlink status ", rep.status));
             }
             let mut out = String::new();
-            write_host_vfs_path_ok_json_into(&vol, "removed", &svc_path, &mut out);
+            write_host_vfs_path_ok_json_into(vol, "removed", &svc_path, &mut out);
             Ok(out)
         }
         "rmdir" => {
-            let rep = execute_vfs2_rpc(&vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
+            let rep = execute_vfs2_rpc(vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
                 .map_err(|st| op_failed("rmdir failed (", st))?;
             if rep.status != STATUS_OK {
                 return Err(op_status("rmdir status ", rep.status));
             }
             let mut out = String::new();
-            write_host_vfs_path_ok_json_into(&vol, "removed", &svc_path, &mut out);
+            write_host_vfs_path_ok_json_into(vol, "removed", &svc_path, &mut out);
             Ok(out)
         }
         other => {
@@ -2310,12 +2325,23 @@ impl GuestFolder {
         checked(op, execute_vfs2_rpc_async(&self.vol, writes, op, arg0, arg1, 0, base, path).await)
     }
 
+    async fn call_child(
+        &self,
+        op: u16,
+        child_name: &str,
+        arg0: u64,
+        arg1: u32,
+    ) -> Result<VfsMessage, String> {
+        let writes = !matches!(op, OP_STAT | OP_READDIR | OP_READ);
+        let mut path = Vec::new();
+        build_guest_folder_child_payload_into(&self.path, child_name, &mut path);
+        let base = self.path.len() as u32;
+        checked(op, execute_vfs2_rpc_async(&self.vol, writes, op, arg0, arg1, 0, base, path).await)
+    }
+
     /// Reads a text file of at most `max` bytes.
     pub async fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
-        let mut below = String::with_capacity(1 + name.len());
-        below.push('/');
-        below.push_str(name);
-        let bytes = self.call(OP_READ, &below, 0, max + 1).await?.payload;
+        let bytes = self.call_child(OP_READ, name, 0, max + 1).await?.payload;
         if bytes.len() > max as usize {
             let mut msg = String::new();
             write_storage_text_parts_into("", name, " is too long", &mut msg);
@@ -2333,22 +2359,16 @@ impl GuestFolder {
     pub async fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
         const TYPE: u32 = 0o170000;
         const REGULAR: u32 = 0o100000;
-        let mut below = String::with_capacity(1 + name.len());
-        below.push('/');
-        below.push_str(name);
-        if self.call(OP_STAT, &below, 0, 0).await?.aux0 & TYPE != REGULAR {
+        if self.call_child(OP_STAT, name, 0, 0).await?.aux0 & TYPE != REGULAR {
             let mut msg = String::new();
             write_storage_text_parts_into("", name, " is not a file", &mut msg);
             return Err(msg);
         }
-        self.call(OP_FSYNC, &below, 0, 0).await?;
-        let src_len = self.path.len() + below.len();
+        self.call_child(OP_FSYNC, name, 0, 0).await?;
+        let mut paths = Vec::new();
+        let src_len = build_guest_folder_rename_payload_into(&self.path, name, dst, &mut paths);
         // The base of the first path is in the low half. The host chose the second path.
         let (len, base) = (src_len as u32, self.path.len() as u32);
-        let mut paths = Vec::with_capacity(src_len + dst.len());
-        paths.extend_from_slice(self.path.as_bytes());
-        paths.extend_from_slice(below.as_bytes());
-        paths.extend_from_slice(dst.as_bytes());
         checked(OP_RENAME, execute_vfs2_rpc_async(&self.vol, true, OP_RENAME, 0, 0, len, base, paths).await)?;
         let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
         // The move changes both folders in one step of the ext4 journal.
@@ -2367,14 +2387,17 @@ impl GuestFolder {
         let mut left = budget;
         let mut open = alloc::vec![String::new()];
         let mut child_path = String::with_capacity(64);
-        while let Some(folder) = open.last().cloned() {
-            let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32).await?;
+        while !open.is_empty() {
+            let list = {
+                let folder = open[open.len() - 1].as_str();
+                self.call(OP_READDIR, folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32).await?
+            };
             if !validate_readdir_page(&list.payload) {
                 return Err(String::from("the storage service sent a broken list"));
             }
             let mut child: Option<String> = None;
             child_path.clear();
-            child_path.push_str(&folder);
+            child_path.push_str(open[open.len() - 1].as_str());
             child_path.push('/');
             let prefix_len = child_path.len();
             for entry in iter_readdir_page(&list.payload) {
@@ -2391,7 +2414,8 @@ impl GuestFolder {
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
                 open.push(child);
             } else if list.arg1 == 0 {
-                self.call(OP_RMDIR, &folder, 0, 0).await?;
+                let folder = open[open.len() - 1].as_str();
+                self.call(OP_RMDIR, folder, 0, 0).await?;
                 open.pop();
             }
         }

@@ -5,7 +5,6 @@
 //!   and high-speed DMA streaming directly into the 2 MiB-aligned Model Arena.
 //! - Read-only LLM file exploration tools (`list_files`, `read_file`, `search_files`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,6 +14,12 @@ use cranos_runtime::fs_hotpath::{
     EXT4_EXT_MAGIC, ext4_range_start_index, ext4_upper_bound, find_ext4_dir_entry_in_block,
     parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf,
     push_coalesced_disk_extent,
+};
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
+    ModelSourcePrefix, for_each_ext4_dir_entry, write_ext4_home_subpath_into,
+    write_ext4_joined_path_into, write_ext4_openfile_stamp_into, write_ext4_read_err_into,
+    write_ext4_rebuilt_symlink_into, write_ext4_size_limit_err_into,
+    write_model_display_path_into,
 };
 use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
@@ -82,11 +87,14 @@ pub struct DiscoveredModel {
 impl DiscoveredModel {
     /// Returns the canonical volume-qualified path (`volN:/...`, `/exfatN/...`, or `/isoN/...`).
     pub fn display_path(&self) -> String {
-        match self.source {
-            ModelSource::Ext4 => format!("vol{}:{}", self.vol_idx, self.path),
-            ModelSource::Exfat => format!("/exfat{}{}", self.vol_idx, self.path),
-            ModelSource::Iso => format!("/iso{}{}", self.vol_idx, self.path),
-        }
+        let kind = match self.source {
+            ModelSource::Ext4 => ModelSourcePrefix::Ext4,
+            ModelSource::Exfat => ModelSourcePrefix::Exfat,
+            ModelSource::Iso => ModelSourcePrefix::Iso,
+        };
+        let mut out = String::new();
+        write_model_display_path_into(kind, self.vol_idx, &self.path, &mut out);
+        out
     }
 }
 
@@ -458,12 +466,72 @@ impl Ext4Volume {
         Ok(actual_len)
     }
 
-    fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    fn read_inode_prefix_into(
+        &self,
+        inode: &Inode,
+        max_bytes: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), &'static str> {
         let len = (inode.size as usize).min(max_bytes);
-        let mut buf = vec![0u8; len];
+        buf.clear();
+        buf.resize(len, 0);
+        if len == 0 {
+            return Ok(());
+        }
         let mut noop = |_, _| Ok(());
         self.read_inode_range_phys(inode, 0, len, buf.as_mut_ptr() as u64, &mut noop)?;
+        Ok(())
+    }
+
+    fn read_inode_prefix(&self, inode: &Inode, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+        let mut buf = Vec::new();
+        self.read_inode_prefix_into(inode, max_bytes, &mut buf)?;
         Ok(buf)
+    }
+
+    fn visit_dir_inode<F>(&self, dir_ino: u32, mut on_entry: F) -> Result<(), &'static str>
+    where
+        F: FnMut(u32, &str, u8) -> bool,
+    {
+        let inode = self.read_inode(dir_ino)?;
+        if !inode.is_dir() {
+            return Err("not a directory");
+        }
+        let total = (inode.size as usize).min(4 * 1024 * 1024);
+        let bs = (self.sb.block_size as usize).max(1024);
+        let mut noop = |_, _| Ok(());
+        let mut stack_blk = [0u8; 4096];
+        let mut heap_blk = if bs > stack_blk.len() {
+            vec![0u8; bs]
+        } else {
+            Vec::new()
+        };
+        let mut off = 0usize;
+        let mut keep_going = true;
+        while off < total && keep_going {
+            let chunk = bs.min(total - off);
+            let buf = if bs <= stack_blk.len() {
+                &mut stack_blk[..chunk]
+            } else {
+                &mut heap_blk[..chunk]
+            };
+            let got = self.read_inode_range_phys(
+                &inode,
+                off as u64,
+                chunk,
+                buf.as_mut_ptr() as u64,
+                &mut noop,
+            )?;
+            if got == 0 {
+                break;
+            }
+            for_each_ext4_dir_entry(&buf[..got], bs, |entry_ino, name, ftype| {
+                keep_going = on_entry(entry_ino, name, ftype);
+                keep_going
+            });
+            off += bs;
+        }
+        Ok(())
     }
 
     fn list_dir_inode(&self, dir_ino: u32) -> Result<Vec<FsDirEntry>, &'static str> {
@@ -475,59 +543,33 @@ impl Ext4Volume {
         dir_ino: u32,
         fetch_sizes: bool,
     ) -> Result<Vec<FsDirEntry>, &'static str> {
-        let inode = self.read_inode(dir_ino)?;
-        if !inode.is_dir() {
-            return Err("not a directory");
-        }
-        let size = (inode.size as usize).min(4 * 1024 * 1024);
-        let data = self.read_inode_prefix(&inode, size)?;
         let mut entries = Vec::new();
-        let bs = (self.sb.block_size as usize).max(1024);
-        let mut pos = 0usize;
-        while pos + 8 <= data.len() {
-            let entry_ino = le32(&data, pos);
-            let rec_len = le16(&data, pos + 4) as usize;
-            let name_len = data[pos + 6] as usize;
-            let ftype = data[pos + 7];
-            if rec_len < 8 || pos + rec_len > data.len() {
-                let next_blk = (pos / bs + 1) * bs;
-                if next_blk >= data.len() {
-                    break;
+        self.visit_dir_inode(dir_ino, |entry_ino, name, ftype| {
+            let (is_dir, file_size) = if ftype == 2 {
+                (true, 0)
+            } else if ftype == 1 {
+                let sz = if fetch_sizes {
+                    self.read_inode(entry_ino).map(|i| i.size).unwrap_or(0)
+                } else {
+                    0
+                };
+                (false, sz)
+            } else if fetch_sizes {
+                match self.read_inode(entry_ino) {
+                    Ok(ci) => (ci.is_dir(), if ci.is_dir() { 0 } else { ci.size }),
+                    Err(_) => (false, 0),
                 }
-                pos = next_blk;
-                continue;
-            }
-            if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
-                if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len]) {
-                    if name != "." && name != ".." {
-                        let (is_dir, file_size) = if ftype == 2 {
-                            (true, 0)
-                        } else if ftype == 1 {
-                            let sz = if fetch_sizes {
-                                self.read_inode(entry_ino).map(|i| i.size).unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            (false, sz)
-                        } else if fetch_sizes {
-                            match self.read_inode(entry_ino) {
-                                Ok(ci) => (ci.is_dir(), if ci.is_dir() { 0 } else { ci.size }),
-                                Err(_) => (false, 0),
-                            }
-                        } else {
-                            (false, 0)
-                        };
-                        entries.push(FsDirEntry {
-                            name: String::from(name),
-                            inode: entry_ino,
-                            is_dir,
-                            size: file_size,
-                        });
-                    }
-                }
-            }
-            pos += rec_len;
-        }
+            } else {
+                (false, 0)
+            };
+            entries.push(FsDirEntry {
+                name: String::from(name),
+                inode: entry_ino,
+                is_dir,
+                size: file_size,
+            });
+            true
+        })?;
         Ok(entries)
     }
 
@@ -572,41 +614,29 @@ impl Ext4Volume {
         Err("path not found")
     }
 
-    fn read_symlink_target(&self, inode: &Inode) -> Result<String, &'static str> {
+    fn read_symlink_target_into<'a>(
+        &self,
+        inode: &Inode,
+        buf: &'a mut [u8; 4096],
+    ) -> Result<&'a str, &'static str> {
         let sz = inode.size as usize;
-        if sz == 0 || sz > 4096 {
+        if sz == 0 || sz > buf.len() {
             return Err("invalid symlink length");
         }
         // Fast symlink (< 60 bytes) is stored inline inside i_block[0..60].
         if sz <= 60 && (inode.flags & EXT4_EXTENTS_FL) == 0 {
-            let s = core::str::from_utf8(&inode.block_data[..sz])
-                .map_err(|_| "non-UTF8 symlink target")?;
-            return Ok(String::from(s));
+            buf[..sz].copy_from_slice(&inode.block_data[..sz]);
+            return core::str::from_utf8(&buf[..sz]).map_err(|_| "non-UTF8 symlink target");
         }
-        let bytes = self.read_inode_prefix(inode, sz)?;
-        let s = core::str::from_utf8(&bytes).map_err(|_| "non-UTF8 symlink target")?;
-        Ok(String::from(s))
+        let mut noop = |_, _| Ok(());
+        let got = self.read_inode_range_phys(inode, 0, sz, buf.as_mut_ptr() as u64, &mut noop)?;
+        core::str::from_utf8(&buf[..got]).map_err(|_| "non-UTF8 symlink target")
     }
 
-    fn rebuild_symlink_path(walked: &[&str], target: &str, rem: &[&str]) -> String {
-        let mut rebuilt = if target.starts_with('/') {
-            String::from(target)
-        } else {
-            let mut prefix = String::from("/");
-            for w in walked {
-                prefix.push_str(w);
-                prefix.push('/');
-            }
-            prefix.push_str(target);
-            prefix
-        };
-        for part in rem {
-            if !rebuilt.ends_with('/') {
-                rebuilt.push('/');
-            }
-            rebuilt.push_str(part);
-        }
-        rebuilt
+    fn read_symlink_target(&self, inode: &Inode) -> Result<String, &'static str> {
+        let mut stack = [0u8; 4096];
+        let s = self.read_symlink_target_into(inode, &mut stack)?;
+        Ok(String::from(s))
     }
 
     /// Returns the inode and the path without links.
@@ -621,8 +651,15 @@ impl Ext4Volume {
             let next_ino = self.find_child_inode(cur_ino, part)?;
             let inode = self.read_inode(next_ino)?;
             if inode.is_symlink() {
-                let target = self.read_symlink_target(&inode)?;
-                let rebuilt = Self::rebuild_symlink_path(&stack[..idx], &target, &stack[idx + 1..]);
+                let mut target_buf = [0u8; 4096];
+                let target = self.read_symlink_target_into(&inode, &mut target_buf)?;
+                let mut rebuilt = String::with_capacity(path.len() + target.len() + 2);
+                write_ext4_rebuilt_symlink_into(
+                    &stack[..idx],
+                    target,
+                    &stack[idx + 1..],
+                    &mut rebuilt,
+                );
                 return self.resolve_path_depth(&rebuilt, depth + 1);
             }
             cur_ino = next_ino;
@@ -641,8 +678,15 @@ impl Ext4Volume {
             let next_ino = self.find_child_inode(cur_ino, part)?;
             let inode = self.read_inode(next_ino)?;
             if inode.is_symlink() {
-                let target = self.read_symlink_target(&inode)?;
-                let rebuilt = Self::rebuild_symlink_path(&stack[..idx], &target, &stack[idx + 1..]);
+                let mut target_buf = [0u8; 4096];
+                let target = self.read_symlink_target_into(&inode, &mut target_buf)?;
+                let mut rebuilt = String::with_capacity(path.len() + target.len() + 2);
+                write_ext4_rebuilt_symlink_into(
+                    &stack[..idx],
+                    target,
+                    &stack[idx + 1..],
+                    &mut rebuilt,
+                );
                 return self.resolve_path_only(&rebuilt, depth + 1);
             }
             cur_ino = next_ino;
@@ -693,11 +737,15 @@ pub fn peek_gguf_metadata_bytes(hdr: &[u8]) -> (String, String) {
     (String::from(name), String::from(arch))
 }
 
-fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
-    let Ok(hdr) = vol.read_inode_prefix(inode, 32 * 1024) else {
+fn peek_gguf_metadata_with_scratch(
+    vol: &Ext4Volume,
+    inode: &Inode,
+    hdr_scratch: &mut Vec<u8>,
+) -> (String, String) {
+    if vol.read_inode_prefix_into(inode, 32 * 1024, hdr_scratch).is_err() {
         return (String::new(), String::new());
-    };
-    peek_gguf_metadata_bytes(&hdr)
+    }
+    peek_gguf_metadata_bytes(hdr_scratch)
 }
 
 static mut EXT4_VOLUMES: Vec<Ext4Volume> = Vec::new();
@@ -764,79 +812,81 @@ fn volume(number: usize) -> Result<&'static Ext4Volume, &'static str> {
     vols.iter().find(|vol| vol.vol_idx == number).ok_or("invalid ext4 volume")
 }
 
-fn scan_dir_for_gguf(vol: &Ext4Volume, dir_path: &str, out: &mut Vec<DiscoveredModel>) {
+fn scan_dir_for_gguf(
+    vol: &Ext4Volume,
+    dir_path: &str,
+    hdr_scratch: &mut Vec<u8>,
+    out: &mut Vec<DiscoveredModel>,
+) {
     let Ok(dir_ino) = vol.resolve_path(dir_path) else {
         return;
     };
-    let Ok(entries) = vol.list_dir_inode_opts(dir_ino, false) else {
-        return;
-    };
-    for e in entries {
-        if e.is_dir {
-            continue;
+    let _ = vol.visit_dir_inode(dir_ino, |entry_ino, name, ftype| {
+        if ftype == 2 {
+            return true;
         }
         // Check `.gguf` suffix on raw UTF-8 bytes so multi-byte filenames never hit a char-boundary panic.
-        let nb = e.name.as_bytes();
+        let nb = name.as_bytes();
         let lower_match = nb.len() > 5 && nb[nb.len() - 5..].eq_ignore_ascii_case(b".gguf");
         if !lower_match {
-            continue;
+            return true;
         }
-        let Ok(inode) = vol.read_inode(e.inode) else {
-            continue;
+        let Ok(inode) = vol.read_inode(entry_ino) else {
+            return true;
         };
         if !inode.is_regular() || inode.size < 1024 * 1024 {
-            continue;
+            return true;
         }
-        let full_path = if dir_path == "/" {
-            format!("/{}", e.name)
-        } else {
-            format!("{}/{}", dir_path, e.name)
-        };
         // Deduplicate hardlinks pointing to the same (vol_idx, inode), keeping the more
         // descriptive filename over generic `model.gguf`.
         if let Some(existing) = out
             .iter_mut()
-            .find(|m| m.vol_idx == vol.vol_idx && m.inode == e.inode)
+            .find(|m| m.vol_idx == vol.vol_idx && m.inode == entry_ino)
         {
-            if existing.filename == "model.gguf" && e.name != "model.gguf" {
-                existing.filename = e.name;
-                existing.path = full_path;
+            if existing.filename == "model.gguf" && name != "model.gguf" {
+                existing.filename.clear();
+                existing.filename.push_str(name);
+                write_ext4_joined_path_into(dir_path, name, &mut existing.path);
             }
-            continue;
+            return true;
         }
-        let (title, arch) = peek_gguf_metadata(vol, &inode);
+        let mut full_path = String::new();
+        write_ext4_joined_path_into(dir_path, name, &mut full_path);
+        let (title, arch) = peek_gguf_metadata_with_scratch(vol, &inode, hdr_scratch);
         out.push(DiscoveredModel {
             source: ModelSource::Ext4,
             vol_idx: vol.vol_idx,
-            inode: e.inode,
+            inode: entry_ino,
             path: full_path,
-            filename: e.name,
+            filename: String::from(name),
             size_bytes: inode.size,
             arch,
             title,
         });
-    }
+        true
+    });
 }
 
 fn discover_models_raw() -> (Vec<DiscoveredModel>, Vec<DiscoveredModel>) {
     let mut found = Vec::new();
+    let mut hdr_scratch = Vec::new();
+    let mut home_path = String::with_capacity(64);
     let vols = unsafe { &*(&raw const EXT4_VOLUMES) };
     for vol in vols {
         for base in ["/cranos", "/models", "/"] {
-            scan_dir_for_gguf(vol, base, &mut found);
+            scan_dir_for_gguf(vol, base, &mut hdr_scratch, &mut found);
         }
-        if let Ok(home_ino) = vol.resolve_path("/home")
-            && let Ok(users) = vol.list_dir_inode_opts(home_ino, false)
-        {
-            for u in users {
-                if !u.is_dir {
-                    continue;
+        if let Ok(home_ino) = vol.resolve_path("/home") {
+            let _ = vol.visit_dir_inode(home_ino, |_, user, ftype| {
+                if ftype != 2 {
+                    return true;
                 }
                 for sub in ["", "/models", "/Downloads", "/cranos", "/cranos-stage"] {
-                    let p = format!("/home/{}{}", u.name, sub);
-                    scan_dir_for_gguf(vol, &p, &mut found);
+                    write_ext4_home_subpath_into(user, sub, &mut home_path);
+                    scan_dir_for_gguf(vol, &home_path, &mut hdr_scratch, &mut found);
                 }
-            }
+                true
+            });
         }
     }
     found.extend(crate::exfat::discover_models());
@@ -1097,19 +1147,20 @@ pub fn read_file_range(
 
 /// Reads an entire regular ext4 file up to `max_bytes` directly into one destination buffer.
 pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-    let (vol, _, ino) =
-        resolve_vol_and_inode(path).map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
-    let inode = vol
-        .read_inode(ino)
-        .map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+    let err_with = |e: &str| {
+        let mut msg = String::new();
+        write_ext4_read_err_into(path, e, &mut msg);
+        msg
+    };
+    let (vol, _, ino) = resolve_vol_and_inode(path).map_err(err_with)?;
+    let inode = vol.read_inode(ino).map_err(err_with)?;
     if !inode.is_regular() {
-        return Err(alloc::format!("ext4 read {path}: not a regular file"));
+        return Err(err_with("not a regular file"));
     }
     if inode.size > max_bytes as u64 {
-        return Err(alloc::format!(
-            "{path} exceeds {max_bytes} byte limit ({} bytes)",
-            inode.size
-        ));
+        let mut msg = String::new();
+        write_ext4_size_limit_err_into(path, max_bytes, inode.size, &mut msg);
+        return Err(msg);
     }
     let total = inode.size as usize;
     if total == 0 {
@@ -1119,7 +1170,7 @@ pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut noop = |_, _| Ok(());
     let got = vol
         .read_inode_range_phys(&inode, 0, total, out.as_mut_ptr() as u64, &mut noop)
-        .map_err(|e| alloc::format!("ext4 read {path}: {e}"))?;
+        .map_err(err_with)?;
     out.truncate(got);
     Ok(out)
 }
@@ -1194,6 +1245,7 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
     }
     let limit = max_hits.clamp(1, 40);
     let mut out = String::with_capacity(512);
+    let mut file_scratch = Vec::new();
     let mut hits = 0usize;
     let mut files_scanned = 0usize;
     let mut dirs_visited = 0usize;
@@ -1239,9 +1291,10 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             }
             files_scanned += 1;
             let cap = (inode.size as usize).min(128 * 1024);
-            let Ok(data) = vol.read_inode_prefix(&inode, cap) else {
+            if vol.read_inode_prefix_into(&inode, cap, &mut file_scratch).is_err() {
                 continue;
-            };
+            }
+            let data = file_scratch.as_slice();
             if data.iter().take(512).any(|&b| b == 0) {
                 continue; // skip binary files
             }
@@ -1325,11 +1378,15 @@ impl OpenFile {
         let vol = volume(self.vol_idx)?;
         let mut uuid = [0u8; 16];
         vol.read_bytes(1024 + 0x68, &mut uuid)?;
-        let [generation, changed, changed_fine, written, written_fine] = self.inode.age;
-        Ok(format!(
-            "{:032x}:{}:{generation}:{}:{changed}.{changed_fine}:{written}.{written_fine}",
-            u128::from_be_bytes(uuid), self.number, self.inode.size,
-        ))
+        let mut out = String::new();
+        write_ext4_openfile_stamp_into(
+            u128::from_be_bytes(uuid),
+            self.number,
+            self.inode.size,
+            self.inode.age,
+            &mut out,
+        );
+        Ok(out)
     }
 
     fn load_ext_block<'a>(

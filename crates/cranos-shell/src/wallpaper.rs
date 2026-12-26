@@ -1,10 +1,12 @@
 //! Wallpaper of the desktop: soft hills of light, computed once for a screen size.
 
+use std::cell::RefCell;
+
 use crate::theme::Appearance;
 
 type Rgb = [f32; 3];
 
-/// One hill: height of its ridge, its wave, and the colors at the ridge and far below it.
+// One hill: height of its ridge, its wave, and the colors at the ridge and far below it.
 struct Hill {
     base: f32,
     waves: [(f32, f32, f32); 2],
@@ -34,49 +36,62 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// Whole number colors with 8 bits after the point.
+// Whole number colors with 8 bits after the point.
 type Fixed = [u32; 3];
 
-/// Ridge positions count eighths of a pixel, so an edge stays smooth.
+// Ridge positions count eighths of a pixel, so an edge stays smooth.
 const SUB: i32 = 8;
-/// The color tables hold two values for each pixel of depth.
+// The color tables hold two values for each pixel of depth.
 const STEP: i32 = SUB / 2;
-/// Height of the soft edge of a ridge.
+// Height of the soft edge of a ridge.
 const EDGE: i32 = SUB * 3 / 2;
 
 fn fixed(color: Rgb) -> Fixed {
     color.map(|c| (c * 256.0) as u32)
 }
 
-/// Colors of a hill from its ridge down to the depth where they no longer change.
-fn hill_table(hill: &Hill, height: usize) -> Vec<Fixed> {
+// Colors of a hill from its ridge down to the depth where they no longer change.
+fn fill_hill_table(hill: &Hill, height: usize, out: &mut Vec<Fixed>) {
+    out.clear();
     let last = (height as f32 * 2.0 / 3.4) as usize + 1;
-    (0..=last)
-        .map(|at| {
-            let left = 1.0 - (at as f32 / last as f32).min(1.0);
-            fixed(mix(hill.ridge, hill.foot, 1.0 - left * left))
-        })
-        .collect()
+    out.extend((0..=last).map(|at| {
+        let left = 1.0 - (at as f32 / last as f32).min(1.0);
+        fixed(mix(hill.ridge, hill.foot, 1.0 - left * left))
+    }));
 }
 
-/// Brightness of the shade that a hill casts upwards, from its ridge to the end of the shade.
-fn shade_table(height: usize) -> Vec<u32> {
+// Brightness of the shade that a hill casts upwards, from its ridge to the end of the shade.
+fn fill_shade_table(height: usize, out: &mut Vec<u32>) {
+    out.clear();
     let last = height * 2 / 14;
-    (0..=last)
-        .map(|at| {
-            let near = 1.0 - at as f32 / (last + 1) as f32;
-            ((1.0 - 0.13 * near * near) * 256.0) as u32
+    out.extend((0..=last).map(|at| {
+        let near = 1.0 - at as f32 / (last + 1) as f32;
+        ((1.0 - 0.13 * near * near) * 256.0) as u32
+    }));
+}
+
+fn fill_ridges(width: usize, height: usize, hills: &[Hill; 5], out: &mut Vec<[i32; 5]>) {
+    out.clear();
+    out.extend((0..width).map(|x| {
+        let u = x as f32 / width as f32;
+        core::array::from_fn(|i| {
+            let hill = &hills[i];
+            let y = hill.waves.iter().fold(hill.base, |y, &(size, turns, shift)| {
+                y + size * libm::sinf(u * turns + shift)
+            });
+            (y * (height as i32 * SUB) as f32) as i32
         })
-        .collect()
+    }));
 }
 
 /// The wallpaper of one screen size. The first frame of the desktop waits for the picture, so
 /// the pixels take their colors from tables and several processors can draw parts of it.
 pub struct Picture {
+    appearance: Appearance,
     width: usize,
     height: usize,
     sky: [Rgb; 2],
-    /// Ridge of each hill in each column, in eighths of a pixel.
+    // Ridge of each hill in each column, in eighths of a pixel.
     ridges: Vec<[i32; 5]>,
     colors: [Vec<Fixed>; 5],
     shades: Vec<u32>,
@@ -85,11 +100,11 @@ pub struct Picture {
 /// What a band knows about one column.
 #[derive(Clone, Copy)]
 pub struct Column {
-    /// Number of the front hill, or 0 for the sky.
+    // Number of the front hill, or 0 for the sky.
     front: usize,
-    /// Lowest ridge among hills still in front of `front` (`i32::MAX` when `front == 5`).
+    // Lowest ridge among hills still in front of `front` (`i32::MAX` when `front == 5`).
     next_ridge: i32,
-    /// Place where the next hill or its shade begins (`next_ridge.saturating_sub(reach)`).
+    // Place where the next hill or its shade begins (`next_ridge.saturating_sub(reach)`).
     calm: i32,
 }
 
@@ -99,26 +114,42 @@ impl Picture {
             Appearance::Dark => (DARK_SKY, &DARK_HILLS),
             Appearance::Light => (LIGHT_SKY, &LIGHT_HILLS),
         };
-        let (width, height) = (width as usize, height as usize);
-        let ridges = (0..width)
-            .map(|x| {
-                let u = x as f32 / width as f32;
-                core::array::from_fn(|i| {
-                    let hill = &hills[i];
-                    let y = hill.waves.iter().fold(hill.base, |y, &(size, turns, shift)| {
-                        y + size * libm::sinf(u * turns + shift)
-                    });
-                    (y * (height as i32 * SUB) as f32) as i32
-                })
-            })
-            .collect();
-        Self {
-            width,
-            height,
-            sky,
-            ridges,
-            colors: core::array::from_fn(|i| hill_table(&hills[i], height)),
-            shades: shade_table(height),
+        let (w, h) = (width as usize, height as usize);
+        let mut ridges = Vec::new();
+        fill_ridges(w, h, hills, &mut ridges);
+        let colors = core::array::from_fn(|i| {
+            let mut tbl = Vec::new();
+            fill_hill_table(&hills[i], h, &mut tbl);
+            tbl
+        });
+        let mut shades = Vec::new();
+        fill_shade_table(h, &mut shades);
+        Self { appearance, width: w, height: h, sky, ridges, colors, shades }
+    }
+
+    /// Updates `self` for `(appearance, width, height)`, reusing existing table capacities
+    /// and skipping geometry/shade recomputation when dimensions match.
+    pub fn reset(&mut self, appearance: Appearance, width: u32, height: u32) {
+        let (w, h) = (width as usize, height as usize);
+        let same_dims = self.width == w && self.height == h;
+        let same_look = self.appearance == appearance;
+        if same_dims && same_look {
+            return;
+        }
+        let (sky, hills) = match appearance {
+            Appearance::Dark => (DARK_SKY, &DARK_HILLS),
+            Appearance::Light => (LIGHT_SKY, &LIGHT_HILLS),
+        };
+        if !same_dims {
+            self.width = w;
+            self.height = h;
+            fill_ridges(w, h, hills, &mut self.ridges);
+            fill_shade_table(h, &mut self.shades);
+        }
+        self.appearance = appearance;
+        self.sky = sky;
+        for (dst, hill) in self.colors.iter_mut().zip(hills) {
+            fill_hill_table(hill, h, dst);
         }
     }
 
@@ -126,9 +157,17 @@ impl Picture {
         self.width * 4
     }
 
+    /// Fills `out` with fresh column tracking state for `draw`, reusing capacity.
+    pub fn reset_columns(&self, out: &mut Vec<Column>) {
+        out.clear();
+        out.resize(self.width, Column { front: 0, next_ridge: i32::MIN, calm: i32::MIN });
+    }
+
     /// Memory that `draw` needs. A processor without an allocator gets it from its caller.
     pub fn columns(&self) -> Vec<Column> {
-        vec![Column { front: 0, next_ridge: i32::MIN, calm: i32::MIN }; self.width]
+        let mut out = Vec::new();
+        self.reset_columns(&mut out);
+        out
     }
 
     #[inline]
@@ -183,7 +222,7 @@ impl Picture {
         }
     }
 
-    /// Color of a pixel at `above` its next hill: the shade of this hill, then its soft edge.
+    // Color of a pixel at `above` its next hill: the shade of this hill, then its soft edge.
     #[inline]
     fn approach(&self, c: Fixed, hill: usize, above: i32) -> Fixed {
         if above >= EDGE {
@@ -201,11 +240,46 @@ impl Picture {
     }
 }
 
+std::thread_local! {
+    static RENDER_PICTURE: RefCell<Option<Picture>> = const { RefCell::new(None) };
+}
+
+/// Renders the whole wallpaper into `out` reusing `columns`, `out`, and cached hill/shade tables.
+pub fn render_into(
+    appearance: Appearance,
+    width: u32,
+    height: u32,
+    columns: &mut Vec<Column>,
+    out: &mut Vec<u8>,
+) {
+    RENDER_PICTURE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            let picture = match slot.as_mut() {
+                Some(picture) => {
+                    picture.reset(appearance, width, height);
+                    picture
+                }
+                None => slot.insert(Picture::new(appearance, width, height)),
+            };
+            let len = picture.row_bytes() * height as usize;
+            out.resize(len, 0);
+            picture.reset_columns(columns);
+            picture.draw(0, out, columns);
+            return;
+        }
+        let picture = Picture::new(appearance, width, height);
+        let len = picture.row_bytes() * height as usize;
+        out.resize(len, 0);
+        picture.reset_columns(columns);
+        picture.draw(0, out, columns);
+    });
+}
+
 /// Renders the whole wallpaper as RGBA rows.
 pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
-    let picture = Picture::new(appearance, width, height);
-    let mut out = vec![0; picture.row_bytes() * height as usize];
-    picture.draw(0, &mut out, &mut picture.columns());
+    let mut columns = Vec::new();
+    let mut out = Vec::new();
+    render_into(appearance, width, height, &mut columns, &mut out);
     out
 }
 

@@ -6,6 +6,10 @@ use crate::{
     ui::UiShared, wifi, xhci,
 };
 use cranos_boot_info::BootInfo;
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    write_startup_audio_summary_into, write_startup_input_summary_into,
+    write_startup_storage_summary_into,
+};
 use cranos_runtime::wifi::init::WifiInitOutcome;
 
 #[derive(Default)]
@@ -207,37 +211,43 @@ impl Startup {
     }
 
     pub fn input_summary(&self) -> String {
-        if matches!(
+        let scanning = matches!(
             self.next,
             Probe::Sata | Probe::CoreVolumes | Probe::Audio | Probe::Ethernet | Probe::Usb { .. }
-        ) {
-            return String::from("Scanning USB + PS/2");
-        }
-        format!(
-            "{} xHCI ctrl / {} USB HID + PS/2",
-            xhci::controller_count(),
-            xhci::hid_device_count()
-        )
+        );
+        let mut out = String::new();
+        let (ctrls, hids) = if scanning {
+            (0, 0)
+        } else {
+            (xhci::controller_count(), xhci::hid_device_count())
+        };
+        write_startup_input_summary_into(scanning, ctrls, hids, &mut out);
+        out
     }
 
     pub fn storage_summary(&self, nvme: usize, esp: usize) -> String {
-        if self.pending() {
-            return format!("{nvme} NVMe / {esp} ESP / scanning volumes");
-        }
-        format!(
-            "{nvme} NVMe / {} ext4 / {} NTFS / {esp} ESP",
-            self.ext4, self.ntfs
-        )
+        let mut out = String::new();
+        write_startup_storage_summary_into(
+            self.pending(),
+            nvme,
+            self.ext4,
+            self.ntfs,
+            esp,
+            &mut out,
+        );
+        out
     }
 
     pub fn audio_summary(&self) -> String {
-        if self.pending() {
-            String::from("Checking audio")
-        } else if self.audio {
-            format!("Intel HDA ({})", hda::summary_line())
+        let mut out = String::new();
+        let pending = self.pending();
+        if !pending && self.audio {
+            let line = hda::summary_line();
+            write_startup_audio_summary_into(false, true, &line, &mut out);
         } else {
-            String::from("No HDA audio")
+            write_startup_audio_summary_into(pending, self.audio, "", &mut out);
         }
+        out
     }
 
     pub fn load_root(s: &mut UiShared) {

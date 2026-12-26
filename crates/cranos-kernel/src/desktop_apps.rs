@@ -15,6 +15,9 @@ use crate::app_window::on_double_press;
 use crate::desktop::{APP_COUNT, AppId, MIN_WIN_H, MIN_WIN_W, TITLE_BAR_H, TOP_BAR_H, WinRect};
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    is_guest_surface_current, logical_cursor_for_snap, titlebar_inset_for_guest, window_is_movable,
+};
 
 static BUILTIN_WINDOW_STATES: SpinMutex<[Option<cranpose::WindowState>; APP_COUNT]> =
     SpinMutex::new([None; APP_COUNT]);
@@ -149,11 +152,11 @@ pub fn WindowFrame(
     let dragging = cranpose::rememberMutableStateOf(|| false);
 
     let surface = (id == AppId::Guest).then(crate::live_window::common_surface);
-    let current = move || surface.is_none_or(|old| old == crate::live_window::common_surface());
+    let current = move || is_guest_surface_current(surface, crate::live_window::common_surface());
     let page = id == AppId::Guest && crate::live_window::common_window_name().is_none();
     let close =
         move || surface.filter(|_| !page).map_or(UiAction::WinClose(id), UiAction::CloseGuest);
-    let movable = floating && !maximized;
+    let movable = window_is_movable(floating, maximized);
 
     let (moved, resized, closed) = (Rc::clone(&shared), Rc::clone(&shared), Rc::clone(&shared));
     let setup = WindowSetup::new(move |config| {
@@ -173,8 +176,8 @@ pub fn WindowFrame(
                 if dragging.get_non_reactive() {
                     let (cx, cy) = crate::fb::live_cursor_pos();
                     let (sw, _) = crate::fb::screen_dims();
-                    let scale = (sw as f32 / s.desktop.screen_w).max(0.5);
-                    let zone = s.desktop.snap_zone_for(cx as f32 / scale, cy as f32 / scale);
+                    let (lx, ly) = logical_cursor_for_snap(cx, cy, sw, s.desktop.screen_w);
+                    let zone = s.desktop.snap_zone_for(lx, ly);
                     if s.desktop.snap_preview != zone {
                         s.desktop.snap_preview = zone;
                         s.notify();
@@ -182,8 +185,11 @@ pub fn WindowFrame(
                 }
             })
             .on_resized(move |w, h| {
-                if current() && resized.borrow_mut().desktop.sync_window_resized(id, w, h) {
-                    resized.borrow_mut().notify();
+                if current() {
+                    let mut s = resized.borrow_mut();
+                    if s.desktop.sync_window_resized(id, w, h) {
+                        s.notify();
+                    }
                 }
             })
             .on_close_requested(move || closed.borrow_mut().actions.push(close()))
@@ -209,7 +215,7 @@ pub fn WindowFrame(
             zoom: push(Rc::new(move || current().then_some(UiAction::WinMaximize(id)))),
         },
         drag: title_drag(id, movable, floating, dragging, current, &shared),
-        inset: if id == AppId::Guest { 96.0 } else { 80.0 },
+        inset: titlebar_inset_for_guest(id == AppId::Guest),
     });
     let fill = match id {
         AppId::Guest => palette().content,

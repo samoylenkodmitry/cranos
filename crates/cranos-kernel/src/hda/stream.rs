@@ -17,6 +17,7 @@ use cranos_runtime::{
         player::{Action, Frame, Player, Route},
         spare_core::{Counts, SpareCore},
     },
+    kernel_hda_i2c_pci_boot_hotpath::{HeadsetPacketBatch, validate_guest_audio_len},
     surface::Binding,
 };
 
@@ -49,7 +50,7 @@ impl Drop for Guest {
 // Copy from an already translated guest page. Another vCPU can write the page
 // during the copy. No Rust reference to guest RAM escapes the hypercall.
 pub unsafe fn packet(id: Binding, host: u64, len: usize) -> Option<u64> {
-    if len == 0 || len > PACKET_BYTES || len % FRAME_BYTES != 0 {
+    if !validate_guest_audio_len(len, PACKET_BYTES, FRAME_BYTES) {
         return None;
     }
     if crate::live_window::is_hidden(id.surface) {
@@ -240,47 +241,39 @@ pub(crate) fn set_source_gain(owner: Source, gain_pct: u8, muted: bool) -> bool 
 
 pub(crate) fn set_container_gain(surface: u64, gain_pct: u8, muted: bool) -> bool {
     let mut player = PLAYER.lock();
-    let owners: Vec<Source> = player
-        .mixer
-        .active_sources()
-        .into_iter()
-        .filter_map(|s| match s.owner {
-            Source::Guest(b) if b.surface == surface => Some(s.owner),
-            _ => None,
-        })
-        .collect();
-    if owners.is_empty() {
+    let mut inline = [None::<Source>; 16];
+    let mut inline_len = 0usize;
+    let mut overflow = Vec::new();
+    for s in player.mixer.active_sources() {
+        if let Source::Guest(b) = s.owner
+            && b.surface == surface
+        {
+            if inline_len < inline.len() {
+                inline[inline_len] = Some(s.owner);
+                inline_len += 1;
+            } else {
+                overflow.push(s.owner);
+            }
+        }
+    }
+    if inline_len == 0 {
         return false;
     }
-    for owner in owners {
+    for owner in inline[..inline_len].iter().flatten().copied() {
+        let _ = player.mixer.set_source_gain(owner, gain_pct, muted);
+    }
+    for owner in overflow {
         let _ = player.mixer.set_source_gain(owner, gain_pct, muted);
     }
     true
 }
 
-fn drain_headset_batch(player: &mut Player) -> Vec<(usize, [u8; PACKET_BYTES])> {
-    let mut batch = Vec::new();
-    let mut packet = [0u8; PACKET_BYTES];
-    loop {
-        let len = player.headset_packet(&mut packet);
-        if len == 0 {
-            break;
-        }
-        batch.push((len, packet));
-    }
-    batch
+fn drain_headset_batch(player: &mut Player) -> HeadsetPacketBatch {
+    HeadsetPacketBatch::drain_from(|packet| player.headset_packet(packet))
 }
 
-fn flush_headset_batch(batch: &[(usize, [u8; PACKET_BYTES])], now_ns: u64) {
-    if batch.is_empty() {
-        return;
-    }
-    let count = batch.len();
-    let start_ns = now_ns.saturating_sub((count.saturating_sub(1) as u64) * PACKET_NS);
-    for (idx, (len, packet)) in batch.iter().enumerate() {
-        let ts = start_ns + (idx as u64) * PACKET_NS;
-        crate::vr_runtime::push_mixed_audio_s16le(&packet[..*len], ts);
-    }
+fn flush_headset_batch(batch: &HeadsetPacketBatch, now_ns: u64) {
+    batch.flush_with(now_ns, PACKET_NS, crate::vr_runtime::push_mixed_audio_s16le);
 }
 
 /// Move the playback clock. Only the desktop core changes the state of the device.

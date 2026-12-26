@@ -7,18 +7,21 @@
 //! and verifies byte-for-byte readback. Host `ext4` and `NTFS` volumes remain
 //! strictly read-only.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    PERSIST_MAX_STORE_BYTES, PersistDecodeError, PersistStatusKind, encode_persist_blob_into,
+    validate_persist_blob, validate_persist_header, visit_persist_payload,
+    write_persist_error_into, write_persist_status_json_into,
+};
 
 use crate::cranscript::{self, CustomTool};
 use crate::fat32;
 use crate::kprintln;
 
 pub const STORE_PATH: &str = "/esp/CRANOS.DAT";
-const MAGIC: &[u8; 8] = b"CRNS0001";
-const MAX_STORE_BYTES: usize = 512 * 1024;
-const HEADER_BYTES: usize = 8 + 4 + 4 + 4; // magic + crc32 + n_files + n_tools
+const MAX_STORE_BYTES: usize = PERSIST_MAX_STORE_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct PersistSummary {
@@ -32,95 +35,43 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     cranos_runtime::block_volume::crc32_ieee(data)
 }
 
-fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
-    let len = u32::try_from(s.len()).map_err(|_| String::from("string length overflow"))?;
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(s.as_bytes());
-    if out.len() > MAX_STORE_BYTES {
-        return Err(String::from("persistent state exceeds 512 KiB ESP limit"));
-    }
-    Ok(())
-}
-
-fn read_str(data: &[u8], pos: &mut usize) -> Result<String, String> {
-    if pos.saturating_add(4) > data.len() {
-        return Err(String::from("truncated length field in CRANOS.DAT"));
-    }
-    let len =
-        u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
-    *pos += 4;
-    if pos.saturating_add(len) > data.len() {
-        return Err(String::from("truncated string payload in CRANOS.DAT"));
-    }
-    let s = core::str::from_utf8(&data[*pos..*pos + len])
-        .map_err(|_| String::from("invalid UTF-8 in CRANOS.DAT"))?;
-    *pos += len;
-    Ok(String::from(s))
+fn format_decode_error(err: PersistDecodeError) -> String {
+    let mut out = String::new();
+    write_persist_error_into(err, &mut out);
+    out
 }
 
 fn encode(files: &[(String, String)], tools: &[CustomTool]) -> Result<Vec<u8>, String> {
-    let mut payload = Vec::with_capacity(1024);
-    payload.extend_from_slice(&(files.len() as u32).to_le_bytes());
-    payload.extend_from_slice(&(tools.len() as u32).to_le_bytes());
-    for (path, body) in files {
-        push_str(&mut payload, path)?;
-        push_str(&mut payload, body)?;
-    }
-    for tool in tools {
-        push_str(&mut payload, &tool.name)?;
-        push_str(&mut payload, &tool.description)?;
-        push_str(&mut payload, &tool.script)?;
-    }
-    if 12 + payload.len() > MAX_STORE_BYTES {
-        return Err(String::from("persistent state exceeds 512 KiB ESP limit"));
-    }
-    let crc = crc32_ieee(&payload);
-    let mut out = Vec::with_capacity(12 + payload.len());
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&payload);
+    let mut out = Vec::new();
+    encode_persist_blob_into(
+        files.iter().map(|(p, b)| (p.as_str(), b.as_str())),
+        tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.description.as_str(), t.script.as_str())),
+        &mut out,
+    )
+    .map_err(String::from)?;
     Ok(out)
 }
 
 fn decode(raw: &[u8]) -> Result<(Vec<(String, String)>, Vec<CustomTool>), String> {
-    if raw.len() < HEADER_BYTES {
-        return Err(String::from("CRANOS.DAT shorter than header"));
-    }
-    if &raw[0..8] != MAGIC {
-        return Err(String::from("CRANOS.DAT magic mismatch"));
-    }
-    let expected_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    let payload = &raw[12..];
-    let actual_crc = crc32_ieee(payload);
-    if expected_crc != actual_crc {
-        return Err(format!(
-            "CRANOS.DAT CRC32 mismatch (expected {:#010x}, got {:#010x})",
-            expected_crc, actual_crc
-        ));
-    }
-    let n_files = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let n_tools = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    if n_files > 64 || n_tools > 16 {
-        return Err(String::from("CRANOS.DAT entry count exceeds limits"));
-    }
-    let mut pos = 8usize;
+    let (payload, n_files, n_tools) = validate_persist_header(raw).map_err(format_decode_error)?;
     let mut files = Vec::with_capacity(n_files);
-    for _ in 0..n_files {
-        let p = read_str(payload, &mut pos)?;
-        let b = read_str(payload, &mut pos)?;
-        files.push((p, b));
-    }
     let mut tools = Vec::with_capacity(n_tools);
-    for _ in 0..n_tools {
-        let name = read_str(payload, &mut pos)?;
-        let description = read_str(payload, &mut pos)?;
-        let script = read_str(payload, &mut pos)?;
-        tools.push(CustomTool {
-            name,
-            description,
-            script,
-        });
-    }
+    visit_persist_payload(
+        payload,
+        n_files,
+        n_tools,
+        |p, b| files.push((String::from(p), String::from(b))),
+        |name, desc, script| {
+            tools.push(CustomTool {
+                name: String::from(name),
+                description: String::from(desc),
+                script: String::from(script),
+            });
+        },
+    )
+    .map_err(format_decode_error)?;
     Ok((files, tools))
 }
 
@@ -174,30 +125,24 @@ pub fn auto_load_if_present() {
 }
 
 pub fn status_json() -> String {
-    match fat32::read_file(STORE_PATH, MAX_STORE_BYTES) {
-        Ok(raw) => match decode(&raw) {
-            Ok((files, tools)) => format!(
-                "{{\"exists\":true,\"valid\":true,\"path\":\"{}\",\"bytes\":{},\"files\":{},\"tools\":{},\"ram_files\":{},\"custom_tools\":{}}}\n",
-                STORE_PATH,
-                raw.len(),
-                files.len(),
-                tools.len(),
-                cranscript::ram_list().len(),
-                cranscript::custom_tools().len()
-            ),
-            Err(_) => format!(
-                "{{\"exists\":true,\"valid\":false,\"path\":\"{}\",\"bytes\":{},\"ram_files\":{},\"custom_tools\":{}}}\n",
-                STORE_PATH,
-                raw.len(),
-                cranscript::ram_list().len(),
-                cranscript::custom_tools().len()
-            ),
+    let kind = match fat32::read_file(STORE_PATH, MAX_STORE_BYTES) {
+        Ok(raw) => match validate_persist_blob(&raw) {
+            Ok((files, tools)) => PersistStatusKind::Valid {
+                bytes: raw.len(),
+                files,
+                tools,
+            },
+            Err(_) => PersistStatusKind::Invalid { bytes: raw.len() },
         },
-        Err(_) => format!(
-            "{{\"exists\":false,\"valid\":false,\"path\":\"{}\",\"bytes\":0,\"ram_files\":{},\"custom_tools\":{}}}\n",
-            STORE_PATH,
-            cranscript::ram_list().len(),
-            cranscript::custom_tools().len()
-        ),
-    }
+        Err(_) => PersistStatusKind::Missing,
+    };
+    let mut out = String::new();
+    write_persist_status_json_into(
+        STORE_PATH,
+        kind,
+        cranscript::ram_list().len(),
+        cranscript::custom_tools().len(),
+        &mut out,
+    );
+    out
 }

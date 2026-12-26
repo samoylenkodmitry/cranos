@@ -6,7 +6,6 @@
 //! computer without a free processor does it on the desktop core, a short part in each pass.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -16,8 +15,12 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use cranos_boot_info::board_key::{self, BoardKey, RETIRE_FILE, wipe};
+use cranos_boot_info::board_key::{self, BoardKey, wipe};
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    STORE_KEY_FOLDER, STORE_KEY_RETIRE_PATH, map_store_key_read, store_key_elapsed_ms,
+    store_key_path,
+};
 use cranos_runtime::lock::{self, Derive, File, Protection, Typed};
 use cranos_runtime::sealed::{Key, MainKey, Save, Sealed};
 use cranos_runtime::store_keys::{Closed, Found, Id, Keys, MAX_FILE, Name, Older, Outside, Write};
@@ -28,7 +31,7 @@ use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
 use crate::{fat32, kprintln, pal};
 
-const FOLDER: &str = "/esp/EFI/cranos";
+const FOLDER: &str = STORE_KEY_FOLDER;
 /// One piece of a PBKDF2 for a free processor.
 const PIECE_NS: u64 = 500_000;
 /// The pause between two tries for the lock of the keys.
@@ -75,23 +78,19 @@ pub(crate) fn move_to_handoff(place: &mut BoardKey) {
     place.place(main.id, &mut secret);
 }
 
-fn path(name: Name) -> String {
-    format!("{FOLDER}/{}", name.text())
+fn path(name: Name) -> &'static str {
+    store_key_path(name)
 }
 
 type Read = Result<Vec<u8>, &'static str>;
 
 /// `STORE.KEY` and its copy.
 fn files() -> [Read; 2] {
-    [Name::StoreKey, Name::StoreCopy].map(|name| fat32::read_complete(&path(name), MAX_FILE))
+    [Name::StoreKey, Name::StoreCopy].map(|name| fat32::read_complete(path(name), MAX_FILE))
 }
 
 pub fn file(read: &Read) -> File<'_> {
-    match read {
-        Ok(bytes) => File::Content(bytes),
-        Err(fat32::NOT_FOUND) => File::Missing,
-        Err(_) => File::Unreadable,
-    }
+    map_store_key_read(read, fat32::NOT_FOUND)
 }
 
 /// Reads the keys at the start of the computer.
@@ -246,7 +245,10 @@ fn bring_key(number: u64, key: Key, since: u64) -> Option<Work> {
     };
     keys.derived(number, key);
     drop(keys);
-    kprintln!("[store-key] the password gave a key after {} ms", (now_nanos() - since) / 1_000_000);
+    kprintln!(
+        "[store-key] the password gave a key after {} ms",
+        store_key_elapsed_ms(since, now_nanos())
+    );
     None
 }
 
@@ -284,7 +286,7 @@ pub fn step() -> bool {
 async fn bring(writes: Vec<Write>) -> usize {
     let mut count = 0;
     for (name, data) in writes {
-        let written = match fat32::replace_only_later(&path(name), Arc::new(data)) {
+        let written = match fat32::replace_only_later(path(name), Arc::new(data)) {
             Ok(number) => fat32::wait_result(number).await,
             Err(why) => Err(why),
         };
@@ -301,7 +303,7 @@ struct BootDisk;
 
 impl Outside for BootDisk {
     fn write(&mut self, name: Name, data: &[u8]) -> Result<(), String> {
-        fat32::replace_only(&path(name), data).map_err(|why| {
+        fat32::replace_only(path(name), data).map_err(|why| {
             kprintln!("[store-key] {}: {why}", name.text());
             String::from(why)
         })
@@ -309,7 +311,7 @@ impl Outside for BootDisk {
 
     /// Asks the loader for another key at the next start. Old blocks on the drive then have no key any more.
     fn retire(&mut self, board: &Id) -> Result<(), String> {
-        fat32::write_file_safe(&format!("{FOLDER}/{RETIRE_FILE}"), &board_key::retire(board))?;
+        fat32::write_file_safe(STORE_KEY_RETIRE_PATH, &board_key::retire(board))?;
         kprintln!("[store-key] the next start makes a new key for the saved systems");
         Ok(())
     }

@@ -17,16 +17,21 @@ use alloc::{format, string::String, vec::Vec};
 
 use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
+use cranos_runtime::storage_vfs_hotpath::{
+    format_vol_name_stack, parse_canonical_service_vol_tail, service_tail_holds,
+    target_vol_and_tail,
+};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::unsaved_files::{Time, Unsaved, time};
 use cranos_runtime::vfs_bridge::{
-    ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_ONE_WRITER, FLAG_WRITABLE, HostVfsTarget, MAX_DYNAMIC_GRANTS,
-    MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC, OP_MKDIR, OP_READ, OP_RENAME,
-    OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE, OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EIO,
-    STATUS_EISDIR, STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EEXIST, STATUS_EROFS, STATUS_EXDEV,
-    STATUS_OK, ScopedAccess, ScopedVfsTarget, UsedPlace, has_one_writer,
-    ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs, pack_readdir_page, parse_host_path,
-    resolve_scoped_access, resolve_scoped_rename, sanitize_grant_display_name,
+    ContainerMount, DynamicGrant, FLAG_IS_DIR, FLAG_ONE_WRITER, FLAG_WRITABLE, HostVfsTarget,
+    MAX_DYNAMIC_GRANTS, MAX_VFS_BULK_PAYLOAD_BYTES, MountMode, OP_CREATE, OP_FALLOCATE, OP_FSYNC,
+    OP_MKDIR, OP_READ, OP_RENAME, OP_REPLACE, OP_RMDIR, OP_STAT, OP_SYMLINK, OP_TRUNCATE,
+    OP_UNLINK, OP_WRITE, REPLACE_KEEP_OLD, STATUS_EACCES, STATUS_EEXIST, STATUS_EIO, STATUS_EISDIR,
+    STATUS_EINVAL, STATUS_ENOENT, STATUS_ENOTDIR, STATUS_EROFS, STATUS_EXDEV, STATUS_OK,
+    ScopedAccess, ScopedVfsTarget, ServicePath, Vfs2Request, VfsDirEntry, VfsStatFs,
+    pack_readdir_page, parse_host_path, resolve_scoped_access, resolve_scoped_access_into,
+    resolve_scoped_rename_into, sanitize_grant_display_name,
 };
 
 use crate::storage_bridge::{Direct, active_service_vol, comes_back, direct_read, lost_changes};
@@ -127,10 +132,54 @@ impl SessionLease {
     }
 }
 
+// Visits every physical service `(vol, tail_without_leading_slash, writable)` held by `session`
+// without heap allocation on canonical mount paths.
+fn visit_session_places(
+    session: &SessionLease,
+    skip_home: bool,
+    mut f: impl FnMut(&str, &str, bool) -> bool,
+) -> bool {
+    if !skip_home
+        && let Some(home) = session.dir_home.as_ref()
+        && let Some((vol, tail)) = target_vol_and_tail(home)
+        && f(vol, tail, true)
+    {
+        return true;
+    }
+    for m in &session.mounts {
+        let writable = m.mode == MountMode::ReadWrite;
+        if let Some((vol, tail)) = parse_canonical_service_vol_tail(&m.host_path) {
+            if f(vol, tail, writable) {
+                return true;
+            }
+        } else if let Ok(target) = parse_host_path(&m.host_path)
+            && let Some((vol, tail)) = target_vol_and_tail(&target)
+            && f(vol, tail, writable)
+        {
+            return true;
+        }
+    }
+    for g in &session.grants {
+        if let Some((vol, tail)) = target_vol_and_tail(&g.target)
+            && f(vol, tail, session.changes(g.id))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Tells if another guest can change this file: through a grant, a folder or its home.
 fn other_writer(sessions: &[SessionLease], id: Binding, target: &HostVfsTarget) -> bool {
-    let Some((vol, path)) = target.service_path() else { return false };
-    paths_of(sessions).any(|p| p.id != id && p.writable && p.vol == vol && p.holds(&path))
+    let Some((vol, tail)) = target_vol_and_tail(target) else {
+        return false;
+    };
+    sessions.iter().any(|s| {
+        s.id != id
+            && visit_session_places(s, false, |p_vol, p_tail, writable| {
+                writable && p_vol == vol && service_tail_holds(p_tail, tail)
+            })
+    })
 }
 
 /// The desktop core and the processors of guests take this lock, so its holder reads no disk and waits
@@ -230,52 +279,46 @@ pub struct GuestPath {
     pub writable: bool,
 }
 
-impl GuestPath {
-    /// Returns `true` for this path and for everything in it.
-    pub fn holds(&self, path: &str) -> bool {
-        let folder = self.path.trim_end_matches('/');
-        path.strip_prefix(folder).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    }
-}
-
 /// Lists the homes, folders and granted files of all running guests. A program that moves, deletes
 /// or formats something asks here who uses it.
 pub fn guest_paths() -> Vec<GuestPath> {
-    paths_of(&GRANTS.lock()).collect()
-}
-
-fn paths_of(sessions: &[SessionLease]) -> impl Iterator<Item = GuestPath> + '_ {
-    sessions.iter().flat_map(|s| {
-        let home = s.dir_home.iter().map(|target| (target.clone(), true));
-        let mounts = s.mounts.iter().filter_map(|m| {
-            Some((parse_host_path(&m.host_path).ok()?, m.mode == MountMode::ReadWrite))
+    let guard = GRANTS.lock();
+    let mut out = Vec::new();
+    for session in guard.iter() {
+        let _ = visit_session_places(session, false, |vol, tail, writable| {
+            let mut path = String::with_capacity(1 + tail.len());
+            path.push('/');
+            path.push_str(tail);
+            out.push(GuestPath {
+                id: session.id,
+                vol: String::from(vol),
+                path,
+                writable,
+            });
+            false
         });
-        let grants = s.grants.iter().map(|g| (g.target.clone(), s.changes(g.id)));
-        home.chain(mounts).chain(grants).filter_map(|(target, writable)| {
-            let (vol, path) = target.service_path()?;
-            Some(GuestPath { id: s.id, vol, path, writable })
-        })
-    })
+    }
+    out
 }
 
 /// Tells if this guest has a home that nothing else in a guest can change. The desktop itself can still
 /// change a file there. The guest finds this at the next search for the name of the file.
 fn is_only_writer(sessions: &[SessionLease], id: Binding) -> bool {
-    let home = sessions.iter().find(|s| s.id == id).and_then(|s| s.dir_home.as_ref()?.service_path());
-    let Some((vol, path)) = home else { return false };
-    let mut others = Vec::new();
-    for session in sessions {
+    let Some((vol, home_tail)) = sessions
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|s| target_vol_and_tail(s.dir_home.as_ref()?))
+    else {
+        return false;
+    };
+    !sessions.iter().any(|session| {
         let own = session.id == id;
-        // The home is the first place of its guest.
-        let places = paths_of(core::slice::from_ref(session)).skip(usize::from(own));
-        others.extend(places.map(|place| (own, place)));
-    }
-    let others = others.iter();
-    has_one_writer(
-        &vol,
-        &path,
-        others.map(|(own, p)| UsedPlace { vol: &p.vol, path: &p.path, writable: p.writable, own: *own }),
-    )
+        visit_session_places(session, own, |p_vol, p_tail, writable| {
+            p_vol == vol
+                && (writable || own)
+                && (service_tail_holds(p_tail, home_tail) || service_tail_holds(home_tail, p_tail))
+        })
+    })
 }
 
 /// Returns `true` when a running guest works with this hidden file.
@@ -285,8 +328,16 @@ pub fn uses_hidden(name: &str) -> bool {
 
 /// The guest that can change this file now.
 pub fn writer_of(target: &HostVfsTarget) -> Option<Binding> {
-    let (vol, path) = target.service_path()?;
-    paths_of(&GRANTS.lock()).find(|p| p.writable && p.vol == vol && p.holds(&path)).map(|p| p.id)
+    let (vol, tail) = target_vol_and_tail(target)?;
+    let guard = GRANTS.lock();
+    guard
+        .iter()
+        .find(|s| {
+            visit_session_places(s, false, |p_vol, p_tail, writable| {
+                writable && p_vol == vol && service_tail_holds(p_tail, tail)
+            })
+        })
+        .map(|s| s.id)
 }
 
 /// A file that a person gave to a running guest.
@@ -387,24 +438,6 @@ struct SessionSnapshot {
     grants: Vec<DynamicGrant>,
 }
 
-impl SessionSnapshot {
-    fn access(&self, guest_path: &str) -> Result<ScopedAccess, i16> {
-        resolve_scoped_access(
-            guest_path,
-            self.full_ro,
-            self.allow_grants,
-            &self.mounts,
-            &self.grants,
-            self.dir_home.as_ref(),
-        )
-    }
-}
-
-/// Returns the path of a target on a volume of `storage-service`.
-fn live_service_path(acc: &ScopedAccess) -> Option<ServicePath> {
-    acc.service_path().filter(|p| active_service_vol(&p.vol).is_some())
-}
-
 /// Checks a target before the kernel reads it from the disk. That reader follows links, so the file
 /// must still be in the granted folder.
 fn check_direct_read(acc: &ScopedAccess) -> Result<(), i16> {
@@ -418,16 +451,14 @@ fn check_direct_read(acc: &ScopedAccess) -> Result<(), i16> {
     if acc.below > 0 && crate::ext4::leaves(path, folder) { Err(STATUS_EACCES) } else { Ok(()) }
 }
 
-fn snapshot_session(id: Binding) -> Option<SessionSnapshot> {
-    let guard = GRANTS.lock();
-    let sess = guard.iter().find(|s| s.id == id)?;
-    Some(SessionSnapshot {
+fn snapshot_from_lease(sess: &SessionLease) -> SessionSnapshot {
+    SessionSnapshot {
         full_ro: sess.full_ro,
         allow_grants: sess.allow_grants,
         dir_home: sess.dir_home.clone(),
         mounts: sess.mounts.clone(),
         grants: sess.grants.clone(),
-    })
+    }
 }
 
 /// Decoded host reply fields for one `VFS1`/`VFS2` hypercall.
@@ -719,7 +750,7 @@ impl VfsRpcDispatch {
 
 /// A request for a disk that the storage service does not have.
 pub struct LocalRequest {
-    snap: SessionSnapshot,
+    snap: Option<SessionSnapshot>,
     acc: ScopedAccess,
     req: Vfs2Request,
     max_pay: usize,
@@ -727,7 +758,7 @@ pub struct LocalRequest {
 
 impl LocalRequest {
     fn run(self) -> VfsReply {
-        read_on_host(&self.snap, &self.acc, self.req, self.max_pay)
+        read_on_host(self.snap.as_ref(), &self.acc, self.req, self.max_pay)
     }
 }
 
@@ -759,68 +790,186 @@ fn wait_or_refuse(op: u16, vol: &str, unsaved: Unsaved) -> Option<VfsRpcDispatch
 fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcDispatch {
     let op = req.opcode();
     let max_pay = max_payload.min(MAX_VFS_BULK_PAYLOAD_BYTES);
-    if let Some(out) = prepare_document(id, &req, max_pay) {
-        return out;
-    }
-    let Some(snap) = snapshot_session(id) else {
+
+    let mut guard = GRANTS.lock();
+    let Some(sess_idx) = guard.iter().position(|s| s.id == id) else {
         return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EACCES));
     };
+    if let Some(out) = prepare_document_locked(&mut guard[sess_idx], id, &req, max_pay) {
+        return out;
+    }
 
     match req {
         Vfs2Request::Rename {
             old_path,
             new_path,
             flags,
-        } => match resolve_scoped_rename(
-            &old_path,
-            &new_path,
-            snap.full_ro,
-            snap.allow_grants,
-            &snap.mounts,
-            &snap.grants,
-            snap.dir_home.as_ref(),
-        ) {
-            Ok((old, new)) => VfsRpcDispatch::StorageService(two_paths(OP_RENAME, old, new, flags)),
-            Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_RENAME, st)),
-        },
-        req if req.is_mutating() => match writable_place(&snap, one_path(&req), op) {
-            Ok(place) => VfsRpcDispatch::StorageService(one_file(place, req, true, max_pay)),
-            Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
-        },
+        } => {
+            let sess = &guard[sess_idx];
+            let mut old_buf = String::with_capacity(old_path.len().saturating_add(32));
+            let mut new_buf = String::with_capacity(new_path.len().saturating_add(32));
+            match resolve_scoped_rename_into(
+                &old_path,
+                &new_path,
+                sess.full_ro,
+                sess.allow_grants,
+                &sess.mounts,
+                &sess.grants,
+                sess.dir_home.as_ref(),
+                &mut old_buf,
+                &mut new_buf,
+            ) {
+                Ok((old, new)) => {
+                    let vol = String::from(old.vol);
+                    let (old_base, new_base) = (old.base, new.base);
+                    drop(guard);
+                    VfsRpcDispatch::StorageService(two_paths_from_bufs(
+                        OP_RENAME, vol, old_base, old_buf, new_base, new_buf, flags,
+                    ))
+                }
+                Err(st) => VfsRpcDispatch::Immediate(VfsReply::error(OP_RENAME, st)),
+            }
+        }
+        req if req.is_mutating() => {
+            let sess = &guard[sess_idx];
+            let req_path = one_path(&req);
+            let mut path_buf = String::with_capacity(req_path.len().saturating_add(32));
+            let meta = match resolve_scoped_access_into(
+                req_path,
+                sess.full_ro,
+                sess.allow_grants,
+                &sess.mounts,
+                &sess.grants,
+                sess.dir_home.as_ref(),
+                &mut path_buf,
+            ) {
+                Ok(meta) => meta,
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
+            };
+            let slice = match op {
+                OP_CREATE | OP_MKDIR | OP_UNLINK | OP_RMDIR | OP_SYMLINK => {
+                    meta.entry_slices(&path_buf)
+                }
+                _ => meta.writable_slices(&path_buf),
+            };
+            let slice = match slice {
+                Ok(slice) => slice,
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
+            };
+            let rw_allowed = match active_service_vol(slice.vol) {
+                Some((_, true)) => true,
+                _ => comes_back(slice.vol),
+            };
+            if !rw_allowed {
+                return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EROFS));
+            }
+            let vol = String::from(slice.vol);
+            let base = slice.base;
+            drop(guard);
+            VfsRpcDispatch::StorageService(one_file_from_buf(
+                vol, base, path_buf, req, true, true, max_pay,
+            ))
+        }
         req => {
-            let acc = match snap.access(one_path(&req)) {
+            let sess = &guard[sess_idx];
+            let req_path = one_path(&req);
+            let mut path_buf = String::with_capacity(req_path.len().saturating_add(32));
+            let meta = match resolve_scoped_access_into(
+                req_path,
+                sess.full_ro,
+                sess.allow_grants,
+                &sess.mounts,
+                &sess.grants,
+                sess.dir_home.as_ref(),
+                &mut path_buf,
+            ) {
+                Ok(meta) => meta,
+                Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
+            };
+            if let Some(slice) = meta.service_slices(&path_buf) {
+                if let Some((_, vol_rw)) = active_service_vol(slice.vol) {
+                    let is_home = matches!(&req, Vfs2Request::Stat { path, .. } if path == "/home");
+                    let one_writer = is_home && is_only_writer(&guard, id);
+                    let vol = String::from(slice.vol);
+                    let base = slice.base;
+                    drop(guard);
+                    let mut forward = one_file_from_buf(
+                        vol,
+                        base,
+                        path_buf,
+                        req,
+                        meta.writable,
+                        vol_rw,
+                        max_pay,
+                    );
+                    if let StorageReplyKind::Stat {
+                        one_writer: ow, ..
+                    } = &mut forward.kind
+                    {
+                        *ow = one_writer;
+                    }
+                    return VfsRpcDispatch::StorageService(forward);
+                }
+                let reads_disk = matches!(
+                    req,
+                    Vfs2Request::ReadDir { .. }
+                        | Vfs2Request::Stat { .. }
+                        | Vfs2Request::Read { .. }
+                );
+                if reads_disk {
+                    match direct_read(slice.vol) {
+                        Direct::Now => {}
+                        Direct::Later => return VfsRpcDispatch::Later { op },
+                        Direct::Never => {
+                            return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EIO));
+                        }
+                    }
+                }
+            }
+            let acc = match resolve_scoped_access(
+                one_path(&req),
+                sess.full_ro,
+                sess.allow_grants,
+                &sess.mounts,
+                &sess.grants,
+                sess.dir_home.as_ref(),
+            ) {
                 Ok(acc) => acc,
                 Err(st) => return VfsRpcDispatch::Immediate(VfsReply::error(op, st)),
             };
-            if let Some(place) = live_service_path(&acc) {
-                let is_home = matches!(&req, Vfs2Request::Stat { path, .. } if path == "/home");
-                let mut forward = one_file(place, req, acc.writable, max_pay);
-                if let StorageReplyKind::Stat { one_writer, .. } = &mut forward.kind {
-                    *one_writer = is_home && is_only_writer(&GRANTS.lock(), id);
-                }
-                return VfsRpcDispatch::StorageService(forward);
-            }
             // The list of a virtual folder reads disks too.
             let reads_disk = match req {
                 Vfs2Request::ReadDir { .. } => true,
-                Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => matches!(acc.target, ScopedVfsTarget::Host(_)),
+                Vfs2Request::Stat { .. } | Vfs2Request::Read { .. } => {
+                    matches!(acc.target, ScopedVfsTarget::Host(_))
+                }
                 _ => false,
             };
-            if reads_disk && let Some(place) = acc.service_path() {
-                match direct_read(&place.vol) {
-                    Direct::Now => {}
-                    Direct::Later => return VfsRpcDispatch::Later { op },
-                    Direct::Never => return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EIO)),
-                }
+            let snap = matches!(req, Vfs2Request::ReadDir { .. })
+                .then(|| snapshot_from_lease(sess));
+            drop(guard);
+            let request = LocalRequest {
+                snap,
+                acc,
+                req,
+                max_pay,
+            };
+            if reads_disk {
+                VfsRpcDispatch::Local(request)
+            } else {
+                VfsRpcDispatch::Immediate(request.run())
             }
-            let request = LocalRequest { snap, acc, req, max_pay };
-            if reads_disk { VfsRpcDispatch::Local(request) } else { VfsRpcDispatch::Immediate(request.run()) }
         }
     }
 }
 
 /// Answers a request that reads a file which `storage-service` does not hold.
-fn read_on_host(snap: &SessionSnapshot, acc: &ScopedAccess, req: Vfs2Request, max_pay: usize) -> VfsReply {
+fn read_on_host(
+    snap: Option<&SessionSnapshot>,
+    acc: &ScopedAccess,
+    req: Vfs2Request,
+    max_pay: usize,
+) -> VfsReply {
     let op = req.opcode();
     let done = |arg0: u64, arg1: u32, aux0: u32, payload: Vec<u8>| VfsReply {
         op,
@@ -836,10 +985,13 @@ fn read_on_host(snap: &SessionSnapshot, acc: &ScopedAccess, req: Vfs2Request, ma
             let (flags, mode) = if is_dir { (FLAG_IS_DIR, 0o040555) } else { (0, 0o100444) };
             done(size, flags, mode, Vec::new())
         }),
-        Vfs2Request::ReadDir { cursor, .. } => list_scoped(snap, acc).map(|entries| {
-            let (packed, next) = pack_readdir_page(&entries, cursor, max_pay);
-            done(0, next, 0, packed)
-        }),
+        Vfs2Request::ReadDir { cursor, .. } => snap
+            .ok_or(STATUS_EACCES)
+            .and_then(|s| list_scoped(s, acc))
+            .map(|entries| {
+                let (packed, next) = pack_readdir_page(&entries, cursor, max_pay);
+                done(0, next, 0, packed)
+            }),
         Vfs2Request::Read { offset, max_len, .. } => match &acc.target {
             ScopedVfsTarget::Host(target) => check_direct_read(acc)
                 .and_then(|()| read_host_target(target, offset, (max_len as usize).min(max_pay)))
@@ -885,24 +1037,32 @@ fn one_path(req: &Vfs2Request) -> &str {
     }
 }
 
-/// Builds the request for one file on a volume of `storage-service`.
-fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize) -> StorageVfsForward {
+// Builds the request for one file on a volume of `storage-service` from an already-resolved
+// path buffer, avoiding extra `String` and write-payload reallocations.
+fn one_file_from_buf(
+    vol: String,
+    base: u32,
+    path: String,
+    req: Vfs2Request,
+    writable: bool,
+    vol_rw: bool,
+    max_pay: usize,
+) -> StorageVfsForward {
     let (op, require_rw) = (req.opcode(), req.is_mutating());
     let touch = match op {
-        OP_WRITE | OP_TRUNCATE | OP_FALLOCATE => Some(Touch::Changed(place.path.clone())),
-        OP_UNLINK | OP_RMDIR => Some(Touch::Removed(place.path.clone())),
-        OP_FSYNC => Some(Touch::Saved(place.path.clone())),
+        OP_WRITE | OP_TRUNCATE | OP_FALLOCATE => Some(Touch::Changed(path.clone())),
+        OP_UNLINK | OP_RMDIR => Some(Touch::Removed(path.clone())),
+        OP_FSYNC => Some(Touch::Saved(path.clone())),
         // A new empty file has no content that a crash can take.
         _ => None,
     };
     let changes = op == OP_CREATE || matches!(touch, Some(Touch::Changed(_)));
     let mut kind = if changes { StorageReplyKind::Changed } else { StorageReplyKind::Raw };
-    let mut payload = place.path.into_bytes();
+    let mut payload = path.into_bytes();
     let path_len = payload.len() as u32;
     let (arg0, arg1, aux0) = match req {
         Vfs2Request::Stat { .. } => {
-            let rw = active_service_vol(&place.vol).is_some_and(|(_, rw)| rw);
-            kind = StorageReplyKind::Stat { writable: writable && rw, one_writer: false };
+            kind = StorageReplyKind::Stat { writable: writable && vol_rw, one_writer: false };
             (0, 0, 0)
         }
         Vfs2Request::ReadDir { cursor, .. } => (cursor, max_pay as u32, 0),
@@ -912,6 +1072,7 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
         }
         Vfs2Request::Readlink { .. } => (0, max_pay as u32, 0),
         Vfs2Request::Write { offset, flags, data, .. } => {
+            payload.reserve_exact(data.len());
             payload.extend_from_slice(&data);
             (offset, flags, path_len)
         }
@@ -920,10 +1081,12 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
         Vfs2Request::Truncate { size, .. } => (size, 0, 0),
         Vfs2Request::Utimens { mtime_sec, mtime_nsec, .. } => (mtime_sec, mtime_nsec, 0),
         Vfs2Request::Symlink { target, .. } => {
+            payload.reserve_exact(target.len());
             payload.extend_from_slice(target.as_bytes());
             (0, 0, path_len)
         }
         Vfs2Request::Fallocate { offset, len, mode, .. } => {
+            payload.reserve_exact(8);
             payload.extend_from_slice(&len.to_le_bytes());
             (offset, mode, path_len)
         }
@@ -933,40 +1096,68 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
         | Vfs2Request::StatFs { .. }
         | Vfs2Request::Rename { .. } => (0, 0, 0),
     };
-    let (vol, aux1) = (place.vol, place.base);
-    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1, payload, kind, after: None, touch }
+    StorageVfsForward { vol, require_rw, op, arg0, arg1, aux0, aux1: base, payload, kind, after: None, touch }
 }
 
-/// Builds a request for two files on one volume.
-fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageVfsForward {
-    let mut payload = old.path.clone().into_bytes();
+// Builds the request for one file on a volume of `storage-service`.
+fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize) -> StorageVfsForward {
+    let vol_rw = matches!(&req, Vfs2Request::Stat { .. })
+        .then(|| active_service_vol(&place.vol).is_some_and(|(_, rw)| rw))
+        .unwrap_or(true);
+    one_file_from_buf(place.vol, place.base, place.path, req, writable, vol_rw, max_pay)
+}
+
+// Builds a request for two files on one volume from resolved path buffers.
+fn two_paths_from_bufs(
+    op: u16,
+    vol: String,
+    old_base: u32,
+    old_path: String,
+    new_base: u32,
+    new_path: String,
+    arg1: u32,
+) -> StorageVfsForward {
+    let mut payload = Vec::with_capacity(old_path.len() + new_path.len());
+    payload.extend_from_slice(old_path.as_bytes());
     let aux0 = payload.len() as u32;
-    payload.extend_from_slice(new.path.as_bytes());
+    payload.extend_from_slice(new_path.as_bytes());
     StorageVfsForward {
-        vol: old.vol,
+        vol,
         require_rw: true,
         op,
         arg0: 0,
         arg1,
         aux0,
-        aux1: old.base | new.base << 16,
+        aux1: old_base | new_base << 16,
         payload,
         kind: StorageReplyKind::Changed,
         after: None,
-        touch: Some(Touch::Moved { from: old.path, to: new.path }),
+        touch: Some(Touch::Moved { from: old_path, to: new_path }),
     }
 }
 
-/// Answers a request for a document that the guest can change. Returns `None` for any other path.
-///
-/// Each core can call this. The desktop core can prepare the same request once more, when the processor
-/// of the guest could not send it. The rules allow that: a plan without an answer changes no name.
-fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option<VfsRpcDispatch> {
+// Builds a request for two files on one volume.
+fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageVfsForward {
+    two_paths_from_bufs(op, old.vol, old.base, old.path, new.base, new.path, arg1)
+}
+
+// Answers a request for a document that the guest can change while `GRANTS` is already locked.
+// Returns `None` for any other path.
+fn prepare_document_locked(
+    session: &mut SessionLease,
+    guest: Binding,
+    req: &Vfs2Request,
+    max_pay: usize,
+) -> Option<VfsRpcDispatch> {
+    if session.documents.is_empty() {
+        return None;
+    }
     let op = req.opcode();
     let refuse = |status| Some(VfsRpcDispatch::Immediate(VfsReply::error(op, status)));
-    let mut guard = GRANTS.lock();
-    let session = guard.iter_mut().find(|s| s.id == guest)?;
     let first = grant_place(one_path(req));
+    if first.is_none() && !matches!(req, Vfs2Request::Rename { .. }) {
+        return None;
+    }
     if let Vfs2Request::Stat { can_save: false, .. } = req
         && session.documents.iter().any(|d| first.is_some_and(|(grant, _)| d.grant == grant))
     {
@@ -995,14 +1186,6 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
         return Some(answer);
     }
     let (grant, name) = first?;
-    // The program can read a document that is a link, as before. A change follows no link.
-    let document = String::from(open.rules.real());
-    let service = |real: &str| {
-        let path = format!("{}/{real}", open.folder);
-        let only_reads = !req.is_mutating() && real == document;
-        let base = if only_reads { path.len() } else { open.folder.len() };
-        ServicePath { vol: open.vol.clone(), base: base as u32, path }
-    };
     let reply = |arg1: u32, aux0: u32, payload: Vec<u8>| {
         Some(VfsRpcDispatch::Immediate(VfsReply { op, status: STATUS_OK, arg0: 0, arg1, aux0, aux1: 0, payload }))
     };
@@ -1041,29 +1224,47 @@ fn prepare_document(guest: Binding, req: &Vfs2Request, max_pay: usize) -> Option
             return refuse(status);
         }
     };
+    // The program can read a document that is a link, as before. A change follows no link.
+    let document = open.rules.real();
+    let service = |real: &str| {
+        let mut path = String::with_capacity(open.folder.len() + 1 + real.len());
+        path.push_str(&open.folder);
+        path.push('/');
+        path.push_str(real);
+        let only_reads = !req.is_mutating() && real == document;
+        let base = if only_reads { path.len() } else { open.folder.len() };
+        ServicePath { vol: open.vol.clone(), base: base as u32, path }
+    };
     let mut forward = match plan.step {
         Step::Nothing => return reply(0, 0, Vec::new()),
-        Step::Same(real) => one_file(service(&real), req.clone(), true, max_pay),
-        Step::Create(hidden) => {
+        Step::Same(ref real) => one_file(service(real), req.clone(), true, max_pay),
+        Step::Create(ref hidden) => {
             let mut new = req.clone();
             if let Vfs2Request::Create { flags, .. } = &mut new {
                 *flags |= O_EXCL;
             }
-            one_file(service(&hidden), new, true, max_pay)
+            one_file(service(hidden), new, true, max_pay)
         }
-        Step::Remove(hidden) => one_file(service(&hidden), req.clone(), true, max_pay),
-        Step::Replace { hidden, keep_old } => {
+        Step::Remove(ref hidden) => one_file(service(hidden), req.clone(), true, max_pay),
+        Step::Replace { ref hidden, keep_old } => {
             let keep = if keep_old { REPLACE_KEEP_OLD } else { 0 };
-            two_paths(OP_REPLACE, service(&hidden), service(&document), keep)
+            two_paths(OP_REPLACE, service(hidden), service(document), keep)
         }
     };
     // The person knows only the document. A replace returns after the disk has everything.
-    let shown = format!("{}/{document}", open.folder);
-    forward.touch = match forward.touch {
-        Some(Touch::Changed(_)) => Some(Touch::Changed(shown)),
-        Some(Touch::Moved { .. } | Touch::Saved(_)) => Some(Touch::Saved(shown)),
-        _ => None,
-    };
+    if matches!(forward.touch, Some(Touch::Changed(_) | Touch::Moved { .. } | Touch::Saved(_))) {
+        let mut shown = String::with_capacity(open.folder.len() + 1 + document.len());
+        shown.push_str(&open.folder);
+        shown.push('/');
+        shown.push_str(document);
+        forward.touch = match forward.touch {
+            Some(Touch::Changed(_)) => Some(Touch::Changed(shown)),
+            Some(Touch::Moved { .. } | Touch::Saved(_)) => Some(Touch::Saved(shown)),
+            _ => None,
+        };
+    } else {
+        forward.touch = None;
+    }
     if plan.change != Change::None || req.is_mutating() {
         open.rules.began();
         forward.after = Some(AfterStep { guest, grant, change: plan.change });
@@ -1078,19 +1279,6 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
         DesktopDispatch::StorageService(fwd) => fwd.execute_sync(id),
         // The desktop core itself runs this guest, so it cannot wait here.
         DesktopDispatch::Later { op } => VfsReply::error(op, STATUS_EIO),
-    }
-}
-
-fn writable_place(snap: &SessionSnapshot, guest_path: &str, op: u16) -> Result<ServicePath, i16> {
-    let acc = snap.access(guest_path)?;
-    let place = match op {
-        OP_CREATE | OP_MKDIR | OP_UNLINK | OP_RMDIR | OP_SYMLINK => acc.entry_path()?,
-        _ => acc.writable_path()?,
-    };
-    match active_service_vol(&place.vol) {
-        Some((_, true)) => Ok(place),
-        _ if comes_back(&place.vol) => Ok(place),
-        _ => Err(STATUS_EROFS),
     }
 }
 
@@ -1125,14 +1313,15 @@ fn ambient_root_entries() -> Vec<VfsDirEntry> {
         });
     }
     // Include any additional multi-FS volumes (`btrfs*`, `xfs*`, `vfat*`, `f2fs*`) mounted by `storage-service`.
+    let mut name_buf = [0u8; 24];
     for prefix in ["btrfs", "xfs", "vfat", "f2fs"] {
         for idx in 0..8usize {
-            let name = format!("{prefix}{idx}");
-            if active_service_vol(&name).is_some()
+            if let Some(name) = format_vol_name_stack(prefix, idx, &mut name_buf)
+                && active_service_vol(name).is_some()
                 && !out.iter().any(|e| e.name == name)
             {
                 out.push(VfsDirEntry {
-                    name,
+                    name: String::from(name),
                     is_dir: true,
                     size: 0,
                 });

@@ -83,6 +83,7 @@ pub mod gpu_hal_arch;
 pub mod gpu_protocol;
 pub mod gpu_queue_arbiter;
 pub mod gpu_service;
+pub mod gpu_audio_session_hotpath;
 pub mod gpu_startup_policy;
 pub mod gpu_vas;
 pub mod hda_xhci_hotpath;

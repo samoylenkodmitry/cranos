@@ -10,10 +10,13 @@ use alloc::vec::Vec;
 
 use cranos_runtime::audio::{
     AudioConfig, MicSource, OutputSink,
-    gaps::{Cause, Causes, Gap},
+    gaps::Causes,
     mic::MicBuffer,
     mixer::{ActiveSource, Source},
     player::Route,
+};
+use cranos_runtime::gpu_audio_session_hotpath::{
+    AudioStatusView, AudioStreamView, write_audio_status_json_into,
 };
 
 use crate::sync::SpinMutex;
@@ -284,104 +287,67 @@ pub fn snapshot() -> AudioUiSnapshot {
     }
 }
 
-fn causes_json(causes: &Causes) -> serde_json::Value {
-    serde_json::json!({
-        "late_alone": causes.late_alone,
-        "late_in_mix": causes.late_in_mix,
-        "device_empty": causes.device_empty,
-    })
-}
-
-fn gap_json(gap: &Gap) -> serde_json::Value {
-    let micros = |nanos: Option<u64>| nanos.map(|n| n / 1_000);
-    let sources: Vec<serde_json::Value> = gap
-        .sources
-        .iter()
-        .flatten()
-        .map(|s| {
-            let (kind, id) = name(s.owner);
-            serde_json::json!({
-                "kind": kind,
-                "id": id,
-                "cause": s.cause.map(Cause::as_str),
-                "queued_frames": s.queued_frames,
-                "since_packet_us": micros(s.since_packet_ns),
-                "pause_us": micros(s.pause_ns),
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "number": gap.number,
-        "at_us": gap.moment.now / 1_000,
-        "lead_frames": gap.moment.lead,
-        "since_step_us": micros(gap.moment.since_step_ns),
-        "device_ahead_frames": gap.moment.device_ahead,
-        "sources": sources,
-    })
-}
-
 pub fn status_json() -> String {
     // Each listed gap is in the counters, because the counters are read later.
-    let gaps: Vec<serde_json::Value> = hda::stream::gaps().iter().map(gap_json).collect();
-    let snap = snapshot();
+    let gaps = hda::stream::gaps();
+    let hda_ready = hda::is_ready();
+    let headset_connected = vr_runtime::is_connected();
+    let hda_summary = hda::summary_line();
+    let stream = hda::stream::status();
+    let (speakers_active, headset_active) = effective_sinks();
     let spare = hda::stream::spare_core();
-    let streams: Vec<serde_json::Value> = snap
-        .active_streams
-        .iter()
-        .map(|s| {
-            serde_json::json!({
-                "kind": s.kind,
-                "id": s.id,
-                "gain_pct": s.gain_pct,
-                "muted": s.muted,
-                "queued_frames": s.queued_frames,
-                "underruns": s.underruns,
-                "causes": causes_json(&s.causes),
-                "dropped_frames": s.dropped_frames,
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "ok": true,
-        "volume_pct": snap.cfg.volume_pct,
-        "muted": snap.cfg.muted,
-        "output_sink": snap.cfg.output_sink.as_str(),
-        "speakers_volume_pct": snap.cfg.speakers_volume_pct,
-        "speakers_muted": snap.cfg.speakers_muted,
-        "headset_volume_pct": snap.cfg.headset_volume_pct,
-        "headset_muted": snap.cfg.headset_muted,
-        "effective_speakers_volume_pct": snap.cfg.effective_speakers_volume_pct(),
-        "effective_headset_volume_pct": snap.cfg.effective_headset_volume_pct(),
-        "speakers_active": snap.speakers_active,
-        "headset_active": snap.headset_active,
-        "hda_ready": snap.hda_ready,
-        "hda_summary": snap.hda_summary,
-        "headset_connected": snap.headset_connected,
-        "mic_enabled": snap.cfg.mic_enabled,
-        "mic_source": snap.cfg.mic_source.as_str(),
-        "mic_packets": snap.mic_packets,
-        "mic_buffered_bytes": snap.mic_buffered_bytes,
-        "out_peak_pct": snap.out_peak_pct,
-        "mic_peak_pct": snap.mic_peak_pct,
-        "underruns": snap.underruns,
-        "causes": causes_json(&snap.causes),
-        "gaps": gaps,
-        "spare_core": {
-            "turns": spare.turns,
-            "refills": spare.refills,
-            "locked": spare.locked,
-            "missed": spare.missed,
-            "longest_us": spare.longest_ns / 1_000,
-            "longest_packet_us": spare.longest_packet_ns / 1_000,
-        },
-        "now_us": crate::cpu::now_nanos() / 1_000,
-        "dropped_frames": snap.dropped_frames,
-        "start_ahead_frames": snap.start_ahead,
-        "output": snap.output,
-        "output_restarts": snap.output_restarts,
-        "active_streams": streams,
-    })
-    .to_string()
+    let (cfg, mic_peak_pct, mic_packets, mic_buffered_bytes) = {
+        let st = AUDIO.lock();
+        (
+            st.cfg,
+            peak_to_pct(st.mic.peak),
+            st.mic.packets_in,
+            st.mic.buffered_bytes(),
+        )
+    };
+    let view = AudioStatusView {
+        cfg,
+        speakers_active,
+        headset_active,
+        hda_ready,
+        hda_summary: &hda_summary,
+        headset_connected,
+        mic_packets,
+        mic_buffered_bytes,
+        out_peak_pct: peak_to_pct(stream.peak),
+        mic_peak_pct,
+        underruns: stream.underruns,
+        causes: stream.causes,
+        spare,
+        now_us: crate::cpu::now_nanos() / 1_000,
+        dropped_frames: stream.dropped_frames,
+        start_ahead: stream.start_ahead,
+        output: hda::state(),
+        output_restarts: hda::restarts(),
+    };
+    let mut out = String::with_capacity(
+        768 + hda_summary.len() + gaps.len() * 192 + stream.sources.len() * 144,
+    );
+    write_audio_status_json_into(
+        &mut out,
+        &view,
+        gaps.iter(),
+        name,
+        stream.sources.iter().map(|s| {
+            let (kind, id) = name(s.owner);
+            AudioStreamView {
+                kind,
+                id,
+                gain_pct: s.gain_pct,
+                muted: s.muted,
+                queued_frames: s.queued_frames,
+                underruns: s.underruns,
+                causes: s.causes,
+                dropped_frames: s.dropped_frames,
+            }
+        }),
+    );
+    out
 }
 
 fn parse_pct_field(

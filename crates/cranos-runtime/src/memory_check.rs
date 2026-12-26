@@ -1,9 +1,10 @@
+#![forbid(unsafe_code)]
 //! A check of the memory that nobody uses. [`check`] writes patterns into a free block and reads them
 //! back. [`Round`] goes over the memory of the computer one time.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use cranos_boot_info::bad_memory::{Added, BadPages, PAGE};
 
@@ -22,6 +23,7 @@ const MORE_PASSES: u32 = 32;
 const TRIES: u8 = 8;
 
 const PAGES: usize = (BLOCK / PAGE) as usize;
+const PAGE_SHIFT: u32 = PAGE.trailing_zeros();
 
 /// The memory under test. A write goes past the cache of the processor. A read after [`Self::settle`]
 /// takes its answer from the memory module.
@@ -107,7 +109,7 @@ pub fn check(memory: &mut impl Memory, start: u64, end: u64, mut go_on: impl FnM
                         found.first.get_or_insert(Wrong { address, wrote, read });
                     }
                 }
-                found.passes[((page - start) / PAGE) as usize] += u8::from(wrong);
+                found.passes[((page - start) >> PAGE_SHIFT) as usize] += u8::from(wrong);
             }
         }
         pass += 1;
@@ -243,68 +245,125 @@ impl Notices {
     }
 }
 
-fn gib(bytes: u64) -> String {
+fn write_gib(bytes: u64, out: &mut String) {
     let tenths = (bytes >> 20) * 10 / 1024;
-    format!("{}.{}", tenths / 10, tenths % 10)
+    let _ = write!(out, "{}.{}", tenths / 10, tenths % 10);
 }
 
 impl Report {
     pub fn new(round: &Round, runs: bool, bad: &BadPages, in_use: u32) -> Self {
-        let addresses = bad.ranges().iter().flat_map(|range| (range.start()..range.end()).step_by(PAGE as usize));
+        let cap = (bad.pages() as usize).min(SHOWN);
+        let mut list = Vec::with_capacity(cap);
+        for range in bad.ranges() {
+            for addr in (range.start()..range.end()).step_by(PAGE as usize) {
+                if list.len() >= SHOWN {
+                    break;
+                }
+                list.push(addr);
+            }
+            if list.len() >= SHOWN {
+                break;
+            }
+        }
         Self {
             checked: round.checked(),
             total: round.total(),
             runs,
-            bad: addresses.take(SHOWN).collect(),
+            bad: list,
             bad_pages: bad.pages(),
             in_use,
         }
     }
 
+    /// Writes the single-line summary directly into `out`, reusing existing capacity.
+    pub fn write_line_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(48);
+        out.push_str("Memory: checked ");
+        write_gib(self.checked, out);
+        out.push_str(" of ");
+        write_gib(self.total, out);
+        out.push_str(" GiB, ");
+        match self.bad_pages {
+            0 => out.push_str("no bad page"),
+            1 => out.push_str("1 bad page"),
+            many => {
+                let _ = write!(out, "{many} bad pages");
+            }
+        }
+    }
+
     /// One line for a person.
     pub fn line(&self) -> String {
-        let pages = match self.bad_pages {
-            0 => String::from("no bad page"),
-            1 => String::from("1 bad page"),
-            many => format!("{many} bad pages"),
-        };
-        format!("Memory: checked {} of {} GiB, {pages}", gib(self.checked), gib(self.total))
+        let mut out = String::new();
+        self.write_line_into(&mut out);
+        out
+    }
+
+    /// Writes detailed bad-page status directly into `out`, reusing existing capacity.
+    pub fn write_detail_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(160);
+        match (self.bad_pages, self.in_use) {
+            (0, _) => {
+                out.push_str("CranOS checks the free memory once after each start. ");
+                out.push_str(NOT_CHECKED);
+                return;
+            }
+            (_, 0) => out.push_str("CranOS does not use the bad memory."),
+            (1, _) => out.push_str("The firmware or CranOS still uses this page."),
+            (_, some) => {
+                let _ = write!(out, "The firmware or CranOS still uses {some} of these pages.");
+            }
+        }
+        out.push_str(" Test the memory modules. ");
+        self.write_addresses_into(out);
+        out.push_str(". ");
+        out.push_str(NOT_CHECKED);
     }
 
     /// The state of the bad pages and what the person can do.
     pub fn detail(&self) -> String {
-        let state = match (self.bad_pages, self.in_use) {
-            (0, _) => return format!("CranOS checks the free memory once after each start. {NOT_CHECKED}"),
-            (_, 0) => String::from("CranOS does not use the bad memory."),
-            (1, _) => String::from("The firmware or CranOS still uses this page."),
-            (_, some) => format!("The firmware or CranOS still uses {some} of these pages."),
-        };
-        format!("{state} Test the memory modules. {}. {NOT_CHECKED}", self.addresses())
+        let mut out = String::new();
+        self.write_detail_into(&mut out);
+        out
     }
 
-    /// The addresses for the memory test of another system.
-    fn addresses(&self) -> String {
-        let mut text = String::new();
-        for address in &self.bad {
-            text.push_str(if text.is_empty() { "Address " } else { ", " });
-            text.push_str(&format!("{address:#x}"));
+    fn write_addresses_into(&self, text: &mut String) {
+        for (idx, address) in self.bad.iter().enumerate() {
+            text.push_str(if idx == 0 { "Address " } else { ", " });
+            let _ = write!(text, "{address:#x}");
         }
         if self.bad_pages as usize > self.bad.len() {
             text.push_str(" and more");
         }
-        text
     }
 
-    pub fn json(&self) -> String {
-        let bad: Vec<String> = self.bad.iter().map(|address| format!("\"{address:#x}\"")).collect();
-        format!(
-            "{{\"state\":\"{}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"in_use\":{},\"bad\":[{}]}}",
-            if self.runs { "runs" } else { "done" },
+    /// Writes diagnostics JSON directly into `out`, reusing existing capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(96 + self.bad.len() * 14);
+        let state = if self.runs { "runs" } else { "done" };
+        let _ = write!(
+            out,
+            "{{\"state\":\"{state}\",\"checked_mib\":{},\"total_mib\":{},\"bad_pages\":{},\"in_use\":{},\"bad\":[",
             self.checked >> 20,
             self.total >> 20,
             self.bad_pages,
             self.in_use,
-            bad.join(",")
-        )
+        );
+        for (idx, address) in self.bad.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "\"{address:#x}\"");
+        }
+        out.push_str("]}");
+    }
+
+    pub fn json(&self) -> String {
+        let mut out = String::new();
+        self.write_json_into(&mut out);
+        out
     }
 }

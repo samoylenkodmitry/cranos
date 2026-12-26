@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Authoritative once-only tool completion events, bounded result-handle storage,
 //! and turn-level tool dispatch/continuation decisions.
 //!
@@ -7,9 +8,9 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_INVOCATION_ID: AtomicU64 = AtomicU64::new(1);
@@ -74,6 +75,46 @@ pub struct ToolCompletionEvent {
     pub tool_name: String,
     /// Ordered desktop/UI effects to apply once.
     pub effects: Vec<ToolUiEffect>,
+}
+
+/// Borrowed UTF-8 character slice returned by [`ToolResultStore::read_slice_ref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResultSliceRef<'a> {
+    /// Stored result handle ID.
+    pub id: u64,
+    /// Tool name that produced the result.
+    pub tool_name: &'a str,
+    /// Total character count of the original unclipped tool output.
+    pub original_chars: usize,
+    /// Total character count actually retained in the store (`<= original_chars`).
+    pub total_chars: usize,
+    /// True when the single tool output alone exceeded the store's hard byte cap.
+    pub truncated: bool,
+    /// Starting character offset of `text`.
+    pub offset: usize,
+    /// Character count returned in `text`.
+    pub returned_chars: usize,
+    /// True when more retained characters remain beyond `offset + returned_chars`.
+    pub has_more: bool,
+    /// Sliced UTF-8 text.
+    pub text: &'a str,
+}
+
+impl ResultSliceRef<'_> {
+    /// Converts this borrowed slice into an owned [`ResultSlice`].
+    pub fn to_owned(&self) -> ResultSlice {
+        ResultSlice {
+            id: self.id,
+            tool_name: String::from(self.tool_name),
+            original_chars: self.original_chars,
+            total_chars: self.total_chars,
+            truncated: self.truncated,
+            offset: self.offset,
+            returned_chars: self.returned_chars,
+            has_more: self.has_more,
+            text: String::from(self.text),
+        }
+    }
 }
 
 /// One UTF-8-safe character slice read back from [`ToolResultStore`].
@@ -146,8 +187,14 @@ impl ToolResultStore {
     }
 
     /// Stores `full_text` in an exact-capacity `Box<str>`, evicting oldest prior results as
-    /// needed to honor `max_entries` and `max_bytes`, and returns `(handle_id, compact_receipt)`.
-    pub fn store(&mut self, tool_name: &str, full_text: String) -> (u64, String) {
+    /// needed to honor `max_entries` and `max_bytes`, writes the compact receipt into
+    /// `receipt_out` without extra intermediate formatting allocations, and returns `handle_id`.
+    pub fn store_into(
+        &mut self,
+        tool_name: &str,
+        full_text: String,
+        receipt_out: &mut String,
+    ) -> u64 {
         let original_chars = full_text.chars().count();
         let (stored, stored_chars, truncated): (Box<str>, usize, bool) =
             if full_text.len() > self.max_bytes {
@@ -184,24 +231,33 @@ impl ToolResultStore {
             stored_chars,
             truncated,
         });
-        let receipt = compact_receipt(
+        write_compact_receipt_into(
             id,
             tool_name,
             stored_chars,
             original_chars,
             truncated,
             self.max_bytes,
+            receipt_out,
         );
+        id
+    }
+
+    /// Stores `full_text` in an exact-capacity `Box<str>`, evicting oldest prior results as
+    /// needed to honor `max_entries` and `max_bytes`, and returns `(handle_id, compact_receipt)`.
+    pub fn store(&mut self, tool_name: &str, full_text: String) -> (u64, String) {
+        let mut receipt = String::new();
+        let id = self.store_into(tool_name, full_text, &mut receipt);
         (id, receipt)
     }
 
-    /// Reads a bounded UTF-8 character slice from stored result `id`.
-    pub fn read_slice(
+    /// Reads a borrowed UTF-8 character slice from stored result `id` without allocating.
+    pub fn read_slice_ref(
         &self,
         id: u64,
         offset: usize,
         limit: usize,
-    ) -> Result<ResultSlice, &'static str> {
+    ) -> Result<ResultSliceRef<'_>, &'static str> {
         let entry = self
             .entries
             .iter()
@@ -213,29 +269,36 @@ impl ToolResultStore {
             limit.min(MAX_SLICE_LIMIT)
         };
         if offset >= entry.stored_chars {
-            return Ok(ResultSlice {
+            return Ok(ResultSliceRef {
                 id: entry.id,
-                tool_name: entry.tool_name.clone(),
+                tool_name: entry.tool_name.as_str(),
                 original_chars: entry.original_chars,
                 total_chars: entry.stored_chars,
                 truncated: entry.truncated,
                 offset: entry.stored_chars,
                 returned_chars: 0,
                 has_more: false,
-                text: String::new(),
+                text: "",
             });
         }
-        let mut iter = entry.text.char_indices().skip(offset);
-        let start_byte = iter.next().map_or(entry.text.len(), |(b, _)| b);
-        let end_byte = iter
-            .nth(eff_limit.saturating_sub(1))
-            .map_or(entry.text.len(), |(b, _)| b);
-        let text = String::from(&entry.text[start_byte..end_byte]);
-        let actual_chars = text.chars().count();
+        // Pure-ASCII stored text has exact 1:1 char/byte correspondence, enabling O(1) slicing.
+        let (text, actual_chars) = if entry.stored_chars == entry.text.len() {
+            let end_byte = offset.saturating_add(eff_limit).min(entry.text.len());
+            (&entry.text[offset..end_byte], end_byte - offset)
+        } else {
+            let mut iter = entry.text.char_indices().skip(offset);
+            let start_byte = iter.next().map_or(entry.text.len(), |(b, _)| b);
+            let end_byte = iter
+                .nth(eff_limit.saturating_sub(1))
+                .map_or(entry.text.len(), |(b, _)| b);
+            let slice = &entry.text[start_byte..end_byte];
+            let chars = slice.chars().count();
+            (slice, chars)
+        };
         let has_more = offset.saturating_add(actual_chars) < entry.stored_chars;
-        Ok(ResultSlice {
+        Ok(ResultSliceRef {
             id: entry.id,
-            tool_name: entry.tool_name.clone(),
+            tool_name: entry.tool_name.as_str(),
             original_chars: entry.original_chars,
             total_chars: entry.stored_chars,
             truncated: entry.truncated,
@@ -244,6 +307,17 @@ impl ToolResultStore {
             has_more,
             text,
         })
+    }
+
+    /// Reads a bounded UTF-8 character slice from stored result `id`.
+    pub fn read_slice(
+        &self,
+        id: u64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ResultSlice, &'static str> {
+        self.read_slice_ref(id, offset, limit)
+            .map(|slice| slice.to_owned())
     }
 
     /// Total UTF-8 bytes currently retained across all stored entries.
@@ -262,6 +336,31 @@ impl ToolResultStore {
     }
 }
 
+/// Formats the compact continuation receipt directly into `out`, reusing existing capacity.
+pub fn write_compact_receipt_into(
+    id: u64,
+    tool_name: &str,
+    stored_chars: usize,
+    original_chars: usize,
+    truncated: bool,
+    max_bytes: usize,
+    out: &mut String,
+) {
+    out.clear();
+    out.reserve(144 + tool_name.len());
+    if truncated {
+        let _ = write!(
+            out,
+            "[result #{id} from {tool_name} stored ({stored_chars}/{original_chars} chars, truncated to {max_bytes}B cap); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect stored prefix without rerunning]"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "[result #{id} from {tool_name} stored ({stored_chars} chars, complete); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect without rerunning]"
+        );
+    }
+}
+
 /// Formats the compact continuation receipt pointing the model at `tool_result`.
 pub fn compact_receipt(
     id: u64,
@@ -271,15 +370,17 @@ pub fn compact_receipt(
     truncated: bool,
     max_bytes: usize,
 ) -> String {
-    if truncated {
-        format!(
-            "[result #{id} from {tool_name} stored ({stored_chars}/{original_chars} chars, truncated to {max_bytes}B cap); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect stored prefix without rerunning]"
-        )
-    } else {
-        format!(
-            "[result #{id} from {tool_name} stored ({stored_chars} chars, complete); call tool_result({{\"id\":{id},\"offset\":0,\"limit\":{DEFAULT_SLICE_LIMIT}}}) to inspect without rerunning]"
-        )
-    }
+    let mut out = String::new();
+    write_compact_receipt_into(
+        id,
+        tool_name,
+        stored_chars,
+        original_chars,
+        truncated,
+        max_bytes,
+        &mut out,
+    );
+    out
 }
 
 /// How an executed tool result should continue in the active model turn.
@@ -324,7 +425,8 @@ where
 /// Shared registry owning monotonic invocation tickets, once-only non-evicting desktop effect
 /// delivery, and bounded oversized-result storage.
 pub struct ToolCompletionHub {
-    outstanding: Vec<u64>,
+    outstanding: [u64; MAX_PENDING_EVENTS],
+    outstanding_len: usize,
     pending_events: VecDeque<ToolCompletionEvent>,
     results: ToolResultStore,
 }
@@ -339,7 +441,8 @@ impl ToolCompletionHub {
     /// Creates an empty tool completion hub.
     pub const fn new() -> Self {
         Self {
-            outstanding: Vec::new(),
+            outstanding: [0; MAX_PENDING_EVENTS],
+            outstanding_len: 0,
             pending_events: VecDeque::new(),
             results: ToolResultStore::new(),
         }
@@ -349,12 +452,30 @@ impl ToolCompletionHub {
     /// silently evicted. Returns [`HubError::EventQueueFull`] if `MAX_PENDING_EVENTS` slots are
     /// already occupied by undelivered events plus active in-flight invocations.
     pub fn try_begin_invocation(&mut self) -> Result<InvocationTicket, HubError> {
-        if self.pending_events.len().saturating_add(self.outstanding.len()) >= MAX_PENDING_EVENTS {
+        if self
+            .pending_events
+            .len()
+            .saturating_add(self.outstanding_len)
+            >= MAX_PENDING_EVENTS
+        {
             return Err(HubError::EventQueueFull);
         }
         let id = NEXT_INVOCATION_ID.fetch_add(1, Ordering::Relaxed);
-        self.outstanding.push(id);
+        self.outstanding[self.outstanding_len] = id;
+        self.outstanding_len += 1;
         Ok(InvocationTicket { id })
+    }
+
+    fn take_outstanding(&mut self, id: u64) -> bool {
+        let Some(pos) = self.outstanding[..self.outstanding_len]
+            .iter()
+            .position(|&x| x == id)
+        else {
+            return false;
+        };
+        self.outstanding_len -= 1;
+        self.outstanding[pos] = self.outstanding[self.outstanding_len];
+        true
     }
 
     /// Consumes `ticket` and commits its UI effects exactly once.
@@ -367,10 +488,9 @@ impl ToolCompletionHub {
         tool_name: &str,
         effects: Vec<ToolUiEffect>,
     ) -> Result<(), HubError> {
-        let Some(pos) = self.outstanding.iter().position(|&id| id == ticket.id) else {
+        if !self.take_outstanding(ticket.id) {
             return Err(HubError::UnknownInvocation);
-        };
-        self.outstanding.swap_remove(pos);
+        }
         if !effects.is_empty() {
             self.pending_events.push_back(ToolCompletionEvent {
                 invocation_id: ticket.id,
@@ -383,12 +503,20 @@ impl ToolCompletionHub {
 
     /// Cancels an uncommitted invocation, releasing its reserved slot and emitting zero events.
     pub fn cancel_invocation(&mut self, ticket: InvocationTicket) -> bool {
-        if let Some(pos) = self.outstanding.iter().position(|&id| id == ticket.id) {
-            self.outstanding.swap_remove(pos);
-            true
-        } else {
-            false
+        self.take_outstanding(ticket.id)
+    }
+
+    /// Delivers all committed UI effect events in order into `on_event` without extra `Vec` allocation.
+    pub fn drain_events_with(&mut self, mut on_event: impl FnMut(ToolCompletionEvent)) {
+        while let Some(ev) = self.pending_events.pop_front() {
+            on_event(ev);
         }
+    }
+
+    /// Drains all committed UI effect events into `out`, reusing `out`'s existing vector allocation.
+    pub fn drain_events_into(&mut self, out: &mut Vec<ToolCompletionEvent>) {
+        out.clear();
+        out.extend(self.pending_events.drain(..));
     }
 
     /// Drains all committed UI effect events for the desktop loop to consume once.
@@ -403,7 +531,7 @@ impl ToolCompletionHub {
 
     /// Number of active uncommitted invocations currently holding reservations.
     pub fn outstanding_count(&self) -> usize {
-        self.outstanding.len()
+        self.outstanding_len
     }
 
     /// Mutable access to the bounded oversized-result store.

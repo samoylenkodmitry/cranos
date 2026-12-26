@@ -12,6 +12,9 @@ use cranos_runtime::fs_hotpath::{
     iso9660_ascii_name_eq_ignore_ascii_case, iso9660_joliet_name_eq_ignore_ascii_case,
     iso9660_parse_rr_su_chunk, iso9660_rr_name_eq_ignore_ascii_case, parse_iso9660_dir_record,
 };
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
+    decode_iso9660_ascii_id, decode_rr_name_bytes, ends_with_ascii_case, format_vol_prefixed,
+};
 
 use crate::block;
 use crate::exfat::{self, ExfatFile};
@@ -180,16 +183,6 @@ impl IsoVolume {
         name_len
     }
 
-    fn parse_rock_ridge_name(&self, initial: &[u8]) -> Option<String> {
-        let mut name_buf = [0u8; 256];
-        let len = self.parse_rock_ridge_name_into(initial, &mut name_buf);
-        if len == 0 {
-            None
-        } else {
-            Some(String::from_utf8_lossy(&name_buf[..len]).into_owned())
-        }
-    }
-
     fn find_entry_in_dir(
         &self,
         dir_offset: u64,
@@ -265,42 +258,54 @@ impl IsoVolume {
 
     fn read_dir(&self, dir_offset: u64, dir_len: u64) -> Result<Vec<IsoEntry>, &'static str> {
         let total = (dir_len as usize).min(MAX_DIR_BYTES);
-        let mut buf = vec![0u8; total];
-        self.backing.read_exact_at(dir_offset, &mut buf)?;
-        let bs = self.block_size as usize;
+        let bs = (self.block_size as usize).min(2048);
+        if bs == 0 {
+            return Ok(Vec::new());
+        }
+        let mut sec = [0u8; 2048];
+        let mut rr_buf = [0u8; 256];
         let mut out = Vec::new();
         let mut pending_size = 0u64;
-        let mut pos = 0usize;
-        while pos < buf.len() {
-            match parse_iso9660_dir_record(&buf, pos, bs) {
-                IsoRecordStep::End => break,
-                IsoRecordStep::Skip(next) => pos = next,
-                IsoRecordStep::Record(rec, next) => {
-                    pos = next;
-                    pending_size = pending_size.saturating_add(rec.ext_len);
-                    if rec.more_extents {
-                        continue;
-                    }
-                    let name = if !self.use_joliet {
-                        self.parse_rock_ridge_name(rec.system_use).unwrap_or_else(|| {
-                            let raw = String::from_utf8_lossy(rec.id);
-                            let base = raw.split(';').next().unwrap_or(&raw);
-                            String::from(base.trim_end_matches('.'))
-                        })
-                    } else {
-                        decode_utf16be(rec.id)
-                    };
-                    let size = pending_size;
-                    pending_size = 0;
-                    if !name.is_empty() {
-                        out.push(IsoEntry {
-                            name,
-                            is_dir: rec.is_dir,
-                            size,
-                        });
+        let mut sec_off = 0usize;
+        while sec_off < total {
+            let chunk_len = (total - sec_off).min(bs);
+            self.backing
+                .read_exact_at(dir_offset + sec_off as u64, &mut sec[..chunk_len])?;
+            let mut pos = 0usize;
+            while pos < chunk_len {
+                match parse_iso9660_dir_record(&sec[..chunk_len], pos, bs) {
+                    IsoRecordStep::End => break,
+                    IsoRecordStep::Skip(next) => pos = next,
+                    IsoRecordStep::Record(rec, next) => {
+                        pos = next;
+                        pending_size = pending_size.saturating_add(rec.ext_len);
+                        if rec.more_extents {
+                            continue;
+                        }
+                        let name = if !self.use_joliet {
+                            let rr_len =
+                                self.parse_rock_ridge_name_into(rec.system_use, &mut rr_buf);
+                            if rr_len > 0 {
+                                decode_rr_name_bytes(&rr_buf[..rr_len])
+                            } else {
+                                decode_iso9660_ascii_id(rec.id)
+                            }
+                        } else {
+                            decode_utf16be(rec.id)
+                        };
+                        let size = pending_size;
+                        pending_size = 0;
+                        if !name.is_empty() {
+                            out.push(IsoEntry {
+                                name,
+                                is_dir: rec.is_dir,
+                                size,
+                            });
+                        }
                     }
                 }
             }
+            sec_off += chunk_len;
         }
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
@@ -494,7 +499,7 @@ pub fn init(boot_info: &BootInfo) -> usize {
     }
     for (full_path, file) in exfat::find_cranos_isos() {
         if let Some(ref vp) = ventoy_path
-            && full_path.to_ascii_lowercase().ends_with(&vp.to_ascii_lowercase())
+            && ends_with_ascii_case(&full_path, vp.as_bytes())
         {
             continue;
         }
@@ -535,21 +540,7 @@ fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
     Ok((idx, if tail.is_empty() { "/" } else { tail }))
 }
 
-pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
-    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
-    let trimmed = raw_path.trim().trim_end_matches('/');
-    if trimmed == "/iso" || trimmed == "iso" {
-        return Ok(vols
-            .iter()
-            .enumerate()
-            .map(|(i, _)| IsoEntry {
-                name: format!("iso{i}"),
-                is_dir: true,
-                size: 0,
-            })
-            .collect());
-    }
-    let (idx, rel) = parse_vol_path(raw_path)?;
+fn list_dir_in_vol(vols: &[IsoVolume], idx: usize, rel: &str) -> Result<Vec<IsoEntry>, &'static str> {
     let vol = vols.get(idx).ok_or("ISO volume not mounted")?;
     match vol.resolve(rel)? {
         None => vol.read_dir(vol.root_offset, vol.root_len),
@@ -559,6 +550,24 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
         }
         Some(_) => Err("ISO path is not a directory"),
     }
+}
+
+pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
+    let vols = unsafe { &*(&raw const ISO_VOLUMES) };
+    let trimmed = raw_path.trim().trim_end_matches('/');
+    if trimmed == "/iso" || trimmed == "iso" {
+        return Ok(vols
+            .iter()
+            .enumerate()
+            .map(|(i, _)| IsoEntry {
+                name: format_vol_prefixed("iso", i),
+                is_dir: true,
+                size: 0,
+            })
+            .collect());
+    }
+    let (idx, rel) = parse_vol_path(raw_path)?;
+    list_dir_in_vol(vols, idx, rel)
 }
 
 pub fn open_file(raw_path: &str) -> Result<IsoFile, &'static str> {
@@ -639,17 +648,11 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     for vol_idx in 0..vols.len() {
         for base in ["/models", "/cranos", "/"] {
-            let dir = format!("/iso{vol_idx}{base}");
-            let Ok(entries) = list_dir(&dir) else {
+            let Ok(entries) = list_dir_in_vol(vols, vol_idx, base) else {
                 continue;
             };
             for e in entries {
-                let nb = e.name.as_bytes();
-                if e.is_dir
-                    || e.size < 1024 * 1024
-                    || nb.len() <= 5
-                    || !nb[nb.len() - 5..].eq_ignore_ascii_case(b".gguf")
-                {
+                if e.is_dir || e.size < 1024 * 1024 || e.name.len() <= 5 || !ends_with_ascii_case(&e.name, b".gguf") {
                     continue;
                 }
                 let rel = if base == "/" {
@@ -657,9 +660,23 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 } else {
                     format!("{base}/{}", e.name)
                 };
-                let full = format!("/iso{vol_idx}{rel}");
-                let (title, arch) = read_file_range(&full, 0, 32 * 1024)
-                    .map(|(hdr, _)| ext4::peek_gguf_metadata_bytes(&hdr))
+                let (title, arch) = vols[vol_idx]
+                    .resolve(&rel)
+                    .ok()
+                    .flatten()
+                    .filter(|raw| !raw.is_dir)
+                    .and_then(|raw| {
+                        let f = IsoFile {
+                            vol_idx,
+                            size: raw.size,
+                            extents: raw.extents,
+                        };
+                        let want = (32 * 1024).min(f.size as usize);
+                        let mut hdr = vec![0u8; want];
+                        let n = f.read_at(0, &mut hdr).ok()?;
+                        hdr.truncate(n);
+                        Some(ext4::peek_gguf_metadata_bytes(&hdr))
+                    })
                     .unwrap_or_default();
                 out.push(DiscoveredModel {
                     source: ModelSource::Iso,
@@ -682,13 +699,11 @@ pub fn discover_zims() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for vol_idx in 0..vols.len() {
         for base in ["/kiwix", "/zim", "/cranos/kiwix", "/cranos/zim", "/"] {
-            let dir = format!("/iso{vol_idx}{base}");
-            let Ok(entries) = list_dir(&dir) else {
+            let Ok(entries) = list_dir_in_vol(vols, vol_idx, base) else {
                 continue;
             };
             for e in entries {
-                let nb = e.name.as_bytes();
-                if e.is_dir || nb.len() <= 4 || !nb[nb.len() - 4..].eq_ignore_ascii_case(b".zim") {
+                if e.is_dir || e.name.len() <= 4 || !ends_with_ascii_case(&e.name, b".zim") {
                     continue;
                 }
                 let full = if base == "/" {

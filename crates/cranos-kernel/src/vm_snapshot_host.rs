@@ -15,6 +15,9 @@ use crate::mem;
 use crate::npt::NptTable;
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::{Expected, save, wipe};
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
+    CowBenchCloneView, CowBenchParallelView, CowBenchSummaryView, write_cow_snapshot_bench_json_into,
+};
 use cranos_runtime::npt_plan::PAGE_2M;
 use crate::svm::{
     EFER_SVME, GuestRegs, MSR_EFER, MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR2, SAVE_CR3,
@@ -454,18 +457,35 @@ pub async fn load_or_get_app_snapshot_checked(
 
 /// Tells the person why a program starts new.
 pub fn tell_unreadable(slot: &str) {
-    if let Some(label) = program_label(slot) {
-        tell(format!("CranOS cannot read the saved memory of {label}. It starts new."));
+    let mut msg = String::with_capacity(96);
+    msg.push_str("CranOS cannot read the saved memory of ");
+    if program_label_into(slot, &mut msg) {
+        msg.push_str(". It starts new.");
+        tell(msg);
     }
 }
 
 /// Tells the person why a program starts new. The message comes before the first window of the program.
 pub fn tell_closed(slot: &str) {
-    let Some(label) = program_label(slot) else { return };
+    let mut msg = String::with_capacity(144);
+    msg.push_str("CranOS cannot open the saved memory of ");
+    let label_start = msg.len();
+    if !program_label_into(slot, &mut msg) {
+        return;
+    }
     let catalog = crate::live_window::catalog();
-    let mut own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == slot);
-    let files = if own.any(Entry::has_persistent_home) { " Its files in the home are there." } else { "" };
-    tell(format!("CranOS cannot open the saved memory of {label}. {label} starts new.{files}"));
+    let has_home = catalog
+        .iter()
+        .filter(|entry| crate::session_end::memory_name(entry) == slot)
+        .any(Entry::has_persistent_home);
+    let label_end = msg.len();
+    msg.push_str(". ");
+    msg.extend_from_within(label_start..label_end);
+    msg.push_str(" starts new.");
+    if has_home {
+        msg.push_str(" Its files in the home are there.");
+    }
+    tell(msg);
 }
 
 /// The copy of `slot` left the disk for a newer one. A copy in the RAM still exists until a restart.
@@ -474,10 +494,13 @@ pub fn tell_removed(slot: &str) {
         crate::svm::linux_base::request();
         return;
     }
-    if get_snapshot_for_slot(slot).is_none()
-        && let Some(label) = program_label(slot)
-    {
-        tell(format!("The disk was not large enough to keep {label}. It starts new next time."));
+    if get_snapshot_for_slot(slot).is_none() {
+        let mut msg = String::with_capacity(96);
+        msg.push_str("The disk was not large enough to keep ");
+        if program_label_into(slot, &mut msg) {
+            msg.push_str(". It starts new next time.");
+            tell(msg);
+        }
     }
 }
 
@@ -501,14 +524,60 @@ pub fn is_prepared(slot: &str) -> bool {
     }
 }
 
+fn collect_matching_snapshots(
+    mut pred: impl FnMut(&Arc<LiveVmSnapshot>) -> bool,
+    stack: &mut [Option<Arc<LiveVmSnapshot>>; 16],
+    heap: &mut Vec<Arc<LiveVmSnapshot>>,
+) -> usize {
+    heap.clear();
+    let list = SNAPSHOTS.lock();
+    let mut count = 0usize;
+    for snap in list.iter() {
+        if !pred(snap) {
+            continue;
+        }
+        if heap.is_empty() && count < stack.len() {
+            stack[count] = Some(Arc::clone(snap));
+            count += 1;
+        } else {
+            if heap.is_empty() {
+                heap.reserve(list.len());
+                for slot in stack.iter_mut() {
+                    if let Some(a) = slot.take() {
+                        heap.push(a);
+                    }
+                }
+            }
+            heap.push(Arc::clone(snap));
+        }
+    }
+    if heap.is_empty() { count } else { heap.len() }
+}
+
 /// A guest can get this memory at once, because the disk has the same copies. The copies of the slots
 /// `own` belong to the guest and stay.
 pub fn spare_bytes(own: &[&str]) -> u64 {
-    let unused = |snap: &&Arc<LiveVmSnapshot>| Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key());
-    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(unused).cloned().collect();
+    let mut stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut heap = Vec::new();
+    let count = collect_matching_snapshots(
+        |snap| Arc::strong_count(snap) == 1 && !own.contains(&snap.store_key()),
+        &mut stack,
+        &mut heap,
+    );
     // The store looks into the list of the copies while it is locked, so the list is free before this question.
-    let saved = copies.iter().filter(|snap| save::is_saved(snap.store_key()));
-    saved.map(|snap| mem::kept_alone_bytes(&snap.chunk_frames)).sum()
+    if heap.is_empty() {
+        stack[..count]
+            .iter()
+            .flatten()
+            .filter(|snap| save::is_saved(snap.store_key()))
+            .map(|snap| mem::kept_alone_bytes(&snap.chunk_frames))
+            .sum()
+    } else {
+        heap.iter()
+            .filter(|snap| save::is_saved(snap.store_key()))
+            .map(|snap| mem::kept_alone_bytes(&snap.chunk_frames))
+            .sum()
+    }
 }
 
 pub fn insert_snapshot(snap: Arc<LiveVmSnapshot>) {
@@ -617,8 +686,11 @@ pub fn drop_copies_without_card() {
 
 /// Tells the person why a program starts new.
 pub fn tell_lost_card(slot: &str) {
-    if let Some(label) = program_label(slot) {
-        tell(format!("CranOS could not keep the picture memory of {label}. It starts new."));
+    let mut msg = String::with_capacity(96);
+    msg.push_str("CranOS could not keep the picture memory of ");
+    if program_label_into(slot, &mut msg) {
+        msg.push_str(". It starts new.");
+        tell(msg);
     }
 }
 
@@ -689,8 +761,13 @@ fn give_up(snap: &Arc<LiveVmSnapshot>) {
     if was_there && !save::is_saved(snap.store_key()) {
         // The disk can have an older copy. The program must not go back to it.
         crate::vm_snapshot_store::delete_slot(snap.store_key());
-        if let Some(label) = program_label(snap.store_key()).filter(|_| !snap.prepared.load(Ordering::Acquire)) {
-            tell(format!("The memory was not enough to keep {label}. It starts new next time."));
+        if !snap.prepared.load(Ordering::Acquire) {
+            let mut msg = String::with_capacity(96);
+            msg.push_str("The memory was not enough to keep ");
+            if program_label_into(snap.store_key(), &mut msg) {
+                msg.push_str(". It starts new next time.");
+                tell(msg);
+            }
         }
     }
 }
@@ -705,39 +782,85 @@ pub struct ClosedProgram {
 }
 
 pub fn closed_in_ram() -> Vec<ClosedProgram> {
-    let waits = |snap: &&Arc<LiveVmSnapshot>| {
+    let mut stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut heap = Vec::new();
+    let count = collect_matching_snapshots(
+        |snap| {
+            let key = snap.store_key();
+            !snap.prepared.load(Ordering::Acquire)
+                && !save::is_saved(key)
+                && save::time_left_ns(key).is_none()
+        },
+        &mut stack,
+        &mut heap,
+    );
+    let mut out = Vec::with_capacity(count);
+    let iter_fn = |snap: &Arc<LiveVmSnapshot>| {
         let key = snap.store_key();
-        !snap.prepared.load(Ordering::Acquire) && !save::is_saved(key) && save::time_left_ns(key).is_none()
+        let label = program_label(key)?;
+        Some(ClosedProgram {
+            label,
+            key: String::from(key),
+            bytes: mem::kept_alone_bytes(&snap.chunk_frames),
+        })
     };
-    let copies: Vec<_> = SNAPSHOTS.lock().iter().filter(waits).cloned().collect();
-    let program = |snap: &Arc<LiveVmSnapshot>| {
-        let (key, bytes) = (snap.store_key(), mem::kept_alone_bytes(&snap.chunk_frames));
-        Some(ClosedProgram { label: program_label(key)?, key: key.into(), bytes })
-    };
-    copies.iter().filter_map(program).collect()
+    if heap.is_empty() {
+        out.extend(stack[..count].iter().flatten().filter_map(iter_fn));
+    } else {
+        out.extend(heap.iter().filter_map(iter_fn));
+    }
+    out
 }
 
 /// Names the closed programs that a restart starts new, because their copy has no place on a disk. A
 /// program with a graphics card wakes before the restart and is not one of them.
 pub fn only_in_ram() -> Vec<String> {
-    let mut programs = closed_in_ram();
-    programs.retain(|program| !crate::gpu_bridge::parking::waits_for(&program.key));
-    programs.into_iter().map(|program| program.label).collect()
+    let mut stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut heap = Vec::new();
+    let count = collect_matching_snapshots(
+        |snap| {
+            let key = snap.store_key();
+            !snap.prepared.load(Ordering::Acquire)
+                && !save::is_saved(key)
+                && save::time_left_ns(key).is_none()
+        },
+        &mut stack,
+        &mut heap,
+    );
+    let mut labels = Vec::with_capacity(count);
+    let push_if_ram_only = |snap: &Arc<LiveVmSnapshot>| {
+        let key = snap.store_key();
+        if crate::gpu_bridge::parking::waits_for(key) {
+            return None;
+        }
+        program_label(key)
+    };
+    if heap.is_empty() {
+        labels.extend(stack[..count].iter().flatten().filter_map(push_if_ram_only));
+    } else {
+        labels.extend(heap.iter().filter_map(push_if_ram_only));
+    }
+    labels
 }
 
-/// The name of the program for a person. A template of a container has none.
-pub fn program_label(key: &str) -> Option<String> {
+fn program_label_into(key: &str, out: &mut String) -> bool {
     let catalog = crate::live_window::catalog();
-    let mut out = String::new();
+    let start = out.len();
     for entry in catalog.iter() {
         if crate::session_end::memory_name(entry) == key {
-            if !out.is_empty() {
+            if out.len() > start {
                 out.push_str(", ");
             }
             out.push_str(&entry.label);
         }
     }
-    (!out.is_empty()).then_some(out)
+    out.len() > start
+}
+
+/// The name of the program for a person. A template of a container has none.
+pub fn program_label(key: &str) -> Option<String> {
+    let mut out = String::new();
+    program_label_into(key, &mut out).then_some(out)
 }
 
 #[allow(dead_code)]
@@ -768,26 +891,34 @@ pub fn clear_snapshots() -> usize {
 }
 
 pub fn status_json() -> String {
-    struct OwnedSnap {
-        name: String,
-        version: u32,
-        has_platform: bool,
-        cookie_gpa: u64,
-        ram_mib: u32,
-        chunks: usize,
-        manifest_bytes: usize,
-        vcpus: usize,
-        clones_spawned: u64,
-        total_cow_faults: u64,
-        created_ms: u64,
-    }
-    let snaps_owned: Vec<OwnedSnap> = {
-        let list = SNAPSHOTS.lock();
-        let mut owned = Vec::with_capacity(list.len());
-        for s in list.iter() {
+    const DUMMY_SNAP_VIEW: SnapshotHostEntryView<'static> = SnapshotHostEntryView {
+        name: "",
+        version: 1,
+        has_platform: false,
+        cookie_gpa: 0,
+        ram_mib: 0,
+        chunks: 0,
+        manifest_bytes: 0,
+        vcpus: 0,
+        clones_spawned: 0,
+        total_cow_faults: 0,
+        created_ms: 0,
+    };
+    const DUMMY_SAVE_VIEW: SnapshotSavingView<'static> = SnapshotSavingView {
+        label: "",
+        done_mib: 0,
+        total_mib: 0,
+    };
+    let mut snap_stack: [Option<Arc<LiveVmSnapshot>>; 16] = [const { None }; 16];
+    let mut snap_heap = Vec::new();
+    let snap_count = collect_matching_snapshots(|_| true, &mut snap_stack, &mut snap_heap);
+    let snap_slice: Vec<Arc<LiveVmSnapshot>>;
+    let snaps_ref: &[Arc<LiveVmSnapshot>] = if snap_heap.is_empty() {
+        let mut view_stack = [DUMMY_SNAP_VIEW; 16];
+        for (i, s) in snap_stack[..snap_count].iter().flatten().enumerate() {
             let has_platform = s.manifest.platform.is_some();
-            owned.push(OwnedSnap {
-                name: s.name.clone(),
+            view_stack[i] = SnapshotHostEntryView {
+                name: &s.name,
                 version: if has_platform { 2 } else { 1 },
                 has_platform,
                 cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
@@ -798,10 +929,61 @@ pub fn status_json() -> String {
                 clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
                 total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
                 created_ms: s.created_ms,
-            });
+            };
         }
-        owned
+        let store = crate::vm_snapshot_store::status_json();
+        let prepare = crate::prepare::status_json();
+        let busy = save::busy();
+        let ram_only = only_in_ram();
+        let (used, sparse, kept) = mem::guest_memory_usage();
+        let free = mem::free_guest_ram_bytes();
+        let loading = crate::vm_snapshot_store::load_percent();
+
+        let mut save_stack = [DUMMY_SAVE_VIEW; 16];
+        let mut save_heap = Vec::new();
+        let saving_views: &[SnapshotSavingView<'_>] = if busy.len() <= save_stack.len() {
+            for (dst, c) in save_stack.iter_mut().zip(busy.iter()) {
+                *dst = SnapshotSavingView {
+                    label: &c.label,
+                    done_mib: c.done_mib,
+                    total_mib: c.total_mib,
+                };
+            }
+            &save_stack[..busy.len()]
+        } else {
+            save_heap.extend(busy.iter().map(|c| SnapshotSavingView {
+                label: &c.label,
+                done_mib: c.done_mib,
+                total_mib: c.total_mib,
+            }));
+            &save_heap[..]
+        };
+
+        let est = 256
+            + snap_count.saturating_mul(224)
+            + saving_views.len().saturating_mul(64)
+            + prepare.len()
+            + store.len();
+        let mut out = String::with_capacity(est);
+        write_snapshot_host_status_json(
+            &mut out,
+            sparse,
+            used,
+            kept,
+            free,
+            &view_stack[..snap_count],
+            saving_views,
+            loading,
+            &ram_only,
+            &prepare,
+            &store,
+        );
+        return out;
+    } else {
+        snap_slice = snap_heap;
+        &snap_slice
     };
+
     let store = crate::vm_snapshot_store::status_json();
     let prepare = crate::prepare::status_json();
     let busy = save::busy();
@@ -810,20 +992,23 @@ pub fn status_json() -> String {
     let free = mem::free_guest_ram_bytes();
     let loading = crate::vm_snapshot_store::load_percent();
 
-    let views: Vec<SnapshotHostEntryView<'_>> = snaps_owned
+    let views: Vec<SnapshotHostEntryView<'_>> = snaps_ref
         .iter()
-        .map(|s| SnapshotHostEntryView {
-            name: &s.name,
-            version: s.version,
-            has_platform: s.has_platform,
-            cookie_gpa: s.cookie_gpa,
-            ram_mib: s.ram_mib,
-            chunks: s.chunks,
-            manifest_bytes: s.manifest_bytes,
-            vcpus: s.vcpus,
-            clones_spawned: s.clones_spawned,
-            total_cow_faults: s.total_cow_faults,
-            created_ms: s.created_ms,
+        .map(|s| {
+            let has_platform = s.manifest.platform.is_some();
+            SnapshotHostEntryView {
+                name: &s.name,
+                version: if has_platform { 2 } else { 1 },
+                has_platform,
+                cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
+                ram_mib: s.manifest.mem_mib,
+                chunks: s.chunk_frames.len(),
+                manifest_bytes: s.manifest_bytes,
+                vcpus: s.manifest.vcpus.len(),
+                clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
+                total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
+                created_ms: s.created_ms,
+            }
         })
         .collect();
     let saving_views: Vec<SnapshotSavingView<'_>> = busy
@@ -1366,63 +1551,57 @@ pub fn run_cow_snapshot_hardware_bench(keep_snapshot: bool) -> Result<String, St
     };
     let all_ok = c1.ok && c2.ok && c3.ok && parallel_cow.ok && snap_frames_exact && cleanup_exact;
 
-    Ok(format!(
-        "{{\"ok\":{},\"snapshot\":\"bench-cow-32m\",\"ram_mib\":64,\"active_mib\":32,\"chunks\":{},\"manifest_bytes\":{},\"capture_us\":{},\"flush_by_asid\":{},\"sparse_before_bytes\":{},\"sparse_with_snap_bytes\":{},\"sparse_after_bytes\":{},\"snap_frames_exact\":{},\"cleanup_exact\":{},\"parallel_cow\":{{\"workers\":{},\"barrier_timeouts\":{},\"diff_ok\":{},\"same_cow_wins\":{},\"same_cow_losses\":{},\"same_cow_exact_frame\":{},\"span_detected\":{},\"span_cleared\":{},\"span_private_kept\":{},\"same_demand_wins\":{},\"same_demand_losses\":{},\"same_demand_exact_frame\":{},\"cleanup_exact\":{},\"ok\":{}}},\"clones\":[{{\"id\":1,\"write_chunk\":2,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":2,\"write_chunk\":3,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}},{{\"id\":3,\"write_chunk\":null,\"fork_us\":{},\"run_us\":{},\"exit_code\":\"{:#x}\",\"guest_eax\":\"{:#010x}\",\"expected_eax\":\"{:#010x}\",\"cow_faults\":{},\"demand_faults\":{},\"mutated_word\":\"{:#010x}\",\"snapshot_intact\":{},\"ok\":{}}}]}}\n",
-        all_ok,
+    let to_clone_view = |id: u8, write_chunk: Option<u32>, c: &CloneRunReport| CowBenchCloneView {
+        id,
+        write_chunk,
+        fork_us: c.fork_us,
+        run_us: c.run_us,
+        exit_code: c.exit_code,
+        guest_eax: c.guest_eax,
+        expected_eax: c.expected_eax,
+        cow_faults: c.cow_faults,
+        demand_faults: c.demand_faults,
+        mutated_word: c.mutated_word,
+        snapshot_intact: c.snapshot_word_intact,
+        ok: c.ok,
+    };
+    let clones = [
+        to_clone_view(1, Some(2), &c1),
+        to_clone_view(2, Some(3), &c2),
+        to_clone_view(3, None, &c3),
+    ];
+    let view = CowBenchSummaryView {
+        ok: all_ok,
         chunks,
         manifest_bytes,
         capture_us,
-        caps.flush_by_asid,
-        sparse_before,
-        sparse_with_snap,
-        sparse_after,
+        flush_by_asid: caps.flush_by_asid,
+        sparse_before_bytes: sparse_before,
+        sparse_with_snap_bytes: sparse_with_snap,
+        sparse_after_bytes: sparse_after,
         snap_frames_exact,
         cleanup_exact,
-        parallel_cow.workers,
-        parallel_cow.barrier_timeouts,
-        parallel_cow.diff_ok,
-        parallel_cow.same_cow_wins,
-        parallel_cow.same_cow_losses,
-        parallel_cow.same_cow_exact_frame,
-        parallel_cow.span_detected,
-        parallel_cow.span_cleared,
-        parallel_cow.span_private_kept,
-        parallel_cow.same_demand_wins,
-        parallel_cow.same_demand_losses,
-        parallel_cow.same_demand_exact_frame,
-        parallel_cow.cleanup_exact,
-        parallel_cow.ok,
-        c1.fork_us,
-        c1.run_us,
-        c1.exit_code,
-        c1.guest_eax,
-        c1.expected_eax,
-        c1.cow_faults,
-        c1.demand_faults,
-        c1.mutated_word,
-        c1.snapshot_word_intact,
-        c1.ok,
-        c2.fork_us,
-        c2.run_us,
-        c2.exit_code,
-        c2.guest_eax,
-        c2.expected_eax,
-        c2.cow_faults,
-        c2.demand_faults,
-        c2.mutated_word,
-        c2.snapshot_word_intact,
-        c2.ok,
-        c3.fork_us,
-        c3.run_us,
-        c3.exit_code,
-        c3.guest_eax,
-        c3.expected_eax,
-        c3.cow_faults,
-        c3.demand_faults,
-        c3.mutated_word,
-        c3.snapshot_word_intact,
-        c3.ok,
-    ))
+        parallel: CowBenchParallelView {
+            workers: parallel_cow.workers,
+            barrier_timeouts: parallel_cow.barrier_timeouts,
+            diff_ok: parallel_cow.diff_ok,
+            same_cow_wins: parallel_cow.same_cow_wins,
+            same_cow_losses: parallel_cow.same_cow_losses,
+            same_cow_exact_frame: parallel_cow.same_cow_exact_frame,
+            span_detected: parallel_cow.span_detected,
+            span_cleared: parallel_cow.span_cleared,
+            span_private_kept: parallel_cow.span_private_kept,
+            same_demand_wins: parallel_cow.same_demand_wins,
+            same_demand_losses: parallel_cow.same_demand_losses,
+            same_demand_exact_frame: parallel_cow.same_demand_exact_frame,
+            cleanup_exact: parallel_cow.cleanup_exact,
+            ok: parallel_cow.ok,
+        },
+        clones: &clones,
+    };
+    let mut out = String::with_capacity(1024);
+    write_cow_snapshot_bench_json_into(&view, &mut out);
+    Ok(out)
 }
 
 struct ParallelCowReport {

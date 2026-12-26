@@ -1,5 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::cell::Cell;
 use std::alloc::System;
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -38,19 +38,23 @@ const GOLDEN_10K_DEVICE_CHECKSUM: u64 = 0x0003_b80b_4bd5_ac5c;
 
 struct CountingAlloc;
 
-static TRACK_ALLOCS: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TRACK_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACK_ALLOCS.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
+        let _ = TRACK_ALLOCS.try_with(|flag| {
+            if flag.get() {
+                let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+            }
+        });
         unsafe { System.alloc(layout) }
     }
 
@@ -59,22 +63,24 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACK_ALLOCS.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
+        let _ = TRACK_ALLOCS.try_with(|flag| {
+            if flag.get() {
+                let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+                let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+            }
+        });
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 fn measure_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    TRACK_ALLOCS.store(true, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
+    TRACK_ALLOCS.with(|flag| flag.set(true));
     let out = f();
-    TRACK_ALLOCS.store(false, Ordering::SeqCst);
-    let count = ALLOC_COUNT.load(Ordering::SeqCst);
-    let bytes = ALLOC_BYTES.load(Ordering::SeqCst);
+    TRACK_ALLOCS.with(|flag| flag.set(false));
+    let count = ALLOC_COUNT.with(Cell::get);
+    let bytes = ALLOC_BYTES.with(Cell::get);
     (out, count, bytes)
 }
 

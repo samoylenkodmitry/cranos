@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Mediated Ring-3 USB Video Class (UVC 1.1 / 1.5) camera driver contract, streaming payload
 //! reassembler, bounded frame lease pool, recorded-transfer replay harness, and watchdog/rollback
 //! supervisor (Issue #2, extends Track F Stage 4b USB mediation).
@@ -650,35 +651,47 @@ impl UvcProbeCommit {
         }
     }
 
+    /// Encodes the Probe/Commit control payload in canonical little-endian UVC wire format into
+    /// `dst` and returns the written byte count (`34` for UVC 1.1, `48` for UVC 1.5).
+    pub fn encode_into(
+        self,
+        version: UvcVersion,
+        dst: &mut [u8; UVC_15_PROBE_COMMIT_LEN],
+    ) -> usize {
+        let len = version.probe_commit_len();
+        dst[..len].fill(0);
+        dst[0..2].copy_from_slice(&self.bm_hint.to_le_bytes());
+        dst[2] = self.format_index;
+        dst[3] = self.frame_index;
+        dst[4..8].copy_from_slice(&self.frame_interval_100ns.to_le_bytes());
+        dst[8..10].copy_from_slice(&self.key_frame_rate.to_le_bytes());
+        dst[10..12].copy_from_slice(&self.p_frame_rate.to_le_bytes());
+        dst[12..14].copy_from_slice(&self.comp_quality.to_le_bytes());
+        dst[14..16].copy_from_slice(&self.comp_window_size.to_le_bytes());
+        dst[16..18].copy_from_slice(&self.delay_ms.to_le_bytes());
+        dst[18..22].copy_from_slice(&self.max_video_frame_size.to_le_bytes());
+        dst[22..26].copy_from_slice(&self.max_payload_transfer_size.to_le_bytes());
+        dst[26..30].copy_from_slice(&self.clock_frequency.to_le_bytes());
+        dst[30] = self.framing_info;
+        dst[31] = self.preferred_version;
+        dst[32] = self.min_version;
+        dst[33] = self.max_version;
+        if version == UvcVersion::V1_5 {
+            dst[34] = self.usage;
+            dst[35] = self.bit_depth_luma;
+            dst[36] = self.settings;
+            dst[37] = self.max_number_of_ref_frames_plus1;
+            dst[38..40].copy_from_slice(&self.rate_control_modes.to_le_bytes());
+            dst[40..48].copy_from_slice(&self.layout_per_stream.to_le_bytes());
+        }
+        len
+    }
+
     /// Encodes the Probe/Commit control payload in canonical little-endian UVC wire format.
     pub fn encode(self, version: UvcVersion) -> Vec<u8> {
-        let len = version.probe_commit_len();
-        let mut out = vec![0u8; len];
-        out[0..2].copy_from_slice(&self.bm_hint.to_le_bytes());
-        out[2] = self.format_index;
-        out[3] = self.frame_index;
-        out[4..8].copy_from_slice(&self.frame_interval_100ns.to_le_bytes());
-        out[8..10].copy_from_slice(&self.key_frame_rate.to_le_bytes());
-        out[10..12].copy_from_slice(&self.p_frame_rate.to_le_bytes());
-        out[12..14].copy_from_slice(&self.comp_quality.to_le_bytes());
-        out[14..16].copy_from_slice(&self.comp_window_size.to_le_bytes());
-        out[16..18].copy_from_slice(&self.delay_ms.to_le_bytes());
-        out[18..22].copy_from_slice(&self.max_video_frame_size.to_le_bytes());
-        out[22..26].copy_from_slice(&self.max_payload_transfer_size.to_le_bytes());
-        out[26..30].copy_from_slice(&self.clock_frequency.to_le_bytes());
-        out[30] = self.framing_info;
-        out[31] = self.preferred_version;
-        out[32] = self.min_version;
-        out[33] = self.max_version;
-        if version == UvcVersion::V1_5 {
-            out[34] = self.usage;
-            out[35] = self.bit_depth_luma;
-            out[36] = self.settings;
-            out[37] = self.max_number_of_ref_frames_plus1;
-            out[38..40].copy_from_slice(&self.rate_control_modes.to_le_bytes());
-            out[40..48].copy_from_slice(&self.layout_per_stream.to_le_bytes());
-        }
-        out
+        let mut buf = [0u8; UVC_15_PROBE_COMMIT_LEN];
+        let len = self.encode_into(version, &mut buf);
+        buf[..len].to_vec()
     }
 
     /// Decodes and validates a Probe/Commit control payload for `version`.
@@ -913,28 +926,41 @@ impl UvcFrameReassembler {
     pub fn reset(&mut self) {
         self.current_fid = None;
         self.awaiting_new_frame = true;
-        self.buf.clear();
-        self.pts = None;
-        self.scr_stc = None;
-        self.scr_sof = None;
+        self.clear_frame_state();
     }
 
     pub fn buffered_bytes(&self) -> usize {
         self.buf.len()
     }
 
-    fn abort_partial(&mut self) {
-        if !self.buf.is_empty() {
-            self.buf.clear();
-            self.dropped_frames = self.dropped_frames.saturating_add(1);
-        }
+    fn clear_frame_state(&mut self) {
+        self.buf.clear();
         self.pts = None;
         self.scr_stc = None;
         self.scr_sof = None;
     }
 
-    /// Consumes one UVC payload packet and emits a complete validated [`AssembledFrame`] on EOF.
-    pub fn push_packet(&mut self, packet: &[u8]) -> Result<Option<AssembledFrame>, UvcError> {
+    fn abort_partial(&mut self) {
+        if !self.buf.is_empty() {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
+        }
+        self.clear_frame_state();
+    }
+
+    /// Returns a cleared buffer into the reassembler so the next frame avoids heap reallocation.
+    pub fn recycle_buffer(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        if buf.capacity() > self.buf.capacity() {
+            self.buf = buf;
+        }
+    }
+
+    /// Reclaims a previously assembled frame's backing buffer for reuse by subsequent frames.
+    pub fn recycle_frame(&mut self, frame: AssembledFrame) {
+        self.recycle_buffer(frame.data);
+    }
+
+    fn push_packet_inner(&mut self, packet: &[u8]) -> Result<bool, UvcError> {
         let (hdr, payload) = match parse_uvc_payload_packet(packet) {
             Ok(v) => v,
             Err(err) => {
@@ -961,6 +987,14 @@ impl UvcFrameReassembler {
             self.current_fid = Some(hdr.fid);
             self.awaiting_new_frame = false;
             self.buf.clear();
+            let target_cap = self
+                .format
+                .fixed_frame_bytes(self.width, self.height)
+                .unwrap_or_else(|| self.max_frame_bytes.min(64 * 1024))
+                .min(self.max_frame_bytes);
+            if self.buf.capacity() < target_cap {
+                self.buf.reserve_exact(target_cap);
+            }
             self.pts = hdr.pts;
             self.scr_stc = hdr.scr_stc;
             self.scr_sof = hdr.scr_sof;
@@ -1003,22 +1037,22 @@ impl UvcFrameReassembler {
         self.buf.extend_from_slice(payload);
 
         if !hdr.eof {
-            return Ok(None);
+            return Ok(false);
         }
 
         self.awaiting_new_frame = true;
         if self.buf.is_empty() {
-            return Ok(None);
+            return Ok(false);
         }
 
-        let data = core::mem::take(&mut self.buf);
         match self.format {
             UvcPixelFormat::Yuy2 => {
                 let expected = self
                     .format
                     .fixed_frame_bytes(self.width, self.height)
                     .unwrap_or(0);
-                if data.len() != expected {
+                if self.buf.len() != expected {
+                    self.clear_frame_state();
                     self.dropped_frames = self.dropped_frames.saturating_add(1);
                     return Err(UvcError::InvalidFramePayload(
                         "YUY2 frame length mismatches negotiated width*height*2",
@@ -1026,12 +1060,14 @@ impl UvcFrameReassembler {
                 }
             }
             UvcPixelFormat::Mjpeg => {
-                if data.len() < 4
-                    || data[0] != 0xFF
-                    || data[1] != 0xD8
-                    || data[data.len() - 2] != 0xFF
-                    || data[data.len() - 1] != 0xD9
+                let len = self.buf.len();
+                if len < 4
+                    || self.buf[0] != 0xFF
+                    || self.buf[1] != 0xD8
+                    || self.buf[len - 2] != 0xFF
+                    || self.buf[len - 1] != 0xD9
                 {
+                    self.clear_frame_state();
                     self.dropped_frames = self.dropped_frames.saturating_add(1);
                     return Err(UvcError::InvalidFramePayload(
                         "MJPEG frame missing valid SOI/EOI markers",
@@ -1041,7 +1077,11 @@ impl UvcFrameReassembler {
         }
 
         self.frames_completed = self.frames_completed.saturating_add(1);
-        Ok(Some(AssembledFrame {
+        Ok(true)
+    }
+
+    fn take_completed_frame(&mut self) -> AssembledFrame {
+        AssembledFrame {
             seq: self.frames_completed,
             format: self.format,
             width: self.width,
@@ -1049,8 +1089,48 @@ impl UvcFrameReassembler {
             pts: self.pts.take(),
             scr_stc: self.scr_stc.take(),
             scr_sof: self.scr_sof.take(),
-            data,
-        }))
+            data: core::mem::take(&mut self.buf),
+        }
+    }
+
+    /// Consumes one UVC payload packet and emits a complete validated [`AssembledFrame`] on EOF.
+    pub fn push_packet(&mut self, packet: &[u8]) -> Result<Option<AssembledFrame>, UvcError> {
+        if !self.push_packet_inner(packet)? {
+            return Ok(None);
+        }
+        Ok(Some(self.take_completed_frame()))
+    }
+
+    /// Consumes one UVC payload packet and publishes any completed frame directly into `pool`,
+    /// recycling the pool slot's previous buffer back into this reassembler for zero-alloc streaming.
+    pub fn push_packet_into_pool(
+        &mut self,
+        packet: &[u8],
+        pool: &mut FrameLeasePool,
+        owner_driver_id: u64,
+        owner_client_id: u64,
+    ) -> Result<Option<FrameLease>, UvcError> {
+        if !self.push_packet_inner(packet)? {
+            return Ok(None);
+        }
+        if self.buf.len() > pool.max_frame_bytes {
+            let received = self.buf.len();
+            self.clear_frame_state();
+            return Err(UvcError::FrameSizeExceeded {
+                received,
+                limit: pool.max_frame_bytes,
+            });
+        }
+        if !pool.has_free_slot() {
+            pool.exhaustion_drops = pool.exhaustion_drops.saturating_add(1);
+            self.clear_frame_state();
+            return Err(UvcError::LeasePoolExhausted);
+        }
+        let frame = self.take_completed_frame();
+        let (lease, old_buf) =
+            pool.acquire_and_publish_reusing(owner_driver_id, owner_client_id, frame)?;
+        self.recycle_buffer(old_buf);
+        Ok(Some(lease))
     }
 }
 
@@ -1194,13 +1274,18 @@ impl FrameLeasePool {
         self.exhaustion_drops
     }
 
-    /// Publishes an assembled frame into a free slot and issues a generation-tagged [`FrameLease`].
-    pub fn acquire_and_publish(
+    fn has_free_slot(&self) -> bool {
+        self.slots.iter().any(|s| !s.active)
+    }
+
+    /// Publishes an assembled frame into a free slot, issuing a generation-tagged [`FrameLease`]
+    /// and returning the slot's previously held buffer for zero-allocation caller recycling.
+    pub fn acquire_and_publish_reusing(
         &mut self,
         owner_driver_id: u64,
         owner_client_id: u64,
         frame: AssembledFrame,
-    ) -> Result<FrameLease, UvcError> {
+    ) -> Result<(FrameLease, Vec<u8>), UvcError> {
         if frame.data.len() > self.max_frame_bytes {
             return Err(UvcError::FrameSizeExceeded {
                 received: frame.data.len(),
@@ -1228,12 +1313,27 @@ impl FrameLeasePool {
         slot.generation = generation;
         slot.active = true;
         slot.meta = Some(meta);
-        slot.bytes = frame.data;
+        let mut previous = core::mem::replace(&mut slot.bytes, frame.data);
+        previous.clear();
         self.total_published = self.total_published.saturating_add(1);
-        Ok(FrameLease {
-            id: FrameLeaseId::new(idx as u16, generation),
-            meta,
-        })
+        Ok((
+            FrameLease {
+                id: FrameLeaseId::new(idx as u16, generation),
+                meta,
+            },
+            previous,
+        ))
+    }
+
+    /// Publishes an assembled frame into a free slot and issues a generation-tagged [`FrameLease`].
+    pub fn acquire_and_publish(
+        &mut self,
+        owner_driver_id: u64,
+        owner_client_id: u64,
+        frame: AssembledFrame,
+    ) -> Result<FrameLease, UvcError> {
+        self.acquire_and_publish_reusing(owner_driver_id, owner_client_id, frame)
+            .map(|(lease, _)| lease)
     }
 
     /// Reads the frame metadata and payload bytes for a currently live lease handle.
@@ -1610,12 +1710,14 @@ impl MediatedUsbHost for UvcReplayDevice {
             }
         }
         if bm_req == 0xA1 && matches!(b_req, UVC_REQ_GET_CUR | UVC_REQ_GET_DEF) {
-            let payload = match cs {
-                UVC_CS_VS_PROBE_CONTROL => self.negotiated_probe.ok_or(EIO)?.encode(version),
-                UVC_CS_VS_COMMIT_CONTROL => self.committed.ok_or(EIO)?.encode(version),
+            let entry = match cs {
+                UVC_CS_VS_PROBE_CONTROL => self.negotiated_probe.ok_or(EIO)?,
+                UVC_CS_VS_COMMIT_CONTROL => self.committed.ok_or(EIO)?,
                 _ => return Err(EIO),
             };
-            let n = payload.len().min(validated.w_length);
+            let mut payload = [0u8; UVC_15_PROBE_COMMIT_LEN];
+            let payload_len = entry.encode_into(version, &mut payload);
+            let n = payload_len.min(validated.w_length);
             data_in[..n].copy_from_slice(&payload[..n]);
             self.grants.record_granted();
             return Ok(n);
@@ -1730,6 +1832,7 @@ pub struct UvcCameraDriver {
     handle: GrantHandle,
     active: Option<UvcActiveStream>,
     reassembler: Option<UvcFrameReassembler>,
+    pkt_buf: Vec<u8>,
 }
 
 impl UvcCameraDriver {
@@ -1739,6 +1842,7 @@ impl UvcCameraDriver {
             handle,
             active: None,
             reassembler: None,
+            pkt_buf: Vec::new(),
         }
     }
 
@@ -1819,14 +1923,15 @@ impl UvcCameraDriver {
             u32::from(ep.max_packet_size).min(USB_MAX_BULK_LEN as u32),
             uvc.clock_hz,
         );
-        let probe_bytes = proposal.encode(uvc.version);
+        let mut ctrl_scratch = [0u8; UVC_15_PROBE_COMMIT_LEN];
+        let probe_len = proposal.encode_into(uvc.version, &mut ctrl_scratch);
         let set_probe = UvcProbeCommit::setup_packet(
             UvcVsControl::Probe,
             UVC_REQ_SET_CUR,
             uvc.vs_interface,
             uvc.version,
         );
-        host.usb_control(self.handle, set_probe, &probe_bytes, &mut [])
+        host.usb_control(self.handle, set_probe, &ctrl_scratch[..probe_len], &mut [])
             .map_err(map_usb_errno)?;
 
         let get_probe = UvcProbeCommit::setup_packet(
@@ -1835,24 +1940,37 @@ impl UvcCameraDriver {
             uvc.vs_interface,
             uvc.version,
         );
-        let mut negotiated_raw = vec![0u8; uvc.version.probe_commit_len()];
+        let expected_probe_len = uvc.version.probe_commit_len();
         let got_probe = host
-            .usb_control(self.handle, get_probe, &[], &mut negotiated_raw)
+            .usb_control(
+                self.handle,
+                get_probe,
+                &[],
+                &mut ctrl_scratch[..expected_probe_len],
+            )
             .map_err(map_usb_errno)?;
-        let negotiated = UvcProbeCommit::decode(&negotiated_raw[..got_probe], uvc.version)?;
+        let negotiated = UvcProbeCommit::decode(&ctrl_scratch[..got_probe], uvc.version)?;
 
-        let commit_bytes = negotiated.encode(uvc.version);
+        let commit_len = negotiated.encode_into(uvc.version, &mut ctrl_scratch);
         let set_commit = UvcProbeCommit::setup_packet(
             UvcVsControl::Commit,
             UVC_REQ_SET_CUR,
             uvc.vs_interface,
             uvc.version,
         );
-        host.usb_control(self.handle, set_commit, &commit_bytes, &mut [])
-            .map_err(map_usb_errno)?;
+        host.usb_control(
+            self.handle,
+            set_commit,
+            &ctrl_scratch[..commit_len],
+            &mut [],
+        )
+        .map_err(map_usb_errno)?;
 
         let max_frame_bytes = (negotiated.max_video_frame_size as usize).min(UVC_MAX_FRAME_BYTES);
         let reassembler = UvcFrameReassembler::new(desired_format, width, height, max_frame_bytes)?;
+        if self.pkt_buf.len() < USB_MAX_BULK_LEN {
+            self.pkt_buf.resize(USB_MAX_BULK_LEN, 0);
+        }
         let stream = UvcActiveStream {
             version: uvc.version,
             vs_interface: uvc.vs_interface,
@@ -1899,13 +2017,19 @@ impl UvcCameraDriver {
             .reassembler
             .as_mut()
             .ok_or(UvcError::InvalidControlPayload("stream not negotiated"))?;
-        let mut pkt_buf = vec![0u8; USB_MAX_BULK_LEN];
+        if self.pkt_buf.len() < USB_MAX_BULK_LEN {
+            self.pkt_buf.resize(USB_MAX_BULK_LEN, 0);
+        }
         for _ in 0..max_packets {
             let n = host
-                .usb_bulk_in(self.handle, stream.stream_ep_addr, &mut pkt_buf)
+                .usb_bulk_in(self.handle, stream.stream_ep_addr, &mut self.pkt_buf)
                 .map_err(map_usb_errno)?;
-            if let Some(frame) = reassembler.push_packet(&pkt_buf[..n])? {
-                let lease = pool.acquire_and_publish(self.driver_id, client_id, frame)?;
+            if let Some(lease) = reassembler.push_packet_into_pool(
+                &self.pkt_buf[..n],
+                pool,
+                self.driver_id,
+                client_id,
+            )? {
                 return Ok(Some(lease));
             }
         }

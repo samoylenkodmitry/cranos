@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Format, channel, and sample-rate normalization into CranOS's canonical 48 kHz stereo S16LE bus.
 //!
 //! Ensures producers delivering mono, surround (4/6/8 ch), S32LE, F32LE, U8, or non-48 kHz rates
@@ -5,6 +6,9 @@
 
 use super::{FRAME_BYTES, RATE};
 use alloc::vec::Vec;
+
+const STAGE_FRAMES: usize = 64;
+const STAGE_BYTES: usize = STAGE_FRAMES * FRAME_BYTES;
 
 /// Supported incoming PCM sample encodings normalized into 16-bit signed little-endian stereo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +82,22 @@ pub struct PcmNormalizer {
     has_prev: bool,
 }
 
+macro_rules! dispatch_decoder {
+    ($self:ident, $spec:expr, $method:ident ($($arg:expr),*)) => {{
+        let spec = $spec;
+        match (spec.format, spec.channels) {
+            (SampleFormat::S16Le, 1) => $self.$method($($arg,)* decode_s16_mono),
+            (SampleFormat::S16Le, 2) => $self.$method($($arg,)* decode_s16_stereo),
+            (SampleFormat::S32Le, 2) => $self.$method($($arg,)* decode_s32_stereo),
+            (SampleFormat::F32Le, 2) => $self.$method($($arg,)* decode_f32_stereo),
+            (SampleFormat::U8, 2) => $self.$method($($arg,)* decode_u8_stereo),
+            (SampleFormat::S32Le, 1) => $self.$method($($arg,)* decode_s32_mono),
+            (SampleFormat::F32Le, 1) => $self.$method($($arg,)* decode_f32_mono),
+            _ => $self.$method($($arg,)* |b, o| decode_stereo_frame(b, o, spec)),
+        }
+    }};
+}
+
 impl PcmNormalizer {
     /// Creates a normalizer for `spec`, returning `None` if rate or channel count is invalid.
     pub const fn new(spec: PcmSpec) -> Option<Self> {
@@ -113,9 +133,6 @@ impl PcmNormalizer {
         }
 
         let in_frames = input.len() / fb;
-        let est_out =
-            ((in_frames as u64) * (RATE as u64)).div_ceil(self.spec.sample_rate_hz as u64) + 2;
-        out.reserve(est_out as usize * FRAME_BYTES);
         let start_len = out.len();
 
         if !self.has_prev {
@@ -124,25 +141,168 @@ impl PcmNormalizer {
             self.phase_q32 = 0;
         }
 
-        while self.phase_q32 < ((in_frames as u64) << 32) {
-            let idx = (self.phase_q32 >> 32) as usize;
-            let frac_q16 = ((self.phase_q32 & 0xFFFF_FFFF) >> 16) as i32;
-            let a = if idx == 0 {
-                self.prev
-            } else {
-                decode_stereo_frame(input, (idx - 1) * fb, self.spec)
-            };
-            let b = decode_stereo_frame(input, idx * fb, self.spec);
-            let left = interpolate_i16(a[0], b[0], frac_q16);
-            let right = interpolate_i16(a[1], b[1], frac_q16);
-            out.extend_from_slice(&left.to_le_bytes());
-            out.extend_from_slice(&right.to_le_bytes());
-            self.phase_q32 += self.step_q32;
+        if (self.step_q32 & 0xFFFF_FFFF) == 0 && (self.phase_q32 & 0xFFFF_FFFF) == 0 {
+            let stride = (self.step_q32 >> 32) as usize;
+            let start_idx = (self.phase_q32 >> 32) as usize;
+            if stride == 1 && start_idx == 0 {
+                out.reserve(in_frames * FRAME_BYTES);
+                dispatch_decoder!(self, self.spec, emit_same_rate(input, fb, in_frames, out));
+                return Some(out.len() - start_len);
+            }
+            if stride >= 1 {
+                if start_idx < in_frames {
+                    let count = 1 + (in_frames - 1 - start_idx) / stride;
+                    out.reserve(count * FRAME_BYTES);
+                    dispatch_decoder!(
+                        self,
+                        self.spec,
+                        emit_integer_stride(input, fb, in_frames, stride, out)
+                    );
+                } else {
+                    self.phase_q32 -= (in_frames as u64) << 32;
+                    self.prev = decode_stereo_frame(input, (in_frames - 1) * fb, self.spec);
+                }
+                return Some(out.len() - start_len);
+            }
+        }
+
+        let limit = (in_frames as u64) << 32;
+        if self.phase_q32 < limit {
+            let exact_frames = 1 + ((limit - 1 - self.phase_q32) / self.step_q32) as usize;
+            out.reserve(exact_frames * FRAME_BYTES);
+            dispatch_decoder!(self, self.spec, resample_with(input, fb, limit, out));
         }
 
         self.prev = decode_stereo_frame(input, (in_frames - 1) * fb, self.spec);
-        self.phase_q32 -= (in_frames as u64) << 32;
+        self.phase_q32 -= limit;
         Some(out.len() - start_len)
+    }
+
+    #[inline]
+    fn emit_same_rate<F>(
+        &mut self,
+        input: &[u8],
+        fb: usize,
+        in_frames: usize,
+        out: &mut Vec<u8>,
+        decode: F,
+    ) where
+        F: Fn(&[u8], usize) -> [i16; 2],
+    {
+        let mut stage = [[0u8; FRAME_BYTES]; STAGE_FRAMES];
+        stage[0] = encode_stereo_le(self.prev);
+
+        let rem_frames = in_frames - 1;
+        let first_fill = rem_frames.min(STAGE_FRAMES - 1);
+        encode_same_rate_slice(
+            &mut stage[1..1 + first_fill],
+            &input[..first_fill * fb],
+            fb,
+            &decode,
+        );
+        out.extend_from_slice(stage[..1 + first_fill].as_flattened());
+
+        let rest = &input[first_fill * fb..rem_frames * fb];
+        let mut blocks = rest.chunks_exact(STAGE_FRAMES * fb);
+        for block in &mut blocks {
+            encode_same_rate_slice(&mut stage, block, fb, &decode);
+            out.extend_from_slice(stage.as_flattened());
+        }
+        let tail_bytes = blocks.remainder();
+        if !tail_bytes.is_empty() {
+            let tail_frames = tail_bytes.len() / fb;
+            encode_same_rate_slice(&mut stage[..tail_frames], tail_bytes, fb, &decode);
+            out.extend_from_slice(stage[..tail_frames].as_flattened());
+        }
+        self.prev = decode(input, rem_frames * fb);
+    }
+
+    #[inline]
+    fn emit_integer_stride<F>(
+        &mut self,
+        input: &[u8],
+        fb: usize,
+        in_frames: usize,
+        stride: usize,
+        out: &mut Vec<u8>,
+        decode: F,
+    ) where
+        F: Fn(&[u8], usize) -> [i16; 2],
+    {
+        let mut stage = [[0u8; FRAME_BYTES]; STAGE_FRAMES];
+        let mut stage_pos = 0usize;
+        let mut idx = (self.phase_q32 >> 32) as usize;
+        if idx == 0 {
+            stage[0] = encode_stereo_le(self.prev);
+            stage_pos = 1;
+            idx = stride;
+        }
+        let step_bytes = stride * fb;
+        let mut off = idx.saturating_sub(1) * fb;
+        let end_off = (in_frames - 1) * fb;
+        while off < end_off {
+            stage[stage_pos] = encode_stereo_le(decode(input, off));
+            stage_pos += 1;
+            if stage_pos == STAGE_FRAMES {
+                out.extend_from_slice(stage.as_flattened());
+                stage_pos = 0;
+            }
+            off += step_bytes;
+            idx += stride;
+        }
+        if stage_pos != 0 {
+            out.extend_from_slice(stage[..stage_pos].as_flattened());
+        }
+        self.phase_q32 = ((idx - in_frames) as u64) << 32;
+        self.prev = decode(input, (in_frames - 1) * fb);
+    }
+
+    #[inline]
+    fn resample_with<F>(
+        &mut self,
+        input: &[u8],
+        fb: usize,
+        limit: u64,
+        out: &mut Vec<u8>,
+        decode: F,
+    ) where
+        F: Fn(&[u8], usize) -> [i16; 2],
+    {
+        let mut stage = [0u8; STAGE_BYTES];
+        let mut stage_pos = 0usize;
+        let mut phase = self.phase_q32;
+        let step = self.step_q32;
+        let prev = self.prev;
+        let mut cached_idx = usize::MAX;
+        let mut a = [0i16; 2];
+        let mut b = [0i16; 2];
+        while phase < limit {
+            let idx = (phase >> 32) as usize;
+            let frac_q16 = ((phase & 0xFFFF_FFFF) >> 16) as i32;
+            if idx != cached_idx {
+                if cached_idx != usize::MAX && idx == cached_idx + 1 {
+                    a = b;
+                } else {
+                    a = if idx == 0 {
+                        prev
+                    } else {
+                        decode(input, (idx - 1) * fb)
+                    };
+                }
+                b = decode(input, idx * fb);
+                cached_idx = idx;
+            }
+            let frame = [
+                interpolate_i16(a[0], b[0], frac_q16),
+                interpolate_i16(a[1], b[1], frac_q16),
+            ];
+            write_stage_frame(&mut stage, &mut stage_pos, frame, out);
+            phase += step;
+        }
+        if stage_pos != 0 {
+            out.extend_from_slice(&stage[..stage_pos]);
+        }
+        self.phase_q32 = phase;
     }
 
     /// Resets resampling filter history (for example after stream close/restart).
@@ -153,12 +313,126 @@ impl PcmNormalizer {
     }
 }
 
-fn interpolate_i16(a: i16, b: i16, frac_q16: i32) -> i16 {
-    let diff = i32::from(b) - i32::from(a);
-    let val = i32::from(a) + ((diff * frac_q16) >> 16);
-    val.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+#[inline]
+fn encode_stereo_le(frame: [i16; 2]) -> [u8; FRAME_BYTES] {
+    let l = frame[0].to_le_bytes();
+    let r = frame[1].to_le_bytes();
+    [l[0], l[1], r[0], r[1]]
 }
 
+#[inline]
+fn encode_same_rate_slice<F>(dst: &mut [[u8; FRAME_BYTES]], src: &[u8], fb: usize, decode: &F)
+where
+    F: Fn(&[u8], usize) -> [i16; 2],
+{
+    for (out_frame, in_frame) in dst.iter_mut().zip(src.chunks_exact(fb)) {
+        *out_frame = encode_stereo_le(decode(in_frame, 0));
+    }
+}
+
+#[inline]
+fn write_stage_frame(
+    stage: &mut [u8; STAGE_BYTES],
+    pos: &mut usize,
+    frame: [i16; 2],
+    out: &mut Vec<u8>,
+) {
+    let encoded = encode_stereo_le(frame);
+    stage[*pos..*pos + FRAME_BYTES].copy_from_slice(&encoded);
+    *pos += FRAME_BYTES;
+    if *pos == STAGE_BYTES {
+        out.extend_from_slice(stage);
+        *pos = 0;
+    }
+}
+
+#[inline]
+fn interpolate_i16(a: i16, b: i16, frac_q16: i32) -> i16 {
+    let diff = i64::from(b) - i64::from(a);
+    let val = i64::from(a) + ((diff * i64::from(frac_q16)) >> 16);
+    val.clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16
+}
+
+#[inline]
+fn decode_s16_mono(bytes: &[u8], offset: usize) -> [i16; 2] {
+    let s = i16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+    [s, s]
+}
+
+#[inline]
+fn decode_s16_stereo(bytes: &[u8], offset: usize) -> [i16; 2] {
+    [
+        i16::from_le_bytes([bytes[offset], bytes[offset + 1]]),
+        i16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]),
+    ]
+}
+
+#[inline]
+fn decode_u8_stereo(bytes: &[u8], offset: usize) -> [i16; 2] {
+    [
+        ((i32::from(bytes[offset]) - 128) << 8) as i16,
+        ((i32::from(bytes[offset + 1]) - 128) << 8) as i16,
+    ]
+}
+
+#[inline]
+fn decode_s32_mono(bytes: &[u8], offset: usize) -> [i16; 2] {
+    let s = (i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]) >> 16) as i16;
+    [s, s]
+}
+
+#[inline]
+fn decode_s32_stereo(bytes: &[u8], offset: usize) -> [i16; 2] {
+    let l = i32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]) >> 16;
+    let r = i32::from_le_bytes([
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ]) >> 16;
+    [l as i16, r as i16]
+}
+
+#[inline]
+fn decode_f32_sample(bytes: &[u8], offset: usize) -> i16 {
+    let f = f32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ]);
+    if !f.is_finite() {
+        0
+    } else {
+        (f.clamp(-1.0, 1.0) * 32767.0) as i32 as i16
+    }
+}
+
+#[inline]
+fn decode_f32_mono(bytes: &[u8], offset: usize) -> [i16; 2] {
+    let s = decode_f32_sample(bytes, offset);
+    [s, s]
+}
+
+#[inline]
+fn decode_f32_stereo(bytes: &[u8], offset: usize) -> [i16; 2] {
+    [
+        decode_f32_sample(bytes, offset),
+        decode_f32_sample(bytes, offset + 4),
+    ]
+}
+
+#[inline]
 fn read_sample_i32(bytes: &[u8], offset: usize, format: SampleFormat) -> i32 {
     match format {
         SampleFormat::U8 => (i32::from(bytes[offset]) - 128) << 8,
@@ -171,19 +445,7 @@ fn read_sample_i32(bytes: &[u8], offset: usize, format: SampleFormat) -> i32 {
                 bytes[offset + 3],
             ]) >> 16
         }
-        SampleFormat::F32Le => {
-            let f = f32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]);
-            if !f.is_finite() {
-                0
-            } else {
-                (f.clamp(-1.0, 1.0) * 32767.0) as i32
-            }
-        }
+        SampleFormat::F32Le => i32::from(decode_f32_sample(bytes, offset)),
     }
 }
 
@@ -220,7 +482,7 @@ fn decode_stereo_frame(bytes: &[u8], base: usize, spec: PcmSpec) -> [i16; 2] {
         }
     };
     [
-        l.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        r.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        l.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+        r.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
     ]
 }

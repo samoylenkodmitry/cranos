@@ -96,7 +96,11 @@ def start_and_starve(cranos: Cranos, free: int) -> dict:
     """The guest needs the last of the free memory. Then CranOS gives 32 MiB of it to a copy."""
     cranos.start(free - REST_MIB)
     cranos.until("the guest", lambda: cranos.status()["running"])
-    assert cranos.call("/vm/snapshot/bench", {"keep": True}).get("ok"), "CranOS made no copy"
+    # The answer also compares the used memory before and after. The guest takes memory at the same time, so only the
+    # copy counts here.
+    cranos.call("/vm/snapshot/bench", {"keep": True})
+    copies = cranos.call("/vm/snapshots")["snapshots"]
+    assert any(copy["name"] == HOLD for copy in copies), "CranOS made no copy"
     cranos.until("the end of the memory", lambda: cranos.status()["waits_for_memory"] or not cranos.status()["running"])
     state = cranos.status()
     assert state["running"], (state["shutdown_reason"], state["last_error"])

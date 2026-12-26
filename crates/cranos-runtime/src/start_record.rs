@@ -21,6 +21,26 @@ pub enum Step {
 
 const STEPS: usize = Step::Picture as usize + 1;
 
+/// A part of the work for the guest. The rest of the work of the processors is the answer of CranOS to an exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// A processor ran the code of the guest until it left.
+    Inside,
+    /// The guest or a device wrote to 2 MiB of the stored Linux for the first time, and CranOS copied them.
+    Copy,
+    /// The guest or a device used 2 MiB of empty memory for the first time.
+    Empty,
+    /// The guest had no work, and its processor waited without giving its core away.
+    Wait,
+}
+
+const PARTS: [(Part, &str); 4] = [
+    (Part::Inside, "runs of the guest"),
+    (Part::Copy, "copies of 2 MiB"),
+    (Part::Empty, "empty 2 MiB"),
+    (Part::Wait, "short waits"),
+];
+
 /// All processors of the guest and the desktop core write into it at the same time.
 #[derive(Default)]
 pub struct StartRecord {
@@ -30,6 +50,8 @@ pub struct StartRecord {
     read_bytes: AtomicU64,
     read_ns: AtomicU64,
     ran_ns: AtomicU64,
+    /// The number and the time of each [`Part`].
+    parts: [(AtomicU64, AtomicU64); PARTS.len()],
 }
 
 impl StartRecord {
@@ -67,6 +89,17 @@ impl StartRecord {
         self.ran_ns.fetch_add(ns, Relaxed);
     }
 
+    /// `ns` is the time since the begin of this part. After the first picture this costs one load.
+    #[inline]
+    pub fn part(&self, part: Part, ns: impl FnOnce() -> u64) {
+        if self.at(Step::Picture).is_some() {
+            return;
+        }
+        let (count, time) = &self.parts[part as usize];
+        count.fetch_add(1, Relaxed);
+        time.fetch_add(ns(), Relaxed);
+    }
+
     /// Describes a start that reached its first picture. A step that did not happen has no number.
     pub fn line(&self) -> Option<String> {
         let ms = |ns: u64| ns / 1_000_000;
@@ -86,6 +119,10 @@ impl StartRecord {
             ms(self.read_ns.load(Relaxed)),
             ms(self.ran_ns.load(Relaxed)),
         );
+        for (part, name) in PARTS {
+            let (count, time) = &self.parts[part as usize];
+            line += &format!(", {} {name} {} ms", count.load(Relaxed), ms(time.load(Relaxed)));
+        }
         Some(line)
     }
 }

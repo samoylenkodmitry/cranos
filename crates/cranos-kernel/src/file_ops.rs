@@ -8,6 +8,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,6 +20,7 @@ use cranos_runtime::storage_service::FsKind;
 use cranos_runtime::time_zone::DateTime;
 use cranos_runtime::app_model::DEFAULT_WIN11_IMAGE_PATH;
 use cranos_runtime::vfs_bridge::{STATUS_EIO, STATUS_EROFS, STATUS_OK};
+use cranos_runtime::xapian_hwid_hotpath::write_iso_datetime_into;
 
 use crate::build_job::{Receipt, Slot};
 use crate::ext4::FsDirEntry;
@@ -222,8 +224,9 @@ fn volumes(sleep: bool) -> Vec<Volume> {
 fn claims() -> Vec<Claim> {
     let parts = bridge::snapshot_status().partitions;
     let vols: Vec<&str> = parts.iter().map(|part| part.vol.as_str()).collect();
+    let catalog = crate::live_window::catalog();
     let mut out = Vec::new();
-    for (index, entry) in crate::live_window::catalog().iter().enumerate() {
+    for (index, entry) in catalog.iter().enumerate() {
         let folders = entry.home_dir.iter().map(String::as_str).chain(entry.mounts.iter().map(|mount| mount.host_path.as_str()));
         out.extend(rules::needs(&entry.label, crate::live_window::is_in_use(index), entry.image(), folders, &vols));
     }
@@ -232,15 +235,17 @@ fn claims() -> Vec<Claim> {
         out.extend(rules::needs(&profile.label, false, &profile.image, folders, &vols));
     }
     // A program can also have a single file open that the person handed to it.
-    let programs = crate::live_window::catalog();
-    let labels: Vec<_> = programs
+    let labels: Vec<_> = catalog
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| Some((crate::live_window::running_binding_for_app(index)?, entry.label.as_str())))
         .collect();
+    let mut path_buf = String::new();
     for used in crate::vfs_ro::guest_paths().into_iter().filter(|used| used.writable) {
         let label = labels.iter().find(|(id, _)| *id == used.id).map_or("A program", |(_, label)| label);
-        out.extend(rules::needs(label, true, "", [format!("/{}{}", used.vol, used.path).as_str()], &[]));
+        path_buf.clear();
+        let _ = write!(path_buf, "/{}{}", used.vol, used.path);
+        out.extend(rules::needs(label, true, "", [path_buf.as_str()], &[]));
     }
     let windows = "Windows";
     out.extend(rules::needs(windows, false, DEFAULT_WIN11_IMAGE_PATH, [], &vols));
@@ -417,7 +422,12 @@ pub fn poll() -> Step {
 
 /// Who can write to a volume now.
 fn access(vol: &str) -> Access {
-    volumes(false).into_iter().find(|volume| volume.name == vol).map_or(Access::Closed(rules::closed_place(vol)), |volume| volume.access)
+    let parts = bridge::partitions();
+    let Some(part) = parts.iter().find(|part| part.vol == vol) else {
+        return Access::Closed(rules::closed_place(vol));
+    };
+    let ready = bridge::is_ready_for(&part.vol);
+    rules::access(facts(part, ready))
 }
 
 /// A person knows a stick by its name.
@@ -461,7 +471,9 @@ fn known(vol: &str) -> Option<Survey> {
 /// Local time for the Trash, as other Linux desktops write it.
 pub fn date() -> String {
     let now = crate::local_time::now().unwrap_or_else(|| DateTime::from_unix(0));
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", now.year, now.month, now.day, now.hour, now.minute, now.second)
+    let mut out = String::with_capacity(19);
+    write_iso_datetime_into(now, &mut out);
+    out
 }
 
 /// Runs a request of the desktop API with the checks of the window. `op` is a change, `status` with
@@ -469,11 +481,8 @@ pub fn date() -> String {
 /// until CranOS has looked at the volume. A change always looks first.
 pub fn api(payload: &str) -> Result<serde_json::Value, String> {
     let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
-    let text = |key: &str| json[key].as_str().map(String::from);
-    let mut paths: Vec<String> = json["paths"].as_array().into_iter().flatten().filter_map(|path| path.as_str().map(String::from)).collect();
-    paths.extend(text("path"));
-    let op = text("op").unwrap_or_default();
-    match op.as_str() {
+    let op = json["op"].as_str().unwrap_or("");
+    match op {
         "status" => {
             let id = json["id"].as_u64().ok_or("status needs the id of a change")?;
             status(id).ok_or_else(|| format!("CranOS does not know the change {id}"))
@@ -483,23 +492,50 @@ pub fn api(payload: &str) -> Result<serde_json::Value, String> {
             Ok(serde_json::json!({ "ok": true }))
         }
         "access" => {
-            if paths.is_empty() {
+            let mut places = Vec::new();
+            let mut parse_err: Option<String> = None;
+            let raw_paths = json["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .chain(json["path"].as_str());
+            let mut saw_any = false;
+            for path in raw_paths {
+                saw_any = true;
+                match Place::parse(path) {
+                    Ok(place) => places.push(place),
+                    Err(why) => {
+                        parse_err = Some(why);
+                        break;
+                    }
+                }
+            }
+            if !saw_any {
                 return Err("access needs a path".into());
             }
-            let (why, checked) = match paths.iter().map(|path| Place::parse(path)).collect::<Result<Vec<_>, _>>() {
-                Ok(places) => {
+            let (why, checked) = match parse_err {
+                None => {
                     let vol = places[0].vol();
                     if wants_look(vol) {
                         ask_look(Place::root(vol), false);
                     }
                     (closed(vol).or_else(|| refusal(&places)), known(vol).is_some())
                 }
-                Err(why) => (Some(why), true),
+                Some(why) => (Some(why), true),
             };
             Ok(serde_json::json!({ "ok": true, "writable": why.is_none(), "reason": why, "checked": checked || why.is_some() }))
         }
         _ => {
-            let ask = Ask { op, paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
+            let text = |key: &str| json[key].as_str().map(String::from);
+            let mut paths: Vec<String> = json["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|path| path.as_str().map(String::from))
+                .collect();
+            paths.extend(text("path"));
+            let ask = Ask { op: String::from(op), paths, name: text("name"), confirm: json["confirm"] == true, to: text("to"), clash: text("clash") };
             let change = ask.change(date())?;
             Ok(serde_json::json!({ "ok": true, "id": start(change)? }))
         }

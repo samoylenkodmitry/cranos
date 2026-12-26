@@ -4,6 +4,10 @@ use super::*;
 use crate::private_volume::PrivateFiles;
 use cranos_shell::controls::{Action as Click, ButtonKind, PushButton};
 use cranos_shell::theme::{palette, size, space, strong, text};
+use cranos_runtime::kernel_session_docs_hotpath::{
+    format_native_doc_access_into, format_native_doc_choice_into, format_native_doc_target_into,
+    format_native_doc_title_into, format_native_doc_verified_into,
+};
 use cranos_runtime::{files, lifecycle::allocate_id};
 use std::boxed::Box as Heap;
 
@@ -77,28 +81,28 @@ pub(super) fn poll(list: &mut [App]) {
         };
         p.job = None;
         p.revision = allocate_id();
-        p.message = match result {
+        match result {
             Ok(Reply::Names(names)) => {
                 p.names = names;
+                p.message.clear();
                 if p.names.is_empty() {
-                    "No files on this volume".into()
-                } else {
-                    String::new()
+                    p.message.push_str("No files on this volume");
                 }
             }
-            Ok(Reply::Verified(n)) => format!(
-                "{} verified ({} bytes)",
-                if p.backup { "Restore" } else { "Backup" },
-                n
-            ),
-            Err(files::EXISTS) => "A different file already exists. No changes made.".into(),
-            Err(files::UNAVAILABLE) => "Volume missing or ambiguous".into(),
-            Err(files::FULL) => "Destination is full".into(),
-            Err(files::DENIED) => "Installation mismatch".into(),
-            Err(files::BUSY) => "A save is active. Try again.".into(),
-            Err(files::MISSING) => "File missing. Reopen the directory.".into(),
-            Err(_) => "Storage error. Check the destination before retrying.".into(),
-        };
+            Ok(Reply::Verified(n)) => format_native_doc_verified_into(p.backup, n, &mut p.message),
+            Err(err) => {
+                p.message.clear();
+                p.message.push_str(match err {
+                    files::EXISTS => "A different file already exists. No changes made.",
+                    files::UNAVAILABLE => "Volume missing or ambiguous",
+                    files::FULL => "Destination is full",
+                    files::DENIED => "Installation mismatch",
+                    files::BUSY => "A save is active. Try again.",
+                    files::MISSING => "File missing. Reopen the directory.",
+                    _ => "Storage error. Check the destination before retrying.",
+                });
+            }
+        }
         dirty();
     }
 }
@@ -146,19 +150,22 @@ fn act(revision: u64, action: Action) {
         Action::Copy => {
             if let Some(key) = p.key().map(String::from) {
                 let restore = p.backup;
-                p.message = "Copying and verifying...".into();
+                p.message.clear();
+                p.message.push_str("Copying and verifying...");
                 p.job = Some(Heap::pin(async move {
                     files.copy(restore, &key).await.map(Reply::Verified)
                 }));
             }
         }
         Action::Share(run) | Action::Revoke(run) => {
-            p.message = "The other process stopped".into();
+            p.message.clear();
+            p.message.push_str("The other process stopped");
             if let Some(other) = list.iter_mut().find(|a| a.life.status().run == Some(run))
                 && let Some(process) = other.process.as_mut()
                 && process.services.files.is_ok()
             {
-                p.message = "The selection changed. Choose the file again.".into();
+                p.message.clear();
+                p.message.push_str("The selection changed. Choose the file again.");
                 let selected = &mut process.services.selected;
                 if matches!(action, Action::Revoke(_)) {
                     if selected
@@ -167,7 +174,7 @@ fn act(revision: u64, action: Action) {
                     {
                         *selected = None;
                         other.selection_changed = true;
-                        p.message = format!("Access revoked for {}", other.file);
+                        format_native_doc_access_into(true, &other.file, &mut p.message);
                     }
                 } else if !p.backup
                     && let Some(key) = p.key()
@@ -175,7 +182,7 @@ fn act(revision: u64, action: Action) {
                 {
                     *selected = Some(grant);
                     other.selection_changed = true;
-                    p.message = format!("Read access granted to {}", other.file);
+                    format_native_doc_access_into(false, &other.file, &mut p.message);
                 }
             }
         }
@@ -184,14 +191,18 @@ fn act(revision: u64, action: Action) {
     dirty();
 }
 
-#[derive(Clone)]
+struct DialogBody {
+    message: String,
+    choice: String,
+    buttons: [(&'static str, Action); 3],
+    button_count: usize,
+    targets: Vec<(String, Action)>,
+}
+
 struct Dialog {
     revision: u64,
     title: String,
-    message: String,
-    choice: String,
-    buttons: Vec<(String, Action)>,
-    targets: Vec<(String, Action)>,
+    body: Rc<DialogBody>,
 }
 
 fn dialog() -> Option<Dialog> {
@@ -199,27 +210,30 @@ fn dialog() -> Option<Dialog> {
     let owner = list.iter().find(|a| a.panel.is_some())?;
     let p = owner.panel.as_ref()?;
     let files = files_for(owner)?;
-    let mut buttons = Vec::new();
+    let mut buttons = [("", Action::Close); 3];
+    let mut button_count = 0usize;
     let mut targets = Vec::new();
     if p.job.is_none() {
         if p.names.len() > 1 {
-            buttons.push(("Next file".into(), Action::Next));
+            buttons[button_count] = ("Next file", Action::Next);
+            button_count += 1;
         }
         if files.has_backup() {
-            buttons.push((
+            buttons[button_count] = (
                 if p.backup {
                     "Show current"
                 } else {
                     "Show backup"
-                }
-                .into(),
+                },
                 Action::Switch,
-            ));
+            );
+            button_count += 1;
             if p.key().is_some() {
-                buttons.push((
-                    if p.backup { "Restore" } else { "Back up" }.into(),
+                buttons[button_count] = (
+                    if p.backup { "Restore" } else { "Back up" },
                     Action::Copy,
-                ));
+                );
+                button_count += 1;
             }
         }
     }
@@ -239,31 +253,31 @@ fn dialog() -> Option<Dialog> {
             .as_ref()
             .filter(|s| s.from_owner(&files.current))
         {
-            targets.push((
-                format!("Revoke {} from {}", grant.key(), other.file),
-                Action::Revoke(run),
-            ));
+            let mut label = String::new();
+            format_native_doc_target_into(Some(grant.key()), &other.file, &mut label);
+            targets.push((label, Action::Revoke(run)));
         } else if p.job.is_none() && !p.backup && p.key().is_some() {
-            targets.push((
-                format!("Allow {} to read this file", other.file),
-                Action::Share(run),
-            ));
+            let mut label = String::new();
+            format_native_doc_target_into(None, &other.file, &mut label);
+            targets.push((label, Action::Share(run)));
         }
+    }
+    let mut title = String::new();
+    format_native_doc_title_into(p.backup, &owner.file, &mut title);
+    let mut choice = String::new();
+    if let Some(k) = p.key() {
+        format_native_doc_choice_into(p.index + 1, p.names.len(), k, &mut choice);
     }
     Some(Dialog {
         revision: p.revision,
-        title: format!(
-            "{} files   /   {}",
-            if p.backup { "Backup" } else { "Current" },
-            owner.file
-        ),
-        message: p.message.clone(),
-        choice: p
-            .key()
-            .map(|k| format!("{} of {}     {}", p.index + 1, p.names.len(), k))
-            .unwrap_or_default(),
-        buttons,
-        targets,
+        title,
+        body: Rc::new(DialogBody {
+            message: p.message.clone(),
+            choice,
+            buttons,
+            button_count,
+            targets,
+        }),
     })
 }
 
@@ -272,11 +286,12 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
     let _ = revision;
     let Some(d) = dialog() else { return };
     let id = d.revision;
+    let body = d.body;
     let state = rememberWindowStateAt(178., 120., 498., 340.);
     let window = AppWindow {
         id: "File access".into(),
         title: "File access".into(),
-        detail: d.title.clone(),
+        detail: d.title,
         state,
         active: front == Some(state),
         limits: None,
@@ -289,38 +304,40 @@ pub(super) fn Picker(revision: u64, front: Option<WindowState>) {
         Modifier::empty(),
         || {},
         move || {
-            let d = d.clone();
+            let body = Rc::clone(&body);
             Column(
                 Modifier::empty().fill_max_size().padding(space::L),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                 move || {
                     let p = palette();
-                    if !d.choice.is_empty() {
-                        Text(d.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
+                    if !body.choice.is_empty() {
+                        Text(body.choice.clone(), Modifier::empty(), strong(p.label, size::BODY));
                     }
-                    let buttons = d.buttons.clone();
+                    let buttons = body.buttons;
+                    let button_count = body.button_count;
                     Row(
                         Modifier::empty().fill_max_width(),
                         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
-                            for (label, action) in buttons.clone() {
+                            for &(label, action) in &buttons[..button_count] {
                                 let kind = match action {
                                     Action::Copy => ButtonKind::Primary,
                                     _ => ButtonKind::Normal,
                                 };
-                                PushButton(String::new(), label, kind, true, move || act(id, action));
+                                PushButton(String::new(), String::from(label), kind, true, move || act(id, action));
                             }
                         },
                     );
-                    if !d.message.is_empty() {
-                        Text(d.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                    if !body.message.is_empty() {
+                        Text(body.message.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
                     }
-                    for (label, action) in d.targets.clone() {
+                    for (label, action) in &body.targets {
+                        let action = *action;
                         let kind = match action {
                             Action::Revoke(_) => ButtonKind::Destructive,
                             _ => ButtonKind::Normal,
                         };
-                        PushButton(String::new(), label, kind, true, move || act(id, action));
+                        PushButton(String::new(), label.clone(), kind, true, move || act(id, action));
                     }
                 },
             );

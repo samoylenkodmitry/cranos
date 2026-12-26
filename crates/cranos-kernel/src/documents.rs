@@ -2,17 +2,21 @@
 //! one session. The rules for the names are in `cranos_runtime::document`.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use cranos_runtime::document::{SECRET_FILE_NAME, grant_number, hidden_start};
+use cranos_runtime::document::{SECRET_FILE_NAME, grant_number};
+use cranos_runtime::kernel_session_docs_hotpath::{
+    format_document_old_bridge_toast_into, format_document_status_into, format_document_taken_into,
+    format_prefixed_text_into, format_service_rel_path_into, host_vfs_service_parts,
+    join_folder_child_bytes_into, scan_readdir_page_hidden, split_service_document_place,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vfs_bridge::{
-    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, parse_host_path, unpack_readdir_page,
+    FLAG_IS_SYMLINK, HostVfsTarget, OP_READDIR, OP_STAT, OP_UNLINK, STATUS_OK, parse_host_path,
 };
 
 use crate::cpu::now_nanos;
@@ -44,7 +48,7 @@ fn bridge_can_save(entry: &Entry) -> bool {
 /// file, because the answer can change until the program starts.
 pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, waited: bool) -> Access {
     let read = |why: &str| Access::Read(why.into());
-    let Some((vol, _)) = target.service_path() else {
+    let Some((vol, _)) = host_vfs_service_parts(target) else {
         return read("This place is read-only for programs.");
     };
     if guest.is_some_and(vfs_ro::has_old_bridge) {
@@ -60,7 +64,7 @@ pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, wai
         }
         return Access::Wait;
     }
-    match storage_bridge::active_service_vol(&vol) {
+    match storage_bridge::active_service_vol(vol) {
         Some((_, true)) if !storage_bridge::can_replace() => read("The file STORAGE.CPO is older than the desktop."),
         Some((_, true)) => taken(target, guest).map_or(Access::Change, Access::Read),
         _ => read("The volume is read-only."),
@@ -69,10 +73,23 @@ pub fn access(entry: &Entry, target: &HostVfsTarget, guest: Option<Binding>, wai
 
 /// The number in the address of this file in a guest. See `grant_number`.
 pub fn number_of(host_path: &str) -> u64 {
-    let target = parse_host_path(host_path).ok().and_then(|target| target.service_path());
+    let parsed = parse_host_path(host_path).ok();
     let secret = secret();
-    match target {
-        Some((vol, path)) => grant_number(&secret, &storage_bridge::volume_id(&vol), &path),
+    match parsed.as_ref().and_then(host_vfs_service_parts) {
+        Some((vol, tail)) => {
+            let vol_id = storage_bridge::volume_id(vol);
+            if tail.len() < 256 {
+                let mut stack = [0u8; 256];
+                stack[0] = b'/';
+                stack[1..1 + tail.len()].copy_from_slice(tail.as_bytes());
+                if let Ok(rel) = core::str::from_utf8(&stack[..1 + tail.len()]) {
+                    return grant_number(&secret, &vol_id, rel);
+                }
+            }
+            let mut rel = String::new();
+            format_service_rel_path_into(tail, &mut rel);
+            grant_number(&secret, &vol_id, &rel)
+        }
         None => grant_number(&secret, &[], host_path),
     }
 }
@@ -81,7 +98,8 @@ pub fn number_of(host_path: &str) -> u64 {
 fn secret() -> [u8; 32] {
     static SECRET: SpinMutex<Option<[u8; 32]>> = SpinMutex::new(None);
     *SECRET.lock().get_or_insert_with(|| {
-        let path = format!("/esp/EFI/cranos/{SECRET_FILE_NAME}");
+        let mut path = String::new();
+        format_prefixed_text_into("/esp/EFI/cranos/", SECRET_FILE_NAME, &mut path);
         if let Some(stored) = crate::fat32::read_file(&path, 33).ok().and_then(|file| file.try_into().ok()) {
             return stored;
         }
@@ -97,21 +115,23 @@ fn secret() -> [u8; 32] {
 
 /// Tells the person what the program can do with the file.
 pub fn status(path: &str, program: &str, access: &Access) -> String {
-    let name = path.rsplit(['/', ':']).next().unwrap_or(path);
-    match access {
-        Access::Read(why) => {
-            let text = format!("{program} opened {name}. The file is read-only there. {why}");
-            text.trim_end().into()
-        }
-        _ => format!("{program} opened {name}. It can change this file until its session ends."),
-    }
+    let mut out = String::new();
+    let why = match access {
+        Access::Read(why) => Some(why.as_str()),
+        _ => None,
+    };
+    format_document_status_into(path, program, why, &mut out);
+    out
 }
 
 /// The first program with a file can change it. Another one can only read it until then.
 /// `guest` is the guest that opens the file, when it runs.
 fn taken(target: &HostVfsTarget, guest: Option<Binding>) -> Option<String> {
     let writer = vfs_ro::writer_of(target).filter(|writer| Some(*writer) != guest)?;
-    Some(format!("{} can change it now.", live_window::trusted_label(writer, 0)))
+    let label = live_window::trusted_label(writer, 0);
+    let mut out = String::new();
+    format_document_taken_into(&label, &mut out);
+    Some(out)
 }
 
 /// Hidden files that no program needs any more.
@@ -200,7 +220,9 @@ pub fn poll(shared: &Shared) -> bool {
     }
     for &guest in &old {
         let mut s = shared.borrow_mut();
-        let text = format!("{} can only read the file. {OLD_BRIDGE}", live_window::trusted_label(guest, 0));
+        let label = live_window::trusted_label(guest, 0);
+        let mut text = String::new();
+        format_document_old_bridge_toast_into(&label, OLD_BRIDGE, &mut text);
         s.desktop.show_toast(text, now_nanos());
         s.notify();
     }
@@ -228,13 +250,14 @@ fn poll_clean() {
         let document = core::mem::take(document);
         job.work = Work::Search { document, cursor: 0, found: Vec::new(), seen: false };
     } else if let (Work::Search { document, cursor, found, seen }, Some(Ok(page))) = (&mut job.work, &answer) {
-        let entries = if page.status == STATUS_OK { unpack_readdir_page(&page.payload).ok() } else { None };
-        let start = hidden_start(document);
-        for entry in entries.into_iter().flatten().filter(|e| !e.is_dir) {
-            *seen |= entry.name == *document;
-            if entry.name.starts_with(&start) && !vfs_ro::uses_hidden(&entry.name) {
-                found.push(entry.name);
-            }
+        if page.status == STATUS_OK {
+            let _ = scan_readdir_page_hidden(
+                &page.payload,
+                document,
+                vfs_ro::uses_hidden,
+                seen,
+                |name| found.push(String::from(name)),
+            );
         }
         *cursor = u64::from(page.arg1);
         if *cursor == 0 {
@@ -245,12 +268,19 @@ fn poll_clean() {
     }
     let base = job.folder.len() as u32;
     let next = match &mut job.work {
-        Work::Remove(names) => names.pop().map(|name| (OP_UNLINK, 0, format!("{}/{name}", job.folder), base)),
-        Work::Check { document, .. } => Some((OP_STAT, 0, format!("{}/{document}", job.folder), base)),
-        Work::Search { cursor, .. } => Some((OP_READDIR, *cursor, job.folder.clone(), base)),
+        Work::Remove(names) => names.pop().map(|name| {
+            let mut bytes = Vec::new();
+            join_folder_child_bytes_into(&job.folder, &name, &mut bytes);
+            (OP_UNLINK, 0, bytes, base)
+        }),
+        Work::Check { document, .. } => {
+            let mut bytes = Vec::new();
+            join_folder_child_bytes_into(&job.folder, document, &mut bytes);
+            Some((OP_STAT, 0, bytes, base))
+        }
+        Work::Search { cursor, .. } => Some((OP_READDIR, *cursor, job.folder.as_bytes().to_vec(), base)),
     };
-    let sent = next.filter(|_| !failed).and_then(|(op, arg0, path, base)| {
-        let bytes = path.into_bytes();
+    let sent = next.filter(|_| !failed).and_then(|(op, arg0, bytes, base)| {
         storage_bridge::submit_vfs2_rpc(&job.vol, op == OP_UNLINK, op, arg0, PAGE_BYTES, 0, base, bytes).ok()
     });
     if sent.is_some() {
@@ -266,7 +296,7 @@ fn keep(job: Clean, ticket: Option<RpcTicket>) {
 
 /// Splits a file on a volume into the volume, the folder in the service and the name.
 pub fn place(target: &HostVfsTarget) -> Option<(String, String, String)> {
-    let (vol, path) = target.service_path()?;
-    let (folder, name) = path.rsplit_once('/')?;
-    (!name.is_empty()).then(|| (vol.clone(), format!("/{vol}{folder}"), String::from(name)))
+    let mut folder = String::new();
+    let (vol, name) = split_service_document_place(target, &mut folder)?;
+    Some((String::from(vol), folder, String::from(name)))
 }

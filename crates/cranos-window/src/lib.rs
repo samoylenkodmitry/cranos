@@ -56,14 +56,93 @@ const KEYS: &[(u8, Key)] = &[
     (82, Key::DirectionUp),
 ];
 
+const MAX_USAGE: usize = 82;
+
+const USAGE_TO_KEY: [Option<Key>; MAX_USAGE + 1] = {
+    let mut lut = [None; MAX_USAGE + 1];
+    let mut i = 0;
+    while i < KEYS.len() {
+        let (code, key) = KEYS[i];
+        lut[code as usize] = Some(key);
+        i += 1;
+    }
+    lut
+};
+
+#[inline]
+fn usage_code(key: Key) -> u8 {
+    match key {
+        Key::A => 4,
+        Key::B => 5,
+        Key::C => 6,
+        Key::D => 7,
+        Key::E => 8,
+        Key::F => 9,
+        Key::G => 10,
+        Key::H => 11,
+        Key::I => 12,
+        Key::J => 13,
+        Key::K => 14,
+        Key::L => 15,
+        Key::M => 16,
+        Key::N => 17,
+        Key::O => 18,
+        Key::P => 19,
+        Key::Q => 20,
+        Key::R => 21,
+        Key::S => 22,
+        Key::T => 23,
+        Key::U => 24,
+        Key::V => 25,
+        Key::W => 26,
+        Key::X => 27,
+        Key::Y => 28,
+        Key::Z => 29,
+        Key::One => 30,
+        Key::Two => 31,
+        Key::Three => 32,
+        Key::Four => 33,
+        Key::Five => 34,
+        Key::Six => 35,
+        Key::Seven => 36,
+        Key::Eight => 37,
+        Key::Nine => 38,
+        Key::Zero => 39,
+        Key::Enter => 40,
+        Key::Escape => 41,
+        Key::Backspace => 42,
+        Key::Tab => 43,
+        Key::Spacebar => 44,
+        Key::MoveHome => 74,
+        Key::PageUp => 75,
+        Key::Delete => 76,
+        Key::MoveEnd => 77,
+        Key::PageDown => 78,
+        Key::DirectionRight => 79,
+        Key::DirectionLeft => 80,
+        Key::DirectionDown => 81,
+        Key::DirectionUp => 82,
+        _ => 0,
+    }
+}
+
+/// Encodes a [`KeyEvent`] into the two wire words `(scalar, packed)` using O(1) key lookup.
 pub fn encode(event: &KeyEvent) -> Option<(u32, u32)> {
-    let code = KEYS
-        .iter()
-        .find(|(_, k)| *k == event.key())
-        .map_or(0, |p| p.0);
-    let mut text = event.text().chars();
-    let scalar = text.next().map_or(0, |ch| ch as u32);
-    if text.next().is_some() || (code == 0 && scalar == 0) {
+    let code = usage_code(event.key());
+    let text = event.text();
+    let scalar = match text.len() {
+        0 => 0,
+        1 => u32::from(text.as_bytes()[0]),
+        _ => {
+            let mut chars = text.chars();
+            let ch = chars.next().map_or(0, |ch| ch as u32);
+            if chars.next().is_some() {
+                return None;
+            }
+            ch
+        }
+    };
+    if code == 0 && scalar == 0 {
         return None;
     }
     let m = event.modifiers();
@@ -75,7 +154,11 @@ pub fn encode(event: &KeyEvent) -> Option<(u32, u32)> {
     Some((scalar, (code as u32) << 8 | bits))
 }
 
-pub fn decode(scalar: u32, packed: u32) -> Option<KeyEvent> {
+/// Decodes wire key words into structured components with zero heap allocations.
+pub fn decode_parts(
+    scalar: u32,
+    packed: u32,
+) -> Option<(Key, Option<char>, Modifiers, KeyEventType)> {
     if packed & !0xff1f != 0 {
         return None;
     }
@@ -84,31 +167,41 @@ pub fn decode(scalar: u32, packed: u32) -> Option<KeyEvent> {
     let key = if code == 0 && scalar != 0 {
         Key::Unknown
     } else {
-        KEYS.iter().find(|(c, _)| *c == code)?.1
+        USAGE_TO_KEY.get(usize::from(code)).copied().flatten()?
     };
-    let mut text = String::new();
-    if scalar != 0 {
+    let ch = if scalar != 0 {
         if !down {
             return None;
         }
-        text.push(char::from_u32(scalar)?);
-    }
+        Some(char::from_u32(scalar)?)
+    } else {
+        None
+    };
     let modifiers = Modifiers {
         shift: packed & 2 != 0,
         ctrl: packed & 4 != 0,
         alt: packed & 8 != 0,
         meta: packed & 16 != 0,
     };
-    Some(KeyEvent::new(
-        key,
-        text,
-        modifiers,
-        if down {
-            KeyEventType::KeyDown
-        } else {
-            KeyEventType::KeyUp
-        },
-    ))
+    let kind = if down {
+        KeyEventType::KeyDown
+    } else {
+        KeyEventType::KeyUp
+    };
+    Some((key, ch, modifiers, kind))
+}
+
+/// Decodes wire key words `(scalar, packed)` into a [`KeyEvent`] using an O(1) lookup table.
+pub fn decode(scalar: u32, packed: u32) -> Option<KeyEvent> {
+    let (key, ch, modifiers, kind) = decode_parts(scalar, packed)?;
+    let text = match ch {
+        Some(c) => {
+            let mut utf8 = [0u8; 4];
+            String::from(c.encode_utf8(&mut utf8))
+        }
+        None => String::new(),
+    };
+    Some(KeyEvent::new(key, text, modifiers, kind))
 }
 
 #[cfg(test)]

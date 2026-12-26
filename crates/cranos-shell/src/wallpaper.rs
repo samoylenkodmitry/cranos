@@ -91,6 +91,8 @@ pub struct Picture {
     width: usize,
     height: usize,
     sky: [Rgb; 2],
+    // Smallest `at` (`y * SUB`) where any hill ridge or its shade can affect pixels.
+    top_calm: i32,
     // Ridge of each hill in each column, in eighths of a pixel.
     ridges: Vec<[i32; 5]>,
     colors: [Vec<Fixed>; 5],
@@ -106,6 +108,10 @@ pub struct Column {
     next_ridge: i32,
     // Place where the next hill or its shade begins (`next_ridge.saturating_sub(reach)`).
     calm: i32,
+}
+
+fn min_ridge(ridges: &[[i32; 5]]) -> i32 {
+    ridges.iter().flatten().copied().min().unwrap_or(i32::MAX)
 }
 
 impl Picture {
@@ -124,7 +130,9 @@ impl Picture {
         });
         let mut shades = Vec::new();
         fill_shade_table(h, &mut shades);
-        Self { appearance, width: w, height: h, sky, ridges, colors, shades }
+        let reach = shades.len() as i32 * STEP;
+        let top_calm = min_ridge(&ridges).saturating_sub(reach);
+        Self { appearance, width: w, height: h, sky, top_calm, ridges, colors, shades }
     }
 
     /// Updates `self` for `(appearance, width, height)`, reusing existing table capacities
@@ -145,6 +153,8 @@ impl Picture {
             self.height = h;
             fill_ridges(w, h, hills, &mut self.ridges);
             fill_shade_table(h, &mut self.shades);
+            let reach = self.shades.len() as i32 * STEP;
+            self.top_calm = min_ridge(&self.ridges).saturating_sub(reach);
         }
         self.appearance = appearance;
         self.sky = sky;
@@ -182,15 +192,40 @@ impl Picture {
         const PATTERN: [[u32; 4]; 4] =
             [[8, 136, 41, 169], [200, 72, 233, 105], [56, 184, 23, 151], [248, 120, 215, 87]];
         let reach = self.shades.len() as i32 * STEP;
-        for (y, row) in (first..).zip(rows.chunks_exact_mut(self.row_bytes().max(1))) {
+        let row_bytes = self.row_bytes().max(1);
+        let sky_cols_clean = (first as i32 * SUB) < self.top_calm
+            && columns.iter().take(self.width).all(|c| c.front == 0);
+        for (y, row) in (first..).zip(rows.chunks_exact_mut(row_bytes)) {
             let at = y as i32 * SUB;
             let t = (y as f32 * 1.7 / self.height as f32).min(1.0);
             let sky = fixed(mix(self.sky[0], self.sky[1], t));
             let pattern = &PATTERN[y & 3];
-            let max_r = at + reach;
+            let sky_px: [[u8; 4]; 4] = core::array::from_fn(|phase| {
+                let dither = pattern[phase];
+                [
+                    ((sky[0] + dither) >> 8) as u8,
+                    ((sky[1] + dither) >> 8) as u8,
+                    ((sky[2] + dither) >> 8) as u8,
+                    255,
+                ]
+            });
             let (pixels, _) = row.as_chunks_mut::<4>();
+            let n = pixels.len().min(self.ridges.len()).min(columns.len());
+            let pixels = &mut pixels[..n];
+            if at < self.top_calm && sky_cols_clean {
+                // Entire row is above every hill ridge and its shade: fill 4-pixel pattern directly.
+                let (quads, tail) = pixels.as_chunks_mut::<4>();
+                quads.fill(sky_px);
+                for (i, px) in tail.iter_mut().enumerate() {
+                    *px = sky_px[i];
+                }
+                continue;
+            }
+            let max_r = at + reach;
+            let ridges_row = &self.ridges[..n];
+            let cols = &mut columns[..n];
             for (x, ((px, ridges), col)) in
-                pixels.iter_mut().zip(&self.ridges).zip(&mut *columns).enumerate()
+                pixels.iter_mut().zip(ridges_row).zip(cols).enumerate()
             {
                 if at >= col.next_ridge {
                     // Every hill that has begun hides the hills behind it.
@@ -240,8 +275,38 @@ impl Picture {
     }
 }
 
+#[derive(Default)]
+struct RenderCache {
+    // Keep Dark and Light pictures separately so LookPicker/theme previews never thrash tables.
+    pictures: [Option<Picture>; 2],
+    columns: Vec<Column>,
+}
+
+impl RenderCache {
+    fn picture(&mut self, appearance: Appearance, width: u32, height: u32) -> &Picture {
+        let slot = &mut self.pictures[match appearance {
+            Appearance::Dark => 0,
+            Appearance::Light => 1,
+        }];
+        match slot {
+            Some(picture) => {
+                picture.reset(appearance, width, height);
+                picture
+            }
+            None => slot.insert(Picture::new(appearance, width, height)),
+        }
+    }
+}
+
 std::thread_local! {
-    static RENDER_PICTURE: RefCell<Option<Picture>> = const { RefCell::new(None) };
+    static RENDER_CACHE: RefCell<RenderCache> = const { RefCell::new(RenderCache { pictures: [None, None], columns: Vec::new() }) };
+}
+
+fn draw_with_picture(picture: &Picture, height: u32, columns: &mut Vec<Column>, out: &mut Vec<u8>) {
+    let len = picture.row_bytes() * height as usize;
+    out.resize(len, 0);
+    picture.reset_columns(columns);
+    picture.draw(0, out, columns);
 }
 
 /// Renders the whole wallpaper into `out` reusing `columns`, `out`, and cached hill/shade tables.
@@ -252,9 +317,27 @@ pub fn render_into(
     columns: &mut Vec<Column>,
     out: &mut Vec<u8>,
 ) {
-    RENDER_PICTURE.with(|cell| {
-        if let Ok(mut slot) = cell.try_borrow_mut() {
-            let picture = match slot.as_mut() {
+    RENDER_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let picture = cache.picture(appearance, width, height);
+            draw_with_picture(picture, height, columns, out);
+            return;
+        }
+        let picture = Picture::new(appearance, width, height);
+        draw_with_picture(&picture, height, columns, out);
+    });
+}
+
+/// Renders the whole wallpaper into `out`, reusing `out` and thread-cached hill/column buffers.
+pub fn render_into_vec(appearance: Appearance, width: u32, height: u32, out: &mut Vec<u8>) {
+    RENDER_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let RenderCache { pictures, columns } = &mut *cache;
+            let slot = &mut pictures[match appearance {
+                Appearance::Dark => 0,
+                Appearance::Light => 1,
+            }];
+            let picture = match slot {
                 Some(picture) => {
                     picture.reset(appearance, width, height);
                     picture
@@ -268,18 +351,47 @@ pub fn render_into(
             return;
         }
         let picture = Picture::new(appearance, width, height);
-        let len = picture.row_bytes() * height as usize;
-        out.resize(len, 0);
-        picture.reset_columns(columns);
-        picture.draw(0, out, columns);
+        let mut columns = Vec::new();
+        draw_with_picture(&picture, height, &mut columns, out);
     });
+}
+
+/// Renders the whole wallpaper directly into an existing RGBA slice of length `width * height * 4`,
+/// performing zero heap allocations when thread-local tables and columns are already warmed up.
+pub fn render_into_slice(appearance: Appearance, width: u32, height: u32, out: &mut [u8]) -> usize {
+    let needed = width as usize * height as usize * 4;
+    if out.len() < needed {
+        return 0;
+    }
+    RENDER_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            let RenderCache { pictures, columns } = &mut *cache;
+            let slot = &mut pictures[match appearance {
+                Appearance::Dark => 0,
+                Appearance::Light => 1,
+            }];
+            let picture = match slot {
+                Some(picture) => {
+                    picture.reset(appearance, width, height);
+                    picture
+                }
+                None => slot.insert(Picture::new(appearance, width, height)),
+            };
+            picture.reset_columns(columns);
+            picture.draw(0, &mut out[..needed], columns);
+            return needed;
+        }
+        let picture = Picture::new(appearance, width, height);
+        let mut columns = picture.columns();
+        picture.draw(0, &mut out[..needed], &mut columns);
+        needed
+    })
 }
 
 /// Renders the whole wallpaper as RGBA rows.
 pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
-    let mut columns = Vec::new();
     let mut out = Vec::new();
-    render_into(appearance, width, height, &mut columns, &mut out);
+    render_into_vec(appearance, width, height, &mut out);
     out
 }
 

@@ -34,6 +34,16 @@ fn accent_meta(accent: Accent) -> (&'static str, &'static str) {
     }
 }
 
+/// Static display label and test tag for a desktop appearance mode.
+pub fn appearance_labels(appearance: Appearance) -> (&'static str, &'static str) {
+    appearance_meta(appearance)
+}
+
+/// Static display label and test tag for a desktop accent color.
+pub fn accent_labels(accent: Accent) -> (&'static str, &'static str) {
+    accent_meta(accent)
+}
+
 // Small desktop with one window in the colors of `appearance`.
 fn draw_desktop(scope: &mut dyn DrawScope, appearance: Appearance, accent: Accent) {
     let p = palette_of(DesktopLook { appearance, accent });
@@ -58,11 +68,11 @@ fn draw_desktop(scope: &mut dyn DrawScope, appearance: Appearance, accent: Accen
 fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
     let p = palette();
     let (name, tag) = appearance_meta(appearance);
-    let picture = rememberMutableStateOf(|| {
+    let picture = remember(|| {
         let (width, height) = (PICTURE.0 as u32 * 2, PICTURE.1 as u32 * 2);
-        ImageBitmap::from_rgba8(width, height, wallpaper::render(appearance, width, height)).ok()
-    });
-    let picture = picture.get_non_reactive();
+        Rc::new(ImageBitmap::from_rgba8(width, height, wallpaper::render(appearance, width, height)).ok())
+    })
+    .with(Rc::clone);
     let on_select = Rc::new(on_select);
     Column(
         Modifier::empty(),
@@ -71,7 +81,7 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
             .horizontal_alignment(HorizontalAlignment::CenterHorizontally),
         move || {
             let on_select = Rc::clone(&on_select);
-            let picture = picture.clone();
+            let picture = Rc::clone(&picture);
             let ring = if selected { p.accent } else { Color::TRANSPARENT };
             Button(
                 Modifier::empty()
@@ -84,14 +94,14 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
                 ButtonSpec::default(),
                 move || on_select(),
                 move || {
-                    let picture = picture.clone();
+                    let picture = Rc::clone(&picture);
                     Box(
                         Modifier::empty()
                             .size_points(PICTURE.0, PICTURE.1)
                             .rounded_corners(radius::GROUP - RING)
                             .clip_to_bounds()
                             .draw_behind(move |scope| {
-                                if let Some(picture) = picture.clone() {
+                                if let Some(picture) = picture.as_ref().clone() {
                                     let area = Rect { x: 0.0, y: 0.0, width: PICTURE.0, height: PICTURE.1 };
                                     scope.draw_image_at(area, picture, 1.0, None);
                                 }
@@ -109,11 +119,16 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
 }
 
 #[composable]
-fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
-    let p = palette();
+fn AccentDot(
+    accent: Accent,
+    current_appearance: Appearance,
+    outline: Color,
+    selected: bool,
+    on_select: impl Fn() + 'static,
+) {
     let (name, tag) = accent_meta(accent);
-    let color = accent_color(accent, crate::theme::appearance());
-    let mark = palette_of(DesktopLook { appearance: crate::theme::appearance(), accent }).on_accent;
+    let color = accent_color(accent, current_appearance);
+    let mark = palette_of(DesktopLook { appearance: current_appearance, accent }).on_accent;
     Button(
         Modifier::empty()
             .test_tag(tag)
@@ -123,7 +138,7 @@ fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
             .rounded_corners(radius::PILL)
             .draw_behind(move |scope| {
                 let center = Point::new(DOT * 0.5 + 3.0, DOT * 0.5 + 3.0);
-                scope.draw_circle(Brush::solid(p.outline), center, DOT * 0.5 + 0.75);
+                scope.draw_circle(Brush::solid(outline), center, DOT * 0.5 + 0.75);
                 scope.draw_circle(Brush::solid(color), center, DOT * 0.5);
                 if selected {
                     scope.draw_circle(Brush::solid(mark), center, 3.5);
@@ -139,6 +154,8 @@ fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
 #[composable]
 pub fn LookPicker(look: DesktopLook, on_change: impl Fn(DesktopLook) + 'static) {
     let on_change: Rc<dyn Fn(DesktopLook)> = Rc::new(on_change);
+    let current_appearance = crate::theme::appearance();
+    let outline = palette().outline;
     Group(move || {
         let change = Rc::clone(&on_change);
         GroupRow("Appearance".into(), "The wallpaper follows it.".into(), move || {
@@ -157,7 +174,7 @@ pub fn LookPicker(look: DesktopLook, on_change: impl Fn(DesktopLook) + 'static) 
                 move || {
                     for accent in Accent::ALL {
                         let change = Rc::clone(&change);
-                        AccentDot(accent, look.accent == accent, move || {
+                        AccentDot(accent, current_appearance, outline, look.accent == accent, move || {
                             change(DesktopLook { accent, ..look });
                         });
                     }

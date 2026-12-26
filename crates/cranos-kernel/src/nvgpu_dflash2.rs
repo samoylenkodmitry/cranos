@@ -876,7 +876,8 @@ impl NvGpuDFlash2 {
         let iv = self.graph_vram_va + inj_off as u64;
         if !self.inj_cache[slot_idx].built {
             let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
-            let mut pos_abs_offs = Vec::with_capacity(self.layers.len());
+            let mut pos_abs_offs = core::mem::take(&mut self.inj_cache[slot_idx].pos_abs_offs);
+            pos_abs_offs.clear();
             let mut cb = ChainBuilder::new(iv, inj_sys.clone(), self.inj_cap);
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
             let tap_abs_off = inj_off + cb.param_off(0, 0);
@@ -1009,8 +1010,10 @@ impl NvGpuDFlash2 {
         let dv = self.graph_vram_va + dft_off as u64;
         if !self.dft_cache[slot_idx].built {
             let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
-            let mut pos_abs_offs = Vec::with_capacity(self.layers.len());
-            let mut win_abs_offs = Vec::with_capacity(self.layers.len());
+            let mut pos_abs_offs = core::mem::take(&mut self.dft_cache[slot_idx].pos_abs_offs);
+            pos_abs_offs.clear();
+            let mut win_abs_offs = core::mem::take(&mut self.dft_cache[slot_idx].win_abs_offs);
+            win_abs_offs.clear();
             let mut cb = ChainBuilder::new(dv, dft_sys.clone(), self.dft_cap);
 
             for l in &self.layers {

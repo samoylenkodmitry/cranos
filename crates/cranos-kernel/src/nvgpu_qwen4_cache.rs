@@ -18,6 +18,7 @@ use cranos_runtime::expert_cache::{
     CacheBucketState, CacheLookup, CacheSlotEntry, ExpertCacheDirectory, ExpertSlabBackend,
     INVALID_CACHE_SLOT, MAX_CACHE_EXPERTS, MAX_CACHE_LAYERS, SHARED_CACHE_SLAB_BYTES,
 };
+use cranos_runtime::nvgpu_host_hotpath::select_top_missed_experts_by_freq;
 use cranos_runtime::vram_layout::{
     CacheLimit, PartClass, SHARED_CACHE_HEADROOM_MIB, divide_parts,
 };
@@ -674,21 +675,13 @@ impl ExpertVramCache {
         let max_if_cold = max_if_warm
             .max(if b_tok > 1 { 6 } else { max_if_warm })
             .min(self.inflight_sems.len());
-        let n_cand = miss_eids.len().min(64);
         let mut order = [0usize; 64];
-        order[..n_cand].copy_from_slice(&miss_eids[..n_cand]);
-        for i in 0..n_cand.min(cold_cap) {
-            let mut best = i;
-            let mut bf = self.dir.freq[layer][order[i]];
-            for j in (i + 1)..n_cand {
-                let fj = self.dir.freq[layer][order[j]];
-                if fj > bf {
-                    bf = fj;
-                    best = j;
-                }
-            }
-            order.swap(i, best);
-        }
+        let n_cand = select_top_missed_experts_by_freq(
+            miss_eids,
+            &self.dir.freq[layer],
+            cold_cap,
+            &mut order,
+        );
         let m = self.meta[bi_u];
         let mut promoted = 0usize;
         let mut warm_promoted = 0usize;

@@ -93,6 +93,7 @@ pub mod kept_close;
 pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_services_hotpath;
 pub mod nvenc_bridge;
+pub mod nvgpu_host_hotpath;
 pub mod openai_sse;
 pub mod tool_json_hotpath;
 pub mod uefi_mmio;

@@ -1,0 +1,47 @@
+# Check of a running CranOS
+
+`scripts/check_running.py` checks the CranOS that runs on a computer and compares its times with an earlier version. Run it after each installation. It needs no preparation and no root. It never restarts the computer.
+
+```sh
+export CRANOS_TOKEN=...  # Only for a CranOS with a token.
+python3 scripts/check_running.py --host ADDRESS --folder ~/cranos-checks \
+  --linux "Name in the launcher" \
+  --windows 'C:\Windows\System32\charmap.exe' --disk vol0:/cranos/windows.img \
+  --model model.gguf --need linux,windows,model
+```
+
+The script leaves out a part without its argument. `--need` makes a part that did not run a failure. `--card` names a Linux program that draws with the graphics card. It opens beside the model. `--folder` holds the numbers of all runs. It must be outside of the repository, because the evidence of a failed step has names of windows and lines of the log.
+
+## Steps
+
+| Step | A failure |
+| --- | --- |
+| Start of the computer | CranOS crashed since the last check. |
+| Stored systems | The stored Linux or Windows is missing, or CranOS prepares one now. |
+| A Linux program | A start did not come from the stored Linux. The program shows no typed text or does not end. |
+| A Windows program | A start did not come from the stored copy. An interrupt woke no processor. The program draws nothing after a key. |
+| The model | It does not run on the chosen device. It gives no answer after a stopped one. |
+| A program starts beside the model | The model stops, or the desktop stands still for 100 ms. |
+| The model starts beside a program | The same, or the program shows no typed text any more. |
+| Everything ends | A program, memory or a new error in the log stays. |
+
+The first start of a program can read the disk, so it has its own number. The script takes the middle value of three later starts.
+
+## Result
+
+The script compares with the last run of another version. `--against` names a version. The name of a version is the time of its build, or the text of `--version`. A time is worse when each new value lies outside of the old ones and the middle value moved by more than the limit in `LIMITS`.
+
+The exit code is 0 without a finding, 1 after a failed step and 2 when only a time got worse.
+
+## Limits for the computer of a person
+
+- The script ends only what it started. It opens no Windows program and no model beside one of a person. The step then counts as "not run".
+- The Linux program opens in a temporary session. It changes no home and keeps no memory.
+- The script types only into its own window in front.
+- It stores a picture of the screen only with `--pictures`.
+- The end of the model clears the chat. A text that waits in the input field of the chat goes away too.
+- It stops at 100 °C and waits up to a minute for 92 °C before each measurement.
+
+## Tests
+
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with twelve faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

@@ -3,13 +3,16 @@
 
 The first boot runs no application. The second has no RAM from the first. Each
 disk contains only one of the two launch scripts. Both write the same private
-path, so a shared writable guest or a stale mounted root fails this test.
+path, so a shared writable guest or a stale mounted root fails this test. The second boot also runs
+check_running.py, the check of a CranOS that runs on real hardware. Its other parts need a stored Windows and a
+graphics card.
 
 With --service the first program uses the graphics card. CranOS then starts the graphics service of
 gpu_service/build_software.py. The service takes two of the seven cores for guests. The stored Linux keeps its
 seven processors. Both programs keep the processors of their settings.
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -107,6 +110,16 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
+def check_running(port, args, *words):
+    """Run the check of a running CranOS. Return its exit code and its output."""
+    done = subprocess.run([sys.executable, Path(__file__).with_name("check_running.py"), "--host", "127.0.0.1",
+                           "--port", str(port), "--folder", args.capture.resolve() / "running", "--linux",
+                           "Calculator second", "--starts", "1", *words], text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=300, env={**os.environ, "CRANOS_TOKEN": ""})
+    print(done.stdout, flush=True)
+    return done.returncode, done.stdout
+
+
 def exercise(tmp, args, stored):
     proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
                                  memory_mib=12288 if args.service else 8192)
@@ -139,6 +152,15 @@ def exercise(tmp, args, stored):
         trace = log.read_text(errors="replace")
         assert "[linux-base] preparing" not in trace and "[linux-base] ready from storage" in trace, trace[-2000:]
         assert trace.count(f"forked '{KEY}'") == 2 + int(args.wine)
+        for surface in surfaces(desktop.get("/vm/window")):
+            desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+        wait_for("end of the programs", lambda: not surfaces(desktop.get("/vm/window")))
+        code, text = check_running(port, args, "--need", "linux")
+        assert code == 0, "the check of a running CranOS failed"
+        desktop.client.delete("/vm/snapshots", {})
+        code, text = check_running(port, args)
+        assert code == 1 and "FAIL stored systems" in text, "a CranOS without its stored Linux passed"
+        print("PASS check_running.py, also without the stored Linux", flush=True)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:
         proc.terminate()

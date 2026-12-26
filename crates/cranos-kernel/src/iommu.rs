@@ -13,13 +13,15 @@ use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::kernel_iommu_s3_handoff_hotpath::{
+    IommuAmdDirect, IvrsIvhdHeader, decode_pci_bar_raw, gop_overlaps_ram_range, parse_ivrs_first_ivhd,
+    parse_pci_bridge_bus_range, write_iommu_direct_status_json_into,
+};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
-    IommuAmdViView, IommuDriverProbeView, IommuGpuFuncView, IommuHandoffView,
-    IommuStatusHeaderView, IommuVtdScopeView, IommuVtdUnitView, IommuVtdView,
-    IommuWindowProbeView, write_iommu_driver_probe_json_into, write_iommu_gpa_capacity_err_into,
-    write_iommu_handoff_json_into, write_iommu_hex_err_into, write_iommu_ivhd_cap_err_into,
-    write_iommu_ivhd_vendor_err_into, write_iommu_map_err_into, write_iommu_status_json_into,
-    write_iommu_vtd_unresponsive_err_into, write_pci_bar_error_into,
+    IommuDriverProbeView, IommuHandoffView, IommuStatusHeaderView, IommuWindowProbeView,
+    write_iommu_driver_probe_json_into, write_iommu_gpa_capacity_err_into,
+    write_iommu_handoff_json_into, write_iommu_ivhd_cap_err_into, write_iommu_ivhd_vendor_err_into,
+    write_iommu_map_err_into, write_iommu_vtd_unresponsive_err_into, write_pci_bar_error_into,
     write_pci_bar_geometry_err_into, write_pci_bar_type_err_into, write_pci_bdf_error_into,
     write_pci_edu_mismatch_into, write_pci_msix_bounds_err_into, write_pci_msix_map_err_into,
     write_pci_vid_did_mismatch_into, write_storage_text_parts_into, write_u64_framed_err_into,
@@ -145,7 +147,7 @@ struct IommuRings {
     io_pml4_pa: u64,
     io_pdpt_pa: u64,
     io_pd_pas: [u64; MAX_IOPT_PD_PAGES],
-    /// The pages for a [`ReadWindow`], one after the other.
+    // The pages for a `ReadWindow`, one after the other.
     io_window_pds_pa: u64,
     io_driver_pts: [u64; MAX_DRIVER_IOPT_PT_PAGES],
     driver_probe_mapped_pa: u64,
@@ -203,7 +205,7 @@ pub fn is_quarantined() -> bool {
 
 /// Returns whether ACPI AMD-Vi (`IVRS`) or Intel VT-d (`DMAR`) hardware is present and unquarantined.
 pub fn hw_present() -> bool {
-    !is_quarantined() && (probe_ivrs().is_ok() || probe_dmar().is_ok())
+    !is_quarantined() && (probe_ivrs_validated().is_ok() || check_dmar_present().is_ok())
 }
 
 /// Returns whether this host can attach a live 4 KiB-granular hardware per-driver IOMMU isolation
@@ -211,8 +213,8 @@ pub fn hw_present() -> bool {
 pub fn pci_isolatable() -> bool {
     !is_quarantined()
         && (active_driver_domain_bdf().is_some()
-            || probe_ivrs().is_ok()
-            || probe_vtd_any_isolatable().is_ok())
+            || probe_ivrs_validated().is_ok()
+            || check_vtd_any_isolatable().is_ok())
 }
 
 /// Returns the PCI `(bus, dev, func)` currently confined by an active per-driver IOMMU domain.
@@ -743,47 +745,6 @@ pub fn driver_msi_slot_counts() -> (usize, usize) {
     (slots.active_count(), slots.quarantined_count())
 }
 
-fn rd_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-fn rd_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-fn rd_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
-}
-
-#[inline]
-unsafe fn mmio_rd32(base: u64, off: u64) -> u32 {
-    unsafe { read_volatile((base + off) as *const u32) }
-}
-
-#[inline]
-unsafe fn mmio_wr32(base: u64, off: u64, val: u32) {
-    unsafe { write_volatile((base + off) as *mut u32, val) }
-}
-
-#[inline]
-unsafe fn mmio_rd64(base: u64, off: u64) -> u64 {
-    unsafe { read_volatile((base + off) as *const u64) }
-}
-
-#[inline]
-unsafe fn mmio_wr64(base: u64, off: u64, val: u64) {
-    unsafe { write_volatile((base + off) as *mut u64, val) }
-}
-
 fn find_pci_cap(bus: u8, dev: u8, func: u8, cap_id: u8) -> Option<u8> {
     let status = (pci_read32(bus, dev, func, 0x04) >> 16) as u16;
     if (status & (1 << 4)) == 0 {
@@ -843,12 +804,32 @@ fn quiesce_pci_dma(bus: u8, dev: u8, func: u8) -> bool {
     }
 }
 
+#[inline]
+unsafe fn mmio_rd32(base: u64, off: u64) -> u32 {
+    unsafe { read_volatile((base + off) as *const u32) }
+}
+
+#[inline]
+unsafe fn mmio_wr32(base: u64, off: u64, val: u32) {
+    unsafe { write_volatile((base + off) as *mut u32, val) }
+}
+
+#[inline]
+unsafe fn mmio_rd64(base: u64, off: u64) -> u64 {
+    unsafe { read_volatile((base + off) as *const u64) }
+}
+
+#[inline]
+unsafe fn mmio_wr64(base: u64, off: u64, val: u64) {
+    unsafe { write_volatile((base + off) as *mut u64, val) }
+}
+
 fn discover_nvidia_slot_funcs() -> Vec<PciFuncInfo> {
     let devs = ring0::gpu_devices();
     let Some(primary) = devs.iter().find(|d| d.vendor == NVIDIA_VENDOR_ID) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(4);
     for func in 0..8u8 {
         let id = pci_read32(primary.bus, primary.dev, func, 0x00);
         let vendor = (id & 0xFFFF) as u16;
@@ -871,95 +852,78 @@ fn discover_nvidia_slot_funcs() -> Vec<PciFuncInfo> {
     out
 }
 
-/// Probes the firmware ACPI `IVRS` table and maps the primary AMD-Vi MMIO aperture uncached.
-pub fn probe_ivrs() -> Result<IommuInfo, String> {
+fn probe_ivrs_validated() -> Result<(IvrsIvhdHeader, u64, u64, u64), String> {
     let tbl = acpi::find_table_bytes(b"IVRS")
         .ok_or_else(|| String::from("ACPI IVRS table not advertised (AMD-Vi unavailable)"))?;
-    if tbl.len() < 48 + 24 {
+    let ivhd = parse_ivrs_first_ivhd(&tbl).map_err(|err| {
         let mut msg = String::new();
-        write_u64_framed_err_into("ACPI IVRS table truncated (", tbl.len() as u64, " B)", &mut msg);
+        err.write_message_into(&mut msg);
+        msg
+    })?;
+    let (bus, dev, func) = ivhd.iommu_bdf;
+    let vendor = (pci_read32(bus, dev, func, 0x00) & 0xFFFF) as u16;
+    if vendor != AMD_VENDOR_ID {
+        let mut msg = String::new();
+        write_iommu_ivhd_vendor_err_into((bus, dev, func), vendor, &mut msg);
         return Err(msg);
     }
-    let ivinfo = rd_u32(&tbl, 36);
-    let efr_supported = (ivinfo & 1) != 0;
-    let pa_bits = ((ivinfo >> 8) & 0x7F) as u8;
-    let va_bits = ((ivinfo >> 15) & 0x7F) as u8;
-
-    let mut off = 48usize;
-    while off + 24 <= tbl.len() {
-        let ivhd_type = tbl[off];
-        let entry_len = rd_u16(&tbl, off + 2) as usize;
-        if entry_len < 24 || off + entry_len > tbl.len() {
-            break;
-        }
-        if matches!(ivhd_type, 0x10 | 0x11 | 0x40) {
-            let devid = rd_u16(&tbl, off + 4);
-            let cap_off = rd_u16(&tbl, off + 6) as u8;
-            let mmio_base = rd_u64(&tbl, off + 8);
-            if mmio_base == 0 || (mmio_base & 0x3FFF) != 0 {
-                let mut msg = String::new();
-                write_iommu_hex_err_into("invalid AMD-Vi IVHD MMIO base ", mmio_base, "", &mut msg);
-                return Err(msg);
-            }
-            let bus = (devid >> 8) as u8;
-            let dev = ((devid >> 3) & 0x1F) as u8;
-            let func = (devid & 7) as u8;
-            let vendor = (pci_read32(bus, dev, func, 0x00) & 0xFFFF) as u16;
-            if vendor != AMD_VENDOR_ID {
-                let mut msg = String::new();
-                write_iommu_ivhd_vendor_err_into((bus, dev, func), vendor, &mut msg);
-                return Err(msg);
-            }
-            let cap_id = (pci_read32(bus, dev, func, cap_off) & 0xFF) as u8;
-            if cap_id != PCI_CAP_ID_SECDEV {
-                let mut msg = String::new();
-                write_iommu_ivhd_cap_err_into(cap_off, cap_id, &mut msg);
-                return Err(msg);
-            }
-            ring0::map_mmio_uc(mmio_base, MMIO_MAP_BYTES).map_err(|e| {
-                let mut msg = String::new();
-                write_iommu_map_err_into("map AMD-Vi MMIO ", mmio_base, e, &mut msg);
-                msg
-            })?;
-            let (ctrl, status, efr) = unsafe {
-                (
-                    mmio_rd64(mmio_base, MMIO_CONTROL_OFFSET),
-                    mmio_rd64(mmio_base, MMIO_STATUS_OFFSET),
-                    if efr_supported {
-                        mmio_rd64(mmio_base, MMIO_EXT_FEATURES_OFFSET)
-                    } else {
-                        0
-                    },
-                )
-            };
-            let qemu_ivrs_oem = &tbl[10..16] == b"BOCHS " || &tbl[10..16] == b"QEMU  ";
-            return Ok(IommuInfo {
-                ivrs_len: tbl.len(),
-                ivhd_type,
-                devid,
-                cap_off,
-                mmio_base,
-                va_bits,
-                pa_bits,
-                efr_supported,
-                ctrl,
-                status,
-                efr,
-                qemu_amdvi_devfn_quirk: crate::power::snapshot().is_hypervisor && qemu_ivrs_oem,
-                gpu_funcs: discover_nvidia_slot_funcs(),
-            });
-        }
-        off += entry_len;
+    let cap_id = (pci_read32(bus, dev, func, ivhd.cap_off) & 0xFF) as u8;
+    if cap_id != PCI_CAP_ID_SECDEV {
+        let mut msg = String::new();
+        write_iommu_ivhd_cap_err_into(ivhd.cap_off, cap_id, &mut msg);
+        return Err(msg);
     }
-    Err(String::from("ACPI IVRS contains no supported IVHD entry"))
+    ring0::map_mmio_uc(ivhd.mmio_base, MMIO_MAP_BYTES).map_err(|e| {
+        let mut msg = String::new();
+        write_iommu_map_err_into("map AMD-Vi MMIO ", ivhd.mmio_base, e, &mut msg);
+        msg
+    })?;
+    let (ctrl, status, efr) = unsafe {
+        (
+            mmio_rd64(ivhd.mmio_base, MMIO_CONTROL_OFFSET),
+            mmio_rd64(ivhd.mmio_base, MMIO_STATUS_OFFSET),
+            if ivhd.efr_supported {
+                mmio_rd64(ivhd.mmio_base, MMIO_EXT_FEATURES_OFFSET)
+            } else {
+                0
+            },
+        )
+    };
+    let qemu_amdvi_devfn_quirk = crate::power::snapshot().is_hypervisor && ivhd.qemu_ivrs_oem;
+    Ok((
+        IvrsIvhdHeader {
+            qemu_ivrs_oem: qemu_amdvi_devfn_quirk,
+            ..ivhd
+        },
+        ctrl,
+        status,
+        efr,
+    ))
 }
 
-/// Probes the firmware ACPI `DMAR` table (Intel VT-d) and snapshots MMIO capabilities for every DRHD.
-pub fn probe_dmar() -> Result<VtdInfo, String> {
-    let tbl = acpi::find_table_bytes(b"DMAR")
-        .ok_or_else(|| String::from("ACPI DMAR table not advertised (Intel VT-d unavailable)"))?;
-    let table = parse_dmar(&tbl)?;
-    let mut units = Vec::with_capacity(table.drhds.len());
+/// Probes the firmware ACPI `IVRS` table and maps the primary AMD-Vi MMIO aperture uncached.
+pub fn probe_ivrs() -> Result<IommuInfo, String> {
+    let (ivhd, ctrl, status, efr) = probe_ivrs_validated()?;
+    Ok(IommuInfo {
+        ivrs_len: ivhd.ivrs_len,
+        ivhd_type: ivhd.ivhd_type,
+        devid: ivhd.devid,
+        cap_off: ivhd.cap_off,
+        mmio_base: ivhd.mmio_base,
+        va_bits: ivhd.va_bits,
+        pa_bits: ivhd.pa_bits,
+        efr_supported: ivhd.efr_supported,
+        ctrl,
+        status,
+        efr,
+        qemu_amdvi_devfn_quirk: ivhd.qemu_ivrs_oem,
+        gpu_funcs: discover_nvidia_slot_funcs(),
+    })
+}
+
+fn probe_dmar_regs(table: &DmarTable, regs_out: &mut Vec<VtdRegSnapshot>) -> Result<(), String> {
+    regs_out.clear();
+    regs_out.reserve(table.drhds.len());
     for drhd in &table.drhds {
         let map_len = drhd.size_bytes.clamp(4096, 64 * 1024);
         ring0::map_mmio_uc(drhd.register_base, map_len).map_err(|e| {
@@ -980,21 +944,38 @@ pub fn probe_dmar() -> Result<VtdInfo, String> {
             write_iommu_vtd_unresponsive_err_into(drhd.register_base, regs.ver, regs.cap, &mut msg);
             return Err(msg);
         }
+        regs_out.push(regs);
+    }
+    Ok(())
+}
+
+fn check_dmar_present() -> Result<(DmarTable, Vec<VtdRegSnapshot>), String> {
+    let tbl = acpi::find_table_bytes(b"DMAR")
+        .ok_or_else(|| String::from("ACPI DMAR table not advertised (Intel VT-d unavailable)"))?;
+    let table = parse_dmar(&tbl)?;
+    let mut regs = Vec::new();
+    probe_dmar_regs(&table, &mut regs)?;
+    Ok((table, regs))
+}
+
+/// Probes the firmware ACPI `DMAR` table (Intel VT-d) and snapshots MMIO capabilities for every DRHD.
+pub fn probe_dmar() -> Result<VtdInfo, String> {
+    let (table, regs) = check_dmar_present()?;
+    let mut units = Vec::with_capacity(table.drhds.len());
+    for (drhd, reg) in table.drhds.iter().zip(regs) {
         units.push(VtdUnitInfo {
             drhd: drhd.clone(),
-            regs,
+            regs: reg,
         });
     }
     Ok(VtdInfo { table, units })
 }
 
-fn probe_vtd_any_isolatable() -> Result<VtdInfo, String> {
-    let info = probe_dmar()?;
-    for unit in &info.units {
-        if validate_vtd_unit_for_driver_isolation(&unit.drhd, unit.regs, info.table.host_addr_width)
-            .is_ok()
-        {
-            return Ok(info);
+fn check_vtd_any_isolatable() -> Result<(), String> {
+    let (table, regs) = check_dmar_present()?;
+    for (drhd, &reg) in table.drhds.iter().zip(&regs) {
+        if validate_vtd_unit_for_driver_isolation(drhd, reg, table.host_addr_width).is_ok() {
+            return Ok(());
         }
     }
     Err(String::from(
@@ -1004,19 +985,9 @@ fn probe_vtd_any_isolatable() -> Result<VtdInfo, String> {
 
 fn pci_bridge_bus_range(bus: u8, dev: u8, func: u8) -> Option<(u8, u8)> {
     let id = pci_read32(bus, dev, func, 0x00);
-    let vendor = (id & 0xFFFF) as u16;
-    if vendor == 0 || vendor == 0xFFFF {
-        return None;
-    }
-    let header_type = ((pci_read32(bus, dev, func, 0x0C) >> 16) & 0x7F) as u8;
-    if header_type != 1 {
-        return None;
-    }
-    let [primary, secondary, subordinate, _] = pci_read32(bus, dev, func, 0x18).to_le_bytes();
-    if primary != bus || secondary <= bus || subordinate < secondary {
-        return None;
-    }
-    Some((secondary, subordinate))
+    let hdr_reg = pci_read32(bus, dev, func, 0x0C);
+    let bus_reg = pci_read32(bus, dev, func, 0x18);
+    parse_pci_bridge_bus_range(id, hdr_reg, bus_reg, bus)
 }
 
 fn resolve_vtd_unit_for_target(
@@ -1514,7 +1485,7 @@ impl IommuHardware for BareMetalVtd {
 }
 
 fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
-    let mut bars = Vec::new();
+    let mut bars = Vec::with_capacity(16);
     for d in pci::devices() {
         let id = pci_read32(d.bus, d.dev, d.func, 0x00);
         if id == 0xFFFF_FFFF || (id & 0xFFFF) == 0xFFFF {
@@ -1527,8 +1498,8 @@ fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
         }
         let header_type = ((hdr_reg >> 16) & 0x7F) as u8;
         let bar_count: u8 = match header_type {
-            0x00 => 6, // Standard PCI endpoint (BAR0..BAR5)
-            0x01 => 2, // PCI-to-PCI bridge (only BAR0..BAR1; 0x18..0x24 are bus/window regs)
+            0x00 => 6,
+            0x01 => 2,
             _ => 0,
         };
         let mem_enabled = (cmd_status & u32::from(PCI_CMD_MEM_SPACE)) != 0;
@@ -1536,45 +1507,19 @@ fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
         let mut bar = 0u8;
         while bar < bar_count {
             let lo = pci_read32(d.bus, d.dev, d.func, 0x10 + bar * 4);
-            if lo == 0 || lo == 0xFFFF_FFFF || (lo & 1) != 0 {
-                bar += 1;
-                continue;
-            }
-            let is_64 = ((lo >> 1) & 0x3) == 2;
-            let base_lo = u64::from(lo & !0xFu32);
-            if is_64 && bar + 1 < bar_count {
-                let hi_raw = pci_read32(d.bus, d.dev, d.func, 0x10 + (bar + 1) * 4);
-                if hi_raw != 0xFFFF_FFFF {
-                    let addr = base_lo | (u64::from(hi_raw) << 32);
-                    if addr != 0 {
-                        bars.push(PciMmioBarInfo {
-                            bus: d.bus,
-                            dev: d.dev,
-                            func: d.func,
-                            is_display,
-                            mem_enabled,
-                            is_64: true,
-                            bar_base: addr,
-                            bar_size: None,
-                        });
-                    }
-                }
-                bar += 2;
-            } else {
-                if base_lo != 0 {
-                    bars.push(PciMmioBarInfo {
-                        bus: d.bus,
-                        dev: d.dev,
-                        func: d.func,
-                        is_display,
-                        mem_enabled,
-                        is_64: false,
-                        bar_base: base_lo,
-                        bar_size: None,
-                    });
-                }
-                bar += 1;
-            }
+            let can_64 = ((lo >> 1) & 0x3) == 2 && bar + 1 < bar_count && (lo & 1) == 0 && lo != 0xFFFF_FFFF;
+            let hi = can_64.then(|| pci_read32(d.bus, d.dev, d.func, 0x10 + (bar + 1) * 4));
+            bar += decode_pci_bar_raw(
+                d.bus,
+                d.dev,
+                d.func,
+                lo,
+                hi,
+                bar + 1 < bar_count,
+                is_display,
+                mem_enabled,
+                &mut bars,
+            );
         }
     }
     bars
@@ -1582,18 +1527,9 @@ fn read_all_pci_mmio_bars() -> Vec<PciMmioBarInfo> {
 
 fn boot_display_evidence() -> BootDisplayEvidence {
     let (fb_phys, fb_size, _, _, _, _) = forensics::gop_framebuffer_info();
-    let gop_in_ram = if fb_phys != 0 && fb_size != 0 {
-        let fb_end = fb_phys.saturating_add(fb_size);
-        forensics::memory_map_snapshot().iter().any(|&(start, len, kind)| {
-            // MemoryKind: Usable=0, AcpiReclaimable=2, Kernel=4, ModelWeights=5, BootReclaimable=6
-            matches!(kind, 0 | 2 | 4 | 5 | 6)
-                && len != 0
-                && fb_phys < start.saturating_add(len)
-                && start < fb_end
-        })
-    } else {
-        false
-    };
+    let gop_in_ram = fb_phys != 0
+        && fb_size != 0
+        && gop_overlaps_ram_range(fb_phys, fb_size, &forensics::memory_map_snapshot());
     BootDisplayEvidence {
         gop_fb_phys: fb_phys,
         gop_fb_bytes: fb_size,
@@ -1725,6 +1661,17 @@ fn get_or_alloc_rings() -> Result<&'static IommuRings, String> {
     }
 }
 
+#[inline]
+unsafe fn write_dte_unlocked(dev_table_pa: u64, devid: u16, words: [u64; 4]) {
+    let ptr = (dev_table_pa + (devid as u64) * 32) as *mut u64;
+    unsafe {
+        write_volatile(ptr.add(3), words[3]);
+        write_volatile(ptr.add(2), words[2]);
+        write_volatile(ptr.add(1), words[1]);
+        write_volatile(ptr, words[0]);
+    }
+}
+
 unsafe fn write_dte(dev_table_pa: u64, devid: u16, words: [u64; 4]) {
     let ptr = (dev_table_pa + (devid as u64) * 32) as *mut u64;
     unsafe {
@@ -1835,8 +1782,8 @@ unsafe fn zero_io_pt(rings: &IommuRings) {
     fence(Ordering::SeqCst);
 }
 
-/// Writes the table of the window while the IOMMU works with it. The pages are complete before the first entry
-/// leads to them. `None` removes these entries, so the pages stay unreachable after the next flush.
+// Writes the table of the window while the IOMMU works with it. The pages are complete before the first entry
+// leads to them. `None` removes these entries, so the pages stay unreachable after the next flush.
 unsafe fn write_window_tables(rings: &IommuRings, window: Option<ReadWindow>) {
     let first = (rings.io_pdpt_pa as *mut u64).wrapping_add((READ_WINDOW_GPA >> 30) as usize);
     unsafe {
@@ -1906,8 +1853,9 @@ impl IommuHardware for BareMetalIommu {
                 IoptMapping::Driver4Kib => build_io_pt_4kib(self.rings, guest_hpa, guest_bytes),
             }
             for id in 0..=u16::MAX {
-                write_dte(self.rings.dev_table_pa, id, pt_dte);
+                write_dte_unlocked(self.rings.dev_table_pa, id, pt_dte);
             }
+            fence(Ordering::Release);
             for func in funcs {
                 write_dte(self.rings.dev_table_pa, func.devid(), iso_dte);
             }
@@ -2638,9 +2586,9 @@ impl DriverPciIsolationGuard {
         Ok(guard)
     }
 
-    /// Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
-    /// `canary_pa`) and attaches `lease.target()` into `DRIVER_PCI_DOMID` (AMD-Vi or Intel VT-d)
-    /// with `PCI_COMMAND` still silenced.
+    // Acquires `IOMMU_BUSY` before exposing the dedicated probe scratch pages (`mapped_pa`,
+    // `canary_pa`) and attaches `lease.target()` into `DRIVER_PCI_DOMID` (AMD-Vi or Intel VT-d)
+    // with `PCI_COMMAND` still silenced.
     fn attach_probe_scratch(lease: &PciFunctionLease) -> Result<(Self, u64, u64), String> {
         if let Ok(info) = probe_ivrs() {
             let (guard, rings) = Self::attach_amd_driver_inner(
@@ -2823,109 +2771,44 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
 
 /// Formats firmware AMD-Vi (`IVRS`) and Intel VT-d (`DMAR`) IOMMU capability state as JSON.
 pub fn status_json() -> String {
+    let (msi_active, msi_quarantined) = driver_msi_slot_counts();
     let hdr = IommuStatusHeaderView {
         busy: is_busy(),
         active_driver_bdf: active_driver_domain_bdf(),
         quarantined: is_quarantined(),
-        driver_msi_active_slots: driver_msi_slot_counts().0,
-        driver_msi_quarantined_slots: driver_msi_slot_counts().1,
+        driver_msi_active_slots: msi_active,
+        driver_msi_quarantined_slots: msi_quarantined,
     };
     let amd = probe_ivrs();
-    let intel = probe_dmar();
+    let intel = check_dmar_present();
 
-    let mut gpu_views: Vec<IommuGpuFuncView> = Vec::new();
     let amd_view = match &amd {
-        Ok(info) => {
-            gpu_views.reserve_exact(info.gpu_funcs.len());
-            for f in &info.gpu_funcs {
-                gpu_views.push(IommuGpuFuncView {
-                    bus: f.bus,
-                    dev: f.dev,
-                    func: f.func,
-                    devid: f.devid(),
-                    vendor: f.vendor,
-                    device: f.device,
-                    flr_supported: f.flr_supported,
-                });
-            }
-            Ok(IommuAmdViView {
-                ivrs_len: info.ivrs_len,
-                ivhd_type: info.ivhd_type,
-                devid: info.devid,
-                cap_off: info.cap_off,
-                mmio_base: info.mmio_base,
-                va_bits: info.va_bits,
-                pa_bits: info.pa_bits,
-                efr_supported: info.efr_supported,
-                ctrl: info.ctrl,
-                status: info.status,
-                efr: info.efr,
-                gpu_funcs: &gpu_views,
-            })
-        }
+        Ok(info) => Ok(IommuAmdDirect {
+            ivrs_len: info.ivrs_len,
+            ivhd_type: info.ivhd_type,
+            devid: info.devid,
+            cap_off: info.cap_off,
+            mmio_base: info.mmio_base,
+            va_bits: info.va_bits,
+            pa_bits: info.pa_bits,
+            efr_supported: info.efr_supported,
+            ctrl: info.ctrl,
+            status: info.status,
+            efr: info.efr,
+            gpu_funcs: &info.gpu_funcs,
+        }),
         Err(e) => Err(e.as_str()),
     };
-
-    let mut scope_views: Vec<IommuVtdScopeView<'_>> = Vec::new();
-    let mut scope_ranges: Vec<(usize, usize)> = Vec::new();
-    if let Ok(vtd) = &intel {
-        for u in &vtd.units {
-            let start = scope_views.len();
-            for s in &u.drhd.scopes {
-                scope_views.push(IommuVtdScopeView {
-                    scope_type: s.scope_type,
-                    enum_id: s.enum_id,
-                    start_bus: s.start_bus,
-                    path: &s.path,
-                });
-            }
-            scope_ranges.push((start, scope_views.len()));
-        }
-    }
-    let mut unit_views: Vec<IommuVtdUnitView<'_>> = Vec::new();
     let vtd_view = match &intel {
-        Ok(vtd) => {
-            unit_views.reserve_exact(vtd.units.len());
-            for (u, &(start, end)) in vtd.units.iter().zip(scope_ranges.iter()) {
-                unit_views.push(IommuVtdUnitView {
-                    segment: u.drhd.segment,
-                    register_base: u.drhd.register_base,
-                    size_bytes: u.drhd.size_bytes,
-                    include_pci_all: u.drhd.include_pci_all,
-                    ver_major: u.regs.ver_major(),
-                    ver_minor: u.regs.ver_minor(),
-                    cap: u.regs.cap,
-                    ecap: u.regs.ecap,
-                    gsts: u.regs.gsts,
-                    ndoms: u.regs.ndoms(),
-                    sagaw: u.regs.sagaw(),
-                    mgaw: u.regs.mgaw(),
-                    qi_sup: u.regs.qi_supported(),
-                    ir_sup: u.regs.ir_supported(),
-                    pt_sup: u.regs.pt_supported(),
-                    translation_enabled: u.regs.translation_enabled(),
-                    scopes: &scope_views[start..end],
-                });
-            }
-            Ok(IommuVtdView {
-                dmar_len: vtd.table.len,
-                host_addr_width: vtd.table.host_addr_width,
-                flags: vtd.table.flags,
-                intr_remap: vtd.table.intr_remap,
-                x2apic_opt_out: vtd.table.x2apic_opt_out,
-                rmrr_count: vtd.table.rmrrs.len(),
-                other_structures: vtd.table.other_structures,
-                units: &unit_views,
-            })
-        }
+        Ok((table, regs)) => Ok((table, regs.as_slice())),
         Err(e) => Err(e.as_str()),
     };
 
     let mut out = String::with_capacity(1024);
-    write_iommu_status_json_into(
+    write_iommu_direct_status_json_into(
         &hdr,
         amd_view.as_ref().map_err(|e| *e),
-        vtd_view.as_ref().map_err(|e| *e),
+        vtd_view,
         &mut out,
     );
     out
@@ -2977,9 +2860,9 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     Ok(base)
 }
 
-/// What the test device could do with a [`ReadWindow`].
+// What the test device could do with a `ReadWindow`.
 struct WindowProbe {
-    /// No transfer hangs.
+    // No transfer hangs.
     idle: bool,
     read_ok: bool,
     write_refused: bool,
@@ -2992,8 +2875,8 @@ impl WindowProbe {
         self.idle && self.read_ok && self.write_refused && self.closed && self.read_after_close_refused
     }
 
-    /// Shows a page of 2 MiB to the device. The device tries to write there. Then it copies 64 bytes from there to
-    /// `target_iova` through its own buffer. After the end of the window it tries to read again.
+    // Shows a page of 2 MiB to the device. The device tries to write there. Then it copies 64 bytes from there to
+    // `target_iova` through its own buffer. After the end of the window it tries to read again.
     fn run(guard: &mut DriverPciIsolationGuard, bar0: u64, target_iova: u64, target: u64) -> Result<Self, String> {
         const BYTES: usize = 64;
         const EDU_BUF: u64 = EDU_DMA_BUF_OFFSET + 1024;

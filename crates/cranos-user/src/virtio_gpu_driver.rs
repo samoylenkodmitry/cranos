@@ -11,6 +11,7 @@ use core::arch::asm;
 
 use cranos_runtime::driver_sdk::GrantInfoEntry;
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
+use cranos_runtime::kernel_iommu_s3_handoff_hotpath::{fill_bgra_chunk, fnv1a_two_band_bgra};
 use cranos_runtime::ld_userdrv_zygote_hotpath::{
     VgpuInfoView, write_vgpu_hex_resp_into, write_vgpu_info_into, write_vgpu_render_ok_into,
 };
@@ -46,13 +47,14 @@ const FB_HEIGHT: u32 = 64;
 const FB_BYTES: usize = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
 const FB_UPLOAD_CHUNK_BYTES: usize = 4096; // 16 rows per INT 0x81 DMA write (4 syscalls vs 64)
 const CMD_TIMEOUT_NS: u64 = 2_000_000_000;
+static ZEROS_512: [u8; 512] = [0u8; 512];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GpuError {
-    /// Device returned an explicit VirtIO-GPU protocol error (`0x12xx`) with consistent queue state;
-    /// service may return an error reply and keep serving subsequent requests.
+    // Device returned an explicit VirtIO-GPU protocol error (`0x12xx`) with consistent queue state;
+    // service may return an error reply and keep serving subsequent requests.
     Recoverable(u32),
-    /// Transport, DMA, timeout, or MSI-X ownership is uncertain; exit immediately for PCIe FLR.
+    // Transport, DMA, timeout, or MSI-X ownership is uncertain; exit immediately for PCIe FLR.
     Fatal(i32),
 }
 
@@ -120,16 +122,26 @@ impl VirtioGpu {
             return Err(GpuError::Fatal(223));
         }
         // Zero response buffer before submission so stale bytes can never pass as a reply.
-        let zeros = [0u8; 512];
-        let mut off = 0usize;
-        while off < resp.len() {
-            let chunk = (resp.len() - off).min(zeros.len());
-            if dma_write_inline(self.queue.dma_h, RESP_BUF_OFF + off as u32, &zeros[..chunk])
-                != chunk as i64
+        if resp.len() <= ZEROS_512.len() {
+            if dma_write_inline(self.queue.dma_h, RESP_BUF_OFF, &ZEROS_512[..resp.len()])
+                != resp.len() as i64
             {
                 return Err(GpuError::Fatal(223));
             }
-            off += chunk;
+        } else {
+            let mut off = 0usize;
+            while off < resp.len() {
+                let chunk = (resp.len() - off).min(ZEROS_512.len());
+                if dma_write_inline(
+                    self.queue.dma_h,
+                    RESP_BUF_OFF + off as u32,
+                    &ZEROS_512[..chunk],
+                ) != chunk as i64
+                {
+                    return Err(GpuError::Fatal(223));
+                }
+                off += chunk;
+            }
         }
         let req_iova = self.queue.info.iova_base + u64::from(REQ_BUF_OFF);
         let resp_iova = self.queue.info.iova_base + u64::from(RESP_BUF_OFF);
@@ -232,9 +244,9 @@ impl VirtioGpu {
         self.cmd_nodata(&flush)
     }
 
-    /// Renders a 64x64 two-band BGRA8 frame (`top_rgb` upper half, `bot_rgb` lower half) via
-    /// 4 KiB IOMMU-isolated backing IOVA + VirtIO-GPU 2D commands and flushes scanout 0.
-    /// Uploads the 16 KiB backing in four 4 KiB stack-framed DMA writes (16x fewer syscalls).
+    // Renders a 64x64 two-band BGRA8 frame (`top_rgb` upper half, `bot_rgb` lower half) via
+    // 4 KiB IOMMU-isolated backing IOVA + VirtIO-GPU 2D commands and flushes scanout 0.
+    // Uploads the 16 KiB backing in four 4 KiB stack-framed DMA writes using only 2 chunk fills.
     fn render_bands(
         &mut self,
         top_rgb: [u8; 3],
@@ -242,23 +254,18 @@ impl VirtioGpu {
     ) -> Result<(u32, u64, u32), GpuError> {
         let top_bgra = [top_rgb[2], top_rgb[1], top_rgb[0], 0xFF];
         let bot_bgra = [bot_rgb[2], bot_rgb[1], bot_rgb[0], 0xFF];
-        let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+        let fnv = fnv1a_two_band_bgra(
+            top_bgra,
+            bot_bgra,
+            ((FB_WIDTH as usize) * (FB_HEIGHT as usize)) / 2,
+        );
         let mut chunk_buf = [0u8; FB_UPLOAD_CHUNK_BYTES];
+        fill_bgra_chunk(&mut chunk_buf, top_bgra);
         let half_bytes = FB_BYTES / 2;
         for chunk_idx in 0..(FB_BYTES / FB_UPLOAD_CHUNK_BYTES) {
             let byte_off = chunk_idx * FB_UPLOAD_CHUNK_BYTES;
-            let px = if byte_off < half_bytes {
-                top_bgra
-            } else {
-                bot_bgra
-            };
-            let (pixels, _) = chunk_buf.as_chunks_mut::<4>();
-            for dst in pixels {
-                *dst = px;
-            }
-            for &b in &chunk_buf {
-                fnv ^= u64::from(b);
-                fnv = fnv.wrapping_mul(0x0000_0100_0000_01B3);
+            if byte_off == half_bytes && bot_bgra != top_bgra {
+                fill_bgra_chunk(&mut chunk_buf, bot_bgra);
             }
             let off = FB_BACKING_OFF + byte_off as u32;
             if dma_write_inline(self.queue.dma_h, off, &chunk_buf) != FB_UPLOAD_CHUNK_BYTES as i64 {
@@ -384,9 +391,9 @@ fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
     (cranos_runtime::driver_sdk::hex_decode_into(s, &mut rgb) == Some(3)).then_some(rgb)
 }
 
-/// One-shot trial probe for VirtIO 1.0 PCIe GPU (`1af4:1050`): verifies HPA masking, queries
-/// scanout display info, renders a 64x64 BGRA8 frame over 4 KiB IOMMU + physical MSI-X, and resets
-/// cleanly for hardware PCIe FLR verification before installation.
+// One-shot trial probe for VirtIO 1.0 PCIe GPU (`1af4:1050`): verifies HPA masking, queries
+// scanout display info, renders a 64x64 BGRA8 frame over 4 KiB IOMMU + physical MSI-X, and resets
+// cleanly for hardware PCIe FLR verification before installation.
 pub(crate) fn run_pci_vgpu_probe(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,
@@ -432,13 +439,13 @@ pub(crate) fn run_pci_vgpu_probe(
     0
 }
 
-/// Long-lived Ring-3 PCIe VirtIO-GPU driver service daemon (`1af4:1050`):
-/// - `info` -> returns scanout geometry, frame count, active resource, and MSI-X IRQ count
-/// - `render <top_rrggbb> <bot_rrggbb>` -> renders 64x64 two-band frame via IOMMU DMA + MSI-X
-/// - `bad_res` -> flushes invalid resource ID `999999` and proves recoverable VirtIO error handling
-/// - `crash` -> `#UD` crash to verify supervisor PCIe FLR recovery and restart
-/// - `spin` -> tight loop to verify mid-op cancel + stop hardware PCIe FLR teardown
-/// - `oob` -> out-of-bounds DMA targeting `iova_base + mapped_bytes` for hardware IOMMU quarantine
+// Long-lived Ring-3 PCIe VirtIO-GPU driver service daemon (`1af4:1050`):
+// - `info` -> returns scanout geometry, frame count, active resource, and MSI-X IRQ count
+// - `render <top_rrggbb> <bot_rrggbb>` -> renders 64x64 two-band frame via IOMMU DMA + MSI-X
+// - `bad_res` -> flushes invalid resource ID `999999` and proves recoverable VirtIO error handling
+// - `crash` -> `#UD` crash to verify supervisor PCIe FLR recovery and restart
+// - `spin` -> tight loop to verify mid-op cancel + stop hardware PCIe FLR teardown
+// - `oob` -> out-of-bounds DMA targeting `iova_base + mapped_bytes` for hardware IOMMU quarantine
 pub(crate) fn run_service_vgpu(
     mmio: GrantInfoEntry,
     dma: GrantInfoEntry,

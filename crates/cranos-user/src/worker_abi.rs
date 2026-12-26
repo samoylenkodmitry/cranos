@@ -366,6 +366,79 @@ pub fn service_ipc(req: &[u8], out: &mut [u8]) -> i64 {
     }
 }
 
+fn service_ipc_exchange<'a>(
+    req_id: u64,
+    expected_kind: cranos_runtime::service_ipc::ServiceKind,
+    expected_op: u16,
+    req_bytes: &[u8],
+    rx_scratch: &'a mut [u8],
+) -> core::result::Result<
+    core::result::Result<cranos_runtime::service_ipc::ServiceResponseRef<'a>, i64>,
+    i64,
+> {
+    let n = service_ipc(req_bytes, rx_scratch);
+    if n < 0 {
+        return Err(n);
+    }
+    let Ok(reply_len) = usize::try_from(n) else {
+        return Err(EINVAL);
+    };
+    let Some(reply_slice) = rx_scratch.get(..reply_len) else {
+        return Err(EINVAL);
+    };
+    let (reply_req_id, kind, op, outcome) =
+        cranos_runtime::service_ipc::decode_response_ref(reply_slice)
+            .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
+    if reply_req_id != req_id || kind != expected_kind || op != expected_op {
+        return Err(EINVAL);
+    }
+    Ok(outcome)
+}
+
+/// Encodes borrowed `req`, performs a synchronous `SYS_SERVICE_IPC` round-trip into caller
+/// scratch buffers, and returns a zero-allocation borrowed response view bound to `rx_scratch`.
+pub fn service_ipc_call_ref<'a>(
+    req_id: u64,
+    req: &cranos_runtime::service_ipc::ServiceRequestRef<'_>,
+    tx_scratch: &mut [u8],
+    rx_scratch: &'a mut [u8],
+) -> core::result::Result<
+    core::result::Result<cranos_runtime::service_ipc::ServiceResponseRef<'a>, i64>,
+    i64,
+> {
+    let req_len = cranos_runtime::service_ipc::encode_request_ref_into(req_id, req, tx_scratch)
+        .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
+    service_ipc_exchange(
+        req_id,
+        req.kind(),
+        req.op(),
+        &tx_scratch[..req_len],
+        rx_scratch,
+    )
+}
+
+/// Encodes `req` into `tx_scratch`, performs a synchronous `SYS_SERVICE_IPC` round-trip, and
+/// returns a zero-allocation borrowed response view bound to `rx_scratch`.
+pub fn service_ipc_call_borrowed<'a>(
+    req_id: u64,
+    req: &cranos_runtime::service_ipc::ServiceRequest,
+    tx_scratch: &mut [u8],
+    rx_scratch: &'a mut [u8],
+) -> core::result::Result<
+    core::result::Result<cranos_runtime::service_ipc::ServiceResponseRef<'a>, i64>,
+    i64,
+> {
+    let req_len = cranos_runtime::service_ipc::encode_request_into(req_id, req, tx_scratch)
+        .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
+    service_ipc_exchange(
+        req_id,
+        req.kind(),
+        req.op(),
+        &tx_scratch[..req_len],
+        rx_scratch,
+    )
+}
+
 /// Encodes `req`, performs a synchronous `SYS_SERVICE_IPC` round-trip into caller scratch buffers,
 /// and strictly verifies the returned `req_id`, `kind`, and `op`.
 pub fn service_ipc_call(
@@ -377,23 +450,6 @@ pub fn service_ipc_call(
     core::result::Result<cranos_runtime::service_ipc::ServiceResponse, i64>,
     i64,
 > {
-    let req_len = cranos_runtime::service_ipc::encode_request_into(req_id, req, tx_scratch)
-        .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
-    let n = service_ipc(&tx_scratch[..req_len], rx_scratch);
-    if n < 0 {
-        return Err(n);
-    }
-    let Ok(reply_len) = usize::try_from(n) else {
-        return Err(EINVAL);
-    };
-    let Some(reply_slice) = rx_scratch.get(..reply_len) else {
-        return Err(EINVAL);
-    };
-    let (reply_req_id, kind, op, outcome) =
-        cranos_runtime::service_ipc::decode_response_frame(reply_slice)
-            .map_err(cranos_runtime::service_ipc::IpcCodecError::as_errno)?;
-    if reply_req_id != req_id || kind != req.kind() || op != req.op() {
-        return Err(EINVAL);
-    }
-    Ok(outcome)
+    service_ipc_call_borrowed(req_id, req, tx_scratch, rx_scratch)
+        .map(|outcome| outcome.map(|resp| resp.to_owned()))
 }

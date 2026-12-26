@@ -49,6 +49,14 @@ pub(crate) const DESC_RING_OFF: u32 = 0x0000;
 pub(crate) const AVAIL_RING_OFF: u32 = 0x1000;
 pub(crate) const USED_RING_OFF: u32 = 0x2000;
 
+fn dma_write_frame<const N: usize>(handle: u64, offset: u32, payload: &[u8]) -> i64 {
+    let mut frame = [0u8; N];
+    let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame) else {
+        return sys::EINVAL;
+    };
+    sys::drv_pci_dma_write(handle, &frame[..total])
+}
+
 // Zero-allocation Ring-3 PCI DMA write helper using a tight stack scratch buffer
 // (fast path avoids touching a full 4 KiB frame for small descriptor/ring updates).
 pub(crate) fn dma_write_inline(handle: u64, offset: u32, payload: &[u8]) -> i64 {
@@ -56,26 +64,29 @@ pub(crate) fn dma_write_inline(handle: u64, offset: u32, payload: &[u8]) -> i64 
         return sys::EINVAL;
     }
     if payload.len() <= 64 {
-        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 64];
-        let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame)
-        else {
-            return sys::EINVAL;
-        };
-        return sys::drv_pci_dma_write(handle, &frame[..total]);
+        return dma_write_frame::<{ PCI_DMA_BUF_HDR_LEN + 64 }>(handle, offset, payload);
     }
     if payload.len() <= 512 {
-        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 512];
-        let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame)
-        else {
-            return sys::EINVAL;
-        };
-        return sys::drv_pci_dma_write(handle, &frame[..total]);
+        return dma_write_frame::<{ PCI_DMA_BUF_HDR_LEN + 512 }>(handle, offset, payload);
     }
-    let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN];
-    let Some(total) = PciDmaBufHeader::encode_write_frame_into(offset, payload, &mut frame) else {
-        return sys::EINVAL;
-    };
-    sys::drv_pci_dma_write(handle, &frame[..total])
+    dma_write_frame::<{ PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN }>(handle, offset, payload)
+}
+
+fn dma_read_frame<const N: usize>(handle: u64, offset: u32, out: &mut [u8]) -> i64 {
+    let hdr = PciDmaBufHeader {
+        offset,
+        len: out.len() as u32,
+    }
+    .encode();
+    let total = PCI_DMA_BUF_HDR_LEN + out.len();
+    let mut frame = [0u8; N];
+    frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
+    let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
+    if ret > 0 {
+        let n = (ret as usize).min(out.len());
+        out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
+    }
+    ret
 }
 
 // Zero-allocation Ring-3 PCI DMA read helper using a tight stack scratch buffer
@@ -84,40 +95,13 @@ pub(crate) fn dma_read_inline(handle: u64, offset: u32, out: &mut [u8]) -> i64 {
     if out.is_empty() || out.len() > MAX_PCI_DMA_COPY_LEN {
         return sys::EINVAL;
     }
-    let hdr = PciDmaBufHeader {
-        offset,
-        len: out.len() as u32,
-    }
-    .encode();
-    let total = PCI_DMA_BUF_HDR_LEN + out.len();
     if out.len() <= 64 {
-        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 64];
-        frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
-        let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
-        if ret > 0 {
-            let n = (ret as usize).min(out.len());
-            out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
-        }
-        return ret;
+        return dma_read_frame::<{ PCI_DMA_BUF_HDR_LEN + 64 }>(handle, offset, out);
     }
     if out.len() <= 512 {
-        let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + 512];
-        frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
-        let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
-        if ret > 0 {
-            let n = (ret as usize).min(out.len());
-            out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
-        }
-        return ret;
+        return dma_read_frame::<{ PCI_DMA_BUF_HDR_LEN + 512 }>(handle, offset, out);
     }
-    let mut frame = [0u8; PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN];
-    frame[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr);
-    let ret = sys::drv_pci_dma_read(handle, &mut frame[..total]);
-    if ret > 0 {
-        let n = (ret as usize).min(out.len());
-        out[..n].copy_from_slice(&frame[PCI_DMA_BUF_HDR_LEN..PCI_DMA_BUF_HDR_LEN + n]);
-    }
-    ret
+    dma_read_frame::<{ PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN }>(handle, offset, out)
 }
 
 // Zero-allocation Ring-3 service IPC poll returning `(req_id, payload_len)` with payload stored
@@ -145,6 +129,14 @@ pub(crate) fn svc_poll_into(buf: &mut [u8]) -> Result<(u64, usize), i32> {
     }
 }
 
+fn svc_reply_frame<const N: usize>(hdr: &[u8; SVC_IPC_HDR_LEN], payload: &[u8]) -> i64 {
+    let total = SVC_IPC_HDR_LEN + payload.len();
+    let mut frame = [0u8; N];
+    frame[..SVC_IPC_HDR_LEN].copy_from_slice(hdr);
+    frame[SVC_IPC_HDR_LEN..total].copy_from_slice(payload);
+    sys::drv_svc_reply(&frame[..total])
+}
+
 // Zero-allocation Ring-3 service IPC reply framer using a stack scratch buffer.
 pub(crate) fn svc_reply_inline(req_id: u64, status: i32, payload: &[u8]) -> Result<(), i32> {
     if payload.len() > SVC_MAX_PAYLOAD_LEN {
@@ -156,17 +148,10 @@ pub(crate) fn svc_reply_inline(req_id: u64, status: i32, payload: &[u8]) -> Resu
         payload_len: payload.len() as u32,
     }
     .encode();
-    let total = SVC_IPC_HDR_LEN + payload.len();
     let rc = if payload.len() <= 256 {
-        let mut frame = [0u8; SVC_IPC_HDR_LEN + 256];
-        frame[..SVC_IPC_HDR_LEN].copy_from_slice(&hdr);
-        frame[SVC_IPC_HDR_LEN..total].copy_from_slice(payload);
-        sys::drv_svc_reply(&frame[..total])
+        svc_reply_frame::<{ SVC_IPC_HDR_LEN + 256 }>(&hdr, payload)
     } else {
-        let mut frame = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
-        frame[..SVC_IPC_HDR_LEN].copy_from_slice(&hdr);
-        frame[SVC_IPC_HDR_LEN..total].copy_from_slice(payload);
-        sys::drv_svc_reply(&frame[..total])
+        svc_reply_frame::<{ SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN }>(&hdr, payload)
     };
     if rc != 0 {
         eprintln!("drv_svc_reply failed: {rc}");
@@ -371,10 +356,10 @@ impl VirtioModernQueue {
             return Err(213);
         };
 
-        let zero_page = [0u8; 256];
-        if dma_write_inline(dma_h, DESC_RING_OFF, &zero_page) != 256
-            || dma_write_inline(dma_h, AVAIL_RING_OFF, &zero_page) != 256
-            || dma_write_inline(dma_h, USED_RING_OFF, &zero_page) != 256
+        static ZERO_256: [u8; 256] = [0u8; 256];
+        if dma_write_inline(dma_h, DESC_RING_OFF, &ZERO_256) != 256
+            || dma_write_inline(dma_h, AVAIL_RING_OFF, &ZERO_256) != 256
+            || dma_write_inline(dma_h, USED_RING_OFF, &ZERO_256) != 256
         {
             return Err(213);
         }
@@ -462,8 +447,8 @@ impl VirtioModernQueue {
         }
     }
 
-    /// Publishes descriptor chain `chain_bytes` at head 0, rings doorbell, waits for used ring
-    /// advancement + physical MSI-X delivery, verifies `used.id == 0`, and returns `(used_len, irqs)`.
+    // Publishes descriptor chain `chain_bytes` at head 0, rings doorbell, waits for used ring
+    // advancement + physical MSI-X delivery, verifies `used.id == 0`, and returns `(used_len, irqs)`.
     pub(crate) fn submit_and_wait(
         &mut self,
         chain_bytes: &[u8],

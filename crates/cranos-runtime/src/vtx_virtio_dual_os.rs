@@ -128,8 +128,8 @@ pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 pub const VTX_VMOD_QUEUE_MAX: u16 = 64;
 /// Maximum descriptor chain length per request (`16`, DoS/cycle guard).
 pub const VTX_VMOD_MAX_CHAIN: usize = 16;
-/// Maximum queues per VirtIO-PCI Modern device (`2`).
-pub const VTX_VMOD_MAX_QUEUES: usize = 2;
+/// Maximum queues per VirtIO-PCI Modern device (`4`).
+pub const VTX_VMOD_MAX_QUEUES: usize = 4;
 
 /// Maximum dirty sectors held inline in [`VtxCowSectorOverlay`] (`16` = 8 KiB).
 pub const VTX_VMOD_BLK_OVERLAY_CAP: usize = 16;

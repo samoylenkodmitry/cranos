@@ -447,6 +447,16 @@ pub struct NapiPollOutcome {
     pub work_remaining: bool,
 }
 
+/// Zero-allocation summary returned by [`MediatedNicHost::poll_napi_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NapiPollSummary {
+    pub rx_completed: usize,
+    pub tx_completed: usize,
+    pub irq_acknowledged: bool,
+    pub irq_masked: bool,
+    pub work_remaining: bool,
+}
+
 /// Deterministic fault injection modes for Ring-3 NIC harness validation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NetFaultMode {
@@ -507,6 +517,7 @@ struct RingRuntime<T> {
     head: usize,
     tail: usize,
     inflight: VecDeque<T>,
+    slot_refcnt: Vec<u16>,
 }
 
 impl<T> RingRuntime<T> {
@@ -515,7 +526,8 @@ impl<T> RingRuntime<T> {
             info,
             head: 0,
             tail: 0,
-            inflight: VecDeque::new(),
+            inflight: VecDeque::with_capacity(info.desc_count),
+            slot_refcnt: vec![0u16; info.desc_count],
         }
     }
 
@@ -531,6 +543,50 @@ impl<T> RingRuntime<T> {
 
     fn advance_head(&mut self) {
         self.head = (self.head + 1) % self.info.desc_count;
+    }
+
+    #[inline]
+    fn slot_range(&self, iova: u64, len: usize) -> Option<(usize, usize)> {
+        if len == 0 || self.info.buf_stride == 0 {
+            return None;
+        }
+        let off = usize::try_from(iova.checked_sub(self.info.buf_iova_start)?).ok()?;
+        let start = off / self.info.buf_stride;
+        let end = (off + len - 1) / self.info.buf_stride;
+        if end < self.slot_refcnt.len() {
+            Some((start, end))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn any_slot_occupied(&self, iova: u64, len: usize) -> bool {
+        let Some((start, end)) = self.slot_range(iova, len) else {
+            return true;
+        };
+        if start == end {
+            return self.slot_refcnt[start] != 0;
+        }
+        self.slot_refcnt[start..=end].iter().any(|&c| c != 0)
+    }
+
+    #[inline]
+    fn mark_occupied(&mut self, iova: u64, len: usize) {
+        if let Some((start, end)) = self.slot_range(iova, len) {
+            for c in &mut self.slot_refcnt[start..=end] {
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+
+    #[inline]
+    fn unmark_occupied(&mut self, iova: u64, len: usize) {
+        if let Some((start, end)) = self.slot_range(iova, len) {
+            for c in &mut self.slot_refcnt[start..=end] {
+                *c = c.saturating_sub(1);
+            }
+        }
     }
 }
 
@@ -565,6 +621,7 @@ pub struct MediatedNicHost {
     link: NetLinkConfig,
     loopback: bool,
     wire_rx_queue: VecDeque<Vec<u8>>,
+    wire_rx_pool: Vec<Vec<u8>>,
     irq_pending: bool,
     irq_masked: bool,
     irqs_this_tick: u32,
@@ -629,6 +686,7 @@ impl MediatedNicHost {
             },
             loopback: true,
             wire_rx_queue: VecDeque::new(),
+            wire_rx_pool: Vec::new(),
             irq_pending: false,
             irq_masked: false,
             irqs_this_tick: 0,
@@ -1022,7 +1080,8 @@ impl MediatedNicHost {
         validate_buffer_span(&rx.info, desc.buf_iova, len).inspect_err(|_| {
             self.blocked_invalid_requests += 1;
         })?;
-        if desc_overlaps_active_rx(&rx.inflight, desc.buf_iova, len)
+        if (rx.any_slot_occupied(desc.buf_iova, len)
+            && desc_overlaps_active_rx(&rx.inflight, desc.buf_iova, len))
             || self.tx_overlaps_span(desc.buf_iova, len)
         {
             self.blocked_invalid_requests += 1;
@@ -1035,6 +1094,7 @@ impl MediatedNicHost {
         }
         let rx = self.rx_ring.as_mut().expect("checked Some");
         let desc_index = rx.advance_tail();
+        rx.mark_occupied(desc.buf_iova, len);
         rx.inflight.push_back(PostedRxSlot {
             desc_index,
             buf_iova: desc.buf_iova,
@@ -1098,7 +1158,8 @@ impl MediatedNicHost {
         validate_buffer_span(&tx.info, desc.buf_iova, frame_bytes.len()).inspect_err(|_| {
             self.blocked_invalid_requests += 1;
         })?;
-        if desc_overlaps_active_tx(&tx.inflight, desc.buf_iova, frame_bytes.len())
+        if (tx.any_slot_occupied(desc.buf_iova, frame_bytes.len())
+            && desc_overlaps_active_tx(&tx.inflight, desc.buf_iova, frame_bytes.len()))
             || self.rx_overlaps_span(desc.buf_iova, frame_bytes.len())
         {
             self.blocked_invalid_requests += 1;
@@ -1132,6 +1193,7 @@ impl MediatedNicHost {
 
         let tx = self.tx_ring.as_mut().expect("checked Some");
         let desc_index = tx.advance_tail();
+        tx.mark_occupied(desc.buf_iova, frame_bytes.len());
         tx.inflight.push_back(PendingTxSlot {
             desc_index,
             buf_iova: desc.buf_iova,
@@ -1141,6 +1203,53 @@ impl MediatedNicHost {
         });
         self.grants.record_granted();
         Ok(desc_index)
+    }
+
+    fn alloc_wire_buf(&mut self, src: &[u8]) -> Vec<u8> {
+        let mut buf = self.wire_rx_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(src);
+        buf
+    }
+
+    fn recycle_wire_buf(&mut self, mut buf: Vec<u8>) {
+        if self.wire_rx_pool.len() < MAX_WIRE_RX_QUEUE {
+            buf.clear();
+            self.wire_rx_pool.push(buf);
+        }
+    }
+
+    /// Injects an incoming packet slice into the wire RX queue, reusing pooled packet buffers
+    /// with zero steady-state heap allocations.
+    pub fn enqueue_wire_rx_slice(
+        &mut self,
+        frame: &[u8],
+        now_ns: u64,
+    ) -> Result<(), NetDriverError> {
+        let max_len = ETH_HEADER_LEN + usize::from(self.link.mtu);
+        if !(MIN_ETH_FRAME_BYTES..=max_len).contains(&frame.len()) {
+            self.dropped_rx = self.dropped_rx.saturating_add(1);
+            return Err(NetDriverError::InvalidFrameSize {
+                len: frame.len(),
+                min: MIN_ETH_FRAME_BYTES,
+                max: max_len,
+            });
+        }
+        if self.fault_mode == NetFaultMode::DeviceDisconnected {
+            return Err(NetDriverError::DeviceDisconnected);
+        }
+        if !self.link.link_up || self.fault_mode == NetFaultMode::LinkDown {
+            self.dropped_rx = self.dropped_rx.saturating_add(1);
+            return Err(NetDriverError::LinkDown);
+        }
+        if self.wire_rx_queue.len() >= MAX_WIRE_RX_QUEUE {
+            self.dropped_rx = self.dropped_rx.saturating_add(1);
+            return Err(NetDriverError::RingFull);
+        }
+        let buf = self.alloc_wire_buf(frame);
+        self.wire_rx_queue.push_back(buf);
+        self.raise_irq(now_ns);
+        Ok(())
     }
 
     /// Injects an incoming packet from the external/loopback wire queue (clamping to `MAX_WIRE_RX_QUEUE`).
@@ -1170,8 +1279,7 @@ impl MediatedNicHost {
         Ok(())
     }
 
-    /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX delivery.
-    pub fn poll_napi(
+    fn poll_napi_prepare_and_retire_tx(
         &mut self,
         driver_id: u64,
         irq_grant: GrantHandle,
@@ -1179,7 +1287,7 @@ impl MediatedNicHost {
         tx_lease_id: RingLeaseId,
         budget: usize,
         now_ns: u64,
-    ) -> Result<NapiPollOutcome, NetDriverError> {
+    ) -> Result<usize, NetDriverError> {
         if budget == 0 || budget > MAX_NAPI_POLL_BUDGET {
             self.blocked_invalid_requests += 1;
             return Err(NetDriverError::InvalidArgument(
@@ -1231,7 +1339,6 @@ impl MediatedNicHost {
             return Err(NetDriverError::Unauthorized);
         }
 
-        // Evaluate injected faults & watchdog deadlines before completing rings.
         match self.fault_mode {
             NetFaultMode::DeviceDisconnected => return Err(NetDriverError::DeviceDisconnected),
             NetFaultMode::IommuFault { bad_iova } => {
@@ -1262,24 +1369,26 @@ impl MediatedNicHost {
 
         let mut tx_completed = 0usize;
         if self.fault_mode == NetFaultMode::None {
-            let mut completed_loopback = Vec::new();
             let mut raise_for_rx = false;
             if let Some(tx) = self.tx_ring.as_mut() {
                 while tx_completed < budget
                     && let Some(slot) = tx.inflight.pop_front()
                 {
+                    tx.unmark_occupied(slot.buf_iova, slot.len);
                     let rel = usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base))
                         .unwrap_or(0);
                     let end = rel + slot.len;
                     if self.loopback && end <= self.dma_backing.len() {
-                        if self.wire_rx_queue.len() + completed_loopback.len() < MAX_WIRE_RX_QUEUE {
-                            completed_loopback
-                                .push((slot.offload_flags, self.dma_backing[rel..end].to_vec()));
+                        if self.wire_rx_queue.len() < MAX_WIRE_RX_QUEUE {
+                            let mut buf = self.wire_rx_pool.pop().unwrap_or_default();
+                            buf.clear();
+                            buf.extend_from_slice(&self.dma_backing[rel..end]);
+                            self.wire_rx_queue.push_back(buf);
                         } else {
                             self.dropped_rx = self.dropped_rx.saturating_add(1);
                         }
                     }
-                    let _ = slot.desc_index;
+                    let _ = (slot.desc_index, slot.offload_flags);
                     tx.advance_head();
                     tx_completed += 1;
                     self.tx_packets = self.tx_packets.saturating_add(1);
@@ -1287,61 +1396,14 @@ impl MediatedNicHost {
                     raise_for_rx = true;
                 }
             }
-            for (_flags, pkt) in completed_loopback {
-                self.wire_rx_queue.push_back(pkt);
-            }
             if raise_for_rx {
                 self.raise_irq(now_ns);
             }
         }
+        Ok(tx_completed)
+    }
 
-        let mut rx_packets = Vec::new();
-        while rx_packets.len() < budget && !self.wire_rx_queue.is_empty() {
-            let Some(rx_cap) = self
-                .rx_ring
-                .as_ref()
-                .and_then(|r| r.inflight.front())
-                .map(|s| s.capacity)
-            else {
-                break;
-            };
-            let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
-            if pkt.len() > rx_cap {
-                self.dropped_rx = self.dropped_rx.saturating_add(1);
-                continue;
-            }
-            let slot = self
-                .rx_ring
-                .as_mut()
-                .and_then(|r| r.inflight.pop_front())
-                .expect("checked front");
-            let rel = usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)).map_err(
-                |_| NetDriverError::OutOfBoundsIova {
-                    iova: slot.buf_iova,
-                    len: pkt.len(),
-                },
-            )?;
-            let end = rel
-                .checked_add(pkt.len())
-                .filter(|&e| e <= self.dma_backing.len())
-                .ok_or(NetDriverError::OutOfBoundsIova {
-                    iova: slot.buf_iova,
-                    len: pkt.len(),
-                })?;
-            self.dma_backing[rel..end].copy_from_slice(&pkt);
-            self.rx_ring.as_mut().expect("checked").advance_head();
-            self.rx_packets = self.rx_packets.saturating_add(1);
-            self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
-            rx_packets.push(ReceivedPacket {
-                desc_index: slot.desc_index,
-                status_flags: RX_STATUS_DD
-                    | RX_STATUS_EOP
-                    | RX_STATUS_CSUM_IPV4_OK
-                    | RX_STATUS_CSUM_L4_OK,
-                bytes: pkt,
-            });
-        }
-
+    fn finish_napi_irq(&mut self) -> (bool, bool, bool) {
         let work_remaining = (!self.wire_rx_queue.is_empty()
             && self
                 .rx_ring
@@ -1356,11 +1418,169 @@ impl MediatedNicHost {
             self.irq_pending = false;
             self.irq_masked = false;
         }
+        (irq_acknowledged, self.irq_masked, work_remaining)
+    }
+
+    /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX
+    /// delivery, streaming each RX packet to `on_rx(desc_index, status_flags, frame_bytes)` and
+    /// recycling wire buffers for zero steady-state heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_napi_with<F>(
+        &mut self,
+        driver_id: u64,
+        irq_grant: GrantHandle,
+        rx_lease_id: RingLeaseId,
+        tx_lease_id: RingLeaseId,
+        budget: usize,
+        now_ns: u64,
+        mut on_rx: F,
+    ) -> Result<NapiPollSummary, NetDriverError>
+    where
+        F: FnMut(usize, u16, &[u8]),
+    {
+        let tx_completed = self.poll_napi_prepare_and_retire_tx(
+            driver_id,
+            irq_grant,
+            rx_lease_id,
+            tx_lease_id,
+            budget,
+            now_ns,
+        )?;
+        let mut rx_completed = 0usize;
+        while rx_completed < budget && !self.wire_rx_queue.is_empty() {
+            let Some(rx_cap) = self
+                .rx_ring
+                .as_ref()
+                .and_then(|r| r.inflight.front())
+                .map(|s| s.capacity)
+            else {
+                break;
+            };
+            let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
+            if pkt.len() > rx_cap {
+                self.dropped_rx = self.dropped_rx.saturating_add(1);
+                self.recycle_wire_buf(pkt);
+                continue;
+            }
+            let rx = self.rx_ring.as_mut().expect("checked");
+            let slot = rx.inflight.pop_front().expect("checked front");
+            rx.unmark_occupied(slot.buf_iova, slot.capacity);
+            let rel = match usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)) {
+                Ok(r) => r,
+                Err(_) => {
+                    let len = pkt.len();
+                    self.recycle_wire_buf(pkt);
+                    return Err(NetDriverError::OutOfBoundsIova {
+                        iova: slot.buf_iova,
+                        len,
+                    });
+                }
+            };
+            let Some(end) = rel
+                .checked_add(pkt.len())
+                .filter(|&e| e <= self.dma_backing.len())
+            else {
+                let len = pkt.len();
+                self.recycle_wire_buf(pkt);
+                return Err(NetDriverError::OutOfBoundsIova {
+                    iova: slot.buf_iova,
+                    len,
+                });
+            };
+            self.dma_backing[rel..end].copy_from_slice(&pkt);
+            rx.advance_head();
+            self.rx_packets = self.rx_packets.saturating_add(1);
+            self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
+            let status_flags =
+                RX_STATUS_DD | RX_STATUS_EOP | RX_STATUS_CSUM_IPV4_OK | RX_STATUS_CSUM_L4_OK;
+            on_rx(slot.desc_index, status_flags, &pkt);
+            self.recycle_wire_buf(pkt);
+            rx_completed += 1;
+        }
+        let (irq_acknowledged, irq_masked, work_remaining) = self.finish_napi_irq();
+        Ok(NapiPollSummary {
+            rx_completed,
+            tx_completed,
+            irq_acknowledged,
+            irq_masked,
+            work_remaining,
+        })
+    }
+
+    /// Runs up to `budget <= MAX_NAPI_POLL_BUDGET (64)` packets of mediated TX retirement and RX delivery.
+    pub fn poll_napi(
+        &mut self,
+        driver_id: u64,
+        irq_grant: GrantHandle,
+        rx_lease_id: RingLeaseId,
+        tx_lease_id: RingLeaseId,
+        budget: usize,
+        now_ns: u64,
+    ) -> Result<NapiPollOutcome, NetDriverError> {
+        let tx_completed = self.poll_napi_prepare_and_retire_tx(
+            driver_id,
+            irq_grant,
+            rx_lease_id,
+            tx_lease_id,
+            budget,
+            now_ns,
+        )?;
+        let rx_est = self
+            .wire_rx_queue
+            .len()
+            .min(self.rx_ring.as_ref().map_or(0, |r| r.inflight.len()))
+            .min(budget);
+        let mut rx_packets = Vec::with_capacity(rx_est);
+        while rx_packets.len() < budget && !self.wire_rx_queue.is_empty() {
+            let Some(rx_cap) = self
+                .rx_ring
+                .as_ref()
+                .and_then(|r| r.inflight.front())
+                .map(|s| s.capacity)
+            else {
+                break;
+            };
+            let pkt = self.wire_rx_queue.pop_front().expect("checked non-empty");
+            if pkt.len() > rx_cap {
+                self.dropped_rx = self.dropped_rx.saturating_add(1);
+                self.recycle_wire_buf(pkt);
+                continue;
+            }
+            let rx = self.rx_ring.as_mut().expect("checked");
+            let slot = rx.inflight.pop_front().expect("checked front");
+            rx.unmark_occupied(slot.buf_iova, slot.capacity);
+            let rel = usize::try_from(slot.buf_iova.saturating_sub(self.dma_iova_base)).map_err(
+                |_| NetDriverError::OutOfBoundsIova {
+                    iova: slot.buf_iova,
+                    len: pkt.len(),
+                },
+            )?;
+            let end = rel
+                .checked_add(pkt.len())
+                .filter(|&e| e <= self.dma_backing.len())
+                .ok_or(NetDriverError::OutOfBoundsIova {
+                    iova: slot.buf_iova,
+                    len: pkt.len(),
+                })?;
+            self.dma_backing[rel..end].copy_from_slice(&pkt);
+            rx.advance_head();
+            self.rx_packets = self.rx_packets.saturating_add(1);
+            self.rx_bytes = self.rx_bytes.saturating_add(pkt.len() as u64);
+            rx_packets.push(ReceivedPacket {
+                desc_index: slot.desc_index,
+                status_flags: RX_STATUS_DD
+                    | RX_STATUS_EOP
+                    | RX_STATUS_CSUM_IPV4_OK
+                    | RX_STATUS_CSUM_L4_OK,
+                bytes: pkt,
+            });
+        }
+        let (irq_acknowledged, irq_masked, work_remaining) = self.finish_napi_irq();
         Ok(NapiPollOutcome {
             rx_packets,
             tx_completed,
             irq_acknowledged,
-            irq_masked: self.irq_masked,
+            irq_masked,
             work_remaining,
         })
     }
@@ -1458,6 +1678,7 @@ impl MediatedNicHost {
             tok.deactivate();
         }
         self.wire_rx_queue.clear();
+        self.wire_rx_pool.clear();
         self.irq_pending = false;
         self.irq_masked = false;
         self.irqs_this_tick = 0;
@@ -1554,26 +1775,22 @@ impl MediatedNicHost {
         Ok(())
     }
 
+    #[inline]
     fn tx_overlaps_span(&self, iova: u64, len: usize) -> bool {
         let Some(tx) = self.tx_ring.as_ref() else {
             return false;
         };
         let end = iova.saturating_add(len as u64);
-        if iova < tx.info.buf_iova_end && end > tx.info.ring_iova {
-            return true;
-        }
-        desc_overlaps_active_tx(&tx.inflight, iova, len)
+        iova < tx.info.buf_iova_end && end > tx.info.ring_iova
     }
 
+    #[inline]
     fn rx_overlaps_span(&self, iova: u64, len: usize) -> bool {
         let Some(rx) = self.rx_ring.as_ref() else {
             return false;
         };
         let end = iova.saturating_add(len as u64);
-        if iova < rx.info.buf_iova_end && end > rx.info.ring_iova {
-            return true;
-        }
-        desc_overlaps_active_rx(&rx.inflight, iova, len)
+        iova < rx.info.buf_iova_end && end > rx.info.ring_iova
     }
 }
 

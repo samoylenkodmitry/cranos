@@ -16,16 +16,12 @@
 //!   [`StorageIoOp::Flush`] commits dirty partition sectors to persistent storage and emits a
 //!   monotonic [`FlushReceipt`] carrying the committed partition CRC32.
 
-use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
-    string::String,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
 use crate::driver_sdk::{GrantHandle, MAX_DRIVER_DMA_BYTES, MAX_DRIVER_GRANTS};
+use crate::vulkan::FlatHandleMap;
 
 /// Mediated secondary storage driver ABI version (`"CRST"` v1.0).
 pub const STORAGE_DRIVER_ABI_VERSION: u64 = 0x4352_5354_0001_0000;
@@ -604,11 +600,229 @@ pub struct StorageSelftestReport {
     pub final_committed_crc32: u32,
 }
 
+const CRC32_POLY_REVERSED: u32 = 0xEDB8_8320;
+
+const fn gf2_matrix_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut idx = 0usize;
+    while vec != 0 {
+        if (vec & 1) != 0 {
+            sum ^= mat[idx];
+        }
+        vec >>= 1;
+        idx += 1;
+    }
+    sum
+}
+
+const fn gf2_matrix_square(mat: &[u32; 32]) -> [u32; 32] {
+    let mut sq = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        sq[i] = gf2_matrix_times(mat, mat[i]);
+        i += 1;
+    }
+    sq
+}
+
+const fn build_crc32_zero_shift_mats() -> [[u32; 32]; 28] {
+    let mut op1 = [0u32; 32];
+    op1[0] = CRC32_POLY_REVERSED;
+    let mut i = 1usize;
+    while i < 32 {
+        op1[i] = 1u32 << (i - 1);
+        i += 1;
+    }
+    let op2 = gf2_matrix_square(&op1);
+    let op4 = gf2_matrix_square(&op2);
+    let mut mats = [[0u32; 32]; 28];
+    mats[0] = gf2_matrix_square(&op4);
+    let mut k = 1usize;
+    while k < 28 {
+        mats[k] = gf2_matrix_square(&mats[k - 1]);
+        k += 1;
+    }
+    mats
+}
+
+const CRC32_ZERO_SHIFT_MATS: [[u32; 32]; 28] = build_crc32_zero_shift_mats();
+
+#[inline]
+fn crc32_shift_zeros(mut crc: u32, mut zero_bytes: usize) -> u32 {
+    if crc == 0 || zero_bytes == 0 {
+        return crc;
+    }
+    let mut bit = 0usize;
+    while zero_bytes != 0 && bit < CRC32_ZERO_SHIFT_MATS.len() {
+        if (zero_bytes & 1) != 0 {
+            crc = gf2_matrix_times(&CRC32_ZERO_SHIFT_MATS[bit], crc);
+        }
+        zero_bytes >>= 1;
+        bit += 1;
+    }
+    if zero_bytes != 0 {
+        let mut mat = CRC32_ZERO_SHIFT_MATS[CRC32_ZERO_SHIFT_MATS.len() - 1];
+        while zero_bytes != 0 {
+            mat = gf2_matrix_square(&mat);
+            if (zero_bytes & 1) != 0 {
+                crc = gf2_matrix_times(&mat, crc);
+            }
+            zero_bytes >>= 1;
+        }
+    }
+    crc
+}
+
+struct VolatileSectorCache {
+    sector_size: usize,
+    meta: Vec<(u64, StorageDriverId)>,
+    bytes: Vec<u8>,
+    lba_to_pos: FlatHandleMap<u64, u32>,
+}
+
+impl VolatileSectorCache {
+    fn new(sector_size: usize) -> Self {
+        Self {
+            sector_size,
+            meta: Vec::new(),
+            bytes: Vec::new(),
+            lba_to_pos: FlatHandleMap::new(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.meta.is_empty()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.meta.len()
+    }
+
+    #[inline]
+    fn get(&self, lba: u64) -> Option<&[u8]> {
+        let pos = *self.lba_to_pos.get(&lba)? as usize;
+        let off = pos * self.sector_size;
+        Some(&self.bytes[off..off + self.sector_size])
+    }
+
+    fn alloc_or_get_slot_mut(&mut self, lba: u64, owner: StorageDriverId) -> &mut [u8] {
+        let ss = self.sector_size;
+        if let Some(&pos_u32) = self.lba_to_pos.get(&lba) {
+            let pos = pos_u32 as usize;
+            self.meta[pos].1 = owner;
+            let off = pos * ss;
+            return &mut self.bytes[off..off + ss];
+        }
+        let pos = self.meta.len();
+        self.meta.push((lba, owner));
+        let need_len = (pos + 1) * ss;
+        if self.bytes.len() < need_len {
+            self.bytes.resize(need_len, 0);
+        }
+        self.lba_to_pos.insert(lba, pos as u32);
+        let off = pos * ss;
+        &mut self.bytes[off..off + ss]
+    }
+
+    #[inline]
+    fn write_sector(&mut self, lba: u64, owner: StorageDriverId, src: &[u8]) {
+        self.alloc_or_get_slot_mut(lba, owner).copy_from_slice(src);
+    }
+
+    #[inline]
+    fn discard_sector(&mut self, lba: u64, owner: StorageDriverId) {
+        self.alloc_or_get_slot_mut(lba, owner).fill(0);
+    }
+
+    fn swap_remove_at(&mut self, idx: usize) {
+        let ss = self.sector_size;
+        let last = self.meta.len() - 1;
+        let (removed_lba, _) = self.meta[idx];
+        self.lba_to_pos.remove(&removed_lba);
+        if idx != last {
+            let moved = self.meta[last];
+            let src_off = last * ss;
+            let dst_off = idx * ss;
+            self.bytes.copy_within(src_off..src_off + ss, dst_off);
+            self.meta[idx] = moved;
+            self.lba_to_pos.insert(moved.0, idx as u32);
+        }
+        self.meta.pop();
+    }
+
+    fn flush_grant(
+        &mut self,
+        start_lba: u64,
+        grant_end: u64,
+        driver_id: StorageDriverId,
+        committed: &mut [u8],
+        cached_grant_crc: &mut Option<(u64, u64, u32)>,
+    ) -> (u64, u32) {
+        let ss = self.sector_size;
+        let grant_byte_start = (start_lba as usize) * ss;
+        let grant_byte_end = (grant_end as usize) * ss;
+        let mut incremental_crc = match *cached_grant_crc {
+            Some((s, e, crc)) if s == start_lba && e == grant_end => Some(crc),
+            _ => None,
+        };
+        let mut confirmed = 0u64;
+        let mut i = self.meta.len();
+        while i > 0 {
+            i -= 1;
+            let (lba, owner) = self.meta[i];
+            if owner == driver_id && lba >= start_lba && lba < grant_end {
+                let src_off = i * ss;
+                let byte_off = (lba as usize) * ss;
+                if let Some(crc) = incremental_crc.as_mut() {
+                    let old_crc = crc32_ieee(&committed[byte_off..byte_off + ss]);
+                    let new_crc = crc32_ieee(&self.bytes[src_off..src_off + ss]);
+                    let delta = old_crc ^ new_crc;
+                    if delta != 0 {
+                        let tail_zeros = grant_byte_end - (byte_off + ss);
+                        *crc ^= crc32_shift_zeros(delta, tail_zeros);
+                    }
+                }
+                committed[byte_off..byte_off + ss]
+                    .copy_from_slice(&self.bytes[src_off..src_off + ss]);
+                self.swap_remove_at(i);
+                confirmed += 1;
+            }
+        }
+        let final_crc = match incremental_crc {
+            Some(crc) => crc,
+            None => crc32_ieee(&committed[grant_byte_start..grant_byte_end]),
+        };
+        *cached_grant_crc = Some((start_lba, grant_end, final_crc));
+        (confirmed, final_crc)
+    }
+
+    fn discard_driver(&mut self, driver_id: StorageDriverId) -> usize {
+        let mut discarded = 0usize;
+        let mut i = self.meta.len();
+        while i > 0 {
+            i -= 1;
+            if self.meta[i].1 == driver_id {
+                self.swap_remove_at(i);
+                discarded += 1;
+            }
+        }
+        discarded
+    }
+
+    fn clear(&mut self) {
+        self.meta.clear();
+        self.lba_to_pos.clear();
+    }
+}
+
 struct DeviceRecord {
     spec: StorageBlockDeviceSpec,
     attached: bool,
     committed: Vec<u8>,
-    volatile_cache: BTreeMap<u64, (StorageDriverId, Vec<u8>)>,
+    volatile_cache: VolatileSectorCache,
+    cached_grant_crc: Option<(u64, u64, u32)>,
     barrier_seq: u64,
     injected_fault: Option<StorageMediaFault>,
 }
@@ -660,9 +874,11 @@ struct DmaLeaseSlot {
 /// [`FlushReceipt`] barriers, and zero-leak revocation on fault, power loss, or watchdog expiry.
 #[derive(Default)]
 pub struct StorageMediationHub {
-    iommu_domains: BTreeMap<IommuDomainId, bool>,
-    devices: BTreeMap<StorageDeviceId, DeviceRecord>,
-    drivers: BTreeMap<StorageDriverId, DriverRecord>,
+    iommu_domains: FlatHandleMap<u64, bool>,
+    device_index: FlatHandleMap<u64, usize>,
+    devices: Vec<DeviceRecord>,
+    driver_index: FlatHandleMap<u64, usize>,
+    drivers: Vec<(StorageDriverId, DriverRecord)>,
     range_grants: Vec<RangeGrantSlot>,
     dma_leases: Vec<DmaLeaseSlot>,
     next_request_id: u64,
@@ -675,14 +891,38 @@ impl StorageMediationHub {
         Self::default()
     }
 
+    #[inline]
+    fn device_ref(&self, id: StorageDeviceId) -> Option<&DeviceRecord> {
+        let &idx = self.device_index.get(&u64::from(id.0))?;
+        self.devices.get(idx)
+    }
+
+    #[inline]
+    fn device_mut(&mut self, id: StorageDeviceId) -> Option<&mut DeviceRecord> {
+        let &idx = self.device_index.get(&u64::from(id.0))?;
+        self.devices.get_mut(idx)
+    }
+
+    #[inline]
+    fn driver_ref(&self, id: StorageDriverId) -> Option<&DriverRecord> {
+        let &idx = self.driver_index.get(&id.0)?;
+        self.drivers.get(idx).map(|(_, d)| d)
+    }
+
+    #[inline]
+    fn driver_mut(&mut self, id: StorageDriverId) -> Option<&mut DriverRecord> {
+        let &idx = self.driver_index.get(&id.0)?;
+        self.drivers.get_mut(idx).map(|(_, d)| d)
+    }
+
     /// Return a live telemetry and zero-leak accounting snapshot.
     pub fn stats(&self) -> StorageMediationStats {
         let mut s = self.stats;
         s.registered_devices = self.devices.len();
         s.active_drivers = self
             .drivers
-            .values()
-            .filter(|d| d.state == StorageDriverState::Active)
+            .iter()
+            .filter(|(_, d)| d.state == StorageDriverState::Active)
             .count();
         s.active_range_grants = self
             .range_grants
@@ -699,39 +939,31 @@ impl StorageMediationHub {
             .iter()
             .filter_map(|slot| slot.entry.as_ref().map(|e| e.lease.len_bytes))
             .sum();
-        s.in_flight_requests = self.drivers.values().map(|d| d.in_flight.len()).sum();
+        s.in_flight_requests = self.drivers.iter().map(|(_, d)| d.in_flight.len()).sum();
         s
     }
 
     /// Activate an IOMMU domain so drivers bound to it may lease DMA buffers and submit I/O.
     pub fn activate_iommu_domain(&mut self, domain_id: IommuDomainId) {
-        self.iommu_domains.insert(domain_id, true);
+        self.iommu_domains.insert(u64::from(domain_id.0), true);
     }
 
     /// Deactivate an IOMMU domain, immediately revoking every DMA lease and aborting every
     /// in-flight request belonging to drivers bound to that domain.
     pub fn deactivate_iommu_domain(&mut self, domain_id: IommuDomainId) -> usize {
-        self.iommu_domains.insert(domain_id, false);
+        self.iommu_domains.insert(u64::from(domain_id.0), false);
         let mut revoked_leases = 0usize;
-        for slot in &mut self.dma_leases {
-            let matches = slot
+        for idx in 0..self.dma_leases.len() {
+            let matches = self.dma_leases[idx]
                 .entry
                 .as_ref()
                 .is_some_and(|e| e.lease.iommu_domain == domain_id);
-            if matches && let Some(mut entry) = slot.entry.take() {
-                entry.buffer.fill(0);
-                slot.generation = next_generation(slot.generation);
-                if let Some(driver) = self.drivers.get_mut(&entry.lease.driver_id) {
-                    driver.active_dma_lease_count = driver.active_dma_lease_count.saturating_sub(1);
-                    driver.active_dma_bytes = driver
-                        .active_dma_bytes
-                        .saturating_sub(entry.lease.len_bytes);
-                }
-                self.stats.revoked_dma_leases = self.stats.revoked_dma_leases.saturating_add(1);
+            if matches {
+                let _ = self.revoke_dma_slot(idx);
                 revoked_leases += 1;
             }
         }
-        for driver in self.drivers.values_mut() {
+        for (_, driver) in &mut self.drivers {
             if driver.iommu_domain == Some(domain_id) {
                 let aborted = driver.in_flight.len();
                 driver.in_flight.clear();
@@ -743,28 +975,34 @@ impl StorageMediationHub {
     }
 
     /// Returns `true` if `domain_id` is registered and active.
+    #[inline]
     pub fn is_iommu_domain_active(&self, domain_id: IommuDomainId) -> bool {
-        self.iommu_domains.get(&domain_id).copied().unwrap_or(false)
+        self.iommu_domains
+            .get(&u64::from(domain_id.0))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Register a block device with zero-initialized persistent committed storage.
     pub fn register_device(&mut self, spec: StorageBlockDeviceSpec) -> Result<(), StorageError> {
         let total_bytes = spec.validated_total_bytes()?;
-        if self.devices.contains_key(&spec.device_id) {
+        let key = u64::from(spec.device_id.0);
+        if self.device_index.contains_key(&key) {
             self.stats.denied_requests += 1;
             return Err(StorageError::DeviceAlreadyRegistered);
         }
-        self.devices.insert(
-            spec.device_id,
-            DeviceRecord {
-                spec,
-                attached: true,
-                committed: vec![0u8; total_bytes],
-                volatile_cache: BTreeMap::new(),
-                barrier_seq: 0,
-                injected_fault: None,
-            },
-        );
+        let sector_size = spec.sector_size;
+        let idx = self.devices.len();
+        self.devices.push(DeviceRecord {
+            spec,
+            attached: true,
+            committed: vec![0u8; total_bytes],
+            volatile_cache: VolatileSectorCache::new(sector_size),
+            cached_grant_crc: None,
+            barrier_seq: 0,
+            injected_fault: None,
+        });
+        self.device_index.insert(key, idx);
         Ok(())
     }
 
@@ -777,8 +1015,7 @@ impl StorageMediationHub {
         data: &[u8],
     ) -> Result<(), StorageError> {
         let dev = self
-            .devices
-            .get_mut(&device_id)
+            .device_mut(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         let sector_size = dev.spec.sector_size;
         if data.is_empty() || !data.len().is_multiple_of(sector_size) {
@@ -801,14 +1038,14 @@ impl StorageMediationHub {
             .checked_add(data.len())
             .ok_or(StorageError::LbaOverflow)?;
         dev.committed[byte_start..byte_end].copy_from_slice(data);
+        dev.cached_grant_crc = None;
         Ok(())
     }
 
     /// Inspect raw persistent committed bytes of a device for confinement auditing.
     pub fn committed_bytes(&self, device_id: StorageDeviceId) -> Result<&[u8], StorageError> {
         let dev = self
-            .devices
-            .get(&device_id)
+            .device_ref(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         Ok(&dev.committed)
     }
@@ -816,8 +1053,7 @@ impl StorageMediationHub {
     /// Return the count of unflushed volatile cache sectors currently buffered on a device.
     pub fn volatile_sector_count(&self, device_id: StorageDeviceId) -> Result<usize, StorageError> {
         let dev = self
-            .devices
-            .get(&device_id)
+            .device_ref(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         Ok(dev.volatile_cache.len())
     }
@@ -825,8 +1061,7 @@ impl StorageMediationHub {
     /// Return the current monotonic flush barrier sequence on a device.
     pub fn device_barrier_seq(&self, device_id: StorageDeviceId) -> Result<u64, StorageError> {
         let dev = self
-            .devices
-            .get(&device_id)
+            .device_ref(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         Ok(dev.barrier_seq)
     }
@@ -843,11 +1078,12 @@ impl StorageMediationHub {
             self.stats.denied_requests += 1;
             return Err(StorageError::InvalidWatchdogTimeout);
         }
-        if self.drivers.contains_key(&driver_id) {
+        if self.driver_index.contains_key(&driver_id.0) {
             self.stats.denied_requests += 1;
             return Err(StorageError::DriverAlreadyRegistered);
         }
-        self.drivers.insert(
+        let idx = self.drivers.len();
+        self.drivers.push((
             driver_id,
             DriverRecord {
                 state: StorageDriverState::Active,
@@ -856,9 +1092,10 @@ impl StorageMediationHub {
                 active_grant_count: 0,
                 active_dma_lease_count: 0,
                 active_dma_bytes: 0,
-                in_flight: VecDeque::new(),
+                in_flight: VecDeque::with_capacity(MAX_STORAGE_QUEUE_DEPTH),
             },
-        );
+        ));
+        self.driver_index.insert(driver_id.0, idx);
         Ok(())
     }
 
@@ -870,14 +1107,13 @@ impl StorageMediationHub {
         iommu_domain: Option<IommuDomainId>,
     ) -> Result<(), StorageError> {
         let prev = self
-            .drivers
-            .get(&driver_id)
+            .driver_ref(driver_id)
             .ok_or(StorageError::DriverNotFound)?
             .iommu_domain;
         if prev != iommu_domain {
             let _ = self.revoke_driver_dma_leases(driver_id);
         }
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        if let Some(driver) = self.driver_mut(driver_id) {
             driver.iommu_domain = iommu_domain;
         }
         Ok(())
@@ -885,12 +1121,12 @@ impl StorageMediationHub {
 
     /// Return a driver's current lifecycle state.
     pub fn driver_state(&self, driver_id: StorageDriverId) -> Option<StorageDriverState> {
-        self.drivers.get(&driver_id).map(|d| d.state)
+        self.driver_ref(driver_id).map(|d| d.state)
     }
 
     /// Return the count of currently queued in-flight requests for a driver.
     pub fn driver_queue_depth(&self, driver_id: StorageDriverId) -> Option<usize> {
-        self.drivers.get(&driver_id).map(|d| d.in_flight.len())
+        self.driver_ref(driver_id).map(|d| d.in_flight.len())
     }
 
     /// Grant a confined contiguous LBA slice `[start_lba, start_lba + lba_count)` on a
@@ -906,7 +1142,7 @@ impl StorageMediationHub {
         lba_count: u64,
         writable: bool,
     ) -> Result<StorageRangeGrant, StorageError> {
-        match self.drivers.get(&driver_id) {
+        match self.driver_ref(driver_id) {
             Some(d) if d.state == StorageDriverState::Active => {
                 if d.active_grant_count >= MAX_STORAGE_GRANTS_PER_DRIVER {
                     self.stats.denied_requests += 1;
@@ -923,7 +1159,7 @@ impl StorageMediationHub {
             }
         }
 
-        let dev = match self.devices.get(&device_id) {
+        let dev = match self.device_ref(device_id) {
             Some(dev) => dev,
             None => {
                 self.stats.denied_requests += 1;
@@ -980,7 +1216,7 @@ impl StorageMediationHub {
             writable,
         };
         self.range_grants[slot_idx].entry = Some(grant);
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        if let Some(driver) = self.driver_mut(driver_id) {
             driver.active_grant_count += 1;
         }
         Ok(grant)
@@ -1000,14 +1236,15 @@ impl StorageMediationHub {
             Some(grant) if slot.generation == handle.generation() => {
                 slot.entry = None;
                 slot.generation = next_generation(slot.generation);
-                if let Some(driver) = self.drivers.get_mut(&grant.driver_id) {
+                let mut aborted = 0usize;
+                if let Some(driver) = self.driver_mut(grant.driver_id) {
                     driver.active_grant_count = driver.active_grant_count.saturating_sub(1);
                     let before = driver.in_flight.len();
                     driver.in_flight.retain(|req| req.grant_handle != handle);
-                    let aborted = before - driver.in_flight.len();
-                    self.stats.aborted_requests =
-                        self.stats.aborted_requests.saturating_add(aborted as u64);
+                    aborted = before - driver.in_flight.len();
                 }
+                self.stats.aborted_requests =
+                    self.stats.aborted_requests.saturating_add(aborted as u64);
                 self.stats.revoked_grants = self.stats.revoked_grants.saturating_add(1);
                 Ok(())
             }
@@ -1038,7 +1275,7 @@ impl StorageMediationHub {
             }
         };
 
-        let (active_leases, active_bytes) = match self.drivers.get(&driver_id) {
+        let (active_leases, active_bytes) = match self.driver_ref(driver_id) {
             Some(d) => (d.active_dma_lease_count, d.active_dma_bytes),
             None => {
                 self.stats.denied_requests += 1;
@@ -1114,7 +1351,7 @@ impl StorageMediationHub {
             lease,
             buffer: vec![0u8; len_bytes],
         });
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        if let Some(driver) = self.driver_mut(driver_id) {
             driver.active_dma_lease_count += 1;
             driver.active_dma_bytes += len_bytes;
         }
@@ -1136,13 +1373,13 @@ impl StorageMediationHub {
             }
         };
         self.revoke_dma_slot(idx);
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        let mut aborted = 0usize;
+        if let Some(driver) = self.driver_mut(driver_id) {
             let before = driver.in_flight.len();
             driver.in_flight.retain(|req| !req.uses_dma_lease(handle));
-            let aborted = before - driver.in_flight.len();
-            self.stats.aborted_requests =
-                self.stats.aborted_requests.saturating_add(aborted as u64);
+            aborted = before - driver.in_flight.len();
         }
+        self.stats.aborted_requests = self.stats.aborted_requests.saturating_add(aborted as u64);
         Ok(())
     }
 
@@ -1244,7 +1481,7 @@ impl StorageMediationHub {
             }
         };
 
-        let (attached, sector_size) = match self.devices.get(&grant.device_id) {
+        let (attached, sector_size) = match self.device_ref(grant.device_id) {
             Some(dev) => (dev.attached, dev.spec.sector_size),
             None => {
                 self.stats.denied_requests += 1;
@@ -1261,27 +1498,30 @@ impl StorageMediationHub {
             return Err(err);
         }
 
-        let driver = match self.drivers.get_mut(&driver_id) {
-            Some(d) => d,
+        let driver_idx = match self.driver_index.get(&driver_id.0).copied() {
+            Some(i) => i,
             None => {
                 self.stats.denied_requests += 1;
                 return Err(StorageError::DriverNotFound);
             }
         };
-        if driver.in_flight.len() >= MAX_STORAGE_QUEUE_DEPTH {
+        if self.drivers[driver_idx].1.in_flight.len() >= MAX_STORAGE_QUEUE_DEPTH {
             self.stats.denied_requests += 1;
             return Err(StorageError::QueueFull);
         }
 
         self.next_request_id = self.next_request_id.saturating_add(1);
         let request_id = StorageRequestId(self.next_request_id);
-        driver.in_flight.push_back(QueuedStorageIo {
-            request_id,
-            grant_handle,
-            device_id: grant.device_id,
-            op,
-            submitted_at_ms: now_ms,
-        });
+        self.drivers[driver_idx]
+            .1
+            .in_flight
+            .push_back(QueuedStorageIo {
+                request_id,
+                grant_handle,
+                device_id: grant.device_id,
+                op,
+                submitted_at_ms: now_ms,
+            });
         Ok(request_id)
     }
 
@@ -1289,7 +1529,7 @@ impl StorageMediationHub {
     /// isolation, grant validity, LBA bounds, and DMA lease bounds immediately before accessing
     /// backing storage or DMA memory.
     pub fn process_next_io(&mut self, driver_id: StorageDriverId) -> Option<StorageIoCompletion> {
-        let req = self.drivers.get_mut(&driver_id)?.in_flight.pop_front()?;
+        let req = self.driver_mut(driver_id)?.in_flight.pop_front()?;
         let result = self.execute_queued_io(driver_id, &req);
         if result.is_err() {
             self.stats.denied_requests += 1;
@@ -1302,12 +1542,25 @@ impl StorageMediationHub {
         })
     }
 
+    /// Clears `out` and drains every currently queued I/O command for `driver_id` in FIFO order,
+    /// reusing `out`'s allocation capacity with zero steady-state heap allocations.
+    pub fn process_all_io_into(
+        &mut self,
+        driver_id: StorageDriverId,
+        out: &mut Vec<StorageIoCompletion>,
+    ) -> usize {
+        out.clear();
+        while let Some(c) = self.process_next_io(driver_id) {
+            out.push(c);
+        }
+        out.len()
+    }
+
     /// Drain and execute every currently queued I/O command for `driver_id` in FIFO order.
     pub fn process_all_io(&mut self, driver_id: StorageDriverId) -> Vec<StorageIoCompletion> {
-        let mut completions = Vec::new();
-        while let Some(c) = self.process_next_io(driver_id) {
-            completions.push(c);
-        }
+        let cap = self.driver_queue_depth(driver_id).unwrap_or(0);
+        let mut completions = Vec::with_capacity(cap);
+        self.process_all_io_into(driver_id, &mut completions);
         completions
     }
 
@@ -1318,8 +1571,7 @@ impl StorageMediationHub {
         fault: StorageMediaFault,
     ) -> Result<(), StorageError> {
         let dev = self
-            .devices
-            .get_mut(&device_id)
+            .device_mut(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         dev.injected_fault = Some(fault);
         Ok(())
@@ -1364,11 +1616,32 @@ impl StorageMediationHub {
     /// sequence preserved.
     pub fn reattach_device(&mut self, device_id: StorageDeviceId) -> Result<(), StorageError> {
         let dev = self
-            .devices
-            .get_mut(&device_id)
+            .device_mut(device_id)
             .ok_or(StorageError::DeviceNotFound)?;
         dev.attached = true;
         Ok(())
+    }
+
+    /// Clears `out` and records every driver whose oldest queued request exceeded its watchdog
+    /// deadline at `now_ms`, tearing down expired drivers cleanly without heap allocations when
+    /// `out` has sufficient capacity.
+    pub fn poll_watchdogs_into(&mut self, now_ms: u64, out: &mut Vec<StorageDriverId>) -> usize {
+        out.clear();
+        for &(driver_id, ref driver) in &self.drivers {
+            if driver.state != StorageDriverState::Active {
+                continue;
+            }
+            if let Some(oldest) = driver.in_flight.front()
+                && now_ms.saturating_sub(oldest.submitted_at_ms) >= driver.watchdog_timeout_ms
+            {
+                out.push(driver_id);
+            }
+        }
+        for &driver_id in out.iter() {
+            let _ = self.teardown_driver(driver_id, StorageDriverState::Faulted, false);
+            self.stats.watchdog_expiries = self.stats.watchdog_expiries.saturating_add(1);
+        }
+        out.len()
     }
 
     /// Evaluate every driver's submission queue against its watchdog deadline at `now_ms`.
@@ -1377,23 +1650,8 @@ impl StorageMediationHub {
     /// are aborted, their uncommitted volatile writes are discarded, and all their range grants
     /// and DMA leases are revoked with zero leaks.
     pub fn poll_watchdogs(&mut self, now_ms: u64) -> Vec<StorageDriverId> {
-        let expired: Vec<StorageDriverId> = self
-            .drivers
-            .iter()
-            .filter_map(|(&driver_id, driver)| {
-                if driver.state != StorageDriverState::Active {
-                    return None;
-                }
-                let oldest = driver.in_flight.front()?;
-                (now_ms.saturating_sub(oldest.submitted_at_ms) >= driver.watchdog_timeout_ms)
-                    .then_some(driver_id)
-            })
-            .collect();
-
-        for &driver_id in &expired {
-            let _ = self.teardown_driver(driver_id, StorageDriverState::Faulted, false);
-            self.stats.watchdog_expiries = self.stats.watchdog_expiries.saturating_add(1);
-        }
+        let mut expired = Vec::new();
+        self.poll_watchdogs_into(now_ms, &mut expired);
         expired
     }
 
@@ -1413,11 +1671,11 @@ impl StorageMediationHub {
         driver_id: StorageDriverId,
         iommu_domain: Option<IommuDomainId>,
     ) -> Result<(), StorageError> {
-        if !self.drivers.contains_key(&driver_id) {
+        if !self.driver_index.contains_key(&driver_id.0) {
             return Err(StorageError::DriverNotFound);
         }
         let _ = self.teardown_driver(driver_id, StorageDriverState::Active, false)?;
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        if let Some(driver) = self.driver_mut(driver_id) {
             driver.state = StorageDriverState::Active;
             driver.iommu_domain = iommu_domain;
         }
@@ -1429,8 +1687,7 @@ impl StorageMediationHub {
         driver_id: StorageDriverId,
     ) -> Result<IommuDomainId, StorageError> {
         let driver = self
-            .drivers
-            .get(&driver_id)
+            .driver_ref(driver_id)
             .ok_or(StorageError::DriverNotFound)?;
         if driver.state != StorageDriverState::Active {
             return Err(StorageError::DriverNotActive);
@@ -1591,9 +1848,13 @@ impl StorageMediationHub {
         if grant.device_id != req.device_id {
             return Err(StorageError::InvalidGrant);
         }
-        let (attached, sector_size) = match self.devices.get(&grant.device_id) {
-            Some(dev) => (dev.attached, dev.spec.sector_size),
-            None => return Err(StorageError::DeviceNotFound),
+        let dev_idx = *self
+            .device_index
+            .get(&u64::from(grant.device_id.0))
+            .ok_or(StorageError::DeviceNotFound)?;
+        let (attached, sector_size) = {
+            let dev = &self.devices[dev_idx];
+            (dev.attached, dev.spec.sector_size)
         };
         if !attached {
             return Err(StorageError::DeviceDetached);
@@ -1609,10 +1870,7 @@ impl StorageMediationHub {
             } => {
                 let dma_idx =
                     self.validate_dma_lease_slot(driver_id, dma_lease, Some(domain_id))?;
-                let dev = self
-                    .devices
-                    .get_mut(&grant.device_id)
-                    .ok_or(StorageError::DeviceNotFound)?;
+                let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::ReadError) {
                     self.stats.media_errors_delivered += 1;
                     return Err(StorageError::IoFault);
@@ -1621,18 +1879,23 @@ impl StorageMediationHub {
                     .entry
                     .as_mut()
                     .ok_or(StorageError::RevokedDmaLease)?;
-                let mut total_bytes = 0usize;
-                for i in 0..u64::from(sector_count) {
-                    let cur_lba = lba.checked_add(i).ok_or(StorageError::LbaOverflow)?;
-                    let dst_off = dma_offset + (i as usize) * sector_size;
-                    let dst = &mut dma_entry.buffer[dst_off..dst_off + sector_size];
-                    if let Some((_, cached)) = dev.volatile_cache.get(&cur_lba) {
-                        dst.copy_from_slice(cached);
-                    } else {
-                        let byte_off = (cur_lba as usize) * sector_size;
-                        dst.copy_from_slice(&dev.committed[byte_off..byte_off + sector_size]);
+                let total_bytes = (sector_count as usize) * sector_size;
+                if dev.volatile_cache.is_empty() {
+                    let byte_off = (lba as usize) * sector_size;
+                    dma_entry.buffer[dma_offset..dma_offset + total_bytes]
+                        .copy_from_slice(&dev.committed[byte_off..byte_off + total_bytes]);
+                } else {
+                    for i in 0..u64::from(sector_count) {
+                        let cur_lba = lba.checked_add(i).ok_or(StorageError::LbaOverflow)?;
+                        let dst_off = dma_offset + (i as usize) * sector_size;
+                        let dst = &mut dma_entry.buffer[dst_off..dst_off + sector_size];
+                        if let Some(cached) = dev.volatile_cache.get(cur_lba) {
+                            dst.copy_from_slice(cached);
+                        } else {
+                            let byte_off = (cur_lba as usize) * sector_size;
+                            dst.copy_from_slice(&dev.committed[byte_off..byte_off + sector_size]);
+                        }
                     }
-                    total_bytes += sector_size;
                 }
                 self.stats.completed_reads += 1;
                 Ok(StorageIoOutcome::ReadCompleted {
@@ -1647,10 +1910,7 @@ impl StorageMediationHub {
             } => {
                 let dma_idx =
                     self.validate_dma_lease_slot(driver_id, dma_lease, Some(domain_id))?;
-                let dev = self
-                    .devices
-                    .get_mut(&grant.device_id)
-                    .ok_or(StorageError::DeviceNotFound)?;
+                let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::WriteError) {
                     self.stats.media_errors_delivered += 1;
                     return Err(StorageError::IoFault);
@@ -1659,32 +1919,30 @@ impl StorageMediationHub {
                     .entry
                     .as_ref()
                     .ok_or(StorageError::RevokedDmaLease)?;
-                let mut total_bytes = 0usize;
                 for i in 0..u64::from(sector_count) {
                     let cur_lba = lba.checked_add(i).ok_or(StorageError::LbaOverflow)?;
                     let src_off = dma_offset + (i as usize) * sector_size;
-                    let sector_data = dma_entry.buffer[src_off..src_off + sector_size].to_vec();
-                    dev.volatile_cache.insert(cur_lba, (driver_id, sector_data));
-                    total_bytes += sector_size;
+                    dev.volatile_cache.write_sector(
+                        cur_lba,
+                        driver_id,
+                        &dma_entry.buffer[src_off..src_off + sector_size],
+                    );
                 }
+                let total_bytes = (sector_count as usize) * sector_size;
                 self.stats.completed_writes += 1;
                 Ok(StorageIoOutcome::WriteCached {
                     bytes_written: total_bytes,
                 })
             }
             StorageIoOp::Discard { lba, sector_count } => {
-                let dev = self
-                    .devices
-                    .get_mut(&grant.device_id)
-                    .ok_or(StorageError::DeviceNotFound)?;
+                let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::WriteError) {
                     self.stats.media_errors_delivered += 1;
                     return Err(StorageError::IoFault);
                 }
                 for i in 0..u64::from(sector_count) {
                     let cur_lba = lba.checked_add(i).ok_or(StorageError::LbaOverflow)?;
-                    dev.volatile_cache
-                        .insert(cur_lba, (driver_id, vec![0u8; sector_size]));
+                    dev.volatile_cache.discard_sector(cur_lba, driver_id);
                 }
                 self.stats.completed_discards += 1;
                 Ok(StorageIoOutcome::Discarded {
@@ -1692,31 +1950,19 @@ impl StorageMediationHub {
                 })
             }
             StorageIoOp::Flush => {
-                let dev = self
-                    .devices
-                    .get_mut(&grant.device_id)
-                    .ok_or(StorageError::DeviceNotFound)?;
+                let dev = &mut self.devices[dev_idx];
                 if take_matching_fault(&mut dev.injected_fault, StorageMediaFault::FlushError) {
                     self.stats.media_errors_delivered += 1;
                     return Err(StorageError::IoFault);
                 }
                 let grant_end = grant.end_lba().ok_or(StorageError::LbaOverflow)?;
-                let dirty_lbas: Vec<u64> = dev
-                    .volatile_cache
-                    .range(grant.start_lba..grant_end)
-                    .filter_map(|(&lba, (owner, _))| (*owner == driver_id).then_some(lba))
-                    .collect();
-                let mut confirmed_sectors = 0u64;
-                for lba in dirty_lbas {
-                    if let Some((_, bytes)) = dev.volatile_cache.remove(&lba) {
-                        let byte_off = (lba as usize) * sector_size;
-                        dev.committed[byte_off..byte_off + sector_size].copy_from_slice(&bytes);
-                        confirmed_sectors += 1;
-                    }
-                }
-                let grant_byte_start = (grant.start_lba as usize) * sector_size;
-                let grant_byte_end = (grant_end as usize) * sector_size;
-                let committed_crc32 = crc32_ieee(&dev.committed[grant_byte_start..grant_byte_end]);
+                let (confirmed_sectors, committed_crc32) = dev.volatile_cache.flush_grant(
+                    grant.start_lba,
+                    grant_end,
+                    driver_id,
+                    &mut dev.committed,
+                    &mut dev.cached_grant_crc,
+                );
                 dev.barrier_seq = dev.barrier_seq.saturating_add(1);
                 self.stats.completed_flushes += 1;
                 Ok(StorageIoOutcome::Flushed(FlushReceipt {
@@ -1738,8 +1984,7 @@ impl StorageMediationHub {
     ) -> Result<PowerLossReport, StorageError> {
         let volatile_sectors_discarded = {
             let dev = self
-                .devices
-                .get_mut(&device_id)
+                .device_mut(device_id)
                 .ok_or(StorageError::DeviceNotFound)?;
             if detach {
                 dev.attached = false;
@@ -1750,7 +1995,7 @@ impl StorageMediationHub {
             count
         };
 
-        let mut affected_drivers = BTreeSet::new();
+        let mut affected_drivers: Vec<StorageDriverId> = Vec::new();
         let mut revoked_grants = 0usize;
         for slot in &mut self.range_grants {
             if let Some(grant) = slot.entry
@@ -1758,8 +2003,11 @@ impl StorageMediationHub {
             {
                 slot.entry = None;
                 slot.generation = next_generation(slot.generation);
-                affected_drivers.insert(grant.driver_id);
-                if let Some(driver) = self.drivers.get_mut(&grant.driver_id) {
+                if !affected_drivers.contains(&grant.driver_id) {
+                    affected_drivers.push(grant.driver_id);
+                }
+                if let Some(&d_idx) = self.driver_index.get(&grant.driver_id.0) {
+                    let driver = &mut self.drivers[d_idx].1;
                     driver.active_grant_count = driver.active_grant_count.saturating_sub(1);
                 }
                 self.stats.revoked_grants = self.stats.revoked_grants.saturating_add(1);
@@ -1768,12 +2016,14 @@ impl StorageMediationHub {
         }
 
         let mut aborted_requests = 0usize;
-        for (&driver_id, driver) in &mut self.drivers {
+        for (driver_id, driver) in &mut self.drivers {
             let before = driver.in_flight.len();
             driver.in_flight.retain(|req| req.device_id != device_id);
             let aborted = before - driver.in_flight.len();
             if aborted > 0 {
-                affected_drivers.insert(driver_id);
+                if !affected_drivers.contains(driver_id) {
+                    affected_drivers.push(*driver_id);
+                }
                 aborted_requests += aborted;
                 self.stats.aborted_requests =
                     self.stats.aborted_requests.saturating_add(aborted as u64);
@@ -1784,14 +2034,13 @@ impl StorageMediationHub {
         let mut reclaimed_dma_bytes = 0usize;
         for driver_id in affected_drivers {
             let no_remaining_grants = self
-                .drivers
-                .get(&driver_id)
+                .driver_ref(driver_id)
                 .is_some_and(|d| d.active_grant_count == 0);
             if no_remaining_grants {
                 let (leases, bytes) = self.revoke_driver_dma_leases(driver_id);
                 revoked_dma_leases += leases;
                 reclaimed_dma_bytes += bytes;
-                if let Some(driver) = self.drivers.get_mut(&driver_id) {
+                if let Some(driver) = self.driver_mut(driver_id) {
                     driver.state = StorageDriverState::Faulted;
                 }
             }
@@ -1815,8 +2064,7 @@ impl StorageMediationHub {
     ) -> Result<DriverRevocationReport, StorageError> {
         let aborted_requests = {
             let driver = self
-                .drivers
-                .get_mut(&driver_id)
+                .driver_mut(driver_id)
                 .ok_or(StorageError::DriverNotFound)?;
             driver.state = target_state;
             if clear_iommu_binding {
@@ -1824,22 +2072,16 @@ impl StorageMediationHub {
             }
             let aborted = driver.in_flight.len();
             driver.in_flight.clear();
-            self.stats.aborted_requests =
-                self.stats.aborted_requests.saturating_add(aborted as u64);
             aborted
         };
+        self.stats.aborted_requests = self
+            .stats
+            .aborted_requests
+            .saturating_add(aborted_requests as u64);
 
         let mut volatile_sectors_discarded = 0usize;
-        for dev in self.devices.values_mut() {
-            let owned_lbas: Vec<u64> = dev
-                .volatile_cache
-                .iter()
-                .filter_map(|(&lba, (owner, _))| (*owner == driver_id).then_some(lba))
-                .collect();
-            for lba in owned_lbas {
-                dev.volatile_cache.remove(&lba);
-                volatile_sectors_discarded += 1;
-            }
+        for dev in &mut self.devices {
+            volatile_sectors_discarded += dev.volatile_cache.discard_driver(driver_id);
         }
 
         let mut revoked_grants = 0usize;
@@ -1853,7 +2095,7 @@ impl StorageMediationHub {
                 revoked_grants += 1;
             }
         }
-        if let Some(driver) = self.drivers.get_mut(&driver_id) {
+        if let Some(driver) = self.driver_mut(driver_id) {
             driver.active_grant_count = 0;
         }
 
@@ -1893,9 +2135,10 @@ impl StorageMediationHub {
             return 0;
         };
         let len = entry.lease.len_bytes;
+        let owner_id = entry.lease.driver_id;
         entry.buffer.fill(0);
         slot.generation = next_generation(slot.generation);
-        if let Some(driver) = self.drivers.get_mut(&entry.lease.driver_id) {
+        if let Some(driver) = self.driver_mut(owner_id) {
             driver.active_dma_lease_count = driver.active_dma_lease_count.saturating_sub(1);
             driver.active_dma_bytes = driver.active_dma_bytes.saturating_sub(len);
         }

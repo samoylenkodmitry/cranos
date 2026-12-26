@@ -359,28 +359,51 @@ impl IoQosPolicy {
         Ok(())
     }
 
+    fn write_wire_bytes(self, buf: &mut [u8; IO_QOS_POLICY_WIRE_LEN]) -> Result<(), IoQosError> {
+        self.validate()?;
+        buf[0..8].copy_from_slice(IO_QOS_CODEC_MAGIC);
+        buf[8..12].copy_from_slice(&IO_QOS_CODEC_VERSION.to_le_bytes());
+        buf[12..14].copy_from_slice(&self.max_inflight_cmds.to_le_bytes());
+        buf[14..16].copy_from_slice(&self.reserved_snapshot_slots.to_le_bytes());
+        buf[16..18].copy_from_slice(&self.tier_inflight_caps[0].to_le_bytes());
+        buf[18..20].copy_from_slice(&self.tier_inflight_caps[1].to_le_bytes());
+        buf[20..22].copy_from_slice(&self.tier_inflight_caps[2].to_le_bytes());
+        buf[22..24].copy_from_slice(&self.tier_inflight_caps[3].to_le_bytes());
+        buf[24..32].copy_from_slice(&self.starvation_age_us.to_le_bytes());
+        buf[32..34].copy_from_slice(&self.aged_burst_limit.to_le_bytes());
+        buf[34..36].copy_from_slice(&[0u8; 2]);
+        buf[36..40].copy_from_slice(&self.readahead_min_bytes.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.readahead_max_bytes.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.snapshot_p99_budget_us.to_le_bytes());
+        buf[48..52].copy_from_slice(&self.elevated_latency_us.to_le_bytes());
+        buf[52..56].copy_from_slice(&self.saturated_latency_us.to_le_bytes());
+        let crc = crc32_ieee(&buf[..56]);
+        buf[56..60].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Computes the `CRNIOQ01` IEEE CRC32 digest on the stack with zero heap allocations.
+    pub fn crc32(self) -> Result<u32, IoQosError> {
+        let mut buf = [0u8; IO_QOS_POLICY_WIRE_LEN];
+        self.write_wire_bytes(&mut buf)?;
+        Ok(u32::from_le_bytes(buf[56..60].try_into().unwrap()))
+    }
+
+    /// Encodes the validated policy into caller-owned `out` (`out.clear()` first) with zero
+    /// heap allocations when `out` has capacity for [`IO_QOS_POLICY_WIRE_LEN`].
+    pub fn encode_into(self, out: &mut Vec<u8>) -> Result<(), IoQosError> {
+        let mut buf = [0u8; IO_QOS_POLICY_WIRE_LEN];
+        self.write_wire_bytes(&mut buf)?;
+        out.clear();
+        out.extend_from_slice(&buf);
+        Ok(())
+    }
+
     /// Encodes the validated policy into a 60-byte CRC32-authenticated `CRNIOQ01` binary envelope.
     pub fn encode(self) -> Result<Vec<u8>, IoQosError> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(IO_QOS_POLICY_WIRE_LEN);
-        out.extend_from_slice(IO_QOS_CODEC_MAGIC);
-        out.extend_from_slice(&IO_QOS_CODEC_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.max_inflight_cmds.to_le_bytes());
-        out.extend_from_slice(&self.reserved_snapshot_slots.to_le_bytes());
-        for cap in self.tier_inflight_caps {
-            out.extend_from_slice(&cap.to_le_bytes());
-        }
-        out.extend_from_slice(&self.starvation_age_us.to_le_bytes());
-        out.extend_from_slice(&self.aged_burst_limit.to_le_bytes());
-        out.extend_from_slice(&[0u8; 2]);
-        out.extend_from_slice(&self.readahead_min_bytes.to_le_bytes());
-        out.extend_from_slice(&self.readahead_max_bytes.to_le_bytes());
-        out.extend_from_slice(&self.snapshot_p99_budget_us.to_le_bytes());
-        out.extend_from_slice(&self.elevated_latency_us.to_le_bytes());
-        out.extend_from_slice(&self.saturated_latency_us.to_le_bytes());
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        let mut buf = [0u8; IO_QOS_POLICY_WIRE_LEN];
+        self.write_wire_bytes(&mut buf)?;
+        Ok(buf.to_vec())
     }
 
     /// Strictly decodes and validates a `CRNIOQ01` policy envelope (exact length, magic, version,
@@ -485,7 +508,9 @@ pub struct ReadAheadTracker {
     min_bytes: u32,
     max_bytes: u32,
     tick: u64,
+    active_len: u8,
     streams: [Option<StreamState>; MAX_TRACKED_STREAMS],
+    buckets: [u8; 64],
     suppressed_prefetches: u64,
 }
 
@@ -496,7 +521,9 @@ impl ReadAheadTracker {
             min_bytes,
             max_bytes,
             tick: 1,
+            active_len: 0,
             streams: [None; MAX_TRACKED_STREAMS],
+            buckets: [0; 64],
             suppressed_prefetches: 0,
         }
     }
@@ -504,6 +531,51 @@ impl ReadAheadTracker {
     /// Total low-priority prefetch requests suppressed due to active snapshot restore traffic.
     pub const fn suppressed_prefetches(&self) -> u64 {
         self.suppressed_prefetches
+    }
+
+    #[inline]
+    const fn hash_stream(stream: StreamKey) -> usize {
+        (stream.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    }
+
+    fn insert_bucket(&mut self, stream: StreamKey, slot_idx: usize) {
+        let mut pos = Self::hash_stream(stream) & 63;
+        while self.buckets[pos] != 0 {
+            pos = (pos + 1) & 63;
+        }
+        self.buckets[pos] = (slot_idx + 1) as u8;
+    }
+
+    fn remove_bucket(&mut self, stream: StreamKey) {
+        let mut pos = Self::hash_stream(stream) & 63;
+        loop {
+            let entry = self.buckets[pos];
+            if entry == 0 {
+                return;
+            }
+            let slot_idx = usize::from(entry - 1);
+            if self.streams[slot_idx].is_some_and(|st| st.stream == stream) {
+                break;
+            }
+            pos = (pos + 1) & 63;
+        }
+        let mut hole = pos;
+        let mut scan = (hole + 1) & 63;
+        loop {
+            let entry = self.buckets[scan];
+            if entry == 0 {
+                self.buckets[hole] = 0;
+                break;
+            }
+            let slot_idx = usize::from(entry - 1);
+            let st_key = self.streams[slot_idx].unwrap().stream;
+            let home = Self::hash_stream(st_key) & 63;
+            if (scan.wrapping_sub(home) & 63) >= (scan.wrapping_sub(hole) & 63) {
+                self.buckets[hole] = entry;
+                hole = scan;
+            }
+            scan = (scan + 1) & 63;
+        }
     }
 
     /// Records a read of `(stream, lba, blocks)` and returns the adaptive [`PrefetchPlan`]:
@@ -542,7 +614,10 @@ impl ReadAheadTracker {
                 self.streams[slot_idx] = Some(st);
                 (st.contiguous_hits, st.window_bytes)
             }
-            _ => {
+            old_slot => {
+                if let Some(evicted) = old_slot {
+                    self.remove_bucket(evicted.stream);
+                }
                 self.streams[slot_idx] = Some(StreamState {
                     stream,
                     last_end_lba: end_lba,
@@ -550,6 +625,7 @@ impl ReadAheadTracker {
                     window_bytes: 0,
                     last_tick: now_tick,
                 });
+                self.insert_bucket(stream, slot_idx);
                 (0, 0)
             }
         };
@@ -576,27 +652,31 @@ impl ReadAheadTracker {
         }
     }
 
-    fn find_or_evict_slot(&self, stream: StreamKey) -> usize {
-        let mut empty_idx: Option<usize> = None;
+    fn find_or_evict_slot(&mut self, stream: StreamKey) -> usize {
+        let mut pos = Self::hash_stream(stream) & 63;
+        while self.buckets[pos] != 0 {
+            let slot_idx = usize::from(self.buckets[pos] - 1);
+            if self.streams[slot_idx].is_some_and(|st| st.stream == stream) {
+                return slot_idx;
+            }
+            pos = (pos + 1) & 63;
+        }
+        if usize::from(self.active_len) < MAX_TRACKED_STREAMS {
+            let idx = usize::from(self.active_len);
+            self.active_len += 1;
+            return idx;
+        }
         let mut oldest_idx = 0usize;
         let mut oldest_tick = u64::MAX;
         for (i, slot) in self.streams.iter().enumerate() {
-            match slot {
-                Some(st) if st.stream == stream => return i,
-                Some(st) => {
-                    if st.last_tick < oldest_tick {
-                        oldest_tick = st.last_tick;
-                        oldest_idx = i;
-                    }
-                }
-                None => {
-                    if empty_idx.is_none() {
-                        empty_idx = Some(i);
-                    }
-                }
+            if let Some(st) = slot
+                && st.last_tick < oldest_tick
+            {
+                oldest_tick = st.last_tick;
+                oldest_idx = i;
             }
         }
-        empty_idx.unwrap_or(oldest_idx)
+        oldest_idx
     }
 }
 
@@ -618,6 +698,7 @@ pub struct IoLatencyStats {
 #[derive(Clone, Debug)]
 struct LatencyRing {
     samples: [u32; LATENCY_RING_LEN],
+    sorted: [u32; LATENCY_RING_LEN],
     len: usize,
     cursor: usize,
     total_count: u64,
@@ -629,6 +710,7 @@ impl LatencyRing {
     const fn new() -> Self {
         Self {
             samples: [0; LATENCY_RING_LEN],
+            sorted: [0; LATENCY_RING_LEN],
             len: 0,
             cursor: 0,
             total_count: 0,
@@ -638,10 +720,39 @@ impl LatencyRing {
     }
 
     fn record(&mut self, latency_us: u32) {
-        self.samples[self.cursor] = latency_us;
-        self.cursor = (self.cursor + 1) % LATENCY_RING_LEN;
         if self.len < LATENCY_RING_LEN {
-            self.len += 1;
+            let n = self.len;
+            let ins = self.sorted[..n].partition_point(|&v| v <= latency_us);
+            if ins < n {
+                self.sorted.copy_within(ins..n, ins + 1);
+            }
+            self.sorted[ins] = latency_us;
+            self.samples[self.cursor] = latency_us;
+            self.cursor = (self.cursor + 1) & (LATENCY_RING_LEN - 1);
+            self.len = n + 1;
+        } else {
+            let old = self.samples[self.cursor];
+            self.samples[self.cursor] = latency_us;
+            self.cursor = (self.cursor + 1) & (LATENCY_RING_LEN - 1);
+            if old != latency_us {
+                let old_idx = self
+                    .sorted
+                    .binary_search(&old)
+                    .expect("sorted latency ring invariant");
+                let new_idx = self.sorted.partition_point(|&v| v < latency_us);
+                if new_idx <= old_idx {
+                    if new_idx < old_idx {
+                        self.sorted.copy_within(new_idx..old_idx, new_idx + 1);
+                    }
+                    self.sorted[new_idx] = latency_us;
+                } else {
+                    let dst = new_idx - 1;
+                    if old_idx < dst {
+                        self.sorted.copy_within(old_idx + 1..new_idx, old_idx);
+                    }
+                    self.sorted[dst] = latency_us;
+                }
+            }
         }
         self.total_count = self.total_count.saturating_add(1);
         self.last_us = latency_us;
@@ -650,23 +761,17 @@ impl LatencyRing {
         }
     }
 
+    #[inline]
     fn stats(&self) -> IoLatencyStats {
         if self.len == 0 {
             return IoLatencyStats::default();
         }
-        let mut scratch = [0u32; LATENCY_RING_LEN];
-        scratch[..self.len].copy_from_slice(&self.samples[..self.len]);
-        scratch[..self.len].sort_unstable();
         let n = self.len;
-        let pick = |num: usize, den: usize| -> u32 {
-            let idx = ((n - 1) * num) / den;
-            scratch[idx]
-        };
         IoLatencyStats {
             samples: self.total_count,
-            p50_us: pick(50, 100),
-            p95_us: pick(95, 100),
-            p99_us: pick(99, 100),
+            p50_us: self.sorted[((n - 1) * 50) / 100],
+            p95_us: self.sorted[((n - 1) * 95) / 100],
+            p99_us: self.sorted[((n - 1) * 99) / 100],
             max_us: self.max_us,
         }
     }
@@ -675,6 +780,7 @@ impl LatencyRing {
 #[derive(Clone, Debug)]
 struct FixedIoQueue {
     buf: Vec<Option<IoRequest>>,
+    mask: usize,
     head: usize,
     tail: usize,
     len: usize,
@@ -682,8 +788,10 @@ struct FixedIoQueue {
 
 impl FixedIoQueue {
     fn new(capacity: usize) -> Self {
+        debug_assert!(capacity.is_power_of_two());
         Self {
             buf: vec![None; capacity],
+            mask: capacity - 1,
             head: 0,
             tail: 0,
             len: 0,
@@ -711,7 +819,7 @@ impl FixedIoQueue {
             return false;
         }
         self.buf[self.tail] = Some(req);
-        self.tail = (self.tail + 1) % self.buf.len();
+        self.tail = (self.tail + 1) & self.mask;
         self.len += 1;
         true
     }
@@ -721,7 +829,7 @@ impl FixedIoQueue {
             return None;
         }
         let item = self.buf[self.head].take();
-        self.head = (self.head + 1) % self.buf.len();
+        self.head = (self.head + 1) & self.mask;
         self.len -= 1;
         item
     }
@@ -773,7 +881,11 @@ pub struct QosTelemetry {
 pub struct IoQosScheduler {
     policy: IoQosPolicy,
     queues: [FixedIoQueue; TIER_COUNT],
+    pending_total: usize,
     inflight: Vec<Option<InflightSlot>>,
+    free_slots: Vec<u16>,
+    id_buckets: Vec<u16>,
+    id_mask: usize,
     total_inflight: u16,
     tier_inflight: [u16; TIER_COUNT],
     tier_dispatched: [u64; TIER_COUNT],
@@ -790,6 +902,12 @@ impl IoQosScheduler {
     /// dispatch, completion, and prefetch calls perform zero heap allocations.
     pub fn new(policy: IoQosPolicy) -> Result<Self, IoQosError> {
         policy.validate()?;
+        let cap = usize::from(policy.max_inflight_cmds);
+        let table_len = (cap * 2).next_power_of_two().max(16);
+        let mut free_slots = Vec::with_capacity(cap);
+        for idx in (0..cap).rev() {
+            free_slots.push(idx as u16);
+        }
         Ok(Self {
             policy,
             queues: [
@@ -798,7 +916,11 @@ impl IoQosScheduler {
                 FixedIoQueue::new(MAX_PENDING_PER_TIER),
                 FixedIoQueue::new(MAX_PENDING_PER_TIER),
             ],
-            inflight: vec![None; usize::from(policy.max_inflight_cmds)],
+            pending_total: 0,
+            inflight: vec![None; cap],
+            free_slots,
+            id_buckets: vec![0; table_len],
+            id_mask: table_len - 1,
             total_inflight: 0,
             tier_inflight: [0; TIER_COUNT],
             tier_dispatched: [0; TIER_COUNT],
@@ -819,6 +941,69 @@ impl IoQosScheduler {
         })
     }
 
+    #[inline]
+    const fn hash_id(id: IoRequestId) -> usize {
+        (id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
+    }
+
+    fn find_inflight_slot(&self, id: IoRequestId) -> Option<usize> {
+        let mut pos = Self::hash_id(id) & self.id_mask;
+        loop {
+            let entry = self.id_buckets[pos];
+            if entry == 0 {
+                return None;
+            }
+            let slot_idx = usize::from(entry - 1);
+            if self.inflight[slot_idx].is_some_and(|s| s.request.id == id) {
+                return Some(slot_idx);
+            }
+            pos = (pos + 1) & self.id_mask;
+        }
+    }
+
+    fn insert_inflight_key(&mut self, id: IoRequestId, slot_idx: usize) {
+        let mut pos = Self::hash_id(id) & self.id_mask;
+        while self.id_buckets[pos] != 0 {
+            pos = (pos + 1) & self.id_mask;
+        }
+        self.id_buckets[pos] = (slot_idx + 1) as u16;
+    }
+
+    fn remove_inflight_key(&mut self, id: IoRequestId) -> Option<usize> {
+        let mut pos = Self::hash_id(id) & self.id_mask;
+        let slot_idx = loop {
+            let entry = self.id_buckets[pos];
+            if entry == 0 {
+                return None;
+            }
+            let idx = usize::from(entry - 1);
+            if self.inflight[idx].is_some_and(|s| s.request.id == id) {
+                break idx;
+            }
+            pos = (pos + 1) & self.id_mask;
+        };
+
+        let mask = self.id_mask;
+        let mut hole = pos;
+        let mut scan = (hole + 1) & mask;
+        loop {
+            let entry = self.id_buckets[scan];
+            if entry == 0 {
+                self.id_buckets[hole] = 0;
+                break;
+            }
+            let idx = usize::from(entry - 1);
+            let key_id = self.inflight[idx].unwrap().request.id;
+            let home = Self::hash_id(key_id) & mask;
+            if (scan.wrapping_sub(home) & mask) >= (scan.wrapping_sub(hole) & mask) {
+                self.id_buckets[hole] = entry;
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        Some(slot_idx)
+    }
+
     /// Returns the active validated [`IoQosPolicy`].
     pub const fn policy(&self) -> IoQosPolicy {
         self.policy
@@ -837,18 +1022,14 @@ impl IoQosScheduler {
     /// Enqueues a validated I/O request into its priority tier without allocating.
     pub fn enqueue(&mut self, req: IoRequest) -> Result<(), IoQosError> {
         req.validate()?;
-        if self
-            .inflight
-            .iter()
-            .flatten()
-            .any(|slot| slot.request.id == req.id)
-        {
+        if self.find_inflight_slot(req.id).is_some() {
             return Err(IoQosError::DuplicateInflightRequest(req.id));
         }
         let tier = req.priority.index();
         if !self.queues[tier].push(req) {
             return Err(IoQosError::QueueFull(req.priority));
         }
+        self.pending_total = self.pending_total.saturating_add(1);
         Ok(())
     }
 
@@ -922,14 +1103,11 @@ impl IoQosScheduler {
         id: IoRequestId,
         complete_us: u64,
     ) -> Result<CompletedIo, IoQosError> {
-        let Some(idx) = self
-            .inflight
-            .iter()
-            .position(|slot| slot.is_some_and(|s| s.request.id == id))
-        else {
+        let Some(idx) = self.remove_inflight_key(id) else {
             return Err(IoQosError::UnknownInflightRequest(id));
         };
         let slot = self.inflight[idx].take().unwrap();
+        self.free_slots.push(idx as u16);
         let tier = slot.request.priority.index();
         self.total_inflight = self.total_inflight.saturating_sub(1);
         self.tier_inflight[tier] = self.tier_inflight[tier].saturating_sub(1);
@@ -949,18 +1127,14 @@ impl IoQosScheduler {
         })
     }
 
-    /// Evaluates current NVMe congestion level from queue depth, backlog, and tail latencies.
-    pub fn congestion_level(&self) -> CongestionLevel {
+    fn congestion_from_hi_p99(&self, snap_p99: u32, ui_p99: u32) -> CongestionLevel {
+        if self.total_inflight == 0 && self.pending_total == 0 {
+            return CongestionLevel::Clear;
+        }
         let non_snapshot_limit = self
             .policy
             .max_inflight_cmds
             .saturating_sub(self.policy.reserved_snapshot_slots);
-        let total_pending: usize = self.queues.iter().map(FixedIoQueue::len).sum();
-        if self.total_inflight == 0 && total_pending == 0 {
-            return CongestionLevel::Clear;
-        }
-        let snap_p99 = self.latency[0].stats().p99_us;
-        let ui_p99 = self.latency[1].stats().p99_us;
         let max_hi_lat = snap_p99
             .max(ui_p99)
             .max(self.latency[0].last_us)
@@ -968,7 +1142,7 @@ impl IoQosScheduler {
 
         if self.total_inflight >= non_snapshot_limit
             || max_hi_lat >= self.policy.saturated_latency_us
-            || total_pending >= usize::from(self.policy.max_inflight_cmds) * 2
+            || self.pending_total >= usize::from(self.policy.max_inflight_cmds) * 2
         {
             CongestionLevel::Saturated
         } else if self.total_inflight >= self.policy.max_inflight_cmds / 2
@@ -980,6 +1154,17 @@ impl IoQosScheduler {
         } else {
             CongestionLevel::Clear
         }
+    }
+
+    /// Evaluates current NVMe congestion level from queue depth, backlog, and tail latencies.
+    pub fn congestion_level(&self) -> CongestionLevel {
+        if self.total_inflight == 0 && self.pending_total == 0 {
+            return CongestionLevel::Clear;
+        }
+        self.congestion_from_hi_p99(
+            self.latency[0].stats().p99_us,
+            self.latency[1].stats().p99_us,
+        )
     }
 
     /// Returns `true` when background maintenance / snapshot store growth should throttle.
@@ -997,7 +1182,8 @@ impl IoQosScheduler {
         ];
         let snapshot_p99_within_budget = tier_latency[0].samples == 0
             || tier_latency[0].p99_us <= self.policy.snapshot_p99_budget_us;
-        let congestion = self.congestion_level();
+        let congestion =
+            self.congestion_from_hi_p99(tier_latency[0].p99_us, tier_latency[1].p99_us);
         QosTelemetry {
             congestion,
             throttle_background: self.snapshot_active() || congestion != CongestionLevel::Clear,
@@ -1046,14 +1232,22 @@ impl IoQosScheduler {
         used_reserved_slot: bool,
         aged_promotion: bool,
     ) -> Option<DispatchedIo> {
-        let free_idx = self.inflight.iter().position(Option::is_none)?;
-        let req = self.queues[tier].pop()?;
+        let free_idx = usize::from(self.free_slots.pop()?);
+        let req = match self.queues[tier].pop() {
+            Some(r) => r,
+            None => {
+                self.free_slots.push(free_idx as u16);
+                return None;
+            }
+        };
+        self.pending_total = self.pending_total.saturating_sub(1);
         let wait_us = now_us.saturating_sub(req.enqueue_us);
         self.inflight[free_idx] = Some(InflightSlot {
             request: req,
             dispatch_us: now_us,
             wait_us,
         });
+        self.insert_inflight_key(req.id, free_idx);
         self.total_inflight = self.total_inflight.saturating_add(1);
         self.tier_inflight[tier] = self.tier_inflight[tier].saturating_add(1);
         self.tier_dispatched[tier] = self.tier_dispatched[tier].saturating_add(1);

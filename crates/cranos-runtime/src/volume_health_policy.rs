@@ -7,13 +7,14 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::fmt::Write as _;
 
-use crate::block_volume::crc32_ieee;
-use crate::wgsl_pipeline::json_escape;
+use crate::block_volume::{crc32_ieee, crc32_ieee_update};
+use crate::wgsl_pipeline::json_escape_into;
 
 /// Magic bytes identifying a persisted `CRNVHL01` volume health policy table.
 pub const VOLUME_POLICY_MAGIC: &[u8; 8] = b"CRNVHL01";
@@ -420,12 +421,26 @@ impl fmt::Display for MountRejection {
     }
 }
 
+const LEASE_BUCKET_LEN: usize = MAX_ACTIVE_LEASES * 2;
+const LEASE_BUCKET_MASK: usize = LEASE_BUCKET_LEN - 1;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct VolumeLeaseStats {
+    ro_leases: u16,
+    rw_leases: u16,
+    exclusive_leases: u16,
+    unbrokered_rw_leases: u16,
+}
+
 /// Pure stateful registry & arbiter governing multi-filesystem health, container leases,
 /// safe-eject quiesce, surprise unplug, and automatic I/O-error containment.
 #[derive(Clone, Debug)]
 pub struct VolumeHealthRegistry {
     volumes: Vec<VolumeDescriptor>,
+    vol_stats: Vec<VolumeLeaseStats>,
+    volume_index: Vec<(u32, u8)>,
     leases: Vec<VolumeLease>,
+    lease_buckets: Vec<u16>,
     next_lease_id: u64,
 }
 
@@ -440,27 +455,144 @@ impl VolumeHealthRegistry {
     pub fn new() -> Self {
         Self {
             volumes: Vec::with_capacity(MAX_TRACKED_VOLUMES),
+            vol_stats: Vec::with_capacity(MAX_TRACKED_VOLUMES),
+            volume_index: Vec::with_capacity(MAX_TRACKED_VOLUMES),
             leases: Vec::with_capacity(MAX_ACTIVE_LEASES),
+            lease_buckets: vec![0; LEASE_BUCKET_LEN],
             next_lease_id: 1,
         }
+    }
+
+    #[inline]
+    const fn hash_lease_id(lease_id: u64) -> usize {
+        (lease_id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
+    }
+
+    fn insert_lease_bucket(&mut self, lease_id: u64, lease_pos: usize) {
+        let mut pos = Self::hash_lease_id(lease_id) & LEASE_BUCKET_MASK;
+        while self.lease_buckets[pos] != 0 {
+            pos = (pos + 1) & LEASE_BUCKET_MASK;
+        }
+        self.lease_buckets[pos] = (lease_pos + 1) as u16;
+    }
+
+    fn find_lease_pos(&self, lease_id: u64) -> Option<usize> {
+        let mut pos = Self::hash_lease_id(lease_id) & LEASE_BUCKET_MASK;
+        loop {
+            let entry = self.lease_buckets[pos];
+            if entry == 0 {
+                return None;
+            }
+            let lease_pos = usize::from(entry - 1);
+            if self.leases[lease_pos].lease_id == lease_id {
+                return Some(lease_pos);
+            }
+            pos = (pos + 1) & LEASE_BUCKET_MASK;
+        }
+    }
+
+    fn update_lease_bucket_pos(&mut self, lease_id: u64, new_pos: usize) {
+        let mut pos = Self::hash_lease_id(lease_id) & LEASE_BUCKET_MASK;
+        loop {
+            let entry = self.lease_buckets[pos];
+            debug_assert!(entry != 0);
+            if entry != 0 && self.leases[usize::from(entry - 1)].lease_id == lease_id {
+                self.lease_buckets[pos] = (new_pos + 1) as u16;
+                return;
+            }
+            pos = (pos + 1) & LEASE_BUCKET_MASK;
+        }
+    }
+
+    fn remove_lease_bucket(&mut self, lease_id: u64) {
+        let mut pos = Self::hash_lease_id(lease_id) & LEASE_BUCKET_MASK;
+        loop {
+            let entry = self.lease_buckets[pos];
+            if entry == 0 {
+                return;
+            }
+            if self.leases[usize::from(entry - 1)].lease_id == lease_id {
+                break;
+            }
+            pos = (pos + 1) & LEASE_BUCKET_MASK;
+        }
+        let mut hole = pos;
+        let mut scan = (hole + 1) & LEASE_BUCKET_MASK;
+        loop {
+            let entry = self.lease_buckets[scan];
+            if entry == 0 {
+                self.lease_buckets[hole] = 0;
+                break;
+            }
+            let lease_pos = usize::from(entry - 1);
+            let key_id = self.leases[lease_pos].lease_id;
+            let home = Self::hash_lease_id(key_id) & LEASE_BUCKET_MASK;
+            if (scan.wrapping_sub(home) & LEASE_BUCKET_MASK)
+                >= (scan.wrapping_sub(hole) & LEASE_BUCKET_MASK)
+            {
+                self.lease_buckets[hole] = entry;
+                hole = scan;
+            }
+            scan = (scan + 1) & LEASE_BUCKET_MASK;
+        }
+    }
+
+    fn remove_lease_at(&mut self, pos: usize) -> VolumeLease {
+        let lease_id = self.leases[pos].lease_id;
+        let volume_id = self.leases[pos].volume_id;
+        let access = self.leases[pos].access;
+        let exclusive = self.leases[pos].exclusive;
+        let brokered = self.leases[pos].brokered;
+
+        self.remove_lease_bucket(lease_id);
+        let last_idx = self.leases.len() - 1;
+        if pos < last_idx {
+            let moved_id = self.leases[last_idx].lease_id;
+            self.update_lease_bucket_pos(moved_id, pos);
+        }
+        let removed = self.leases.swap_remove(pos);
+        if let Ok(v_idx) = self.find_volume_index(volume_id) {
+            let st = &mut self.vol_stats[v_idx];
+            match access {
+                MountAccess::ReadOnly => st.ro_leases = st.ro_leases.saturating_sub(1),
+                MountAccess::ReadWrite => {
+                    st.rw_leases = st.rw_leases.saturating_sub(1);
+                    if !brokered {
+                        st.unbrokered_rw_leases = st.unbrokered_rw_leases.saturating_sub(1);
+                    }
+                }
+            }
+            if exclusive {
+                st.exclusive_leases = st.exclusive_leases.saturating_sub(1);
+            }
+        }
+        removed
     }
 
     /// Registers a validated volume descriptor without exceeding [`MAX_TRACKED_VOLUMES`].
     pub fn register_volume(&mut self, desc: VolumeDescriptor) -> Result<(), MountRejection> {
         desc.validate()?;
-        if self.volumes.iter().any(|v| v.volume_id == desc.volume_id) {
-            return Err(MountRejection::DuplicateVolumeId);
+        if let Err(ins) = self
+            .volume_index
+            .binary_search_by_key(&desc.volume_id, |&(vid, _)| vid)
+        {
+            if self.volumes.len() >= MAX_TRACKED_VOLUMES {
+                return Err(MountRejection::VolumeCapacityExceeded);
+            }
+            let slot_idx = self.volumes.len() as u8;
+            self.volume_index.insert(ins, (desc.volume_id, slot_idx));
+            self.volumes.push(desc);
+            self.vol_stats.push(VolumeLeaseStats::default());
+            Ok(())
+        } else {
+            Err(MountRejection::DuplicateVolumeId)
         }
-        if self.volumes.len() >= MAX_TRACKED_VOLUMES {
-            return Err(MountRejection::VolumeCapacityExceeded);
-        }
-        self.volumes.push(desc);
-        Ok(())
     }
 
     /// Returns a read-only view of volume `volume_id`, if registered.
     pub fn volume(&self, volume_id: u32) -> Option<&VolumeDescriptor> {
-        self.volumes.iter().find(|v| v.volume_id == volume_id)
+        let idx = self.find_volume_index(volume_id).ok()?;
+        Some(&self.volumes[idx])
     }
 
     /// Returns all currently registered volumes.
@@ -475,24 +607,20 @@ impl VolumeHealthRegistry {
 
     /// Counts `(read_only_leases, read_write_leases)` currently open on `volume_id`.
     pub fn lease_counts(&self, volume_id: u32) -> (usize, usize) {
-        let mut ro = 0usize;
-        let mut rw = 0usize;
-        for lease in &self.leases {
-            if lease.volume_id == volume_id {
-                match lease.access {
-                    MountAccess::ReadOnly => ro += 1,
-                    MountAccess::ReadWrite => rw += 1,
-                }
+        match self.find_volume_index(volume_id) {
+            Ok(idx) => {
+                let st = self.vol_stats[idx];
+                (usize::from(st.ro_leases), usize::from(st.rw_leases))
             }
+            Err(_) => (0, 0),
         }
-        (ro, rw)
     }
 
     fn find_volume_index(&self, volume_id: u32) -> Result<usize, MountRejection> {
-        self.volumes
-            .iter()
-            .position(|v| v.volume_id == volume_id)
-            .ok_or(MountRejection::UnknownVolume)
+        self.volume_index
+            .binary_search_by_key(&volume_id, |&(vid, _)| vid)
+            .map(|pos| usize::from(self.volume_index[pos].1))
+            .map_err(|_| MountRejection::UnknownVolume)
     }
 
     fn check_lifecycle_and_privileges(
@@ -550,32 +678,14 @@ impl VolumeHealthRegistry {
     }
 
     fn check_sharing(
-        &self,
         vol: &VolumeDescriptor,
+        stats: VolumeLeaseStats,
         req: &MountRequest,
     ) -> Result<(), MountRejection> {
-        let mut has_exclusive = false;
-        let mut total_leases = 0usize;
-        let mut rw_leases = 0usize;
-        let mut has_unbrokered_writer = false;
-        for lease in &self.leases {
-            if lease.volume_id == vol.volume_id {
-                total_leases += 1;
-                if lease.exclusive {
-                    has_exclusive = true;
-                }
-                if lease.access == MountAccess::ReadWrite {
-                    rw_leases += 1;
-                    if !lease.brokered {
-                        has_unbrokered_writer = true;
-                    }
-                }
-            }
-        }
-
-        if has_exclusive {
+        if stats.exclusive_leases > 0 {
             return Err(MountRejection::ExclusiveLockHeld);
         }
+        let total_leases = stats.ro_leases + stats.rw_leases;
         if req.exclusive {
             if total_leases > 0 {
                 return Err(MountRejection::ExclusiveRequiresIdleVolume);
@@ -592,14 +702,14 @@ impl VolumeHealthRegistry {
                 }
             }
             ShareMode::SingleWriterMultiReader => {
-                if req.access == MountAccess::ReadWrite && rw_leases > 0 {
+                if req.access == MountAccess::ReadWrite && stats.rw_leases > 0 {
                     return Err(MountRejection::SingleWriterConflict);
                 }
             }
             ShareMode::BrokeredMultiWriter => {
                 if req.access == MountAccess::ReadWrite
-                    && rw_leases > 0
-                    && (!req.capabilities.mediated_vfs_broker || has_unbrokered_writer)
+                    && stats.rw_leases > 0
+                    && (!req.capabilities.mediated_vfs_broker || stats.unbrokered_rw_leases > 0)
                 {
                     return Err(MountRejection::BrokerRequiredForMultiWriter);
                 }
@@ -617,8 +727,10 @@ impl VolumeHealthRegistry {
         if let Some(reason) = Self::check_lifecycle_and_privileges(vol, &req)? {
             return Err(reason);
         }
-        self.check_sharing(vol, &req)?;
-        self.insert_lease(req, vol.dirty_flush_epoch)
+        let stats = self.vol_stats[v_idx];
+        Self::check_sharing(vol, stats, &req)?;
+        let epoch = vol.dirty_flush_epoch;
+        self.insert_lease(v_idx, req, epoch)
     }
 
     /// Authorizes a mount request with automatic safe downgrade to `ReadOnly` when `ReadWrite`
@@ -636,8 +748,10 @@ impl VolumeHealthRegistry {
         if downgrade.is_some() {
             effective_req.access = MountAccess::ReadOnly;
         }
-        self.check_sharing(vol, &effective_req)?;
-        let lease = self.insert_lease(effective_req, vol.dirty_flush_epoch)?;
+        let stats = self.vol_stats[v_idx];
+        Self::check_sharing(vol, stats, &effective_req)?;
+        let epoch = vol.dirty_flush_epoch;
+        let lease = self.insert_lease(v_idx, effective_req, epoch)?;
         Ok(MountGrantOutcome {
             lease,
             downgraded_from_rw: downgrade,
@@ -646,6 +760,7 @@ impl VolumeHealthRegistry {
 
     fn insert_lease(
         &mut self,
+        v_idx: usize,
         req: MountRequest,
         flush_epoch_at_acquire: u64,
     ) -> Result<VolumeLease, MountRejection> {
@@ -654,16 +769,32 @@ impl VolumeHealthRegistry {
         }
         let lease_id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.saturating_add(1);
+        let brokered = req.capabilities.mediated_vfs_broker;
         let lease = VolumeLease {
             lease_id,
             volume_id: req.volume_id,
             holder: req.holder,
             access: req.access,
             exclusive: req.exclusive,
-            brokered: req.capabilities.mediated_vfs_broker,
+            brokered,
             flush_epoch_at_acquire,
         };
+        let pos = self.leases.len();
         self.leases.push(lease);
+        self.insert_lease_bucket(lease_id, pos);
+        let st = &mut self.vol_stats[v_idx];
+        match req.access {
+            MountAccess::ReadOnly => st.ro_leases = st.ro_leases.saturating_add(1),
+            MountAccess::ReadWrite => {
+                st.rw_leases = st.rw_leases.saturating_add(1);
+                if !brokered {
+                    st.unbrokered_rw_leases = st.unbrokered_rw_leases.saturating_add(1);
+                }
+            }
+        }
+        if req.exclusive {
+            st.exclusive_leases = st.exclusive_leases.saturating_add(1);
+        }
         Ok(lease)
     }
 
@@ -674,14 +805,12 @@ impl VolumeHealthRegistry {
         holder: HolderId,
     ) -> Result<VolumeLease, MountRejection> {
         let pos = self
-            .leases
-            .iter()
-            .position(|l| l.lease_id == lease_id)
+            .find_lease_pos(lease_id)
             .ok_or(MountRejection::UnknownLease)?;
         if self.leases[pos].holder != holder {
             return Err(MountRejection::UnauthorizedPrivilege);
         }
-        Ok(self.leases.swap_remove(pos))
+        Ok(self.remove_lease_at(pos))
     }
 
     /// Explicitly marks a repaired/re-verified volume `Clean` (requires `Kernel` or `recovery_admin`
@@ -696,8 +825,7 @@ impl VolumeHealthRegistry {
             return Err(MountRejection::UnauthorizedPrivilege);
         }
         let idx = self.find_volume_index(volume_id)?;
-        let (_, rw) = self.lease_counts(volume_id);
-        if rw > 0 {
+        if self.vol_stats[idx].rw_leases > 0 {
             return Err(MountRejection::ExclusiveRequiresIdleVolume);
         }
         let vol = &mut self.volumes[idx];
@@ -728,11 +856,23 @@ impl VolumeHealthRegistry {
         let mut rw_downgraded = 0usize;
         let degraded_triggered = consecutive >= threshold;
         if degraded_triggered {
-            for lease in &mut self.leases {
-                if lease.volume_id == volume_id && lease.access == MountAccess::ReadWrite {
-                    lease.access = MountAccess::ReadOnly;
-                    rw_downgraded += 1;
+            let rw_remaining = self.vol_stats[idx].rw_leases;
+            if rw_remaining > 0 {
+                let mut left = rw_remaining;
+                for lease in &mut self.leases {
+                    if lease.volume_id == volume_id && lease.access == MountAccess::ReadWrite {
+                        lease.access = MountAccess::ReadOnly;
+                        rw_downgraded += 1;
+                        left -= 1;
+                        if left == 0 {
+                            break;
+                        }
+                    }
                 }
+                let st = &mut self.vol_stats[idx];
+                st.ro_leases = st.ro_leases.saturating_add(rw_downgraded as u16);
+                st.rw_leases = 0;
+                st.unbrokered_rw_leases = 0;
             }
             let vol = &mut self.volumes[idx];
             vol.health = if vol.health == VolumeHealth::Quarantined {
@@ -764,7 +904,22 @@ impl VolumeHealthRegistry {
         Ok(())
     }
 
-    fn blocker_report_for(&self, volume_id: u32, phase: EjectPhase) -> EjectBlockerReport {
+    fn blocker_report_for(
+        &self,
+        v_idx: usize,
+        volume_id: u32,
+        phase: EjectPhase,
+    ) -> EjectBlockerReport {
+        let st = self.vol_stats[v_idx];
+        if st.ro_leases == 0 && st.rw_leases == 0 {
+            return EjectBlockerReport {
+                volume_id,
+                phase,
+                blocking_holders: Vec::new(),
+                active_writers: 0,
+                active_readers: 0,
+            };
+        }
         let mut holders = Vec::new();
         let mut readers = 0usize;
         let mut writers = 0usize;
@@ -810,7 +965,7 @@ impl VolumeHealthRegistry {
         match self.volumes[idx].eject_phase {
             EjectPhase::Mounted | EjectPhase::DrainingWriters => {
                 self.volumes[idx].eject_phase = EjectPhase::DrainingWriters;
-                Ok(self.blocker_report_for(volume_id, EjectPhase::DrainingWriters))
+                Ok(self.blocker_report_for(idx, volume_id, EjectPhase::DrainingWriters))
             }
             EjectPhase::FlushingJournal => Err(MountRejection::InvalidEjectTransition),
             EjectPhase::UnmountedSafe => Err(MountRejection::VolumeUnmounted),
@@ -828,11 +983,13 @@ impl VolumeHealthRegistry {
         if self.volumes[idx].eject_phase != EjectPhase::DrainingWriters {
             return Err(MountRejection::InvalidEjectTransition);
         }
-        let (ro, rw) = self.lease_counts(volume_id);
-        if ro > 0 || rw > 0 {
-            return Ok(Err(
-                self.blocker_report_for(volume_id, EjectPhase::DrainingWriters)
-            ));
+        let st = self.vol_stats[idx];
+        if st.ro_leases > 0 || st.rw_leases > 0 {
+            return Ok(Err(self.blocker_report_for(
+                idx,
+                volume_id,
+                EjectPhase::DrainingWriters,
+            )));
         }
         self.volumes[idx].eject_phase = EjectPhase::FlushingJournal;
         Ok(Ok(()))
@@ -849,8 +1006,8 @@ impl VolumeHealthRegistry {
         if self.volumes[idx].eject_phase != EjectPhase::FlushingJournal {
             return Err(MountRejection::InvalidEjectTransition);
         }
-        let (ro, rw) = self.lease_counts(volume_id);
-        if ro > 0 || rw > 0 {
+        let st = self.vol_stats[idx];
+        if st.ro_leases > 0 || st.rw_leases > 0 {
             return Err(MountRejection::EjectBlockedByOpenLeases);
         }
         if !flush_succeeded {
@@ -876,22 +1033,25 @@ impl VolumeHealthRegistry {
             return Err(MountRejection::UnauthorizedPrivilege);
         }
         let idx = self.find_volume_index(volume_id)?;
+        let st = self.vol_stats[idx];
         let mut revoked_rw = 0usize;
         let mut revoked_ro = 0usize;
         let mut revoked_holders = Vec::new();
-        let mut i = 0usize;
-        while i < self.leases.len() {
-            if self.leases[i].volume_id == volume_id {
-                let removed = self.leases.swap_remove(i);
-                match removed.access {
-                    MountAccess::ReadOnly => revoked_ro += 1,
-                    MountAccess::ReadWrite => revoked_rw += 1,
+        if st.ro_leases > 0 || st.rw_leases > 0 {
+            let mut i = 0usize;
+            while i < self.leases.len() {
+                if self.leases[i].volume_id == volume_id {
+                    let removed = self.remove_lease_at(i);
+                    match removed.access {
+                        MountAccess::ReadOnly => revoked_ro += 1,
+                        MountAccess::ReadWrite => revoked_rw += 1,
+                    }
+                    if !revoked_holders.contains(&removed.holder) {
+                        revoked_holders.push(removed.holder);
+                    }
+                } else {
+                    i += 1;
                 }
-                if !revoked_holders.contains(&removed.holder) {
-                    revoked_holders.push(removed.holder);
-                }
-            } else {
-                i += 1;
             }
         }
         let marked_dirty_journal = dirty_writes_in_flight || revoked_rw > 0;
@@ -1035,26 +1195,75 @@ impl VolumePolicyTable {
         Ok(())
     }
 
-    /// Serializes this policy table into a CRC32-authenticated `CRNVHL01` binary envelope.
-    pub fn encode(&self) -> Result<Vec<u8>, PolicyCodecError> {
+    /// Returns exact encoded byte length of this policy table in `CRNVHL01` wire format.
+    pub fn encoded_len(&self) -> usize {
+        28 + self
+            .rules
+            .iter()
+            .map(|r| 14 + r.friendly_label.len())
+            .sum::<usize>()
+    }
+
+    fn header_bytes(&self) -> [u8; 24] {
+        let mut hdr = [0u8; 24];
+        hdr[0..8].copy_from_slice(VOLUME_POLICY_MAGIC);
+        hdr[8..12].copy_from_slice(&VOLUME_POLICY_VERSION.to_le_bytes());
+        hdr[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        hdr[20..24].copy_from_slice(&(self.rules.len() as u32).to_le_bytes());
+        hdr
+    }
+
+    /// Computes the `CRNVHL01` IEEE CRC32 digest on the stack with zero heap allocations.
+    pub fn crc32(&self) -> Result<u32, PolicyCodecError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(64 + self.rules.len() * 32);
-        out.extend_from_slice(VOLUME_POLICY_MAGIC);
-        out.extend_from_slice(&VOLUME_POLICY_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&(self.rules.len() as u32).to_le_bytes());
+        let mut crc = crc32_ieee_update(0, &self.header_bytes());
+        for r in &self.rules {
+            let mut prefix = [0u8; 6];
+            prefix[0..4].copy_from_slice(&r.volume_id.to_le_bytes());
+            prefix[4..6].copy_from_slice(&(r.friendly_label.len() as u16).to_le_bytes());
+            crc = crc32_ieee_update(crc, &prefix);
+            crc = crc32_ieee_update(crc, r.friendly_label.as_bytes());
+            let mut tail = [0u8; 8];
+            tail[0] = r.fs_kind as u8;
+            tail[1] = u8::from(r.auto_mount);
+            tail[2] = r.preferred_access as u8;
+            tail[3] = r.share_mode as u8;
+            tail[4..8].copy_from_slice(&r.quarantine_error_threshold.to_le_bytes());
+            crc = crc32_ieee_update(crc, &tail);
+        }
+        Ok(crc)
+    }
+
+    /// Serializes this policy table directly into caller-owned `out` (`out.clear()` first) with
+    /// zero heap allocations when `out` has capacity for [`Self::encoded_len`].
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PolicyCodecError> {
+        self.validate()?;
+        let exact = self.encoded_len();
+        out.clear();
+        out.reserve(exact);
+        out.extend_from_slice(&self.header_bytes());
         for r in &self.rules {
             out.extend_from_slice(&r.volume_id.to_le_bytes());
             out.extend_from_slice(&(r.friendly_label.len() as u16).to_le_bytes());
             out.extend_from_slice(r.friendly_label.as_bytes());
-            out.push(r.fs_kind as u8);
-            out.push(u8::from(r.auto_mount));
-            out.push(r.preferred_access as u8);
-            out.push(r.share_mode as u8);
-            out.extend_from_slice(&r.quarantine_error_threshold.to_le_bytes());
+            let mut tail = [0u8; 8];
+            tail[0] = r.fs_kind as u8;
+            tail[1] = u8::from(r.auto_mount);
+            tail[2] = r.preferred_access as u8;
+            tail[3] = r.share_mode as u8;
+            tail[4..8].copy_from_slice(&r.quarantine_error_threshold.to_le_bytes());
+            out.extend_from_slice(&tail);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), exact);
+        Ok(())
+    }
+
+    /// Serializes this policy table into a CRC32-authenticated `CRNVHL01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, PolicyCodecError> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -1092,9 +1301,8 @@ impl VolumePolicyTable {
                 ));
             }
             let label_bytes = cur.take(label_len)?;
-            let friendly_label = String::from(
-                core::str::from_utf8(label_bytes).map_err(|_| PolicyCodecError::InvalidUtf8)?,
-            );
+            let label_str =
+                core::str::from_utf8(label_bytes).map_err(|_| PolicyCodecError::InvalidUtf8)?;
             let fs_kind = FsKind::from_u8(cur.u8()?)
                 .ok_or(PolicyCodecError::InvalidRule("invalid FsKind tag"))?;
             let auto_mount = match cur.u8()? {
@@ -1109,7 +1317,7 @@ impl VolumePolicyTable {
             let quarantine_error_threshold = cur.u32()?;
             rules.push(VolumePolicyRule {
                 volume_id,
-                friendly_label,
+                friendly_label: String::from(label_str),
                 fs_kind,
                 auto_mount,
                 preferred_access,
@@ -1179,10 +1387,13 @@ pub struct VolumeHealthSelftestReport {
 }
 
 impl VolumeHealthSelftestReport {
-    /// Serializes this self-test summary into compact JSON.
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"ntfs_hibernated_downgraded\":{},\"esp_privilege_enforced\":{},\"safe_eject_verified\":{},\"surprise_removal_dirty_verified\":{},\"io_degrade_verified\":{},\"codec_crc_verified\":{},\"probes_denied\":{},\"detail\":\"{}\"}}",
+    /// Serializes this self-test summary directly into caller-owned `out` (`out.clear()` first),
+    /// allocating zero times when `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"passed\":{},\"ntfs_hibernated_downgraded\":{},\"esp_privilege_enforced\":{},\"safe_eject_verified\":{},\"surprise_removal_dirty_verified\":{},\"io_degrade_verified\":{},\"codec_crc_verified\":{},\"probes_denied\":{},\"detail\":\"",
             self.passed,
             self.passed,
             self.ntfs_hibernated_downgraded,
@@ -1192,8 +1403,16 @@ impl VolumeHealthSelftestReport {
             self.io_degrade_verified,
             self.codec_crc_verified,
             self.probes_denied,
-            json_escape(&self.detail)
-        )
+        );
+        json_escape_into(&self.detail, out);
+        out.push_str("\"}");
+    }
+
+    /// Serializes this self-test summary into compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(280 + self.detail.len());
+        self.write_json_into(&mut out);
+        out
     }
 }
 

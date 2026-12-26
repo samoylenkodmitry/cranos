@@ -1,3 +1,7 @@
+use alloc::string::String;
+
+use crate::openai_sse::push_u64_dec;
+
 use super::math::{SpatialPose, SpatialQuat, SpatialVec3};
 use super::workspace::{SpatialHostId, SpatialPanelId, VrSpatialWorkspace};
 
@@ -153,9 +157,8 @@ struct RayHit {
 #[derive(Clone, Debug)]
 pub struct DualControllerArbiter {
     active_hand: ControllerHand,
-    prev_primary: [bool; 2],
-    prev_secondary: [bool; 2],
-    prev_grip: [bool; 2],
+    // Packed bitset: bits 0..1 = primary[L,R], 2..3 = secondary[L,R], 4..5 = grip[L,R].
+    prev_buttons: u8,
     last_target: Option<(SpatialHostId, SpatialPanelId)>,
     grab: Option<GrabState>,
 }
@@ -171,9 +174,7 @@ impl DualControllerArbiter {
     pub const fn new(initial_hand: ControllerHand) -> Self {
         Self {
             active_hand: initial_hand,
-            prev_primary: [false; 2],
-            prev_secondary: [false; 2],
-            prev_grip: [false; 2],
+            prev_buttons: 0,
             last_target: None,
             grab: None,
         }
@@ -189,6 +190,31 @@ impl DualControllerArbiter {
         self.grab.map(|g| g.panel_id)
     }
 
+    /// Writes a compact JSON status snapshot of arbiter hand, grab, and hover state into `out`
+    /// with zero heap allocations once `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"active_hand\":\"");
+        out.push_str(self.active_hand.as_str());
+        out.push_str("\",\"grabbed_panel\":");
+        match self.grab {
+            Some(g) => push_u64_dec(out, g.panel_id.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"hovered_host\":");
+        match self.last_target {
+            Some((h, _)) => push_u64_dec(out, h.0),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"hovered_panel\":");
+        match self.last_target {
+            Some((_, p)) => push_u64_dec(out, p.0),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+
+    #[inline]
     const fn hand_index(hand: ControllerHand) -> usize {
         match hand {
             ControllerHand::Left => 0,
@@ -196,6 +222,7 @@ impl DualControllerArbiter {
         }
     }
 
+    #[inline]
     fn cast(workspace: &VrSpatialWorkspace, ray: &ControllerRay) -> Option<RayHit> {
         if !ray.tracked {
             return None;
@@ -220,42 +247,48 @@ impl DualControllerArbiter {
         right: &ControllerRay,
     ) -> SpatialPointerOutput {
         let rays = [*left, *right];
-        let hits = [Self::cast(workspace, left), Self::cast(workspace, right)];
 
-        let primary_now = [
-            rays[0].tracked && rays[0].is_primary_down(),
-            rays[1].tracked && rays[1].is_primary_down(),
-        ];
-        let secondary_now = [
-            rays[0].tracked && rays[0].secondary_click,
-            rays[1].tracked && rays[1].secondary_click,
-        ];
-        let grip_now = [
-            rays[0].tracked && rays[0].grip_pressed,
-            rays[1].tracked && rays[1].grip_pressed,
-        ];
+        let mut now_buttons = 0u8;
+        if rays[0].tracked {
+            if rays[0].is_primary_down() {
+                now_buttons |= 1 << 0;
+            }
+            if rays[0].secondary_click {
+                now_buttons |= 1 << 2;
+            }
+            if rays[0].grip_pressed {
+                now_buttons |= 1 << 4;
+            }
+        }
+        if rays[1].tracked {
+            if rays[1].is_primary_down() {
+                now_buttons |= 1 << 1;
+            }
+            if rays[1].secondary_click {
+                now_buttons |= 1 << 3;
+            }
+            if rays[1].grip_pressed {
+                now_buttons |= 1 << 5;
+            }
+        }
+        let edge_buttons = now_buttons & !self.prev_buttons;
 
-        let primary_edge = [
-            primary_now[0] && !self.prev_primary[0],
-            primary_now[1] && !self.prev_primary[1],
-        ];
-        let secondary_edge = [
-            secondary_now[0] && !self.prev_secondary[0],
-            secondary_now[1] && !self.prev_secondary[1],
-        ];
-        let grip_edge = [
-            grip_now[0] && !self.prev_grip[0],
-            grip_now[1] && !self.prev_grip[1],
-        ];
+        // Cast only the ray(s) that can affect the result. When grabbing, the pre-reposition hit
+        // of the grabbed hand is preserved while skipping the unused opposite-hand raycast.
+        let mut hits: [Option<RayHit>; 2] = [None, None];
+        let mut casted = [false; 2];
 
         // 1. Update or finish any active grip-grab panel repositioning.
         if let Some(grab) = self.grab {
             let gi = Self::hand_index(grab.hand);
-            if grip_now[gi]
+            let grip_held = (now_buttons & (1 << (4 + gi))) != 0;
+            if grip_held
                 && workspace.panel(grab.panel_id).is_some_and(|p| p.visible)
                 && let Some(dir) = rays[gi].direction.normalized()
                 && rays[gi].origin.is_finite()
             {
+                hits[gi] = Self::cast(workspace, &rays[gi]);
+                casted[gi] = true;
                 let target_pos = rays[gi].origin + dir.scale(grab.dist_m) + grab.center_offset;
                 let new_pose = SpatialPose {
                     position: target_pos,
@@ -280,31 +313,32 @@ impl DualControllerArbiter {
             let opp = self.active_hand.other();
             let opp_i = Self::hand_index(opp);
 
-            let opp_clicked = primary_edge[opp_i] || secondary_edge[opp_i] || grip_edge[opp_i];
-            match (hits[cur_i], hits[opp_i]) {
-                // Active hand hits, opposite does not: active keeps cursor.
-                (Some(_), None) => {}
-                // Only opposite hand hits (including when active is untracked/off-panel): immediate single-hand switch.
-                (None, Some(_)) => {
+            if !casted[cur_i] {
+                hits[cur_i] = Self::cast(workspace, &rays[cur_i]);
+                casted[cur_i] = true;
+            }
+            let opp_clicked =
+                (edge_buttons & ((1 << opp_i) | (1 << (2 + opp_i)) | (1 << (4 + opp_i)))) != 0;
+            // Opposite-hand raycast can only alter the active hand when the current hand missed
+            // or the opposite hand initiated a fresh click/grip edge.
+            if hits[cur_i].is_none() || opp_clicked {
+                if !casted[opp_i] {
+                    hits[opp_i] = Self::cast(workspace, &rays[opp_i]);
+                }
+                if hits[opp_i].is_some() {
                     self.active_hand = opp;
                 }
-                // Both hands hit panels simultaneously: keep active_hand with zero fighting unless
-                // the inactive hand explicitly initiates a fresh click or grip edge.
-                (Some(_), Some(_)) => {
-                    if opp_clicked {
-                        self.active_hand = opp;
-                    }
-                }
-                (None, None) => {}
             }
         }
 
         let act_i = Self::hand_index(self.active_hand);
         let active_hit = hits[act_i];
+        let act_grip_edge = (edge_buttons & (1 << (4 + act_i))) != 0;
+        let act_click_edge = (edge_buttons & ((1 << act_i) | (1 << (2 + act_i)))) != 0;
 
         // Start a fresh grip-grab if the active hand pressed grip while intersecting a panel.
         if self.grab.is_none()
-            && grip_edge[act_i]
+            && act_grip_edge
             && let Some(hit) = active_hit
             && let Some(panel) = workspace.panel(hit.panel_id)
             && let Some(dir) = rays[act_i].direction.normalized()
@@ -323,9 +357,7 @@ impl DualControllerArbiter {
         }
 
         // Focus panel when clicked cleanly on a rising primary/secondary edge.
-        if (primary_edge[act_i] || secondary_edge[act_i])
-            && let Some(hit) = active_hit
-        {
+        if act_click_edge && let Some(hit) = active_hit {
             let _ = workspace.focus_panel(hit.panel_id);
         }
 
@@ -363,9 +395,7 @@ impl DualControllerArbiter {
         });
 
         self.last_target = hovered_panel;
-        self.prev_primary = primary_now;
-        self.prev_secondary = secondary_now;
-        self.prev_grip = grip_now;
+        self.prev_buttons = now_buttons;
 
         SpatialPointerOutput {
             active_hand: self.active_hand,

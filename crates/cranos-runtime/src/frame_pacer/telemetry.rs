@@ -1,5 +1,7 @@
 use alloc::string::String;
 
+use crate::openai_sse::push_u64_dec;
+
 use super::cadence::{DisplayId, DisplaySpec, FramePacer};
 use super::coalescer::{DragMotionCoalescer, PointerSample};
 use super::glass_lod::{GlassLodConfig, GlassLodController, GlassLodTier};
@@ -40,10 +42,51 @@ pub struct PresentLatencyStats {
     pub p99_budget_passed: bool,
 }
 
+impl PresentLatencyStats {
+    /// Writes a compact JSON representation of these frame-pacer stats into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"sample_count\":");
+        push_u64_dec(out, self.sample_count as u64);
+        out.push_str(",\"p50_us\":");
+        push_u64_dec(out, self.p50_us);
+        out.push_str(",\"p95_us\":");
+        push_u64_dec(out, self.p95_us);
+        out.push_str(",\"p99_us\":");
+        push_u64_dec(out, self.p99_us);
+        out.push_str(",\"max_us\":");
+        push_u64_dec(out, self.max_us);
+        out.push_str(",\"mean_us\":");
+        push_u64_dec(out, self.mean_us);
+        out.push_str(",\"total_frames\":");
+        push_u64_dec(out, self.total_frames);
+        out.push_str(",\"missed_vblanks\":");
+        push_u64_dec(out, self.missed_vblanks);
+        out.push_str(",\"raw_input_events\":");
+        push_u64_dec(out, self.raw_input_events);
+        out.push_str(",\"coalesced_frames\":");
+        push_u64_dec(out, self.coalesced_frames);
+        out.push_str(",\"lod_downgrades\":");
+        push_u64_dec(out, self.lod_downgrades);
+        out.push_str(",\"lod_upgrades\":");
+        push_u64_dec(out, self.lod_upgrades);
+        out.push_str(",\"p99_budget_passed\":");
+        out.push_str(if self.p99_budget_passed {
+            "true"
+        } else {
+            "false"
+        });
+        out.push('}');
+    }
+}
+
 /// Zero-allocation fixed-capacity 128-frame rolling input-to-present latency tracker.
 #[derive(Clone, Debug)]
 pub struct PresentLatencyRing {
     samples_us: [u64; TELEMETRY_WINDOW_FRAMES],
+    sorted_us: [u64; TELEMETRY_WINDOW_FRAMES],
+    sum_us: u128,
     write_idx: usize,
     count: usize,
     total_frames: u64,
@@ -61,6 +104,8 @@ impl PresentLatencyRing {
     pub const fn new() -> Self {
         Self {
             samples_us: [0; TELEMETRY_WINDOW_FRAMES],
+            sorted_us: [0; TELEMETRY_WINDOW_FRAMES],
+            sum_us: 0,
             write_idx: 0,
             count: 0,
             total_frames: 0,
@@ -69,11 +114,38 @@ impl PresentLatencyRing {
     }
 
     /// Records one completed frame's input-to-present latency and deadline outcome.
+    #[inline]
     pub fn record_present(&mut self, input_to_present_us: u64, missed_vblank: bool) {
-        self.samples_us[self.write_idx] = input_to_present_us;
-        self.write_idx = (self.write_idx + 1) % TELEMETRY_WINDOW_FRAMES;
         if self.count < TELEMETRY_WINDOW_FRAMES {
-            self.count += 1;
+            let old_count = self.count;
+            self.samples_us[self.write_idx] = input_to_present_us;
+            self.write_idx = (self.write_idx + 1) & (TELEMETRY_WINDOW_FRAMES - 1);
+            self.count = old_count + 1;
+            self.sum_us += u128::from(input_to_present_us);
+
+            let ins = self.sorted_us[..old_count].partition_point(|&v| v < input_to_present_us);
+            self.sorted_us.copy_within(ins..old_count, ins + 1);
+            self.sorted_us[ins] = input_to_present_us;
+        } else {
+            let evicted = self.samples_us[self.write_idx];
+            self.samples_us[self.write_idx] = input_to_present_us;
+            self.write_idx = (self.write_idx + 1) & (TELEMETRY_WINDOW_FRAMES - 1);
+            if evicted != input_to_present_us {
+                self.sum_us = self.sum_us - u128::from(evicted) + u128::from(input_to_present_us);
+                let rem = self.sorted_us.binary_search(&evicted).unwrap_or(0);
+                if input_to_present_us > evicted {
+                    let ins = rem
+                        + 1
+                        + self.sorted_us[rem + 1..].partition_point(|&v| v < input_to_present_us);
+                    let dst = ins - 1;
+                    self.sorted_us.copy_within((rem + 1)..ins, rem);
+                    self.sorted_us[dst] = input_to_present_us;
+                } else {
+                    let ins = self.sorted_us[..rem].partition_point(|&v| v < input_to_present_us);
+                    self.sorted_us.copy_within(ins..rem, ins + 1);
+                    self.sorted_us[ins] = input_to_present_us;
+                }
+            }
         }
         self.total_frames = self.total_frames.saturating_add(1);
         if missed_vblank {
@@ -81,7 +153,9 @@ impl PresentLatencyRing {
         }
     }
 
-    /// Computes exact nearest-rank percentiles and responsiveness verdict with zero allocation.
+    /// Computes O(1) exact nearest-rank percentiles and responsiveness verdict with zero
+    /// allocation.
+    #[inline]
     pub fn snapshot(
         &self,
         coalescer: &DragMotionCoalescer,
@@ -105,12 +179,8 @@ impl PresentLatencyRing {
             };
         }
 
-        let mut sorted = self.samples_us;
-        let window = &mut sorted[..self.count];
-        window.sort_unstable();
-
-        let sum: u128 = window.iter().map(|&v| u128::from(v)).sum();
-        let mean_us = (sum / (self.count as u128)) as u64;
+        let window = &self.sorted_us[..self.count];
+        let mean_us = (self.sum_us / (self.count as u128)) as u64;
         let pct = |num: usize| -> u64 {
             let idx = (num * self.count).div_ceil(100).saturating_sub(1);
             window[idx.min(self.count - 1)]
@@ -159,6 +229,34 @@ pub struct FramePacerSelftestReport {
     pub p99_input_to_present_us: u64,
     /// Whether `p99_input_to_present_us < P99_INPUT_TO_PRESENT_BUDGET_US` passed.
     pub p99_budget_passed: bool,
+}
+
+impl FramePacerSelftestReport {
+    /// Writes a compact JSON representation of this selftest report into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        let push_bool = |buf: &mut String, v: bool| buf.push_str(if v { "true" } else { "false" });
+        out.clear();
+        out.push_str("{\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"edp_frames_in_1s\":");
+        push_u64_dec(out, self.edp_frames_in_1s);
+        out.push_str(",\"hdmi_frames_in_1s\":");
+        push_u64_dec(out, self.hdmi_frames_in_1s);
+        out.push_str(",\"raw_drag_samples\":");
+        push_u64_dec(out, self.raw_drag_samples);
+        out.push_str(",\"coalesced_drag_frames\":");
+        push_u64_dec(out, self.coalesced_drag_frames);
+        out.push_str(",\"lod_stepped_down\":");
+        push_bool(out, self.lod_stepped_down);
+        out.push_str(",\"lod_recovered_to_full\":");
+        push_bool(out, self.lod_recovered_to_full);
+        out.push_str(",\"p99_input_to_present_us\":");
+        push_u64_dec(out, self.p99_input_to_present_us);
+        out.push_str(",\"p99_budget_passed\":");
+        push_bool(out, self.p99_budget_passed);
+        out.push('}');
+    }
 }
 
 /// Executes a deterministic self-test of mixed-refresh cadence, 1000 Hz drag coalescing,

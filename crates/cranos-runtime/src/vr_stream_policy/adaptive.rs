@@ -1,3 +1,7 @@
+use alloc::string::String;
+
+use crate::openai_sse::push_u64_dec;
+
 /// Fixed rolling frame count retained for MTP percentiles (`128` frames, zero heap traffic).
 pub const MTP_WINDOW_FRAMES: usize = 128;
 /// Target maximum p99 Motion-to-Photon latency at 120 Hz (`35_000 us` = `35 ms`).
@@ -89,6 +93,41 @@ pub struct AdaptiveStreamState {
     pub asw_transitions: u64,
 }
 
+impl AdaptiveStreamState {
+    /// Writes a compact JSON representation of this state snapshot into `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"bitrate_kbps\":");
+        push_u64_dec(out, u64::from(self.bitrate_kbps));
+        out.push_str(",\"reprojection\":\"");
+        out.push_str(self.reprojection.as_str());
+        out.push_str("\",\"sample_count\":");
+        push_u64_dec(out, self.sample_count as u64);
+        out.push_str(",\"p50_mtp_us\":");
+        push_u64_dec(out, self.p50_mtp_us);
+        out.push_str(",\"p95_mtp_us\":");
+        push_u64_dec(out, self.p95_mtp_us);
+        out.push_str(",\"p99_mtp_us\":");
+        push_u64_dec(out, self.p99_mtp_us);
+        out.push_str(",\"max_mtp_us\":");
+        push_u64_dec(out, self.max_mtp_us);
+        out.push_str(",\"mtp_budget_passed\":");
+        out.push_str(if self.mtp_budget_passed {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"backoffs\":");
+        push_u64_dec(out, self.backoffs);
+        out.push_str(",\"recoveries\":");
+        push_u64_dec(out, self.recoveries);
+        out.push_str(",\"asw_transitions\":");
+        push_u64_dec(out, self.asw_transitions);
+        out.push('}');
+    }
+}
+
 /// Adaptive 120 Hz bitrate congestion controller, fixed-ring MTP tracker, and ASW scheduler.
 #[derive(Clone, Debug)]
 pub struct AdaptiveStreamController {
@@ -98,6 +137,7 @@ pub struct AdaptiveStreamController {
     current_bitrate_kbps: u32,
     reprojection: ReprojectionMode,
     mtp_ring: [u64; MTP_WINDOW_FRAMES],
+    sorted_mtp: [u64; MTP_WINDOW_FRAMES],
     write_idx: usize,
     count: usize,
     backoff_cooldown: u32,
@@ -121,6 +161,7 @@ impl AdaptiveStreamController {
             current_bitrate_kbps: hi,
             reprojection: ReprojectionMode::Off,
             mtp_ring: [0; MTP_WINDOW_FRAMES],
+            sorted_mtp: [0; MTP_WINDOW_FRAMES],
             write_idx: 0,
             count: 0,
             backoff_cooldown: 0,
@@ -148,14 +189,42 @@ impl AdaptiveStreamController {
         1_000_000 / (self.refresh_hz as u64)
     }
 
+    #[inline]
+    fn record_mtp_sample(&mut self, mtp: u64) {
+        if self.count < MTP_WINDOW_FRAMES {
+            let old_count = self.count;
+            self.mtp_ring[self.write_idx] = mtp;
+            self.write_idx = (self.write_idx + 1) & (MTP_WINDOW_FRAMES - 1);
+            self.count = old_count + 1;
+
+            let ins = self.sorted_mtp[..old_count].partition_point(|&v| v < mtp);
+            self.sorted_mtp.copy_within(ins..old_count, ins + 1);
+            self.sorted_mtp[ins] = mtp;
+        } else {
+            let evicted = self.mtp_ring[self.write_idx];
+            self.mtp_ring[self.write_idx] = mtp;
+            self.write_idx = (self.write_idx + 1) & (MTP_WINDOW_FRAMES - 1);
+            if evicted == mtp {
+                return;
+            }
+            let rem = self.sorted_mtp.binary_search(&evicted).unwrap_or(0);
+            if mtp > evicted {
+                let ins = rem + 1 + self.sorted_mtp[rem + 1..].partition_point(|&v| v < mtp);
+                let dst = ins - 1;
+                self.sorted_mtp.copy_within((rem + 1)..ins, rem);
+                self.sorted_mtp[dst] = mtp;
+            } else {
+                let ins = self.sorted_mtp[..rem].partition_point(|&v| v < mtp);
+                self.sorted_mtp.copy_within(ins..rem, ins + 1);
+                self.sorted_mtp[ins] = mtp;
+            }
+        }
+    }
+
     /// Ingests completed frame telemetry, adjusting bitrate and ASW reprojection with hysteresis.
     pub fn observe_frame(&mut self, metrics: StreamFrameMetrics) -> AdaptiveStreamState {
         let mtp = metrics.total_mtp_us();
-        self.mtp_ring[self.write_idx] = mtp;
-        self.write_idx = (self.write_idx + 1) % MTP_WINDOW_FRAMES;
-        if self.count < MTP_WINDOW_FRAMES {
-            self.count += 1;
-        }
+        self.record_mtp_sample(mtp);
 
         if self.backoff_cooldown > 0 {
             self.backoff_cooldown -= 1;
@@ -235,7 +304,8 @@ impl AdaptiveStreamController {
         self.snapshot()
     }
 
-    /// Computes zero-allocation rolling MTP percentiles and current stream state.
+    /// Computes O(1) zero-allocation rolling MTP percentiles and current stream state.
+    #[inline]
     pub fn snapshot(&self) -> AdaptiveStreamState {
         if self.count == 0 {
             return AdaptiveStreamState {
@@ -252,9 +322,7 @@ impl AdaptiveStreamController {
                 asw_transitions: self.asw_transitions,
             };
         }
-        let mut sorted = self.mtp_ring;
-        let window = &mut sorted[..self.count];
-        window.sort_unstable();
+        let window = &self.sorted_mtp[..self.count];
         let pct = |num: usize| -> u64 {
             let idx = (num * self.count).div_ceil(100).saturating_sub(1);
             window[idx.min(self.count - 1)]
@@ -276,5 +344,11 @@ impl AdaptiveStreamController {
             recoveries: self.recoveries,
             asw_transitions: self.asw_transitions,
         }
+    }
+
+    /// Writes the current adaptive stream state JSON into `out` with zero heap allocations once
+    /// `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        self.snapshot().write_json_into(out);
     }
 }

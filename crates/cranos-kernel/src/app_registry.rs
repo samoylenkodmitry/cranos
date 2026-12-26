@@ -5,16 +5,20 @@
 //! Linux container images and NTFS Windows/Steam apps, and lets each Windows app choose between
 //! `Linux + Wine` and `Windows 11 VM`.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::fmt::Write as _;
 
 use cranos_runtime::app_config_bridge_hotpath::{
     is_ignored_program_files_dir, is_ignored_windows_exe, score_windows_exe,
     starts_with_ascii_ignore_case,
+};
+use cranos_runtime::ui_apps_drvhost_hotpath::{
+    write_friendly_program_label_into, write_joined2_into, write_launching_in_profile_into,
+    write_minimal_steam_launch_env_into, write_ntfs_subpath_into, write_prefixed_str_into,
+    write_prefixed_u64_into, write_steam_game_dir_into, write_suffixed_str_into,
+    write_wrapped_str_into,
 };
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
@@ -75,19 +79,24 @@ fn native_apps() -> Vec<AppRecord> {
         BuiltinBootApp::ComposeApp,
     ]
     .into_iter()
-    .map(|app| AppRecord {
-        id: format!("native_{}", app.id()),
-        label: String::from(app.name()),
-        source: AppSource::Native,
-        command: String::from(app.id()),
-        backend: AppBackend::Native,
-        container_target: ContainerTarget::Dedicated,
-        steam_app_id: None,
-        library_root: None,
+    .map(|app| {
+        let mut id = String::with_capacity(7 + app.id().len());
+        write_prefixed_str_into(&mut id, "native_", app.id());
+        AppRecord {
+            id,
+            label: String::from(app.name()),
+            source: AppSource::Native,
+            command: String::from(app.id()),
+            backend: AppBackend::Native,
+            container_target: ContainerTarget::Dedicated,
+            steam_app_id: None,
+            library_root: None,
+        }
     })
     .collect();
     for app in crate::embedded_apps::registered() {
-        let id = format!("native_{}", app.id);
+        let mut id = String::with_capacity(7 + app.id.len());
+        write_prefixed_str_into(&mut id, "native_", app.id);
         if !out.iter().any(|existing| existing.id == id) {
             out.push(AppRecord {
                 id,
@@ -105,24 +114,9 @@ fn native_apps() -> Vec<AppRecord> {
 }
 
 fn friendly_program_label(program: &str) -> String {
-    match program {
-        "chrome" => String::from("Google Chrome"),
-        "keepassxc" => String::from("KeePassXC"),
-        "firefox" => String::from("Firefox"),
-        "ranger" => String::from("Ranger"),
-        "steam" => String::from("Steam"),
-        "cranshot" => String::from("Cranshot"),
-        "vlc" => String::from("VLC"),
-        "gimp" => String::from("GIMP"),
-        "alacritty" => String::from("Alacritty"),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
-                None => String::from("App"),
-            }
-        }
-    }
+    let mut out = String::with_capacity(program.len().max(13));
+    write_friendly_program_label_into(&mut out, program);
+    out
 }
 
 fn has_ovmf_firmware() -> bool {
@@ -134,7 +128,9 @@ fn normalize_windows_image_path(raw: &str) -> String {
     if trimmed.contains(":/") {
         String::from(trimmed)
     } else {
-        format!("vol0:/cranos/{trimmed}")
+        let mut out = String::with_capacity(13 + trimmed.len());
+        write_prefixed_str_into(&mut out, "vol0:/cranos/", trimmed);
+        out
     }
 }
 
@@ -161,8 +157,9 @@ fn pick_fresh_shared_windows_profile_id(profiles: &[ContainerProfile]) -> String
     if !profiles.iter().any(|p| p.id == "win11_managed") {
         return String::from("win11_managed");
     }
+    let mut cand = String::with_capacity(20);
     for n in 1..=64u32 {
-        let cand = format!("win11_managed_{n}");
+        write_prefixed_u64_into(&mut cand, "win11_managed_", u64::from(n));
         if !profiles.iter().any(|p| p.id == cand) {
             return cand;
         }
@@ -227,8 +224,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             "Program Files (x86)/Steam",
             "Games/SteamLibrary",
         ] {
-            path_buf.clear();
-            let _ = write!(path_buf, "/ntfs{vol}/{suffix}");
+            write_ntfs_subpath_into(&mut path_buf, vol, suffix);
             if !lib_roots.iter().any(|r| r == &path_buf) {
                 lib_roots.push(path_buf.clone());
             }
@@ -236,9 +232,9 @@ fn discover_windows_apps() -> Vec<AppRecord> {
     }
 
     let mut steamapps = String::with_capacity(96);
+    let mut game_dir = String::with_capacity(128);
     for root in &lib_roots {
-        steamapps.clear();
-        let _ = write!(steamapps, "{root}/steamapps");
+        write_suffixed_str_into(&mut steamapps, root, "/steamapps");
         let Ok(files) = ntfs::list_dir(&steamapps) else {
             continue;
         };
@@ -257,8 +253,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             {
                 continue;
             }
-            path_buf.clear();
-            let _ = write!(path_buf, "{steamapps}/{}", ent.name);
+            write_joined2_into(&mut path_buf, &steamapps, "/", &ent.name);
             let Ok((bytes, _)) = ntfs::read_file_all(&path_buf, 64 * 1024) else {
                 continue;
             };
@@ -269,7 +264,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             let Some(install_dir) = vr_games::parse_vdf_value(&text, "installdir") else {
                 continue;
             };
-            let game_dir = format!("{root}/steamapps/common/{install_dir}");
+            write_steam_game_dir_into(&mut game_dir, root, &install_dir);
             let Ok(gfiles) = ntfs::list_dir(&game_dir) else {
                 continue;
             };
@@ -283,13 +278,16 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                 }
             }
             let exe_path = match best_exe {
-                Some(exe) => format!("{game_dir}/{exe}"),
-                None => game_dir,
+                Some(exe) => {
+                    let mut out = String::with_capacity(game_dir.len() + 1 + exe.len());
+                    write_joined2_into(&mut out, &game_dir, "/", exe);
+                    out
+                }
+                None => game_dir.clone(),
             };
             seen_steam_ids.push(String::from(app_id));
             seen_exes.push(exe_path.clone());
-            path_buf.clear();
-            let _ = write!(path_buf, "win_steam_{app_id}");
+            write_prefixed_str_into(&mut path_buf, "win_steam_", app_id);
             apps.push(AppRecord {
                 id: sanitize_id(&path_buf),
                 label: name,
@@ -308,10 +306,10 @@ fn discover_windows_apps() -> Vec<AppRecord> {
 
     // 2. Scan top-level Windows desktop applications in Program Files (1 level deep).
     let mut base = String::with_capacity(48);
+    let mut app_dir = String::with_capacity(128);
     for vol in 0..vol_count {
         for pf in ["Program Files", "Program Files (x86)"] {
-            base.clear();
-            let _ = write!(base, "/ntfs{vol}/{pf}");
+            write_ntfs_subpath_into(&mut base, vol, pf);
             let Ok(dirs) = ntfs::list_dir(&base) else {
                 continue;
             };
@@ -319,7 +317,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                 if is_ignored_program_files_dir(&dir.name) {
                     continue;
                 }
-                let app_dir = format!("{base}/{}", dir.name);
+                write_joined2_into(&mut app_dir, &base, "/", &dir.name);
                 let Ok(items) = ntfs::list_dir(&app_dir) else {
                     continue;
                 };
@@ -334,13 +332,13 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                     }
                 }
                 if let Some((_, exe)) = picked {
-                    let full = format!("{app_dir}/{exe}");
+                    let mut full = String::with_capacity(app_dir.len() + 1 + exe.len());
+                    write_joined2_into(&mut full, &app_dir, "/", exe);
                     if seen_exes.iter().any(|p| p == &full) {
                         continue;
                     }
                     seen_exes.push(full.clone());
-                    path_buf.clear();
-                    let _ = write!(path_buf, "win_app_{}", dir.name);
+                    write_prefixed_str_into(&mut path_buf, "win_app_", &dir.name);
                     apps.push(AppRecord {
                         id: sanitize_id(&path_buf),
                         label: dir.name,
@@ -349,7 +347,7 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                         backend: AppBackend::LinuxWine,
                         container_target: ContainerTarget::AnyShared,
                         steam_app_id: None,
-                        library_root: Some(app_dir),
+                        library_root: Some(app_dir.clone()),
                     });
                     if apps.len() >= 64 {
                         return apps;
@@ -454,17 +452,22 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
     let mut program_types = Vec::new();
+    let mut prof_scratch = String::with_capacity(48);
     for img in &found.images {
         program_types.extend(img.program_types.iter().cloned());
         let already_configured = profiles.iter().any(|p| p.image == img.image);
         if !already_configured && is_legacy_unconfigured_image(&img.image) {
             continue;
         }
-        let default_prof_id = sanitize_id(&format!("{}_shared", img.image));
+        write_suffixed_str_into(&mut prof_scratch, &img.image, "_shared");
+        let default_prof_id = sanitize_id(&prof_scratch);
         if !already_configured {
+            let mut label = String::with_capacity(img.image.len().max(13) + 10);
+            write_friendly_program_label_into(&mut label, &img.image);
+            label.push_str(" Container");
             let mut prof = ContainerProfile::new_default(
                 default_prof_id.clone(),
-                format!("{} Container", friendly_program_label(&img.image)),
+                label,
                 img.image.clone(),
             );
             prof.audio = img.has_audio;
@@ -696,7 +699,10 @@ fn windows_container(
             .filter(|label| !label.trim().is_empty())
             .unwrap_or_else(|| String::from("Shared Windows"))
     } else {
-        format!("Dedicated {}", cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows"))
+        let sanitized = cranos_runtime::win_lifecycle::sanitize_host_label(&app.label, 14, "Windows");
+        let mut out = String::with_capacity(10 + sanitized.len());
+        write_prefixed_str_into(&mut out, "Dedicated ", &sanitized);
+        out
     };
     Ok(crate::svm_uefi::UefiVmLaunchConfig::programs(placement.image_path, Some(backing), Some(label)))
 }
@@ -787,7 +793,9 @@ pub fn launch_app(
                 None => s.actions.push(crate::ui::UiAction::OpenAppInstaller),
             }
             s.notify();
-            Ok(format!("Opened {}", app.label))
+            let mut msg = String::with_capacity(7 + app.label.len());
+            write_prefixed_str_into(&mut msg, "Opened ", &app.label);
+            Ok(msg)
         }
         AppBackend::Windows11Vm => {
             let container = windows_container(&app, &profiles)?;
@@ -812,7 +820,9 @@ pub fn launch_app(
             )
             .map_err(|e| launch_error(&app.label, "enqueue failed", &e))?;
             shared.borrow_mut().notify();
-            Ok(format!("Opening {}", app.label))
+            let mut msg = String::with_capacity(8 + app.label.len());
+            write_prefixed_str_into(&mut msg, "Opening ", &app.label);
+            Ok(msg)
         }
         AppBackend::LinuxWine => {
             // If this is a discovered Steam VR game, prefer direct OpenXR launch.
@@ -830,10 +840,8 @@ pub fn launch_app(
             let payload = if app.steam_app_id.is_some() {
                 open_file.or_else(|| {
                     app.steam_app_id.as_ref().map(|sid| {
-                        let body = format!(
-                            "CRANVR_LAUNCH_APPID={sid}\nCRANVR_LAUNCH_NAME={}\n",
-                            app.label.replace('\n', " ")
-                        );
+                        let mut body = String::with_capacity(44 + sid.len() + app.label.len());
+                        write_minimal_steam_launch_env_into(&mut body, sid, &app.label);
                         (String::from("open/cranvr_launch.env"), body.into_bytes())
                     })
                 })
@@ -856,7 +864,9 @@ pub fn launch_app(
                     if res.starts_with("error:") {
                         return Err(launch_error(&app.label, "launch failed", &res));
                     }
-                    Ok(format!("Launching {} via Linux + Wine", app.label))
+                    let mut msg = String::with_capacity(28 + app.label.len());
+                    write_wrapped_str_into(&mut msg, "Launching ", &app.label, " via Linux + Wine");
+                    Ok(msg)
                 }
                 ResolvedLinuxPlacement::Synthesized {
                     entry,
@@ -873,7 +883,9 @@ pub fn launch_app(
                     if res.starts_with("error:") {
                         return Err(launch_error(&app.label, "launch failed", &res));
                     }
-                    Ok(format!("Launching {} in {} (Linux + Wine)", app.label, profile_label))
+                    let mut msg = String::with_capacity(30 + app.label.len() + profile_label.len());
+                    write_launching_in_profile_into(&mut msg, &app.label, &profile_label, true);
+                    Ok(msg)
                 }
             }
         }
@@ -894,7 +906,9 @@ pub fn launch_app(
                     if open_file.is_none()
                         && live_window::open_after_close(catalog_index, temp, Some(&profile_id))
                     {
-                        return Ok(format!("Launching {}", app.label));
+                        let mut msg = String::with_capacity(10 + app.label.len());
+                        write_prefixed_str_into(&mut msg, "Launching ", &app.label);
+                        return Ok(msg);
                     }
                     if let cranos_runtime::app_model::FocusRunningSession::MatchingMode { saved } =
                         cranos_runtime::app_model::focus_rule_for_launch(
@@ -918,7 +932,9 @@ pub fn launch_app(
                         });
                         if let Some(binding) = binding {
                             focus_running_binding(binding, Some(catalog_index), shared);
-                            return Ok(format!("Focused {}", app.label));
+                            let mut msg = String::with_capacity(8 + app.label.len());
+                            write_prefixed_str_into(&mut msg, "Focused ", &app.label);
+                            return Ok(msg);
                         }
                     }
                     let res = tools::start_guest_with_file_for_profile(
@@ -935,7 +951,9 @@ pub fn launch_app(
                         s.desktop.open_or_focus(AppId::Guest);
                         s.notify();
                     }
-                    Ok(format!("Launching {}", app.label))
+                    let mut msg = String::with_capacity(10 + app.label.len());
+                    write_prefixed_str_into(&mut msg, "Launching ", &app.label);
+                    Ok(msg)
                 }
                 ResolvedLinuxPlacement::Synthesized {
                     entry,
@@ -957,7 +975,9 @@ pub fn launch_app(
                         )
                     {
                         focus_running_binding(binding, None, shared);
-                        return Ok(format!("Focused {}", app.label));
+                        let mut msg = String::with_capacity(8 + app.label.len());
+                        write_prefixed_str_into(&mut msg, "Focused ", &app.label);
+                        return Ok(msg);
                     }
                     let res = tools::start_custom_guest_entry_for_profile(
                         entry,
@@ -973,7 +993,9 @@ pub fn launch_app(
                         s.desktop.open_or_focus(AppId::Guest);
                         s.notify();
                     }
-                    Ok(format!("Launching {} in {}", app.label, profile_label))
+                    let mut msg = String::with_capacity(14 + app.label.len() + profile_label.len());
+                    write_launching_in_profile_into(&mut msg, &app.label, &profile_label, false);
+                    Ok(msg)
                 }
             }
         }
@@ -989,7 +1011,9 @@ pub fn trigger_screenshot(shared: &Rc<RefCell<UiShared>>) {
     }
     if let Err(err) = crate::cranpose_services_host::capture_desktop_png_now() {
         let mut s = shared.borrow_mut();
-        s.desktop.show_toast(format!("Screenshot failed: {err}"), crate::cpu::now_nanos());
+        let mut toast = String::with_capacity(19 + err.len());
+        write_prefixed_str_into(&mut toast, "Screenshot failed: ", &err);
+        s.desktop.show_toast(toast, crate::cpu::now_nanos());
         s.notify();
     }
 }

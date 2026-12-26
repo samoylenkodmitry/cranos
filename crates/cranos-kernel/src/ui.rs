@@ -7,8 +7,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
-use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::session_end::Goal;
+use cranos_runtime::ui_apps_drvhost_hotpath::{
+    write_discovered_label_into, write_kiwix_subtitle_into, write_suffixed_str_into,
+};
 use cranpose::{key, prelude::*};
 use cranpose_foundation::PointerButton;
 
@@ -18,7 +20,6 @@ use crate::desktop::{
 };
 
 use cranos_runtime::text_edit::{History, TextEdit};
-use cranos_shell::files::bytes_text;
 
 use crate::app_views::{ChatState, ChatView, EditorView, KiwixView, ModelsState, ModelsView, TerminalView, WebView};
 use crate::desktop_apps::WindowFrame;
@@ -361,15 +362,7 @@ impl ContainerEditorDraft {
         } else {
             program.len()
         });
-        let mut chars = program.chars();
-        if let Some(first) = chars.next() {
-            for up in first.to_uppercase() {
-                label.push(up);
-            }
-            label.push_str(chars.as_str());
-        } else {
-            label.push_str(&image);
-        }
+        write_discovered_label_into(&mut label, &program, &image);
         Self {
             index: None,
             image,
@@ -882,21 +875,7 @@ pub fn CranosApp(handle: UiHandle) {
                                         let total_bytes: u64 =
                                             s.kiwix.catalog.iter().map(|z| z.size_bytes).sum();
                                         let mut out = String::with_capacity(32);
-                                        push_u64_dec(&mut out, count as u64);
-                                        out.push_str(if count == 1 {
-                                            " archive, "
-                                        } else {
-                                            " archives, "
-                                        });
-                                        if total_bytes >= 1024 * 1024 * 1024 {
-                                            push_u64_dec(
-                                                &mut out,
-                                                total_bytes / (1024 * 1024 * 1024),
-                                            );
-                                            out.push_str(" GiB");
-                                        } else {
-                                            out.push_str(&bytes_text(total_bytes));
-                                        }
+                                        write_kiwix_subtitle_into(&mut out, count, total_bytes);
                                         out
                                     }
                                     AppId::Files => {
@@ -912,8 +891,11 @@ pub fn CranosApp(handle: UiHandle) {
                                             let mut out = String::with_capacity(
                                                 s.editor.filename.len() + 10,
                                             );
-                                            out.push_str(&s.editor.filename);
-                                            out.push_str(" (changed)");
+                                            write_suffixed_str_into(
+                                                &mut out,
+                                                &s.editor.filename,
+                                                " (changed)",
+                                            );
                                             out
                                         } else {
                                             s.editor.filename.clone()

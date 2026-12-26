@@ -519,6 +519,65 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_pool_probe (concurrent dual-container CoW pool + VirtIO-FS + NAT).
+            pool_code, raw_pool = client.post_json("/vm/vtx_pool_probe", {})
+            pool_resp = json.loads(raw_pool)
+            print(
+                f"POST /vm/vtx_pool_probe -> HTTP {pool_code}: {json.dumps(pool_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert pool_resp["supported"] is True, pool_resp
+                assert pool_code in (200, 422), (pool_code, pool_resp)
+                if pool_code == 200:
+                    assert pool_resp["ok"] is True, pool_resp
+                    assert pool_resp["checkpoint_cpl"] == 3, pool_resp
+                    assert pool_resp["a_cpl"] == 3 and pool_resp["b_cpl"] == 3, pool_resp
+                    assert pool_resp["virtio_fs_mmio_probed"] is True, pool_resp
+                    assert pool_resp["a_quanta"] >= 3 and pool_resp["b_quanta"] >= 5, pool_resp
+                    assert pool_resp["a_destroyed_while_b_active"] is True, pool_resp
+                    assert pool_resp["b_quanta_after_a_destroyed"] >= 1, pool_resp
+                    assert pool_resp["b_post_teardown_fs_ok"] is True, pool_resp
+                    assert pool_resp["a_secret"] == int.from_bytes(b"SECRET_A", "little"), pool_resp
+                    assert pool_resp["b_secret"] == int.from_bytes(b"SECRET_B", "little"), pool_resp
+                    assert pool_resp["a_sibling_status"] == 13, pool_resp
+                    assert pool_resp["a_traversal_status"] == 13, pool_resp
+                    assert pool_resp["b_sibling_status"] == 13, pool_resp
+                    assert pool_resp["b_traversal_status"] == 13, pool_resp
+                    assert pool_resp["a_udp_ack"] == int.from_bytes(b"ACK_A\x00\x00\x00", "little"), pool_resp
+                    assert pool_resp["b_udp_ack"] == int.from_bytes(b"ACK_B\x00\x00\x00", "little"), pool_resp
+                    assert pool_resp["nat_tx_routed"] == 2 and pool_resp["nat_rx_delivered"] == 2, pool_resp
+                    assert pool_resp["a_fb_crc32"] != pool_resp["b_fb_crc32"], pool_resp
+                    assert pool_resp["a_cow_pages"] >= 3 and pool_resp["b_cow_pages"] >= 3, pool_resp
+                    assert pool_resp["fs_a_snapshot_crc_ok"] is True, pool_resp
+                    assert pool_resp["fs_b_snapshot_crc_ok"] is True, pool_resp
+                    assert pool_resp["base_sentinel_preserved"] is True, pool_resp
+                    assert "CRANOS_VTX_POOL_DUAL_OK" in pool_resp["b_serial"], pool_resp
+                    assert pool_resp["active_slots_after"] == 0, pool_resp
+                    assert pool_resp["arena_bytes_after"] == 0, pool_resp
+                    assert pool_resp["a_fork_us"] < 50_000 and pool_resp["b_fork_us"] < 50_000, pool_resp
+                    print(
+                        f"PASS Intel VT-x live dual-container CoW pool + VirtIO-FS + NAT: "
+                        f"boot_us={pool_resp['boot_to_checkpoint_us']} "
+                        f"fork_us=(A:{pool_resp['a_fork_us']},B:{pool_resp['b_fork_us']}) "
+                        f"quanta=(A:{pool_resp['a_quanta']},B:{pool_resp['b_quanta']},B_after_A:{pool_resp['b_quanta_after_a_destroyed']}) "
+                        f"fb=(A:0x{pool_resp['a_fb_crc32']:08x},B:0x{pool_resp['b_fb_crc32']:08x}) "
+                        f"vpids=(base:{pool_resp['base_vpid']},A:{pool_resp['a_vpid']},B:{pool_resp['b_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert pool_code == 501, (pool_code, pool_resp)
+                assert pool_resp["supported"] is False, pool_resp
+                assert pool_resp["ok"] is False, pool_resp
+                assert isinstance(pool_resp["error"], str) and pool_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), pool_resp
+                print(
+                    f"PASS Intel VT-x pool probe non-VMX graceful fallback (HTTP 501): "
+                    f"{pool_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

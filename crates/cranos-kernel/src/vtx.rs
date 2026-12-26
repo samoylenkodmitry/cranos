@@ -62,6 +62,15 @@ use cranos_runtime::vtx_mmio::{
     extract_mmio_store, populate_vtx_snapshot_probe_ram, snapshot_probe_guest_state,
 };
 
+use cranos_runtime::vtx_fs_pool::{
+    ContainerSlotId, VFS_STATUS_OK, VTX_FS_DEFAULT_TAG, VTX_FS_GSI, VTX_FS_MAX_IO_BYTES,
+    VTX_FS_MAX_PATH_BYTES, VTX_FS_MMIO_GPA, VTX_POOL_BASE_BANNER, VTX_POOL_BASE_SENTINEL,
+    VTX_POOL_RW_BASE_VA, VTX_POOL_SECRET_A, VTX_POOL_SECRET_B, VTX_POOL_VMCALL_CHECKPOINT,
+    VTX_POOL_VMCALL_DONE, VTX_POOL_VMCALL_FB_PRESENT, VTX_POOL_VMCALL_FS_READ,
+    VTX_POOL_VMCALL_UDP_RECV, VTX_POOL_VMCALL_UDP_SEND, VTX_POOL_VMCALL_YIELD, VtxContainerPool,
+    VtxFsMountAccess, VtxPoolNatRouter, VtxPoolProbeSummary, VtxVirtioFs, VtxVirtioFsSnapshot,
+    build_vtx_pool_initramfs,
+};
 use cranos_runtime::vtx_input::{
     VTX_CTR_CLONE_ID, VTX_CTR_POST_FORK_EVENT, VTX_CTR_PRE_FORK_EVENTS, VTX_CTR_READY_BANNER,
     VTX_CTR_RW_BASE_VA, VTX_CTR_STATE_SENTINEL, VTX_CTR_UDP_ACK_PAYLOAD, VTX_CTR_UDP_FRAME_LEN,
@@ -1578,12 +1587,74 @@ pub struct VtxProbeReport {
     pub error: Option<String>,
 }
 
-/// Owned Ring-0 Intel VT-x vCPU backed by dedicated `VMXON`, `VMCS`, 4-level `EptTable`,
-/// distinct non-zero `VPID`, and guest RAM with guaranteed RAII teardown (`invvpid` -> `vmclear`
-/// -> `vmxoff` -> restore `GDTR`/`IDTR`/`CR4.VMXE`/`CR0`).
+struct VmxRootGuard {
+    _vmxon_region: VmxRegion,
+    vmx_cr0: u64,
+    vmx_cr4: u64,
+    saved_cr0: u64,
+    saved_cr4: u64,
+    saved_gdtr: DescriptorTableReg,
+    saved_idtr: DescriptorTableReg,
+    vmx_active: bool,
+    cr_modified: bool,
+}
+
+impl VmxRootGuard {
+    fn enter(caps: VmxCapabilities) -> Result<Self, String> {
+        let vmxon_region = VmxRegion::new(caps.vmcs_revision_id)?;
+        let saved_cr0 = read_cr0();
+        let saved_cr4 = read_cr4();
+        let saved_gdtr = read_gdtr();
+        let saved_idtr = read_idtr();
+        let vmx_cr0 = adjust_vmx_fixed_cr(saved_cr0, caps.cr0_fixed0, caps.cr0_fixed1);
+        let vmx_cr4 = adjust_vmx_fixed_cr(saved_cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
+        let mut guard = Self {
+            _vmxon_region: vmxon_region,
+            vmx_cr0,
+            vmx_cr4,
+            saved_cr0,
+            saved_cr4,
+            saved_gdtr,
+            saved_idtr,
+            vmx_active: false,
+            cr_modified: false,
+        };
+        unsafe {
+            write_cr0(vmx_cr0);
+            write_cr4(vmx_cr4);
+        }
+        guard.cr_modified = true;
+        unsafe { vmxon(guard._vmxon_region.phys_addr()) }
+            .map_err(|err| format!("pooled VMXON failed: {err:?}"))?;
+        guard.vmx_active = true;
+        Ok(guard)
+    }
+}
+
+impl Drop for VmxRootGuard {
+    fn drop(&mut self) {
+        if self.vmx_active {
+            let _ = unsafe { vmxoff() };
+            self.vmx_active = false;
+        }
+        if self.cr_modified {
+            unsafe {
+                load_gdtr(&self.saved_gdtr);
+                load_idtr(&self.saved_idtr);
+                write_cr4(self.saved_cr4);
+                write_cr0(self.saved_cr0);
+            }
+            self.cr_modified = false;
+        }
+    }
+}
+
+/// Owned Ring-0 Intel VT-x vCPU backed by dedicated `VMXON` (or borrowed [`VmxRootGuard`]),
+/// `VMCS`, 4-level `EptTable`, distinct non-zero `VPID`, and guest RAM with guaranteed RAII
+/// teardown (`invvpid` -> `vmclear` -> optional `vmxoff` -> restore `GDTR`/`IDTR`/`CR4.VMXE`/`CR0`).
 pub struct VtxVcpu {
     caps: VmxCapabilities,
-    vmxon_region: VmxRegion,
+    vmxon_region: Option<VmxRegion>,
     vmcs_region: VmxRegion,
     ept: EptTable,
     _guest_ram: GuestRamBacking,
@@ -1597,6 +1668,7 @@ pub struct VtxVcpu {
     guest_mode: GuestMode,
     launched: bool,
     vmx_active: bool,
+    pooled_vmx: bool,
     vmcs_loaded: bool,
     cr_modified: bool,
     saved_cr0: u64,
@@ -1741,12 +1813,11 @@ impl VtxVcpu {
         Ok(())
     }
 
-    fn from_snapshot_cow(
+    fn build_cow_ept(
         caps: VmxCapabilities,
-        snapshot: &VtxGuestSnapshot,
         base_ram_hpa: u64,
         base_ram_bytes: usize,
-    ) -> Result<Self, String> {
+    ) -> Result<EptTable, String> {
         let ept_plan = EptPlan::from_ranges(
             &[EptRangeRequest {
                 guest_gpa: 0,
@@ -1763,19 +1834,57 @@ impl VtxVcpu {
         let mut ept = EptTable::from_plan(&caps, &ept_plan)?;
         let _ = ept.enable_ad_bits()?;
         ept.set_read_only_for_cow(0..(base_ram_bytes as u64))?;
+        Ok(ept)
+    }
 
+    fn from_snapshot_cow(
+        caps: VmxCapabilities,
+        snapshot: &VtxGuestSnapshot,
+        base_ram_hpa: u64,
+        base_ram_bytes: usize,
+    ) -> Result<Self, String> {
+        let ept = Self::build_cow_ept(caps, base_ram_hpa, base_ram_bytes)?;
         let guest = snapshot.state.to_vmcs_guest_state();
         let regs = VtxGuestRegs::from_arch_regs(snapshot.state.regs);
         let irq_injector =
             VtxIrqInjector::from_raw(snapshot.state.pending_irqs, snapshot.state.pending_nmi);
-        Self::new_configured(
+        Self::new_configured_inner(
             caps,
             ept,
             GuestRamBacking::ExternalBorrowed,
             guest,
             regs,
             irq_injector,
+            None,
         )
+    }
+
+    fn from_snapshot_cow_pooled(
+        caps: VmxCapabilities,
+        snapshot: &VtxGuestSnapshot,
+        base_ram_hpa: u64,
+        base_ram_bytes: usize,
+        root: &VmxRootGuard,
+    ) -> Result<Self, String> {
+        let ept = Self::build_cow_ept(caps, base_ram_hpa, base_ram_bytes)?;
+        let guest = snapshot.state.to_vmcs_guest_state();
+        let regs = VtxGuestRegs::from_arch_regs(snapshot.state.regs);
+        let irq_injector =
+            VtxIrqInjector::from_raw(snapshot.state.pending_irqs, snapshot.state.pending_nmi);
+        Self::new_configured_inner(
+            caps,
+            ept,
+            GuestRamBacking::ExternalBorrowed,
+            guest,
+            regs,
+            irq_injector,
+            Some(root),
+        )
+    }
+
+    fn activate_vmcs(&self) -> Result<(), String> {
+        unsafe { vmptrld(self.vmcs_region.phys_addr()) }
+            .map_err(|err| format!("VMPTRLD(vpid={}) failed: {err:?}", self.vpid))
     }
 
     fn new_configured(
@@ -1786,7 +1895,31 @@ impl VtxVcpu {
         initial_regs: VtxGuestRegs,
         irq_injector: VtxIrqInjector,
     ) -> Result<Self, String> {
-        let vmxon_region = VmxRegion::new(caps.vmcs_revision_id)?;
+        Self::new_configured_inner(
+            caps,
+            ept,
+            guest_ram,
+            guest,
+            initial_regs,
+            irq_injector,
+            None,
+        )
+    }
+
+    fn new_configured_inner(
+        caps: VmxCapabilities,
+        ept: EptTable,
+        guest_ram: GuestRamBacking,
+        guest: VmcsGuestState,
+        initial_regs: VtxGuestRegs,
+        irq_injector: VtxIrqInjector,
+        shared_root: Option<&VmxRootGuard>,
+    ) -> Result<Self, String> {
+        let vmxon_region = if shared_root.is_none() {
+            Some(VmxRegion::new(caps.vmcs_revision_id)?)
+        } else {
+            None
+        };
         let vmcs_region = VmxRegion::new(caps.vmcs_revision_id)?;
         let assigned_vpid = if caps.can_use_vpid() {
             allocate_vpid().unwrap_or(0)
@@ -1794,13 +1927,30 @@ impl VtxVcpu {
             0
         };
 
-        let saved_cr0 = read_cr0();
-        let saved_cr4 = read_cr4();
-        let saved_gdtr = read_gdtr();
-        let saved_idtr = read_idtr();
-
-        let vmx_cr0 = adjust_vmx_fixed_cr(saved_cr0, caps.cr0_fixed0, caps.cr0_fixed1);
-        let vmx_cr4 = adjust_vmx_fixed_cr(saved_cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1);
+        let (saved_cr0, saved_cr4, saved_gdtr, saved_idtr, vmx_cr0, vmx_cr4) =
+            if let Some(root) = shared_root {
+                (
+                    root.saved_cr0,
+                    root.saved_cr4,
+                    root.saved_gdtr,
+                    root.saved_idtr,
+                    root.vmx_cr0,
+                    root.vmx_cr4,
+                )
+            } else {
+                let cr0 = read_cr0();
+                let cr4 = read_cr4();
+                let gdtr = read_gdtr();
+                let idtr = read_idtr();
+                (
+                    cr0,
+                    cr4,
+                    gdtr,
+                    idtr,
+                    adjust_vmx_fixed_cr(cr0, caps.cr0_fixed0, caps.cr0_fixed1),
+                    adjust_vmx_fixed_cr(cr4 | CR4_VMXE, caps.cr4_fixed0, caps.cr4_fixed1),
+                )
+            };
         let host = match capture_host_state(vmx_cr0, vmx_cr4, &saved_gdtr, &saved_idtr) {
             Ok(h) => h,
             Err(err) => {
@@ -1857,6 +2007,7 @@ impl VtxVcpu {
             guest_mode: guest.mode,
             launched: false,
             vmx_active: false,
+            pooled_vmx: shared_root.is_some(),
             vmcs_loaded: false,
             cr_modified: false,
             saved_cr0,
@@ -1865,15 +2016,16 @@ impl VtxVcpu {
             saved_idtr,
         };
 
-        unsafe {
-            write_cr0(vmx_cr0);
-            write_cr4(vmx_cr4);
-        }
-        vcpu.cr_modified = true;
+        if let Some(ref region) = vcpu.vmxon_region {
+            unsafe {
+                write_cr0(vmx_cr0);
+                write_cr4(vmx_cr4);
+            }
+            vcpu.cr_modified = true;
 
-        unsafe { vmxon(vcpu.vmxon_region.phys_addr()) }
-            .map_err(|err| format!("VMXON failed: {err:?}"))?;
-        vcpu.vmx_active = true;
+            unsafe { vmxon(region.phys_addr()) }.map_err(|err| format!("VMXON failed: {err:?}"))?;
+            vcpu.vmx_active = true;
+        }
 
         unsafe { vmclear(vcpu.vmcs_region.phys_addr()) }
             .map_err(|err| format!("VMCLEAR failed: {err:?}"))?;
@@ -2936,7 +3088,7 @@ impl VtxVcpu {
 
 impl Drop for VtxVcpu {
     fn drop(&mut self) {
-        if self.vmx_active && self.vpid != 0 {
+        if (self.vmx_active || self.pooled_vmx) && self.vpid != 0 {
             if self.caps.invvpid_single_context {
                 let _ = unsafe { invvpid(InvvpidKind::SingleContext, self.vpid, 0) };
             } else if self.caps.invvpid_all_context {
@@ -8267,6 +8419,1189 @@ fn format_container_probe_err(supported: bool, error: String) -> String {
         "zygote_snapshot_crc_ok": false,
         "input_snapshot_crc_ok": false,
         "net_snapshot_crc_ok": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Live Multi-Container Concurrent Pool, VirtIO-FS & Isolated NAT Proof
+// (`POST /vm/vtx_pool_probe`)
+// ============================================================================
+
+#[derive(Default)]
+struct PoolQuantumTelemetry {
+    exits: u32,
+    intr_exits: u32,
+    cow_faults: u32,
+    fs_mmio_accesses: u32,
+    fb_presents: u32,
+    yielded: bool,
+    stopped_at_vmcall: bool,
+    vmcall_cpl: u8,
+    vmcall_args: Option<VmcallArgs>,
+    vm_error: Option<u32>,
+    error: Option<String>,
+}
+
+impl VtxVcpu {
+    fn dispatch_virtio_fs_mmio(
+        &mut self,
+        fs: &mut VtxVirtioFs,
+        bus: &mut VtxDeviceBus,
+        gpa: u64,
+        guest_rip: u64,
+    ) -> Result<bool, String> {
+        if !fs.contains_gpa(gpa) {
+            return Ok(false);
+        }
+        let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let mut insn_buf = [0u8; 15];
+        let n = self.read_guest_insn_bytes(guest_cr3, guest_rip, &mut insn_buf);
+        let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+            format!("VirtIO-FS MMIO decode failed at rip={guest_rip:#x} gpa={gpa:#x}: {err:?}")
+        })?;
+        let off = gpa - fs.mmio_base();
+        let width = access.width.bytes() as u8;
+        if access.is_write {
+            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+            let written = extract_mmio_store(reg_val, &access) as u32;
+            let eff = fs.mmio_write(off, width, written);
+            bus.set_ioapic_irq(fs.gsi(), eff.irq_level);
+            if let Some(q_idx) = eff.notify_queue {
+                let res = fs.process_queue(
+                    q_idx,
+                    |g, d| self.read_guest_gpa_slice(g, d),
+                    |g, s| self.write_guest_gpa_slice(g, s),
+                );
+                bus.set_ioapic_irq(fs.gsi(), res.irq_level || fs.irq_level());
+            }
+        } else {
+            let val = u64::from(fs.mmio_read(off, width));
+            if let Some(reg) = access.reg {
+                let old = self.regs.read_mmio_reg(reg);
+                self.regs
+                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+            }
+        }
+        let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32).ok_or_else(|| {
+            format!(
+                "invalid decoded VirtIO-FS MMIO insn_len={} at rip={guest_rip:#x}",
+                access.insn_len
+            )
+        })?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|err| format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"))?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linux_pool_quantum(
+        &mut self,
+        slot_id: ContainerSlotId,
+        session: &mut VtxContainerSession,
+        fs: &mut VtxVirtioFs,
+        nat: &mut VtxPoolNatRouter,
+        syscall_msrs: &mut GuestSyscallMsrGuard,
+        shadow_msrs: &mut BTreeMap<u32, u64>,
+        stop_vmcall: u64,
+        allow_cow: bool,
+        max_exits: u32,
+    ) -> PoolQuantumTelemetry {
+        let mut t = PoolQuantumTelemetry::default();
+        if let Err(err) = self.activate_vmcs() {
+            t.error = Some(err);
+            return t;
+        }
+        let irq_guard = IrqDisableGuard::acquire();
+        let max_intr_exits = max_exits.saturating_mul(8).max(4096);
+        let start_ns = cpu::now_nanos();
+        let mut last_ns = start_ns;
+        let mut last_exit_reason: Option<u16> = None;
+
+        while t.exits < max_exits {
+            let now = cpu::now_nanos();
+            if now.saturating_sub(start_ns) >= VTX_LINUX_MAX_WALL_NS {
+                let rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                t.error = Some(format!(
+                    "VT-x pool slot {} exceeded wall timeout exits={} last_exit={last_exit_reason:?} rip={rip:#x}",
+                    slot_id.0, t.exits
+                ));
+                break;
+            }
+            let elapsed = now.saturating_sub(last_ns);
+            last_ns = now;
+            session.bus.poll_interrupts(elapsed, &mut self.irq_injector);
+            if let Err(err) = self.prepare_irq_injection() {
+                t.error = Some(err);
+                break;
+            }
+
+            syscall_msrs.load_guest();
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            syscall_msrs.save_guest_and_restore_host();
+            if status != 0 {
+                if status == 2 {
+                    t.vm_error = unsafe { vmread(VmcsField::VmInstructionError) }
+                        .ok()
+                        .map(|v| v as u32);
+                }
+                t.error = Some(match status {
+                    1 => String::from("VMLAUNCH/VMRESUME failed (VMfailInvalid, CF=1)"),
+                    2 => format!(
+                        "VMLAUNCH/VMRESUME failed (VMfailValid, err={:?})",
+                        t.vm_error
+                    ),
+                    _ => format!("VMLAUNCH/VMRESUME unexpected status={status}"),
+                });
+                break;
+            }
+            self.launched = true;
+            self.requeue_idt_vectoring_if_aborted();
+
+            let raw_reason = match unsafe { vmread(VmcsField::VmExitReason) } {
+                Ok(v) => v as u32,
+                Err(err) => {
+                    t.error = Some(format!("VMREAD(VmExitReason) failed: {err:?}"));
+                    break;
+                }
+            };
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+            last_exit_reason = Some(decoded.basic_code);
+
+            if decoded.vm_entry_failure {
+                t.error = Some(format!(
+                    "VM-entry failure reason={:?} (code={}) qual={qual:#x}",
+                    decoded.reason, decoded.basic_code
+                ));
+                break;
+            }
+
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                t.intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if t.intr_exits >= max_intr_exits {
+                    t.error = Some(format!(
+                        "excessive host ExternalInterrupt exits ({}) at rip={guest_rip:#x}",
+                        t.intr_exits
+                    ));
+                    break;
+                }
+                continue;
+            }
+
+            t.exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => continue,
+                VmxExitReason::VmxPreemptionTimerExpired => {
+                    if self.preempt_ticks != 0 {
+                        let _ = unsafe {
+                            vmwrite(VmcsField::VmxPreemptionTimerValue, self.preempt_ticks)
+                        };
+                    }
+                    continue;
+                }
+                VmxExitReason::Cpuid => {
+                    let (eax, ebx, ecx, edx) =
+                        filter_linux_cpuid(self.regs.rax as u32, self.regs.rcx as u32);
+                    self.regs.rax = eax;
+                    self.regs.rbx = ebx;
+                    self.regs.rcx = ecx;
+                    self.regs.rdx = edx;
+                }
+                VmxExitReason::IoInstruction => {
+                    let Some(io) = IoExitInfo::from_qualification(qual) else {
+                        t.error = Some(format!("invalid IO_INSTRUCTION qualification {qual:#x}"));
+                        break;
+                    };
+                    self.dispatch_device_pio(&mut session.bus, io);
+                    if session.bus.reset_requested() {
+                        t.error = Some(String::from("unexpected guest reset inside pool slot"));
+                        break;
+                    }
+                }
+                VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                    let Some(msr_info) = MsrExitInfo::decode(
+                        decoded.reason,
+                        self.regs.rcx,
+                        self.regs.rax,
+                        self.regs.rdx,
+                    ) else {
+                        t.error = Some(format!("failed to decode MSR exit {decoded:?}"));
+                        break;
+                    };
+                    self.handle_linux_msr_exit(msr_info, syscall_msrs, shadow_msrs);
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                        t.error = Some(format!(
+                            "invalid VMCALL insn_len={inst_len} at rip={guest_rip:#x}"
+                        ));
+                        break;
+                    };
+                    if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                        t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                        break;
+                    }
+                    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+                    match args.nr {
+                        VTX_POOL_VMCALL_FS_READ => {
+                            let plen = usize::try_from(args.arg1).unwrap_or(usize::MAX);
+                            let mut path_buf = [0u8; VTX_FS_MAX_PATH_BYTES];
+                            let mut data_buf = [0u8; VTX_FS_MAX_IO_BYTES];
+                            if plen <= VTX_FS_MAX_PATH_BYTES
+                                && self.read_guest_gva_slice(
+                                    guest_cr3,
+                                    args.arg0,
+                                    &mut path_buf[..plen],
+                                )
+                            {
+                                let res = fs.read_file_into(&path_buf[..plen], 0, &mut data_buf);
+                                if res.status == VFS_STATUS_OK && res.value_len > 0 {
+                                    match self.write_guest_gva_slice(
+                                        guest_cr3,
+                                        args.arg2,
+                                        &data_buf[..res.value_len as usize],
+                                        allow_cow,
+                                    ) {
+                                        Ok(splits) => {
+                                            t.cow_faults = t.cow_faults.saturating_add(splits);
+                                        }
+                                        Err(err) => {
+                                            t.error = Some(err);
+                                            break;
+                                        }
+                                    }
+                                }
+                                self.regs.rax =
+                                    (u64::from(res.status) << 32) | u64::from(res.value_len);
+                            } else {
+                                self.regs.rax = 22u64 << 32; // EINVAL
+                            }
+                            continue;
+                        }
+                        VTX_POOL_VMCALL_UDP_SEND => {
+                            let len = usize::try_from(args.arg1).unwrap_or(usize::MAX);
+                            if len == VTX_CTR_UDP_FRAME_LEN {
+                                let mut frame = [0u8; VTX_CTR_UDP_FRAME_LEN];
+                                if self.read_guest_gva_slice(guest_cr3, args.arg0, &mut frame)
+                                    && nat.submit_tx(slot_id, &frame)
+                                {
+                                    self.regs.rax = VTX_CTR_UDP_FRAME_LEN as u64;
+                                } else {
+                                    self.regs.rax = u64::MAX;
+                                }
+                            } else {
+                                self.regs.rax = u64::MAX;
+                            }
+                            continue;
+                        }
+                        VTX_POOL_VMCALL_UDP_RECV => {
+                            let cap = usize::try_from(args.arg1).unwrap_or(0);
+                            if let Some(reply) = nat.take_rx(slot_id)
+                                && reply.len() <= cap
+                            {
+                                match self
+                                    .write_guest_gva_slice(guest_cr3, args.arg0, &reply, allow_cow)
+                                {
+                                    Ok(splits) => {
+                                        t.cow_faults = t.cow_faults.saturating_add(splits);
+                                        self.regs.rax = reply.len() as u64;
+                                    }
+                                    Err(err) => {
+                                        t.error = Some(err);
+                                        break;
+                                    }
+                                }
+                            } else {
+                                self.regs.rax = 0;
+                            }
+                            continue;
+                        }
+                        VTX_POOL_VMCALL_FB_PRESENT => {
+                            let fb_va = args.arg0;
+                            let width = (args.arg1 & 0xFFFF) as u32;
+                            let height = ((args.arg1 >> 16) & 0xFFFF) as u32;
+                            let stride = args.arg2 as u32;
+                            session.fb.mmio_write(FB_REG_WIDTH, width);
+                            session.fb.mmio_write(FB_REG_HEIGHT, height);
+                            session.fb.mmio_write(FB_REG_STRIDE, stride);
+                            session.fb.mmio_write(FB_REG_GPA_LO, fb_va as u32);
+                            session.fb.mmio_write(FB_REG_GPA_HI, (fb_va >> 32) as u32);
+                            match session.fb.present(|addr, dst| {
+                                self.read_guest_gva_slice(guest_cr3, addr, dst)
+                            }) {
+                                Ok(info) => {
+                                    t.fb_presents = t.fb_presents.saturating_add(1);
+                                    self.regs.rax =
+                                        (u64::from(info.seq) << 32) | u64::from(info.crc32);
+                                }
+                                Err(err) => {
+                                    t.error = Some(format!(
+                                        "pool slot {} FB_PRESENT failed: {err:?}",
+                                        slot_id.0
+                                    ));
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        VTX_POOL_VMCALL_YIELD => {
+                            self.regs.rax = 0;
+                            t.yielded = true;
+                            break;
+                        }
+                        nr if nr == stop_vmcall => {
+                            let cs = unsafe { vmread(VmcsField::GuestCsSelector) }.unwrap_or(0);
+                            t.vmcall_cpl = (cs & 3) as u8;
+                            t.vmcall_args = Some(args);
+                            t.stopped_at_vmcall = true;
+                            break;
+                        }
+                        _ => {
+                            self.regs.rax = 0;
+                            continue;
+                        }
+                    }
+                }
+                VmxExitReason::Pause | VmxExitReason::Mwait | VmxExitReason::Monitor => {}
+                VmxExitReason::Hlt => {
+                    match self.handle_interruptible_hlt(
+                        &mut session.bus,
+                        &mut last_ns,
+                        guest_rip,
+                        inst_len,
+                        VTX_HLT_TIMER_WAIT_CAP_NS,
+                    ) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            t.error = Some(String::from("pool guest halted before DONE VMCALL"));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    let info = EptViolationInfo::from_qualification(qual);
+                    if allow_cow && info.is_write_protect() {
+                        if let Err(err) = self.handle_ept_cow_fault(gpa) {
+                            t.error = Some(err);
+                            break;
+                        }
+                        t.cow_faults = t.cow_faults.saturating_add(1);
+                        continue;
+                    }
+                    match self.dispatch_virtio_mmio(
+                        &mut session.blk,
+                        &mut session.bus,
+                        gpa,
+                        guest_rip,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    let mut dummy_tx = 0u32;
+                    let mut dummy_rx = 0u32;
+                    match self.dispatch_virtio_net_mmio(
+                        &mut session.net,
+                        &mut session.bus,
+                        gpa,
+                        guest_rip,
+                        &mut dummy_tx,
+                        &mut dummy_rx,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_guest_fb_mmio(
+                        &mut session.fb,
+                        gpa,
+                        guest_rip,
+                        &mut t.fb_presents,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_virtio_input_mmio(
+                        &mut session.input,
+                        &mut session.bus,
+                        gpa,
+                        guest_rip,
+                    ) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_virtio_fs_mmio(fs, &mut session.bus, gpa, guest_rip) {
+                        Ok(true) => {
+                            t.fs_mmio_accesses = t.fs_mmio_accesses.saturating_add(1);
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                    match self.dispatch_device_mmio(&mut session.bus, gpa, guest_rip) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            t.error = Some(format!(
+                                "EPT violation at GPA {gpa:#x} (r={} w={} x={} not_present={} wp={})",
+                                info.read,
+                                info.write,
+                                info.execute,
+                                info.is_not_present(),
+                                info.is_write_protect()
+                            ));
+                            break;
+                        }
+                        Err(err) => {
+                            t.error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                VmxExitReason::EptMisconfiguration => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    t.error = Some(format!("EPT misconfiguration at GPA {gpa:#x}"));
+                    break;
+                }
+                other => {
+                    t.error = Some(format!(
+                        "unexpected VM-exit {other:?} (code={}) rip={guest_rip:#x} qual={qual:#x}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+            }
+
+            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                t.error = Some(format!(
+                    "invalid VM-exit instruction length {inst_len} at rip={guest_rip:#x}"
+                ));
+                break;
+            };
+            if let Err(err) = unsafe { vmwrite(VmcsField::GuestRip, next_rip) } {
+                t.error = Some(format!("VMWRITE(GuestRip, {next_rip:#x}) failed: {err:?}"));
+                break;
+            }
+        }
+        t
+    }
+}
+
+/// Runs the live dual-container concurrent Intel VT-x pool end-to-end proof (`POST /vm/vtx_pool_probe`):
+/// cold-boots Linux 6.18.65 once to Ring-3 Zygote checkpoint, forks TWO concurrent isolated CoW
+/// Ring-3 containers (Container A & Container B) under one shared `VmxRootGuard`, round-robin
+/// time-slices them via `VMPTRLD`, enforces per-container `VtxVirtioFs` allowlists + `EACCES`
+/// cross-mount/traversal denial, isolated NAT/UDP (`FROM_A`->`ACK_A`, `FROM_B`->`ACK_B`), distinct
+/// RGBA8888 framebuffers, mid-flight destruction of Container A while Container B finishes cleanly
+/// (`CRANOS_VTX_POOL_DUAL_OK`), and verifies `arena_bytes_after == 0`.
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without `#GP`.
+pub fn run_vtx_pool_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_pool_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_pool_probe_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    if EMBEDDED_LINUX_KERNEL.is_empty() {
+        return (
+            "422 Unprocessable Entity",
+            format_pool_probe_err(true, String::from(guest_kernel::MISSING)),
+        );
+    }
+
+    let initrd = build_vtx_pool_initramfs();
+    let cmdline_text =
+        match guest_kernel::command_line(guest_kernel::OWN, DEFAULT_VTX_LINUX_CMDLINE) {
+            Ok(line) => line,
+            Err(err) => {
+                return ("422 Unprocessable Entity", format_pool_probe_err(true, err));
+            }
+        };
+    let requested_bytes = (128usize * 1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let plan = match VtxLinuxBootPlan::plan(
+        EMBEDDED_LINUX_KERNEL,
+        initrd.len(),
+        &cmdline_text,
+        requested_bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "422 Unprocessable Entity",
+                format_pool_probe_err(true, format!("invalid pool Linux boot plan: {err:?}")),
+            );
+        }
+    };
+
+    let mut arena = match VmArenaGuard::acquire(plan.ram_bytes) {
+        Ok(a) => a,
+        Err(err) => {
+            return ("503 Service Unavailable", format_pool_probe_err(true, err));
+        }
+    };
+    if let Err(err) = plan.write_into_guest_ram(
+        arena.as_mut_slice(),
+        EMBEDDED_LINUX_KERNEL,
+        &initrd,
+        &cmdline_text,
+    ) {
+        drop(arena);
+        return (
+            "422 Unprocessable Entity",
+            format_pool_probe_err(true, format!("populate pool Linux RAM failed: {err:?}")),
+        );
+    }
+
+    let base_ram_hpa = arena.phys_addr();
+    let base_ram_bytes = plan.ram_bytes;
+    let ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: base_ram_hpa,
+            size: base_ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, format!("build pool EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let base_ept = match EptTable::from_plan(&caps, &ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+
+    // Stage 1: Cold-boot Linux 6.18.65 base once to Ring-3 CHECKPOINT VMCALL.
+    let boot_t0 = cpu::now_nanos();
+    let mut base_vcpu = match VtxVcpu::new_linux_with_backing(
+        caps,
+        base_ept,
+        GuestRamBacking::ExternalBorrowed,
+        &plan,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+    let mut base_session = VtxContainerSession::new(cpu::tsc_hz());
+    let mut base_fs = VtxVirtioFs::new(VTX_FS_MMIO_GPA, VTX_FS_GSI, VTX_FS_DEFAULT_TAG);
+    let mut base_nat = VtxPoolNatRouter::new();
+    let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+
+    let boot_stage = base_vcpu.run_linux_pool_quantum(
+        ContainerSlotId(0),
+        &mut base_session,
+        &mut base_fs,
+        &mut base_nat,
+        &mut base_syscall_msrs,
+        &mut base_shadow_msrs,
+        VTX_POOL_VMCALL_CHECKPOINT,
+        false,
+        200_000,
+    );
+    let boot_to_checkpoint_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
+    let boot_serial = String::from_utf8_lossy(base_session.bus.serial_bytes()).into_owned();
+    let virtio_fs_mmio_probed = boot_stage.fs_mmio_accesses > 0;
+
+    if let Some(err) = boot_stage.error {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(
+                true,
+                format!(
+                    "pool base boot failed ({err}); serial_tail={:?}",
+                    &boot_serial[boot_serial.len().saturating_sub(400)..]
+                ),
+            ),
+        );
+    }
+    if !boot_stage.stopped_at_vmcall {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(
+                true,
+                format!(
+                    "pool base did not reach CHECKPOINT VMCALL in {} exits",
+                    boot_stage.exits
+                ),
+            ),
+        );
+    }
+    let Some(ckpt_args) = boot_stage.vmcall_args else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, String::from("missing pool CHECKPOINT VMCALL args")),
+        );
+    };
+    let checkpoint_cpl = boot_stage.vmcall_cpl;
+    let state_va = ckpt_args.arg0;
+    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+    let Some(state_gpa) = base_vcpu.translate_guest_gva_to_gpa(guest_cr3, state_va) else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(
+                true,
+                format!("failed translating pool state VA {state_va:#x} under CR3 {guest_cr3:#x}"),
+            ),
+        );
+    };
+    let base_vpid = base_vcpu.vpid();
+    let base_vcpu_snap = match base_vcpu.capture_snapshot(base_ram_bytes as u64) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(base_vcpu);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+    // Exit VMX root on base_vcpu before entering shared pooled VmxRootGuard.
+    drop(base_vcpu);
+
+    let base_sentinel_initial = read_arena_u64(&arena, state_gpa).unwrap_or(0);
+    let zygote_snap = VtxZygoteSnapshot {
+        vcpu_snapshot_blob: base_vcpu_snap.encode(),
+        device_bus_blob: base_session.bus.capture_snapshot().encode(),
+        pic_uart_ext: base_session.bus.pic_uart_extended_state(),
+        virtio_blk_blob: base_session.blk.capture_snapshot().encode(),
+        syscall_msrs: base_syscall_msrs.export_guest(),
+        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        checkpoint_buf_va: state_va,
+        checkpoint_buf_gpa: state_gpa,
+        checkpoint_sentinel: VTX_POOL_BASE_SENTINEL,
+        checkpoint_cpl,
+    };
+    let encoded_zygote = zygote_snap.encode();
+    let decoded_zygote = match VtxZygoteSnapshot::decode(&encoded_zygote) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, format!("pool CRNVTXZ1 decode failed: {err:?}")),
+            );
+        }
+    };
+    let decoded_parts = match decoded_zygote.validate_sub_blobs() {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, format!("pool CRNVTXZ1 validate failed: {err:?}")),
+            );
+        }
+    };
+
+    // Stage 2: Enter shared VMX root guard and fork BOTH Container A & Container B concurrently!
+    let root = match VmxRootGuard::enter(caps) {
+        Ok(r) => r,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+
+    let fork_a_t0 = cpu::now_nanos();
+    let mut vcpu_a = match VtxVcpu::from_snapshot_cow_pooled(
+        caps,
+        &decoded_parts.vcpu,
+        base_ram_hpa,
+        base_ram_bytes,
+        &root,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(root);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = vcpu_a.enable_linux_preemption_timer() {
+        drop(vcpu_a);
+        drop(root);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, err),
+        );
+    }
+    vcpu_a.regs.rax = 0; // slot_id = 0 (Container A)
+    let a_fork_us = cpu::now_nanos().saturating_sub(fork_a_t0) / 1_000;
+    let a_vpid = vcpu_a.vpid();
+
+    let fork_b_t0 = cpu::now_nanos();
+    let mut vcpu_b = match VtxVcpu::from_snapshot_cow_pooled(
+        caps,
+        &decoded_parts.vcpu,
+        base_ram_hpa,
+        base_ram_bytes,
+        &root,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(vcpu_a);
+            drop(root);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = vcpu_b.enable_linux_preemption_timer() {
+        drop(vcpu_b);
+        drop(vcpu_a);
+        drop(root);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, err),
+        );
+    }
+    vcpu_b.regs.rax = 1; // slot_id = 1 (Container B)
+    let b_fork_us = cpu::now_nanos().saturating_sub(fork_b_t0) / 1_000;
+    let b_vpid = vcpu_b.vpid();
+
+    let mut pool = VtxContainerPool::new();
+    let Some(slot_a_id) = pool.spawn_slot(a_vpid, cpu::tsc_hz()) else {
+        drop(vcpu_b);
+        drop(vcpu_a);
+        drop(root);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, String::from("failed spawning pool slot A")),
+        );
+    };
+    let Some(slot_b_id) = pool.spawn_slot(b_vpid, cpu::tsc_hz()) else {
+        drop(vcpu_b);
+        drop(vcpu_a);
+        drop(root);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, String::from("failed spawning pool slot B")),
+        );
+    };
+
+    // Configure isolated device + VFS allowlist scopes for Container A and Container B.
+    // Both secrets exist in the backing table so cross-mount denial proves real EACCES enforcement.
+    for (slot_id, allow_prefix) in [(slot_a_id, "/slot_a"), (slot_b_id, "/slot_b")] {
+        let Some(slot) = pool.slot_mut(slot_id) else {
+            drop(vcpu_b);
+            drop(vcpu_a);
+            drop(root);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, String::from("missing spawned pool slot")),
+            );
+        };
+        if let Err(err) = slot.session.bus.restore_snapshot(&decoded_parts.device_bus) {
+            drop(vcpu_b);
+            drop(vcpu_a);
+            drop(root);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, format!("pool slot bus restore failed: {err:?}")),
+            );
+        }
+        slot.session
+            .bus
+            .restore_pic_uart_extended_state(decoded_zygote.pic_uart_ext);
+        if let Err(err) = slot.session.blk.restore_snapshot(&decoded_parts.virtio_blk) {
+            drop(vcpu_b);
+            drop(vcpu_a);
+            drop(root);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_pool_probe_err(true, format!("pool slot blk restore failed: {err:?}")),
+            );
+        }
+        slot.fs.add_mount(allow_prefix, VtxFsMountAccess::ReadOnly);
+        slot.fs.seed_file("/slot_a/secret.txt", &VTX_POOL_SECRET_A);
+        slot.fs.seed_file("/slot_b/secret.txt", &VTX_POOL_SECRET_B);
+    }
+
+    let mut sys_a = GuestSyscallMsrGuard::capture_host();
+    sys_a.import_guest(decoded_zygote.syscall_msrs);
+    let mut sh_a: BTreeMap<u32, u64> = decoded_zygote.shadow_msrs.iter().copied().collect();
+
+    let mut sys_b = GuestSyscallMsrGuard::capture_host();
+    sys_b.import_guest(decoded_zygote.syscall_msrs);
+    let mut sh_b: BTreeMap<u32, u64> = decoded_zygote.shadow_msrs.iter().copied().collect();
+
+    let mut opt_vcpu_a = Some(vcpu_a);
+    let mut opt_vcpu_b = Some(vcpu_b);
+    let mut a_done_args: Option<VmcallArgs> = None;
+    let mut b_done_args: Option<VmcallArgs> = None;
+    let mut a_cpl = 0u8;
+    let mut b_cpl = 0u8;
+    let mut a_cow_pages = 0usize;
+    let mut b_cow_pages = 0usize;
+    let mut a_quanta = 0u32;
+    let mut b_quanta = 0u32;
+    let mut a_destroyed_while_b_active = false;
+    let mut b_quanta_after_a_destroyed = 0u32;
+    let mut fs_a_snapshot_crc_ok = false;
+    let mut fs_b_snapshot_crc_ok = false;
+    let mut fs_a_snap_bytes = 0usize;
+    let mut fs_b_snap_bytes = 0usize;
+    let mut b_serial = String::new();
+    let mut pool_err: Option<String> = None;
+
+    // Stage 3: Interleaved round-robin quantum scheduling across both live VMCSs!
+    let mut sched_steps = 0u32;
+    while let Some(active_id) = pool.next_runnable_slot() {
+        sched_steps += 1;
+        if sched_steps > 256 {
+            pool_err = Some(String::from("pool scheduler exceeded 256 quanta"));
+            break;
+        }
+        if active_id == slot_a_id {
+            a_quanta += 1;
+            let Some(vcpu) = opt_vcpu_a.as_mut() else {
+                pool_err = Some(String::from("slot A scheduled after teardown"));
+                break;
+            };
+            // Split pool borrows cleanly via raw-free helper: take slot_a temporarily or borrow nat separately?
+            // Use `pool.slot_mut` + local NAT? Wait: `pool.slot_mut` and `pool.nat_mut` borrow `pool`!
+            // Keep `nat` inside `pool` cleanly by swapping with `core::mem::take` for the quantum!
+            let mut nat_tmp = core::mem::take(pool.nat_mut());
+            let q = {
+                let Some(slot) = pool.slot_mut(slot_a_id) else {
+                    *pool.nat_mut() = nat_tmp;
+                    pool_err = Some(String::from("slot A missing"));
+                    break;
+                };
+                vcpu.run_linux_pool_quantum(
+                    slot_a_id,
+                    &mut slot.session,
+                    &mut slot.fs,
+                    &mut nat_tmp,
+                    &mut sys_a,
+                    &mut sh_a,
+                    VTX_POOL_VMCALL_DONE,
+                    true,
+                    5_000,
+                )
+            };
+            *pool.nat_mut() = nat_tmp;
+            if let Some(err) = q.error {
+                pool_err = Some(format!("Container A failed: {err}"));
+                break;
+            }
+            if q.stopped_at_vmcall {
+                a_cpl = q.vmcall_cpl;
+                a_done_args = q.vmcall_args;
+                a_cow_pages = vcpu.cow_pages.len();
+                if let Some(slot) = pool.slot(slot_a_id) {
+                    let snap = slot.fs.capture_snapshot();
+                    let enc = snap.encode();
+                    fs_a_snap_bytes = enc.len();
+                    fs_a_snapshot_crc_ok =
+                        VtxVirtioFsSnapshot::decode(&enc).is_ok_and(|dec| dec == snap);
+                }
+                // Destroy Container A MID-FLIGHT while Container B is still alive & scheduled!
+                a_destroyed_while_b_active = opt_vcpu_b.is_some();
+                drop(opt_vcpu_a.take());
+                pool.destroy_slot(slot_a_id);
+            }
+        } else if active_id == slot_b_id {
+            b_quanta += 1;
+            if opt_vcpu_a.is_none() {
+                b_quanta_after_a_destroyed += 1;
+            }
+            let Some(vcpu) = opt_vcpu_b.as_mut() else {
+                pool_err = Some(String::from("slot B scheduled after teardown"));
+                break;
+            };
+            let mut nat_tmp = core::mem::take(pool.nat_mut());
+            let q = {
+                let Some(slot) = pool.slot_mut(slot_b_id) else {
+                    *pool.nat_mut() = nat_tmp;
+                    pool_err = Some(String::from("slot B missing"));
+                    break;
+                };
+                vcpu.run_linux_pool_quantum(
+                    slot_b_id,
+                    &mut slot.session,
+                    &mut slot.fs,
+                    &mut nat_tmp,
+                    &mut sys_b,
+                    &mut sh_b,
+                    VTX_POOL_VMCALL_DONE,
+                    true,
+                    5_000,
+                )
+            };
+            *pool.nat_mut() = nat_tmp;
+            if let Some(err) = q.error {
+                pool_err = Some(format!("Container B failed: {err}"));
+                break;
+            }
+            if q.stopped_at_vmcall {
+                b_cpl = q.vmcall_cpl;
+                b_done_args = q.vmcall_args;
+                b_cow_pages = vcpu.cow_pages.len();
+                if let Some(slot) = pool.slot(slot_b_id) {
+                    b_serial =
+                        String::from_utf8_lossy(slot.session.bus.serial_bytes()).into_owned();
+                    let snap = slot.fs.capture_snapshot();
+                    let enc = snap.encode();
+                    fs_b_snap_bytes = enc.len();
+                    fs_b_snapshot_crc_ok =
+                        VtxVirtioFsSnapshot::decode(&enc).is_ok_and(|dec| dec == snap);
+                }
+                drop(opt_vcpu_b.take());
+                pool.destroy_slot(slot_b_id);
+            }
+        }
+    }
+
+    // Guaranteed clean teardown order: pooled vCPUs -> VmxRootGuard (`vmxoff`) -> VM arena!
+    drop(opt_vcpu_a.take());
+    drop(opt_vcpu_b.take());
+    let nat_stats = pool.nat().stats();
+    let active_after = pool.active_count();
+    let lifecycle = pool.lifecycle_counts();
+    drop(root);
+
+    let base_sentinel_after = read_arena_u64(&arena, state_gpa).unwrap_or(0);
+    let base_sentinel_preserved = base_sentinel_initial == VTX_POOL_BASE_SENTINEL
+        && base_sentinel_after == VTX_POOL_BASE_SENTINEL;
+    drop(arena);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    if let Some(err) = pool_err {
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(true, err),
+        );
+    }
+    let (Some(a_args), Some(b_args)) = (a_done_args, b_done_args) else {
+        return (
+            "500 Internal Server Error",
+            format_pool_probe_err(
+                true,
+                String::from("pool containers did not both reach DONE"),
+            ),
+        );
+    };
+
+    let a_status_bits = (a_args.arg2 & 0xFFFF_FFFF) as u32;
+    let b_status_bits = (b_args.arg2 & 0xFFFF_FFFF) as u32;
+    let summary = VtxPoolProbeSummary {
+        checkpoint_cpl,
+        a_vpid,
+        b_vpid,
+        base_vpid,
+        a_cpl,
+        b_cpl,
+        a_fork_us,
+        b_fork_us,
+        a_quanta,
+        b_quanta,
+        b_quanta_after_a_destroyed,
+        a_destroyed_while_b_active,
+        a_secret: a_args.arg0,
+        b_secret: b_args.arg0,
+        a_sibling_status: (a_status_bits & 0xFF) as u8,
+        a_traversal_status: ((a_status_bits >> 8) & 0xFF) as u8,
+        b_sibling_status: (b_status_bits & 0xFF) as u8,
+        b_traversal_status: ((b_status_bits >> 8) & 0xFF) as u8,
+        b_post_teardown_fs_ok: (b_status_bits & 0x1_0000) != 0,
+        a_udp_ack: a_args.arg1,
+        b_udp_ack: b_args.arg1,
+        a_fb_crc32: (a_args.arg2 >> 32) as u32,
+        b_fb_crc32: (b_args.arg2 >> 32) as u32,
+        a_cow_pages,
+        b_cow_pages,
+        fs_a_snapshot_crc_ok,
+        fs_b_snapshot_crc_ok,
+        base_sentinel_preserved,
+        b_serial: b_serial.clone(),
+        arena_bytes_after,
+    };
+
+    let base_banner_seen = boot_serial.contains(VTX_POOL_BASE_BANNER.trim_end());
+    let ok = summary.all_passed(caps.vpid_supported)
+        && state_va == VTX_POOL_RW_BASE_VA
+        && base_banner_seen
+        && virtio_fs_mmio_probed
+        && active_after == 0
+        && lifecycle == (2, 2)
+        && nat_stats.tx_routed == 2
+        && nat_stats.rx_delivered == 2;
+    let error = if ok {
+        None
+    } else {
+        Some(format!(
+            "pool probe assertion failed: summary={summary:?} base_banner={base_banner_seen} fs_mmio={virtio_fs_mmio_probed} active_after={active_after} nat={nat_stats:?}"
+        ))
+    };
+
+    let mut out = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "boot_to_checkpoint_us": boot_to_checkpoint_us,
+        "checkpoint_cpl": checkpoint_cpl,
+        "base_banner_seen": base_banner_seen,
+        "virtio_fs_mmio_probed": virtio_fs_mmio_probed,
+        "base_vpid": base_vpid,
+        "a_vpid": a_vpid,
+        "b_vpid": b_vpid,
+        "a_cpl": a_cpl,
+        "b_cpl": b_cpl,
+        "a_fork_us": a_fork_us,
+        "b_fork_us": b_fork_us,
+        "a_quanta": a_quanta,
+        "b_quanta": b_quanta,
+        "a_destroyed_while_b_active": a_destroyed_while_b_active,
+        "b_quanta_after_a_destroyed": b_quanta_after_a_destroyed,
+        "b_post_teardown_fs_ok": summary.b_post_teardown_fs_ok,
+        "a_secret": summary.a_secret,
+        "b_secret": summary.b_secret,
+        "a_sibling_status": summary.a_sibling_status,
+        "a_traversal_status": summary.a_traversal_status,
+        "b_sibling_status": summary.b_sibling_status,
+        "b_traversal_status": summary.b_traversal_status,
+        "a_udp_ack": summary.a_udp_ack,
+        "b_udp_ack": summary.b_udp_ack,
+        "nat_tx_routed": nat_stats.tx_routed,
+        "nat_rx_delivered": nat_stats.rx_delivered,
+        "a_fb_crc32": summary.a_fb_crc32,
+        "b_fb_crc32": summary.b_fb_crc32,
+        "a_cow_pages": a_cow_pages,
+        "b_cow_pages": b_cow_pages,
+        "fs_a_snapshot_bytes": fs_a_snap_bytes,
+        "fs_a_snapshot_crc_ok": fs_a_snapshot_crc_ok,
+        "fs_b_snapshot_bytes": fs_b_snap_bytes,
+        "fs_b_snapshot_crc_ok": fs_b_snapshot_crc_ok,
+        "base_sentinel_preserved": base_sentinel_preserved,
+        "b_serial": b_serial,
+        "active_slots_after": active_after,
+        "arena_bytes_after": arena_bytes_after,
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_pool_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "a_destroyed_while_b_active": false,
+        "b_post_teardown_fs_ok": false,
+        "fs_a_snapshot_crc_ok": false,
+        "fs_b_snapshot_crc_ok": false,
+        "base_sentinel_preserved": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

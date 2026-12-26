@@ -8,7 +8,8 @@
 //! all its registers between two steps and stops the program when one of them changes.
 //!
 //! With the text `TWO` after it a second processor takes part, see `uefi_second_processor.rs`. With `DEAD` or
-//! `SPIN` the second processor starts and then never answers again.
+//! `SPIN` the second processor starts and then never answers again. With `WAIT` it reads the clock without a rest
+//! while the first processor reads a new block of the disk at each step.
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
@@ -28,6 +29,8 @@ const STEP_100NS: u64 = 2_000_000;
 const RESET_AT: u64 = 80;
 /// A block before the first partition. No file system uses it.
 const BLOCK: u64 = 1000;
+/// Blocks that nobody else reads.
+const FAR: u64 = 400_000;
 const HPET: *mut u64 = 0xFED0_0000 as *mut u64;
 const TIME_REF_COUNT: u32 = 0x4000_0020;
 const REFERENCE_TSC: u32 = 0x4000_0021;
@@ -283,6 +286,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         check("read", (disk.read)(disk, media, BLOCK + 1, 512, sector.0.as_mut_ptr().cast()));
         let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
         let two = sector.0[1] == second_processor::WANTED;
+        let waits = sector.0[1] == u64::from_le_bytes(*b"WAIT\0\0\0\0");
         second_processor::lose(boot, &sector.0[1].to_le_bytes());
         let mut both = if two { second_processor::Both::new(boot, works) } else { None };
         loop {
@@ -296,6 +300,11 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
             n += 1;
             if let Some(both) = &mut both {
                 both.step(n);
+            }
+            if waits {
+                second_processor::beside(n, || {
+                    check("far read", (disk.read)(disk, media, FAR + n * 1000, 512, sector.0.as_mut_ptr().cast()));
+                });
             }
             check("read", (disk.read)(disk, media, BLOCK, 512, sector.0.as_mut_ptr().cast()));
             let on_disk = sector.0[0];

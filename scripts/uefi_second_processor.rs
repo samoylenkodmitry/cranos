@@ -20,7 +20,7 @@ use core::hint::spin_loop;
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
-use super::{BootServices, Handle, Status, check, put, put_number, rdmsr, stop, work, wrmsr};
+use super::{BootServices, Handle, Status, TIME_REF_COUNT, check, put, put_number, rdmsr, stop, work, wrmsr};
 
 pub const WANTED: u64 = u64::from_le_bytes(*b"TWO\0\0\0\0\0");
 const FIRST: usize = 0;
@@ -379,11 +379,43 @@ extern "efiapi" fn spin(lost: *mut u8) {
     }
 }
 
-/// Starts the second processor, which then takes no interrupt any more. It sleeps, or it works without an exit.
+/// The longest time between two reads of the clock by the second processor, in 100 ns, and their number.
+static LONGEST_GAP: AtomicU64 = AtomicU64::new(0);
+static CLOCK_READS: AtomicU64 = AtomicU64::new(0);
+
+extern "efiapi" fn read_clock(lost: *mut u8) {
+    unsafe {
+        (*lost.cast::<AtomicBool>()).store(true, SeqCst);
+        let mut last = rdmsr(TIME_REF_COUNT);
+        loop {
+            // CranOS answers each read of this clock, so the processor leaves the guest each time.
+            let now = rdmsr(TIME_REF_COUNT);
+            LONGEST_GAP.fetch_max(now - last, SeqCst);
+            CLOCK_READS.fetch_add(1, SeqCst);
+            last = now;
+        }
+    }
+}
+
+/// Reads a block of the disk while the second processor reads the clock.
+pub fn beside(n: u64, read: impl FnOnce()) {
+    let (begin, count) = (unsafe { rdmsr(TIME_REF_COUNT) }, CLOCK_READS.load(SeqCst));
+    LONGEST_GAP.store(0, SeqCst);
+    read();
+    put_number("SECOND beside=", n);
+    put_number(" read=", unsafe { rdmsr(TIME_REF_COUNT) } - begin);
+    put_number(" gap=", LONGEST_GAP.load(SeqCst));
+    put_number(" clocks=", CLOCK_READS.load(SeqCst) - count);
+    put("\r\n");
+}
+
+/// Starts the second processor. It never comes back: it sleeps without interrupts, it works without an exit, or it
+/// reads the clock.
 pub unsafe fn lose(boot: &BootServices, how: &[u8; 8]) {
     let work = match &how[..4] {
         b"DEAD" => dead,
         b"SPIN" => spin,
+        b"WAIT" => read_clock,
         _ => return,
     };
     static LOST: AtomicBool = AtomicBool::new(false);

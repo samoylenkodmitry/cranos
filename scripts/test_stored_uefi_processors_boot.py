@@ -10,6 +10,8 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
 3. CranOS stores the guest while both processors work, and two containers go on.
 4. The second processor starts and then never answers again. CranOS still stores the guest, starts containers,
    resets one of them and stops a guest.
+5. The disk needs four seconds for one read of the first processor. The second one goes on in this time. CranOS
+   stops and stores the guest during such a read.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.
@@ -26,13 +28,17 @@ import tempfile
 import time
 
 from make_usb_image import build_image
+from fault_disk import FaultDisk
 from test_stored_uefi_boot import BLOCK, RESET_AT, SCRIPTS, Cranos, Run, check_goes_on, check_steps
 from test_task_boot import ovmf_paths, probe
 from test_uefi_vm_boot import build_ext4_with_files
 
 LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_words=0 wrong_before=0 "
                   r"wrong_registers=0 clock_back=0(?=[\r\n])")
-IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN")}
+IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN"),
+          "waits": (b"", b"WAIT")}
+ANSWER_S = 4
+BESIDE = re.compile(r"SECOND beside=(\d+) read=(\d+) gap=(\d+) clocks=(\d+)(?=[\r\n])")
 
 
 def check_both(text: str, what: str, steps: int) -> None:
@@ -71,7 +77,7 @@ def control(tmp: Path, image: Path, what: str) -> None:
     check_both(text, f"control, the second processor {what}", RESET_AT)
 
 
-def exercise(cranos: Cranos, image: str, works: bool) -> None:
+def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
     what = "guest that works" if works else "guest that sleeps"
     cranos.call("/config", {"time_zone": "UTC"})
     base = Run(cranos, image=image)
@@ -86,7 +92,7 @@ def exercise(cranos: Cranos, image: str, works: bool) -> None:
     state = one.until(lambda seen: seen[-1]["n"] >= last["n"] + 25)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_goes_on(last, one, f"first container of the {what}")
-    check_steps(one.seen, f"first container of the {what}")
+    check_steps(one.seen, f"first container of the {what}", in_time)
     check_both(one.text, f"first container of the {what}", 24)
     print(f"{state['memory_copies']} copies of memory, {state['memory_copied_mib']} MiB", flush=True)
     cranos.stop()
@@ -94,7 +100,7 @@ def exercise(cranos: Cranos, image: str, works: bool) -> None:
     # CranOS copies the pages that the first container changed before this one runs. Its later steps meet new ones.
     two = Run(cranos, image=image)
     two.until(lambda seen: seen[-1]["n"] >= last["n"] + 50)
-    check_steps(two.seen, f"second container of the {what}")
+    check_steps(two.seen, f"second container of the {what}", in_time)
     check_both(two.text, f"second container of the {what}", 49)
     if not works:
         state = two.until(lambda seen: seen[-1]["born"] != last["born"] and seen[-1]["n"] >= 10, 120)
@@ -103,12 +109,12 @@ def exercise(cranos: Cranos, image: str, works: bool) -> None:
     assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == stored["hash"], "a container changed the stored copy"
 
 
-def without_the_second(cranos: Cranos, image: str, what: str) -> None:
+def without_the_second(cranos: Cranos, image: str, what: str, in_time: bool) -> None:
     cranos.call("/config", {"time_zone": "UTC"})
 
     def goes_on(run: Run, count: int) -> dict:
         state = run.until(lambda seen: seen[-1]["n"] >= count, 120)
-        check_steps(run.seen, what)
+        check_steps(run.seen, what, in_time)
         return state
 
     def quick(begin: float, name: str) -> None:
@@ -137,6 +143,59 @@ def without_the_second(cranos: Cranos, image: str, what: str) -> None:
     begin = time.monotonic()
     cranos.stop()
     quick(begin, "the stop of the container")
+
+
+def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk) -> None:
+    cranos.call("/config", {"time_zone": "UTC"})
+
+    def started() -> Run:
+        run = Run(cranos, image=image)
+        run.until(lambda seen: seen[-1]["n"] >= 6, 120)
+        return run
+
+    def reads(run: Run) -> list[tuple[float, float, int]]:
+        """How long each read took, the longest stop of the second processor in it, and its reads of the clock."""
+        found = {int(n): (int(read) / 1e7, int(gap) / 1e7, int(clocks)) for n, read, gap, clocks in BESIDE.findall(run.text)}
+        return list(found.values())
+
+    def hold(run: Run) -> None:
+        """Returns in the middle of a read."""
+        before = disk.count["read"]
+        disk.slow["read"] = ANSWER_S
+        end = time.monotonic() + 30
+        while disk.count["read"] == before:
+            assert time.monotonic() < end, "the guest reads no block"
+            time.sleep(0.01)
+        time.sleep(1)
+
+    run = started()
+    quick = reads(run)
+    hold(run)
+    run.until(lambda seen: sum(read > ANSWER_S * 0.9 for read, _, _ in reads(run)) >= 2, 120)
+    slow = [one for one in reads(run) if one[0] > ANSWER_S * 0.9]
+    for name, times in (("quick", quick), ("slow", slow)):
+        print(f"{name} disk: a read took at most {max(read for read, _, _ in times) * 1000:.1f} ms, the second processor "
+              f"stood still for at most {max(gap for _, gap, _ in times) * 1000:.1f} ms", flush=True)
+    begin = time.monotonic()
+    cranos.stop()
+    print(f"the stop during a read took {time.monotonic() - begin:.2f} s", flush=True)
+    disk.slow.clear()
+    gap = max(gap for _, gap, _ in slow)
+    assert gap < 0.1, f"the second processor waited {gap:.2f} s for the read of the first one"
+
+    base = started()
+    hold(base)
+    begin = time.monotonic()
+    cranos.call("/vm/uefi/store", {})
+    disk.slow.clear()
+    state = base.take(cranos.ended(30))
+    print(f"the store during a read took {time.monotonic() - begin:.2f} s", flush=True)
+    assert state["shutdown_reason"] == "stored", state["store_error"]
+    one = Run(cranos, image=image)
+    state = one.until(lambda seen: seen[-1]["n"] >= base.seen[-1]["n"] + 5, 60)
+    assert state["started_from"] == "copy", state["copy_refused"]
+    check_steps([base.seen[-1], *one.seen], "container of the slow guest", False)
+    cranos.stop()
 
 
 def main() -> None:
@@ -175,11 +234,24 @@ def main() -> None:
         (tmp / "windows.cfg").write_text("processors=2 cores=0\n")
         build_image(str(args.efi), str(esp), None, extra_esp_files=[("WINDOWS.CFG", str(tmp / "windows.cfg"))])
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
-            f"cranos_root/cranos/{name}.img": image for name, image in images.items()})
+            f"cranos_root/cranos/{name}.img": image for name, image in images.items() if name != "waits"})
+        in_time = args.cpus > 2
         for name in images:
-            work, last = (exercise, name == "works") if IMAGES[name][1] == b"TWO" else (without_the_second, name)
-            probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=args.cpus,
-                  exercise=lambda port: work(Cranos(port), f"/cranos/{name}.img", last))
+            place, options = f"/cranos/{name}.img", {}
+            if name == "waits":
+                build_ext4_with_files(tmp / "slow.img", {f"cranos_root{place}": images[name]})
+                disk = FaultDisk(tmp / "slow.img", tmp / "disk")
+                place, options = f"vol1:{place}", {"volumes": [disk.uri]}
+
+            def work(port: int) -> None:
+                if name == "waits":
+                    beside_a_slow_disk(Cranos(port), place, disk)
+                elif IMAGES[name][1] == b"TWO":
+                    exercise(Cranos(port), place, name == "works", in_time)
+                else:
+                    without_the_second(Cranos(port), place, name, in_time)
+
+            probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=args.cpus, exercise=work, **options)
     print("PASS a stored UEFI guest with two processors")
 
 

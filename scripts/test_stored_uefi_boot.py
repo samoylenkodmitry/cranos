@@ -64,7 +64,7 @@ class Cranos:
     def start(self, mem_mib: int = 512, image: str = IMAGE) -> float:
         begin = time.monotonic()
         reply = self.call("/vm/uefi/boot", {
-            "firmware": "vol0:/cranos/OVMF.fd", "disk": f"vol0:{image}", "mem_mib": mem_mib,
+            "firmware": "vol0:/cranos/OVMF.fd", "disk": image if ":" in image else f"vol0:{image}", "mem_mib": mem_mib,
             "max_ms": 0, "window": False, "background": True, "title": "Stored guest"})
         assert reply.get("ok"), reply
         return begin
@@ -127,8 +127,8 @@ class Run:
         return self.cranos.status()
 
 
-def check_steps(seen: list[dict], what: str) -> None:
-    """The count, the block and all clocks go on from line to line."""
+def check_steps(seen: list[dict], what: str, in_time: bool = True) -> None:
+    """The count, the block and all clocks go on from line to line. A busy core can make the steps late."""
     for one, two in zip(seen, seen[1:]):
         assert two["n"] == one["n"] + 1, f"{what}: the count jumped from {one['n']} to {two['n']}"
         assert two["disk"] == one["n"], f"{what}: the disk holds {two['disk']} at the count {two['n']}"
@@ -144,7 +144,8 @@ def check_steps(seen: list[dict], what: str) -> None:
     # The ACPI timer has 24 bits and runs at 3.579545 MHz, so it begins again after 4.7 s.
     pm = sum((two["pm"] - one["pm"]) % (1 << 24) for one, two in zip(seen, seen[1:])) / 3_579_545
     print(f"{what}: {steps} steps took {reference:.2f} s, ACPI timer {pm:.2f} s", flush=True)
-    assert abs(reference - steps * STEP) < 0.25 * steps * STEP + 0.3, f"{what}: the timer is wrong"
+    late = reference - steps * STEP
+    assert (abs(late) if in_time else -late) < 0.25 * steps * STEP + 0.3, f"{what}: the timer is wrong"
     assert abs(pm - reference) < 0.02 * reference + 0.05, f"{what}: the clocks do not agree"
     for name in ("tsc", "hpet"):
         rates = [(two[name] - one[name]) / (two["ref"] - one["ref"]) for one, two in zip(seen, seen[1:])]

@@ -78,8 +78,8 @@ pub(super) struct Processor {
     pub(super) gives_way: bool,
     /// All wakes before the last look at the events.
     pub(super) wakes: u64,
-    /// The last rest had no end of its own before [`LONGEST_REST_NS`].
-    pub(super) rests_long: bool,
+    /// The begin of the last rest and its own end, when this end comes later than [`LONGEST_REST_NS`].
+    pub(super) long_rest: Option<(u64, u64)>,
     /// Such a rest ended without a wake. An interrupt in the next step is then an unseen event.
     pub(super) overslept: bool,
 }
@@ -105,7 +105,7 @@ impl Processor {
             slice_start_ns: cpu::now_nanos(),
             gives_way: false,
             wakes: 0,
-            rests_long: false,
+            long_rest: None,
             overslept: false,
         }
     }

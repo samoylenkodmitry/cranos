@@ -99,7 +99,8 @@ impl Preparation {
     }
 
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
-    /// time, 0 before the first question. `wanted`: a program waits for the copy.
+    /// time, 0 before the first question. `wanted`: a program waits for the copy. `halts`: how often no processor
+    /// of Windows had work.
     pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, requests: u64, halts: u64) -> Next {
         let clock = self.clock_works(now_ns, asked_ns) || self.ready_ns.is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
         if ready && clock && wanted {

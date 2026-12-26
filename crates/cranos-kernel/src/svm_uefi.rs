@@ -1000,6 +1000,10 @@ struct Boot {
     wants_still: bool,
     /// One bit for each other processor that rests between two instructions. The holder of the lock can read it.
     still: u32,
+    /// One bit for each processor that did not run since its last `HLT`.
+    halted: u32,
+    /// How often the last processor with work halted.
+    all_halts: u64,
     shutdown_reason: String,
     reset_req: Option<WarmResetSource>,
     _frames: SparseVmFramesGuard,
@@ -3017,6 +3021,7 @@ impl Guest<'_> {
                     b.apics.wake(0);
                 }
                 b.still |= 1 << me;
+                b.halted |= 1 << me;
                 return Ok(Some(Slice::Rest { until_ns: u64::MAX }));
             }
         }
@@ -3097,7 +3102,7 @@ impl Guest<'_> {
             let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
             // No program is open, so only the clock service reads this page.
             let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
-            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, p.hlt.hlt_count()) {
+            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, b.all_halts) {
                 Next::Wait => {}
                 Next::Store { quiet: now_quiet } => {
                     s.quiet = now_quiet;
@@ -3313,6 +3318,13 @@ impl Guest<'_> {
             apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, apics);
         }
 
+        let timers_late = p.overslept.then(|| {
+            let late = |due_ns: Option<u64>| due_ns.map(|due_ns| (now_ns as i64 - due_ns as i64) / 1000);
+            let own = apics[me].lapic.next_timer_deadline().map(|tsc| {
+                (unsafe { _rdtsc() } as i64 - tsc as i64) / (cpu::tsc_hz() / 1_000_000).max(1) as i64
+            });
+            (own, late(exec.hpet.next_irq_ns()), late(exec.e1000.irq_due_ns()))
+        });
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
@@ -3416,7 +3428,7 @@ impl Guest<'_> {
                 if s.rests_until_ns.is_some_and(|known_ns| work_ns < known_ns) {
                     until_ns = until_ns.min(work_ns);
                 }
-                p.rests_long = until_ns > now_ns + LONGEST_REST_NS;
+                p.long_rest = (until_ns > now_ns + LONGEST_REST_NS).then_some((now_ns, until_ns));
                 p.overslept = false;
                 return Ok(Some(Slice::Rest { until_ns }));
             }
@@ -3427,7 +3439,7 @@ impl Guest<'_> {
                 s.yielded_ns = Some(yield_t0);
                 s.rests_empty = !s.has_event();
                 let until_ns = s.next_work_ns(b, p, yield_t0);
-                p.rests_long = until_ns > yield_t0 + LONGEST_REST_NS;
+                p.long_rest = (until_ns > yield_t0 + LONGEST_REST_NS).then_some((yield_t0, until_ns));
                 p.overslept = false;
                 s.rests_until_ns = Some(until_ns);
                 return Ok(Some(Slice::Rest { until_ns }));
@@ -3441,9 +3453,17 @@ impl Guest<'_> {
                 {
                     s.unseen_events += 1;
                     if s.unseen_events <= MOST_UNSEEN_LINES {
-                        kprintln!("[uefi] processor {me} slept over the interrupt {vector:#x}");
+                        let us = |since_ns: u64| cpu::now_nanos().saturating_sub(since_ns) / 1000;
+                        let (from_ns, until_ns) = p.long_rest.unwrap_or_default();
+                        kprintln!(
+                            "[uefi] processor {me} slept over the interrupt {vector:#x}, {} us of {} us, timers late: {timers_late:?} us, the first processor: {:?}",
+                            us(from_ns),
+                            until_ns.saturating_sub(from_ns) / 1000,
+                            s.rests_until_ns.map(|until_ns| until_ns as i64 - now_ns as i64)
+                        );
                     }
                 }
+                p.long_rest = None;
                 if let Some(vec) = inject_vector {
                     unsafe {
                         wr_u64(vmcb, VMCB_EVENTINJ, (1u64 << 31) | u64::from(vec));
@@ -3487,6 +3507,7 @@ impl Guest<'_> {
                 UEFI_STATUS.lock().start_us = cpu::now_nanos().saturating_sub(s.called_ns) / 1000;
             }
             b.still &= !(1 << me);
+            b.halted &= !(1 << me);
             // Another processor waits from here to the end of the run, so nothing between them takes the lock.
             if all.enters(p, core) {
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
@@ -3599,6 +3620,8 @@ impl Guest<'_> {
                     wr_u64(vmcb, SAVE_RIP, adv);
                 }
                 p.hlt.on_vmexit_hlt();
+                b.halted |= 1 << p.id;
+                b.all_halts += u64::from(b.halted.count_ones() as usize == b.apics.count());
             }
             0x48 | VMEXIT_SHUTDOWN => {
                 // 0x48 = #DF intercept (vector 8), 0x7F = SHUTDOWN
@@ -5245,6 +5268,8 @@ impl Guest<'_> {
             apics,
             wants_still: false,
             still: (1 << all.count()) - 2,
+            halted: (1 << all.count()) - 2,
+            all_halts: 0,
             guest_mem,
             flash_frames,
             fb_frames,
@@ -5273,7 +5298,7 @@ impl Guest<'_> {
         (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
         let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
         let has_event = p.id == 0 && self.has_event();
-        p.overslept = core::mem::take(&mut p.rests_long) && !woken && !has_event;
+        p.overslept = p.long_rest.is_some_and(|(_, until_ns)| now_ns < until_ns) && !woken && !has_event;
         if p.id != 0 {
             return;
         }

@@ -18,15 +18,30 @@ pub fn indication() -> Indication {
 /// Title in the menu bar: a menu or the clock. `open` marks the item of the visible menu.
 /// `follow` opens the item when the pointer enters it, as long as another menu is open.
 #[composable]
-pub fn BarText(tag: String, label: String, bold: bool, open: bool, follow: bool, on_click: impl Fn() + 'static) {
+pub fn BarText(
+    tag: String,
+    label: String,
+    bold: bool,
+    open: bool,
+    follow: bool,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
-    let style = if bold { strong(p.label, size::BODY) } else { text(p.label, size::BODY) };
+    let style = if bold {
+        strong(p.label, size::BODY)
+    } else {
+        text(p.label, size::BODY)
+    };
     BarItem(tag, String::new(), open, follow, on_click, move || {
         Text(label.clone(), Modifier::empty(), style.clone());
     });
 }
 
 /// Symbol in the menu bar with an optional short text beside it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public BarSymbol composable signature"
+)]
 #[composable]
 pub fn BarSymbol(
     tag: String,
@@ -49,8 +64,13 @@ pub fn BarSymbol(
 }
 
 /// Width of a `BarText`. A menu opens below its title, so its position needs this value.
+#[inline]
 pub fn bar_text_width(label: &str, bold: bool) -> f32 {
-    let style = if bold { strong(Color::WHITE, size::BODY) } else { text(Color::WHITE, size::BODY) };
+    let style = if bold {
+        strong(Color::WHITE, size::BODY)
+    } else {
+        text(Color::WHITE, size::BODY)
+    };
     styled_width(label, &style) + 2.0 * space::S
 }
 
@@ -58,10 +78,12 @@ pub fn bar_text_width(label: &str, bold: bool) -> f32 {
 pub const BAR_SYMBOL_W: f32 = 16.0 + 2.0 * space::S;
 
 /// Width of one line of regular text.
+#[inline]
 pub fn text_width(label: &str, size: f32) -> f32 {
     styled_width(label, &text(Color::WHITE, size))
 }
 
+#[inline]
 fn styled_width(label: &str, style: &TextStyle) -> f32 {
     cranpose_ui::text::measure_text(&cranpose_ui::text::AnnotatedString::from(label), style).width
 }
@@ -99,7 +121,11 @@ fn BarItem(
     Button(
         place
             .height(metric::CONTROL_H)
-            .background(if open { p.control_pressed } else { Color::TRANSPARENT })
+            .background(if open {
+                p.control_pressed
+            } else {
+                Color::TRANSPARENT
+            })
             .rounded_corners(radius::CONTROL)
             .padding_symmetric(space::S, 0.0),
         ButtonSpec::default(),
@@ -130,9 +156,11 @@ pub enum DockEvent {
     Drop { done: bool },
 }
 
+type DockCallback = Rc<dyn Fn(&str, DockEvent)>;
+
 /// Gets the tag of a dock icon and what the pointer does with it.
 #[derive(Clone)]
-pub struct DockSink(Rc<dyn Fn(&str, DockEvent)>);
+pub struct DockSink(DockCallback);
 
 impl DockSink {
     pub fn new(sink: impl Fn(&str, DockEvent) + 'static) -> Self {
@@ -165,12 +193,14 @@ pub struct DockItem {
 }
 
 /// Width of the dock for a number of icons and separators.
+#[inline]
 pub fn dock_width(icons: usize, separators: usize) -> f32 {
     let cells = icons as f32 * DOCK_STEP;
     cells + separators as f32 * SEPARATOR_W + metric::DOCK_GAP + 2.0
 }
 
 /// Largest number of icons that fit into `width` with two separators.
+#[inline]
 pub fn dock_capacity(width: f32) -> usize {
     let free = width - 2.0 * SEPARATOR_W - metric::DOCK_GAP - 2.0;
     (free / DOCK_STEP).max(0.0) as usize
@@ -201,11 +231,17 @@ impl PartialEq for PulledIcon {
 /// Icons with their left edges in the dock.
 fn places(groups: &[Vec<DockItem>]) -> impl Iterator<Item = (&DockItem, f32)> {
     let mut next = DOCK_PAD;
-    groups.iter().filter(|group| !group.is_empty()).flat_map(move |group| {
-        let left = next;
-        next += DOCK_STEP * group.len() as f32 + SEPARATOR_W;
-        group.iter().enumerate().map(move |(at, item)| (item, left + DOCK_STEP * at as f32))
-    })
+    groups
+        .iter()
+        .filter(|group| !group.is_empty())
+        .flat_map(move |group| {
+            let left = next;
+            next += DOCK_STEP * group.len() as f32 + SEPARATOR_W;
+            group
+                .iter()
+                .enumerate()
+                .map(move |(at, item)| (item, left + DOCK_STEP * at as f32))
+        })
 }
 
 const DOCK_PAD: f32 = metric::DOCK_GAP * 0.5 + 1.0;
@@ -287,18 +323,21 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
         BoxSpec::default(),
         move || {
             DockRow(Rc::clone(&groups), sink.clone(), pulled.clone());
-            let shown = pulled.tag.get().and_then(|tag| groups.iter().flatten().find(|i| i.tag == tag));
-            if let Some(item) = shown {
+            let shown = pulled.tag.get().and_then(|tag| {
+                groups
+                    .iter()
+                    .enumerate()
+                    .find_map(|(gi, g)| g.iter().position(|i| i.tag == tag).map(|ii| (gi, ii)))
+            });
+            if let Some((gi, ii)) = shown {
                 let left = pulled.left;
+                let groups = Rc::clone(&groups);
                 Box(
                     Modifier::empty()
                         .size_points(DOCK_STEP, DOCK_H)
                         .graphics_layer_block(move |layer| layer.translation_x = left.get()),
                     BoxSpec::default(),
-                    {
-                        let item = item.clone();
-                        move || IconInDock(item.clone())
-                    },
+                    move || IconInDock(Rc::clone(&groups), gi, ii),
                 );
             }
         },
@@ -308,25 +347,40 @@ pub fn Dock(groups: Vec<Vec<DockItem>>, sink: DockSink) {
 #[composable]
 fn DockRow(groups: Rc<Vec<Vec<DockItem>>>, sink: DockSink, pulled: PulledIcon) {
     Row(
-        Modifier::empty().fill_max_height().padding_symmetric(DOCK_PAD, 0.0),
+        Modifier::empty()
+            .fill_max_height()
+            .padding_symmetric(DOCK_PAD, 0.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
-            for (index, group) in groups.iter().filter(|g| !g.is_empty()).enumerate() {
-                if index > 0 {
+            let mut sep = false;
+            for (gi, group) in groups.iter().enumerate() {
+                if group.is_empty() {
+                    continue;
+                }
+                if sep {
                     Box(
-                        Modifier::empty().size_points(SEPARATOR_W, 36.0).draw_behind(|scope| {
-                            let h = scope.size().height;
-                            let line = Rect { x: SEPARATOR_W * 0.5 - 0.5, y: 0.0, width: 1.0, height: h };
-                            scope.draw_rect_at(line, Brush::solid(palette().outline));
-                        }),
+                        Modifier::empty()
+                            .size_points(SEPARATOR_W, 36.0)
+                            .draw_behind(|scope| {
+                                let h = scope.size().height;
+                                let line = Rect {
+                                    x: SEPARATOR_W * 0.5 - 0.5,
+                                    y: 0.0,
+                                    width: 1.0,
+                                    height: h,
+                                };
+                                scope.draw_rect_at(line, Brush::solid(palette().outline));
+                            }),
                         BoxSpec::default(),
                         || {},
                     );
                 }
-                for item in group {
-                    let (item, sink, pulled) = (item.clone(), sink.clone(), pulled.clone());
-                    cranpose::key(item.tag.clone(), move || {
-                        DockIcon(item.clone(), sink.clone(), pulled.clone());
+                sep = true;
+                for ii in 0..group.len() {
+                    let (groups, sink, pulled) = (Rc::clone(&groups), sink.clone(), pulled.clone());
+                    let key_tag = groups[gi][ii].tag.clone();
+                    cranpose::key(key_tag, move || {
+                        DockIcon(Rc::clone(&groups), gi, ii, sink.clone(), pulled.clone());
                     });
                 }
             }
@@ -335,12 +389,14 @@ fn DockRow(groups: Rc<Vec<Vec<DockItem>>>, sink: DockSink, pulled: PulledIcon) {
 }
 
 /// Borrowed name and center of the dock icon with `tag` (zero heap allocation).
+#[inline]
 pub fn dock_label_str<'a>(groups: &'a [Vec<DockItem>], tag: &str) -> Option<(&'a str, f32)> {
     let (item, left) = places(groups).find(|(item, _)| item.tag == tag)?;
     Some((item.name.as_str(), left + DOCK_STEP * 0.5))
 }
 
 /// Name and center of the dock icon with this tag. An icon that left the dock has none.
+#[inline]
 pub fn dock_label(groups: &[Vec<DockItem>], tag: &str) -> Option<(String, f32)> {
     dock_label_str(groups, tag).map(|(name, cx)| (String::from(name), cx))
 }
@@ -369,18 +425,35 @@ async fn dock_press(scope: PointerInputScope, tag: Rc<str>, sink: DockSink, pull
                 let event = events.await_pointer_event().await;
                 let x = event.global_position.x;
                 match event.kind {
-                    PointerEventKind::ButtonDown(PointerButton::Secondary) => (sink.0)(&tag, DockEvent::Menu),
+                    PointerEventKind::ButtonDown(PointerButton::Secondary) => {
+                        (sink.0)(&tag, DockEvent::Menu)
+                    }
                     PointerEventKind::Down => {
                         let places = pulled.places.borrow();
-                        let left = places.iter().find(|place| place.0 == *tag).map(|place| place.1);
-                        press = left.zip(places.first().zip(places.last())).map(|(left, (first, last))| {
-                            Press { x, left, range: (first.1, last.1), pulls: false, reported: 0 }
-                        });
+                        let left = places
+                            .iter()
+                            .find(|place| place.0 == *tag)
+                            .map(|place| place.1);
+                        press = left.zip(places.first().zip(places.last())).map(
+                            |(left, (first, last))| Press {
+                                x,
+                                left,
+                                range: (first.1, last.1),
+                                pulls: false,
+                                reported: 0,
+                            },
+                        );
                     }
                     PointerEventKind::Move => {
                         let Some(press) = &mut press else { continue };
-                        let (now_pulling, left, emit) =
-                            dock_pull_step(press.x, x, press.left, press.range, press.pulls, press.reported);
+                        let (now_pulling, left, emit) = dock_pull_step(
+                            press.x,
+                            x,
+                            press.left,
+                            press.range,
+                            press.pulls,
+                            press.reported,
+                        );
                         if !now_pulling {
                             continue;
                         }
@@ -395,12 +468,12 @@ async fn dock_press(scope: PointerInputScope, tag: Rc<str>, sink: DockSink, pull
                             (sink.0)(&tag, DockEvent::Pull(places));
                         }
                     }
-                    PointerEventKind::Up | PointerEventKind::Cancel => {
-                        if press.take().is_some_and(|press| press.pulls) {
-                            pulled.tag.set(None);
-                            let done = event.kind == PointerEventKind::Up;
-                            (sink.0)(&tag, DockEvent::Drop { done });
-                        }
+                    PointerEventKind::Up | PointerEventKind::Cancel
+                        if press.take().is_some_and(|press| press.pulls) =>
+                    {
+                        pulled.tag.set(None);
+                        let done = event.kind == PointerEventKind::Up;
+                        (sink.0)(&tag, DockEvent::Drop { done });
                     }
                     _ => {}
                 }
@@ -410,13 +483,21 @@ async fn dock_press(scope: PointerInputScope, tag: Rc<str>, sink: DockSink, pull
 }
 
 #[composable]
-fn DockIcon(item: DockItem, sink: DockSink, pulled: PulledIcon) {
+fn DockIcon(
+    groups: Rc<Vec<Vec<DockItem>>>,
+    group_idx: usize,
+    item_idx: usize,
+    sink: DockSink,
+    pulled: PulledIcon,
+) {
+    let item = &groups[group_idx][item_idx];
     let p = palette();
     let tag: Rc<str> = Rc::from(item.tag.as_str());
     let (press, press_tag) = (sink.clone(), Rc::clone(&tag));
     let gap = pulled.tag.get().as_deref() == Some(&*tag);
     let open = item.open && !gap;
     let click = item.on_click.clone();
+    let groups_child = Rc::clone(&groups);
     Box(
         Modifier::empty()
             .test_tag(item.tag.clone())
@@ -426,8 +507,17 @@ fn DockIcon(item: DockItem, sink: DockSink, pulled: PulledIcon) {
             .draw_behind(move |scope| {
                 let s = scope.size();
                 if open {
-                    let fill = Rect { x: 1.0, y: 3.0, width: s.width - 2.0, height: s.height - 9.0 };
-                    scope.draw_round_rect_at(fill, Brush::solid(p.control_hover), CornerRadii::uniform(radius::PANEL));
+                    let fill = Rect {
+                        x: 1.0,
+                        y: 3.0,
+                        width: s.width - 2.0,
+                        height: s.height - 9.0,
+                    };
+                    scope.draw_round_rect_at(
+                        fill,
+                        Brush::solid(p.control_hover),
+                        CornerRadii::uniform(radius::PANEL),
+                    );
                 }
             })
             .pointer_input(Rc::clone(&tag), move |scope| {
@@ -441,7 +531,7 @@ fn DockIcon(item: DockItem, sink: DockSink, pulled: PulledIcon) {
         BoxSpec::default(),
         move || {
             if !gap {
-                IconInDock(item.clone());
+                IconInDock(Rc::clone(&groups_child), group_idx, item_idx);
             }
         },
     );
@@ -449,9 +539,9 @@ fn DockIcon(item: DockItem, sink: DockSink, pulled: PulledIcon) {
 
 /// Picture of an icon with the dot of a running program.
 #[composable]
-fn IconInDock(item: DockItem) {
+fn IconInDock(groups: Rc<Vec<Vec<DockItem>>>, group_idx: usize, item_idx: usize) {
     let ink = palette().label;
-    let running = item.running;
+    let running = groups[group_idx][item_idx].running;
     Column(
         Modifier::empty()
             .width(DOCK_STEP)
@@ -465,11 +555,15 @@ fn IconInDock(item: DockItem) {
             })
             .padding_each(0.0, 5.0, 0.0, 0.0),
         ColumnSpec::default().horizontal_alignment(HorizontalAlignment::CenterHorizontally),
-        move || AppIconView(item.icon.clone(), metric::DOCK_ICON, item.badge.clone()),
+        move || {
+            let item = &groups[group_idx][item_idx];
+            AppIconView(item.icon.clone(), metric::DOCK_ICON, item.badge.clone());
+        },
     );
 }
 
 /// Size of a `HoverLabel`.
+#[inline]
 pub fn hover_label_size(name: &str) -> (f32, f32) {
     let width = text_width(name, size::CAPTION);
     (libm::ceilf(width) + 2.0 * space::M, HOVER_LABEL_H)
@@ -485,14 +579,25 @@ pub fn HoverLabel(name: String) {
         crate::controls::panel(Modifier::empty().fill_max_size(), radius::CONTROL),
         BoxSpec::default().content_alignment(Alignment::CENTER),
         move || {
-            Text(name.clone(), Modifier::empty(), text(p.label, size::CAPTION));
+            Text(
+                name.clone(),
+                Modifier::empty(),
+                text(p.label, size::CAPTION),
+            );
         },
     );
 }
 
 /// Tile of the Control Center with a round symbol, a name and a state.
 #[composable]
-pub fn ControlTile(tag: String, symbol: Symbol, on: bool, title: String, state: String, on_click: impl Fn() + 'static) {
+pub fn ControlTile(
+    tag: String,
+    symbol: Symbol,
+    on: bool,
+    title: String,
+    state: String,
+    on_click: impl Fn() + 'static,
+) {
     let p = palette();
     Button(
         Modifier::empty()
@@ -517,11 +622,20 @@ pub fn ControlTile(tag: String, symbol: Symbol, on: bool, title: String, state: 
                     let (title, state) = (title.clone(), state.clone());
                     Column(
                         Modifier::empty().weight(1.0),
-                        ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(1.0)),
+                        ColumnSpec::default()
+                            .vertical_arrangement(LinearArrangement::spaced_by(1.0)),
                         move || {
-                            Label(title.clone(), strong(p.label, size::BODY), Modifier::empty());
+                            Label(
+                                title.clone(),
+                                strong(p.label, size::BODY),
+                                Modifier::empty(),
+                            );
                             if !state.is_empty() {
-                                Label(state.clone(), text(p.label_secondary, size::SMALL), Modifier::empty());
+                                Label(
+                                    state.clone(),
+                                    text(p.label_secondary, size::SMALL),
+                                    Modifier::empty(),
+                                );
                             }
                         },
                     );

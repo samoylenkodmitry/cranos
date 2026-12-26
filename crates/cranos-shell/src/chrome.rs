@@ -1,5 +1,6 @@
 //! Surface and title bar of every window, for built-in apps, native apps and guest windows.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use cranpose::prelude::*;
@@ -7,6 +8,39 @@ use cranpose::{WindowConfig, WindowModifierExt, WindowResizeDirection, WindowSta
 
 use crate::controls::{Action, Label, hover};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
+
+std::thread_local! {
+    static ZOOM_PATH: RefCell<Path> = RefCell::new(Path::new());
+}
+
+fn draw_zoom_triangles(
+    scope: &mut dyn DrawScope,
+    cx: f32,
+    cy: f32,
+    corner: f32,
+    reach: f32,
+    ink_color: Color,
+) {
+    let at = |dx: f32, dy: f32| Point::new(cx + dx, cy + dy);
+    let mut draw_with = |path: &mut Path| {
+        for sign in [-1.0f32, 1.0] {
+            path.reset();
+            path.move_to(at(sign * corner, sign * corner));
+            path.line_to(at(sign * reach, sign * corner));
+            path.line_to(at(sign * corner, sign * reach));
+            path.close();
+            scope.draw_path(path, Brush::solid(ink_color), DrawStyle::Fill);
+        }
+    };
+    ZOOM_PATH.with(|cell| {
+        if let Ok(mut path) = cell.try_borrow_mut() {
+            draw_with(&mut path);
+        } else {
+            let mut path = Path::new();
+            draw_with(&mut path);
+        }
+    });
+}
 
 /// What the three round buttons do. A button without an action is gray.
 #[derive(Clone, Default, PartialEq)]
@@ -38,26 +72,31 @@ impl Light {
         if !sign {
             return;
         }
-        let ink = Brush::solid(Color::from_rgb_u8(0, 0, 0).with_alpha(0.62));
+        let ink_color = Color::from_rgb_u8(0, 0, 0).with_alpha(0.62);
         let stroke = Stroke::new(1.25).with_cap(StrokeCap::Round);
         let at = |dx: f32, dy: f32| Point::new(cx + dx, cy + dy);
         match self {
             Self::Close => {
-                scope.draw_line(ink.clone(), at(-2.3, -2.3), at(2.3, 2.3), stroke);
-                scope.draw_line(ink, at(2.3, -2.3), at(-2.3, 2.3), stroke);
+                scope.draw_line(
+                    Brush::solid(ink_color),
+                    at(-2.3, -2.3),
+                    at(2.3, 2.3),
+                    stroke,
+                );
+                scope.draw_line(
+                    Brush::solid(ink_color),
+                    at(2.3, -2.3),
+                    at(-2.3, 2.3),
+                    stroke,
+                );
             }
-            Self::Minimize => scope.draw_line(ink, at(-3.0, 0.0), at(3.0, 0.0), stroke),
+            Self::Minimize => {
+                scope.draw_line(Brush::solid(ink_color), at(-3.0, 0.0), at(3.0, 0.0), stroke)
+            }
             Self::Zoom { maximized } => {
                 // Two triangles point to the corners, or to the center of a maximized window.
                 let (corner, reach) = if maximized { (0.5, 3.6) } else { (2.9, -1.0) };
-                for sign in [-1.0f32, 1.0] {
-                    let mut path = Path::new();
-                    path.move_to(at(sign * corner, sign * corner));
-                    path.line_to(at(sign * reach, sign * corner));
-                    path.line_to(at(sign * corner, sign * reach));
-                    path.close();
-                    scope.draw_path(&path, ink.clone(), DrawStyle::Fill);
-                }
+                draw_zoom_triangles(scope, cx, cy, corner, reach, ink_color);
             }
         }
     }
@@ -80,9 +119,27 @@ pub fn TrafficLights(active: bool, maximized: bool, actions: LightActions) {
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
             for (light, name, tag, color, run) in [
-                (Light::Close, "Close", "window:close", p.light_close, &actions.close),
-                (Light::Minimize, "Minimize", "window:minimize", p.light_minimize, &actions.minimize),
-                (Light::Zoom { maximized }, "Zoom", "window:zoom", p.light_zoom, &actions.zoom),
+                (
+                    Light::Close,
+                    "Close",
+                    "window:close",
+                    p.light_close,
+                    &actions.close,
+                ),
+                (
+                    Light::Minimize,
+                    "Minimize",
+                    "window:minimize",
+                    p.light_minimize,
+                    &actions.minimize,
+                ),
+                (
+                    Light::Zoom { maximized },
+                    "Zoom",
+                    "window:zoom",
+                    p.light_zoom,
+                    &actions.zoom,
+                ),
             ] {
                 let lit = run.is_some() && (active || shown);
                 let fill = if lit { color } else { p.light_idle };
@@ -128,7 +185,9 @@ pub fn WindowSurface(title: String, state: WindowState, setup: WindowSetup, cont
     let config = (setup.0)(WindowConfig::borderless_for_state(title, state).with_shadow(true));
     let body = content.clone();
     Box(
-        Modifier::empty().window(config).size_points(size.width, size.height),
+        Modifier::empty()
+            .window(config)
+            .size_points(size.width, size.height),
         BoxSpec::default(),
         move || WindowBody(body.clone()),
     );
@@ -168,22 +227,39 @@ fn TitleBarInner<F: Fn() + 'static>(height: f32, bar: Rc<Bar>, trailing: Rc<F>) 
         Modifier::empty()
             .fill_max_width()
             .height(height)
-            .background(if active { p.title_bar } else { p.title_bar_inactive }),
+            .background(if active {
+                p.title_bar
+            } else {
+                p.title_bar_inactive
+            }),
         BoxSpec::default(),
         move || {
             let bar_text = Rc::clone(&bar);
             Row(
-                Modifier::empty().fill_max_size().padding_symmetric(bar_text.inset, 0.0),
+                Modifier::empty()
+                    .fill_max_size()
+                    .padding_symmetric(bar_text.inset, 0.0),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::Center)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     let ink = if active { p.label } else { p.label_tertiary };
-                    Label(bar_text.title.clone(), strong(ink, size::BODY), Modifier::empty());
+                    Label(
+                        bar_text.title.clone(),
+                        strong(ink, size::BODY),
+                        Modifier::empty(),
+                    );
                     if !bar_text.detail.is_empty() {
                         Label(
                             bar_text.detail.clone(),
-                            text(if active { p.label_secondary } else { p.label_tertiary }, size::CAPTION),
+                            text(
+                                if active {
+                                    p.label_secondary
+                                } else {
+                                    p.label_tertiary
+                                },
+                                size::CAPTION,
+                            ),
                             Modifier::empty().padding_each(space::S, 0.0, 0.0, 0.0),
                         );
                     }
@@ -234,26 +310,44 @@ pub fn FramedBody(
     let corner = corner(bar.as_ref().is_some_and(|bar| bar.maximized));
     let bar = bar.map(Rc::new);
     let (trailing, content) = (Rc::new(trailing), Rc::new(content));
-    Box(body.fill_max_size().background(fill), BoxSpec::default(), move || {
-        let (bar, trailing, content) = (bar.as_ref().map(Rc::clone), Rc::clone(&trailing), Rc::clone(&content));
-        Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-            if let Some(bar) = bar.as_ref().map(Rc::clone) {
-                TitleBarInner(height, bar, Rc::clone(&trailing));
-                Box(
-                    Modifier::empty().fill_max_width().height(1.0).background(palette().separator),
-                    BoxSpec::default(),
-                    || {},
-                );
-            }
-            let content = Rc::clone(&content);
-            Box(
-                Modifier::empty().fill_max_width().weight(1.0).clip_to_bounds(),
-                BoxSpec::default(),
-                move || content(),
+    Box(
+        body.fill_max_size().background(fill),
+        BoxSpec::default(),
+        move || {
+            let (bar, trailing, content) = (
+                bar.as_ref().map(Rc::clone),
+                Rc::clone(&trailing),
+                Rc::clone(&content),
             );
-        });
-        WindowEdge(corner);
-    });
+            Column(
+                Modifier::empty().fill_max_size(),
+                ColumnSpec::default(),
+                move || {
+                    if let Some(bar) = bar.as_ref().map(Rc::clone) {
+                        TitleBarInner(height, bar, Rc::clone(&trailing));
+                        Box(
+                            Modifier::empty()
+                                .fill_max_width()
+                                .height(1.0)
+                                .background(palette().separator),
+                            BoxSpec::default(),
+                            || {},
+                        );
+                    }
+                    let content = Rc::clone(&content);
+                    Box(
+                        Modifier::empty()
+                            .fill_max_width()
+                            .weight(1.0)
+                            .clip_to_bounds(),
+                        BoxSpec::default(),
+                        move || content(),
+                    );
+                },
+            );
+            WindowEdge(corner);
+        },
+    );
 }
 
 /// Line around a window, over its content. The host cuts the corners outside the line.
@@ -272,19 +366,56 @@ pub fn WindowEdge(corner: f32) {
 
 /// Computes the 8 resize handle rectangles `(x, y, width, height, direction)` for a window of
 /// size `(w, h)` with zero heap allocations.
+#[inline]
 pub const fn resize_edge_rects(w: f32, h: f32) -> [(f32, f32, f32, f32, WindowResizeDirection); 8] {
     const EDGE: f32 = 4.0;
     const CORNER: f32 = 10.0;
     const GRIP: f32 = 18.0;
     [
-        (CORNER, 0.0, w - 2.0 * CORNER, EDGE, WindowResizeDirection::North),
-        (CORNER, h - EDGE, w - CORNER - GRIP, EDGE, WindowResizeDirection::South),
-        (0.0, CORNER, EDGE, h - 2.0 * CORNER, WindowResizeDirection::West),
-        (w - EDGE, CORNER, EDGE, h - CORNER - GRIP, WindowResizeDirection::East),
+        (
+            CORNER,
+            0.0,
+            w - 2.0 * CORNER,
+            EDGE,
+            WindowResizeDirection::North,
+        ),
+        (
+            CORNER,
+            h - EDGE,
+            w - CORNER - GRIP,
+            EDGE,
+            WindowResizeDirection::South,
+        ),
+        (
+            0.0,
+            CORNER,
+            EDGE,
+            h - 2.0 * CORNER,
+            WindowResizeDirection::West,
+        ),
+        (
+            w - EDGE,
+            CORNER,
+            EDGE,
+            h - CORNER - GRIP,
+            WindowResizeDirection::East,
+        ),
         (0.0, 0.0, CORNER, CORNER, WindowResizeDirection::NorthWest),
         (w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
-        (0.0, h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
-        (w - GRIP, h - GRIP, GRIP, GRIP, WindowResizeDirection::SouthEast),
+        (
+            0.0,
+            h - CORNER,
+            CORNER,
+            CORNER,
+            WindowResizeDirection::SouthWest,
+        ),
+        (
+            w - GRIP,
+            h - GRIP,
+            GRIP,
+            GRIP,
+            WindowResizeDirection::SouthEast,
+        ),
     ]
 }
 
@@ -292,7 +423,10 @@ pub const fn resize_edge_rects(w: f32, h: f32) -> [(f32, f32, f32, f32, WindowRe
 /// besides `WindowSurface`.
 #[composable]
 pub fn ResizeEdges(state: WindowState) {
-    let Size { width: w, height: h } = state.size();
+    let Size {
+        width: w,
+        height: h,
+    } = state.size();
     for (x, y, width, height, direction) in resize_edge_rects(w, h) {
         if width > 0.0 && height > 0.0 {
             Box(
@@ -308,6 +442,7 @@ pub fn ResizeEdges(state: WindowState) {
 }
 
 /// Corner radius of a window. A maximized window fills its space.
+#[inline]
 pub fn corner(maximized: bool) -> f32 {
     if maximized { 0.0 } else { radius::WINDOW }
 }

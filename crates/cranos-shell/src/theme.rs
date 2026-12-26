@@ -61,6 +61,7 @@ pub fn guest_answer() -> u64 {
     }
 }
 
+#[inline]
 fn current_appearance() -> Appearance {
     if APPEARANCE.load(Ordering::Relaxed) == Appearance::Light as u8 {
         Appearance::Light
@@ -69,6 +70,7 @@ fn current_appearance() -> Appearance {
     }
 }
 
+#[inline]
 pub fn appearance() -> Appearance {
     if let Some(changes) = CHANGES.get() {
         let _ = changes.get();
@@ -78,6 +80,14 @@ pub fn appearance() -> Appearance {
 
 /// Selects the palette. The views follow after [`FollowLook`].
 pub fn set_look(look: DesktopLook) {
+    let target_app = look.appearance as u8;
+    let target_acc = look.accent as u8;
+    if !HAS_CUSTOM.load(Ordering::Acquire)
+        && APPEARANCE.load(Ordering::Relaxed) == target_app
+        && ACCENT.load(Ordering::Relaxed) == target_acc
+    {
+        return;
+    }
     let custom = if HAS_CUSTOM.load(Ordering::Acquire) {
         let cleared = CUSTOM.write().ok().and_then(|mut custom| {
             let had = custom.take().is_some();
@@ -88,8 +98,11 @@ pub fn set_look(look: DesktopLook) {
     } else {
         false
     };
-    let before = (APPEARANCE.swap(look.appearance as u8, Ordering::Relaxed), ACCENT.swap(look.accent as u8, Ordering::Relaxed));
-    if custom || before != (look.appearance as u8, look.accent as u8) {
+    let before = (
+        APPEARANCE.swap(target_app, Ordering::Relaxed),
+        ACCENT.swap(target_acc, Ordering::Relaxed),
+    );
+    if custom || before != (target_app, target_acc) {
         announce();
     }
 }
@@ -259,7 +272,11 @@ pub const fn accent_color(accent: Accent, look: Appearance) -> Color {
 const fn with_accent(look: Palette, accent: Color) -> Palette {
     let bright = 0.299 * accent.0 + 0.587 * accent.1 + 0.114 * accent.2 > 0.62;
     let on_accent = if bright { rgb(24, 24, 27) } else { WHITE };
-    Palette { accent, on_accent, ..look }
+    Palette {
+        accent,
+        on_accent,
+        ..look
+    }
 }
 
 // The palettes of one accent, in the order of [`Appearance`].
@@ -286,6 +303,7 @@ static PALETTES: [[Palette; 2]; 8] = [
 static CUSTOM: RwLock<Option<&'static [Palette; 2]>> = RwLock::new(None);
 
 /// The palette of the current look.
+#[inline]
 pub fn palette() -> &'static Palette {
     let look = appearance() as usize;
     if HAS_CUSTOM.load(Ordering::Acquire)
@@ -298,11 +316,13 @@ pub fn palette() -> &'static Palette {
 }
 
 /// The palette of a look that the desktop may not use now, for a picture of it.
+#[inline]
 pub fn palette_of(look: DesktopLook) -> &'static Palette {
     &PALETTES[look.accent as usize][look.appearance as usize]
 }
 
 /// Background of the programs that name their own colors for a dark surface.
+#[inline]
 pub fn canvas() -> Color {
     DARK.content
 }
@@ -383,22 +403,26 @@ pub mod motion {
     pub const TOAST: u64 = 4_000;
 }
 
+#[inline]
 pub fn text(color: Color, size: f32) -> TextStyle {
     styled(color, size, FontWeight::NORMAL)
 }
 
 /// Semibold weight for titles and the name of the active app.
+#[inline]
 pub fn strong(color: Color, size: f32) -> TextStyle {
     styled(color, size, FontWeight::SEMI_BOLD)
 }
 
 /// Fixed pitch for code and for the terminal.
+#[inline]
 pub fn code(color: Color, size: f32) -> TextStyle {
     let mut style = styled(color, size, FontWeight::NORMAL);
     style.span_style.font_family = Some(FontFamily::Named("JetBrains Mono NL".into()));
     style
 }
 
+#[inline]
 fn styled(color: Color, size: f32, weight: FontWeight) -> TextStyle {
     TextStyle {
         span_style: SpanStyle {

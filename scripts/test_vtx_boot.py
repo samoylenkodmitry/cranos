@@ -1080,6 +1080,78 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_linux_zygote_probe (Phase 20: Real Linux 6.18 2-vCPU SMP +
+            # VirtIO-Console 1AF4:1043 + VirtIO-FS Grant Portal 1AF4:105A + CRNVTXL2 persist ->
+            # destroy 0 B -> cold reload -> concurrent dual sub-ms CoW clones on separate APs!).
+            p20_code, raw_p20 = client.post_json("/vm/vtx_linux_zygote_probe", {})
+            p20_resp = json.loads(raw_p20)
+            print(
+                f"POST /vm/vtx_linux_zygote_probe -> HTTP {p20_code}: {json.dumps(p20_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p20_code == 200, (p20_code, p20_resp)
+                assert p20_resp["supported"] is True, p20_resp
+                assert p20_resp["ok"] is True, p20_resp
+                if p20_resp["real_linux_present"]:
+                    assert p20_resp["vcpu_count"] >= 2, p20_resp
+                    assert p20_resp["vcpu0_host_apic"] != p20_resp["vcpu1_host_apic"], p20_resp
+                    assert p20_resp["both_boot_vcpus_in_vmx"] is True, p20_resp
+                    assert "Linux version 6.18" in p20_resp["kernel_version"], p20_resp
+                    assert p20_resp["online_cpus"].strip() == "0-1", p20_resp
+                    assert p20_resp["observed_cpu0"] == 0, p20_resp
+                    assert p20_resp["observed_cpu1"] == 1, p20_resp
+                    assert p20_resp["observed_cpu_back"] == 0, p20_resp
+                assert p20_resp["ready_banner_seen"] is True, p20_resp
+                assert p20_resp["ecam_5dev_discovered"] is True, p20_resp
+                assert p20_resp["base_console_ok"] is True, p20_resp
+                assert p20_resp["base_portal_ok"] is True, p20_resp
+                assert p20_resp["base_portal_traversal_blocked"] is True, p20_resp
+                assert p20_resp["persist_bundle_bytes"] > 0, p20_resp
+                assert p20_resp["persist_compression_ratio_x100"] >= 200, p20_resp
+                assert p20_resp["header_verify_noalloc_ok"] is True, p20_resp
+                assert p20_resp["arena_bytes_mid"] == 0, p20_resp
+                assert p20_resp["clones_in_vmx_simultaneously"] is True, p20_resp
+                assert p20_resp["clone_a_host_apic"] != p20_resp["clone_b_host_apic"], p20_resp
+                assert p20_resp["clone_a_vpid"] != p20_resp["clone_b_vpid"], p20_resp
+                assert p20_resp["clone_a_eptp"] != p20_resp["clone_b_eptp"], p20_resp
+                assert p20_resp["cow_fork_a_us"] < 1000, p20_resp
+                assert p20_resp["cow_fork_b_us"] < 1000, p20_resp
+                assert p20_resp["clone_a_ok"] is True, p20_resp
+                assert p20_resp["clone_b_ok"] is True, p20_resp
+                assert p20_resp["clone_console_distinct"] is True, p20_resp
+                assert p20_resp["clone_portal_isolated"] is True, p20_resp
+                assert p20_resp["clone_blk_isolated"] is True, p20_resp
+                assert p20_resp["clone_net_isolated"] is True, p20_resp
+                assert p20_resp["clone_gpu_distinct"] is True, p20_resp
+                assert p20_resp["base_preserved"] is True, p20_resp
+                assert p20_resp["arena_bytes_after"] == 0, p20_resp
+                print(
+                    f"PASS Intel VT-x Phase 20 Real Linux 6.18 2-vCPU SMP + CRNVTXL2 + Concurrent Dual CoW Clones: "
+                    f"real_linux={p20_resp['real_linux_present']} online='{p20_resp['online_cpus']}' "
+                    f"boot_cores=(apic {p20_resp['vcpu0_host_apic']} || apic {p20_resp['vcpu1_host_apic']}) "
+                    f"boot_us={p20_resp['boot_us']} persist=({p20_resp['persist_bundle_bytes']}B,"
+                    f"{p20_resp['persist_compression_ratio_x100']/100:.2f}x) "
+                    f"reload_us={p20_resp['cold_reload_us']} "
+                    f"clones=(apic {p20_resp['clone_a_host_apic']}:{p20_resp['cow_fork_a_us']}us || "
+                    f"apic {p20_resp['clone_b_host_apic']}:{p20_resp['cow_fork_b_us']}us) "
+                    f"gpu=(base:0x{p20_resp['gpu_crc_base']:08x},A:0x{p20_resp['gpu_crc_a']:08x},B:0x{p20_resp['gpu_crc_b']:08x}) "
+                    f"arena=(mid:{p20_resp['arena_bytes_mid']},after:{p20_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p20_code == 501, (p20_code, p20_resp)
+                assert p20_resp["supported"] is False, p20_resp
+                assert p20_resp["ok"] is False, p20_resp
+                assert isinstance(p20_resp["error"], str) and p20_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p20_resp
+                print(
+                    f"PASS Intel VT-x Phase 20 Linux Zygote probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p20_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

@@ -17,6 +17,12 @@ use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_boot_info::slots::*;
+use cranos_runtime::kernel_zim_config_hotpath::{
+    BootSlotsStatusView, decrement_trial_meta_into, write_boot_slot_armed_json,
+    write_boot_slot_cleared_json, write_boot_slot_promoted_json, write_boot_slot_tool_reply_json,
+    write_boot_slots_status_json, write_candidate_meta_into, write_error_json_single_quoted,
+    write_hex_lower_32,
+};
 use cranos_runtime::dev_loop::DevCaller;
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -162,21 +168,24 @@ pub fn start_http(client: HttpClient, op: HttpOp) {
             HttpOp::ArmB { tries } => match arm_slot_b_later(tries).await {
                 Ok(body) => client.answer(&body),
                 Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    let mut body = String::new();
+                    write_error_json_single_quoted(&mut body, &err);
                     client.answer_status("422 Unprocessable Entity", &body);
                 }
             },
             HttpOp::Promote => match promote_slot_b_later().await {
                 Ok(body) => client.answer(&body),
                 Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    let mut body = String::new();
+                    write_error_json_single_quoted(&mut body, &err);
                     client.answer_status("422 Unprocessable Entity", &body);
                 }
             },
             HttpOp::ClearB => match clear_slot_b_later().await {
                 Ok(body) => client.answer(&body),
                 Err(err) => {
-                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                    let mut body = String::new();
+                    write_error_json_single_quoted(&mut body, &err);
                     client.answer_status("500 Internal Server Error", &body);
                 }
             },
@@ -234,11 +243,12 @@ pub fn start_tool_http(
             ),
         };
         let _ = tools::commit_outcome(invocation, &outcome);
-        let body = format!(
-            "{{\"ok\":true,\"tool\":\"{}\",\"display\":\"{}\",\"result\":\"{}\"}}\n",
-            tools::json_escape(&outcome.resolved_name),
-            tools::json_escape(&outcome.display_line),
-            tools::json_escape(&outcome.result_text)
+        let mut body = String::new();
+        write_boot_slot_tool_reply_json(
+            &mut body,
+            &outcome.resolved_name,
+            &outcome.display_line,
+            &outcome.result_text,
         );
         client.answer(&body);
     });
@@ -258,11 +268,8 @@ fn path(name: &str) -> Result<String, &'static str> {
 }
 
 fn hex(hash: &[u8; 32]) -> String {
-    use core::fmt::Write;
     let mut result = String::with_capacity(64);
-    for b in hash {
-        let _ = write!(result, "{b:02x}");
-    }
+    write_hex_lower_32(&mut result, hash);
     result
 }
 
@@ -390,11 +397,8 @@ async fn preserve_legacy_later() -> Result<(), String> {
 }
 
 async fn write_candidate_later(image: Image, tries: u8) -> Result<String, String> {
-    let sha = hex(&image.hash);
-    let text = format!(
-        "tries={tries}/{tries}\npromoted=0\nsize={}\nsha256={sha}\n",
-        image.size
-    );
+    let mut text = String::with_capacity(128);
+    write_candidate_meta_into(&mut text, tries, image.size, &image.hash);
     INVALIDATED.store(true, Ordering::Release);
     replace_file_later(TRIAL_META, text.into_bytes(), MAX_SLOT_META_WRITE_BYTES).await
 }
@@ -402,12 +406,9 @@ async fn write_candidate_later(image: Image, tries: u8) -> Result<String, String
 async fn arm_later(image: Image, tries: u32) -> Result<String, String> {
     let tries = tries.clamp(1, MAX_TRIES as u32) as u8;
     let note = write_candidate_later(image, tries).await?;
-    Ok(format!(
-        "{{\"ok\":true,\"slot\":\"B\",\"tries\":{tries},\"promoted\":false,\"size\":{},\"sha256\":\"{}\",\"note\":\"{}\"}}\n",
-        image.size,
-        hex(&image.hash),
-        note.replace('"', "'")
-    ))
+    let mut out = String::new();
+    write_boot_slot_armed_json(&mut out, tries, image.size, &image.hash, &note);
+    Ok(out)
 }
 
 pub(crate) async fn stage_and_arm_slot_b_later(
@@ -460,12 +461,9 @@ pub(crate) async fn promote_slot_b_later() -> Result<String, String> {
         let _ = write_candidate_later(image, 0).await;
     }
     crate::hw_watchdog::on_trial_promoted();
-    Ok(format!(
-        "{{\"ok\":true,\"slot\":\"B\",\"promoted\":true,\"generation\":{},\"size\":{},\"sha256\":\"{}\"}}\n",
-        update.generation,
-        image.size,
-        hex(&image.hash)
-    ))
+    let mut out = String::new();
+    write_boot_slot_promoted_json(&mut out, update.generation, image.size, &image.hash);
+    Ok(out)
 }
 
 pub(crate) async fn clear_slot_b_later() -> Result<String, String> {
@@ -477,10 +475,9 @@ pub(crate) async fn clear_slot_b_later() -> Result<String, String> {
         0,
     )
     .await?;
-    Ok(format!(
-        "{{\"ok\":true,\"active_next\":\"A\",\"note\":\"{}\"}}\n",
-        note.replace('"', "'")
-    ))
+    let mut out = String::new();
+    write_boot_slot_cleared_json(&mut out, &note);
+    Ok(out)
 }
 
 async fn read_status_files_later(dir: &str) -> (bool, Option<Candidate>, [Option<Stable>; 2]) {
@@ -524,7 +521,6 @@ pub(crate) async fn status_json_later() -> String {
     let hw = crate::hw_watchdog::status();
     let wd = hw.active_timeout_secs;
     let u = boot.and_then(|b| b.update);
-    let active = u.map(|u| hex(&u.active_kernel_sha256)).unwrap_or_default();
     let generation = u.map_or(0, |u| u.generation);
     let trial = u.is_some_and(|u| u.trial_boot == 1);
     let healthy = HEALTH.get().is_some() && !INVALIDATED.load(Ordering::Acquire);
@@ -534,7 +530,6 @@ pub(crate) async fn status_json_later() -> String {
     };
     let stable = records[newest_first(&records)[0]];
     let stable_generation = stable.map_or(0, |s| s.generation);
-    let stable_hash = stable.map(|s| hex(&s.image.hash)).unwrap_or_default();
     let promoted = meta.is_some_and(|m| stable.map_or(m.promoted, |s| s.image == m.image));
     let tries = if promoted {
         0
@@ -542,47 +537,37 @@ pub(crate) async fn status_json_later() -> String {
         meta.map_or(0, |m| m.tries)
     };
     let size = meta.map_or(0, |m| m.image.size);
-    let sha = meta.map(|m| hex(&m.image.hash)).unwrap_or_default();
     let rollback = trial && !promoted && !INVALIDATED.load(Ordering::Acquire);
-    let hw_bdf = match hw.bdf {
-        Some((b, d, f)) => format!("\"{b:02x}:{d:02x}.{f}\""),
-        None => String::from("null"),
-    };
-    format!(
-        concat!(
-            "{{\"active_slot\":\"{}\",\"immutable_slot\":\"A\",\"watchdog_secs\":{},",
-            "\"explicit_watchdog_secs\":{},\"trial_watchdog_secs\":{},",
-            "\"slot_b_present\":{},\"meta_present\":{},\"tries\":{},\"promoted\":{},",
-            "\"size\":{},\"sha256\":\"{}\",\"rollback_armed\":{},",
-            "\"generation\":{},\"trial_boot\":{},\"healthy_trial\":{},\"active_kernel_sha256\":\"{}\",",
-            "\"stable_generation\":{},\"stable_sha256\":\"{}\",",
-            "\"hw_watchdog\":\"{}\",\"hw_watchdog_bdf\":{},\"hw_watchdog_armed\":{},",
-            "\"hw_watchdog_timeout_secs\":{},\"hw_watchdog_fired_prev\":{},\"hw_watchdog_pets\":{}}}\n"
-        ),
-        slot,
-        wd,
-        hw.explicit_timeout_secs,
-        hw.trial_timeout_secs,
-        present,
-        meta.is_some(),
-        tries,
-        promoted,
-        size,
-        sha,
-        rollback,
-        generation,
-        trial,
-        healthy,
-        active,
-        stable_generation,
-        stable_hash,
-        hw.kind,
-        hw_bdf,
-        hw.armed,
-        hw.hw_timeout_secs,
-        hw.fired_prev,
-        hw.pets
-    )
+    let mut out = String::new();
+    write_boot_slots_status_json(
+        &mut out,
+        &BootSlotsStatusView {
+            active_slot: slot,
+            watchdog_secs: u64::from(wd),
+            explicit_watchdog_secs: u64::from(hw.explicit_timeout_secs),
+            trial_watchdog_secs: u64::from(hw.trial_timeout_secs),
+            slot_b_present: present,
+            meta_present: meta.is_some(),
+            tries,
+            promoted,
+            size,
+            sha256: meta.as_ref().map(|m| &m.image.hash),
+            rollback_armed: rollback,
+            generation,
+            trial_boot: trial,
+            healthy_trial: healthy,
+            active_kernel_sha256: u.as_ref().map(|u| &u.active_kernel_sha256),
+            stable_generation,
+            stable_sha256: stable.as_ref().map(|s| &s.image.hash),
+            hw_watchdog: hw.kind,
+            hw_watchdog_bdf: hw.bdf,
+            hw_watchdog_armed: hw.armed,
+            hw_watchdog_timeout_secs: u64::from(hw.hw_timeout_secs),
+            hw_watchdog_fired_prev: hw.fired_prev,
+            hw_watchdog_pets: hw.pets,
+        },
+    );
+    out
 }
 
 /// Drives an async slot future to completion for synchronous in-chat tool callers only.
@@ -811,15 +796,17 @@ pub(crate) async fn load_warm_handoff_target_later(
                 if image != meta.image {
                     return Err(String::from("CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET"));
                 }
-                let pending = consume_try.then_some(PendingTrialDebit {
-                    meta,
-                    raw: raw.clone(),
-                    generation,
-                });
-                let update = if consume_try {
-                    BootUpdate::trial(generation, meta.image.hash, &raw)
+                let (update, pending) = if consume_try {
+                    (
+                        BootUpdate::trial(generation, meta.image.hash, &raw),
+                        Some(PendingTrialDebit {
+                            meta,
+                            raw,
+                            generation,
+                        }),
+                    )
                 } else {
-                    BootUpdate::verified(generation, meta.image.hash)
+                    (BootUpdate::verified(generation, meta.image.hash), None)
                 };
                 return Ok(WarmBootSelection {
                     target_label: "B",
@@ -871,40 +858,12 @@ pub(crate) async fn commit_trial_debit_later(debit: PendingTrialDebit) -> Result
     let text = core::str::from_utf8(&debit.raw)
         .map_err(|_| String::from("SLOTB.MET is not valid UTF-8"))?;
     let mut rebuilt = String::with_capacity(text.len());
-    let mut patched = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if let Some((key, val)) = trimmed.split_once('=')
-            && key.trim() == "tries"
-        {
-            let eol = if line.ends_with("\r\n") {
-                "\r\n"
-            } else if line.ends_with('\n') {
-                "\n"
-            } else {
-                ""
-            };
-            if val.trim().contains('/') {
-                rebuilt.push_str(&format!("tries={next_tries}/{next_tries}{eol}"));
-            } else {
-                rebuilt.push_str(&format!("tries={next_tries}{eol}"));
-            }
-            patched = true;
-        } else {
-            rebuilt.push_str(line);
-        }
-    }
-    if !patched {
-        return Err(String::from("SLOTB.MET missing tries field"));
-    }
+    decrement_trial_meta_into(text, next_tries, &mut rebuilt).map_err(String::from)?;
     let updated = rebuilt.into_bytes();
     if Candidate::decode(&updated).is_none() {
         return Err(String::from("decremented SLOTB.MET failed validation"));
     }
-    replace_file_later(TRIAL_META, updated.clone(), MAX_SLOT_META_WRITE_BYTES).await?;
-    Ok(BootUpdate::trial(
-        debit.generation,
-        debit.meta.image.hash,
-        &updated,
-    ))
+    let update = BootUpdate::trial(debit.generation, debit.meta.image.hash, &updated);
+    replace_file_later(TRIAL_META, updated, MAX_SLOT_META_WRITE_BYTES).await?;
+    Ok(update)
 }

@@ -14,7 +14,6 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host as copies;
 use crate::vm_snapshot_store as store;
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -22,6 +21,10 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
+use cranos_runtime::kernel_zim_config_hotpath::{
+    PrepareJobView, prepare_entry_settings_hash, write_prepare_now_prefix,
+    write_prepare_tried_suffix,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, order};
 use cranos_runtime::program_note::{ProgramNote, change, use_now};
@@ -127,22 +130,27 @@ pub fn abandon() {
 
 /// The program that CranOS prepares now and the programs that it could not keep.
 pub fn status_json() -> String {
-    let job = JOB.lock();
-    let now = job.as_ref().map_or_else(
-        || String::from("null"),
-        |job| {
+    let mut out = String::with_capacity(128);
+    {
+        let job = JOB.lock();
+        let now = job.as_ref().map(|job| {
             let step = match job.phase {
                 Phase::Starts if job.still => "waits",
                 Phase::Starts => "starts",
                 Phase::Saves(_) => "saves",
                 Phase::Ends { .. } | Phase::Writes { .. } => "ends",
             };
-            format!("{{\"app_key\":{:?},\"step\":\"{step}\",\"surface\":{}}}", job.key, job.surface)
-        },
-    );
-    drop(job);
-    let tried: Vec<_> = TRIED.lock().iter().map(|(key, _)| format!("{key:?}")).collect();
-    format!("{{\"now\":{now},\"tried\":[{}]}}", tried.join(","))
+            PrepareJobView {
+                app_key: &job.key,
+                step,
+                surface: job.surface,
+            }
+        });
+        write_prepare_now_prefix(&mut out, now);
+    }
+    let tried = TRIED.lock();
+    write_prepare_tried_suffix(&mut out, tried.iter().map(|(key, _)| key.as_str()));
+    out
 }
 
 /// A person starts this program and nothing else. Returns its surface when it already starts or waits.
@@ -172,11 +180,13 @@ pub fn click(index: usize, entry: &Entry) -> Option<u64> {
 
 /// The settings of a container as a number that is never 0. The name in the launcher is no setting.
 fn settings(entry: &Entry) -> u32 {
-    let host = entry.group_host().filter(|_| crate::app_registry::shares_home(entry));
-    let mut unnamed = host.unwrap_or_else(|| entry.clone());
-    unnamed.label = String::from("x");
-    let text = cranos_runtime::linux_app::format_catalog(&[unnamed]).unwrap_or_default();
-    text.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)).max(1)
+    let mut scratch = String::with_capacity(128);
+    if crate::app_registry::shares_home(entry)
+        && let Some(host) = entry.group_host()
+    {
+        return prepare_entry_settings_hash(&host, &mut scratch);
+    }
+    prepare_entry_settings_hash(entry, &mut scratch)
 }
 
 /// A prepared copy runs with the settings of its own start. After a change of the settings it is worthless.
@@ -389,8 +399,12 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
         None => None,
     };
     let Some(number) = number else { return false };
-    let checked = (String::from(key), number);
-    if !entry.has_persistent_home() || CHECKED.lock().contains(&checked) {
+    if !entry.has_persistent_home()
+        || CHECKED
+            .lock()
+            .iter()
+            .any(|(checked_key, checked_num)| *checked_num == number && checked_key == key)
+    {
         return true;
     }
     let same = if let Some(home) = entry.home {
@@ -403,7 +417,7 @@ async fn has_copy(entry: &Entry, key: &str, image: SnapshotImage) -> bool {
         home_mark::may_continue(number, entry.home_dir.as_deref()).await
     };
     if same {
-        CHECKED.lock().push(checked);
+        CHECKED.lock().push((String::from(key), number));
     }
     same
 }

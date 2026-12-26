@@ -1524,6 +1524,77 @@ def run_test(
                     flush=True,
                 )
 
+            # 25. Intel VT-x Phase 26: Track-F Reproducible A->B->C Bootstrap Chain (CRNVTX26) +
+            #     Fault-Injected Isolated Native Peripheral Driver Sandbox on Live 4-Core Intel Silicon!
+            p26_code, raw_p26 = client.post_json("/vm/vtx_bootstrap_driver_sandbox_probe", {})
+            p26_resp = json.loads(raw_p26)
+            print(
+                f"POST /vm/vtx_bootstrap_driver_sandbox_probe -> HTTP {p26_code}: {json.dumps(p26_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p26_code == 200, (p26_code, p26_resp)
+                assert p26_resp["supported"] is True, p26_resp
+                assert p26_resp["ok"] is True, p26_resp
+                assert p26_resp["error"] is None, p26_resp
+                assert p26_resp["arena_bytes_mid"] == 0, p26_resp
+                assert p26_resp["all_4_simultaneous"] is True, p26_resp
+                p26_apics = [
+                    p26_resp["interactive_host_apic"],
+                    p26_resp["ovmf_host_apic"],
+                    p26_resp["bootstrap_host_apic"],
+                    p26_resp["driver_host_apic"],
+                ]
+                assert len(set(p26_apics)) == 4, p26_resp
+                assert p26_resp["interactive_vpid"] > 0, p26_resp
+                assert p26_resp["ovmf_vpid"] > 0, p26_resp
+                assert p26_resp["interactive_vpid"] != p26_resp["ovmf_vpid"], p26_resp
+                assert p26_resp["interactive_ok"] is True, p26_resp
+                assert p26_resp["ovmf_ok"] is True, p26_resp
+                assert p26_resp["ovmf_pid"] == 4001, p26_resp
+                assert 0 < p26_resp["interactive_p99_us"] < 16_600, p26_resp
+                assert p26_resp["interactive_budget_violations"] == 0, p26_resp
+                assert p26_resp["clean_builds_identical"] >= 3, p26_resp
+                assert p26_resp["stage_b_eq_c"] is True, p26_resp
+                assert p26_resp["distinct_provenance_verified"] is True, p26_resp
+                assert p26_resp["drift_rejected"] is True, p26_resp
+                assert p26_resp["tamper_rejected"] is True, p26_resp
+                assert p26_resp["crnvtx26_receipt_ok"] is True, p26_resp
+                assert p26_resp["crnvtx26_tamper_rejected"] is True, p26_resp
+                assert p26_resp["driver_profiles_tested"] >= 3, p26_resp
+                assert p26_resp["valid_driver_ops_ok"] >= 300, p26_resp
+                assert p26_resp["invalid_probes_rejected"] >= 1000, p26_resp
+                assert p26_resp["unauthorized_accesses"] == 0, p26_resp
+                assert p26_resp["fault_recoveries_ok"] >= 100, p26_resp
+                assert p26_resp["driver_crash_trapped"] is True, p26_resp
+                assert p26_resp["leaked_grants"] == 0, p26_resp
+                assert p26_resp["leaked_dma_pages"] == 0, p26_resp
+                assert p26_resp["arena_bytes_after"] == 0, p26_resp
+                print(
+                    f"PASS Intel VT-x Phase 26 Track-F A->B->C Bootstrap (CRNVTX26) + "
+                    f"Fault-Injected Driver Sandbox: real_linux={p26_resp['real_linux_present']} "
+                    f"ovmf={p26_resp['ovmf_present']} 4x_sim=(apics:{p26_apics}) "
+                    f"p99={p26_resp['interactive_p99_us']}us(<16.6ms) "
+                    f"repro=(builds:{p26_resp['clean_builds_identical']},B==C:True,drift_rej:True,rcpt_ok:True) "
+                    f"drv=(profiles:{p26_resp['driver_profiles_tested']},valid:{p26_resp['valid_driver_ops_ok']},"
+                    f"invalid_rej:{p26_resp['invalid_probes_rejected']},breaches:0,"
+                    f"recoveries:{p26_resp['fault_recoveries_ok']},crash_trapped:True,"
+                    f"leaks:0g/0p) arena=(mid:{p26_resp['arena_bytes_mid']},after:{p26_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p26_code == 501, (p26_code, p26_resp)
+                assert p26_resp["supported"] is False, p26_resp
+                assert p26_resp["ok"] is False, p26_resp
+                assert isinstance(p26_resp["error"], str) and p26_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p26_resp
+                print(
+                    f"PASS Intel VT-x Phase 26 Bootstrap/Driver-Sandbox probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p26_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

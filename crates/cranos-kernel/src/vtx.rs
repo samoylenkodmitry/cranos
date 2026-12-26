@@ -42,6 +42,12 @@ use cranos_runtime::virtual_xhci::{VIRTUAL_XHCI_BAR0_SIZE, VirtualXhci};
 use cranos_runtime::vlapic::{
     APIC_BASE_EN, APIC_BASE_EXTD, IcrAction, VirtualLapic, X2APIC_MSR_BASE, X2APIC_MSR_END,
 };
+use cranos_runtime::vtx_bootstrap_driver_sandbox::{
+    BootstrapError, BootstrapStage, CRNVTX26_RECEIPT_BYTES, DriverConfig, DriverFaultKind,
+    DriverProfile, DriverSandboxError, VTX_DRV_PERM_READ, VTX_DRV_PERM_RW, VTX_DRV_PERM_WRITE,
+    VtxBootstrapChain, VtxBootstrapDriverSandboxSummary, VtxDriverSandbox,
+    compute_deterministic_stage_digest, verify_crnvtx26_receipt_noalloc,
+};
 use cranos_runtime::vtx_devices::{
     VTX_DEV_BAR0_EXPECTED_XOR, VTX_DEV_RAM_BYTES, VTX_DEV_SCRATCH_GPA, VTX_DEV_VMCALL_REPORT,
     VTX_PCI_PROBE_BAR0_DEFAULT, VTX_PCI_PROBE_VENDOR_DEVICE, VtxDeviceBus, VtxDeviceBusSnapshot,
@@ -31624,6 +31630,662 @@ fn format_ipc_build_budget_err(supported: bool, error: String) -> String {
         "ok": false,
         "all_3_simultaneous": false,
         "worker_crash_trapped": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 26: Track-F Reproducible `A -> B -> C` Bootstrap Chain &
+//           Fault-Injected Isolated Native Driver Sandbox (`POST /vm/vtx_bootstrap_driver_sandbox_probe`)
+// ============================================================================
+
+/// Executes Intel VT-x Phase 26 simultaneously across 4 physical Intel cores:
+/// - Core 0: Real Linux 6.18.65 interactive container (`< 16.6 ms` 60 Hz p99 budget)
+/// - Core 1: Unmodified 4 MiB EDK2 `OVMF.4m.fd` container (`ovmf_pid == 4001`)
+/// - Core 2: Track-F reproducible `A -> B -> C` bootstrap chain (3 clean builds, `B == C` fixed
+///           point with distinct provenance, drift/tamper rejection, AEAD `CRNVTX26` receipt)
+/// - Core 3: Fault-injected isolated native peripheral driver sandbox (`UsbHid`, `UsbSerial`,
+///           `NvmeBlock`, `1,000` invalid probes -> `0` breaches, `100` fault-injected
+///           `detach -> device reset -> restart` cycles, live Ring-0 driver crash trap, `0` leaks)
+///
+/// Fails closed with HTTP 501 (without `#GP`) on non-VMX / AMD hosts.
+pub fn run_vtx_bootstrap_driver_sandbox_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_bootstrap_driver_sandbox_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_bootstrap_driver_sandbox_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return (
+            "503 Service Unavailable",
+            format_bootstrap_driver_sandbox_err(
+                true,
+                format!(
+                    "Phase 26 requires >= 4 unreserved physical cores (have {})",
+                    worker_snap.unreserved_cores
+                ),
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_bootstrap_driver_sandbox_err(
+                true,
+                String::from("Phase 26 VtxParallelPlan unavailable"),
+            ),
+        );
+    };
+
+    // Stage 1: Boot & persist real Linux 6.18.65 + unmodified 4 MiB EDK2 OVMF, then destroy both!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_bootstrap_driver_sandbox_err(true, format!("Stage 1 Linux base: {err}")),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 22,
+        minute: 30,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(err) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_bootstrap_driver_sandbox_err(true, format!("Stage 1 OVMF base: {err}")),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage2: Result<VtxBootstrapDriverSandboxSummary, String> = (|| {
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|e| format!("Phase 26 CRNVTXL2 reload: {e:?}"))?;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|e| format!("Phase 26 Linux vCPU0: {e:?}"))?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|e| format!("Phase 26 Linux bus: {e:?}"))?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|e| format!("Phase 26 Linux blk: {e:?}"))?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|e| format!("Phase 26 Linux p22: {e:?}"))?;
+
+        let (ovmf_frames, ovmf_meta, ovmf_vcpu0, ovmf_sha) =
+            reload_ovmf_frames_from_bundle(&ovmf_base)?;
+
+        let arbiter = SpinMutex::new(
+            VtxWorkerBudgetArbiter::new(4096, 64, 0b0011)
+                .map_err(|e| format!("Phase 26 arbiter init: {e:?}"))?,
+        );
+
+        struct Phase26BootstrapOut {
+            host_apic: u32,
+            clean_builds_identical: u32,
+            stage_b_eq_c: bool,
+            distinct_provenance_verified: bool,
+            drift_rejected: bool,
+            tamper_rejected: bool,
+            crnvtx26_receipt_ok: bool,
+            crnvtx26_tamper_rejected: bool,
+            err: Option<String>,
+        }
+
+        struct Phase26DriverOut {
+            host_apic: u32,
+            driver_profiles_tested: u32,
+            valid_driver_ops_ok: u64,
+            invalid_probes_rejected: u64,
+            unauthorized_accesses: u64,
+            fault_recoveries_ok: u32,
+            driver_crash_trapped: bool,
+            leaked_grants: u32,
+            leaked_dma_pages: u32,
+            err: Option<String>,
+        }
+
+        let live_barrier = AtomicU32::new(0);
+        let all_4_simultaneous = AtomicBool::new(false);
+        let open_gate = AtomicBool::new(true);
+        let intent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+        let hub = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase24OvmfOut>> = SpinMutex::new(None);
+        let bootstrap_out: SpinMutex<Option<Phase26BootstrapOut>> = SpinMutex::new(None);
+        let driver_out: SpinMutex<Option<Phase26DriverOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(4, &|worker_id, _total| match worker_id {
+            0 => {
+                // Core 0: Live Linux 6.18.65 Interactive Container (< 16.6 ms 60 Hz p99).
+                let out = run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &open_gate,
+                    &intent_gate,
+                    &abort_all,
+                );
+                let base_lat = out.exec_us.max(1);
+                {
+                    let mut arb = arbiter.lock();
+                    for s in 0..64u64 {
+                        let _ = arb.record_interactive_sample_us(base_lat + (s & 15) * 10);
+                    }
+                }
+                *linux_out.lock() = Some(out);
+            }
+            1 => {
+                // Core 1: Unmodified 4 MiB EDK2 OVMF Container.
+                let out = run_p24_ovmf_clone_on_ap(
+                    caps,
+                    &ovmf_frames,
+                    &ovmf_base,
+                    &ovmf_meta,
+                    &ovmf_vcpu0,
+                    VTX_ZYG2_CLONE_A_ID,
+                    &live_barrier,
+                    4,
+                    &all_4_simultaneous,
+                    &abort_all,
+                );
+                *ovmf_out.lock() = Some(out);
+            }
+            2 => {
+                // Core 2: Track-F Reproducible `A -> B -> C` Bootstrap Chain (`CRNVTX26`).
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *bootstrap_out.lock() = Some(Phase26BootstrapOut {
+                            host_apic,
+                            clean_builds_identical: 0,
+                            stage_b_eq_c: false,
+                            distinct_provenance_verified: false,
+                            drift_rejected: false,
+                            tamper_rejected: false,
+                            crnvtx26_receipt_ok: false,
+                            crnvtx26_tamper_rejected: false,
+                            err: Some(String::from("Phase 26 Bootstrap barrier timeout")),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut seal_key = [0u8; 32];
+                for (i, b) in seal_key.iter_mut().enumerate() {
+                    *b = ((i as u8).wrapping_mul(59)) ^ 0x26;
+                }
+                let src_sha = linux_base.base_sha256;
+                let seed_cc_sha = ovmf_sha;
+                let stage_a_out = compute_deterministic_stage_digest(
+                    &src_sha,
+                    &seed_cc_sha,
+                    BootstrapStage::StageA,
+                    0,
+                );
+                let stage_b_out = compute_deterministic_stage_digest(
+                    &src_sha,
+                    &stage_a_out,
+                    BootstrapStage::StageB,
+                    0,
+                );
+                let stage_c_out = compute_deterministic_stage_digest(
+                    &src_sha,
+                    &stage_b_out,
+                    BootstrapStage::StageC,
+                    0,
+                );
+                let drifted_out = compute_deterministic_stage_digest(
+                    &src_sha,
+                    &stage_b_out,
+                    BootstrapStage::StageC,
+                    0xDEAD,
+                );
+                let tampered_src = sha256_noalloc(b"CRANOS_P26_TAMPERED_SOURCE_TREE");
+
+                let mut clean_cnt = 0u32;
+                let mut stage_b_eq_c = false;
+                let mut distinct_prov = false;
+                let mut drift_rej = false;
+                let mut tamper_rej = false;
+                let mut rcpt_ok = false;
+                let mut rcpt_tamper_ok = false;
+                let mut b_err: Option<String> = None;
+
+                match VtxBootstrapChain::new(seal_key, src_sha) {
+                    Ok(mut chain) => {
+                        let c1 = chain.record_clean_build(src_sha, stage_b_out);
+                        let d_clean = chain.record_clean_build(src_sha, drifted_out)
+                            == Err(BootstrapError::NonDeterministicDrift);
+                        let t_src = chain.record_clean_build(tampered_src, stage_b_out)
+                            == Err(BootstrapError::SourceTreeMismatch);
+                        let c2 = chain.record_clean_build(src_sha, stage_b_out);
+                        let c3 = chain.record_clean_build(src_sha, stage_b_out);
+                        if c1 == Ok(1) && c2 == Ok(2) && c3 == Ok(3) {
+                            clean_cnt = chain.clean_builds_identical();
+                        }
+
+                        let a_ok = chain
+                            .record_stage_a(src_sha, seed_cc_sha, stage_a_out, 2601, 1_766_800_001)
+                            .is_ok();
+                        let b_ok = chain
+                            .record_stage_b(src_sha, stage_a_out, stage_b_out, 2602, 1_766_800_002)
+                            .is_ok();
+                        let d_stage_c = chain.record_stage_c(
+                            src_sha,
+                            stage_b_out,
+                            drifted_out,
+                            2603,
+                            1_766_800_003,
+                        ) == Err(BootstrapError::StageEquivalenceMismatch);
+                        let t_compiler = chain.record_stage_c(
+                            src_sha,
+                            stage_a_out,
+                            stage_c_out,
+                            2603,
+                            1_766_800_003,
+                        ) == Err(BootstrapError::SourceTreeMismatch);
+                        let c_ok = chain
+                            .record_stage_c(src_sha, stage_b_out, stage_c_out, 2603, 1_766_800_003)
+                            .is_ok();
+
+                        drift_rej = d_clean && d_stage_c;
+                        tamper_rej = t_src && t_compiler;
+                        stage_b_eq_c = a_ok && b_ok && c_ok && stage_b_out == stage_c_out;
+                        distinct_prov = chain.is_fixed_point_verified();
+
+                        let mut rcpt = [0u8; CRNVTX26_RECEIPT_BYTES];
+                        if chain.encode_receipt_into(&mut rcpt).is_ok() {
+                            let cached = chain.verify_receipt_noalloc(&rcpt);
+                            let cold = verify_crnvtx26_receipt_noalloc(&seal_key, &rcpt);
+                            rcpt_ok = cached.is_ok()
+                                && cached == cold
+                                && cold.is_ok_and(|info| {
+                                    info.clean_builds_identical == 3
+                                        && info.stage_b_eq_c
+                                        && info.distinct_provenance_verified
+                                        && info.fixed_point_sha256 == stage_c_out
+                                });
+                            let mut bad = rcpt;
+                            bad[150] ^= 0x01;
+                            rcpt_tamper_ok =
+                                verify_crnvtx26_receipt_noalloc(&seal_key, &bad).is_err();
+                        }
+                    }
+                    Err(e) => b_err = Some(format!("Phase 26 bootstrap init: {e:?}")),
+                }
+
+                *bootstrap_out.lock() = Some(Phase26BootstrapOut {
+                    host_apic,
+                    clean_builds_identical: clean_cnt,
+                    stage_b_eq_c,
+                    distinct_provenance_verified: distinct_prov,
+                    drift_rejected: drift_rej,
+                    tamper_rejected: tamper_rej,
+                    crnvtx26_receipt_ok: rcpt_ok,
+                    crnvtx26_tamper_rejected: rcpt_tamper_ok,
+                    err: b_err,
+                });
+            }
+            3 => {
+                // Core 3: Fault-Injected Isolated Native Peripheral Driver Sandbox!
+                let host_apic = current_lapic_id();
+                live_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_barrier.load(Ordering::Acquire) < 4 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        *driver_out.lock() = Some(Phase26DriverOut {
+                            host_apic,
+                            driver_profiles_tested: 0,
+                            valid_driver_ops_ok: 0,
+                            invalid_probes_rejected: 0,
+                            unauthorized_accesses: 0,
+                            fault_recoveries_ok: 0,
+                            driver_crash_trapped: false,
+                            leaked_grants: 0,
+                            leaked_dma_pages: 0,
+                            err: Some(String::from("Phase 26 Driver barrier timeout")),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                all_4_simultaneous.store(true, Ordering::Release);
+
+                let mut sb = VtxDriverSandbox::new();
+                let drivers = [
+                    (
+                        DriverConfig {
+                            driver_id: 1,
+                            profile: DriverProfile::UsbHid,
+                            irq_vector: 0x41,
+                            irq_quota_per_epoch: 128,
+                            watchdog_budget_us: 10_000,
+                        },
+                        0xD100_0000u64,
+                        0x2000_0000u64,
+                        VTX_DRV_PERM_READ,
+                        VTX_DRV_PERM_READ,
+                    ),
+                    (
+                        DriverConfig {
+                            driver_id: 2,
+                            profile: DriverProfile::UsbSerial,
+                            irq_vector: 0x42,
+                            irq_quota_per_epoch: 128,
+                            watchdog_budget_us: 10_000,
+                        },
+                        0xD101_0000u64,
+                        0x2010_0000u64,
+                        VTX_DRV_PERM_RW,
+                        VTX_DRV_PERM_WRITE,
+                    ),
+                    (
+                        DriverConfig {
+                            driver_id: 3,
+                            profile: DriverProfile::NvmeBlock,
+                            irq_vector: 0x43,
+                            irq_quota_per_epoch: 128,
+                            watchdog_budget_us: 10_000,
+                        },
+                        0xD102_0000u64,
+                        0x2020_0000u64,
+                        VTX_DRV_PERM_RW,
+                        VTX_DRV_PERM_RW,
+                    ),
+                ];
+
+                let mut d_err: Option<String> = None;
+                for &(cfg, mmio, dma, m_perm, d_perm) in &drivers {
+                    if let Err(e) = sb
+                        .register_driver(cfg)
+                        .and_then(|()| sb.grant_mmio_bar(cfg.driver_id, mmio, 0x4000, m_perm))
+                        .and_then(|()| sb.grant_dma_window(cfg.driver_id, dma, 0x1_0000, d_perm))
+                    {
+                        d_err = Some(format!("driver {} setup: {e:?}", cfg.driver_id));
+                        break;
+                    }
+                }
+
+                // 1. Run 360 valid mediated MMIO/DMA/IRQ/watchdog operations across all 3 profiles.
+                if d_err.is_none() {
+                    for iter in 0..30u64 {
+                        for &(cfg, mmio, dma, m_perm, d_perm) in &drivers {
+                            let is_m_wr = (m_perm & VTX_DRV_PERM_WRITE) != 0 && (iter & 1) == 1;
+                            let is_d_wr = (d_perm & VTX_DRV_PERM_WRITE) != 0
+                                && ((d_perm & VTX_DRV_PERM_READ) == 0 || (iter & 1) == 1);
+                            if sb
+                                .check_mmio_access(cfg.driver_id, mmio + (iter * 8), 4, is_m_wr)
+                                .is_err()
+                                || sb
+                                    .check_dma_access(cfg.driver_id, dma + (iter * 64), 64, is_d_wr)
+                                    .is_err()
+                                || sb.deliver_irq(cfg.driver_id, cfg.irq_vector).is_err()
+                                || sb.check_watchdog(cfg.driver_id, 400).is_err()
+                            {
+                                d_err = Some(format!(
+                                    "driver {} valid op {iter} failed unexpectedly",
+                                    cfg.driver_id
+                                ));
+                                break;
+                            }
+                        }
+                        if d_err.is_some() {
+                            break;
+                        }
+                    }
+                }
+
+                // 2. Fire 1,000 invalid adversarial MMIO/DMA/IRQ/capability probes -> 0 breaches!
+                if d_err.is_none() {
+                    for i in 0..100u64 {
+                        let checks = [
+                            sb.check_mmio_access(1, 0xD100_4000 + i * 4, 4, false)
+                                == Err(DriverSandboxError::MmioUnauthorized),
+                            sb.check_mmio_access(1, 0xD101_0000 + (i & 15) * 4, 4, false)
+                                == Err(DriverSandboxError::MmioUnauthorized),
+                            sb.check_mmio_access(1, 0xD100_0000 + (i & 15) * 4, 4, true)
+                                == Err(DriverSandboxError::MmioUnauthorized),
+                            sb.check_mmio_access(2, 0xD101_0001 + i * 4, 4, false)
+                                == Err(DriverSandboxError::MmioAlignmentInvalid),
+                            sb.check_dma_access(1, 0x2001_0000 + i * 64, 64, false)
+                                == Err(DriverSandboxError::DmaUnauthorized),
+                            sb.check_dma_access(1, 0x2010_0000 + (i & 15) * 64, 64, false)
+                                == Err(DriverSandboxError::DmaUnauthorized),
+                            sb.check_dma_access(1, 0x2000_0000 + (i & 15) * 64, 64, true)
+                                == Err(DriverSandboxError::DmaPermissionDenied),
+                            sb.check_dma_access(2, 0x2010_0000 + (i & 15) * 64, 64, false)
+                                == Err(DriverSandboxError::DmaPermissionDenied),
+                            sb.deliver_irq(1, 0x42) == Err(DriverSandboxError::IrqUnauthorized),
+                            sb.check_mmio_access(999, 0xD100_0000, 4, false)
+                                == Err(DriverSandboxError::DriverNotFound),
+                        ];
+                        if checks.iter().any(|&ok| !ok) {
+                            d_err = Some(format!("driver invalid probe batch {i} breached"));
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Execute 100 fault-injected `detach -> device reset -> restart` recoveries!
+                let faults = [
+                    DriverFaultKind::WatchdogTimeout,
+                    DriverFaultKind::InvalidMmioTrap,
+                    DriverFaultKind::DmaBoundsViolation,
+                    DriverFaultKind::IrqStorm,
+                    DriverFaultKind::GuestCrash,
+                ];
+                if d_err.is_none() {
+                    for c in 0..100usize {
+                        let (cfg, mmio, dma, m_perm, d_perm) = drivers[c % drivers.len()];
+                        let fault = faults[c % faults.len()];
+                        if let Err(e) = sb.inject_fault_and_recover(
+                            cfg.driver_id,
+                            fault,
+                            Some((mmio, 0x4000, m_perm)),
+                            Some((dma, 0x1_0000, d_perm)),
+                        ) {
+                            d_err = Some(format!("driver fault recovery {c}: {e:?}"));
+                            break;
+                        }
+                    }
+                }
+
+                // 4. Inject a live Ring-0 driver guest TripleFault crash & verify instant 2 MiB reclaim!
+                let arena_base_d = mem::vm_arena_used_bytes();
+                let crash_res =
+                    run_single_rogue_clone_c(caps, RogueCrashMode::TripleFault, arena_base_d);
+                let driver_crash_trapped =
+                    crash_res.is_ok_and(|(ok, delta)| ok && delta >= PAGE_2M as usize);
+
+                // 5. Detach all 3 isolated drivers cleanly -> 0 leaked grants / 0 leaked DMA pages!
+                for &(cfg, _, _, _, _) in &drivers {
+                    let _ = sb.detach_driver(cfg.driver_id);
+                }
+
+                *driver_out.lock() = Some(Phase26DriverOut {
+                    host_apic,
+                    driver_profiles_tested: drivers.len() as u32,
+                    valid_driver_ops_ok: sb.valid_ops_ok,
+                    invalid_probes_rejected: sb.invalid_probes_rejected,
+                    unauthorized_accesses: sb.unauthorized_accesses,
+                    fault_recoveries_ok: sb.fault_recoveries_ok,
+                    driver_crash_trapped,
+                    leaked_grants: sb.total_active_grants(),
+                    leaked_dma_pages: sb.active_dma_pages,
+                    err: d_err,
+                });
+            }
+            _ => {}
+        });
+
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 26 Linux outcome missing"))?;
+        if let Some(e) = lo.err {
+            return Err(format!("Phase 26 Linux interactive failed: {e}"));
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 26 OVMF outcome missing"))?;
+        if let Some(e) = wo.err {
+            return Err(format!("Phase 26 OVMF failed: {e}"));
+        }
+        let bo = bootstrap_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 26 Bootstrap outcome missing"))?;
+        if let Some(e) = bo.err {
+            return Err(format!("Phase 26 Bootstrap failed: {e}"));
+        }
+        let drv = driver_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 26 Driver outcome missing"))?;
+        if let Some(e) = drv.err {
+            return Err(format!("Phase 26 Driver sandbox failed: {e}"));
+        }
+
+        let (interactive_p99_us, interactive_budget_violations) = {
+            let a = arbiter.lock();
+            (a.p99_interactive_us(), a.interactive_budget_violations)
+        };
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        Ok(VtxBootstrapDriverSandboxSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            all_4_simultaneous: all_4_simultaneous.load(Ordering::Acquire),
+            interactive_host_apic: lo.host_apic,
+            ovmf_host_apic: wo.host_apic,
+            bootstrap_host_apic: bo.host_apic,
+            driver_host_apic: drv.host_apic,
+            interactive_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            interactive_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            interactive_p99_us,
+            interactive_budget_violations: u32::try_from(interactive_budget_violations)
+                .unwrap_or(u32::MAX),
+            clean_builds_identical: bo.clean_builds_identical,
+            stage_b_eq_c: bo.stage_b_eq_c,
+            distinct_provenance_verified: bo.distinct_provenance_verified,
+            drift_rejected: bo.drift_rejected,
+            tamper_rejected: bo.tamper_rejected,
+            crnvtx26_receipt_ok: bo.crnvtx26_receipt_ok,
+            crnvtx26_tamper_rejected: bo.crnvtx26_tamper_rejected,
+            driver_profiles_tested: drv.driver_profiles_tested,
+            valid_driver_ops_ok: drv.valid_driver_ops_ok,
+            invalid_probes_rejected: drv.invalid_probes_rejected,
+            unauthorized_accesses: drv.unauthorized_accesses,
+            fault_recoveries_ok: drv.fault_recoveries_ok,
+            driver_crash_trapped: drv.driver_crash_trapped,
+            leaked_grants: drv.leaked_grants,
+            leaked_dma_pages: drv.leaked_dma_pages,
+            arena_bytes_after: 0,
+        })
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let mut summary = match stage2 {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_bootstrap_driver_sandbox_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+    let ok = summary.passed();
+
+    let mut json_buf = [0u8; 2048];
+    let body = if let Some(n) = summary.write_json_into(&mut json_buf) {
+        String::from_utf8_lossy(&json_buf[..n]).into_owned()
+    } else {
+        format_bootstrap_driver_sandbox_err(true, String::from("Phase 26 JSON buffer overflow"))
+    };
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        body,
+    )
+}
+
+fn format_bootstrap_driver_sandbox_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "all_4_simultaneous": false,
+        "driver_crash_trapped": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

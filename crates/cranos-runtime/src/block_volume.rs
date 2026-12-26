@@ -1,6 +1,7 @@
 //! A trusted installation selects an opaque block volume by ID. The guest
 //! sees sector zero of its filesystem and cannot address the identity header.
 use alloc::string::String;
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -10,11 +11,7 @@ const MIB: u64 = 1 << 20;
 /// Dedicated GPT partition type GUID for writable `CRANVOL1` guest home volumes:
 /// `c2a40501-7c65-4e54-9a43-564f4c554d45` (UEFI mixed-endian on-disk layout).
 pub const GPT_VOLUME_TYPE_GUID: [u8; 16] = [
-    0x01, 0x05, 0xa4, 0xc2,
-    0x65, 0x7c,
-    0x54, 0x4e,
-    0x9a, 0x43,
-    0x56, 0x4f, 0x4c, 0x55, 0x4d, 0x45,
+    0x01, 0x05, 0xa4, 0xc2, 0x65, 0x7c, 0x54, 0x4e, 0x9a, 0x43, 0x56, 0x4f, 0x4c, 0x55, 0x4d, 0x45,
 ];
 
 /// Maximum GPT partition entry array size accepted by the kernel (128 KiB, e.g. 1024 x 128 B).
@@ -43,13 +40,27 @@ impl Id {
         page
     }
 
-    pub fn to_hex(self) -> String {
+    /// Formats `self` as a 32-byte lowercase ASCII hex buffer on the stack with zero heap allocations.
+    pub fn to_hex_buf(self) -> [u8; 32] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(32);
-        for b in self.0 {
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+        let mut buf = [0u8; 32];
+        for (i, b) in self.0.into_iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0f) as usize];
         }
+        buf
+    }
+
+    /// Writes `self` as 32 lowercase ASCII hex characters directly into `out` with zero extra allocations.
+    pub fn to_hex_into(self, out: &mut String) {
+        out.clear();
+        let buf = self.to_hex_buf();
+        out.push_str(core::str::from_utf8(&buf).unwrap_or(""));
+    }
+
+    pub fn to_hex(self) -> String {
+        let mut out = String::with_capacity(32);
+        self.to_hex_into(&mut out);
         out
     }
 }
@@ -76,7 +87,7 @@ pub fn capacity(id: Id, header: &[u8; HEADER], total: u64) -> Option<u64> {
         && (64 * MIB..=65536 * MIB).contains(&len)
         && len <= total.checked_sub(HEADER as u64)?
         && *header == id.header(len))
-        .then_some(len)
+    .then_some(len)
 }
 
 pub fn translate(capacity: u64, offset: u64, len: usize) -> Option<u64> {
@@ -228,15 +239,30 @@ impl ExtentMap {
         if cursor != required {
             return None;
         }
-        // Reject any physical block aliasing inside the extent list.
-        let mut phys_spans: Vec<(u64, u64)> = extents
-            .iter()
-            .map(|e| (e.phys_start, e.phys_start + e.len))
-            .collect();
-        phys_spans.sort_unstable_by_key(|&(start, _)| start);
-        for pair in phys_spans.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return None;
+        // Reject any physical block aliasing inside the extent list (stack-first up to 32 spans).
+        const INLINE_SPANS: usize = 32;
+        if extents.len() <= INLINE_SPANS {
+            let mut inline_spans = [(0u64, 0u64); INLINE_SPANS];
+            for (slot, e) in inline_spans.iter_mut().zip(&extents) {
+                *slot = (e.phys_start, e.phys_start + e.len);
+            }
+            let spans = &mut inline_spans[..extents.len()];
+            spans.sort_unstable_by_key(|&(start, _)| start);
+            for pair in spans.windows(2) {
+                if pair[0].1 > pair[1].0 {
+                    return None;
+                }
+            }
+        } else {
+            let mut phys_spans: Vec<(u64, u64)> = extents
+                .iter()
+                .map(|e| (e.phys_start, e.phys_start + e.len))
+                .collect();
+            phys_spans.sort_unstable_by_key(|&(start, _)| start);
+            for pair in phys_spans.windows(2) {
+                if pair[0].1 > pair[1].0 {
+                    return None;
+                }
             }
         }
         Some((id, Self { disk, len, extents }))
@@ -247,18 +273,20 @@ impl ExtentMap {
     }
 
     /// Translates guest byte range `[offset, offset + len)` (sector-aligned within `[0, self.len)`)
-    /// into one or more `(phys_byte_start, chunk_len)` slices inside verified physical extents.
-    pub fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
+    /// directly into `out`, reusing `out` capacity for zero steady-state allocations.
+    pub fn translate_slices_into(
+        &self,
+        offset: u64,
+        len: usize,
+        out: &mut Vec<(u64, usize)>,
+    ) -> Option<()> {
         let mut rel = translate(self.len, offset, len)?;
+        out.clear();
         if len == 0 {
-            return Some(Vec::new());
+            return Some(());
         }
         let mut rem = len;
-        let mut out = Vec::with_capacity(2);
-        let mut idx = match self
-            .extents
-            .binary_search_by_key(&rel, |e| e.log_start)
-        {
+        let mut idx = match self.extents.binary_search_by_key(&rel, |e| e.log_start) {
             Ok(i) => i,
             Err(i) => i.checked_sub(1)?,
         };
@@ -266,6 +294,7 @@ impl ExtentMap {
             let ext = *self.extents.get(idx)?;
             let ext_end = ext.log_start.checked_add(ext.len)?;
             if rel < ext.log_start || rel >= ext_end {
+                out.clear();
                 return None;
             }
             let inner = rel - ext.log_start;
@@ -276,6 +305,18 @@ impl ExtentMap {
             rem -= take;
             idx += 1;
         }
+        Some(())
+    }
+
+    /// Translates guest byte range `[offset, offset + len)` (sector-aligned within `[0, self.len)`)
+    /// into one or more `(phys_byte_start, chunk_len)` slices inside verified physical extents.
+    pub fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
+        if len == 0 {
+            let _ = translate(self.len, offset, len)?;
+            return Some(Vec::new());
+        }
+        let mut out = Vec::with_capacity(2);
+        self.translate_slices_into(offset, len, &mut out)?;
         Some(out)
     }
 
@@ -377,7 +418,11 @@ impl Reservations {
         if !backing.is_valid() {
             return Err("invalid Linux home range");
         }
-        if self.active.iter().any(|existing| existing.overlaps(&backing)) {
+        if self
+            .active
+            .iter()
+            .any(|existing| existing.overlaps(&backing))
+        {
             return Err("Linux home already in use");
         }
         self.active.push(backing);
@@ -568,10 +613,7 @@ pub fn parse_gpt_header(
     if my_lba != expected_lba || alternate_lba != expected_alt_lba || disk_guid == [0; 16] {
         return None;
     }
-    if num_entries == 0
-        || !(128..=512).contains(&entry_size)
-        || !entry_size.is_power_of_two()
-    {
+    if num_entries == 0 || !(128..=512).contains(&entry_size) || !entry_size.is_power_of_two() {
         return None;
     }
     let table_bytes = num_entries.checked_mul(entry_size)?;
@@ -604,16 +646,66 @@ pub fn parse_gpt_header(
     })
 }
 
+/// Reusable scratch buffers for zero-allocation multi-disk `CRANVOL1` discovery.
+#[derive(Clone, Debug, Default)]
+pub struct BlockVolumeScanScratch {
+    pri_entries: Vec<u8>,
+    bak_entries: Vec<u8>,
+    ranges: Vec<(u64, u64)>,
+    parts: Vec<GptPartition>,
+    vols: Vec<DiscoveredVolume>,
+}
+
+impl BlockVolumeScanScratch {
+    /// Creates an empty reusable volume scan scratch workspace.
+    pub const fn new() -> Self {
+        Self {
+            pri_entries: Vec::new(),
+            bak_entries: Vec::new(),
+            ranges: Vec::new(),
+            parts: Vec::new(),
+            vols: Vec::new(),
+        }
+    }
+}
+
 /// Verifies primary/backup GPT agreement, full-table CRC32, partition bounds, and pairwise
-/// non-overlap across all entries, then returns aligned `GPT_VOLUME_TYPE_GUID` partitions.
-pub fn verify_gpt_volume_partitions(
+/// non-overlap across all entries, writing aligned `GPT_VOLUME_TYPE_GUID` partitions directly
+/// into `out` (stack-first for standard `<= 128`-entry GPT tables).
+pub fn verify_gpt_volume_partitions_into(
     primary_hdr: &GptHeader,
     backup_hdr: &GptHeader,
     primary_entries: &[u8],
     backup_entries: &[u8],
     sector_size: usize,
     total_sectors: u64,
-) -> Option<Vec<GptPartition>> {
+    out: &mut Vec<GptPartition>,
+) -> Option<()> {
+    let mut spill = Vec::new();
+    verify_gpt_volume_partitions_core(
+        primary_hdr,
+        backup_hdr,
+        primary_entries,
+        backup_entries,
+        sector_size,
+        total_sectors,
+        &mut spill,
+        out,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn verify_gpt_volume_partitions_core(
+    primary_hdr: &GptHeader,
+    backup_hdr: &GptHeader,
+    primary_entries: &[u8],
+    backup_entries: &[u8],
+    sector_size: usize,
+    total_sectors: u64,
+    spill_ranges: &mut Vec<(u64, u64)>,
+    out: &mut Vec<GptPartition>,
+) -> Option<()> {
+    out.clear();
     if !matches!(sector_size, 512 | 4096) || total_sectors < 6 {
         return None;
     }
@@ -640,19 +732,26 @@ pub fn verify_gpt_volume_partitions(
         return None;
     }
 
+    if primary_hdr.entry_size < 48 {
+        return None;
+    }
+    const INLINE_GPT_RANGES: usize = 16;
     let ss = sector_size as u64;
     let disk_bytes = total_sectors.checked_mul(ss)?;
-    let mut all_ranges: Vec<(u64, u64)> = Vec::new();
-    let mut volumes: Vec<GptPartition> = Vec::new();
+    let mut inline_ranges = [(0u64, 0u64); INLINE_GPT_RANGES];
+    let mut inline_len = 0usize;
+    let mut use_spill = false;
 
-    for idx in 0..primary_hdr.num_entries {
-        let off = idx * primary_hdr.entry_size;
-        let ent = &primary_entries[off..off + primary_hdr.entry_size];
-        let type_guid = &ent[0..16];
+    for (idx, ent) in primary_entries
+        .chunks_exact(primary_hdr.entry_size)
+        .enumerate()
+    {
+        let type_guid = &ent[..16];
         let first_lba = le64(ent, 32);
         let last_lba_ent = le64(ent, 40);
-        if type_guid.iter().all(|&b| b == 0) {
+        if type_guid == [0u8; 16] {
             if first_lba != 0 || last_lba_ent != 0 {
+                out.clear();
                 return None;
             }
             continue;
@@ -661,6 +760,7 @@ pub fn verify_gpt_volume_partitions(
             || last_lba_ent > primary_hdr.last_usable_lba
             || first_lba > last_lba_ent
         {
+            out.clear();
             return None;
         }
         let byte_start = first_lba.checked_mul(ss)?;
@@ -668,16 +768,27 @@ pub fn verify_gpt_volume_partitions(
         let byte_len = sectors.checked_mul(ss)?;
         let byte_end = byte_start.checked_add(byte_len)?;
         if byte_end > disk_bytes {
+            out.clear();
             return None;
         }
-        all_ranges.push((byte_start, byte_end));
+        if !use_spill && inline_len < INLINE_GPT_RANGES {
+            inline_ranges[inline_len] = (byte_start, byte_end);
+            inline_len += 1;
+        } else {
+            if !use_spill {
+                use_spill = true;
+                spill_ranges.clear();
+                spill_ranges.extend_from_slice(&inline_ranges[..inline_len]);
+            }
+            spill_ranges.push((byte_start, byte_end));
+        }
         if type_guid == GPT_VOLUME_TYPE_GUID
             && byte_start.is_multiple_of(HEADER as u64)
             && byte_start.is_multiple_of(ss)
             && byte_len.is_multiple_of(ss)
             && byte_len >= (HEADER as u64) + 64 * MIB
         {
-            volumes.push(GptPartition {
+            out.push(GptPartition {
                 part_num: idx + 1,
                 byte_start,
                 byte_len,
@@ -685,13 +796,42 @@ pub fn verify_gpt_volume_partitions(
         }
     }
 
-    all_ranges.sort_unstable_by_key(|&(start, _)| start);
-    for pair in all_ranges.windows(2) {
+    let range_slice: &mut [(u64, u64)] = if use_spill {
+        spill_ranges.as_mut_slice()
+    } else {
+        &mut inline_ranges[..inline_len]
+    };
+    range_slice.sort_unstable_by_key(|&(start, _)| start);
+    for pair in range_slice.windows(2) {
         if pair[0].1 > pair[1].0 {
+            out.clear();
             return None;
         }
     }
 
+    Some(())
+}
+
+/// Verifies primary/backup GPT agreement, full-table CRC32, partition bounds, and pairwise
+/// non-overlap across all entries, then returns aligned `GPT_VOLUME_TYPE_GUID` partitions.
+pub fn verify_gpt_volume_partitions(
+    primary_hdr: &GptHeader,
+    backup_hdr: &GptHeader,
+    primary_entries: &[u8],
+    backup_entries: &[u8],
+    sector_size: usize,
+    total_sectors: u64,
+) -> Option<Vec<GptPartition>> {
+    let mut volumes = Vec::new();
+    verify_gpt_volume_partitions_into(
+        primary_hdr,
+        backup_hdr,
+        primary_entries,
+        backup_entries,
+        sector_size,
+        total_sectors,
+        &mut volumes,
+    )?;
     Some(volumes)
 }
 
@@ -711,6 +851,7 @@ fn scan_disk_volumes<F>(
     sector_size: usize,
     total_sectors: u64,
     read_bytes: &mut F,
+    scratch: &mut BlockVolumeScanScratch,
     out: &mut Vec<DiscoveredVolume>,
 ) -> Result<(), &'static str>
 where
@@ -742,42 +883,55 @@ where
     }
     let ss = sector_size as u64;
     let last_lba = total_sectors - 1;
-    let mut pri_sec = vec![0u8; sector_size];
-    let mut bak_sec = vec![0u8; sector_size];
-    read_bytes(disk, ss, &mut pri_sec)?;
-    read_bytes(disk, last_lba.saturating_mul(ss), &mut bak_sec)?;
-    let Some(pri_hdr) = parse_gpt_header(&pri_sec, 1, last_lba, sector_size, total_sectors) else {
+    let mut pri_sec_buf = [0u8; HEADER];
+    let mut bak_sec_buf = [0u8; HEADER];
+    let pri_sec = &mut pri_sec_buf[..sector_size];
+    let bak_sec = &mut bak_sec_buf[..sector_size];
+    read_bytes(disk, ss, pri_sec)?;
+    read_bytes(disk, last_lba.saturating_mul(ss), bak_sec)?;
+    let Some(pri_hdr) = parse_gpt_header(pri_sec, 1, last_lba, sector_size, total_sectors) else {
         return Ok(());
     };
-    let Some(bak_hdr) = parse_gpt_header(&bak_sec, last_lba, 1, sector_size, total_sectors) else {
+    let Some(bak_hdr) = parse_gpt_header(bak_sec, last_lba, 1, sector_size, total_sectors) else {
         return Ok(());
     };
     let table_bytes = pri_hdr.table_bytes();
     if bak_hdr.table_bytes() != table_bytes {
         return Ok(());
     }
-    let mut pri_entries = vec![0u8; table_bytes];
-    let mut bak_entries = vec![0u8; table_bytes];
-    read_bytes(disk, pri_hdr.entries_lba.saturating_mul(ss), &mut pri_entries)?;
-    read_bytes(disk, bak_hdr.entries_lba.saturating_mul(ss), &mut bak_entries)?;
-    let Some(parts) = verify_gpt_volume_partitions(
+    scratch.pri_entries.resize(table_bytes, 0);
+    scratch.bak_entries.resize(table_bytes, 0);
+    read_bytes(
+        disk,
+        pri_hdr.entries_lba.saturating_mul(ss),
+        &mut scratch.pri_entries[..table_bytes],
+    )?;
+    read_bytes(
+        disk,
+        bak_hdr.entries_lba.saturating_mul(ss),
+        &mut scratch.bak_entries[..table_bytes],
+    )?;
+    if verify_gpt_volume_partitions_core(
         &pri_hdr,
         &bak_hdr,
-        &pri_entries,
-        &bak_entries,
+        &scratch.pri_entries[..table_bytes],
+        &scratch.bak_entries[..table_bytes],
         sector_size,
         total_sectors,
-    ) else {
+        &mut scratch.ranges,
+        &mut scratch.parts,
+    )
+    .is_none()
+    {
         return Ok(());
-    };
-    for part in parts {
+    }
+    for part in &scratch.parts {
         let mut part_hdr = [0u8; HEADER];
         read_bytes(disk, part.byte_start, &mut part_hdr)?;
         let Some((id, len)) = parse_header(&part_hdr, part.byte_len) else {
             continue;
         };
-        let Some(range) =
-            VolumeRange::new(disk, part.byte_start, part.byte_len, len, sector_size)
+        let Some(range) = VolumeRange::new(disk, part.byte_start, part.byte_len, len, sector_size)
         else {
             continue;
         };
@@ -791,31 +945,89 @@ where
     Ok(())
 }
 
+/// Lists every verified raw or GPT `CRANVOL1` home volume across all readable disks into `out`,
+/// reusing `scratch` and `out` buffers with zero heap allocations in steady state.
+pub fn discover_all_volumes_into<F>(
+    disks: &[(usize, u64)],
+    mut read_bytes: F,
+    scratch: &mut BlockVolumeScanScratch,
+    out: &mut Vec<DiscoveredVolume>,
+) where
+    F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
+{
+    out.clear();
+    for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
+        let before = out.len();
+        if scan_disk_volumes(
+            disk,
+            sector_size,
+            total_sectors,
+            &mut read_bytes,
+            scratch,
+            out,
+        )
+        .is_err()
+        {
+            out.truncate(before);
+        }
+    }
+    for i in 0..out.len() {
+        for j in (i + 1)..out.len() {
+            if out[i].id == out[j].id {
+                out[i].duplicate = true;
+                out[j].duplicate = true;
+            }
+        }
+    }
+}
+
 /// Lists every verified raw or GPT `CRANVOL1` home volume across all readable disks.
 ///
 /// Unreadable disks are skipped for display purposes; duplicate IDs across disks/partitions
 /// are marked with `duplicate = true` so management UIs can flag conflicts.
-pub fn discover_all_volumes<F>(disks: &[(usize, u64)], mut read_bytes: F) -> Vec<DiscoveredVolume>
+pub fn discover_all_volumes<F>(disks: &[(usize, u64)], read_bytes: F) -> Vec<DiscoveredVolume>
 where
     F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
 {
     let mut found = Vec::new();
-    for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
-        let before = found.len();
-        if scan_disk_volumes(disk, sector_size, total_sectors, &mut read_bytes, &mut found).is_err()
-        {
-            found.truncate(before);
+    let mut scratch = BlockVolumeScanScratch::new();
+    discover_all_volumes_into(disks, read_bytes, &mut scratch, &mut found);
+    found
+}
+
+/// Zero-allocation steady-state variant of [`discover_unique_volume`] reusing `scratch`.
+pub fn discover_unique_volume_with_scratch<F>(
+    id: Id,
+    disks: &[(usize, u64)],
+    mut read_bytes: F,
+    scratch: &mut BlockVolumeScanScratch,
+) -> Result<VolumeRange, &'static str>
+where
+    F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
+{
+    let mut found = core::mem::take(&mut scratch.vols);
+    found.clear();
+    let res = (|| {
+        for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
+            scan_disk_volumes(
+                disk,
+                sector_size,
+                total_sectors,
+                &mut read_bytes,
+                scratch,
+                &mut found,
+            )?;
         }
-    }
-    for i in 0..found.len() {
-        for j in (i + 1)..found.len() {
-            if found[i].id == found[j].id {
-                found[i].duplicate = true;
-                found[j].duplicate = true;
+        let mut selected: Option<VolumeRange> = None;
+        for &vol in &found {
+            if vol.id == id && selected.replace(vol.range).is_some() {
+                return Err("duplicate Linux home volume");
             }
         }
-    }
-    found
+        selected.ok_or("Linux home volume unavailable")
+    })();
+    scratch.vols = found;
+    res
 }
 
 /// Scans all raw namespaces and verified primary+backup GPT `GPT_VOLUME_TYPE_GUID` partitions
@@ -824,22 +1036,13 @@ where
 pub fn discover_unique_volume<F>(
     id: Id,
     disks: &[(usize, u64)],
-    mut read_bytes: F,
+    read_bytes: F,
 ) -> Result<VolumeRange, &'static str>
 where
     F: FnMut(usize, u64, &mut [u8]) -> Result<(), &'static str>,
 {
-    let mut found = Vec::new();
-    for (disk, &(sector_size, total_sectors)) in disks.iter().enumerate() {
-        scan_disk_volumes(disk, sector_size, total_sectors, &mut read_bytes, &mut found)?;
-    }
-    let mut selected: Option<VolumeRange> = None;
-    for vol in found {
-        if vol.id == id && selected.replace(vol.range).is_some() {
-            return Err("duplicate Linux home volume");
-        }
-    }
-    selected.ok_or("Linux home volume unavailable")
+    let mut scratch = BlockVolumeScanScratch::new();
+    discover_unique_volume_with_scratch(id, disks, read_bytes, &mut scratch)
 }
 
 #[cfg(test)]

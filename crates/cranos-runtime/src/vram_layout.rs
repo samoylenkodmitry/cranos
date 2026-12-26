@@ -18,6 +18,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
@@ -252,10 +253,11 @@ impl UiVramBudget {
     /// separately).
     #[inline]
     pub const fn ui_pool_min_bytes(&self) -> u64 {
-        let one_frame = match TextureFootprint::compute(self.scanout_width, self.scanout_height, 4, false) {
-            Some(fp) => align_up_saturating(fp.pitch_size, VRAM_REGION_ALIGN),
-            None => VRAM_REGION_ALIGN,
-        };
+        let one_frame =
+            match TextureFootprint::compute(self.scanout_width, self.scanout_height, 4, false) {
+                Some(fp) => align_up_saturating(fp.pitch_size, VRAM_REGION_ALIGN),
+                None => VRAM_REGION_ALIGN,
+            };
         let rest = self
             .ui_reserve_bytes
             .saturating_sub(one_frame.saturating_add(self.scratch_bytes));
@@ -287,8 +289,16 @@ pub const fn responsive_ui_vram_budget(
     } else {
         total_vram_bytes
     };
-    let width = if scanout_width == 0 { 1920 } else { scanout_width };
-    let height = if scanout_height == 0 { 1080 } else { scanout_height };
+    let width = if scanout_width == 0 {
+        1920
+    } else {
+        scanout_width
+    };
+    let height = if scanout_height == 0 {
+        1080
+    } else {
+        scanout_height
+    };
     let displays = if display_count == 0 {
         1
     } else if display_count > MAX_UI_BUDGET_DISPLAYS {
@@ -325,19 +335,21 @@ pub const fn responsive_ui_vram_budget(
             vc_capped.saturating_mul(16 << 20),
         )
     } else if total >= (3u64 << 30) {
-        (max_u64(16 << 20, one_frame), vc_capped.saturating_mul(8 << 20))
+        (
+            max_u64(16 << 20, one_frame),
+            vc_capped.saturating_mul(8 << 20),
+        )
     } else {
         (16 << 20, vc_capped.saturating_mul(4 << 20))
     };
-    let raw_window_pool = align_up_saturating(base_win.saturating_add(venus_win), VRAM_REGION_ALIGN);
+    let raw_window_pool =
+        align_up_saturating(base_win.saturating_add(venus_win), VRAM_REGION_ALIGN);
 
     // Proportional UI cap (12.5% of total VRAM) protects model capacity on small 2-4 GiB GPUs
     // while never starving live per-display scanout.
     let prop_cap = align_down_pow2(total / 8, VRAM_REGION_ALIGN);
-    let one_frame_all_displays = align_up_saturating(
-        one_frame.saturating_mul(displays_u64),
-        VRAM_REGION_ALIGN,
-    );
+    let one_frame_all_displays =
+        align_up_saturating(one_frame.saturating_mul(displays_u64), VRAM_REGION_ALIGN);
     let half_total = align_down_pow2(total / 2, VRAM_REGION_ALIGN);
     let min_scanout = min_u64(one_frame_all_displays, half_total);
     let ui_cap = max_u64(prop_cap, min_scanout);
@@ -398,8 +410,10 @@ pub const fn responsive_ui_vram_budget(
     } else {
         384 << 20
     };
-    let runtime_overhead_bytes = min_u64(base_overhead.saturating_add(venus_overhead), rem_after_ui);
-    let model_budget_bytes = total.saturating_sub(ui_reserve_bytes.saturating_add(runtime_overhead_bytes));
+    let runtime_overhead_bytes =
+        min_u64(base_overhead.saturating_add(venus_overhead), rem_after_ui);
+    let model_budget_bytes =
+        total.saturating_sub(ui_reserve_bytes.saturating_add(runtime_overhead_bytes));
     let kv_aligned = align_down_pow2(model_budget_bytes / 4, VRAM_REGION_ALIGN);
     let kv_budget_bytes = if kv_aligned == 0 {
         model_budget_bytes / 4
@@ -645,7 +659,11 @@ impl ResumableBatchState {
                 self.last_layer_ns = if self.last_layer_ns == 0 {
                     per_layer
                 } else {
-                    (self.last_layer_ns.saturating_mul(3).saturating_add(per_layer)) / 4
+                    (self
+                        .last_layer_ns
+                        .saturating_mul(3)
+                        .saturating_add(per_layer))
+                        / 4
                 };
                 let next = next_layer + advanced;
                 self.phase = if next >= total_layers {
@@ -949,13 +967,36 @@ pub struct PartClass {
 /// Zero-allocation variant of [`divide_parts`] that writes per-class counts into `out`.
 pub fn divide_parts_into(budget: u64, classes: &[PartClass], out: &mut Vec<usize>) {
     out.clear();
-    out.reserve(classes.len());
-    let all = |class: &PartClass| class.parts as u128 * class.part_bytes as u128;
-    let total = classes.iter().map(all).sum::<u128>().max(1);
+    if out.capacity() < classes.len() {
+        out.reserve(classes.len() - out.capacity());
+    }
+    const INLINE_CLASSES: usize = 16;
+    let mut inline_weights = [0u128; INLINE_CLASSES];
+    let total = if classes.len() <= INLINE_CLASSES {
+        let mut sum = 0u128;
+        for (slot, class) in inline_weights.iter_mut().zip(classes) {
+            let w = class.parts as u128 * class.part_bytes as u128;
+            *slot = w;
+            sum += w;
+        }
+        sum.max(1)
+    } else {
+        classes
+            .iter()
+            .map(|c| c.parts as u128 * c.part_bytes as u128)
+            .sum::<u128>()
+            .max(1)
+    };
     let mut rest = budget;
-    for class in classes {
-        let share = u128::from(budget) * all(class) / total;
-        let count = (share / class.part_bytes.max(1) as u128).min(class.parts as u128) as usize;
+    for (idx, class) in classes.iter().enumerate() {
+        let w = if classes.len() <= INLINE_CLASSES {
+            inline_weights[idx]
+        } else {
+            class.parts as u128 * class.part_bytes as u128
+        };
+        let share = u128::from(budget) * w / total;
+        let pb = class.part_bytes.max(1);
+        let count = (share / pb as u128).min(class.parts as u128) as usize;
         rest -= count as u64 * class.part_bytes as u64;
         out.push(count);
     }
@@ -1141,6 +1182,26 @@ impl VramLayout {
     pub const fn arena_bytes(&self) -> u64 {
         self.vram_alloc_limit - self.vram_alloc_base
     }
+
+    /// Streams a compact JSON summary of this layout directly into `out` with zero temporary strings.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            r#"{{"fb_off":{},"fb_bytes":{},"gop_end":{},"gop_scratch_base":{},"gop_scratch_end":{},"ui_pool_base":{},"ui_pool_end":{},"pt_vram_base":{},"pt_vram_limit":{},"vram_alloc_base":{},"vram_alloc_limit":{}}}"#,
+            self.fb_off,
+            self.fb_bytes,
+            self.gop_end,
+            self.gop_scratch_base,
+            self.gop_scratch_end,
+            self.ui_pool_base,
+            self.ui_pool_end,
+            self.pt_vram_base,
+            self.pt_vram_limit,
+            self.vram_alloc_base,
+            self.vram_alloc_limit,
+        );
+    }
 }
 
 /// Generation-tagged handle uniquely identifying one [`UiVramPool`] allocation across GPU
@@ -1197,6 +1258,40 @@ fn live_hash_slot(id: u64, mask: usize) -> usize {
     ((id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 32) as usize & mask
 }
 
+/// Snapshot of [`UiVramPool`] accounting metrics for telemetry and status JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiVramPoolStats {
+    pub generation: u64,
+    pub base: u64,
+    pub capacity: u64,
+    pub free_bytes: u64,
+    pub live_bytes: u64,
+    pub pending_retire_bytes: u64,
+    pub live_count: usize,
+    pub pending_retire_count: usize,
+    pub free_fragment_count: usize,
+}
+
+impl UiVramPoolStats {
+    /// Streams this pool stats snapshot as JSON into `out` with zero intermediate allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            r#"{{"generation":{},"base":{},"capacity":{},"free_bytes":{},"live_bytes":{},"pending_retire_bytes":{},"live_count":{},"pending_retire_count":{},"free_fragment_count":{}}}"#,
+            self.generation,
+            self.base,
+            self.capacity,
+            self.free_bytes,
+            self.live_bytes,
+            self.pending_retire_bytes,
+            self.live_count,
+            self.pending_retire_count,
+            self.free_fragment_count,
+        );
+    }
+}
+
 /// Coalescing free-list VRAM allocator for persistent UI swapchain targets and window textures.
 ///
 /// Guarantees:
@@ -1244,6 +1339,20 @@ impl UiVramPool {
             live_hash: Vec::new(),
             retired: Vec::new(),
         }
+    }
+
+    /// Creates a [`UiVramPool`] with pre-reserved tracking tables so steady-state alloc/retire/reclaim
+    /// cycles perform zero heap allocations from creation onward.
+    pub fn new_with_capacity(
+        base: u64,
+        capacity: u64,
+        max_live: usize,
+        max_retired: usize,
+        max_free_spans: usize,
+    ) -> Self {
+        let mut pool = Self::new(base, capacity);
+        pool.reserve_capacity(max_live, max_retired, max_free_spans);
+        pool
     }
 
     /// Pre-allocates internal tracking vectors so steady-state alloc/retire/reclaim traffic
@@ -1449,7 +1558,9 @@ impl UiVramPool {
         out: &mut Vec<VramAllocation>,
     ) -> Result<(), VramAllocError> {
         out.clear();
-        out.reserve(requests.len());
+        if out.capacity() < requests.len() {
+            out.reserve(requests.len() - out.capacity());
+        }
         for &(size, align) in requests {
             match self.alloc(size, align, backing_gen) {
                 Ok(a) => out.push(a),
@@ -1650,6 +1761,45 @@ impl UiVramPool {
     #[inline]
     pub fn free_fragment_count(&self) -> usize {
         self.free.len()
+    }
+
+    /// Resolves `(phys_offset, size)` for a live generation-checked handle in O(1) time without
+    /// modifying pool state or allocating.
+    #[inline]
+    pub fn query_live_span(&self, handle: VramAllocHandle) -> Option<(u64, u64)> {
+        if handle.pool_gen != self.generation || handle.id == 0 || self.live_hash.is_empty() {
+            return None;
+        }
+        let mask = self.live_hash.len() - 1;
+        let mut slot = live_hash_slot(handle.id, mask);
+        loop {
+            let entry = self.live_hash[slot];
+            if entry == 0 {
+                return None;
+            }
+            let idx = (entry - 1) as usize;
+            if self.live_ids[idx] == handle.id {
+                let s = self.live_spans[idx];
+                return Some((s.start, s.size));
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Returns a compact accounting snapshot of this pool.
+    #[inline]
+    pub fn stats(&self) -> UiVramPoolStats {
+        UiVramPoolStats {
+            generation: self.generation,
+            base: self.base,
+            capacity: self.capacity,
+            free_bytes: self.free_bytes,
+            live_bytes: self.live_bytes,
+            pending_retire_bytes: self.pending_retire_bytes,
+            live_count: self.live_ids.len(),
+            pending_retire_count: self.retired.len(),
+            free_fragment_count: self.free.len(),
+        }
     }
 }
 
@@ -2161,30 +2311,5 @@ pub fn discard_utf8_stream(pending: &mut Vec<u8>, bytes: &[u8]) {
 /// Appends `s` with JSON string escaping directly into `out` in contiguous safe-span chunks
 /// (zero temporary `String` allocations; matches CranOS tool JSON escaping byte-for-byte).
 pub fn push_json_escaped(out: &mut String, s: &str) {
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        let esc = match b {
-            b'"' => Some("\\\""),
-            b'\\' => Some("\\\\"),
-            b'\n' => Some("\\n"),
-            b'\r' => Some("\\r"),
-            b'\t' => Some("\\t"),
-            0..=0x1F => Some(" "),
-            _ => None,
-        };
-        if let Some(rep) = esc {
-            if start < i {
-                out.push_str(&s[start..i]);
-            }
-            out.push_str(rep);
-            start = i + 1;
-        }
-        i += 1;
-    }
-    if start < bytes.len() {
-        out.push_str(&s[start..]);
-    }
+    crate::live_surface_batch::write_json_escaped_printable(out, s);
 }

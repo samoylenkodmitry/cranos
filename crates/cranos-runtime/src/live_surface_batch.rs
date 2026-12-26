@@ -557,14 +557,19 @@ pub fn write_live_timing_json(out: &mut String, timing: Option<LiveTimingJson<'_
         Some(t) => {
             let _ = write!(
                 out,
-                r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":{:?},"marked_us":{},"published_us":{},"presented_us":{}}}"#,
-                t.event,
-                t.frame,
-                t.delivered_us,
-                t.guest_us,
-                t.marked_us,
-                t.published_us,
-                t.presented_us,
+                r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":["#,
+                t.event, t.frame, t.delivered_us,
+            );
+            for (i, &us) in t.guest_us.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{us}");
+            }
+            let _ = write!(
+                out,
+                r#"],"marked_us":{},"published_us":{},"presented_us":{}}}"#,
+                t.marked_us, t.published_us, t.presented_us,
             );
         }
     }
@@ -744,7 +749,7 @@ pub fn decode_hex_into(
     out.clear();
     let byte_len = trimmed.len() / 2;
     if out.capacity() < byte_len {
-        out.reserve(byte_len);
+        out.reserve(byte_len - out.capacity());
     }
     let nibble = |c: u8| -> Option<u8> {
         match c {
@@ -765,9 +770,20 @@ pub fn decode_hex_into(
 /// Encodes `bytes` as lowercase ASCII hex directly into `out` via a 16-byte lookup table.
 pub fn write_hex_lower(out: &mut String, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    let need = bytes.len().saturating_mul(2);
+    if out.capacity().saturating_sub(out.len()) < need {
+        out.reserve(need);
+    }
+    let mut chunk_buf = [0u8; 64];
+    for group in bytes.chunks(32) {
+        let mut pos = 0usize;
+        for &b in group {
+            chunk_buf[pos] = HEX[(b >> 4) as usize];
+            chunk_buf[pos + 1] = HEX[(b & 0x0f) as usize];
+            pos += 2;
+        }
+        if let Ok(s) = core::str::from_utf8(&chunk_buf[..pos]) {
+            out.push_str(s);
+        }
     }
 }

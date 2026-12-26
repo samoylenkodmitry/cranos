@@ -26,9 +26,9 @@ use alloc::vec::Vec;
 
 use crate::gpu_protocol::{
     BitstreamPool, ByteStream, Frame, FrameRef, InlineWireFrame, MAX_NVENC_SLOTS, MAX_PAYLOAD,
-    NvencBindReq, NvencEncodeRespRef, NvencInitReq, Opcode, WireStatus,
-    drain_inline_frames_into, pack_nvenc_bind_resource, pack_nvenc_encode_slot, pack_nvenc_init,
-    pack_nvenc_read_chunk, pack_nvenc_shutdown, pack_nvenc_unbind_slot,
+    NvencBindReq, NvencEncodeRespRef, NvencInitReq, Opcode, WireStatus, drain_inline_frames_into,
+    pack_nvenc_bind_resource, pack_nvenc_encode_slot, pack_nvenc_init, pack_nvenc_read_chunk,
+    pack_nvenc_shutdown, pack_nvenc_unbind_slot,
 };
 use crate::gpu_service::{ClientGrant, HOST_CARD_GEN, is_host_nvenc_generation};
 
@@ -77,12 +77,12 @@ const MAX_VR_FRAMES: usize = 2;
 /// The only flag forwarded to the GPU worker.
 pub const NVENC_FLAG_FORCE_IDR: u32 = 1 << 0;
 
-/// Maximum NVENC dimensions accepted from an untrusted guest (8K stereo cap).
+// Maximum NVENC dimensions accepted from an untrusted guest (8K stereo cap).
 const MAX_NVENC_WIDTH: u32 = 8192;
 const MAX_NVENC_HEIGHT: u32 = 8192;
-/// Allowed codec values (`0 = HEVC`, `1 = H264`).
+// Allowed codec values (`0 = HEVC`, `1 = H264`).
 const MAX_NVENC_CODEC: u32 = 1;
-/// Allowed pixel format values (`0 = BGRA8`, `1 = RGBA8`).
+// Allowed pixel format values (`0 = BGRA8`, `1 = RGBA8`).
 const MAX_NVENC_FORMAT: u32 = 1;
 
 /// Authoritative live Venus resource metadata supplied by the hypervisor's resource table.
@@ -190,12 +190,12 @@ impl EncodeTarget {
 
 #[derive(Clone, Debug)]
 enum PendingServiceOp {
-    /// Teardown of a stale prior session triggered by `OP_HELLO` before replying.
+    // Teardown of a stale prior session triggered by `OP_HELLO` before replying.
     HelloReset {
         guest_seq: u64,
         service_seq: u64,
     },
-    /// Teardown of a prior session triggered by `OP_INIT`, chained into `OP_NVENC_INIT`.
+    // Teardown of a prior session triggered by `OP_INIT`, chained into `OP_NVENC_INIT`.
     InitReset {
         guest_seq: u64,
         service_seq: u64,
@@ -247,11 +247,11 @@ enum PendingServiceOp {
         guest_seq: u64,
         service_seq: u64,
     },
-    /// Host-initiated background unbind (e.g. after `UNREF_RESOURCE` or race during bind).
+    // Host-initiated background unbind (e.g. after `UNREF_RESOURCE` or race during bind).
     InternalUnbind {
         service_seq: u64,
     },
-    /// Host-initiated background shutdown (e.g. client closed while owning NVENC).
+    // Host-initiated background shutdown (e.g. client closed while owning NVENC).
     InternalShutdown {
         service_seq: u64,
     },
@@ -350,7 +350,12 @@ impl GuestNvencClient {
         self.unconfirmed_teardown = true;
     }
 
-    fn guest_reply_hdr(opcode: u16, status: u32, payload_len: usize, seq: u64) -> [u8; GUEST_NVENC_HDR_BYTES] {
+    fn guest_reply_hdr(
+        opcode: u16,
+        status: u32,
+        payload_len: usize,
+        seq: u64,
+    ) -> [u8; GUEST_NVENC_HDR_BYTES] {
         let mut hdr = [0u8; GUEST_NVENC_HDR_BYTES];
         hdr[0..4].copy_from_slice(&GUEST_NVENC_MAGIC.to_le_bytes());
         hdr[4..6].copy_from_slice(&GUEST_NVENC_VERSION.to_le_bytes());
@@ -415,6 +420,11 @@ impl NvencBridge {
     /// Returns `true` when the GPU-service micro-VM advertised working NVENC and is alive.
     pub const fn is_nvenc_available(&self) -> bool {
         self.nvenc_available && !self.service_dead
+    }
+
+    /// Pre-allocates client registration capacity so steady-state client setup avoids reallocs.
+    pub fn reserve_clients(&mut self, cap: usize) {
+        self.clients.reserve(cap.saturating_sub(self.clients.len()));
     }
 
     /// Registers an opt-in VR app guest for the `0xD000_5000` NVENC side channel.
@@ -482,8 +492,9 @@ impl NvencBridge {
             .pop_front()
     }
 
-    /// Pops the next completed VR eye frame into caller-owned `bitstream_dst` and returns the
-    /// internal buffer to `grant`'s pool for zero steady-state heap allocations.
+    /// Pops the next completed VR eye frame into caller-owned `bitstream_dst` by swapping
+    /// `Vec` buffers in O(1) (zero memcpy of multi-megabyte bitstreams) and returns the old
+    /// buffer to `grant`'s pool for zero steady-state heap allocations.
     pub fn pop_vr_eye_frame_into(
         &mut self,
         grant: ClientGrant,
@@ -493,9 +504,8 @@ impl NvencBridge {
             .clients
             .iter_mut()
             .find(|c| c.grant == grant && c.vr_enabled && !c.tainted)?;
-        let frame = client.vr_frames.pop_front()?;
-        bitstream_dst.clear();
-        bitstream_dst.extend_from_slice(&frame.bitstream);
+        let mut frame = client.vr_frames.pop_front()?;
+        core::mem::swap(&mut frame.bitstream, bitstream_dst);
         client.bitstream_pool.put(frame.bitstream);
         Some(CompletedVrEyeFrameMeta {
             frame_index: frame.frame_index,
@@ -742,17 +752,76 @@ impl NvencBridge {
         if self.clients[idx].tainted {
             return Err(String::from("NVENC guest channel tainted"));
         }
-        if self.clients[idx]
-            .rx_buf
-            .len()
-            .saturating_add(bytes.len())
-            > MAX_GUEST_RX_BUFFER
-        {
+        if self.clients[idx].rx_buf.len().saturating_add(bytes.len()) > MAX_GUEST_RX_BUFFER {
             self.taint_client(idx);
             return Err(String::from("NVENC guest request buffer overflow"));
         }
+        if self.clients[idx].rx_buf.is_empty() {
+            let mut pos = 0usize;
+            while !self.clients[idx].tainted {
+                if let Some(op) = self.clients[idx].pending.as_ref()
+                    && op.guest_pending().is_none()
+                {
+                    break;
+                }
+                let rem = &bytes[pos..];
+                if rem.len() < GUEST_NVENC_HDR_BYTES {
+                    break;
+                }
+                let (opcode, payload_len, seq) = match Self::parse_guest_header_at(rem) {
+                    Ok(hdr) => hdr,
+                    Err(msg) => {
+                        self.taint_client(idx);
+                        return Err(msg);
+                    }
+                };
+                let total = GUEST_NVENC_HDR_BYTES + payload_len;
+                if rem.len() < total {
+                    break;
+                }
+                self.handle_guest_request(
+                    idx,
+                    opcode,
+                    seq,
+                    &rem[GUEST_NVENC_HDR_BYTES..total],
+                    &lookup_resource,
+                );
+                if self.clients[idx].tainted {
+                    self.taint_client(idx);
+                    return Err(String::from("NVENC guest channel tainted"));
+                }
+                pos += total;
+            }
+            if pos < bytes.len() {
+                self.clients[idx]
+                    .rx_buf
+                    .append(&bytes[pos..], MAX_GUEST_RX_BUFFER);
+                return self.process_guest_rx(idx, &lookup_resource);
+            }
+            return Ok(());
+        }
         self.clients[idx].rx_buf.append(bytes, MAX_GUEST_RX_BUFFER);
         self.process_guest_rx(idx, &lookup_resource)
+    }
+
+    fn parse_guest_header_at(buf: &[u8]) -> Result<(u16, usize, u64), String> {
+        let magic = read_u32(buf, 0);
+        let version = read_u16(buf, 4);
+        let opcode = read_u16(buf, 6);
+        let flags = read_u32(buf, 8);
+        let payload_len = read_u32(buf, 12) as usize;
+        let seq = read_u64(buf, 16);
+        if magic != GUEST_NVENC_MAGIC || version != GUEST_NVENC_VERSION {
+            return Err(format!(
+                "invalid guest NVENC header magic={magic:#x} ver={version}"
+            ));
+        }
+        if flags != 0 || payload_len > MAX_GUEST_REQ_PAYLOAD {
+            return Err(format!(
+                "invalid guest NVENC flags={flags:#x} payload_len={payload_len}"
+            ));
+        }
+        Ok((opcode, payload_len, seq))
     }
 
     fn process_guest_rx(
@@ -771,39 +840,27 @@ impl NvencBridge {
             {
                 break;
             }
-            let (opcode, _flags, payload_len, seq) = {
+            let (opcode, payload_len, seq) = {
                 let buf = self.clients[idx].rx_buf.unread();
                 if buf.len() < GUEST_NVENC_HDR_BYTES {
                     break;
                 }
-                let magic = read_u32(buf, 0);
-                let version = read_u16(buf, 4);
-                let opcode = read_u16(buf, 6);
-                let flags = read_u32(buf, 8);
-                let payload_len = read_u32(buf, 12) as usize;
-                let seq = read_u64(buf, 16);
-                if magic != GUEST_NVENC_MAGIC || version != GUEST_NVENC_VERSION {
-                    self.taint_client(idx);
-                    return Err(format!(
-                        "invalid guest NVENC header magic={magic:#x} ver={version}"
-                    ));
-                }
-                if flags != 0 || payload_len > MAX_GUEST_REQ_PAYLOAD {
-                    self.taint_client(idx);
-                    return Err(format!(
-                        "invalid guest NVENC flags={flags:#x} payload_len={payload_len}"
-                    ));
-                }
-                if buf.len() < GUEST_NVENC_HDR_BYTES + payload_len {
+                let parsed = match Self::parse_guest_header_at(buf) {
+                    Ok(hdr) => hdr,
+                    Err(msg) => {
+                        self.taint_client(idx);
+                        return Err(msg);
+                    }
+                };
+                if buf.len() < GUEST_NVENC_HDR_BYTES + parsed.1 {
                     break;
                 }
-                (opcode, flags, payload_len, seq)
+                parsed
             };
             let total = GUEST_NVENC_HDR_BYTES + payload_len;
             let mut payload = [0u8; MAX_GUEST_REQ_PAYLOAD];
-            payload[..payload_len].copy_from_slice(
-                &self.clients[idx].rx_buf.unread()[GUEST_NVENC_HDR_BYTES..total],
-            );
+            payload[..payload_len]
+                .copy_from_slice(&self.clients[idx].rx_buf.unread()[GUEST_NVENC_HDR_BYTES..total]);
             self.clients[idx].rx_buf.consume(total);
 
             self.handle_guest_request(idx, opcode, seq, &payload[..payload_len], lookup_resource);
@@ -853,7 +910,9 @@ impl NvencBridge {
         let Some(op) = self.clients[idx].pending.take() else {
             // Unexpected unsolicited reply from untrusted service: drop session fail-closed.
             self.clients[idx].drop_session_unconfirmed();
-            return Err(String::from("unexpected NVENC reply with no in-flight request"));
+            return Err(String::from(
+                "unexpected NVENC reply with no in-flight request",
+            ));
         };
         let (expected_op, expected_seq) = op.expected_match();
         if frame.header.opcode != expected_op || frame.header.seq != expected_seq {
@@ -1541,8 +1600,7 @@ impl NvencBridge {
                     );
                     return;
                 };
-                if bound.slot_generation != slot_generation
-                    || bound.session_epoch != session.epoch
+                if bound.slot_generation != slot_generation || bound.session_epoch != session.epoch
                 {
                     self.clients[idx].enqueue_guest_reply(
                         opcode,
@@ -1631,12 +1689,7 @@ impl NvencBridge {
                     || self.clients[idx].slots[slot_id as usize].is_none()
                 {
                     // Unbinding an already-unbound or invalidated slot is idempotent.
-                    self.clients[idx].enqueue_guest_reply(
-                        opcode,
-                        GUEST_STATUS_OK,
-                        guest_seq,
-                        &[],
-                    );
+                    self.clients[idx].enqueue_guest_reply(opcode, GUEST_STATUS_OK, guest_seq, &[]);
                     return;
                 }
                 self.clients[idx].slots[slot_id as usize] = None;
@@ -1961,9 +2014,8 @@ impl NvencBridge {
         };
         let sseq = self.alloc_service_seq();
         if let Ok(frame) = pack_nvenc_unbind_slot(cgen, sseq, slot_id) {
-            self.clients[idx].pending = Some(PendingServiceOp::InternalUnbind {
-                service_seq: sseq,
-            });
+            self.clients[idx].pending =
+                Some(PendingServiceOp::InternalUnbind { service_seq: sseq });
             self.service_tx_frames.push_back(frame);
         }
     }
@@ -1977,9 +2029,8 @@ impl NvencBridge {
         };
         let sseq = self.alloc_service_seq();
         if let Ok(frame) = pack_nvenc_shutdown(cgen, sseq) {
-            self.clients[idx].pending = Some(PendingServiceOp::InternalShutdown {
-                service_seq: sseq,
-            });
+            self.clients[idx].pending =
+                Some(PendingServiceOp::InternalShutdown { service_seq: sseq });
             self.service_tx_frames.push_back(frame);
         }
     }

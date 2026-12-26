@@ -64,8 +64,9 @@ pub fn boot_device(bs: &BootServices, image: Handle) -> Option<Handle> {
     (!device.is_null()).then_some(device)
 }
 
-/// EFI_PARTITION_INFO_PROTOCOL, GPT entry through UniquePartitionGUID.
-/// A zero GUID disables update writes, including on non-GPT boot media.
+/// Queries `EFI_PARTITION_INFO_PROTOCOL` for GPT `UniquePartitionGUID`, falling back to
+/// `EFI_DEVICE_PATH_PROTOCOL` Hard Drive Media Device Path on UEFI 2.0-2.6 firmware that omits
+/// `EFI_PARTITION_INFO_PROTOCOL`. A zero or unavailable GUID disables update writes.
 pub fn esp_guid(bs: &BootServices, device: Handle) -> Option<[u8; 16]> {
     const PARTITION_INFO: Guid = Guid {
         data1: 0x8cf2f62c,
@@ -74,12 +75,41 @@ pub fn esp_guid(bs: &BootServices, device: Handle) -> Option<[u8; 16]> {
         data4: [0x80, 0x8d, 0xec, 0x9e, 0xc4, 0x21, 0xa1, 0xa0],
     };
     let mut info = core::ptr::null_mut();
-    if (bs.handle_protocol)(device, &PARTITION_INFO, &mut info) != EFI_SUCCESS || info.is_null() {
+    if (bs.handle_protocol)(device, &PARTITION_INFO, &mut info) == EFI_SUCCESS && !info.is_null() {
+        let prefix = unsafe { &*info.cast::<[u8; 48]>() };
+        return (prefix[4..8] == 2u32.to_le_bytes() && prefix[8] == 1)
+            .then(|| prefix[32..48].try_into().unwrap());
+    }
+
+    let mut dp = core::ptr::null_mut();
+    if (bs.handle_protocol)(device, &DEVICE_PATH_PROTOCOL_GUID, &mut dp) != EFI_SUCCESS
+        || dp.is_null()
+    {
         return None;
     }
-    let prefix = unsafe { &*info.cast::<[u8; 48]>() };
-    (prefix[4..8] == 2u32.to_le_bytes() && prefix[8] == 1)
-        .then(|| prefix[32..48].try_into().unwrap())
+
+    // Walk node-by-node so we never read past the End-of-Hardware-Device-Path terminator.
+    const MAX_DEVICE_PATH_BYTES: usize = 4096;
+    let base = dp.cast::<u8>();
+    let mut offset = 0usize;
+    while offset + 4 <= MAX_DEVICE_PATH_BYTES {
+        let hdr = unsafe { core::slice::from_raw_parts(base.add(offset), 4) };
+        let len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+        if len < 4 || len > MAX_DEVICE_PATH_BYTES - offset {
+            return None;
+        }
+        if hdr[0] == 0x7f && hdr[1] == 0xff {
+            return None;
+        }
+        if hdr[0] == 0x04 && hdr[1] == 0x01 && len >= 42 {
+            let node = unsafe { core::slice::from_raw_parts(base.add(offset), len) };
+            if let Some(guid) = parse_hard_drive_gpt_guid(node) {
+                return Some(guid);
+            }
+        }
+        offset += len;
+    }
+    None
 }
 
 impl File {
@@ -242,9 +272,8 @@ pub fn select(
         ))
     });
     let current_verified = fallback.as_ref().is_some_and(|(_, _, u)| {
-        current.is_some_and(|s| {
-            u.generation == s.generation && u.active_kernel_sha256 == s.image.hash
-        })
+        current
+            .is_some_and(|s| u.generation == s.generation && u.active_kernel_sha256 == s.image.hash)
     });
     // The commit record supersedes any leftover tries for that same image once
     // that committed bank itself verified and loaded cleanly.

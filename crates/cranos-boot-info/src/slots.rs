@@ -80,8 +80,12 @@ impl LoaderTiming {
 }
 
 /// The kinds of controllers whose firmware drivers the test of the power-on stops: name, PCI class and subclass.
-pub const DRIVER_CLASSES: [(&str, u8, u8); 4] =
-    [("USB", 0x0C, 0x03), ("NVMe", 0x01, 0x08), ("SATA", 0x01, 0x06), ("network", 0x02, 0x00)];
+pub const DRIVER_CLASSES: [(&str, u8, u8); 4] = [
+    ("USB", 0x0C, 0x03),
+    ("NVMe", 0x01, 0x08),
+    ("SATA", 0x01, 0x06),
+    ("network", 0x02, 0x00),
+];
 
 /// How the firmware used its time at its end. All times are ticks of the TSC.
 #[repr(C)]
@@ -98,10 +102,18 @@ pub struct FirmwareExit {
 
 impl FirmwareExit {
     const MARK: u64 = u64::from_le_bytes(*b"CRANEXI1");
-    pub const NONE: Self = Self { mark: 0, calls: 0, ticks: [0; 4], stopped: [[0; 2]; DRIVER_CLASSES.len()] };
+    pub const NONE: Self = Self {
+        mark: 0,
+        calls: 0,
+        ticks: [0; 4],
+        stopped: [[0; 2]; DRIVER_CLASSES.len()],
+    };
 
     pub const fn begin() -> Self {
-        Self { mark: Self::MARK, ..Self::NONE }
+        Self {
+            mark: Self::MARK,
+            ..Self::NONE
+        }
     }
 
     pub fn call(&mut self, ticks: u64) {
@@ -147,10 +159,16 @@ pub struct FirmwareRandom {
 
 impl FirmwareRandom {
     const MARK: u64 = u64::from_le_bytes(*b"CRANRND1");
-    pub const NONE: Self = Self { mark: 0, bytes: [0; 64] };
+    pub const NONE: Self = Self {
+        mark: 0,
+        bytes: [0; 64],
+    };
 
     pub const fn new(bytes: [u8; 64]) -> Self {
-        Self { mark: Self::MARK, bytes }
+        Self {
+            mark: Self::MARK,
+            bytes,
+        }
     }
 
     pub fn bytes(&self) -> Option<&[u8; 64]> {
@@ -171,11 +189,19 @@ pub struct HibernateLocation {
 
 impl HibernateLocation {
     const MARK: u64 = u64::from_le_bytes(*b"CRANHIB1");
-    pub const NONE: Self = Self { mark: Self::MARK, exists: 0, len: 0, text: [0; 512] };
+    pub const NONE: Self = Self {
+        mark: Self::MARK,
+        exists: 0,
+        len: 0,
+        text: [0; 512],
+    };
 
     /// Takes the UTF-16 bytes of the variable. The start of a longer text has the important values.
     pub fn new(utf16: &[u8]) -> Self {
-        let mut location = Self { exists: 1, ..Self::NONE };
+        let mut location = Self {
+            exists: 1,
+            ..Self::NONE
+        };
         for (byte, unit) in location.text.iter_mut().zip(utf16.chunks_exact(2)) {
             match u16::from_le_bytes([unit[0], unit[1]]) {
                 0 => break,
@@ -191,7 +217,12 @@ impl HibernateLocation {
         if self.mark != Self::MARK || self.exists == 0 {
             return None;
         }
-        Some(self.text.get(..self.len as usize).and_then(|text| str::from_utf8(text).ok()).unwrap_or(""))
+        Some(
+            self.text
+                .get(..self.len as usize)
+                .and_then(|text| str::from_utf8(text).ok())
+                .unwrap_or(""),
+        )
     }
 }
 
@@ -404,6 +435,48 @@ pub fn newest_first(banks: &[Option<Stable>; 2]) -> [usize; 2] {
     } else {
         [0, 1]
     }
+}
+
+/// Extracts the 16-byte raw GPT `UniquePartitionGUID` from a single UEFI Hard Drive Media Device
+/// Path node (`Type = 0x04`, `SubType = 0x01`, `PartitionFormat = 0x02`, `SignatureType = 0x02`),
+/// rejecting non-GPT, non-GUID, malformed, truncated, and all-zero nodes.
+pub fn parse_hard_drive_gpt_guid(node: &[u8]) -> Option<[u8; 16]> {
+    if node.len() < 42 || node[0] != 0x04 || node[1] != 0x01 {
+        return None;
+    }
+    let declared_len = usize::from(u16::from_le_bytes([node[2], node[3]]));
+    if declared_len < 42 || declared_len > node.len() {
+        return None;
+    }
+    if node[40] != 0x02 || node[41] != 0x02 {
+        return None;
+    }
+    let guid: [u8; 16] = node[24..40].try_into().ok()?;
+    (guid != [0u8; 16]).then_some(guid)
+}
+
+/// Walks a UEFI device path byte buffer one node at a time and returns the first non-zero GPT
+/// `UniquePartitionGUID` found in a Hard Drive Media Device Path node. Stops at End Entire Device
+/// Path (`0x7f, 0xff`), continues across End Instance (`0x7f, 0x01`), and fails closed on
+/// malformed node lengths (`< 4` or exceeding the slice).
+pub fn parse_device_path_gpt_guid(bytes: &[u8]) -> Option<[u8; 16]> {
+    let mut offset = 0usize;
+    while offset + 4 <= bytes.len() {
+        let ty = bytes[offset];
+        let sub = bytes[offset + 1];
+        let len = usize::from(u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]));
+        if len < 4 || len > bytes.len() - offset {
+            return None;
+        }
+        if ty == 0x7f && sub == 0xff {
+            return None;
+        }
+        if let Some(guid) = parse_hard_drive_gpt_guid(&bytes[offset..offset + len]) {
+            return Some(guid);
+        }
+        offset += len;
+    }
+    None
 }
 
 #[cfg(test)]

@@ -141,13 +141,11 @@ pub const ATTR_FMT_R32_G32: u32 = 0x04;
 pub const ATTR_NUM_FLOAT: u32 = 0x07;
 const INV_SHADER_ALL: u32 = (1 << 0) | (1 << 4) | (1 << 12);
 
-#[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
-pub use cranos_runtime::shader_handles::{
-    CrnpStageKey, CrnvBlob, crnp_header, encode_crnp_v2_pack, fnv1a64, is_supported_sm,
-    lookup_crnp_key, parse_crnv,
-};
+pub use cranos_runtime::shader_handles::{CrnpStageKey, fnv1a64, lookup_crnp_key, parse_crnv};
 #[cfg(feature = "wgpu-custom")]
-pub use cranos_runtime::shader_handles::encode_crnv_words;
+pub use cranos_runtime::shader_handles::{
+    CrnvBlob, crnp_header, encode_crnp_v2_pack, encode_crnv_words, is_supported_sm,
+};
 
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub const ZT_FORMAT_ZF32: u32 = 0x0A;

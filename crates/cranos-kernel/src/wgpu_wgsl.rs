@@ -6,8 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::wgsl_pipeline::{
-    ShaderCompilePolicy, ShaderStage, SpirvModuleInfo, WgslPipelineError,
-    validate_entry_identifier, validate_spirv_binary, validate_wgsl_source,
+    ShaderCompilePolicy, ShaderStage, WgslPipelineError, validate_entry_identifier,
+    validate_spirv_binary, validate_wgsl_source,
 };
 use naga::back::spv;
 use naga::valid::{Capabilities, ShaderStages, SubgroupOperationSet, ValidationFlags, Validator};
@@ -21,7 +21,6 @@ use naga::{
 pub(super) struct SpirvLowering {
     pub spirv: Vec<u8>,
     pub naga_hash: u64,
-    pub info: SpirvModuleInfo,
 }
 
 const fn to_naga_stage(stage: ShaderStage) -> NagaStage {
@@ -287,10 +286,6 @@ pub(super) fn compile_wgsl_to_spirv(
         spirv.extend_from_slice(&w.to_le_bytes());
     }
 
-    let spv_info = validate_spirv_binary(&spirv, Some(stage), Some(entry), policy)?;
-    Ok(SpirvLowering {
-        spirv,
-        naga_hash,
-        info: spv_info,
-    })
+    let _ = validate_spirv_binary(&spirv, Some(stage), Some(entry), policy)?;
+    Ok(SpirvLowering { spirv, naga_hash })
 }

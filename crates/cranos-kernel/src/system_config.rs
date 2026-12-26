@@ -139,10 +139,7 @@ pub enum ConfigChange {
     SetHotkey(HotkeyBinding),
     RemoveHotkey(String),
     ResetHotkeys,
-    UpsertProfile(ContainerProfile),
-    RemoveProfile(String),
     UpsertApp(AppRecord),
-    RemoveApp(String),
     SetLook(DesktopLook),
     KeepInDock {
         app: BootApp,
@@ -254,10 +251,6 @@ pub fn profiles() -> Vec<ContainerProfile> {
     CONFIG.lock().profiles.clone()
 }
 
-pub fn apps() -> Vec<AppRecord> {
-    CONFIG.lock().apps.clone()
-}
-
 pub fn apply_vr_floor(raw_y: f32) -> f32 {
     CONFIG.lock().vr.apply_floor_offset(raw_y)
 }
@@ -319,17 +312,8 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
             ConfigChange::ResetHotkeys => {
                 cfg.reset_hotkeys();
             }
-            ConfigChange::UpsertProfile(profile) => {
-                cfg.upsert_profile(profile)?;
-            }
-            ConfigChange::RemoveProfile(id) => {
-                cfg.remove_profile(&id);
-            }
             ConfigChange::UpsertApp(app) => {
                 cfg.upsert_app(app)?;
-            }
-            ConfigChange::RemoveApp(id) => {
-                cfg.remove_app(&id);
             }
             ConfigChange::SetLook(look) => cfg.look = look,
             ConfigChange::KeepInDock { app, keep } => cfg.dock.keep(&app, keep)?,

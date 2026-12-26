@@ -48,7 +48,6 @@ pub struct DesktopStateView {
     pub height: u32,
     pub layout_gen: u64,
     pub windows: Vec<TrackedWindow>,
-    pub catalog: Vec<CatalogItem>,
 }
 
 enum PendingBridgeAction {
@@ -479,7 +478,6 @@ pub fn state_snapshot(grant_id: u64) -> Result<DesktopStateView, BridgeStatus> {
         height,
         layout_gen: st.policy.layout_gen(),
         windows: st.policy.windows().to_vec(),
-        catalog: st.catalog.clone(),
     })
 }
 

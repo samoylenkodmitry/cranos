@@ -37,10 +37,8 @@ struct Ext4Super {
 pub struct Ext4Volume {
     pub vol_idx: usize,
     pub disk_idx: usize,
-    pub part_num: usize,
     pub part_byte_start: u64,
     pub part_bytes: u64,
-    pub label: String,
     sb: Ext4Super,
 }
 
@@ -721,10 +719,8 @@ fn open_volume(found: Ext4Part) -> Option<Ext4Volume> {
     Some(Ext4Volume {
         vol_idx: number,
         disk_idx: disk,
-        part_num: part.part_num,
         part_byte_start: part.byte_start,
         part_bytes: part.byte_len,
-        label,
         sb,
     })
 }

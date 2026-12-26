@@ -96,7 +96,6 @@ pub struct PowerSnapshot {
     pub fan_duty: Option<u8>,
     pub gpu_fan_duty: Option<u8>,
     pub has_pstate: bool,
-    pub has_clevo_ec: bool,
     pub is_hypervisor: bool,
 }
 
@@ -1048,7 +1047,6 @@ pub fn snapshot() -> PowerSnapshot {
             None
         },
         has_pstate: HAS_AMD_PSTATES.load(Ordering::Acquire),
-        has_clevo_ec: HAS_CLEVO_EC.load(Ordering::Acquire),
         is_hypervisor: IS_HYPERVISOR.load(Ordering::Acquire),
     }
 }

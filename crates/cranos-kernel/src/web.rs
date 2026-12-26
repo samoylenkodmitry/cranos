@@ -3,16 +3,20 @@
 //! Supports `http://` and verified TLS 1.3 `https://`, redirect following, chunked transfer
 //! decoding, DuckDuckGo HTML, Wikipedia JSON search API, GitHub API, and optional LAN SearXNG.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
-use cranos_runtime::http_wire::url_decode_cow;
 use cranos_runtime::kernel_aux_hotpath::{
     SearchResultView, contains_ascii_ignore_case, extract_html_attr_into, html_to_markdown_into,
     strip_tags_plain_into, write_search_results_json_into, write_search_results_text_into,
-    write_url_encoded,
+};
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    decode_chunked_into, http_response_complete as http_response_complete_rt, parse_http_url,
+    resolve_http_redirect_into, write_ddg_resolved_url_into, write_ddg_search_url_into,
+    write_github_repo_title_into, write_github_search_url_into, write_http_get_request_into,
+    write_http_url_error_into, write_searxng_search_url_into, write_storage_text_parts_into,
+    write_web_dns_err_into, write_web_http_status_err_into, write_wikipedia_article_url_into,
+    write_wikipedia_search_url_into,
 };
 
 use crate::net::{self, AsyncTcpStream};
@@ -55,155 +59,15 @@ pub struct SearchResult {
     pub source: &'static str,
 }
 
-struct ParsedUrl {
-    https: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-fn parse_url(raw: &str) -> Result<ParsedUrl, String> {
-    let s = raw.trim();
-    let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = s.strip_prefix("http://") {
-        (false, r)
-    } else {
-        (true, s)
-    };
-    let (authority, path_part) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let authority = authority.split('@').next_back().unwrap_or(authority);
-    let (host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
-        let port_n = p
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port in URL: {}", raw))?;
-        (h, port_n)
-    } else {
-        (authority, if https { 443 } else { 80 })
-    };
-    if host.is_empty() {
-        return Err(format!("empty host in URL: {}", raw));
-    }
-    Ok(ParsedUrl {
-        https,
-        host: String::from(host),
-        port,
-        path: String::from(path_part),
-    })
-}
-
-fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
-    let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return String::from(loc);
-    }
-    let scheme = if base.https { "https" } else { "http" };
-    if loc.starts_with("//") {
-        let mut out = String::with_capacity(scheme.len() + 1 + loc.len());
-        out.push_str(scheme);
-        out.push(':');
-        out.push_str(loc);
-        return out;
-    }
-    let default_port = if base.https { 443 } else { 80 };
-    let dir = if loc.starts_with('/') {
-        ""
-    } else {
-        match base.path.rfind('/') {
-            Some(i) => &base.path[..=i],
-            None => "/",
-        }
-    };
-    let mut out = String::with_capacity(scheme.len() + 10 + base.host.len() + dir.len() + loc.len());
-    out.push_str(scheme);
-    out.push_str("://");
-    out.push_str(&base.host);
-    if base.port != default_port {
-        let _ = write!(out, ":{}", base.port);
-    }
-    out.push_str(dir);
-    out.push_str(loc);
-    out
-}
-
 /// Returns `true` once a raw HTTP/1.x response buffer holds the complete message body
 /// according to `Content-Length` or `Transfer-Encoding: chunked` (`0\r\n...\r\n`).
 pub(crate) fn http_response_complete(raw: &[u8]) -> bool {
-    let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return false;
-    };
-    let hdr_str = core::str::from_utf8(&raw[..hdr_end]).unwrap_or("");
-    let mut chunked = false;
-    let mut content_len: Option<usize> = None;
-    for line in hdr_str.lines().skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            let kl = k.trim();
-            let vv = v.trim();
-            if kl.eq_ignore_ascii_case("transfer-encoding")
-                && contains_ascii_ignore_case(vv, "chunked")
-            {
-                chunked = true;
-            } else if kl.eq_ignore_ascii_case("content-length") {
-                content_len = vv.parse::<usize>().ok();
-            }
-        }
-    }
-    let body = &raw[hdr_end + 4..];
-    if chunked {
-        let mut pos = 0usize;
-        while pos < body.len() {
-            let Some(rel_end) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
-                return false;
-            };
-            let line = core::str::from_utf8(&body[pos..pos + rel_end]).unwrap_or("");
-            let hex = line.split(';').next().unwrap_or("").trim();
-            let Ok(sz) = usize::from_str_radix(hex, 16) else {
-                return false;
-            };
-            pos += rel_end + 2;
-            if sz == 0 {
-                return body.get(pos..pos + 2) == Some(b"\r\n")
-                    || body[pos..].windows(4).any(|w| w == b"\r\n\r\n");
-            }
-            if pos.saturating_add(sz).saturating_add(2) > body.len() {
-                return false;
-            }
-            pos += sz + 2;
-        }
-        return false;
-    }
-    if let Some(cl) = content_len {
-        return body.len() >= cl;
-    }
-    false
+    http_response_complete_rt(raw)
 }
 
 fn decode_chunked(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
-    let mut pos = 0usize;
-    while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let line = core::str::from_utf8(&raw[pos..pos + rel_end]).unwrap_or("");
-        let hex = line.split(';').next().unwrap_or("").trim();
-        let Ok(sz) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        pos += rel_end + 2;
-        if sz == 0 {
-            break;
-        }
-        let take = sz.min(raw.len().saturating_sub(pos));
-        out.extend_from_slice(&raw[pos..pos + take]);
-        pos += take;
-        if raw.get(pos..pos + 2) == Some(b"\r\n") {
-            pos += 2;
-        }
-    }
+    decode_chunked_into(raw, &mut out);
     out
 }
 
@@ -245,24 +109,29 @@ pub async fn fetch_url_async(
 ) -> Result<HttpResponse, String> {
     let max_raw = max_bytes.clamp(1024, 512 * 1024);
     let mut current = String::from(url.trim());
+    let mut next_url = String::new();
+    let mut req = String::new();
     for _hop in 0..=4 {
-        let pu = parse_url(&current)?;
-        let ip = net::dns_resolve_async(&pu.host)
-            .await
-            .map_err(|e| format!("DNS resolve failed for {}: {}", pu.host, e))?;
-        let mut req = String::with_capacity(224 + pu.path.len() + pu.host.len());
-        let _ = write!(
-            req,
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.17 (+https://github.com/samoylenkodmitry/cranos)\r\nAccept: text/html,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-            pu.path, pu.host
-        );
+        let pu = parse_http_url(&current).map_err(|err| {
+            let mut msg = String::new();
+            write_http_url_error_into(err, &current, &mut msg);
+            msg
+        })?;
+        let ip = net::dns_resolve_async(pu.host).await.map_err(|e| {
+            let mut msg = String::new();
+            write_web_dns_err_into(pu.host, &e, &mut msg);
+            msg
+        })?;
+        write_http_get_request_into(pu.path, pu.host, &mut req);
         let raw = if pu.https {
-            tls::https_exchange_async(ip, &pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
+            tls::https_exchange_async(ip, pu.host, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         } else {
             http_plain_exchange_async(ip, pu.port, req.as_bytes(), max_raw + 8192, timeout_ms).await?
         };
         let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return Err(format!("malformed HTTP response from {}", current));
+            let mut msg = String::new();
+            write_storage_text_parts_into("malformed HTTP response from ", &current, "", &mut msg);
+            return Err(msg);
         };
         let hdr_str = String::from_utf8_lossy(&raw[..hdr_end]);
         let mut lines = hdr_str.lines();
@@ -273,7 +142,7 @@ pub async fn fetch_url_async(
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
 
-        let mut location: Option<String> = None;
+        let mut location: Option<&str> = None;
         let mut content_type = String::new();
         let mut chunked = false;
         let mut content_len: Option<usize> = None;
@@ -282,9 +151,10 @@ pub async fn fetch_url_async(
                 let kl = k.trim();
                 let vv = v.trim();
                 if kl.eq_ignore_ascii_case("location") {
-                    location = Some(String::from(vv));
+                    location = Some(vv);
                 } else if kl.eq_ignore_ascii_case("content-type") {
-                    content_type = String::from(vv);
+                    content_type.clear();
+                    content_type.push_str(vv);
                 } else if kl.eq_ignore_ascii_case("transfer-encoding")
                     && contains_ascii_ignore_case(vv, "chunked")
                 {
@@ -298,7 +168,8 @@ pub async fn fetch_url_async(
         if matches!(status, 301 | 302 | 303 | 307 | 308)
             && let Some(loc) = location
         {
-            current = resolve_redirect(&pu, &loc);
+            resolve_http_redirect_into(&pu, loc, &mut next_url);
+            core::mem::swap(&mut current, &mut next_url);
             continue;
         }
 
@@ -329,18 +200,6 @@ pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpRes
     net::block_on_net(fetch_url_async(url, max_bytes, timeout_ms))
 }
 
-/// Percent-encodes a query component per RFC 3986.
-pub fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 16);
-    write_url_encoded(&mut out, s);
-    out
-}
-
-/// Percent-decodes a URL component.
-pub fn url_decode(s: &str) -> String {
-    url_decode_cow(s).into_owned()
-}
-
 /// Converts raw HTML into compact, readable Markdown suitable for LLM context windows.
 pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
     let mut out = String::with_capacity(max_chars.min(html.len()));
@@ -357,19 +216,14 @@ fn strip_tags_plain(s: &str) -> String {
 }
 
 fn parse_ddg_url(href: &str) -> String {
-    if let Some(pos) = href.find("uddg=") {
-        let tail = &href[pos + 5..];
-        let end = tail.find('&').unwrap_or(tail.len());
-        return url_decode(&tail[..end]);
-    }
-    if href.starts_with("//") {
-        return format!("https:{}", href);
-    }
-    String::from(href)
+    let mut out = String::new();
+    write_ddg_resolved_url_into(href, &mut out);
+    out
 }
 
 async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
+    let mut url = String::new();
+    write_ddg_search_url_into(query, &mut url);
     let resp = fetch_url_async(&url, 180 * 1024, 6000).await?;
     let html = String::from_utf8_lossy(&resp.body);
     if resp.status == 202
@@ -435,14 +289,13 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
 }
 
 async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&format=json&utf8=1",
-        url_encode(query),
-        limit.clamp(1, 10)
-    );
+    let mut url = String::new();
+    write_wikipedia_search_url_into(query, limit, &mut url);
     let resp = fetch_url_async(&url, 96 * 1024, 6000).await?;
     if resp.status != 200 {
-        return Err(format!("Wikipedia HTTP {}", resp.status));
+        let mut msg = String::new();
+        write_web_http_status_err_into("Wikipedia", resp.status, &mut msg);
+        return Err(msg);
     }
     let text = String::from_utf8_lossy(&resp.body);
     let root = parse_json(&text).ok_or_else(|| String::from("invalid Wikipedia JSON"))?;
@@ -451,15 +304,16 @@ async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchR
         .and_then(|q| q.get("search"))
         .and_then(JsonVal::as_arr)
         .ok_or_else(|| String::from("missing search array in Wikipedia response"))?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len().min(limit));
     for item in items.iter().take(limit) {
         let title = item.get("title").and_then(JsonVal::as_str).unwrap_or("");
         let snip = item.get("snippet").and_then(JsonVal::as_str).unwrap_or("");
         if !title.is_empty() {
-            let slug = url_encode(&title.replace(' ', "_"));
+            let mut article_url = String::new();
+            write_wikipedia_article_url_into(title, &mut article_url);
             out.push(SearchResult {
                 title: String::from(title),
-                url: format!("https://en.wikipedia.org/wiki/{}", slug),
+                url: article_url,
                 snippet: strip_tags_plain(snip),
                 source: "wikipedia",
             });
@@ -469,14 +323,13 @@ async fn search_wikipedia_async(query: &str, limit: usize) -> Result<Vec<SearchR
 }
 
 async fn search_github_repos_async(query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "https://api.github.com/search/repositories?q={}&per_page={}",
-        url_encode(query),
-        limit.clamp(1, 10)
-    );
+    let mut url = String::new();
+    write_github_search_url_into(query, limit, &mut url);
     let resp = fetch_url_async(&url, 128 * 1024, 6000).await?;
     if resp.status != 200 {
-        return Err(format!("GitHub API HTTP {}", resp.status));
+        let mut msg = String::new();
+        write_web_http_status_err_into("GitHub API", resp.status, &mut msg);
+        return Err(msg);
     }
     let text = String::from_utf8_lossy(&resp.body);
     let root = parse_json(&text).ok_or_else(|| String::from("invalid GitHub JSON"))?;
@@ -484,15 +337,17 @@ async fn search_github_repos_async(query: &str, limit: usize) -> Result<Vec<Sear
         .get("items")
         .and_then(JsonVal::as_arr)
         .ok_or_else(|| String::from("missing items array in GitHub response"))?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len().min(limit));
     for item in items.iter().take(limit) {
         let name = item.get("full_name").and_then(JsonVal::as_str).unwrap_or("");
         let html_url = item.get("html_url").and_then(JsonVal::as_str).unwrap_or("");
         let desc = item.get("description").and_then(JsonVal::as_str).unwrap_or("");
         let stars = item.get("stargazers_count").and_then(JsonVal::as_u64).unwrap_or(0);
         if !name.is_empty() {
+            let mut title = String::new();
+            write_github_repo_title_into(name, stars, &mut title);
             out.push(SearchResult {
-                title: format!("{} ({} stars)", name, stars),
+                title,
                 url: String::from(html_url),
                 snippet: String::from(desc),
                 source: "github",
@@ -507,14 +362,13 @@ async fn search_searxng_async(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchResult>, String> {
-    let url = format!(
-        "{}/search?q={}&format=json",
-        base.trim_end_matches('/'),
-        url_encode(query)
-    );
+    let mut url = String::new();
+    write_searxng_search_url_into(base, query, &mut url);
     let resp = fetch_url_async(&url, 160 * 1024, 6000).await?;
     if resp.status != 200 {
-        return Err(format!("SearXNG HTTP {}", resp.status));
+        let mut msg = String::new();
+        write_web_http_status_err_into("SearXNG", resp.status, &mut msg);
+        return Err(msg);
     }
     let text = String::from_utf8_lossy(&resp.body);
     let root = parse_json(&text).ok_or_else(|| String::from("invalid SearXNG JSON"))?;
@@ -522,7 +376,7 @@ async fn search_searxng_async(
         .get("results")
         .and_then(JsonVal::as_arr)
         .ok_or_else(|| String::from("missing results array in SearXNG response"))?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len().min(limit));
     for item in items.iter().take(limit) {
         let title = item.get("title").and_then(JsonVal::as_str).unwrap_or("");
         let u = item.get("url").and_then(JsonVal::as_str).unwrap_or("");
@@ -583,7 +437,9 @@ pub async fn web_search_async(
         Ok(r) if !r.is_empty() => return Ok((r, String::from("ddg"))),
         Ok(_) => note.push_str("ddg=0; "),
         Err(e) => {
-            let _ = write!(note, "ddg={}; ", e);
+            note.push_str("ddg=");
+            note.push_str(&e);
+            note.push_str("; ");
         }
     }
     match search_wikipedia_async(q, lim).await {
@@ -592,7 +448,8 @@ pub async fn web_search_async(
             Ok((r, note))
         }
         Err(e) => {
-            let _ = write!(note, "wikipedia={}", e);
+            note.push_str("wikipedia=");
+            note.push_str(&e);
             Err(note)
         }
     }

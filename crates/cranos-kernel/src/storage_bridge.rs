@@ -10,7 +10,6 @@
 //! `xfs`, `exfat`, `vfat`, `f2fs`, and `iso9660` partitions safely without dual-mount corruption.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -26,6 +25,15 @@ use cranos_runtime::read_later::Request as Question;
 use cranos_runtime::session_end::Disks;
 use cranos_runtime::disk_look::{self, Look};
 use cranos_runtime::document;
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    validate_readdir_page, write_disk_fallback_name_into, write_host_vfs_path_ok_json_into,
+    write_host_vfs_stat_json_into, write_host_vfs_statfs_json_into,
+    write_host_vfs_written_json_into, write_storage_eject_json_into, write_storage_mkdir_err_into,
+    write_storage_publish_fsync_err_into, write_storage_request_err_into,
+    write_storage_ro_reason_into, write_storage_short_write_err_into,
+    write_storage_status_err_into, write_storage_text_limit_err_into,
+    write_storage_text_parts_into,
+};
 use cranos_runtime::sticks;
 use cranos_runtime::storage_rpc::{
     EJECT_STILL_SAVES, RpcTicket, STATUS_NOT_SENT, StorageRpcBroker, VfsMessage,
@@ -45,7 +53,7 @@ use cranos_runtime::vfs_bridge::{
     FLAG_IS_DIR, HEADER_BYTES, MAX_VFS_BULK_PAYLOAD_BYTES, OP_CREATE, OP_FSYNC, OP_MKDIR,
     OP_OPEN_VOLUME, OP_READ, OP_READDIR, OP_RENAME, OP_RMDIR, OP_STAT, OP_STATFS, OP_SYNC_UNMOUNT, OP_SYNC_VOLUME,
     OP_REPLACE, OP_UNLINK, OP_WRITE, REPLACE_LATER, STATUS_EEXIST, STATUS_EIO, STATUS_EROFS, STATUS_OK, VFS2_MAGIC,
-    parse_host_path, unpack_readdir_page,
+    parse_host_path,
 };
 use cranos_runtime::windows_disk::WindowsDisk;
 
@@ -576,7 +584,11 @@ fn take_looks(looks: Vec<DiskLook>) -> Vec<Ext4Part> {
 /// The name that a person knows, for example the model of a drive.
 fn disk_name(disk: usize) -> String {
     let model = nvme::disk_info(disk).map(|info| String::from(info.model.trim()));
-    model.filter(|model| !model.is_empty()).unwrap_or_else(|| format!("number {}", disk + 1))
+    model.filter(|model| !model.is_empty()).unwrap_or_else(|| {
+        let mut out = String::new();
+        write_disk_fallback_name_into(disk, &mut out);
+        out
+    })
 }
 
 /// Decides if the service may write, after the looks at the disks.
@@ -875,7 +887,9 @@ pub fn why_read_only(vol: &str) -> String {
     if let Some(why) = leases.closed_by_windows(vol) {
         return String::from(why);
     }
-    format!("The storage service cannot write to '{vol}'. Eject the disks and try again. An old STORAGE.CPO can be the reason too.")
+    let mut out = String::new();
+    write_storage_ro_reason_into(vol, &mut out);
+    out
 }
 
 /// Says why a program cannot have its home in this folder, when the service only reads there.
@@ -931,7 +945,9 @@ pub fn sync_volume(vol: &str, number: u64) -> Result<RpcTicket, Refusal> {
     if !service.syncs_volumes.load(Ordering::Acquire) {
         return Err(Refusal::Unknown);
     }
-    let payload = format!("/{vol}").into_bytes();
+    let mut payload = Vec::with_capacity(1 + vol.len());
+    payload.push(b'/');
+    payload.extend_from_slice(vol.as_bytes());
     submit_vfs2_rpc(vol, false, OP_SYNC_VOLUME, number, 0, 0, 0, payload).map_err(|_| Refusal::Later)
 }
 
@@ -1521,10 +1537,8 @@ pub fn poll_user_eject() -> Option<EjectOutcome> {
 
 fn finish_http_eject(client: crate::net::HttpClient, result: &Result<(), String>) {
     let service = status_json();
-    let body = match result {
-        Ok(()) => format!("{{\"ok\":true,\"storage_service\":{service}}}\n"),
-        Err(why) => format!("{{\"ok\":false,\"error\":{why:?},\"storage_service\":{service}}}\n"),
-    };
+    let mut body = String::new();
+    write_storage_eject_json_into(result.as_ref().err().map(String::as_str), &service, &mut body);
     client.answer(&body);
 }
 
@@ -1873,7 +1887,9 @@ pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), St
     let Some(vol_seg) = parts.next() else {
         return Err(String::from("empty service directory path"));
     };
-    let mut cur = format!("/{vol_seg}");
+    let mut cur = String::with_capacity(trimmed.len() + 1);
+    cur.push('/');
+    cur.push_str(vol_seg);
     for seg in parts {
         cur.push('/');
         cur.push_str(seg);
@@ -1888,9 +1904,15 @@ pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), St
             cur.as_bytes().to_vec(),
         )
         .await
-        .map_err(|st| format!("mkdir '{cur}' failed (status {st})"))?;
+        .map_err(|st| {
+            let mut msg = String::new();
+            write_storage_mkdir_err_into(&cur, st, &mut msg);
+            msg
+        })?;
         if rep.status != STATUS_OK && rep.status != STATUS_EEXIST {
-            return Err(format!("mkdir '{cur}' failed (status {})", rep.status));
+            let mut msg = String::new();
+            write_storage_mkdir_err_into(&cur, rep.status, &mut msg);
+            return Err(msg);
         }
     }
     Ok(())
@@ -1936,10 +1958,16 @@ pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDi
             svc_path.as_bytes().to_vec(),
         ) {
             Ok(r) => r,
-            Err(st) => return Some(Err(format!("storage-service readdir failed ({st})"))),
+            Err(st) => {
+                let mut msg = String::new();
+                write_storage_status_err_into("storage-service readdir failed (", st, ")", &mut msg);
+                return Some(Err(msg));
+            }
         };
         if rep.status != STATUS_OK {
-            return Some(Err(format!("storage-service readdir status {}", rep.status)));
+            let mut msg = String::new();
+            write_storage_status_err_into("storage-service readdir status ", rep.status, "", &mut msg);
+            return Some(Err(msg));
         }
         for entry in iter_readdir_page(&rep.payload) {
             if !crate::wifi::is_restricted_secret_path(entry.name) {
@@ -1976,10 +2004,16 @@ pub fn try_read_text_live(host_path: &str, max_bytes: usize) -> Option<Result<St
         svc_path.as_bytes().to_vec(),
     ) {
         Ok(r) => r,
-        Err(st) => return Some(Err(format!("storage-service read failed ({st})"))),
+        Err(st) => {
+            let mut msg = String::new();
+            write_storage_status_err_into("storage-service read failed (", st, ")", &mut msg);
+            return Some(Err(msg));
+        }
     };
     if rep.status != STATUS_OK {
-        return Some(Err(format!("storage-service read status {}", rep.status)));
+        let mut msg = String::new();
+        write_storage_status_err_into("storage-service read status ", rep.status, "", &mut msg);
+        return Some(Err(msg));
     }
     Some(Ok(String::from_utf8_lossy(&rep.payload).into_owned()))
 }
@@ -2089,24 +2123,33 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             "path is not on a partition mounted by storage-service",
         ));
     };
+    let op_failed = |prefix: &str, st: i16| {
+        let mut msg = String::new();
+        write_storage_status_err_into(prefix, st, ")", &mut msg);
+        msg
+    };
+    let op_status = |prefix: &str, st: i16| {
+        let mut msg = String::new();
+        write_storage_status_err_into(prefix, st, "", &mut msg);
+        msg
+    };
     match action {
         "stat" => {
             let rep = execute_vfs2_rpc(&vol, false, OP_STAT, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("stat failed ({st})"))?;
+                .map_err(|st| op_failed("stat failed (", st))?;
             if rep.status != STATUS_OK {
-                return Err(format!("stat status {}", rep.status));
+                return Err(op_status("stat status ", rep.status));
             }
             let is_dir = (rep.arg1 & FLAG_IS_DIR) != 0;
-            Ok(format!(
-                "{{\"ok\":true,\"vol\":\"{vol}\",\"rw\":{rw},\"size\":{},\"is_dir\":{is_dir},\"mode\":{},\"mtime\":{}}}",
-                rep.arg0, rep.aux0, rep.aux1
-            ))
+            let mut out = String::new();
+            write_host_vfs_stat_json_into(&vol, rw, rep.arg0, is_dir, rep.aux0, rep.aux1, &mut out);
+            Ok(out)
         }
         "statfs" => {
             let rep = execute_vfs2_rpc(&vol, false, OP_STATFS, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("statfs failed ({st})"))?;
+                .map_err(|st| op_failed("statfs failed (", st))?;
             if rep.status != STATUS_OK || rep.payload.len() < 48 {
-                return Err(format!("statfs status {}", rep.status));
+                return Err(op_status("statfs status ", rep.status));
             }
             let rd64 = |off: usize| -> u64 {
                 u64::from_le_bytes(rep.payload[off..off + 8].try_into().unwrap_or([0; 8]))
@@ -2114,11 +2157,15 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             let blocks = rd64(0);
             let bavail = rd64(16);
             let bsize = rd64(40);
-            Ok(format!(
-                "{{\"ok\":true,\"vol\":\"{vol}\",\"rw\":{rw},\"total_mib\":{},\"free_mib\":{}}}",
+            let mut out = String::new();
+            write_host_vfs_statfs_json_into(
+                &vol,
+                rw,
                 blocks.saturating_mul(bsize) >> 20,
-                bavail.saturating_mul(bsize) >> 20
-            ))
+                bavail.saturating_mul(bsize) >> 20,
+                &mut out,
+            );
+            Ok(out)
         }
         "readdir" => {
             let entries = try_list_dir_live(path)
@@ -2145,11 +2192,13 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
         }
         "mkdir" => {
             let rep = execute_vfs2_rpc(&vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("mkdir failed ({st})"))?;
+                .map_err(|st| op_failed("mkdir failed (", st))?;
             if rep.status != STATUS_OK {
-                return Err(format!("mkdir status {}", rep.status));
+                return Err(op_status("mkdir status ", rep.status));
             }
-            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"created\":\"{svc_path}\"}}"))
+            let mut out = String::new();
+            write_host_vfs_path_ok_json_into(&vol, "created", &svc_path, &mut out);
+            Ok(out)
         }
         "rename" => {
             let dst = path2.ok_or_else(|| String::from("rename requires 'dst'"))?;
@@ -2163,29 +2212,39 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
             pay.extend_from_slice(svc_path.as_bytes());
             pay.extend_from_slice(svc_dst.as_bytes());
             let rep = execute_vfs2_rpc(&vol, true, OP_RENAME, 0, 0, svc_path.len() as u32, 0, pay)
-                .map_err(|st| format!("rename failed ({st})"))?;
+                .map_err(|st| op_failed("rename failed (", st))?;
             if rep.status != STATUS_OK {
-                return Err(format!("rename status {}", rep.status));
+                return Err(op_status("rename status ", rep.status));
             }
-            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"dst\":\"{svc_dst}\"}}"))
+            let mut out = String::new();
+            write_host_vfs_path_ok_json_into(&vol, "dst", &svc_dst, &mut out);
+            Ok(out)
         }
         "unlink" => {
             let rep = execute_vfs2_rpc(&vol, true, OP_UNLINK, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("unlink failed ({st})"))?;
+                .map_err(|st| op_failed("unlink failed (", st))?;
             if rep.status != STATUS_OK {
-                return Err(format!("unlink status {}", rep.status));
+                return Err(op_status("unlink status ", rep.status));
             }
-            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"removed\":\"{svc_path}\"}}"))
+            let mut out = String::new();
+            write_host_vfs_path_ok_json_into(&vol, "removed", &svc_path, &mut out);
+            Ok(out)
         }
         "rmdir" => {
             let rep = execute_vfs2_rpc(&vol, true, OP_RMDIR, 0, 0, 0, 0, svc_path.as_bytes().to_vec())
-                .map_err(|st| format!("rmdir failed ({st})"))?;
+                .map_err(|st| op_failed("rmdir failed (", st))?;
             if rep.status != STATUS_OK {
-                return Err(format!("rmdir status {}", rep.status));
+                return Err(op_status("rmdir status ", rep.status));
             }
-            Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"removed\":\"{svc_path}\"}}"))
+            let mut out = String::new();
+            write_host_vfs_path_ok_json_into(&vol, "removed", &svc_path, &mut out);
+            Ok(out)
         }
-        other => Err(format!("unknown storage VFS action: {other}")),
+        other => {
+            let mut msg = String::new();
+            write_storage_text_parts_into("unknown storage VFS action: ", other, "", &mut msg);
+            Err(msg)
+        }
     }
 }
 
@@ -2197,25 +2256,37 @@ pub async fn write_text(path: String, text: String) -> Result<String, String> {
     let (base, draft) = document::beside(&file, crate::cpu::now_nanos()).ok_or("the path has no file name")?;
     let most = MAX_VFS_BULK_PAYLOAD_BYTES.saturating_sub(draft.len());
     if text.len() > most {
-        return Err(format!("the text has {} bytes, and one request takes at most {most}", text.len()));
+        let mut msg = String::new();
+        write_storage_text_limit_err_into(text.len(), most, &mut msg);
+        return Err(msg);
     }
     let (base, len) = (base as u32, draft.len() as u32);
-    let ask = async |op, arg1, aux0, aux1, payload: String| {
-        checked(op, execute_vfs2_rpc_async(&vol, true, op, 0, arg1, aux0, aux1, payload.into_bytes()).await)
+    let ask = async |op, arg1, aux0, aux1, payload: Vec<u8>| {
+        checked(op, execute_vfs2_rpc_async(&vol, true, op, 0, arg1, aux0, aux1, payload).await)
     };
-    ask(OP_CREATE, 0o644, document::O_EXCL, base, draft.clone()).await?;
+    ask(OP_CREATE, 0o644, document::O_EXCL, base, draft.as_bytes().to_vec()).await?;
     let saved = async {
-        let written = ask(OP_WRITE, 0, len, base, format!("{draft}{text}")).await?.arg0;
+        let mut write_pay = Vec::with_capacity(draft.len() + text.len());
+        write_pay.extend_from_slice(draft.as_bytes());
+        write_pay.extend_from_slice(text.as_bytes());
+        let written = ask(OP_WRITE, 0, len, base, write_pay).await?.arg0;
         if written != text.len() as u64 {
-            return Err(format!("the volume took only {written} of {} bytes", text.len()));
+            let mut msg = String::new();
+            write_storage_short_write_err_into(written, text.len(), &mut msg);
+            return Err(msg);
         }
-        ask(OP_REPLACE, REPLACE_LATER, len, base | base << 16, format!("{draft}{file}")).await
+        let mut replace_pay = Vec::with_capacity(draft.len() + file.len());
+        replace_pay.extend_from_slice(draft.as_bytes());
+        replace_pay.extend_from_slice(file.as_bytes());
+        ask(OP_REPLACE, REPLACE_LATER, len, base | base << 16, replace_pay).await
     };
     if let Err(why) = saved.await {
-        let _ = ask(OP_UNLINK, 0, 0, base, draft.clone()).await;
+        let _ = ask(OP_UNLINK, 0, 0, base, draft.into_bytes()).await;
         return Err(why);
     }
-    Ok(format!("{{\"ok\":true,\"vol\":\"{vol}\",\"written\":{}}}\n", text.len()))
+    let mut out = String::new();
+    write_host_vfs_written_json_into(&vol, text.len(), &mut out);
+    Ok(out)
 }
 
 /// A folder that a guest filled. A name in it can be a link, so no request here follows one.
@@ -2232,18 +2303,29 @@ impl GuestFolder {
 
     async fn call(&self, op: u16, below: &str, arg0: u64, arg1: u32) -> Result<VfsMessage, String> {
         let writes = !matches!(op, OP_STAT | OP_READDIR | OP_READ);
-        let path = format!("{}{below}", self.path).into_bytes();
+        let mut path = Vec::with_capacity(self.path.len() + below.len());
+        path.extend_from_slice(self.path.as_bytes());
+        path.extend_from_slice(below.as_bytes());
         let base = self.path.len() as u32;
         checked(op, execute_vfs2_rpc_async(&self.vol, writes, op, arg0, arg1, 0, base, path).await)
     }
 
     /// Reads a text file of at most `max` bytes.
     pub async fn read_text(&self, name: &str, max: u32) -> Result<String, String> {
-        let bytes = self.call(OP_READ, &format!("/{name}"), 0, max + 1).await?.payload;
+        let mut below = String::with_capacity(1 + name.len());
+        below.push('/');
+        below.push_str(name);
+        let bytes = self.call(OP_READ, &below, 0, max + 1).await?.payload;
         if bytes.len() > max as usize {
-            return Err(format!("{name} is too long"));
+            let mut msg = String::new();
+            write_storage_text_parts_into("", name, " is too long", &mut msg);
+            return Err(msg);
         }
-        String::from_utf8(bytes).map_err(|_| format!("{name} is not a text"))
+        String::from_utf8(bytes).map_err(|_| {
+            let mut msg = String::new();
+            write_storage_text_parts_into("", name, " is not a text", &mut msg);
+            msg
+        })
     }
 
     /// Moves the regular file `name` to the service path `dst` on the same volume. The data is on the
@@ -2251,41 +2333,59 @@ impl GuestFolder {
     pub async fn publish(&self, name: &str, dst: &str) -> Result<(), String> {
         const TYPE: u32 = 0o170000;
         const REGULAR: u32 = 0o100000;
-        let below = format!("/{name}");
+        let mut below = String::with_capacity(1 + name.len());
+        below.push('/');
+        below.push_str(name);
         if self.call(OP_STAT, &below, 0, 0).await?.aux0 & TYPE != REGULAR {
-            return Err(format!("{name} is not a file"));
+            let mut msg = String::new();
+            write_storage_text_parts_into("", name, " is not a file", &mut msg);
+            return Err(msg);
         }
         self.call(OP_FSYNC, &below, 0, 0).await?;
-        let src = format!("{}{below}", self.path);
+        let src_len = self.path.len() + below.len();
         // The base of the first path is in the low half. The host chose the second path.
-        let (len, base) = (src.len() as u32, self.path.len() as u32);
-        let paths = format!("{src}{dst}").into_bytes();
+        let (len, base) = (src_len as u32, self.path.len() as u32);
+        let mut paths = Vec::with_capacity(src_len + dst.len());
+        paths.extend_from_slice(self.path.as_bytes());
+        paths.extend_from_slice(below.as_bytes());
+        paths.extend_from_slice(dst.as_bytes());
         checked(OP_RENAME, execute_vfs2_rpc_async(&self.vol, true, OP_RENAME, 0, 0, len, base, paths).await)?;
         let parent = dst.rsplit_once('/').map_or("", |(parent, _)| parent);
         // The move changes both folders in one step of the ext4 journal.
         let synced = execute_vfs2_rpc_async(&self.vol, true, OP_FSYNC, 0, 0, 0, 0, parent.as_bytes().to_vec());
         checked(OP_FSYNC, synced.await)
             .map(|_| ())
-            .map_err(|error| format!("{name} moved, but its folder could not be saved ({error}). Install again."))
+            .map_err(|error| {
+                let mut msg = String::new();
+                write_storage_publish_fsync_err_into(name, &error, &mut msg);
+                msg
+            })
     }
 
     /// Removes the folder and at most `budget` entries in it.
     pub async fn remove(&self, budget: usize) -> Result<(), String> {
         let mut left = budget;
         let mut open = alloc::vec![String::new()];
+        let mut child_path = String::with_capacity(64);
         while let Some(folder) = open.last().cloned() {
             let list = self.call(OP_READDIR, &folder, 0, MAX_VFS_BULK_PAYLOAD_BYTES as u32).await?;
-            let entries = unpack_readdir_page(&list.payload)
-                .map_err(|_| String::from("the storage service sent a broken list"))?;
-            let mut child = None;
-            for entry in &entries {
-                let path = format!("{folder}/{}", entry.name);
+            if !validate_readdir_page(&list.payload) {
+                return Err(String::from("the storage service sent a broken list"));
+            }
+            let mut child: Option<String> = None;
+            child_path.clear();
+            child_path.push_str(&folder);
+            child_path.push('/');
+            let prefix_len = child_path.len();
+            for entry in iter_readdir_page(&list.payload) {
+                child_path.truncate(prefix_len);
+                child_path.push_str(entry.name);
                 if entry.is_dir {
-                    child = Some(path);
+                    child = Some(child_path.clone());
                     continue;
                 }
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
-                self.call(OP_UNLINK, &path, 0, 0).await?;
+                self.call(OP_UNLINK, &child_path, 0, 0).await?;
             }
             if let Some(child) = child {
                 left = left.checked_sub(1).ok_or("the folder has too many files")?;
@@ -2303,7 +2403,9 @@ fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMessage, String
     match reply {
         Ok(reply) if reply.status == STATUS_OK => Ok(reply),
         Ok(VfsMessage { status, .. }) | Err(status) => {
-            Err(format!("storage request {op} failed with status {status}"))
+            let mut msg = String::new();
+            write_storage_request_err_into(op, status, &mut msg);
+            Err(msg)
         }
     }
 }
@@ -2320,10 +2422,10 @@ pub(crate) fn status_json() -> String {
     };
     let file_requests = crate::svm_smp::direct_vfs::counts_json();
     let saving = crate::last_save::programs();
-    let views: Vec<StoragePartitionView<'_>> = snap
-        .partitions
-        .iter()
-        .map(|p| StoragePartitionView {
+    let est = 192 + file_requests.len() + snap.partitions.len().saturating_mul(112);
+    let mut out = String::with_capacity(est);
+    fn to_view(p: &LivePartitionStatus) -> StoragePartitionView<'_> {
+        StoragePartitionView {
             vol: &p.vol,
             fs: &p.fs,
             disk: p.disk,
@@ -2332,19 +2434,44 @@ pub(crate) fn status_json() -> String {
             esp: p.esp,
             owner: p.owner,
             rw: p.rw,
-        })
-        .collect();
-    let est = 192 + file_requests.len() + views.len().saturating_mul(112);
-    let mut out = String::with_capacity(est);
-    write_storage_status_json(
-        &mut out,
-        snap.state,
-        snap.generation,
-        request,
-        guests_stay_in_folder(),
-        &file_requests,
-        &saving,
-        &views,
-    );
+        }
+    }
+    if snap.partitions.len() <= MAX_STORAGE_PARTITIONS {
+        let mut views = [StoragePartitionView {
+            vol: "",
+            fs: "",
+            disk: 0,
+            part: 0,
+            mib: 0,
+            esp: false,
+            owner: "",
+            rw: false,
+        }; MAX_STORAGE_PARTITIONS];
+        for (dst, p) in views.iter_mut().zip(snap.partitions.iter()) {
+            *dst = to_view(p);
+        }
+        write_storage_status_json(
+            &mut out,
+            snap.state,
+            snap.generation,
+            request,
+            guests_stay_in_folder(),
+            &file_requests,
+            &saving,
+            &views[..snap.partitions.len()],
+        );
+    } else {
+        let views: Vec<StoragePartitionView<'_>> = snap.partitions.iter().map(to_view).collect();
+        write_storage_status_json(
+            &mut out,
+            snap.state,
+            snap.generation,
+            request,
+            guests_stay_in_folder(),
+            &file_requests,
+            &saving,
+            &views,
+        );
+    }
     out
 }

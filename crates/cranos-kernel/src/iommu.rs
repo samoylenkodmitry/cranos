@@ -7,12 +7,23 @@
 //! and Linux `drivers/iommu/{amd,intel}/`.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering, fence};
+
+use cranos_runtime::stbridge_vfs_iommu_hotpath::{
+    IommuAmdViView, IommuDriverProbeView, IommuGpuFuncView, IommuHandoffView,
+    IommuStatusHeaderView, IommuVtdScopeView, IommuVtdUnitView, IommuVtdView,
+    IommuWindowProbeView, write_iommu_driver_probe_json_into, write_iommu_gpa_capacity_err_into,
+    write_iommu_handoff_json_into, write_iommu_hex_err_into, write_iommu_ivhd_cap_err_into,
+    write_iommu_ivhd_vendor_err_into, write_iommu_map_err_into, write_iommu_status_json_into,
+    write_iommu_vtd_unresponsive_err_into, write_pci_bar_error_into,
+    write_pci_bar_geometry_err_into, write_pci_bar_type_err_into, write_pci_bdf_error_into,
+    write_pci_edu_mismatch_into, write_pci_msix_bounds_err_into, write_pci_msix_map_err_into,
+    write_pci_vid_did_mismatch_into, write_storage_text_parts_into, write_u64_framed_err_into,
+};
 
 pub use cranos_runtime::iommu_domain::{
     DRIVER_DMA_IOVA_BASE, DRIVER_PCI_DOMID, DmarDrhd, DmarTable, FlrResult,
@@ -526,10 +537,14 @@ impl DriverMsiLease {
         let t = lease.target();
         let bdf = (t.bus, t.dev, t.func);
         if guard.bdf() != bdf {
-            return Err(MsiAttachError::FailedClean(format!(
-                "PCI MSI attach BDF {:02x}:{:02x}.{} does not match active IOMMU domain",
-                t.bus, t.dev, t.func
-            )));
+            let mut msg = String::new();
+            write_pci_bdf_error_into(
+                "PCI MSI attach BDF ",
+                bdf,
+                " does not match active IOMMU domain",
+                &mut msg,
+            );
+            return Err(MsiAttachError::FailedClean(msg));
         }
         let cfg = read_pci_cfg_header(t.bus, t.dev, t.func);
         let parsed = parse_pci_interrupt_capability(&cfg).map_err(MsiAttachError::FailedClean)?;
@@ -563,10 +578,16 @@ impl DriverMsiLease {
                         MsiAttachError::FailedClean(String::from("PCI MSI-X table offset overflow"))
                     })?;
                 if table_end > probed.size {
-                    return Err(MsiAttachError::FailedClean(format!(
-                        "PCI {:02x}:{:02x}.{} MSI-X table end {table_end:#x} exceeds BAR{} size {:#x}",
-                        t.bus, t.dev, t.func, cap.table_bir, probed.size
-                    )));
+                    let mut msg = String::new();
+                    write_pci_msix_bounds_err_into(
+                        bdf,
+                        "table",
+                        table_end,
+                        cap.table_bir,
+                        probed.size,
+                        &mut msg,
+                    );
+                    return Err(MsiAttachError::FailedClean(msg));
                 }
                 let pba_bar = if cap.pba_bir == cap.table_bir {
                     probed
@@ -580,16 +601,21 @@ impl DriverMsiLease {
                         MsiAttachError::FailedClean(String::from("PCI MSI-X PBA offset overflow"))
                     })?;
                 if pba_end > pba_bar.size {
-                    return Err(MsiAttachError::FailedClean(format!(
-                        "PCI {:02x}:{:02x}.{} MSI-X PBA end {pba_end:#x} exceeds BAR{} size {:#x}",
-                        t.bus, t.dev, t.func, cap.pba_bir, pba_bar.size
-                    )));
+                    let mut msg = String::new();
+                    write_pci_msix_bounds_err_into(
+                        bdf,
+                        "PBA",
+                        pba_end,
+                        cap.pba_bir,
+                        pba_bar.size,
+                        &mut msg,
+                    );
+                    return Err(MsiAttachError::FailedClean(msg));
                 }
                 ring0::map_mmio_uc(probed.phys_base, probed.size).map_err(|e| {
-                    MsiAttachError::FailedClean(format!(
-                        "map PCI {:02x}:{:02x}.{} MSI-X BAR{} @{:#x}: {e}",
-                        t.bus, t.dev, t.func, cap.table_bir, probed.phys_base
-                    ))
+                    let mut msg = String::new();
+                    write_pci_msix_map_err_into(bdf, cap.table_bir, probed.phys_base, e, &mut msg);
+                    MsiAttachError::FailedClean(msg)
                 })?;
                 let table_phys = probed.phys_base + u64::from(cap.table_offset);
                 // Enable ONLY Memory Space (keeping Bus Master disabled and INTx disabled) so
@@ -850,7 +876,9 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
     let tbl = acpi::find_table_bytes(b"IVRS")
         .ok_or_else(|| String::from("ACPI IVRS table not advertised (AMD-Vi unavailable)"))?;
     if tbl.len() < 48 + 24 {
-        return Err(format!("ACPI IVRS table truncated ({} B)", tbl.len()));
+        let mut msg = String::new();
+        write_u64_framed_err_into("ACPI IVRS table truncated (", tbl.len() as u64, " B)", &mut msg);
+        return Err(msg);
     }
     let ivinfo = rd_u32(&tbl, 36);
     let efr_supported = (ivinfo & 1) != 0;
@@ -869,23 +897,30 @@ pub fn probe_ivrs() -> Result<IommuInfo, String> {
             let cap_off = rd_u16(&tbl, off + 6) as u8;
             let mmio_base = rd_u64(&tbl, off + 8);
             if mmio_base == 0 || (mmio_base & 0x3FFF) != 0 {
-                return Err(format!("invalid AMD-Vi IVHD MMIO base {mmio_base:#x}"));
+                let mut msg = String::new();
+                write_iommu_hex_err_into("invalid AMD-Vi IVHD MMIO base ", mmio_base, "", &mut msg);
+                return Err(msg);
             }
             let bus = (devid >> 8) as u8;
             let dev = ((devid >> 3) & 0x1F) as u8;
             let func = (devid & 7) as u8;
             let vendor = (pci_read32(bus, dev, func, 0x00) & 0xFFFF) as u16;
             if vendor != AMD_VENDOR_ID {
-                return Err(format!(
-                    "IVHD device {bus:02x}:{dev:02x}.{func} vendor {vendor:#06x} != 0x1022"
-                ));
+                let mut msg = String::new();
+                write_iommu_ivhd_vendor_err_into((bus, dev, func), vendor, &mut msg);
+                return Err(msg);
             }
             let cap_id = (pci_read32(bus, dev, func, cap_off) & 0xFF) as u8;
             if cap_id != PCI_CAP_ID_SECDEV {
-                return Err(format!("IVHD cap @{cap_off:#x} id {cap_id:#04x} != 0x0f"));
+                let mut msg = String::new();
+                write_iommu_ivhd_cap_err_into(cap_off, cap_id, &mut msg);
+                return Err(msg);
             }
-            ring0::map_mmio_uc(mmio_base, MMIO_MAP_BYTES)
-                .map_err(|e| format!("map AMD-Vi MMIO {mmio_base:#x}: {e}"))?;
+            ring0::map_mmio_uc(mmio_base, MMIO_MAP_BYTES).map_err(|e| {
+                let mut msg = String::new();
+                write_iommu_map_err_into("map AMD-Vi MMIO ", mmio_base, e, &mut msg);
+                msg
+            })?;
             let (ctrl, status, efr) = unsafe {
                 (
                     mmio_rd64(mmio_base, MMIO_CONTROL_OFFSET),
@@ -927,8 +962,11 @@ pub fn probe_dmar() -> Result<VtdInfo, String> {
     let mut units = Vec::with_capacity(table.drhds.len());
     for drhd in &table.drhds {
         let map_len = drhd.size_bytes.clamp(4096, 64 * 1024);
-        ring0::map_mmio_uc(drhd.register_base, map_len)
-            .map_err(|e| format!("map Intel VT-d DRHD MMIO {:#x}: {e}", drhd.register_base))?;
+        ring0::map_mmio_uc(drhd.register_base, map_len).map_err(|e| {
+            let mut msg = String::new();
+            write_iommu_map_err_into("map Intel VT-d DRHD MMIO ", drhd.register_base, e, &mut msg);
+            msg
+        })?;
         let regs = unsafe {
             VtdRegSnapshot {
                 ver: mmio_rd32(drhd.register_base, VTD_REG_VER),
@@ -938,10 +976,9 @@ pub fn probe_dmar() -> Result<VtdInfo, String> {
             }
         };
         if regs.ver == 0 || regs.ver == 0xFFFF_FFFF || regs.cap == u64::MAX {
-            return Err(format!(
-                "Intel VT-d DRHD @{:#x} unresponsive (ver={:#x} cap={:#x})",
-                drhd.register_base, regs.ver, regs.cap
-            ));
+            let mut msg = String::new();
+            write_iommu_vtd_unresponsive_err_into(drhd.register_base, regs.ver, regs.cap, &mut msg);
+            return Err(msg);
         }
         units.push(VtdUnitInfo {
             drhd: drhd.clone(),
@@ -1272,8 +1309,11 @@ impl IommuHardware for BareMetalVtd {
             validate_vtd_driver_dma_hpa_width(pa, PAGE_SIZE_4K, self.cfg.host_addr_width)?;
         }
         let map_len = self.cfg.size_bytes.clamp(4096, 64 * 1024);
-        ring0::map_mmio_uc(self.cfg.register_base, map_len)
-            .map_err(|e| format!("map Intel VT-d DRHD {:#x}: {e}", self.cfg.register_base))?;
+        ring0::map_mmio_uc(self.cfg.register_base, map_len).map_err(|e| {
+            let mut msg = String::new();
+            write_iommu_map_err_into("map Intel VT-d DRHD ", self.cfg.register_base, e, &mut msg);
+            msg
+        })?;
 
         let slpt_root = if self.cfg.slpt_levels == 4 {
             self.tables.io_pml4_pa
@@ -2048,9 +2088,9 @@ impl GpuIsolationGuard {
             .map_or(layout.low_bytes(), |r| r.end);
         let max_iopt_bytes = (MAX_IOPT_PD_PAGES as u64) << 30;
         if max_gpa > max_iopt_bytes {
-            return Err(format!(
-                "AMD-Vi guest RAM GPA end ({max_gpa:#x}) exceeds IO page table capacity ({max_iopt_bytes:#x})"
-            ));
+            let mut msg = String::new();
+            write_iommu_gpa_capacity_err_into(max_gpa, max_iopt_bytes, &mut msg);
+            return Err(msg);
         }
         if IOMMU_OWNER
             .compare_exchange(
@@ -2150,15 +2190,24 @@ pub fn probe_unclaimed_pci_device(
     expected_did: u16,
 ) -> Result<PciDeviceTarget, String> {
     if dev >= 32 || func >= 8 {
-        return Err(format!("invalid PCI BDF {bus:02x}:{dev:02x}.{func}"));
+        let mut msg = String::new();
+        write_pci_bdf_error_into("invalid PCI BDF ", (bus, dev, func), "", &mut msg);
+        return Err(msg);
     }
-    let target = read_pci_target(bus, dev, func)
-        .ok_or_else(|| format!("no PCI device present at {bus:02x}:{dev:02x}.{func}"))?;
+    let target = read_pci_target(bus, dev, func).ok_or_else(|| {
+        let mut msg = String::new();
+        write_pci_bdf_error_into("no PCI device present at ", (bus, dev, func), "", &mut msg);
+        msg
+    })?;
     if target.vendor != expected_vid || target.device != expected_did {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} is {:04x}:{:04x}, expected {expected_vid:04x}:{expected_did:04x}",
-            target.vendor, target.device
-        ));
+        let mut msg = String::new();
+        write_pci_vid_did_mismatch_into(
+            (bus, dev, func),
+            (target.vendor, target.device),
+            (expected_vid, expected_did),
+            &mut msg,
+        );
+        return Err(msg);
     }
     validate_host_driver_pci_target(target)?;
     Ok(target)
@@ -2179,10 +2228,14 @@ impl PciFunctionLease {
         validate_host_driver_pci_target(target)?;
         let mut table = PCI_RESERVATIONS.lock();
         if virtio_gpu::claimed_pci_bdf() == Some((target.bus, target.dev, target.func)) {
-            return Err(format!(
-                "PCI function {:02x}:{:02x}.{} is claimed by the kernel virtio-gpu driver",
-                target.bus, target.dev, target.func
-            ));
+            let mut msg = String::new();
+            write_pci_bdf_error_into(
+                "PCI function ",
+                (target.bus, target.dev, target.func),
+                " is claimed by the kernel virtio-gpu driver",
+                &mut msg,
+            );
+            return Err(msg);
         }
         table.try_reserve((target.bus, target.dev, target.func), is_quarantined())?;
         Ok(Self {
@@ -2225,7 +2278,9 @@ pub fn probe_unclaimed_pci_bar_mmio(
     bar_index: u8,
 ) -> Result<ProbedPciBar, String> {
     if bar_index >= 6 {
-        return Err(format!("invalid PCI BAR index {bar_index}"));
+        let mut msg = String::new();
+        write_u64_framed_err_into("invalid PCI BAR index ", u64::from(bar_index), "", &mut msg);
+        return Err(msg);
     }
     let target = lease.target();
     validate_host_driver_pci_target(target)?;
@@ -2242,32 +2297,50 @@ pub fn probe_unclaimed_pci_bar_mmio(
         }
     }
     if skip_next {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is upper dword of a 64-bit BAR"
-        ));
+        let mut msg = String::new();
+        write_pci_bar_error_into(
+            (bus, dev, func),
+            "BAR",
+            bar_index,
+            " is upper dword of a 64-bit BAR",
+            &mut msg,
+        );
+        return Err(msg);
     }
     let off_lo = 0x10 + bar_index * 4;
     let orig_lo = pci_read32(bus, dev, func, off_lo);
     if (orig_lo & 1) != 0 {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is I/O space, not MMIO"
-        ));
+        let mut msg = String::new();
+        write_pci_bar_error_into(
+            (bus, dev, func),
+            "BAR",
+            bar_index,
+            " is I/O space, not MMIO",
+            &mut msg,
+        );
+        return Err(msg);
     }
     let bar_type = (orig_lo >> 1) & 0x3;
     let is_64 = match bar_type {
         0x0 => false,
         0x2 => {
             if bar_index >= 5 {
-                return Err(format!(
-                    "PCI {bus:02x}:{dev:02x}.{func} 64-bit BAR{bar_index} out of range"
-                ));
+                let mut msg = String::new();
+                write_pci_bar_error_into(
+                    (bus, dev, func),
+                    "64-bit BAR",
+                    bar_index,
+                    " out of range",
+                    &mut msg,
+                );
+                return Err(msg);
             }
             true
         }
         _ => {
-            return Err(format!(
-                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} unsupported MMIO type {bar_type}"
-            ));
+            let mut msg = String::new();
+            write_pci_bar_type_err_into((bus, dev, func), bar_index, bar_type, &mut msg);
+            return Err(msg);
         }
     };
     let orig_hi = if is_64 {
@@ -2277,9 +2350,9 @@ pub fn probe_unclaimed_pci_bar_mmio(
     };
     let base = u64::from(orig_lo & !0xFu32) | (u64::from(orig_hi) << 32);
     if base == 0 {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} is unassigned"
-        ));
+        let mut msg = String::new();
+        write_pci_bar_error_into((bus, dev, func), "BAR", bar_index, " is unassigned", &mut msg);
+        return Err(msg);
     }
 
     // Silence device decoding before probing BAR size mask; leave silenced on return.
@@ -2293,26 +2366,38 @@ pub fn probe_unclaimed_pci_bar_mmio(
         pci_write32(bus, dev, func, off_lo + 4, orig_hi);
         let mask = u64::from(mask_lo & !0xFu32) | (u64::from(mask_hi) << 32);
         if mask == 0 {
-            return Err(format!(
-                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} returned zero size mask"
-            ));
+            let mut msg = String::new();
+            write_pci_bar_error_into(
+                (bus, dev, func),
+                "BAR",
+                bar_index,
+                " returned zero size mask",
+                &mut msg,
+            );
+            return Err(msg);
         }
         (!mask).wrapping_add(1)
     } else {
         let mask = u64::from(mask_lo & !0xFu32);
         if mask == 0 {
-            return Err(format!(
-                "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} returned zero size mask"
-            ));
+            let mut msg = String::new();
+            write_pci_bar_error_into(
+                (bus, dev, func),
+                "BAR",
+                bar_index,
+                " returned zero size mask",
+                &mut msg,
+            );
+            return Err(msg);
         }
         ((!mask) & 0xFFFF_FFFF).wrapping_add(1)
     };
     pci_write16(bus, dev, func, 0x04, PCI_CMD_INTX_DISABLE);
 
     if size < 4 || size > (1u64 << 30) || !size.is_power_of_two() || (base & (size - 1)) != 0 {
-        return Err(format!(
-            "PCI {bus:02x}:{dev:02x}.{func} BAR{bar_index} invalid geometry base={base:#x} size={size:#x}"
-        ));
+        let mut msg = String::new();
+        write_pci_bar_geometry_err_into((bus, dev, func), bar_index, base, size, &mut msg);
+        return Err(msg);
     }
     Ok(ProbedPciBar {
         bar_index,
@@ -2508,7 +2593,11 @@ impl DriverPciIsolationGuard {
                 Self::attach_amd_driver_inner(&info, lease.target(), |_| Ok((0, 0)), None)?;
             return Ok(guard);
         }
-        let vtd = probe_dmar().map_err(|e| format!("IOMMU unavailable: {e}"))?;
+        let vtd = probe_dmar().map_err(|e| {
+            let mut msg = String::new();
+            write_storage_text_parts_into("IOMMU unavailable: ", &e, "", &mut msg);
+            msg
+        })?;
         let (guard, _) =
             Self::attach_vtd_driver_inner(&vtd, lease.target(), |_| Ok((0, 0)), None)?;
         Ok(guard)
@@ -2535,7 +2624,11 @@ impl DriverPciIsolationGuard {
             )?;
             return Ok(guard);
         }
-        let vtd = probe_dmar().map_err(|e| format!("IOMMU unavailable: {e}"))?;
+        let vtd = probe_dmar().map_err(|e| {
+            let mut msg = String::new();
+            write_storage_text_parts_into("IOMMU unavailable: ", &e, "", &mut msg);
+            msg
+        })?;
         let (guard, _) = Self::attach_vtd_driver_inner(
             &vtd,
             lease.target(),
@@ -2569,7 +2662,11 @@ impl DriverPciIsolationGuard {
             )?;
             return Ok((guard, rings.driver_probe_mapped_pa, rings.driver_probe_canary_pa));
         }
-        let vtd = probe_dmar().map_err(|e| format!("IOMMU unavailable: {e}"))?;
+        let vtd = probe_dmar().map_err(|e| {
+            let mut msg = String::new();
+            write_storage_text_parts_into("IOMMU unavailable: ", &e, "", &mut msg);
+            msg
+        })?;
         let (guard, tables) = Self::attach_vtd_driver_inner(
             &vtd,
             lease.target(),
@@ -2653,11 +2750,16 @@ impl DriverPciIsolationGuard {
 }
 
 fn pcie_flr_silenced(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
-    let cap = find_pci_cap(bus, dev, func, PCI_CAP_ID_PCIE)
-        .ok_or_else(|| format!("{bus:02x}:{dev:02x}.{func} has no PCIe capability"))?;
+    let cap = find_pci_cap(bus, dev, func, PCI_CAP_ID_PCIE).ok_or_else(|| {
+        let mut msg = String::new();
+        write_pci_bdf_error_into("", (bus, dev, func), " has no PCIe capability", &mut msg);
+        msg
+    })?;
     let dev_cap = pci_read32(bus, dev, func, cap + 0x04);
     if (dev_cap & (1 << 28)) == 0 {
-        return Err(format!("{bus:02x}:{dev:02x}.{func} does not advertise FLReset+"));
+        let mut msg = String::new();
+        write_pci_bdf_error_into("", (bus, dev, func), " does not advertise FLReset+", &mut msg);
+        return Err(msg);
     }
     let t0 = cpu::now_nanos();
     let saved_cl_lat = pci_read32(bus, dev, func, 0x0C);
@@ -2685,7 +2787,9 @@ fn pcie_flr_silenced(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     let vendor = (id & 0xFFFF) as u16;
     let device = (id >> 16) as u16;
     if vendor == 0xFFFF || vendor == 0 {
-        return Err(format!("{bus:02x}:{dev:02x}.{func} did not return from PCIe FLR"));
+        let mut msg = String::new();
+        write_pci_bdf_error_into("", (bus, dev, func), " did not return from PCIe FLR", &mut msg);
+        return Err(msg);
     }
 
     pci_write32(bus, dev, func, 0x0C, saved_cl_lat);
@@ -2717,172 +2821,113 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     Ok(res)
 }
 
-fn write_json_sanitized(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        out.push(if ch == '"' { '\'' } else { ch });
-    }
-}
-
-fn write_active_driver_bdf_json(out: &mut String, active: Option<(u8, u8, u8)>) {
-    use core::fmt::Write;
-    match active {
-        Some((b, d, f)) => {
-            let _ = write!(out, "\"{b:02x}:{d:02x}.{f}\"");
-        }
-        None => out.push_str("null"),
-    }
-}
-
-fn write_vtd_info_json(vtd: &VtdInfo, out: &mut String) {
-    use core::fmt::Write;
-    let _ = write!(
-        out,
-        "{{\"dmar_len\":{},\"host_addr_width\":{},\"flags\":\"{:#x}\",\"intr_remap\":{},\"x2apic_opt_out\":{},\"rmrr_count\":{},\"other_structures\":{},\"units\":[",
-        vtd.table.len,
-        vtd.table.host_addr_width,
-        vtd.table.flags,
-        vtd.table.intr_remap,
-        vtd.table.x2apic_opt_out,
-        vtd.table.rmrrs.len(),
-        vtd.table.other_structures,
-    );
-    for (ui, u) in vtd.units.iter().enumerate() {
-        if ui > 0 {
-            out.push(',');
-        }
-        let _ = write!(
-            out,
-            "{{\"segment\":{},\"register_base\":\"{:#x}\",\"size_bytes\":{},\"include_pci_all\":{},\"ver\":\"{}.{}\",\"cap\":\"{:#x}\",\"ecap\":\"{:#x}\",\"gsts\":\"{:#x}\",\"ndoms\":{},\"sagaw\":\"{:#x}\",\"mgaw\":{},\"qi_sup\":{},\"ir_sup\":{},\"pt_sup\":{},\"translation_enabled\":{},\"scopes\":[",
-            u.drhd.segment,
-            u.drhd.register_base,
-            u.drhd.size_bytes,
-            u.drhd.include_pci_all,
-            u.regs.ver_major(),
-            u.regs.ver_minor(),
-            u.regs.cap,
-            u.regs.ecap,
-            u.regs.gsts,
-            u.regs.ndoms(),
-            u.regs.sagaw(),
-            u.regs.mgaw(),
-            u.regs.qi_supported(),
-            u.regs.ir_supported(),
-            u.regs.pt_supported(),
-            u.regs.translation_enabled(),
-        );
-        for (si, s) in u.drhd.scopes.iter().enumerate() {
-            if si > 0 {
-                out.push(',');
-            }
-            let _ = write!(
-                out,
-                "{{\"type\":{},\"enum_id\":{},\"start_bus\":{},\"path\":[",
-                s.scope_type, s.enum_id, s.start_bus,
-            );
-            for (pi, &(d, f)) in s.path.iter().enumerate() {
-                if pi > 0 {
-                    out.push(',');
-                }
-                let _ = write!(out, "\"{d:02x}.{f}\"");
-            }
-            out.push_str("]}");
-        }
-        out.push_str("]}");
-    }
-    out.push_str("]}");
-}
-
 /// Formats firmware AMD-Vi (`IVRS`) and Intel VT-d (`DMAR`) IOMMU capability state as JSON.
 pub fn status_json() -> String {
-    use core::fmt::Write;
-    let quarantined = is_quarantined();
-    let busy = is_busy();
-    let (msi_active, msi_quarantined) = driver_msi_slot_counts();
-    let active_driver = active_driver_domain_bdf();
+    let hdr = IommuStatusHeaderView {
+        busy: is_busy(),
+        active_driver_bdf: active_driver_domain_bdf(),
+        quarantined: is_quarantined(),
+        driver_msi_active_slots: driver_msi_slot_counts().0,
+        driver_msi_quarantined_slots: driver_msi_slot_counts().1,
+    };
     let amd = probe_ivrs();
     let intel = probe_dmar();
-    let mut out = String::with_capacity(1024);
-    match amd {
+
+    let mut gpu_views: Vec<IommuGpuFuncView> = Vec::new();
+    let amd_view = match &amd {
         Ok(info) => {
-            let _ = write!(
-                out,
-                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":",
-                intel.is_ok(),
-                busy,
-            );
-            write_active_driver_bdf_json(&mut out, active_driver);
-            let _ = write!(
-                out,
-                ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[",
-                quarantined,
-                msi_active,
-                msi_quarantined,
-                info.ivrs_len,
-                info.ivhd_type,
-                info.devid,
-                info.cap_off,
-                info.mmio_base,
-                info.va_bits,
-                info.pa_bits,
-                info.efr_supported,
-                info.ctrl,
-                info.status,
-                info.efr,
-            );
-            for (fi, f) in info.gpu_funcs.iter().enumerate() {
-                if fi > 0 {
-                    out.push(',');
-                }
-                let _ = write!(
-                    out,
-                    "{{\"bdf\":\"{:02x}:{:02x}.{}\",\"devid\":\"{:#06x}\",\"id\":\"{:04x}:{:04x}\",\"flr\":{}}}",
-                    f.bus, f.dev, f.func, f.devid(), f.vendor, f.device, f.flr_supported
-                );
+            gpu_views.reserve_exact(info.gpu_funcs.len());
+            for f in &info.gpu_funcs {
+                gpu_views.push(IommuGpuFuncView {
+                    bus: f.bus,
+                    dev: f.dev,
+                    func: f.func,
+                    devid: f.devid(),
+                    vendor: f.vendor,
+                    device: f.device,
+                    flr_supported: f.flr_supported,
+                });
             }
-            out.push_str("],\"intel_vtd\":");
-            match intel.as_ref() {
-                Ok(vtd) => write_vtd_info_json(vtd, &mut out),
-                Err(_) => out.push_str("null"),
-            }
-            out.push_str("}\n");
+            Ok(IommuAmdViView {
+                ivrs_len: info.ivrs_len,
+                ivhd_type: info.ivhd_type,
+                devid: info.devid,
+                cap_off: info.cap_off,
+                mmio_base: info.mmio_base,
+                va_bits: info.va_bits,
+                pa_bits: info.pa_bits,
+                efr_supported: info.efr_supported,
+                ctrl: info.ctrl,
+                status: info.status,
+                efr: info.efr,
+                gpu_funcs: &gpu_views,
+            })
         }
-        Err(amd_err) => match intel {
-            Ok(vtd) => {
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":",
-                    busy,
-                );
-                write_active_driver_bdf_json(&mut out, active_driver);
-                let _ = write!(
-                    out,
-                    ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":",
-                    quarantined, msi_active, msi_quarantined,
-                );
-                write_vtd_info_json(&vtd, &mut out);
-                out.push_str(",\"amd_error\":\"");
-                write_json_sanitized(&mut out, &amd_err);
-                out.push_str("\"}\n");
+        Err(e) => Err(e.as_str()),
+    };
+
+    let mut scope_views: Vec<IommuVtdScopeView<'_>> = Vec::new();
+    let mut scope_ranges: Vec<(usize, usize)> = Vec::new();
+    if let Ok(vtd) = &intel {
+        for u in &vtd.units {
+            let start = scope_views.len();
+            for s in &u.drhd.scopes {
+                scope_views.push(IommuVtdScopeView {
+                    scope_type: s.scope_type,
+                    enum_id: s.enum_id,
+                    start_bus: s.start_bus,
+                    path: &s.path,
+                });
             }
-            Err(vtd_err) => {
-                let _ = write!(
-                    out,
-                    "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":",
-                    busy,
-                );
-                write_active_driver_bdf_json(&mut out, active_driver);
-                let _ = write!(
-                    out,
-                    ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":null,\"error\":\"",
-                    quarantined, msi_active, msi_quarantined,
-                );
-                write_json_sanitized(&mut out, &amd_err);
-                out.push_str("; ");
-                write_json_sanitized(&mut out, &vtd_err);
-                out.push_str("\"}\n");
-            }
-        },
+            scope_ranges.push((start, scope_views.len()));
+        }
     }
+    let mut unit_views: Vec<IommuVtdUnitView<'_>> = Vec::new();
+    let vtd_view = match &intel {
+        Ok(vtd) => {
+            unit_views.reserve_exact(vtd.units.len());
+            for (u, &(start, end)) in vtd.units.iter().zip(scope_ranges.iter()) {
+                unit_views.push(IommuVtdUnitView {
+                    segment: u.drhd.segment,
+                    register_base: u.drhd.register_base,
+                    size_bytes: u.drhd.size_bytes,
+                    include_pci_all: u.drhd.include_pci_all,
+                    ver_major: u.regs.ver_major(),
+                    ver_minor: u.regs.ver_minor(),
+                    cap: u.regs.cap,
+                    ecap: u.regs.ecap,
+                    gsts: u.regs.gsts,
+                    ndoms: u.regs.ndoms(),
+                    sagaw: u.regs.sagaw(),
+                    mgaw: u.regs.mgaw(),
+                    qi_sup: u.regs.qi_supported(),
+                    ir_sup: u.regs.ir_supported(),
+                    pt_sup: u.regs.pt_supported(),
+                    translation_enabled: u.regs.translation_enabled(),
+                    scopes: &scope_views[start..end],
+                });
+            }
+            Ok(IommuVtdView {
+                dmar_len: vtd.table.len,
+                host_addr_width: vtd.table.host_addr_width,
+                flags: vtd.table.flags,
+                intr_remap: vtd.table.intr_remap,
+                x2apic_opt_out: vtd.table.x2apic_opt_out,
+                rmrr_count: vtd.table.rmrrs.len(),
+                other_structures: vtd.table.other_structures,
+                units: &unit_views,
+            })
+        }
+        Err(e) => Err(e.as_str()),
+    };
+
+    let mut out = String::with_capacity(1024);
+    write_iommu_status_json_into(
+        &hdr,
+        amd_view.as_ref().map_err(|e| *e),
+        vtd_view.as_ref().map_err(|e| *e),
+        &mut out,
+    );
     out
 }
 
@@ -2915,7 +2960,9 @@ fn read_pci_target(bus: u8, dev: u8, func: u8) -> Option<PciDeviceTarget> {
 fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
     let lo = pci_read32(bus, dev, func, 0x10);
     if (lo & 1) != 0 {
-        return Err(format!("PCI {bus:02x}:{dev:02x}.{func} BAR0 is I/O space, not MMIO"));
+        let mut msg = String::new();
+        write_pci_bar_error_into((bus, dev, func), "BAR", 0, " is I/O space, not MMIO", &mut msg);
+        return Err(msg);
     }
     let mut base = u64::from(lo & !0xFu32);
     if ((lo >> 1) & 0x3) == 0x2 {
@@ -2923,7 +2970,9 @@ fn read_pci_bar0_mmio(bus: u8, dev: u8, func: u8) -> Result<u64, String> {
         base |= u64::from(hi) << 32;
     }
     if base == 0 {
-        return Err(format!("PCI {bus:02x}:{dev:02x}.{func} BAR0 is unassigned"));
+        let mut msg = String::new();
+        write_pci_bar_error_into((bus, dev, func), "BAR", 0, " is unassigned", &mut msg);
+        return Err(msg);
     }
     Ok(base)
 }
@@ -3034,8 +3083,11 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         ));
     }
     let target = match target_bdf {
-        Some((bus, dev, func)) => read_pci_target(bus, dev, func)
-            .ok_or_else(|| format!("no PCI device present at {bus:02x}:{dev:02x}.{func}"))?,
+        Some((bus, dev, func)) => read_pci_target(bus, dev, func).ok_or_else(|| {
+            let mut msg = String::new();
+            write_pci_bdf_error_into("no PCI device present at ", (bus, dev, func), "", &mut msg);
+            msg
+        })?,
         None => pci::devices()
             .iter()
             .find(|d| d.vendor == QEMU_EDU_VENDOR && d.device == QEMU_EDU_DEVICE)
@@ -3046,16 +3098,23 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
     };
     validate_host_driver_pci_target(target)?;
     if target.vendor != QEMU_EDU_VENDOR || target.device != QEMU_EDU_DEVICE {
-        return Err(format!(
-            "driver_probe supports QEMU edu (1234:11e8), got {:04x}:{:04x} at {:02x}:{:02x}.{}",
-            target.vendor, target.device, target.bus, target.dev, target.func
-        ));
+        let mut msg = String::new();
+        write_pci_edu_mismatch_into(
+            (target.bus, target.dev, target.func),
+            target.vendor,
+            target.device,
+            &mut msg,
+        );
+        return Err(msg);
     }
 
     let mut lease = PciFunctionLease::acquire(target)?;
     let bar0 = read_pci_bar0_mmio(target.bus, target.dev, target.func)?;
-    ring0::map_mmio_uc(bar0, 0x10_0000)
-        .map_err(|e| format!("map edu BAR0 {bar0:#x}: {e}"))?;
+    ring0::map_mmio_uc(bar0, 0x10_0000).map_err(|e| {
+        let mut msg = String::new();
+        write_iommu_map_err_into("map edu BAR0 ", bar0, e, &mut msg);
+        msg
+    })?;
 
     // Acquire IOMMU_BUSY and attach domain BEFORE touching either global scratch page.
     let (mut guard, mapped_pa, canary_pa) =
@@ -3150,13 +3209,15 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
     };
     let window_idle = !matches!(&window, Some(Ok(probe)) if !probe.idle);
     let window_ok = window.as_ref().is_none_or(|w| w.as_ref().is_ok_and(WindowProbe::ok));
-    let window_s = match &window {
-        Some(Ok(w)) => format!(
-            "{{\"read_ok\":{},\"write_refused\":{},\"closed\":{},\"read_after_close_refused\":{}}}",
-            w.read_ok, w.write_refused, w.closed, w.read_after_close_refused
-        ),
-        Some(Err(why)) => format!("\"{why}\""),
-        None => String::from("null"),
+    let window_view = match &window {
+        Some(Ok(w)) => IommuWindowProbeView::Outcome {
+            read_ok: w.read_ok,
+            write_refused: w.write_refused,
+            closed: w.closed,
+            read_after_close_refused: w.read_after_close_refused,
+        },
+        Some(Err(why)) => IommuWindowProbeView::Error(why.as_str()),
+        None => IommuWindowProbeView::NotRun,
     };
 
     let dma_timed_out = !dma_to_dev_ok || !dma_from_dev_ok || !oob_dma_idle || !window_idle;
@@ -3185,43 +3246,40 @@ pub fn driver_domain_roundtrip_probe(target_bdf: Option<(u8, u8, u8)>) -> Result
         && summary.ram_disposition == RamDisposition::Reusable
         && !is_quarantined()
         && active_driver_domain_bdf().is_none();
-    let evt_s = match summary.first_evt {
-        Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
-        None => String::from("null"),
-    };
-    Ok(format!(
-        "{{\"ok\":{},\"iommu_backend\":\"{}\",\"bdf\":\"{:02x}:{:02x}.{}\",\"id\":\"{:04x}:{:04x}\",\"bar0\":\"{:#x}\",\"edu_id\":\"{:#010x}\",\"liveness_ok\":{},\"domid\":{},\"iova_base\":\"{:#x}\",\"mapped_pa\":\"{:#x}\",\"canary_pa\":\"{:#x}\",\"dma_to_dev_ok\":{},\"dma_from_dev_ok\":{},\"mapped_dma_ok\":{},\"evts_after_mapped\":{},\"oob_dma_idle\":{},\"canary_intact\":{},\"oob_fault_logged\":{},\"window\":{},\"evt_count\":{},\"first_evt\":{},\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{}}}\n",
-        ok,
-        backend,
-        target.bus,
-        target.dev,
-        target.func,
-        target.vendor,
-        target.device,
-        bar0,
-        edu_id,
-        liveness_ok,
-        summary.domid,
-        DRIVER_DMA_IOVA_BASE,
-        mapped_pa,
-        canary_pa,
-        dma_to_dev_ok,
-        dma_from_dev_ok,
-        mapped_dma_ok,
-        evts_after_mapped,
-        oob_dma_idle,
-        canary_intact,
-        oob_fault_logged,
-        window_s,
-        summary.evt_count,
-        evt_s,
-        summary.attach_wait_ok,
-        summary.detach_wait_ok,
-        summary.quiesce_ok,
-        summary.cmd_restored,
-        summary.ram_disposition == RamDisposition::Reusable,
-        is_quarantined()
-    ))
+    let mut out = String::with_capacity(768);
+    write_iommu_driver_probe_json_into(
+        &IommuDriverProbeView {
+            ok,
+            backend,
+            bdf: (target.bus, target.dev, target.func),
+            pci_id: (target.vendor, target.device),
+            bar0,
+            edu_id,
+            liveness_ok,
+            domid: summary.domid,
+            iova_base: DRIVER_DMA_IOVA_BASE,
+            mapped_pa,
+            canary_pa,
+            dma_to_dev_ok,
+            dma_from_dev_ok,
+            mapped_dma_ok,
+            evts_after_mapped,
+            oob_dma_idle,
+            canary_intact,
+            oob_fault_logged,
+            window: window_view,
+            evt_count: summary.evt_count,
+            first_evt: summary.first_evt,
+            attach_wait_ok: summary.attach_wait_ok,
+            detach_wait_ok: summary.detach_wait_ok,
+            quiesce_ok: summary.quiesce_ok,
+            cmd_restored: summary.cmd_restored,
+            ram_reusable: summary.ram_disposition == RamDisposition::Reusable,
+            quarantined: is_quarantined(),
+        },
+        &mut out,
+    );
+    Ok(out)
 }
 
 /// Exercises exclusive RTX GPU handoff end-to-end: unloads active LLM/GSP state, quiesces and
@@ -3334,52 +3392,41 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         && summary.evt_count == 0
         && arena_bytes_after == 0
         && (!reinit_gsp || reinit_ok);
-    use core::fmt::Write;
     let flr_ms = flr.map_or(0, |f| f.elapsed_ms);
     let flr_tp = flr.is_some_and(|f| f.trans_pending_cleared);
     let mut out = String::with_capacity(512);
-    let _ = write!(
-        out,
-        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[",
-        ok, was_ready, info.mmio_base, summary.domid, summary.mapped_mib,
+    write_iommu_handoff_json_into(
+        &IommuHandoffView {
+            ok,
+            was_ready,
+            mmio_base: info.mmio_base,
+            domid: summary.domid,
+            mapped_mib: summary.mapped_mib,
+            devids: &summary.devids,
+            attach_wait_ok: summary.attach_wait_ok,
+            detach_wait_ok: summary.detach_wait_ok,
+            quiesce_ok: summary.quiesce_ok,
+            flr_attempted: summary.flr_attempted,
+            flr_ok: summary.flr_ok,
+            cmd_restored: summary.cmd_restored,
+            ram_reusable,
+            quarantined: is_quarantined(),
+            evt_count: summary.evt_count,
+            first_evt: summary.first_evt,
+            unload_ms,
+            unload_note: &unload_note,
+            flr_id: flr.map(|f| (f.vendor, f.device)),
+            flr_ms,
+            flr_tp_cleared: flr_tp,
+            boot0_after_flr,
+            gfw_ok,
+            gfw_ms,
+            reinit_ok,
+            reinit_ms,
+            reinit_note: &reinit_note,
+            arena_bytes_after,
+        },
+        &mut out,
     );
-    for (i, d) in summary.devids.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\"{d:#06x}\"");
-    }
-    let _ = write!(
-        out,
-        "],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{},\"evt_count\":{},\"first_evt\":",
-        summary.attach_wait_ok,
-        summary.detach_wait_ok,
-        summary.quiesce_ok,
-        summary.flr_attempted,
-        summary.flr_ok,
-        summary.cmd_restored,
-        ram_reusable,
-        is_quarantined(),
-        summary.evt_count,
-    );
-    match summary.first_evt {
-        Some(e) => {
-            let _ = write!(out, "[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]);
-        }
-        None => out.push_str("null"),
-    }
-    let _ = write!(out, ",\"unload_ms\":{},\"unload\":\"", unload_ms);
-    write_json_sanitized(&mut out, &unload_note);
-    let _ = write!(out, "\",\"flr_done\":{},\"flr_id\":\"", flr.is_some());
-    if let Some(f) = flr {
-        let _ = write!(out, "{:04x}:{:04x}", f.vendor, f.device);
-    }
-    let _ = write!(
-        out,
-        "\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"",
-        flr_ms, flr_tp, boot0_after_flr, gfw_ok, gfw_ms, reinit_ok, reinit_ms,
-    );
-    write_json_sanitized(&mut out, &reinit_note);
-    let _ = write!(out, "\",\"arena_bytes_after\":{}}}\n", arena_bytes_after);
     Ok(out)
 }

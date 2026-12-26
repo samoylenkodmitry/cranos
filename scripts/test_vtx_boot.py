@@ -750,6 +750,68 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_pci_smp_linux_probe (2-vCPU Linux 6.18.65 SMP + ACPI/IOAPIC/PCIe ECAM + VirtIO-Balloon 16 MiB reclaim).
+            psb_code, raw_psb = client.post_json("/vm/vtx_pci_smp_linux_probe", {})
+            psb_resp = json.loads(raw_psb)
+            print(
+                f"POST /vm/vtx_pci_smp_linux_probe -> HTTP {psb_code}: {json.dumps(psb_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert psb_resp["supported"] is True, psb_resp
+                assert psb_code in (200, 422), (psb_code, psb_resp)
+                if psb_code == 200:
+                    assert psb_resp["ok"] is True, psb_resp
+                    assert psb_resp["vcpu0_host_apic"] != psb_resp["vcpu1_host_apic"], psb_resp
+                    assert psb_resp["both_in_vmx_simultaneously"] is True, psb_resp
+                    assert psb_resp["online_cpus_text"].strip() == "0-1", psb_resp
+                    assert psb_resp["observed_cpu0"] == 0, psb_resp
+                    assert psb_resp["observed_cpu1"] == 1, psb_resp
+                    assert psb_resp["observed_cpu_back"] == 0, psb_resp
+                    assert psb_resp["smp_banner_seen"] is True, psb_resp
+                    assert psb_resp["acpi_verified"] is True, psb_resp
+                    assert psb_resp["ioapic_verified"] is True, psb_resp
+                    assert psb_resp["pcie_ecam_verified"] is True, psb_resp
+                    assert psb_resp["balloon_mmio_probed"] is True, psb_resp
+                    assert psb_resp["balloon_snapshot_crc_ok"] is True, psb_resp
+                    assert psb_resp["reclaimed_pages"] >= 4096, psb_resp
+                    assert psb_resp["reclaimed_2m_chunks"] >= 8, psb_resp
+                    assert psb_resp["lazy_unmap_splits"] >= 1, psb_resp
+                    assert (
+                        psb_resp["arena_bytes_before_inflate"]
+                        - psb_resp["arena_bytes_after_inflate"]
+                        >= 16 * 1024 * 1024
+                    ), psb_resp
+                    assert (
+                        psb_resp["arena_bytes_after_deflate"]
+                        == psb_resp["arena_bytes_before_inflate"]
+                    ), psb_resp
+                    assert psb_resp["deflate_writeback_ok"] is True, psb_resp
+                    assert psb_resp["arena_bytes_after"] == 0, psb_resp
+                    print(
+                        f"PASS Intel VT-x live 2-vCPU Linux 6.18.65 SMP + ACPI/IOAPIC/PCIe ECAM + VirtIO-Balloon reclaim: "
+                        f"cores=(apic {psb_resp['vcpu0_host_apic']} || apic {psb_resp['vcpu1_host_apic']}) "
+                        f"boot_us={psb_resp['linux_smp_boot_us']} online={psb_resp['online_cpus_text'].strip()!r} "
+                        f"migrate=({psb_resp['observed_cpu0']}->{psb_resp['observed_cpu1']}->{psb_resp['observed_cpu_back']}) "
+                        f"balloon_drv={psb_resp['linux_balloon_driver_ok']} "
+                        f"reclaimed={psb_resp['reclaimed_pages']}p/{psb_resp['arena_reclaimed_bytes']}B "
+                        f"splits={psb_resp['lazy_unmap_splits']} arena=({psb_resp['arena_bytes_before_inflate']}->"
+                        f"{psb_resp['arena_bytes_after_inflate']}->{psb_resp['arena_bytes_after_deflate']}->{psb_resp['arena_bytes_after']})",
+                        flush=True,
+                    )
+            else:
+                assert psb_code == 501, (psb_code, psb_resp)
+                assert psb_resp["supported"] is False, psb_resp
+                assert psb_resp["ok"] is False, psb_resp
+                assert isinstance(psb_resp["error"], str) and psb_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), psb_resp
+                print(
+                    f"PASS Intel VT-x PCI/SMP/Balloon probe non-VMX graceful fallback (HTTP 501): "
+                    f"{psb_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

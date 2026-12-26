@@ -157,9 +157,13 @@ pub struct Bar {
 /// Title bar with lights, a centered title and the window's own controls at the right.
 #[composable(no_skip)]
 pub fn TitleBar(height: f32, bar: Bar, trailing: impl Fn() + 'static) {
+    TitleBarInner(height, Rc::new(bar), Rc::new(trailing));
+}
+
+#[composable(no_skip)]
+fn TitleBarInner<F: Fn() + 'static>(height: f32, bar: Rc<Bar>, trailing: Rc<F>) {
     let p = palette();
-    let trailing = Rc::new(trailing);
-    let Bar { title, detail, active, maximized, actions, drag, inset } = bar;
+    let active = bar.active;
     Box(
         Modifier::empty()
             .fill_max_width()
@@ -167,42 +171,41 @@ pub fn TitleBar(height: f32, bar: Bar, trailing: impl Fn() + 'static) {
             .background(if active { p.title_bar } else { p.title_bar_inactive }),
         BoxSpec::default(),
         move || {
-            let (title, detail) = (title.clone(), detail.clone());
+            let bar_text = Rc::clone(&bar);
             Row(
-                Modifier::empty().fill_max_size().padding_symmetric(inset, 0.0),
+                Modifier::empty().fill_max_size().padding_symmetric(bar_text.inset, 0.0),
                 RowSpec::default()
                     .horizontal_arrangement(LinearArrangement::Center)
                     .vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
                     let ink = if active { p.label } else { p.label_tertiary };
-                    Label(title.clone(), strong(ink, size::BODY), Modifier::empty());
-                    if !detail.is_empty() {
+                    Label(bar_text.title.clone(), strong(ink, size::BODY), Modifier::empty());
+                    if !bar_text.detail.is_empty() {
                         Label(
-                            detail.clone(),
+                            bar_text.detail.clone(),
                             text(if active { p.label_secondary } else { p.label_tertiary }, size::CAPTION),
                             Modifier::empty().padding_each(space::S, 0.0, 0.0, 0.0),
                         );
                     }
                 },
             );
-            let actions = actions.clone();
-            let drag = drag.clone();
-            let trailing = trailing.clone();
+            let bar_ctl = Rc::clone(&bar);
+            let trailing = Rc::clone(&trailing);
             Row(
                 Modifier::empty().fill_max_size(),
                 RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
                 move || {
-                    TrafficLights(active, maximized, actions.clone());
+                    TrafficLights(active, bar_ctl.maximized, bar_ctl.actions.clone());
                     Box(
                         Modifier::empty()
                             .test_tag("window:title")
                             .weight(1.0)
                             .fill_max_height()
-                            .then(drag.clone()),
+                            .then(bar_ctl.drag.clone()),
                         BoxSpec::default(),
                         || {},
                     );
-                    let trailing = trailing.clone();
+                    let trailing = Rc::clone(&trailing);
                     Row(
                         Modifier::empty().padding_each(0.0, 0.0, space::S, 0.0),
                         RowSpec::default()
@@ -229,13 +232,13 @@ pub fn FramedBody(
     content: impl Fn() + 'static,
 ) {
     let corner = corner(bar.as_ref().is_some_and(|bar| bar.maximized));
+    let bar = bar.map(Rc::new);
     let (trailing, content) = (Rc::new(trailing), Rc::new(content));
     Box(body.fill_max_size().background(fill), BoxSpec::default(), move || {
-        let (bar, trailing, content) = (bar.clone(), Rc::clone(&trailing), Rc::clone(&content));
+        let (bar, trailing, content) = (bar.as_ref().map(Rc::clone), Rc::clone(&trailing), Rc::clone(&content));
         Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-            if let Some(bar) = bar.clone() {
-                let trailing = Rc::clone(&trailing);
-                TitleBar(height, bar, move || trailing());
+            if let Some(bar) = bar.as_ref().map(Rc::clone) {
+                TitleBarInner(height, bar, Rc::clone(&trailing));
                 Box(
                     Modifier::empty().fill_max_width().height(1.0).background(palette().separator),
                     BoxSpec::default(),
@@ -267,15 +270,13 @@ pub fn WindowEdge(corner: f32) {
     );
 }
 
-/// Places at the edges of a window that change its size. It is the only reader of the size
-/// besides `WindowSurface`.
-#[composable]
-pub fn ResizeEdges(state: WindowState) {
+/// Computes the 8 resize handle rectangles `(x, y, width, height, direction)` for a window of
+/// size `(w, h)` with zero heap allocations.
+pub const fn resize_edge_rects(w: f32, h: f32) -> [(f32, f32, f32, f32, WindowResizeDirection); 8] {
     const EDGE: f32 = 4.0;
     const CORNER: f32 = 10.0;
     const GRIP: f32 = 18.0;
-    let Size { width: w, height: h } = state.size();
-    for (x, y, width, height, direction) in [
+    [
         (CORNER, 0.0, w - 2.0 * CORNER, EDGE, WindowResizeDirection::North),
         (CORNER, h - EDGE, w - CORNER - GRIP, EDGE, WindowResizeDirection::South),
         (0.0, CORNER, EDGE, h - 2.0 * CORNER, WindowResizeDirection::West),
@@ -284,7 +285,15 @@ pub fn ResizeEdges(state: WindowState) {
         (w - 8.0, 0.0, 8.0, 8.0, WindowResizeDirection::NorthEast),
         (0.0, h - CORNER, CORNER, CORNER, WindowResizeDirection::SouthWest),
         (w - GRIP, h - GRIP, GRIP, GRIP, WindowResizeDirection::SouthEast),
-    ] {
+    ]
+}
+
+/// Places at the edges of a window that change its size. It is the only reader of the size
+/// besides `WindowSurface`.
+#[composable]
+pub fn ResizeEdges(state: WindowState) {
+    let Size { width: w, height: h } = state.size();
+    for (x, y, width, height, direction) in resize_edge_rects(w, h) {
         if width > 0.0 && height > 0.0 {
             Box(
                 Modifier::empty()

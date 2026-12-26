@@ -9,6 +9,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use cranos_runtime::openai_sse::{
+    push_i32_dec, push_json_escape_loose, push_u64_dec, write_desktop_window_json_into,
+};
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::system_config::BootApp;
 use cranos_runtime::user_message::NetFailure;
@@ -118,6 +121,38 @@ impl AppId {
             Self::ComposeApp => "Apps",
             Self::Guest => "Guest",
             Self::CranVr => "CranVR",
+        }
+    }
+
+    pub const fn dock_label_lower(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Kiwix => "kiwix",
+            Self::Files => "files",
+            Self::Editor => "code",
+            Self::Web => "web",
+            Self::Models => "models",
+            Self::Triage => "system",
+            Self::Terminal => "term",
+            Self::ComposeApp => "apps",
+            Self::Guest => "guest",
+            Self::CranVr => "cranvr",
+        }
+    }
+
+    pub const fn native_catalog_id(self) -> &'static str {
+        match self {
+            Self::Chat => "native:chat",
+            Self::Kiwix => "native:kiwix",
+            Self::Files => "native:files",
+            Self::Editor => "native:code",
+            Self::Web => "native:web",
+            Self::Models => "native:models",
+            Self::Triage => "native:system",
+            Self::Terminal => "native:term",
+            Self::ComposeApp => "native:apps",
+            Self::Guest => "native:guest",
+            Self::CranVr => "native:cranvr",
         }
     }
 
@@ -529,10 +564,19 @@ impl DesktopState {
         top: Option<(&str, Option<cranpose::WindowState>)>,
     ) -> bool {
         let next_state = top.and_then(|(_, st)| st);
-        let next_title = top.map(|(t, _)| String::from(t));
-        if self.active_native_window != next_state || self.active_native_title != next_title {
+        let next_title_str = top.map(|(t, _)| t);
+        if self.active_native_window != next_state
+            || self.active_native_title.as_deref() != next_title_str
+        {
             self.active_native_window = next_state;
-            self.active_native_title = next_title;
+            match (&mut self.active_native_title, next_title_str) {
+                (Some(buf), Some(t)) => {
+                    buf.clear();
+                    buf.push_str(t);
+                }
+                (slot, Some(t)) => *slot = Some(String::from(t)),
+                (slot, None) => *slot = None,
+            }
             self.bump_focus_gen();
             self.open_menubar_menu = None;
             true
@@ -839,43 +883,45 @@ impl DesktopState {
         self.close_popovers();
     }
 
-    /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint order.
-    pub fn visible_rects(&self) -> Vec<(AppId, WinRect)> {
-        let vis: Vec<AppId> = self
-            .z_order
-            .iter()
-            .copied()
-            .filter(|&id| self.is_visible(id))
-            .collect();
-        if vis.is_empty() {
-            return Vec::new();
+    /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint
+    /// order directly into `out` with zero temporary heap allocations.
+    pub fn visible_rects_into(&self, out: &mut Vec<(AppId, WinRect)>) {
+        out.clear();
+        let mut vis = [AppId::Chat; APP_COUNT];
+        let mut n = 0usize;
+        for &id in &self.z_order {
+            if self.is_visible(id) && n < APP_COUNT {
+                vis[n] = id;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
         }
         let ws_w = self.workspace_w();
         let ws_h = self.workspace_h();
         if self.layout == LayoutMode::Floating {
-            return vis
-                .into_iter()
-                .map(|id| {
-                    let w = self.windows[id.index()];
-                    let r = if w.maximized {
-                        SnapZone::Maximize.rect_for(ws_w, ws_h)
-                    } else {
-                        w.rect
-                    };
-                    (id, r)
-                })
-                .collect();
+            out.reserve(n);
+            for &id in &vis[..n] {
+                let w = self.windows[id.index()];
+                let r = if w.maximized {
+                    SnapZone::Maximize.rect_for(ws_w, ws_h)
+                } else {
+                    w.rect
+                };
+                out.push((id, r));
+            }
+            return;
         }
         // Tiled layout: master-left + stacked-right (stable order by AppId so clicking focus does not jump windows).
-        let mut ordered = vis;
-        ordered.sort_by_key(|id| id.index());
+        let ordered = &mut vis[..n];
+        ordered.sort_unstable_by_key(|id| id.index());
         let x0 = WORKSPACE_PAD;
         let y0 = WORKSPACE_PAD;
         let avail_w = (ws_w - WORKSPACE_PAD * 2.0).max(MIN_WIN_W);
         let avail_h = (ws_h - WORKSPACE_PAD * 2.0).max(MIN_WIN_H);
-        let n = ordered.len();
         if n == 1 {
-            return vec![(
+            out.push((
                 ordered[0],
                 WinRect {
                     x: x0,
@@ -883,11 +929,12 @@ impl DesktopState {
                     w: avail_w,
                     h: avail_h,
                 },
-            )];
+            ));
+            return;
         }
         let left_w = ((avail_w - TILE_GAP) * 0.5).floor();
         let right_w = avail_w - TILE_GAP - left_w;
-        let mut out = Vec::with_capacity(n);
+        out.reserve(n);
         out.push((
             ordered[0],
             WinRect {
@@ -916,6 +963,12 @@ impl DesktopState {
                 },
             ));
         }
+    }
+
+    /// Computes effective workspace-local rectangles `(AppId, WinRect)` in back-to-front paint order.
+    pub fn visible_rects(&self) -> Vec<(AppId, WinRect)> {
+        let mut out = Vec::new();
+        self.visible_rects_into(&mut out);
         out
     }
 
@@ -1459,50 +1512,84 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         LayoutMode::Tiled => "tiled",
     };
     let foc = d.focused().map(AppId::dock_label).unwrap_or("none");
-    let ctx_json = match d.context_menu {
-        Some((cx, cy)) => alloc::format!("{{\"x\":{},\"y\":{}}}", cx as i32, cy as i32),
-        None => String::from("null"),
-    };
     let wifi_snap = s.wifi.redacted_snapshot();
     let wifi_live = crate::wifi::status_info();
     let wifi_notice = wifi_snap
         .notice
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
-    let mut out = alloc::format!(
-        "{{\"ok\":true,\"layout\":\"{}\",\"workspace\":{},\"focused\":\"{}\",\"active_input\":\"{}\",\"wifi_form\":{{\"ssid\":\"{}\",\"passphrase_len\":{},\"notice\":\"{}\"}},\"models_scanned\":{},\"launcher\":{},\"launcher_query\":\"{}\",\"power_menu\":{},\"clipboard_open\":{},\"clock\":\"{}\",\"calendar\":\"{}\",\"keyboard_layout\":\"{}\",\"caps_lock\":{},\"context_menu\":{},\"gpu_label\":\"{}\",\"dock_apps\":[\"launcher\"",
-        lay,
-        d.active_ws + 1,
-        foc,
-        d.active_input.as_str(),
-        crate::tools::json_escape(&wifi_snap.ssid_input),
-        wifi_snap.passphrase_len,
-        crate::tools::json_escape(&wifi_notice),
-        s.models_scanned,
-        d.launcher.is_some(),
-        crate::tools::json_escape(d.launcher.as_ref().map_or("", |l| &l.query)),
-        d.power_menu_open,
-        d.clipboard_open,
-        crate::tools::json_escape(&d.clock_text),
-        d.calendar.map_or_else(String::new, |page| page.title()),
-        d.keyboard.layout.id(),
-        d.keyboard.caps_lock,
-        ctx_json,
-        d.gpu.label()
-    );
-    for name in crate::dock_ui::program_names(d) {
-        out.push_str(&alloc::format!(",\"{name}\""));
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\"ok\":true,\"layout\":\"");
+    out.push_str(lay);
+    out.push_str("\",\"workspace\":");
+    push_u64_dec(&mut out, (d.active_ws + 1) as u64);
+    out.push_str(",\"focused\":\"");
+    out.push_str(foc);
+    out.push_str("\",\"active_input\":\"");
+    out.push_str(d.active_input.as_str());
+    out.push_str("\",\"wifi_form\":{\"ssid\":\"");
+    push_json_escape_loose(&mut out, &wifi_snap.ssid_input);
+    out.push_str("\",\"passphrase_len\":");
+    push_u64_dec(&mut out, wifi_snap.passphrase_len as u64);
+    out.push_str(",\"notice\":\"");
+    push_json_escape_loose(&mut out, &wifi_notice);
+    out.push_str("\"},\"models_scanned\":");
+    out.push_str(if s.models_scanned { "true" } else { "false" });
+    out.push_str(",\"launcher\":");
+    out.push_str(if d.launcher.is_some() { "true" } else { "false" });
+    out.push_str(",\"launcher_query\":\"");
+    push_json_escape_loose(&mut out, d.launcher.as_ref().map_or("", |l| &l.query));
+    out.push_str("\",\"power_menu\":");
+    out.push_str(if d.power_menu_open { "true" } else { "false" });
+    out.push_str(",\"clipboard_open\":");
+    out.push_str(if d.clipboard_open { "true" } else { "false" });
+    out.push_str(",\"clock\":\"");
+    push_json_escape_loose(&mut out, &d.clock_text);
+    out.push_str("\",\"calendar\":\"");
+    if let Some(page) = d.calendar {
+        out.push_str(&page.title());
     }
-    let pictures: Vec<String> = crate::program_icons::names().iter().map(|name| alloc::format!("\"{name}\"")).collect();
-    out.push_str(&alloc::format!("],\"pictures\":[{}],\"windows\":[", pictures.join(",")));
+    out.push_str("\",\"keyboard_layout\":\"");
+    out.push_str(d.keyboard.layout.id());
+    out.push_str("\",\"caps_lock\":");
+    out.push_str(if d.keyboard.caps_lock { "true" } else { "false" });
+    out.push_str(",\"context_menu\":");
+    if let Some((cx, cy)) = d.context_menu {
+        out.push_str("{\"x\":");
+        push_i32_dec(&mut out, cx as i32);
+        out.push_str(",\"y\":");
+        push_i32_dec(&mut out, cy as i32);
+        out.push('}');
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"gpu_label\":\"");
+    out.push_str(&d.gpu.label());
+    out.push_str("\",\"dock_apps\":[\"launcher\"");
+    for name in crate::dock_ui::program_names(d) {
+        out.push_str(",\"");
+        out.push_str(&name);
+        out.push('"');
+    }
+    out.push_str("],\"pictures\":[");
+    for (i, name) in crate::program_icons::names().iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
+    }
+    out.push_str("],\"windows\":[");
     for (i, id) in ALL_APPS.iter().enumerate() {
         let w = d.windows[id.index()];
         if i > 0 {
             out.push(',');
         }
-        out.push_str(&alloc::format!(
-            "{{\"app\":\"{}\",\"ws\":{},\"open\":{},\"minimized\":{},\"maximized\":{},\"x\":{},\"y\":{},\"w\":{},\"h\":{}}}",
-            id.dock_label().to_ascii_lowercase(),
+        write_desktop_window_json_into(
+            &mut out,
+            id.dock_label_lower(),
             w.workspace + 1,
             w.open,
             w.minimized,
@@ -1510,23 +1597,49 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
             w.rect.x as i32,
             w.rect.y as i32,
             w.rect.w as i32,
-            w.rect.h as i32
-        ));
+            w.rect.h as i32,
+        );
     }
     let ps = crate::fb::ui_present_stats();
     let (v2_foc_id, managed_rows, dock_task_rows) = crate::live_window::v2_desktop_state_json();
-    let foc_wid_json = match v2_foc_id.or_else(|| d.focused().map(|id| id.index() as u64 + 1)) {
-        Some(id) => alloc::format!("{id}"),
-        None => String::from("null"),
-    };
-    out.push_str(&alloc::format!(
-        "],\"focused_window_id\":{},\"recovery_desktop\":{},\"managed_windows\":[{}],\"dock_tasks\":[{}],\"ui_present\":{{\"mode\":\"{}\",\"last_us\":{},\"avg_us\":{},\"gpu_blits\":{},\"cpu_blits\":{},\"total_bytes\":{}}}}}\n",
-        foc_wid_json,
-        crate::win_agent_host::recovery_desktop_active(),
-        managed_rows.join(","),
-        dock_task_rows.join(","),
-        ps.mode, ps.last_us, ps.avg_us, ps.gpu_blits, ps.cpu_blits, ps.total_bytes
-    ));
+    out.push_str("],\"focused_window_id\":");
+    match v2_foc_id.or_else(|| d.focused().map(|id| id.index() as u64 + 1)) {
+        Some(id) => push_u64_dec(&mut out, id),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"recovery_desktop\":");
+    out.push_str(if crate::win_agent_host::recovery_desktop_active() {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"managed_windows\":[");
+    for (i, row) in managed_rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(row);
+    }
+    out.push_str("],\"dock_tasks\":[");
+    for (i, row) in dock_task_rows.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(row);
+    }
+    out.push_str("],\"ui_present\":{\"mode\":\"");
+    out.push_str(ps.mode);
+    out.push_str("\",\"last_us\":");
+    push_u64_dec(&mut out, ps.last_us);
+    out.push_str(",\"avg_us\":");
+    push_u64_dec(&mut out, ps.avg_us);
+    out.push_str(",\"gpu_blits\":");
+    push_u64_dec(&mut out, ps.gpu_blits);
+    out.push_str(",\"cpu_blits\":");
+    push_u64_dec(&mut out, ps.cpu_blits);
+    out.push_str(",\"total_bytes\":");
+    push_u64_dec(&mut out, ps.total_bytes);
+    out.push_str("}}\n");
     out
 }
 

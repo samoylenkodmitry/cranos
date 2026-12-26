@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::text_edit::TextEdit;
 use cranpose::prelude::*;
 use cranpose_ui::text::{AnnotatedString, SpanStyle, TextLayoutOptions, prepare_text_layout};
@@ -155,6 +156,29 @@ pub fn Switch(tag: String, name: String, on: bool, on_toggle: impl Fn() + 'stati
     );
 }
 
+/// Formats a segment button test tag (`"{base}:{index}"`) directly into `out` with zero
+/// `core::fmt` overhead and zero heap allocations when `out` has capacity.
+#[inline]
+pub fn segment_tag_into(out: &mut String, base: &str, index: usize) {
+    out.clear();
+    if base.is_empty() {
+        return;
+    }
+    out.push_str(base);
+    out.push(':');
+    push_u64_dec(out, index as u64);
+}
+
+/// Formats a pop-up button content description (`"{name}: {value}"`) directly into `out` with zero
+/// `core::fmt` overhead and zero heap allocations when `out` has capacity.
+#[inline]
+pub fn popup_description_into(out: &mut String, name: &str, value: &str) {
+    out.clear();
+    out.push_str(name);
+    out.push_str(": ");
+    out.push_str(value);
+}
+
 /// A row of two or more choices. One of them is selected.
 #[composable]
 pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: impl Fn(usize) + 'static) {
@@ -168,13 +192,14 @@ pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: im
             .padding(2.0),
         RowSpec::default().vertical_alignment(VerticalAlignment::CenterVertically),
         move || {
+            let mut seg_tag = String::with_capacity(if tag.is_empty() { 0 } else { tag.len() + 8 });
             for (index, label) in labels.iter().enumerate() {
                 let label = label.clone();
                 let choose = Rc::clone(&on_select);
                 let on = index == selected;
-                let name = if tag.is_empty() { String::new() } else { format!("{tag}:{index}") };
+                segment_tag_into(&mut seg_tag, &tag, index);
                 Button(
-                    tagged(Modifier::empty(), &name)
+                    tagged(Modifier::empty(), &seg_tag)
                         .semantics(move |c| c.selected = Some(on))
                         .fill_max_height()
                         .background(if on { p.control_pressed } else { Color::TRANSPARENT })
@@ -196,9 +221,11 @@ pub fn Segments(tag: String, labels: Vec<String>, selected: usize, on_select: im
 #[composable]
 pub fn PopUpButton(tag: String, name: String, value: String, on_click: impl Fn() + 'static) {
     let p = palette();
+    let mut desc = String::with_capacity(name.len() + value.len() + 2);
+    popup_description_into(&mut desc, &name, &value);
     Button(
         tagged(Modifier::empty(), &tag)
-            .content_description(format!("{name}: {value}"))
+            .content_description(desc)
             .height(metric::CONTROL_H)
             .background(p.control)
             .rounded_corners(radius::CONTROL)
@@ -291,13 +318,17 @@ pub fn CursorText(value: String, selected: Range<usize>, cursor: Option<usize>, 
         .pop()
         .append(&value[selected.end..])
         .to_annotated_string();
-    let (plain, look) = (shown.clone(), style.clone());
+    let (plain, look) = if cursor.is_some() {
+        (Some(shown.clone()), Some(style.clone()))
+    } else {
+        (None, None)
+    };
     let modifier = modifier.draw_behind(move |scope| {
-        let Some(cursor) = cursor else {
+        let (Some(cursor), Some(plain), Some(look)) = (cursor, &plain, &look) else {
             return;
         };
         let room = (!one_line).then_some(scope.size().width);
-        let place = prepare_text_layout(&plain, &look, TextLayoutOptions::default(), room).layout.cursor_rect(cursor);
+        let place = prepare_text_layout(plain, look, TextLayoutOptions::default(), room).layout.cursor_rect(cursor);
         scope.draw_rect_at(Rect { width: 1.5, ..place }, Brush::solid(accent));
     });
     let (overflow, lines) = if one_line { (TextOverflow::Ellipsis, 1) } else { (TextOverflow::Clip, usize::MAX) };
@@ -336,12 +367,12 @@ pub(crate) fn FieldText(
             let from = edit.map_or(0, |edit| first_visible(&value, first.get(), edit.cursor(), |part| text_width(part, size) <= room));
             first.set(from);
             let style = text(p.label, size);
-            let line = AnnotatedString::from(&value[from..]);
             let (shown, look) = (String::from(&value[from..]), style.clone());
             mouse.show(Shown {
                 text: value.clone(),
                 edit,
                 spot: Box::new(move |at| {
+                    let line = AnnotatedString::from(shown.as_str());
                     let layout = prepare_text_layout(&line, &look, TextLayoutOptions::default(), None);
                     Spot::in_layout(&shown, &layout, Point { y: 0.0, ..at }).after(from)
                 }),

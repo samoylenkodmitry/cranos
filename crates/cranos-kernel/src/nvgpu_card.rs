@@ -1814,37 +1814,54 @@ impl SharedCardState {
         Ok(target)
     }
 
-    pub fn wait_compute_sem(&mut self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
-        let now0 = cpu::now_nanos();
-        let deadline = now0.saturating_add(timeout_ms.saturating_mul(1_000_000));
-        let mut last_pump = now0;
-        loop {
-            match self.compute_q.has_ended(target) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {
-                    if gpu_bridge::card_is_lost() {
-                        self.lost = true;
-                        return Err(format!("{label}: compute worker lost"));
-                    }
-                    let now = cpu::now_nanos();
-                    if now >= deadline {
-                        let (info, st) = self.read_error_words(0);
-                        self.lost = true;
-                        Self::log_recent_service_dmesg(label);
-                        return Err(format!("{label}: compute timeout (target={target}, err={info}/{st:#x})"));
-                    }
-                    if now.saturating_sub(last_pump) >= 8_000_000 {
-                        crate::fb::pump_live_without_net();
-                        last_pump = now;
-                    }
-                    core::hint::spin_loop();
-                }
-                Err(err) => {
-                    self.lost = true;
-                    return Err(format!("{label}: compute queue error {err:?}"));
-                }
+    /// Check exactly once. A late host poll must still accept a completed fence.
+    pub fn poll_compute_sem(&mut self, target: u32, deadline: u64, label: &str) -> Result<bool, String> {
+        if self.is_lost() {
+            self.lost = true;
+            return Err(format!("{label}: compute worker lost"));
+        }
+        match self.compute_q.has_ended(target) {
+            Ok(true) => Ok(true),
+            Ok(false) if cpu::now_nanos() < deadline => Ok(false),
+            Ok(false) => {
+                let (info, st) = self.read_error_words(0);
+                self.lost = true;
+                Self::log_recent_service_dmesg(label);
+                Err(format!("{label}: compute timeout (target={target}, err={info}/{st:#x})"))
+            }
+            Err(err) => {
+                self.lost = true;
+                Err(format!("{label}: compute queue error {err:?}"))
             }
         }
+    }
+
+    pub fn wait_compute_sem(&mut self, target: u32, timeout_ms: u64, label: &str) -> Result<(), String> {
+        let mut last_pump = cpu::now_nanos();
+        let deadline = last_pump.saturating_add(timeout_ms.saturating_mul(1_000_000));
+        while !self.poll_compute_sem(target, deadline, label)? {
+            let now = cpu::now_nanos();
+            if now.saturating_sub(last_pump) >= 8_000_000 {
+                crate::fb::pump_live_without_net();
+                last_pump = now;
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    pub fn submit_qmd_chain_checked(
+        &mut self,
+        first_qmd_va: u64,
+        target: u32,
+        label: &str,
+    ) -> Result<(), String> {
+        let actual = self.submit_qmd_chain_async(first_qmd_va)?;
+        if actual != target {
+            self.lost = true;
+            return Err(format!("{label}: compute fence mismatch (expected {target}, sent {actual})"));
+        }
+        Ok(())
     }
 
     pub fn submit_qmd_chain_sync(
@@ -1854,11 +1871,7 @@ impl SharedCardState {
         timeout_ms: u64,
         label: &str,
     ) -> Result<(), String> {
-        let actual = self.submit_qmd_chain_async(first_qmd_va)?;
-        if actual != target {
-            self.lost = true;
-            return Err(format!("{label}: compute fence mismatch (expected {target}, sent {actual})"));
-        }
+        self.submit_qmd_chain_checked(first_qmd_va, target, label)?;
         self.wait_compute_sem(target, timeout_ms, label)
     }
 

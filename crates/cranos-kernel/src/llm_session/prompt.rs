@@ -19,7 +19,7 @@ impl Prompt {
         }
     }
 
-    /// The desktop thread can run one synchronous token per pass. Only a
+    /// The desktop can have one dense token in flight. Only a
     /// successful forward commits the slice, so a retry sees the same token.
     pub fn desktop_slice(&self) -> (&[u32], LogitsMode) {
         let end = (self.cursor + 1).min(self.tokens.len());

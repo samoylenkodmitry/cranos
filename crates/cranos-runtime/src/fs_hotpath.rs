@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Zero-allocation ext4, NTFS, FAT32, GPT, and block-DMA metadata parsing, binary-search
-//! extent lookup, contiguous run coalescing, streaming data-run decoding, and UTF-16LE matching.
+//! Zero-allocation ext4, NTFS, FAT32, exFAT, ISO-9660/Joliet, GPT, and block-DMA metadata
+//! parsing, binary-search extent lookup, contiguous run coalescing, streaming data-run decoding,
+//! and UTF-16LE/UTF-16BE matching.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -1075,5 +1076,446 @@ pub fn plan_sector_dma_transfer(
         aligned_sectors,
         aligned_dst_off: head_bytes,
         tail_bytes,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// exFAT zero-allocation directory scanner & UTF-16LE helpers
+// ---------------------------------------------------------------------------
+
+/// Compact metadata for one matched exFAT directory entry (zero heap allocations).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExfatRawEntry {
+    pub is_dir: bool,
+    pub size: u64,
+    pub valid_size: u64,
+    pub first_cluster: u32,
+    pub no_fat_chain: bool,
+}
+
+/// Outcome of scanning one exFAT directory cluster buffer for a target name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExfatDirSearch {
+    Found(ExfatRawEntry),
+    EndOfDir,
+    Continue,
+}
+
+/// Decodes a slice of native `u16` UTF-16 code units into a single pre-sized `String` with
+/// an ASCII fast path (matching `String::from_utf16_lossy` bit-for-bit).
+pub fn decode_utf16_units_fast(units: &[u16]) -> String {
+    let mut out = String::with_capacity(units.len());
+    decode_utf16_units_into(units, &mut out);
+    out
+}
+
+/// Zero-allocation equivalence check comparing native UTF-16 code units against `target`
+/// ASCII case-insensitively (matching `String::from_utf16_lossy(units).eq_ignore_ascii_case(target)`).
+#[inline]
+pub fn utf16_units_eq_ignore_ascii_case(units: &[u16], target: &str) -> bool {
+    if target.is_ascii() {
+        if units.len() != target.len() {
+            return false;
+        }
+        return units
+            .iter()
+            .zip(target.as_bytes())
+            .all(|(&u, &b)| u <= 0x7F && (u as u8).eq_ignore_ascii_case(&b));
+    }
+    utf16_slice_eq_ignore_ascii_case(units, target)
+}
+
+/// Scans an exFAT directory buffer for a Volume Label (`0x83`) entry and decodes its label.
+pub fn exfat_find_volume_label(cbuf: &[u8]) -> Option<String> {
+    let (slots, _) = cbuf.as_chunks::<32>();
+    for e in slots {
+        if e[0] == 0x00 {
+            break;
+        }
+        if e[0] == 0x83 {
+            let n = usize::from(e[1]).min(11);
+            let mut units = [0u16; 11];
+            for (k, u) in units.iter_mut().take(n).enumerate() {
+                *u = le16(e, 2 + k * 2);
+            }
+            return Some(decode_utf16_units_fast(&units[..n]));
+        }
+    }
+    None
+}
+
+/// Cross-cluster streaming exFAT directory scanner matching `0x85 -> 0xC0 -> 0xC1*` entry sets
+/// against a target filename with zero heap allocations.
+#[derive(Clone, Debug)]
+pub struct ExfatDirScanner {
+    pending_sec_total: u8,
+    pending_sec_seen: u8,
+    pending_is_dir: bool,
+    pending_c0_valid: bool,
+    pending_c1_stopped: bool,
+    pending_no_fat_chain: bool,
+    pending_name_expected: u8,
+    pending_name_len: u8,
+    pending_size: u64,
+    pending_valid_size: u64,
+    pending_first_cluster: u32,
+    name_units: [u16; 255],
+}
+
+impl Default for ExfatDirScanner {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExfatDirScanner {
+    /// Creates a fresh exFAT directory entry-set scanner.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            pending_sec_total: 0,
+            pending_sec_seen: 0,
+            pending_is_dir: false,
+            pending_c0_valid: false,
+            pending_c1_stopped: false,
+            pending_no_fat_chain: false,
+            pending_name_expected: 0,
+            pending_name_len: 0,
+            pending_size: 0,
+            pending_valid_size: 0,
+            pending_first_cluster: 0,
+            name_units: [0; 255],
+        }
+    }
+
+    #[inline]
+    fn reset_pending(&mut self) {
+        self.pending_sec_total = 0;
+        self.pending_sec_seen = 0;
+        self.pending_c0_valid = false;
+        self.pending_c1_stopped = false;
+        self.pending_name_len = 0;
+    }
+
+    /// Scans one exFAT directory cluster buffer for `target` (ASCII case-insensitive),
+    /// returning immediately on match or `0x00` end-of-directory marker.
+    pub fn scan_cluster(&mut self, cbuf: &[u8], target: &str) -> ExfatDirSearch {
+        let (slots, _) = cbuf.as_chunks::<32>();
+        for e in slots {
+            if self.pending_sec_total > 0 {
+                self.pending_sec_seen += 1;
+                if self.pending_sec_seen == 1 {
+                    if e[0] == 0xC0 {
+                        self.pending_c0_valid = true;
+                        self.pending_no_fat_chain = (e[1] & 0x02) != 0;
+                        self.pending_name_expected = e[3];
+                        let valid_size = le64(e, 8);
+                        self.pending_first_cluster = le32(e, 20);
+                        let size = le64(e, 24);
+                        self.pending_size = size;
+                        self.pending_valid_size = valid_size.min(size);
+                    }
+                } else if self.pending_c0_valid && !self.pending_c1_stopped {
+                    if e[0] == 0xC1 {
+                        let expected = usize::from(self.pending_name_expected).min(255);
+                        let mut cur = usize::from(self.pending_name_len);
+                        for k in 0..15 {
+                            if cur >= expected {
+                                break;
+                            }
+                            self.name_units[cur] = le16(e, 2 + k * 2);
+                            cur += 1;
+                        }
+                        self.pending_name_len = cur as u8;
+                    } else {
+                        self.pending_c1_stopped = true;
+                    }
+                }
+                if self.pending_sec_seen == self.pending_sec_total {
+                    let matched = self.pending_c0_valid
+                        && self.pending_name_len > 0
+                        && utf16_units_eq_ignore_ascii_case(
+                            &self.name_units[..usize::from(self.pending_name_len)],
+                            target,
+                        );
+                    let entry = ExfatRawEntry {
+                        is_dir: self.pending_is_dir,
+                        size: self.pending_size,
+                        valid_size: self.pending_valid_size,
+                        first_cluster: self.pending_first_cluster,
+                        no_fat_chain: self.pending_no_fat_chain,
+                    };
+                    self.reset_pending();
+                    if matched {
+                        return ExfatDirSearch::Found(entry);
+                    }
+                }
+                continue;
+            }
+
+            let etype = e[0];
+            if etype == 0x00 {
+                return ExfatDirSearch::EndOfDir;
+            }
+            if etype == 0x85 && e[1] >= 2 {
+                self.pending_sec_total = e[1];
+                self.pending_sec_seen = 0;
+                self.pending_is_dir = (le16(e, 4) & 0x10) != 0;
+                self.pending_c0_valid = false;
+                self.pending_c1_stopped = false;
+                self.pending_name_expected = 0;
+                self.pending_name_len = 0;
+            }
+        }
+        ExfatDirSearch::Continue
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO-9660 / Joliet UTF-16BE / Rock Ridge / Ventoy zero-allocation helpers
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn utf8_lossy_eq_ignore_ascii_case(raw: &[u8], target: &str) -> bool {
+    if raw.is_ascii() {
+        return raw.len() == target.len() && raw.eq_ignore_ascii_case(target.as_bytes());
+    }
+    let mut target_chars = target.chars();
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let Some(tc) = target_chars.next() else {
+                return false;
+            };
+            let matched = if c.is_ascii() && tc.is_ascii() {
+                (c as u8).eq_ignore_ascii_case(&(tc as u8))
+            } else {
+                c == tc
+            };
+            if !matched {
+                return false;
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            let Some(tc) = target_chars.next() else {
+                return false;
+            };
+            if tc != char::REPLACEMENT_CHARACTER {
+                return false;
+            }
+        }
+    }
+    target_chars.next().is_none()
+}
+
+/// Zero-allocation equivalence check matching an ISO-9660 raw file identifier (stripping
+/// `;version` suffix and trailing `.`) against `target` ASCII case-insensitively.
+pub fn iso9660_ascii_name_eq_ignore_ascii_case(raw: &[u8], target: &str) -> bool {
+    let semi = raw.iter().position(|&b| b == b';').unwrap_or(raw.len());
+    let mut base = &raw[..semi];
+    while base.last() == Some(&b'.') {
+        base = &base[..base.len() - 1];
+    }
+    if base.is_empty() {
+        return false;
+    }
+    utf8_lossy_eq_ignore_ascii_case(base, target)
+}
+
+/// Zero-allocation equivalence check matching a Rock Ridge `NM` byte slice against `target`
+/// ASCII case-insensitively (identical to `String::from_utf8_lossy(nm).eq_ignore_ascii_case(target)`).
+#[inline]
+pub fn iso9660_rr_name_eq_ignore_ascii_case(nm_bytes: &[u8], target: &str) -> bool {
+    !nm_bytes.is_empty() && utf8_lossy_eq_ignore_ascii_case(nm_bytes, target)
+}
+
+#[inline]
+fn trim_joliet_utf16be_slice(raw_utf16be: &[u8]) -> &[[u8; 2]] {
+    let (mut units, _) = raw_utf16be.as_chunks::<2>();
+    if let Some(semi) = units.iter().position(|&u| u == [0x00, b';']) {
+        units = &units[..semi];
+    }
+    while units.last() == Some(&[0x00, b'.']) {
+        units = &units[..units.len() - 1];
+    }
+    units
+}
+
+/// Zero-allocation equivalence check matching a Joliet UTF-16BE file identifier (stripping
+/// `;version` and trailing `.`) against `target` ASCII case-insensitively.
+pub fn iso9660_joliet_name_eq_ignore_ascii_case(raw_utf16be: &[u8], target: &str) -> bool {
+    let units = trim_joliet_utf16be_slice(raw_utf16be);
+    if units.is_empty() {
+        return false;
+    }
+    if target.is_ascii() {
+        if units.len() != target.len() {
+            return false;
+        }
+        return units
+            .iter()
+            .zip(target.as_bytes())
+            .all(|(&[hi, lo], &b)| hi == 0 && lo.eq_ignore_ascii_case(&b));
+    }
+    let mut decoded = core::char::decode_utf16(units.iter().map(|&u| u16::from_be_bytes(u)));
+    let mut target_chars = target.chars();
+    loop {
+        match (decoded.next(), target_chars.next()) {
+            (None, None) => return true,
+            (Some(res), Some(tc)) => {
+                let dc = res.unwrap_or(char::REPLACEMENT_CHARACTER);
+                let matched = if dc.is_ascii() && tc.is_ascii() {
+                    (dc as u8).eq_ignore_ascii_case(&(tc as u8))
+                } else {
+                    dc == tc
+                };
+                if !matched {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Decodes a Joliet UTF-16BE identifier (stripping `;version` and trailing `.`) into a single
+/// pre-sized `String` without an intermediate `Vec<u16>` allocation.
+pub fn decode_iso9660_joliet_name(raw_utf16be: &[u8]) -> String {
+    let units = trim_joliet_utf16be_slice(raw_utf16be);
+    let mut out = String::with_capacity(units.len());
+    let mut idx = 0usize;
+    while idx < units.len() {
+        let [hi, lo] = units[idx];
+        if hi != 0 || lo >= 0x80 {
+            break;
+        }
+        out.push(lo as char);
+        idx += 1;
+    }
+    if idx < units.len() {
+        for r in core::char::decode_utf16(units[idx..].iter().map(|&u| u16::from_be_bytes(u))) {
+            out.push(r.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+    }
+    out
+}
+
+/// Parsed zero-copy view of one ISO-9660 directory record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsoDirRecord<'a> {
+    pub ext_off: u64,
+    pub ext_len: u64,
+    pub is_dir: bool,
+    pub more_extents: bool,
+    pub id: &'a [u8],
+    pub system_use: &'a [u8],
+}
+
+/// Result of stepping one ISO-9660 directory record at byte offset `pos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsoRecordStep<'a> {
+    Record(IsoDirRecord<'a>, usize),
+    Skip(usize),
+    End,
+}
+
+/// Parses one ISO-9660 directory record at `pos` inside `buf`, skipping sector padding and
+/// `.` / `..` root markers fail-closed with zero allocations.
+pub fn parse_iso9660_dir_record(buf: &[u8], pos: usize, block_size: usize) -> IsoRecordStep<'_> {
+    if pos >= buf.len() || block_size == 0 {
+        return IsoRecordStep::End;
+    }
+    let rlen = usize::from(buf[pos]);
+    if rlen == 0 {
+        let next = ((pos / block_size) + 1).saturating_mul(block_size);
+        return if next < buf.len() {
+            IsoRecordStep::Skip(next)
+        } else {
+            IsoRecordStep::End
+        };
+    }
+    if rlen < 34 || pos.saturating_add(rlen) > buf.len() {
+        return IsoRecordStep::End;
+    }
+    let rec = &buf[pos..pos + rlen];
+    let next_pos = pos + rlen;
+    let id_len = usize::from(rec[32]);
+    if 33 + id_len > rlen {
+        return IsoRecordStep::Skip(next_pos);
+    }
+    let id = &rec[33..33 + id_len];
+    if id_len == 1 && (id[0] == 0 || id[0] == 1) {
+        return IsoRecordStep::Skip(next_pos);
+    }
+    let ext_off = u64::from(le32(rec, 2)).saturating_mul(block_size as u64);
+    let ext_len = u64::from(le32(rec, 10));
+    let flags = rec[25];
+    let su_start = (33 + id_len + usize::from(id_len.is_multiple_of(2))).min(rlen);
+    IsoRecordStep::Record(
+        IsoDirRecord {
+            ext_off,
+            ext_len,
+            is_dir: (flags & 0x02) != 0,
+            more_extents: (flags & 0x80) != 0,
+            id,
+            system_use: &rec[su_start..rlen],
+        },
+        next_pos,
+    )
+}
+
+/// Extracts Rock Ridge `NM` name bytes from one System Use / `CE` slice directly into the stack
+/// buffer `name_buf[..*name_len]`, returning `Some((ce_byte_off, ce_len))` if a `CE` continuation
+/// area follows.
+pub fn iso9660_parse_rr_su_chunk(
+    slice: &[u8],
+    block_size: u64,
+    name_buf: &mut [u8; 256],
+    name_len: &mut usize,
+) -> Option<(u64, usize)> {
+    let mut pos = 0usize;
+    let mut next_ce: Option<(u64, usize)> = None;
+    while pos + 4 <= slice.len() {
+        let sig = [slice[pos], slice[pos + 1]];
+        let slen = usize::from(slice[pos + 2]);
+        if slen < 4 || pos.saturating_add(slen) > slice.len() {
+            break;
+        }
+        if &sig == b"NM" && slen >= 5 && (slice[pos + 4] & 0x06) == 0 {
+            let frag = &slice[pos + 5..pos + slen];
+            let room = name_buf.len().saturating_sub(*name_len);
+            let take = frag.len().min(room);
+            if take > 0 {
+                name_buf[*name_len..*name_len + take].copy_from_slice(&frag[..take]);
+                *name_len += take;
+            }
+        } else if &sig == b"CE" && slen >= 28 {
+            let blk = u64::from(le32(slice, pos + 4));
+            let off = u64::from(le32(slice, pos + 12));
+            let clen = (le32(slice, pos + 20) as usize).min(4096);
+            if let Some(byte_off) = blk.checked_mul(block_size).and_then(|b| b.checked_add(off)) {
+                next_ce = Some((byte_off, clen));
+            }
+        } else if &sig == b"ST" {
+            break;
+        }
+        pos += slen;
+    }
+    next_ce
+}
+
+/// Binary searches sorted Ventoy ISO disk regions `(img_start, disk_start, len)` for the region
+/// containing `offset` in O(log N) time with zero allocations.
+#[inline]
+pub fn find_ventoy_region(regions: &[(u64, u64, u64)], offset: u64) -> Option<(u64, u64, u64)> {
+    let idx = regions.partition_point(|&(s, _, _)| s <= offset);
+    if idx == 0 {
+        return None;
+    }
+    let r = regions[idx - 1];
+    if offset >= r.0 && offset < r.0.saturating_add(r.2) {
+        Some(r)
+    } else {
+        None
     }
 }

@@ -1019,6 +1019,11 @@ impl LlmSession {
 
     fn abort_inflight_gpu(&mut self) {
         let had = self.inflight_gpu.take().is_some();
+        if had {
+            // The dense graph writes one uncommitted KV slot. A subsequent
+            // request can overwrite that slot only after the fence retires.
+            crate::nvgpu_llm::cancel_token();
+        }
         if crate::nvgpu_qwen4::abort_active_batch() && had {
             if let Some(st) = self.state.as_deref_mut() {
                 st.reset();
@@ -1202,6 +1207,7 @@ impl LlmSession {
     pub fn stop_for_sequence(&mut self) {
         self.hit_stop_seq = true;
         self.hit_length = false;
+        self.abort_inflight_gpu();
         if self.phase != SessionPhase::Idle {
             self.finish_generation();
         }
@@ -2117,6 +2123,22 @@ impl LlmSession {
             }
             return self.advance_inflight_gpu(kind, String::new());
         }
+        // A cancelled request left its fence with the graph. Retire it
+        // before repatching the graph. There is no longer a result to commit.
+        if crate::nvgpu_llm::token_pending() {
+            match crate::nvgpu_llm::poll_token(&mut []) {
+                Ok(core::task::Poll::Pending) => return StepResult::empty(),
+                Ok(core::task::Poll::Ready(_)) => {}
+                Err(err) => {
+                    kprintln!("[nvgpu-llm] cancelled token: {}", err);
+                    if crate::nvgpu_exec::is_shared_compute_lost() {
+                        return self.recover_lost_shared_gpu(String::new(), None, true);
+                    }
+                    self.stop();
+                    return StepResult { finished: true, piece: None };
+                }
+            }
+        }
         if self.pending_build.as_ref().is_some_and(tools::is_build_complete) {
             let receipt = self.pending_build.take().unwrap();
             if let Some((invocation, result)) = tools::take_completed_build(receipt) {
@@ -2281,20 +2303,25 @@ impl LlmSession {
                     });
                     return StepResult::empty();
                 }
-                // Each dense GPU token waits for its compute fence. Return to
-                // the desktop between tokens so it can draw and check for cancellation.
                 let (slice, single_mode) = self.prompt.desktop_slice();
                 let single_end = self.prompt.cursor + slice.len();
                 self.waiting_busy_cores = !dense_gpu;
-                let res = if dense_gpu {
-                    let res = match slice.first() {
-                        Some(&tok) => self.forward_one_token_sync(tok, single_mode == LogitsMode::Last),
-                        None => Ok(()),
+                if dense_gpu && let Some(&tok) = slice.first() {
+                    let is_final_slice = single_mode == LogitsMode::Last;
+                    let kind = InflightGpuKind::Prefill {
+                        slice_end: single_end,
+                        total,
+                        kv_base,
+                        is_tool,
+                        pos0: self.state_pos(),
+                        slice_len: 1,
+                        greedy_only: is_final_slice && self.use_greedy_sampling(),
+                        is_final_slice,
                     };
-                    if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
-                        return self.recover_lost_shared_gpu(String::new(), None, true);
-                    }
-                    res
+                    return self.begin_dense_token(kind, tok, String::new());
+                }
+                let res = if dense_gpu {
+                    Ok(())
                 } else {
                     let runner = BspFallbackRunner::new(self.active_api_conn);
                     let st = self.state.as_deref_mut().expect("llm state missing");
@@ -2542,7 +2569,35 @@ impl LlmSession {
         StepResult::empty()
     }
 
+    fn begin_dense_token(&mut self, kind: InflightGpuKind, tok: u32, piece: String) -> StepResult {
+        use crate::nvgpu_llm::Output;
+        let output = match &kind {
+            InflightGpuKind::Prefill { is_final_slice: false, .. } => Output::Skip,
+            InflightGpuKind::Prefill { greedy_only: true, .. }
+            | InflightGpuKind::DecodeSingle { greedy_only: true, .. } => Output::Greedy,
+            _ => Output::Logits,
+        };
+        self.gpu_greedy_tok = None;
+        let step = crate::nvgpu_llm::begin_token(tok, self.state_pos(), output)
+            .map(|()| crate::nvgpu_qwen4::ForwardStep::Pending);
+        self.apply_gpu_step(kind, piece, step)
+    }
+
     fn advance_inflight_gpu(&mut self, kind: InflightGpuKind, piece: String) -> StepResult {
+        if crate::nvgpu_llm::token_pending() {
+            use core::task::Poll;
+            use crate::nvgpu_qwen4::ForwardStep;
+            let state = self.state.as_deref_mut().expect("llm state missing");
+            let step = crate::nvgpu_llm::poll_token(&mut state.logits).map(|poll| match poll {
+                Poll::Pending => ForwardStep::Pending,
+                Poll::Ready(greedy) => {
+                    let mut tokens = [0; _];
+                    tokens[0] = greedy.unwrap_or_default();
+                    ForwardStep::Done(tokens)
+                }
+            });
+            return self.apply_gpu_step(kind, piece, step);
+        }
         let Some(q4) = self.model.qwen4exp() else {
             self.abort_inflight_gpu();
             self.waiting_busy_cores = false;
@@ -2584,6 +2639,15 @@ impl LlmSession {
             }
         };
 
+        self.apply_gpu_step(kind, piece, step_res)
+    }
+
+    fn apply_gpu_step(
+        &mut self,
+        kind: InflightGpuKind,
+        piece: String,
+        step_res: Result<crate::nvgpu_qwen4::ForwardStep, String>,
+    ) -> StepResult {
         match step_res {
             Ok(crate::nvgpu_qwen4::ForwardStep::Pending) => {
                 self.inflight_gpu = Some(kind);
@@ -2640,7 +2704,7 @@ impl LlmSession {
                         is_tool,
                         ..
                     } => {
-                        kprintln!("[nvgpu-qwen4] prefill forward_batch error: {}", e);
+                        kprintln!("[nvgpu-llm] prefill error: {}", e);
                         if crate::nvgpu_exec::is_shared_compute_lost() {
                             return self.recover_lost_shared_gpu(String::new(), None, true);
                         }
@@ -2655,7 +2719,7 @@ impl LlmSession {
                     InflightGpuKind::DecodeSingle {
                         tok, tool_ready, ..
                     } => {
-                        kprintln!("[nvgpu-qwen4] decode forward_batch error: {}", e);
+                        kprintln!("[nvgpu-llm] decode error: {}", e);
                         if crate::nvgpu_exec::is_shared_compute_lost() {
                             self.kv_tokens.push(tok);
                             return self.recover_lost_shared_gpu(piece, None, false);
@@ -2883,13 +2947,13 @@ impl LlmSession {
                     piece,
                 );
             }
-            let res = self.forward_one_token_sync(tok, true);
-            self.waiting_busy_cores = false;
-            if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
-                self.kv_tokens.push(tok);
-                return self.recover_lost_shared_gpu(piece, None, false);
-            }
-            return self.finish_decode_single(tok, tool_ready, piece, res);
+            let kind = InflightGpuKind::DecodeSingle {
+                tok,
+                pos: self.state_pos(),
+                tool_ready,
+                greedy_only: self.use_greedy_sampling(),
+            };
+            return self.begin_dense_token(kind, tok, piece);
         }
         self.gpu_greedy_tok = None;
         if let Some(team) = self.cpu_team.as_mut() {
@@ -3092,44 +3156,6 @@ impl LlmSession {
                     | InklingStreamMode::XmlTool
                     | InklingStreamMode::QwenTool
             )
-    }
-
-    fn forward_one_token_sync(&mut self, tok: u32, compute_logits: bool) -> Result<(), &'static str> {
-        self.gpu_greedy_tok = None;
-        if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
-            let pos = self.state_pos();
-            let greedy_only = compute_logits && self.use_greedy_sampling();
-            let st = self.state.as_deref_mut().expect("llm state missing");
-            let logits_dst = if compute_logits && !greedy_only {
-                Some(st.logits.as_mut_slice())
-            } else {
-                None
-            };
-            match crate::nvgpu_llm::forward_token(
-                &self.model,
-                tok,
-                pos,
-                compute_logits,
-                logits_dst,
-                &self.decode_runner,
-            ) {
-                Ok(greedy) => {
-                    if greedy_only {
-                        self.gpu_greedy_tok = greedy;
-                    }
-                    st.set_pos(pos + 1);
-                    Ok(())
-                }
-                Err(e) => {
-                    kprintln!("[nvgpu-llm] forward_token error: {}", e);
-                    Err("gpu forward failed")
-                }
-            }
-        } else {
-            let st = self.state.as_deref_mut().expect("llm state missing");
-            self.model
-                .forward_token(tok, st, &self.decode_runner, compute_logits)
-        }
     }
 
     /// Uses deterministic greedy sampling while generating Inkling-2 headers and tool JSON

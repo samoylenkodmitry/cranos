@@ -454,6 +454,11 @@ pub(crate) async fn promote_slot_b_later() -> Result<String, String> {
     }
     publish_later(bytes, image, update.generation).await?;
     INVALIDATED.store(true, Ordering::Release);
+    // Retire any leftover multi-try count in SLOTB.MET after the Stable commit is durable so a
+    // later damaged Stable bank cannot resurrect an already-promoted Slot B as a surprise trial.
+    if Candidate::decode(&raw).is_some_and(|m| m.tries > 0) {
+        let _ = write_candidate_later(image, 0).await;
+    }
     crate::hw_watchdog::on_trial_promoted();
     Ok(format!(
         "{{\"ok\":true,\"slot\":\"B\",\"promoted\":true,\"generation\":{},\"size\":{},\"sha256\":\"{}\"}}\n",
@@ -746,11 +751,14 @@ pub(crate) async fn load_warm_handoff_target_later(
                 let Some(stable) = records[idx] else {
                     continue;
                 };
-                require_optional_digest(expected_sha256, stable.image.hash)?;
-                let (data, image) = read_image_later(BANKS[idx].1).await?;
+                let (data, image) = match read_image_later(BANKS[idx].1).await {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 if image != stable.image {
                     continue;
                 }
+                require_optional_digest(expected_sha256, stable.image.hash)?;
                 return Ok(WarmBootSelection {
                     target_label: "Stable",
                     active_slot: STABLE,
@@ -828,12 +836,12 @@ pub(crate) async fn load_warm_handoff_target_later(
                 let Some(stable) = records[idx] else {
                     continue;
                 };
-                require_optional_digest(expected_sha256, stable.image.hash)?;
                 let (data, image) = match read_image_later(BANKS[idx].1).await {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
                 if image == stable.image {
+                    require_optional_digest(expected_sha256, stable.image.hash)?;
                     return Ok(WarmBootSelection {
                         target_label: "Stable",
                         active_slot: STABLE,

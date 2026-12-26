@@ -7,16 +7,14 @@
 
 use core::arch::asm;
 
-use cranos_runtime::driver_sdk::{DRV_OP_IRQ_POLL, GrantInfoEntry};
-use cranos_runtime::driver_service::{
-    SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, decode_hex_bytes,
-};
+use cranos_runtime::driver_sdk::{DRV_OP_IRQ_POLL, GrantInfoEntry, hex_decode_into, hex_encode_into};
+use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
 
-use crate::virtio_pci::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, encode_desc};
-use crate::{
-    pci_dma_info, pci_dma_read, pci_dma_write, pci_mmio_read, svc_poll_next_bytes, svc_send_reply,
-    sys,
+use crate::virtio_pci::{
+    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
+    encode_desc, svc_poll_into, svc_reply_inline,
 };
+use crate::{pci_dma_info, pci_mmio_read, sys};
 
 const VIRTIO_BLK_DEVICE_ID: u16 = 0x1042;
 const VIRTIO_BLK_F_RO_LO: u64 = 1 << 5; // feature bit 5 (word 0 bit 5, read-only block device)
@@ -124,20 +122,21 @@ impl VirtioBlk {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&req_type.to_le_bytes());
         hdr[8..16].copy_from_slice(&sector.to_le_bytes());
-        if pci_dma_write(self.queue.dma_h, REQ_HDR_OFF, &hdr) != 16 {
+        if dma_write_inline(self.queue.dma_h, REQ_HDR_OFF, &hdr) != 16 {
             return Err(BlkError::Fatal(215));
         }
         if let Some(data) = write_data {
-            if pci_dma_write(self.queue.dma_h, REQ_DATA_OFF, data) != SECTOR_BYTES as i64 {
+            if dma_write_inline(self.queue.dma_h, REQ_DATA_OFF, data) != SECTOR_BYTES as i64 {
                 return Err(BlkError::Fatal(215));
             }
         } else if req_type == VIRTIO_BLK_T_IN {
             let zero_sector = [0u8; SECTOR_BYTES];
-            if pci_dma_write(self.queue.dma_h, REQ_DATA_OFF, &zero_sector) != SECTOR_BYTES as i64 {
+            if dma_write_inline(self.queue.dma_h, REQ_DATA_OFF, &zero_sector) != SECTOR_BYTES as i64
+            {
                 return Err(BlkError::Fatal(215));
             }
         }
-        if pci_dma_write(self.queue.dma_h, REQ_STATUS_OFF, &[0xFF]) != 1 {
+        if dma_write_inline(self.queue.dma_h, REQ_STATUS_OFF, &[0xFF]) != 1 {
             return Err(BlkError::Fatal(215));
         }
 
@@ -173,7 +172,7 @@ impl VirtioBlk {
             .map_err(BlkError::Fatal)?;
 
         let mut st = [0xFFu8; 1];
-        if pci_dma_read(self.queue.dma_h, REQ_STATUS_OFF, &mut st) != 1 {
+        if dma_read_inline(self.queue.dma_h, REQ_STATUS_OFF, &mut st) != 1 {
             return Err(BlkError::Fatal(216));
         }
         let max_written = if req_type == VIRTIO_BLK_T_IN {
@@ -214,7 +213,7 @@ impl VirtioBlk {
     fn read_sector(&mut self, sector: u64) -> Result<([u8; SECTOR_BYTES], u32), BlkError> {
         let irqs = self.submit_request(VIRTIO_BLK_T_IN, sector, None)?;
         let mut out = [0u8; SECTOR_BYTES];
-        if pci_dma_read(self.queue.dma_h, REQ_DATA_OFF, &mut out) != SECTOR_BYTES as i64 {
+        if dma_read_inline(self.queue.dma_h, REQ_DATA_OFF, &mut out) != SECTOR_BYTES as i64 {
             return Err(BlkError::Fatal(216));
         }
         self.reads = self.reads.saturating_add(1);
@@ -236,7 +235,7 @@ impl VirtioBlk {
     fn trigger_oob_dma_and_spin(&mut self) -> ! {
         let mut hdr = [0u8; 16];
         hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
-        let _ = pci_dma_write(self.queue.dma_h, REQ_HDR_OFF, &hdr);
+        let _ = dma_write_inline(self.queue.dma_h, REQ_HDR_OFF, &hdr);
         let hdr_iova = self.queue.info.iova_base + u64::from(REQ_HDR_OFF);
         let unmapped_iova = self.queue.info.iova_base + self.queue.info.mapped_bytes;
         let st_iova = self.queue.info.iova_base + u64::from(REQ_STATUS_OFF);
@@ -286,7 +285,7 @@ pub(crate) fn run_pci_vblk_probe(
         || pci_mmio_read(dma_h, 0, 4) != Err(sys::EACCES)
         || pci_mmio_read(mmio_h, mmio.param2 as u32, 4) != Err(sys::EACCES)
         || sys::drv_op(mmio_h, DRV_OP_IRQ_POLL, 0, 0) != sys::EACCES
-        || pci_dma_write(dma_h, (info.mapped_bytes - 8) as u32, &[0u8; 16]) != sys::EACCES
+        || dma_write_inline(dma_h, (info.mapped_bytes - 8) as u32, &[0u8; 16]) != sys::EACCES
     {
         eprintln!("vblk negative capability or HPA-masking guard failed");
         return 204;
@@ -303,7 +302,9 @@ pub(crate) fn run_pci_vblk_probe(
             return err.code();
         }
     };
-    let head_hex = cranos_runtime::driver_service::encode_hex_bytes(&sec0[..16]);
+    let mut head_hex_buf = [0u8; 32];
+    let _ = hex_encode_into(&sec0[..16], &mut head_hex_buf);
+    let head_hex = core::str::from_utf8(&head_hex_buf).unwrap_or("");
     blk.shutdown();
     println!(
         "DRV_PCI_VBLK_OK devid={:#06x} cap_sectors={} iova={:#x} mapped={} irqs={irqs} sec0={head_hex}",
@@ -327,13 +328,23 @@ pub(crate) fn run_service_vblk(
         Err(rc) => return rc,
     };
 
-    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
     loop {
-        let (req_id, raw) = match svc_poll_next_bytes(&mut buf) {
+        let (req_id, payload_len) = match svc_poll_into(&mut buf) {
             Ok(v) => v,
-            Err(rc) => return rc,
+            Err(rc) => {
+                blk.shutdown();
+                return rc;
+            }
         };
-        let cmd = String::from_utf8_lossy(&raw);
+        let Ok(cmd) = core::str::from_utf8(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len])
+        else {
+            if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_UNKNOWN_CMD") {
+                blk.shutdown();
+                return rc;
+            }
+            continue;
+        };
         if cmd == "info" {
             let reply = format!(
                 "VBLK_INFO devid={:#06x} cap_sectors={} iova={:#x} mapped={} reads={} writes={} flushes={} irqs={}",
@@ -346,77 +357,88 @@ pub(crate) fn run_service_vblk(
                 blk.flushes,
                 blk.queue.total_irqs
             );
-            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+                blk.shutdown();
                 return rc;
             }
         } else if let Some(lba_str) = cmd.strip_prefix("read:") {
             let Ok(lba) = lba_str.parse::<u64>() else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_BAD_LBA") {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_BAD_LBA") {
+                    blk.shutdown();
                     return rc;
                 }
                 continue;
             };
             match blk.read_sector(lba) {
                 Ok((sec, _irqs)) => {
-                    if let Err(rc) = svc_send_reply(req_id, 0, &sec) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, &sec) {
+                        blk.shutdown();
                         return rc;
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
                     let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                        blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
                     let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_send_reply(req_id, -1, msg.as_bytes());
+                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    blk.shutdown();
                     return rc;
                 }
             }
         } else if let Some(rest) = cmd.strip_prefix("write:") {
             let Some((lba_str, hex_data)) = rest.split_once(':') else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_BAD_WRITE") {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_BAD_WRITE") {
+                    blk.shutdown();
                     return rc;
                 }
                 continue;
             };
             let Ok(lba) = lba_str.parse::<u64>() else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_BAD_LBA") {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_BAD_LBA") {
+                    blk.shutdown();
                     return rc;
                 }
                 continue;
             };
-            let Ok(decoded) = decode_hex_bytes(hex_data, SECTOR_BYTES) else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_BAD_HEX") {
+            let mut sector = [0u8; SECTOR_BYTES];
+            let Some(decoded_len) = hex_decode_into(hex_data, &mut sector) else {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_BAD_HEX") {
+                    blk.shutdown();
                     return rc;
                 }
                 continue;
             };
-            if decoded.len() != SECTOR_BYTES {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_BAD_LEN") {
+            if decoded_len != SECTOR_BYTES {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_BAD_LEN") {
+                    blk.shutdown();
                     return rc;
                 }
                 continue;
             }
-            let mut sector = [0u8; SECTOR_BYTES];
-            sector.copy_from_slice(&decoded);
             match blk.write_sector(lba, &sector) {
                 Ok(irqs) => {
                     let msg = format!("VBLK_WRITE_OK lba={lba} bytes={SECTOR_BYTES} irqs={irqs}");
-                    if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
+                        blk.shutdown();
                         return rc;
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
                     let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                        blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
                     let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_send_reply(req_id, -1, msg.as_bytes());
+                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    blk.shutdown();
                     return rc;
                 }
             }
@@ -424,19 +446,22 @@ pub(crate) fn run_service_vblk(
             match blk.flush() {
                 Ok(irqs) => {
                     let msg = format!("VBLK_FLUSH_OK irqs={irqs}");
-                    if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
+                        blk.shutdown();
                         return rc;
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
                     let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                        blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
                     let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_send_reply(req_id, -1, msg.as_bytes());
+                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    blk.shutdown();
                     return rc;
                 }
             }
@@ -446,7 +471,8 @@ pub(crate) fn run_service_vblk(
                 let _ = blk.drain_msix();
                 core::hint::spin_loop();
             }
-            if let Err(rc) = svc_send_reply(req_id, 0, b"VBLK_WAIT_DONE") {
+            if let Err(rc) = svc_reply_inline(req_id, 0, b"VBLK_WAIT_DONE") {
+                blk.shutdown();
                 return rc;
             }
         } else if cmd == "crash" {
@@ -455,7 +481,8 @@ pub(crate) fn run_service_vblk(
             }
         } else if cmd == "oob" {
             blk.trigger_oob_dma_and_spin();
-        } else if let Err(rc) = svc_send_reply(req_id, -1, b"VBLK_UNKNOWN_CMD") {
+        } else if let Err(rc) = svc_reply_inline(req_id, -1, b"VBLK_UNKNOWN_CMD") {
+            blk.shutdown();
             return rc;
         }
     }

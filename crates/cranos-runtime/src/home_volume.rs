@@ -1,13 +1,15 @@
+#![forbid(unsafe_code)]
 //! Ext4-first home volume ranking, fallback selection, and plain-language NTFS status clarity
 //! for container home directories (`#415` item `#98`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
+use core::fmt::Write as _;
 
 use crate::storage_service::FsKind;
-use crate::vfs_bridge::parse_host_path;
+use crate::vfs_bridge::MAX_VFS_PATH_BYTES;
+use crate::wifi::storage::is_restricted_secret_segments;
 use crate::windows_disk::WindowsDisk;
 
 /// Minimum partition size (2 GiB) preferred by the Settings UI to filter out small EFI/recovery
@@ -83,7 +85,7 @@ pub struct RankedHomeVolume {
 }
 
 /// Result of ext4-first ranking and NTFS constraint evaluation across discovered partitions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HomeVolumePlan {
     pub preferred: Option<RankedHomeVolume>,
     pub ranked: Vec<RankedHomeVolume>,
@@ -96,26 +98,32 @@ pub struct HomeVolumePlan {
 }
 
 impl HomeVolumePlan {
-    /// Returns the preferred writable volume name, or `default` when none is available.
-    pub fn preferred_vol_or(&self, default: &str) -> String {
-        self.preferred
-            .as_ref()
-            .map_or_else(|| String::from(default), |v| v.vol.clone())
+    /// Returns the preferred writable volume name as a borrowed slice, or `default` when none is
+    /// available (zero heap allocations).
+    pub fn preferred_vol_or_str<'a>(&'a self, default: &'a str) -> &'a str {
+        self.preferred.as_ref().map_or(default, |v| v.vol.as_str())
     }
 
-    /// Plain-language reason why no writable volume is available for saved homes.
-    pub fn unavailable_reason(&self) -> String {
+    /// Returns the preferred writable volume name, or `default` when none is available.
+    pub fn preferred_vol_or(&self, default: &str) -> String {
+        String::from(self.preferred_vol_or_str(default))
+    }
+
+    /// Writes the plain-language reason why no writable volume is available into `out` with zero
+    /// heap allocations once `out` has capacity.
+    pub fn unavailable_reason_into(&self, out: &mut String) {
+        out.clear();
         if let Some(ro_ntfs) = self
             .ranked
             .iter()
             .find(|v| v.fs == FsKind::Ntfs && !v.writable && v.read_only_reason.is_some())
             && let Some(ref why) = ro_ntfs.read_only_reason
         {
-            return if !self.has_writable_ext4 {
-                format!("No writable ext4 disk was found. {why}")
-            } else {
-                why.clone()
-            };
+            if !self.has_writable_ext4 {
+                out.push_str("No writable ext4 disk was found. ");
+            }
+            out.push_str(why);
+            return;
         }
         if let Some(ro_other) = self
             .ranked
@@ -123,36 +131,80 @@ impl HomeVolumePlan {
             .find(|v| !v.writable && v.read_only_reason.is_some())
             && let Some(ref why) = ro_other.read_only_reason
         {
-            return why.clone();
+            out.push_str(why);
+            return;
         }
-        String::from(NO_WRITABLE_HOME_VOLUME)
+        out.push_str(NO_WRITABLE_HOME_VOLUME);
     }
 
-    /// Plain-language status or explanation for a configured `+home=dir:<path>` location.
-    pub fn explain_home_dir(&self, home_dir: &str) -> Option<String> {
-        let vol = volume_of_home_dir(home_dir)?;
+    /// Plain-language reason why no writable volume is available for saved homes.
+    pub fn unavailable_reason(&self) -> String {
+        let mut out = String::new();
+        self.unavailable_reason_into(&mut out);
+        out
+    }
+
+    /// Borrowed plain-language status or explanation for a configured `+home=dir:<path>` location
+    /// with zero heap allocations.
+    pub fn explain_home_dir_str(&self, home_dir: &str) -> Option<&str> {
+        let vol = volume_of_home_dir_str(home_dir)?;
         if let Some(entry) = self.ranked.iter().find(|v| v.vol == vol) {
             if !entry.writable {
-                return entry.read_only_reason.clone();
+                return entry.read_only_reason.as_deref();
             }
             if entry.fs == FsKind::Ntfs {
-                return Some(String::from(if entry.ntfs_unchecked {
+                return Some(if entry.ntfs_unchecked {
                     NTFS_UNCHECKED_EXPLANATION
                 } else {
                     NTFS_HOME_EXPLANATION
-                }));
+                });
             }
             return None;
         }
         if vol.starts_with("ntfs") {
-            return Some(String::from(NTFS_HOME_EXPLANATION));
+            return Some(NTFS_HOME_EXPLANATION);
         }
         None
+    }
+
+    /// Writes the explanation for `home_dir` into `out` (returns `false` when no notice applies)
+    /// with zero heap allocations once `out` has capacity.
+    pub fn explain_home_dir_into(&self, home_dir: &str, out: &mut String) -> bool {
+        out.clear();
+        if let Some(msg) = self.explain_home_dir_str(home_dir) {
+            out.push_str(msg);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Plain-language status or explanation for a configured `+home=dir:<path>` location.
+    pub fn explain_home_dir(&self, home_dir: &str) -> Option<String> {
+        self.explain_home_dir_str(home_dir).map(String::from)
     }
 
     /// Returns `true` when `vol` is currently recorded as read-only or Windows-closed.
     pub fn is_read_only_vol(&self, vol: &str) -> bool {
         self.ranked.iter().any(|v| v.vol == vol && !v.writable)
+    }
+
+    /// Writes the App Installer notice into `out` (returns `false` when none applies) with zero
+    /// heap allocations once `out` has capacity.
+    pub fn installer_notice_into(&self, out: &mut String) -> bool {
+        out.clear();
+        if self.preferred.is_none() {
+            self.unavailable_reason_into(out);
+            return true;
+        }
+        if !self.has_writable_ext4
+            && self.preferred.as_ref().is_some_and(|p| p.fs == FsKind::Ntfs)
+            && let Some(ref notice) = self.fallback_notice
+        {
+            out.push_str(notice);
+            return true;
+        }
+        false
     }
 
     /// Concise notice for App Installer when falling back to NTFS or blocked on read-only NTFS.
@@ -168,22 +220,141 @@ impl HomeVolumePlan {
     }
 }
 
-/// Extracts the canonical volume name (e.g. `"vol0"`, `"ntfs0"`) from a host directory path.
-pub fn volume_of_home_dir(home_dir: &str) -> Option<String> {
-    let trimmed = home_dir.trim();
-    let normalized = if let Some((vol, rel)) = trimmed.split_once(':') {
-        let rel = rel.trim_start_matches('/');
-        if rel.is_empty() {
-            format!("/{vol}")
+const MAX_INLINE_HOME_SEGS: usize = 32;
+
+struct HomeSegments<'a> {
+    inline: [&'a str; MAX_INLINE_HOME_SEGS],
+    len: usize,
+    heap: Vec<&'a str>,
+}
+
+impl<'a> HomeSegments<'a> {
+    const fn new() -> Self {
+        Self {
+            inline: [""; MAX_INLINE_HOME_SEGS],
+            len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    fn as_slice(&self) -> &[&'a str] {
+        if self.heap.is_empty() {
+            &self.inline[..self.len]
         } else {
-            format!("/{vol}/{rel}")
+            self.heap.as_slice()
+        }
+    }
+
+    fn push(&mut self, seg: &'a str) {
+        if self.heap.is_empty() && self.len < MAX_INLINE_HOME_SEGS {
+            self.inline[self.len] = seg;
+            self.len += 1;
+        } else {
+            if self.heap.is_empty() {
+                self.heap.reserve(self.len + 8);
+                self.heap.extend_from_slice(&self.inline[..self.len]);
+            }
+            self.heap.push(seg);
+        }
+    }
+}
+
+fn push_clean_home_segments<'a>(src: &'a str, out: &mut HomeSegments<'a>) -> bool {
+    for seg in src.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return false;
+        }
+        out.push(seg);
+    }
+    true
+}
+
+fn is_ascii_vol_digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_service_mount(mount: &str) -> bool {
+    let valid_prefix = |prefix: &str| {
+        mount
+            .strip_prefix(prefix)
+            .is_some_and(is_ascii_vol_digits)
+    };
+    valid_prefix("vol")
+        || valid_prefix("ntfs")
+        || valid_prefix("btrfs")
+        || valid_prefix("xfs")
+        || valid_prefix("vfat")
+        || valid_prefix("f2fs")
+        || valid_prefix("exfat")
+        || valid_prefix("iso")
+        || valid_prefix(crate::sticks::PREFIX)
+}
+
+/// Extracts the canonical volume name slice (e.g. `"vol0"`, `"ntfs0"`) directly from `home_dir`
+/// with zero heap allocations.
+pub fn volume_of_home_dir_str(home_dir: &str) -> Option<&str> {
+    let trimmed = home_dir.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b == 0 || b == b'\\') {
+        return None;
+    }
+
+    let mut segs = HomeSegments::new();
+    if let Some((prefix, raw_rel)) = trimmed.split_once(':') {
+        let rel = raw_rel.trim_start_matches('/');
+        let norm_len = 1 + prefix.len() + if rel.is_empty() { 0 } else { 1 + rel.len() };
+        if norm_len > MAX_VFS_PATH_BYTES {
+            return None;
+        }
+        if let Some((before_colon, after_colon)) = rel.split_once(':') {
+            let tail = after_colon.trim_start_matches('/');
+            let split_len =
+                1 + (1 + prefix.len() + 1 + before_colon.len()) + if tail.is_empty() { 0 } else { 1 + tail.len() };
+            if split_len > MAX_VFS_PATH_BYTES {
+                return None;
+            }
+            if !push_clean_home_segments(prefix, &mut segs)
+                || !push_clean_home_segments(before_colon, &mut segs)
+                || (!tail.is_empty() && !push_clean_home_segments(tail, &mut segs))
+            {
+                return None;
+            }
+        } else if !push_clean_home_segments(prefix, &mut segs)
+            || (!rel.is_empty() && !push_clean_home_segments(rel, &mut segs))
+        {
+            return None;
         }
     } else {
-        String::from(trimmed)
-    };
-    parse_host_path(&normalized)
-        .ok()
-        .and_then(|target| target.service_path().map(|(vol, _)| vol))
+        if trimmed.len() > MAX_VFS_PATH_BYTES {
+            return None;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/ntfs/")
+            && rest.starts_with("ntfs")
+        {
+            if !push_clean_home_segments(rest, &mut segs) {
+                return None;
+            }
+        } else if trimmed == "/esp" || trimmed.starts_with("/esp/") {
+            // ESP has no storage-service volume root.
+            return None;
+        } else if !trimmed.starts_with('/') || !push_clean_home_segments(trimmed, &mut segs) {
+            return None;
+        }
+    }
+
+    let slice = segs.as_slice();
+    let mount = *slice.first()?;
+    if is_restricted_secret_segments(&slice[1..]) || !is_service_mount(mount) {
+        return None;
+    }
+    Some(mount)
+}
+
+/// Extracts the canonical volume name (e.g. `"vol0"`, `"ntfs0"`) from a host directory path.
+pub fn volume_of_home_dir(home_dir: &str) -> Option<String> {
+    volume_of_home_dir_str(home_dir).map(String::from)
 }
 
 /// Plain-language reason why an NTFS volume is open read-only and requires Windows to repair or
@@ -206,12 +377,12 @@ pub const fn ntfs_read_only_reason(state: WindowsDisk) -> &'static str {
     }
 }
 
-fn evaluate_candidate(c: &HomeVolumeCandidate, tier: HomeFsTier) -> RankedHomeVolume {
-    let mut ntfs_unchecked = false;
-    let read_only_reason = if !c.writable_backing {
-        Some(String::from("This disk does not allow changes (read-only)."))
+fn read_only_reason_str<'a>(c: &'a HomeVolumeCandidate, ntfs_unchecked: &mut bool) -> Option<&'a str> {
+    *ntfs_unchecked = false;
+    if !c.writable_backing {
+        Some("This disk does not allow changes (read-only).")
     } else if let Some(ref why) = c.linux_closed {
-        Some(why.clone())
+        Some(why.as_str())
     } else if c.fs == FsKind::Ntfs {
         match c.windows_state {
             Some(
@@ -219,46 +390,91 @@ fn evaluate_candidate(c: &HomeVolumeCandidate, tier: HomeFsTier) -> RankedHomeVo
                 | WindowsDisk::NotClosed
                 | WindowsDisk::CutOff
                 | WindowsDisk::Unknown),
-            ) => Some(String::from(ntfs_read_only_reason(ws))),
+            ) => Some(ntfs_read_only_reason(ws)),
             Some(WindowsDisk::Closed) => {
                 if c.service_running && c.mounted_by_service && !c.service_rw {
-                    Some(String::from(ntfs_read_only_reason(WindowsDisk::Unknown)))
+                    Some(ntfs_read_only_reason(WindowsDisk::Unknown))
                 } else {
                     None
                 }
             }
             None => {
                 if c.service_running && c.mounted_by_service && !c.service_rw {
-                    Some(String::from(ntfs_read_only_reason(WindowsDisk::Unknown)))
+                    Some(ntfs_read_only_reason(WindowsDisk::Unknown))
                 } else if c.service_running && c.mounted_by_service && c.service_rw {
                     None
                 } else {
-                    ntfs_unchecked = true;
+                    *ntfs_unchecked = true;
                     None
                 }
             }
         }
     } else if c.service_running && c.mounted_by_service && !c.service_rw {
-        Some(String::from(
-            "This disk is open for reading only and needs a filesystem check.",
-        ))
+        Some("This disk is open for reading only and needs a filesystem check.")
     } else if c.service_running && !c.mounted_by_service {
-        Some(String::from(
-            "The storage service did not open this disk for writing.",
-        ))
+        Some("The storage service did not open this disk for writing.")
     } else {
         None
-    };
-
-    RankedHomeVolume {
-        vol: c.vol.clone(),
-        fs: c.fs,
-        mib: c.mib,
-        tier,
-        writable: read_only_reason.is_none(),
-        ntfs_unchecked,
-        read_only_reason,
     }
+}
+
+fn assign_opt_str(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(buf), Some(s)) => {
+            buf.clear();
+            buf.push_str(s);
+        }
+        (dst @ None, Some(s)) => *dst = Some(String::from(s)),
+        (dst, None) => *dst = None,
+    }
+}
+
+fn update_ranked_from_candidate(dst: &mut RankedHomeVolume, c: &HomeVolumeCandidate, tier: HomeFsTier) {
+    let mut ntfs_unchecked = false;
+    let reason = read_only_reason_str(c, &mut ntfs_unchecked);
+    if dst.vol != c.vol {
+        dst.vol.clear();
+        dst.vol.push_str(&c.vol);
+    }
+    dst.fs = c.fs;
+    dst.mib = c.mib;
+    dst.tier = tier;
+    dst.writable = reason.is_none();
+    dst.ntfs_unchecked = ntfs_unchecked;
+    if dst.read_only_reason.as_deref() != reason {
+        assign_opt_str(&mut dst.read_only_reason, reason);
+    }
+}
+
+fn copy_ranked_in_place(dst: &mut Option<RankedHomeVolume>, src: Option<&RankedHomeVolume>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => {
+            if d.vol != s.vol {
+                d.vol.clear();
+                d.vol.push_str(&s.vol);
+            }
+            d.fs = s.fs;
+            d.mib = s.mib;
+            d.tier = s.tier;
+            d.writable = s.writable;
+            d.ntfs_unchecked = s.ntfs_unchecked;
+            if d.read_only_reason.as_deref() != s.read_only_reason.as_deref() {
+                assign_opt_str(&mut d.read_only_reason, s.read_only_reason.as_deref());
+            }
+        }
+        (dst @ None, Some(s)) => *dst = Some(s.clone()),
+        (dst, None) => *dst = None,
+    }
+}
+
+/// Evaluates and ranks home-capable volumes ext4-first in place inside `out`, reusing existing
+/// allocations across repeated probes.
+pub fn plan_home_volumes_into(
+    candidates: &[HomeVolumeCandidate],
+    min_mib: u64,
+    out: &mut HomeVolumePlan,
+) {
+    plan_with_filter_into(candidates, min_mib, min_mib > 0, false, out);
 }
 
 /// Ranks home-capable volumes ext4-first (`Ext4` > `OtherLinux` > clean `Ntfs`), placing
@@ -267,38 +483,44 @@ pub fn plan_home_volumes(
     candidates: &[HomeVolumeCandidate],
     min_mib: u64,
 ) -> HomeVolumePlan {
-    plan_with_filter(candidates, min_mib, min_mib > 0)
+    let mut plan = HomeVolumePlan::default();
+    plan_home_volumes_into(candidates, min_mib, &mut plan);
+    plan
+}
+
+/// UI-oriented plan written in place inside `out`, reusing existing allocations across refreshes.
+pub fn plan_ui_home_volumes_into(
+    candidates: &[HomeVolumeCandidate],
+    out: &mut HomeVolumePlan,
+) {
+    plan_with_filter_into(candidates, MIN_UI_HOME_VOLUME_MIB, false, true, out);
 }
 
 /// UI-oriented plan that hides tiny `/boot` (`ext4 < 2 GiB`) and Windows Recovery (`ntfs < 2 GiB`)
 /// partitions whenever a full-sized `>= 2 GiB` partition exists, while still working on small test
 /// disks that only have `< 2 GiB` volumes.
 pub fn plan_ui_home_volumes(candidates: &[HomeVolumeCandidate]) -> HomeVolumePlan {
-    let has_large_any = candidates.iter().any(|c| {
-        !c.is_esp
-            && !c.legacy_cranvol
-            && HomeFsTier::from_fs(c.fs).is_some()
-            && c.mib >= MIN_UI_HOME_VOLUME_MIB
-    });
-    let filtered: Vec<HomeVolumeCandidate> = candidates
-        .iter()
-        .filter(|c| {
-            if c.is_esp || c.legacy_cranvol || HomeFsTier::from_fs(c.fs).is_none() {
-                return false;
-            }
-            !has_large_any || c.mib >= MIN_UI_HOME_VOLUME_MIB
-        })
-        .cloned()
-        .collect();
-    plan_with_filter(&filtered, MIN_UI_HOME_VOLUME_MIB, false)
+    let mut plan = HomeVolumePlan::default();
+    plan_ui_home_volumes_into(candidates, &mut plan);
+    plan
 }
 
-fn plan_with_filter(
+fn plan_with_filter_into(
     candidates: &[HomeVolumeCandidate],
     min_mib: u64,
     enforce_min_mib: bool,
-) -> HomeVolumePlan {
-    let mut ranked = Vec::new();
+    ui_hide_small_when_large_exists: bool,
+    out: &mut HomeVolumePlan,
+) {
+    let hide_small = ui_hide_small_when_large_exists
+        && candidates.iter().any(|c| {
+            !c.is_esp
+                && !c.legacy_cranvol
+                && HomeFsTier::from_fs(c.fs).is_some()
+                && c.mib >= MIN_UI_HOME_VOLUME_MIB
+        });
+
+    let mut count = 0usize;
     for c in candidates {
         if c.is_esp || c.legacy_cranvol {
             continue;
@@ -309,10 +531,49 @@ fn plan_with_filter(
         let Some(tier) = HomeFsTier::from_fs(c.fs) else {
             continue;
         };
-        ranked.push(evaluate_candidate(c, tier));
+        if hide_small && c.mib < MIN_UI_HOME_VOLUME_MIB {
+            continue;
+        }
+        if count < out.ranked.len() {
+            // Pull matching volume (or matching read-only buffer shape) into `count` so prior
+            // String capacities survive sorting across calls.
+            if let Some(rel) = out.ranked[count..]
+                .iter()
+                .position(|r| r.vol == c.vol)
+            {
+                if rel > 0 {
+                    out.ranked.swap(count, count + rel);
+                }
+            } else {
+                let mut unchecked = false;
+                let has_reason = read_only_reason_str(c, &mut unchecked).is_some();
+                if let Some(rel) = out.ranked[count..]
+                    .iter()
+                    .position(|r| r.read_only_reason.is_some() == has_reason)
+                    && rel > 0
+                {
+                    out.ranked.swap(count, count + rel);
+                }
+            }
+            update_ranked_from_candidate(&mut out.ranked[count], c, tier);
+        } else {
+            let mut ntfs_unchecked = false;
+            let reason = read_only_reason_str(c, &mut ntfs_unchecked).map(String::from);
+            out.ranked.push(RankedHomeVolume {
+                vol: c.vol.clone(),
+                fs: c.fs,
+                mib: c.mib,
+                tier,
+                writable: reason.is_none(),
+                ntfs_unchecked,
+                read_only_reason: reason,
+            });
+        }
+        count += 1;
     }
+    out.ranked.truncate(count);
 
-    let has_full_sized = ranked.iter().any(|v| v.mib >= MIN_UI_HOME_VOLUME_MIB);
+    let has_full_sized = out.ranked.iter().any(|v| v.mib >= MIN_UI_HOME_VOLUME_MIB);
     let pref_mib = if enforce_min_mib {
         min_mib
     } else if has_full_sized {
@@ -320,7 +581,7 @@ fn plan_with_filter(
     } else {
         0
     };
-    ranked.sort_by(|a, b| {
+    out.ranked.sort_by(|a, b| {
         (
             !a.writable,
             a.mib < pref_mib,
@@ -337,63 +598,74 @@ fn plan_with_filter(
             ))
     });
 
-    let has_ext4 = ranked.iter().any(|v| v.fs == FsKind::Ext4 && v.mib >= pref_mib);
-    let has_writable_ext4 = ranked
+    out.has_ext4 = out
+        .ranked
+        .iter()
+        .any(|v| v.fs == FsKind::Ext4 && v.mib >= pref_mib);
+    out.has_writable_ext4 = out
+        .ranked
         .iter()
         .any(|v| v.fs == FsKind::Ext4 && v.writable && v.mib >= pref_mib);
-    let has_ntfs = ranked.iter().any(|v| v.fs == FsKind::Ntfs);
-    let has_read_only_ntfs = ranked.iter().any(|v| v.fs == FsKind::Ntfs && !v.writable);
-    let preferred = ranked.iter().find(|v| v.writable).cloned();
+    out.has_ntfs = out.ranked.iter().any(|v| v.fs == FsKind::Ntfs);
+    out.has_read_only_ntfs = out
+        .ranked
+        .iter()
+        .any(|v| v.fs == FsKind::Ntfs && !v.writable);
 
-    let ntfs_notice = if has_read_only_ntfs {
-        ranked
+    let pref_idx = out.ranked.iter().position(|v| v.writable);
+    copy_ranked_in_place(&mut out.preferred, pref_idx.map(|i| &out.ranked[i]));
+
+    if out.has_read_only_ntfs {
+        let msg = out
+            .ranked
             .iter()
             .find(|v| v.fs == FsKind::Ntfs && !v.writable)
-            .and_then(|v| v.read_only_reason.clone())
-    } else if has_ntfs {
-        let unchecked = ranked
+            .and_then(|v| v.read_only_reason.as_deref());
+        assign_opt_str(&mut out.ntfs_notice, msg);
+    } else if out.has_ntfs {
+        let unchecked = out
+            .ranked
             .iter()
             .any(|v| v.fs == FsKind::Ntfs && v.writable && v.ntfs_unchecked);
-        Some(String::from(if unchecked {
-            NTFS_UNCHECKED_EXPLANATION
-        } else {
-            NTFS_HOME_EXPLANATION
-        }))
+        assign_opt_str(
+            &mut out.ntfs_notice,
+            Some(if unchecked {
+                NTFS_UNCHECKED_EXPLANATION
+            } else {
+                NTFS_HOME_EXPLANATION
+            }),
+        );
     } else {
-        None
-    };
-
-    let mut plan = HomeVolumePlan {
-        preferred: preferred.clone(),
-        ranked,
-        has_ext4,
-        has_writable_ext4,
-        has_ntfs,
-        has_read_only_ntfs,
-        ntfs_notice,
-        fallback_notice: None,
-    };
-
-    if !plan.has_writable_ext4 {
-        plan.fallback_notice = Some(match preferred {
-            Some(ref p) if p.fs == FsKind::Ntfs => {
-                if p.ntfs_unchecked {
-                    format!(
-                        "No writable ext4 disk was found; using Windows NTFS ({}) as fallback. {NTFS_UNCHECKED_EXPLANATION}",
-                        p.vol
-                    )
-                } else {
-                    String::from(NO_EXT4_FALLBACK_NOTICE)
-                }
-            }
-            Some(ref p) => format!(
-                "No writable ext4 disk was found; using {} ({}) for saved homes.",
-                p.vol,
-                p.fs.label()
-            ),
-            None => plan.unavailable_reason(),
-        });
+        out.ntfs_notice = None;
     }
 
-    plan
+    if !out.has_writable_ext4 {
+        let mut fb = out.fallback_notice.take().unwrap_or_default();
+        fb.clear();
+        if let Some(ref p) = out.preferred {
+            if p.fs == FsKind::Ntfs {
+                if p.ntfs_unchecked {
+                    let _ = write!(
+                        fb,
+                        "No writable ext4 disk was found; using Windows NTFS ({}) as fallback. {NTFS_UNCHECKED_EXPLANATION}",
+                        p.vol
+                    );
+                } else {
+                    fb.push_str(NO_EXT4_FALLBACK_NOTICE);
+                }
+            } else {
+                let _ = write!(
+                    fb,
+                    "No writable ext4 disk was found; using {} ({}) for saved homes.",
+                    p.vol,
+                    p.fs.label()
+                );
+            }
+        } else {
+            out.unavailable_reason_into(&mut fb);
+        }
+        out.fallback_notice = Some(fb);
+    } else {
+        out.fallback_notice = None;
+    }
 }

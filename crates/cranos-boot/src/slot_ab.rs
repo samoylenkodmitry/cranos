@@ -241,10 +241,16 @@ pub fn select(
             BootUpdate::verified(stable.generation, stable.image.hash),
         ))
     });
-    // The commit record supersedes any leftover tries for that same image.
+    let current_verified = fallback.as_ref().is_some_and(|(_, _, u)| {
+        current.is_some_and(|s| {
+            u.generation == s.generation && u.active_kernel_sha256 == s.image.hash
+        })
+    });
+    // The commit record supersedes any leftover tries for that same image once
+    // that committed bank itself verified and loaded cleanly.
     if let Some((meta, raw)) = candidate
         && meta.tries > 0
-        && !current.is_some_and(|s| s.image == meta.image)
+        && !(current_verified && current.is_some_and(|s| s.image == meta.image))
         && let Some(generation) = current.map_or(0, |s| s.generation).checked_add(1)
     {
         if root.consume(meta, raw).is_none() {

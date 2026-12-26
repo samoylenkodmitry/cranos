@@ -6,14 +6,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cranos_runtime::fs_hotpath::{
-    EXT4_EXT_MAGIC, Fat32ClusterRun, Fat32ClusterRunIter, Fat32DirSearch, Fat32LfnAccum,
-    Fat32RawEntry, NtfsAttrIter, NtfsDataRun, NtfsDataRunIter, apply_ntfs_usa_fixup,
-    decode_gpt_type_guid, decode_ntfs_data_runs_into, decode_utf16le_fast, decode_utf16le_into,
-    ext4_range_start_index, ext4_upper_bound, fat32_find_entry_in_cluster, fat32_format_short_name,
-    fat32_short_name_eq_ignore_ascii_case, find_ext4_dir_entry_in_block, gpt_entry_name_ascii_push,
-    ntfs_index_find_child, ntfs_non_resident_run_slice, ntfs_resident_payload,
-    parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf, parse_gpt_entry,
-    parse_gpt_header, plan_sector_dma_transfer, push_coalesced_disk_extent, utf16le_eq_ascii,
+    EXT4_EXT_MAGIC, ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, Fat32ClusterRun,
+    Fat32ClusterRunIter, Fat32DirSearch, Fat32LfnAccum, Fat32RawEntry, IsoRecordStep, NtfsAttrIter,
+    NtfsDataRun, NtfsDataRunIter, apply_ntfs_usa_fixup, decode_gpt_type_guid,
+    decode_iso9660_joliet_name, decode_ntfs_data_runs_into, decode_utf16_units_fast,
+    decode_utf16le_fast, decode_utf16le_into, exfat_find_volume_label, ext4_range_start_index,
+    ext4_upper_bound, fat32_find_entry_in_cluster, fat32_format_short_name,
+    fat32_short_name_eq_ignore_ascii_case, find_ext4_dir_entry_in_block, find_ventoy_region,
+    gpt_entry_name_ascii_push, iso9660_ascii_name_eq_ignore_ascii_case,
+    iso9660_joliet_name_eq_ignore_ascii_case, iso9660_parse_rr_su_chunk,
+    iso9660_rr_name_eq_ignore_ascii_case, ntfs_index_find_child, ntfs_non_resident_run_slice,
+    ntfs_resident_payload, parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf,
+    parse_gpt_entry, parse_gpt_header, parse_iso9660_dir_record, plan_sector_dma_transfer,
+    push_coalesced_disk_extent, utf16_units_eq_ignore_ascii_case, utf16le_eq_ascii,
     utf16le_eq_ignore_ascii_case,
 };
 use cranos_runtime::model_load::DiskExtent;
@@ -1536,5 +1541,654 @@ fn bench_fat32_and_storage_hotpaths_abab() {
         avg_b / 1e6,
         fb_allocs,
         avg_a / avg_b,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. exFAT & ISO-9660 / Joliet / Rock Ridge / Ventoy Parity, Fuzz, 0-Alloc & ABAB
+// ---------------------------------------------------------------------------
+
+fn encode_utf16be(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
+fn build_exfat_entry_set(
+    name: &str,
+    is_dir: bool,
+    size: u64,
+    valid_size: u64,
+    first_cluster: u32,
+    no_fat_chain: bool,
+) -> Vec<[u8; 32]> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let n_c1 = units.len().div_ceil(15).max(1);
+    let sec_count = (1 + n_c1) as u8;
+    let mut out = Vec::with_capacity(1 + sec_count as usize);
+
+    // 0x85 File directory entry.
+    let mut f = [0u8; 32];
+    f[0] = 0x85;
+    f[1] = sec_count;
+    let attrs: u16 = if is_dir { 0x10 } else { 0x20 };
+    f[4..6].copy_from_slice(&attrs.to_le_bytes());
+    out.push(f);
+
+    // 0xC0 Stream Extension entry.
+    let mut st = [0u8; 32];
+    st[0] = 0xC0;
+    st[1] = if no_fat_chain { 0x03 } else { 0x01 };
+    st[3] = units.len() as u8;
+    st[8..16].copy_from_slice(&valid_size.to_le_bytes());
+    st[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+    st[24..32].copy_from_slice(&size.to_le_bytes());
+    out.push(st);
+
+    // 0xC1 FileName entries (15 UTF-16LE chars each).
+    for chunk_idx in 0..n_c1 {
+        let mut nm = [0u8; 32];
+        nm[0] = 0xC1;
+        for k in 0..15 {
+            let pos = chunk_idx * 15 + k;
+            if pos >= units.len() {
+                break;
+            }
+            nm[2 + k * 2..4 + k * 2].copy_from_slice(&units[pos].to_le_bytes());
+        }
+        out.push(nm);
+    }
+    out
+}
+
+fn baseline_exfat_decode_and_find(raw: &[u8], target: &str) -> Option<ExfatRawEntry> {
+    let slots = raw.len() / 32;
+    let mut entries: Vec<(String, ExfatRawEntry)> = Vec::new();
+    let mut i = 0usize;
+    while i < slots {
+        let e = &raw[i * 32..(i + 1) * 32];
+        if e[0] == 0x00 {
+            break;
+        }
+        if e[0] == 0x85 {
+            let sec = e[1] as usize;
+            if sec >= 2 && i + sec < slots {
+                let attrs = u16::from_le_bytes([e[4], e[5]]);
+                let st = &raw[(i + 1) * 32..(i + 2) * 32];
+                if st[0] == 0xC0 {
+                    let no_chain = (st[1] & 0x02) != 0;
+                    let name_len = st[3] as usize;
+                    let valid_size = u64::from_le_bytes(st[8..16].try_into().unwrap());
+                    let first_cl = u32::from_le_bytes(st[20..24].try_into().unwrap());
+                    let size = u64::from_le_bytes(st[24..32].try_into().unwrap());
+                    let mut units = Vec::with_capacity(name_len);
+                    for s_idx in 2..=sec {
+                        let nm = &raw[(i + s_idx) * 32..(i + s_idx + 1) * 32];
+                        if nm[0] != 0xC1 {
+                            break;
+                        }
+                        for k in 0..15 {
+                            if units.len() >= name_len {
+                                break;
+                            }
+                            units.push(u16::from_le_bytes([nm[2 + k * 2], nm[3 + k * 2]]));
+                        }
+                    }
+                    let name = String::from_utf16_lossy(&units);
+                    if !name.is_empty() {
+                        entries.push((
+                            name,
+                            ExfatRawEntry {
+                                is_dir: (attrs & 0x10) != 0,
+                                size,
+                                valid_size: valid_size.min(size),
+                                first_cluster: first_cl,
+                                no_fat_chain: no_chain,
+                            },
+                        ));
+                    }
+                }
+                i += sec + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    entries
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(target))
+        .map(|(_, e)| e)
+}
+
+fn build_iso_dir_record(ext_lba: u32, ext_len: u32, flags: u8, id: &[u8], su: &[u8]) -> Vec<u8> {
+    let pad = usize::from(id.len().is_multiple_of(2));
+    let rlen = 33 + id.len() + pad + su.len();
+    assert!(rlen <= 255);
+    let mut rec = vec![0u8; rlen];
+    rec[0] = rlen as u8;
+    rec[2..6].copy_from_slice(&ext_lba.to_le_bytes());
+    rec[10..14].copy_from_slice(&ext_len.to_le_bytes());
+    rec[25] = flags;
+    rec[32] = id.len() as u8;
+    rec[33..33 + id.len()].copy_from_slice(id);
+    rec[33 + id.len() + pad..].copy_from_slice(su);
+    rec
+}
+
+fn baseline_decode_utf16be(raw: &[u8]) -> String {
+    let mut units = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.as_chunks::<2>().0 {
+        units.push(u16::from_be_bytes(*pair));
+    }
+    let s = String::from_utf16_lossy(&units);
+    String::from(s.split(';').next().unwrap_or(&s).trim_end_matches('.'))
+}
+
+fn baseline_iso_joliet_find(buf: &[u8], bs: usize, target: &str) -> Option<(u64, u64, bool)> {
+    let mut pos = 0usize;
+    let mut out: Vec<(String, u64, u64, bool)> = Vec::new();
+    while pos < buf.len() {
+        let rlen = buf[pos] as usize;
+        if rlen == 0 {
+            pos = ((pos / bs) + 1) * bs;
+            continue;
+        }
+        if rlen < 34 || pos + rlen > buf.len() {
+            break;
+        }
+        let rec = &buf[pos..pos + rlen];
+        pos += rlen;
+        let id_len = rec[32] as usize;
+        if 33 + id_len > rlen {
+            continue;
+        }
+        let id = &rec[33..33 + id_len];
+        if id_len == 1 && (id[0] == 0 || id[0] == 1) {
+            continue;
+        }
+        let ext_off = u64::from(u32::from_le_bytes(rec[2..6].try_into().unwrap())) * (bs as u64);
+        let ext_len = u64::from(u32::from_le_bytes(rec[10..14].try_into().unwrap()));
+        let is_dir = (rec[25] & 0x02) != 0;
+        let name = baseline_decode_utf16be(id);
+        if !name.is_empty() {
+            out.push((name, ext_off, ext_len, is_dir));
+        }
+    }
+    out.into_iter()
+        .find(|(n, _, _, _)| n.eq_ignore_ascii_case(target))
+        .map(|(_, o, l, d)| (o, l, d))
+}
+
+fn optimized_iso_joliet_find(buf: &[u8], bs: usize, target: &str) -> Option<(u64, u64, bool)> {
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        match parse_iso9660_dir_record(buf, pos, bs) {
+            IsoRecordStep::End => break,
+            IsoRecordStep::Skip(next) => pos = next,
+            IsoRecordStep::Record(rec, next) => {
+                pos = next;
+                if iso9660_joliet_name_eq_ignore_ascii_case(rec.id, target) {
+                    return Some((rec.ext_off, rec.ext_len, rec.is_dir));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn exfat_dir_scanner_volume_label_and_cross_cluster_parity() {
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    // 0x83 Volume Label entry ("VENTOY_DATA").
+    let mut lbl = [0u8; 32];
+    lbl[0] = 0x83;
+    let label_units: Vec<u16> = "VENTOY_DATA".encode_utf16().collect();
+    lbl[1] = label_units.len() as u8;
+    for (k, &u) in label_units.iter().enumerate() {
+        lbl[2 + k * 2..4 + k * 2].copy_from_slice(&u.to_le_bytes());
+    }
+    slots.push(lbl);
+    // Deleted 0x05 entry (ignored).
+    let mut del = [0u8; 32];
+    del[0] = 0x05;
+    slots.push(del);
+    // Normal files + directory + Unicode + 255-char filename + entry set crossing 512B cluster boundary!
+    slots.extend(build_exfat_entry_set("cranos", true, 4096, 4096, 10, true));
+    slots.extend(build_exfat_entry_set(
+        "Qwen4-35B-A3B-Q4_K_M.gguf",
+        false,
+        21_000_000_000,
+        20_000_000_000,
+        42,
+        true,
+    ));
+    slots.extend(build_exfat_entry_set(
+        "Café-日本語-🚀.zim",
+        false,
+        5_000_000,
+        5_000_000,
+        77,
+        false,
+    ));
+    // Pad so the next multi-slot entry set straddles slot 15 / slot 16 (512B boundary)!
+    while slots.len() % 16 != 15 {
+        slots.push([0x05; 32]);
+    }
+    slots.extend(build_exfat_entry_set(
+        "CrossCluster_Ventoy_CranOS_Image.iso",
+        false,
+        900_000_000,
+        900_000_000,
+        120,
+        false,
+    ));
+    // End marker + decoy entry after 0x00 (must never be seen).
+    slots.push([0x00; 32]);
+    slots.extend(build_exfat_entry_set("DECOY.BIN", false, 99, 99, 999, true));
+
+    let mut raw: Vec<u8> = slots.iter().flat_map(|s| s.iter().copied()).collect();
+    raw.resize(raw.len().next_multiple_of(512), 0);
+
+    assert_eq!(
+        exfat_find_volume_label(&raw).as_deref(),
+        Some("VENTOY_DATA")
+    );
+
+    for probe in [
+        "CRANOS",
+        "qwen4-35b-a3b-q4_k_m.gguf",
+        "CAFé-日本語-🚀.ZIM",
+        "CAFÉ-日本語-🚀.ZIM",
+        "crosscluster_ventoy_cranos_image.iso",
+        "DECOY.BIN",
+        "missing.txt",
+    ] {
+        let mut scanner = ExfatDirScanner::new();
+        let mut opt = None;
+        for chunk in raw.chunks(512) {
+            match scanner.scan_cluster(chunk, probe) {
+                ExfatDirSearch::Found(e) => {
+                    opt = Some(e);
+                    break;
+                }
+                ExfatDirSearch::EndOfDir => break,
+                ExfatDirSearch::Continue => {}
+            }
+        }
+        assert_eq!(
+            opt,
+            baseline_exfat_decode_and_find(&raw, probe),
+            "exFAT parity mismatch for probe={probe}"
+        );
+    }
+    let units: Vec<u16> = "Café-🚀.dat".encode_utf16().collect();
+    assert_eq!(decode_utf16_units_fast(&units), "Café-🚀.dat");
+    assert!(utf16_units_eq_ignore_ascii_case(&units, "CAFé-🚀.DAT"));
+    assert!(!utf16_units_eq_ignore_ascii_case(&units, "CAFÉ-🚀.DAT"));
+}
+
+#[test]
+fn iso9660_joliet_rock_ridge_and_ventoy_region_lookup_match_reference() {
+    // 1. ISO-9660 ASCII `;1` and trailing `.` stripping + non-UTF-8 lossy match.
+    assert!(iso9660_ascii_name_eq_ignore_ascii_case(
+        b"VMLINUZ.;1",
+        "vmlinuz"
+    ));
+    assert!(iso9660_ascii_name_eq_ignore_ascii_case(
+        b"CRANOS.EFI;1",
+        "cranos.efi"
+    ));
+    assert!(iso9660_ascii_name_eq_ignore_ascii_case(
+        b"README..",
+        "readme"
+    ));
+    assert!(!iso9660_ascii_name_eq_ignore_ascii_case(b";1", ""));
+    assert!(iso9660_ascii_name_eq_ignore_ascii_case(
+        b"A\xFFB;1",
+        "a\u{FFFD}b"
+    ));
+
+    // 2. Joliet UTF-16BE decoding & zero-alloc matching parity (ASCII, Unicode, surrogate, ;1, trailing .).
+    let joliet_samples: &[(&[u8], &str)] = &[
+        (&encode_utf16be("Qwen4-35B.gguf;1"), "qwen4-35b.gguf"),
+        (&encode_utf16be("README..;1"), "readme"),
+        (
+            &encode_utf16be("Café-日本語-🚀.zim;1"),
+            "CAFÉ-日本語-🚀.ZIM",
+        ),
+        (
+            &[0x00, b'A', 0xD8, 0x00, 0x00, b'B', 0x00, b';', 0x00, b'1'],
+            "a\u{FFFD}b",
+        ),
+    ];
+    for &(raw, probe) in joliet_samples {
+        let base = baseline_decode_utf16be(raw);
+        let fast = decode_iso9660_joliet_name(raw);
+        assert_eq!(fast, base);
+        assert_eq!(
+            iso9660_joliet_name_eq_ignore_ascii_case(raw, probe),
+            base.eq_ignore_ascii_case(probe),
+            "Joliet mismatch for probe={probe}"
+        );
+    }
+
+    // 3. Rock Ridge NM + CE extraction onto stack [u8; 256].
+    let mut su = Vec::new();
+    // NM fragment "CranOS-" (5 + 7 = 12 bytes)
+    su.extend_from_slice(&[b'N', b'M', 12, 1, 0]);
+    su.extend_from_slice(b"CranOS-");
+    // CE pointing to block 50, offset 16, length 64 (28 bytes)
+    let mut ce = [0u8; 28];
+    ce[0] = b'C';
+    ce[1] = b'E';
+    ce[2] = 28;
+    ce[3] = 1;
+    ce[4..8].copy_from_slice(&50u32.to_le_bytes());
+    ce[12..16].copy_from_slice(&16u32.to_le_bytes());
+    ce[20..24].copy_from_slice(&64u32.to_le_bytes());
+    su.extend_from_slice(&ce);
+
+    let mut name_buf = [0u8; 256];
+    let mut name_len = 0usize;
+    let next_ce = iso9660_parse_rr_su_chunk(&su, 2048, &mut name_buf, &mut name_len);
+    assert_eq!(next_ce, Some((50 * 2048 + 16, 64)));
+    let mut su2 = Vec::new();
+    su2.extend_from_slice(&[b'N', b'M', 5 + 8, 1, 0]);
+    su2.extend_from_slice(b"Live.efi");
+    su2.extend_from_slice(&[b'S', b'T', 4, 1]);
+    let next_ce2 = iso9660_parse_rr_su_chunk(&su2, 2048, &mut name_buf, &mut name_len);
+    assert_eq!(next_ce2, None);
+    assert!(iso9660_rr_name_eq_ignore_ascii_case(
+        &name_buf[..name_len],
+        "cranos-live.efi"
+    ));
+
+    // 4. Multi-sector Joliet directory record scan with padding zeros + `.` / `..` markers.
+    let mut dir = Vec::new();
+    dir.extend_from_slice(&build_iso_dir_record(10, 2048, 0x02, &[0], &[]));
+    dir.extend_from_slice(&build_iso_dir_record(10, 2048, 0x02, &[1], &[]));
+    dir.extend_from_slice(&build_iso_dir_record(
+        20,
+        4096,
+        0x02,
+        &encode_utf16be("models"),
+        &[],
+    ));
+    // Pad end of sector 0 with zeros; place next record in sector 1!
+    dir.resize(2048, 0);
+    dir.extend_from_slice(&build_iso_dir_record(
+        100,
+        65_536,
+        0x00,
+        &encode_utf16be("CranOS-Kernel.efi;1"),
+        &[],
+    ));
+    dir.resize(4096, 0);
+
+    for probe in ["MODELS", "cranos-kernel.efi", "missing"] {
+        assert_eq!(
+            optimized_iso_joliet_find(&dir, 2048, probe),
+            baseline_iso_joliet_find(&dir, 2048, probe),
+            "ISO dir mismatch for probe={probe}"
+        );
+    }
+
+    // 5. Ventoy binary-search region lookup matches linear scan across gaps and boundaries.
+    let regions = [
+        (0u64, 0x10_0000u64, 4096u64),
+        (4096, 0x90_0000, 8192),
+        (20_000, 0xF0_0000, 4096),
+    ];
+    for probe in [
+        0u64, 4095, 4096, 12_287, 12_288, 19_999, 20_000, 24_095, 24_096,
+    ] {
+        let lin = regions
+            .iter()
+            .copied()
+            .find(|&(s, _, l)| probe >= s && probe < s + l);
+        assert_eq!(find_ventoy_region(&regions, probe), lin);
+    }
+}
+
+#[test]
+fn adversarial_1000_malformed_exfat_and_iso9660_probes_never_panic() {
+    let mut rng = SplitMix64(0x9988_7766_5544_3322);
+    let mut buf = vec![0u8; 512];
+    let mut rr_buf = [0u8; 256];
+
+    for probe in 0..1_000usize {
+        let len = (rng.next_u64() as usize) % (buf.len() + 1);
+        for chunk in buf[..len].chunks_mut(8) {
+            let v = rng.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+        if probe % 3 == 0 && len >= 32 {
+            buf[0] = 0x85;
+            buf[1] = (rng.next_u64() & 0xFF) as u8;
+        }
+        let slice = &buf[..len];
+
+        let mut scanner = ExfatDirScanner::new();
+        let _ = scanner.scan_cluster(slice, "Qwen4.gguf");
+        let _ = exfat_find_volume_label(slice);
+
+        let _ = iso9660_ascii_name_eq_ignore_ascii_case(slice, "VMLINUZ");
+        let _ = iso9660_joliet_name_eq_ignore_ascii_case(slice, "Café-🚀");
+        let _ = decode_iso9660_joliet_name(slice);
+        let mut rr_len = 0usize;
+        let _ = iso9660_parse_rr_su_chunk(slice, 2048, &mut rr_buf, &mut rr_len);
+        let _ = iso9660_rr_name_eq_ignore_ascii_case(&rr_buf[..rr_len], "CranOS.efi");
+
+        let mut pos = 0usize;
+        for _ in 0..64 {
+            match parse_iso9660_dir_record(slice, pos, if probe % 5 == 0 { 0 } else { 2048 }) {
+                IsoRecordStep::End => break,
+                IsoRecordStep::Skip(n) | IsoRecordStep::Record(_, n) => pos = n,
+            }
+        }
+    }
+}
+
+#[test]
+fn exfat_and_iso9660_hot_lookups_perform_zero_heap_allocations_over_10000_ops() {
+    // 64-entry exFAT directory buffer.
+    let mut exfat_slots: Vec<[u8; 32]> = Vec::new();
+    for i in 0..64u32 {
+        let name = format!("CranOS_Model_Shard_{i:04}.gguf");
+        exfat_slots.extend(build_exfat_entry_set(
+            &name,
+            false,
+            1_000_000,
+            1_000_000,
+            10 + i,
+            true,
+        ));
+    }
+    exfat_slots.push([0x00; 32]);
+    let exfat_bytes: Vec<u8> = exfat_slots.iter().flat_map(|s| s.iter().copied()).collect();
+
+    // 64-entry Joliet ISO-9660 directory across 2048B sectors.
+    let mut iso_dir = Vec::new();
+    for i in 0..64u32 {
+        let rec = build_iso_dir_record(
+            100 + i,
+            4096,
+            0x00,
+            &encode_utf16be(&format!("CranOS_Asset_{i:04}.dat;1")),
+            &[],
+        );
+        if (iso_dir.len() % 2048) + rec.len() > 2048 {
+            iso_dir.resize(iso_dir.len().next_multiple_of(2048), 0);
+        }
+        iso_dir.extend_from_slice(&rec);
+    }
+    iso_dir.resize(iso_dir.len().next_multiple_of(2048), 0);
+
+    let regions: Vec<(u64, u64, u64)> = (0..64u64)
+        .map(|i| (i * 65_536, 0x100_0000 + i * 131_072, 65_536))
+        .collect();
+
+    let (checksum, allocs, bytes) = measure_allocs(|| {
+        let mut acc = 0u64;
+        for i in 0..10_000u64 {
+            let mut scanner = ExfatDirScanner::new();
+            if let ExfatDirSearch::Found(e) =
+                scanner.scan_cluster(&exfat_bytes, "CRANOS_MODEL_SHARD_0063.GGUF")
+            {
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            if let Some((off, _, _)) =
+                optimized_iso_joliet_find(&iso_dir, 2048, "CRANOS_ASSET_0063.DAT")
+            {
+                acc = acc.wrapping_add(off);
+            }
+            if let Some((_, disk_s, _)) = find_ventoy_region(&regions, (i * 4096) % (64 * 65_536)) {
+                acc = acc.wrapping_add(disk_s);
+            }
+        }
+        black_box(acc)
+    });
+
+    assert_ne!(checksum, 0);
+    assert_eq!(
+        allocs, 0,
+        "10,000 exFAT+ISO9660+Ventoy hot-path ops must do 0 heap allocs, got {allocs} ({bytes} B)"
+    );
+    assert_eq!(bytes, 0);
+}
+
+#[test]
+#[ignore]
+fn bench_exfat_and_iso9660_hotpaths_abab() {
+    // (a) exFAT 500 lookups in 256-entry directory: baseline decode-all vs zero-alloc ExfatDirScanner.
+    let mut exfat_slots: Vec<[u8; 32]> = Vec::new();
+    for i in 0..256u32 {
+        let name = format!("Ventoy_CranOS_Bundle_{i:04}.gguf");
+        exfat_slots.extend(build_exfat_entry_set(
+            &name,
+            false,
+            4_000_000,
+            4_000_000,
+            100 + i,
+            true,
+        ));
+    }
+    exfat_slots.push([0x00; 32]);
+    let exfat_raw: Vec<u8> = exfat_slots.iter().flat_map(|s| s.iter().copied()).collect();
+    let exfat_targets: Vec<String> = (0..500)
+        .map(|i| format!("VENTOY_CRANOS_BUNDLE_{:04}.GGUF", (i * 17 + 100) % 256))
+        .collect();
+
+    let mut ex_a = [0u128; 2];
+    let mut ex_b = [0u128; 2];
+    let mut ex_aa = 0usize;
+    let mut ex_ab = 0usize;
+    for p in 0..2 {
+        let ((acc_a, ns_a), aa, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &exfat_targets {
+                let e = baseline_exfat_decode_and_find(&exfat_raw, t).unwrap();
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        let ((acc_b, ns_b), ab, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &exfat_targets {
+                let mut sc = ExfatDirScanner::new();
+                let ExfatDirSearch::Found(e) = sc.scan_cluster(&exfat_raw, t) else {
+                    panic!("expected exFAT hit");
+                };
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        assert_eq!(acc_a, acc_b);
+        ex_a[p] = ns_a;
+        ex_b[p] = ns_b;
+        ex_aa = aa;
+        ex_ab = ab;
+    }
+    let avg_exa = (ex_a[0] + ex_a[1]) as f64 / 2.0;
+    let avg_exb = (ex_b[0] + ex_b[1]) as f64 / 2.0;
+    println!(
+        "exFAT 500 lookups in 256-entry dir ABAB: baseline=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | optimized=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | speedup={:.2}x",
+        ex_a[0] as f64 / 1e6,
+        ex_a[1] as f64 / 1e6,
+        avg_exa / 1e6,
+        ex_aa,
+        ex_b[0] as f64 / 1e6,
+        ex_b[1] as f64 / 1e6,
+        avg_exb / 1e6,
+        ex_ab,
+        avg_exa / avg_exb,
+    );
+
+    // (b) ISO-9660 Joliet 500 lookups in 256-entry directory: baseline decode-all vs zero-alloc scan.
+    let mut iso_dir = Vec::new();
+    for i in 0..256u32 {
+        let rec = build_iso_dir_record(
+            200 + i,
+            8192,
+            0x00,
+            &encode_utf16be(&format!("CranOS_LiveAsset_{i:04}.bin;1")),
+            &[],
+        );
+        if (iso_dir.len() % 2048) + rec.len() > 2048 {
+            iso_dir.resize(iso_dir.len().next_multiple_of(2048), 0);
+        }
+        iso_dir.extend_from_slice(&rec);
+    }
+    iso_dir.resize(iso_dir.len().next_multiple_of(2048), 0);
+    let iso_targets: Vec<String> = (0..500)
+        .map(|i| format!("CRANOS_LIVEASSET_{:04}.BIN", (i * 19 + 128) % 256))
+        .collect();
+
+    let mut iso_a = [0u128; 2];
+    let mut iso_b = [0u128; 2];
+    let mut iso_aa = 0usize;
+    let mut iso_ab = 0usize;
+    for p in 0..2 {
+        let ((acc_a, ns_a), aa, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &iso_targets {
+                let (o, _, _) = baseline_iso_joliet_find(&iso_dir, 2048, t).unwrap();
+                acc = acc.wrapping_add(o);
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        let ((acc_b, ns_b), ab, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &iso_targets {
+                let (o, _, _) = optimized_iso_joliet_find(&iso_dir, 2048, t).unwrap();
+                acc = acc.wrapping_add(o);
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        assert_eq!(acc_a, acc_b);
+        iso_a[p] = ns_a;
+        iso_b[p] = ns_b;
+        iso_aa = aa;
+        iso_ab = ab;
+    }
+    let avg_ia = (iso_a[0] + iso_a[1]) as f64 / 2.0;
+    let avg_ib = (iso_b[0] + iso_b[1]) as f64 / 2.0;
+    println!(
+        "ISO-9660 Joliet 500 lookups in 256-entry dir ABAB: baseline=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | optimized=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | speedup={:.2}x",
+        iso_a[0] as f64 / 1e6,
+        iso_a[1] as f64 / 1e6,
+        avg_ia / 1e6,
+        iso_aa,
+        iso_b[0] as f64 / 1e6,
+        iso_b[1] as f64 / 1e6,
+        avg_ib / 1e6,
+        iso_ab,
+        avg_ia / avg_ib,
     );
 }

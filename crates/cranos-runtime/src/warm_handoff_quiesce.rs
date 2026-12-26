@@ -9,7 +9,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -17,7 +16,7 @@ use core::fmt;
 
 use crate::block_volume::crc32_ieee;
 use crate::warm_handoff::{PhysRange, format_sha256_hex};
-use crate::wgsl_pipeline::json_escape;
+use crate::wgsl_pipeline::json_escape_into;
 
 /// Magic bytes identifying a persistent `CRNWRM01` warm-handoff receipt ledger.
 pub const WARM_RECEIPT_MAGIC: &[u8; 8] = b"CRNWRM01";
@@ -215,7 +214,6 @@ pub struct BareMetalHandoffRegions {
 impl BareMetalHandoffRegions {
     /// Validates non-empty required regions and rejects any physical address overlap.
     pub fn validate_disjoint(&self) -> Result<(), QuiesceError> {
-        let mut named: Vec<(&'static str, PhysRange)> = Vec::with_capacity(4 + self.acpi_nvs.len());
         if self.trampoline.is_empty() || self.trampoline.end().is_none() {
             return Err(QuiesceError::InvalidRegion {
                 name: "trampoline",
@@ -234,17 +232,13 @@ impl BareMetalHandoffRegions {
                 range: self.boot_info,
             });
         }
-        named.push(("trampoline", self.trampoline));
-        named.push(("staged_elf", self.staged_elf));
-        named.push(("boot_info", self.boot_info));
-        if let Some(fb) = self.framebuffer {
-            if fb.is_empty() || fb.end().is_none() {
-                return Err(QuiesceError::InvalidRegion {
-                    name: "framebuffer",
-                    range: fb,
-                });
-            }
-            named.push(("framebuffer", fb));
+        if let Some(fb) = self.framebuffer
+            && (fb.is_empty() || fb.end().is_none())
+        {
+            return Err(QuiesceError::InvalidRegion {
+                name: "framebuffer",
+                range: fb,
+            });
         }
         for acpi in &self.acpi_nvs {
             if acpi.end().is_none() {
@@ -253,15 +247,51 @@ impl BareMetalHandoffRegions {
                     range: *acpi,
                 });
             }
-            if !acpi.is_empty() {
-                named.push(("acpi_nvs", *acpi));
-            }
         }
 
+        let mut stack_named = [("", PhysRange::new(0, 0)); 16];
+        let mut heap_named: Vec<(&'static str, PhysRange)> = Vec::new();
+        let count_needed = 3
+            + usize::from(self.framebuffer.is_some())
+            + self.acpi_nvs.iter().filter(|r| !r.is_empty()).count();
+        let named: &mut [(&'static str, PhysRange)] = if count_needed <= stack_named.len() {
+            let mut idx = 0usize;
+            stack_named[idx] = ("trampoline", self.trampoline);
+            idx += 1;
+            stack_named[idx] = ("staged_elf", self.staged_elf);
+            idx += 1;
+            stack_named[idx] = ("boot_info", self.boot_info);
+            idx += 1;
+            if let Some(fb) = self.framebuffer {
+                stack_named[idx] = ("framebuffer", fb);
+                idx += 1;
+            }
+            for acpi in &self.acpi_nvs {
+                if !acpi.is_empty() {
+                    stack_named[idx] = ("acpi_nvs", *acpi);
+                    idx += 1;
+                }
+            }
+            &mut stack_named[..idx]
+        } else {
+            heap_named.reserve_exact(count_needed);
+            heap_named.push(("trampoline", self.trampoline));
+            heap_named.push(("staged_elf", self.staged_elf));
+            heap_named.push(("boot_info", self.boot_info));
+            if let Some(fb) = self.framebuffer {
+                heap_named.push(("framebuffer", fb));
+            }
+            for acpi in &self.acpi_nvs {
+                if !acpi.is_empty() {
+                    heap_named.push(("acpi_nvs", *acpi));
+                }
+            }
+            &mut heap_named
+        };
+
         for i in 0..named.len() {
-            for j in (i + 1)..named.len() {
-                let (name_a, range_a) = named[i];
-                let (name_b, range_b) = named[j];
+            let (name_a, range_a) = named[i];
+            for &(name_b, range_b) in &named[i + 1..] {
                 if range_a.overlaps(range_b) {
                     return Err(QuiesceError::RegionOverlap {
                         first_name: name_a,
@@ -324,14 +354,21 @@ impl BareMetalQuiesceSpec {
                 self.devices.len()
             )));
         }
-        let mut seen_bdfs = BTreeSet::new();
+        let mut bdf_slots = [0u32; 256];
+        const MASK: usize = 255;
         for dev in &self.devices {
-            if !seen_bdfs.insert(dev.bdf_id()) {
-                return Err(QuiesceError::InvalidSpec(format!(
-                    "duplicate PCI BDF {:02x}:{:02x}.{}",
-                    dev.bus, dev.dev, dev.func
-                )));
+            let key = u32::from(dev.bdf_id()) + 1;
+            let mut pos = ((key.wrapping_mul(0x9E37_79B1)) >> 16) as usize & MASK;
+            while bdf_slots[pos] != 0 {
+                if bdf_slots[pos] == key {
+                    return Err(QuiesceError::InvalidSpec(format!(
+                        "duplicate PCI BDF {:02x}:{:02x}.{}",
+                        dev.bus, dev.dev, dev.func
+                    )));
+                }
+                pos = (pos + 1) & MASK;
             }
+            bdf_slots[pos] = key;
         }
         self.regions.validate_disjoint()
     }
@@ -619,6 +656,9 @@ impl WarmHandoffLedger {
     }
 
     fn push_ring(&mut self, receipt: WarmHandoffReceipt) {
+        if self.history.is_empty() {
+            self.history.reserve_exact(WARM_LEDGER_RING_CAPACITY);
+        }
         if self.history.len() >= WARM_LEDGER_RING_CAPACITY {
             let overflow = self.history.len() + 1 - WARM_LEDGER_RING_CAPACITY;
             self.history.drain(0..overflow);
@@ -717,15 +757,18 @@ impl WarmHandoffLedger {
             .count()
     }
 
-    /// Serializes the ledger into a CRC32-authenticated `CRNWRM01` binary envelope.
-    pub fn encode(&self) -> Result<Vec<u8>, QuiesceError> {
+    /// Serializes the ledger directly into reusable `out` without reallocating.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), QuiesceError> {
         if self.history.len() > WARM_LEDGER_RING_CAPACITY {
             return Err(QuiesceError::InvalidReceipt(format!(
                 "history length {} > {WARM_LEDGER_RING_CAPACITY}",
                 self.history.len()
             )));
         }
-        let mut out = Vec::with_capacity(256);
+        out.clear();
+        if out.capacity() < 256 {
+            out.reserve(256 - out.capacity());
+        }
         out.extend_from_slice(WARM_RECEIPT_MAGIC);
         out.extend_from_slice(&WARM_RECEIPT_VERSION.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
@@ -734,20 +777,28 @@ impl WarmHandoffLedger {
             None => out.push(0),
             Some(rec) => {
                 out.push(1);
-                encode_receipt(&mut out, rec)?;
+                encode_receipt(out, rec)?;
             }
         }
         out.extend_from_slice(&(self.history.len() as u32).to_le_bytes());
         for rec in &self.history {
-            encode_receipt(&mut out, rec)?;
+            encode_receipt(out, rec)?;
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Serializes the ledger into a CRC32-authenticated `CRNWRM01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, QuiesceError> {
+        let mut out = Vec::with_capacity(256);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// Decodes and authenticates a `CRNWRM01` binary ledger envelope.
-    pub fn decode(raw: &[u8]) -> Result<Self, QuiesceError> {
+    /// Decodes and validates a `CRNWRM01` ledger directly into `self`, reusing `pending_receipt`
+    /// and `history` buffers cleanly for zero-allocation steady-state reloads.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), QuiesceError> {
         const MIN_BYTES: usize = 8 + 4 + 8 + 8 + 1 + 4 + 4;
         if raw.len() < MIN_BYTES {
             return Err(QuiesceError::InvalidReceipt(String::from(
@@ -773,14 +824,21 @@ impl WarmHandoffLedger {
         }
         let generation = cur.u64()?;
         let next_handoff_id = cur.u64()?;
-        let pending_receipt = match cur.u8()? {
-            0 => None,
-            1 => Some(decode_receipt(&mut cur)?),
+        let has_pending = match cur.u8()? {
+            0 => false,
+            1 => true,
             other => {
                 return Err(QuiesceError::InvalidReceipt(format!(
                     "invalid pending tag {other}"
                 )));
             }
+        };
+        let mut staged_pending = if has_pending {
+            let mut slot = self.pending_receipt.take().unwrap_or_else(empty_receipt);
+            decode_receipt_into(&mut cur, &mut slot)?;
+            Some(slot)
+        } else {
+            None
         };
         let hist_len = cur.u32()? as usize;
         if hist_len > WARM_LEDGER_RING_CAPACITY {
@@ -788,59 +846,136 @@ impl WarmHandoffLedger {
                 "history count {hist_len} > {WARM_LEDGER_RING_CAPACITY}"
             )));
         }
-        let mut history = Vec::with_capacity(hist_len);
-        for _ in 0..hist_len {
-            history.push(decode_receipt(&mut cur)?);
+        if self.history.capacity() < hist_len {
+            self.history.reserve_exact(hist_len - self.history.len());
+        }
+        for idx in 0..hist_len {
+            if idx < self.history.len() {
+                decode_receipt_into(&mut cur, &mut self.history[idx])?;
+            } else {
+                let mut item = empty_receipt();
+                decode_receipt_into(&mut cur, &mut item)?;
+                self.history.push(item);
+            }
         }
         if cur.remaining() != 0 {
             return Err(QuiesceError::InvalidReceipt(String::from(
                 "trailing bytes after CRNWRM01 payload",
             )));
         }
-        Ok(Self {
-            generation,
-            next_handoff_id,
-            pending_receipt,
-            history,
-        })
+        self.history.truncate(hist_len);
+        self.generation = generation;
+        self.next_handoff_id = next_handoff_id;
+        self.pending_receipt = staged_pending.take();
+        Ok(())
+    }
+
+    /// Decodes and authenticates a `CRNWRM01` binary ledger envelope.
+    pub fn decode(raw: &[u8]) -> Result<Self, QuiesceError> {
+        let mut ledger = Self::new();
+        ledger.decode_into(raw)?;
+        Ok(ledger)
+    }
+
+    /// Appends deterministic JSON status summary into `out` with zero temporary `String` allocs.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.push_str("{\"magic\":\"CRNWRM01\",\"version\":");
+        push_u64(out, WARM_RECEIPT_VERSION as u64);
+        out.push_str(",\"generation\":");
+        push_u64(out, self.generation);
+        out.push_str(",\"next_handoff_id\":");
+        push_u64(out, self.next_handoff_id);
+        out.push_str(",\"history_len\":");
+        push_u64(out, self.history.len() as u64);
+        out.push_str(",\"history_capacity\":");
+        push_u64(out, WARM_LEDGER_RING_CAPACITY as u64);
+        out.push_str(",\"silent_failures\":");
+        push_u64(out, self.silent_failure_count() as u64);
+        out.push_str(",\"pending_receipt\":");
+        match &self.pending_receipt {
+            None => out.push_str("null"),
+            Some(r) => write_receipt_json_into(r, out),
+        }
+        out.push_str(",\"last_receipt\":");
+        match self.history.last() {
+            None => out.push_str("null"),
+            Some(r) => write_receipt_json_into(r, out),
+        }
+        out.push('}');
     }
 
     /// Formats deterministic JSON summary for kernel `/boot/warm-handoff/quiesce` telemetry.
     pub fn to_status_json(&self) -> String {
-        let pending = match &self.pending_receipt {
-            None => String::from("null"),
-            Some(r) => receipt_json(r),
-        };
-        let last = self
-            .history
-            .last()
-            .map_or_else(|| String::from("null"), receipt_json);
-        format!(
-            "{{\"magic\":\"CRNWRM01\",\"version\":{},\"generation\":{},\"next_handoff_id\":{},\"history_len\":{},\"history_capacity\":{},\"silent_failures\":{},\"pending_receipt\":{},\"last_receipt\":{}}}",
-            WARM_RECEIPT_VERSION,
-            self.generation,
-            self.next_handoff_id,
-            self.history.len(),
-            WARM_LEDGER_RING_CAPACITY,
-            self.silent_failure_count(),
-            pending,
-            last
-        )
+        let mut out = String::with_capacity(512);
+        self.write_status_json_into(&mut out);
+        out
     }
 }
 
-fn receipt_json(r: &WarmHandoffReceipt) -> String {
-    format!(
-        "{{\"handoff_id\":{},\"target_slot\":\"{}\",\"source_sha256\":\"{}\",\"target_sha256\":\"{}\",\"quiesce_us\":{},\"trampoline_to_entry_us\":{},\"watchdog_armed\":{},\"outcome\":\"{}\"}}",
-        r.handoff_id,
-        json_escape(&r.target_slot),
-        format_sha256_hex(&r.source_kernel_sha256),
-        format_sha256_hex(&r.target_kernel_sha256),
-        r.quiesce_us,
-        r.trampoline_to_entry_us,
-        r.watchdog_armed,
-        r.outcome.as_str()
-    )
+fn empty_receipt() -> WarmHandoffReceipt {
+    WarmHandoffReceipt {
+        handoff_id: 0,
+        source_kernel_sha256: [0; 32],
+        target_kernel_sha256: [0; 32],
+        target_slot: String::new(),
+        quiesce_us: 0,
+        trampoline_to_entry_us: 0,
+        watchdog_armed: false,
+        outcome: WarmHandoffOutcome::Pending,
+    }
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
+}
+
+fn write_sha256_hex_into(digest: &[u8; 32], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+fn write_receipt_json_into(r: &WarmHandoffReceipt, out: &mut String) {
+    out.push_str("{\"handoff_id\":");
+    push_u64(out, r.handoff_id);
+    out.push_str(",\"target_slot\":\"");
+    json_escape_into(&r.target_slot, out);
+    out.push_str("\",\"source_sha256\":\"");
+    write_sha256_hex_into(&r.source_kernel_sha256, out);
+    out.push_str("\",\"target_sha256\":\"");
+    write_sha256_hex_into(&r.target_kernel_sha256, out);
+    out.push_str("\",\"quiesce_us\":");
+    push_u64(out, r.quiesce_us);
+    out.push_str(",\"trampoline_to_entry_us\":");
+    push_u64(out, r.trampoline_to_entry_us);
+    out.push_str(",\"watchdog_armed\":");
+    push_bool(out, r.watchdog_armed);
+    out.push_str(",\"outcome\":\"");
+    out.push_str(r.outcome.as_str());
+    out.push_str("\"}");
 }
 
 fn encode_receipt(out: &mut Vec<u8>, rec: &WarmHandoffReceipt) -> Result<(), QuiesceError> {
@@ -857,28 +992,28 @@ fn encode_receipt(out: &mut Vec<u8>, rec: &WarmHandoffReceipt) -> Result<(), Qui
     Ok(())
 }
 
-fn decode_receipt(cur: &mut ReceiptCursor<'_>) -> Result<WarmHandoffReceipt, QuiesceError> {
+fn decode_receipt_into(
+    cur: &mut ReceiptCursor<'_>,
+    rec: &mut WarmHandoffReceipt,
+) -> Result<(), QuiesceError> {
     let handoff_id = cur.u64()?;
     let source_kernel_sha256 = cur.hash32()?;
     let target_kernel_sha256 = cur.hash32()?;
-    let target_slot = cur.string(MAX_TARGET_SLOT_LEN)?;
+    cur.string_into(MAX_TARGET_SLOT_LEN, &mut rec.target_slot)?;
     let quiesce_us = cur.u64()?;
     let trampoline_to_entry_us = cur.u64()?;
     let watchdog_armed = cur.bool()?;
     let outcome = WarmHandoffOutcome::from_u8(cur.u8()?)
         .ok_or_else(|| QuiesceError::InvalidReceipt(String::from("invalid WarmHandoffOutcome")))?;
-    let rec = WarmHandoffReceipt {
-        handoff_id,
-        source_kernel_sha256,
-        target_kernel_sha256,
-        target_slot,
-        quiesce_us,
-        trampoline_to_entry_us,
-        watchdog_armed,
-        outcome,
-    };
+    rec.handoff_id = handoff_id;
+    rec.source_kernel_sha256 = source_kernel_sha256;
+    rec.target_kernel_sha256 = target_kernel_sha256;
+    rec.quiesce_us = quiesce_us;
+    rec.trampoline_to_entry_us = trampoline_to_entry_us;
+    rec.watchdog_armed = watchdog_armed;
+    rec.outcome = outcome;
     rec.validate()?;
-    Ok(rec)
+    Ok(())
 }
 
 struct ReceiptCursor<'a> {
@@ -934,7 +1069,7 @@ impl<'a> ReceiptCursor<'a> {
         Ok(self.take(32)?.try_into().unwrap())
     }
 
-    fn string(&mut self, max_len: usize) -> Result<String, QuiesceError> {
+    fn string_into(&mut self, max_len: usize, dst: &mut String) -> Result<(), QuiesceError> {
         let len = usize::from(u16::from_le_bytes(self.take(2)?.try_into().unwrap()));
         if len > max_len {
             return Err(QuiesceError::InvalidReceipt(format!(
@@ -944,7 +1079,9 @@ impl<'a> ReceiptCursor<'a> {
         let bytes = self.take(len)?;
         let s = core::str::from_utf8(bytes)
             .map_err(|_| QuiesceError::InvalidReceipt(String::from("invalid UTF-8 slot")))?;
-        Ok(String::from(s))
+        dst.clear();
+        dst.push_str(s);
+        Ok(())
     }
 }
 
@@ -980,8 +1117,8 @@ impl WarmHandoffQuiescePlan {
             guests,
             guests_paused: false,
             flush_receipt: None,
+            halted_device_indices: Vec::with_capacity(devices.len()),
             devices,
-            halted_device_indices: Vec::new(),
             iommu_torn_down: false,
             ap_states: alloc::vec![ApParkState::Running; expected_aps],
             aps_parked_verified: expected_aps == 0,
@@ -1097,17 +1234,16 @@ impl WarmHandoffQuiescePlan {
         self.require_next_phase(QuiescePhase::HaltPciBusMasters)?;
         for idx in 0..self.devices.len() {
             let dev = self.devices[idx];
-            let bdf = format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func);
             let halted =
                 backend
                     .halt_pci_device(dev)
                     .map_err(|reason| QuiesceError::PciHaltFailed {
-                        bdf: bdf.clone(),
+                        bdf: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
                         reason,
                     })?;
             if halted.bus_master_enabled || !halted.ring_quiesced {
                 return Err(QuiesceError::PciHaltFailed {
-                    bdf,
+                    bdf: format!("{:02x}:{:02x}.{}", dev.bus, dev.dev, dev.func),
                     reason: format!(
                         "device '{}' failed to quiesce (ring_quiesced={}, bus_master_enabled={})",
                         halted.kind.as_str(),
@@ -1186,19 +1322,21 @@ impl WarmHandoffQuiescePlan {
                 parked_aps: 0,
                 unparked_indices: (1..=expected_aps).collect(),
             })?;
-        self.ap_states = states.clone();
-        let unparked_indices: Vec<usize> = if states.len() != expected_aps {
-            (1..=expected_aps)
-                .filter(|&cpu_idx| states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked))
-                .collect()
-        } else {
-            states
-                .iter()
-                .enumerate()
-                .filter_map(|(i, st)| (*st != ApParkState::Parked).then_some(i + 1))
-                .collect()
-        };
-        if !unparked_indices.is_empty() {
+        self.ap_states.clone_from(&states);
+        if states.len() != expected_aps || states.iter().any(|&st| st != ApParkState::Parked) {
+            let unparked_indices: Vec<usize> = if states.len() != expected_aps {
+                (1..=expected_aps)
+                    .filter(|&cpu_idx| {
+                        states.get(cpu_idx - 1).copied() != Some(ApParkState::Parked)
+                    })
+                    .collect()
+            } else {
+                states
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, st)| (*st != ApParkState::Parked).then_some(i + 1))
+                    .collect()
+            };
             let parked_aps = expected_aps.saturating_sub(unparked_indices.len());
             return Err(QuiesceError::ApParkTimeout {
                 expected_aps,
@@ -1212,13 +1350,13 @@ impl WarmHandoffQuiescePlan {
         Ok(expected_aps)
     }
 
-    /// Phase 5: checks handoff region disjointness & AP park state, arms hardware watchdog, and
-    /// persists a `CRNWRM01` `Pending` receipt into `ledger`.
-    pub fn step_arm_watchdog_and_commit_receipt<B: QuiesceBackend>(
+    /// Phase 5 reusing `encode_buf` without cloning `ledger.history` on commit/persist.
+    pub fn step_arm_watchdog_and_commit_receipt_with_buf<B: QuiesceBackend>(
         &mut self,
         backend: &mut B,
         ledger: &mut WarmHandoffLedger,
         quiesce_us: u64,
+        encode_buf: &mut Vec<u8>,
     ) -> Result<WarmHandoffReceipt, QuiesceError> {
         self.verify_ready_for_watchdog_and_receipt()?;
         self.require_next_phase(QuiescePhase::ArmWatchdogAndCommitReceipt)?;
@@ -1242,18 +1380,43 @@ impl WarmHandoffQuiescePlan {
             watchdog_armed: armed,
             outcome: WarmHandoffOutcome::Pending,
         };
-        let mut staged = ledger.clone();
-        staged.commit_pending(receipt.clone())?;
-        let encoded = staged.encode()?;
-        backend
-            .persist_ledger(&encoded)
-            .map_err(QuiesceError::ReceiptPersistFailed)?;
-        *ledger = staged;
+        let prev_gen = ledger.generation;
+        let prev_next_id = ledger.next_handoff_id;
+        ledger.commit_pending(receipt.clone())?;
+        if let Err(err) = ledger.encode_into(encode_buf) {
+            ledger.pending_receipt = None;
+            ledger.generation = prev_gen;
+            ledger.next_handoff_id = prev_next_id;
+            return Err(err);
+        }
+        if let Err(reason) = backend.persist_ledger(encode_buf) {
+            ledger.pending_receipt = None;
+            ledger.generation = prev_gen;
+            ledger.next_handoff_id = prev_next_id;
+            return Err(QuiesceError::ReceiptPersistFailed(reason));
+        }
         self.watchdog_armed = armed;
         self.receipt_committed = true;
         self.completed_phases
             .push(QuiescePhase::ArmWatchdogAndCommitReceipt);
         Ok(receipt)
+    }
+
+    /// Phase 5: checks handoff region disjointness & AP park state, arms hardware watchdog, and
+    /// persists a `CRNWRM01` `Pending` receipt into `ledger`.
+    pub fn step_arm_watchdog_and_commit_receipt<B: QuiesceBackend>(
+        &mut self,
+        backend: &mut B,
+        ledger: &mut WarmHandoffLedger,
+        quiesce_us: u64,
+    ) -> Result<WarmHandoffReceipt, QuiesceError> {
+        let mut encode_buf = Vec::with_capacity(256);
+        self.step_arm_watchdog_and_commit_receipt_with_buf(
+            backend,
+            ledger,
+            quiesce_us,
+            &mut encode_buf,
+        )
     }
 
     fn verify_ready_for_watchdog_and_receipt(&self) -> Result<(), QuiesceError> {
@@ -1331,8 +1494,7 @@ impl WarmHandoffQuiescePlan {
         let mut restored_devices_bdf_order = Vec::new();
 
         if !self.halted_device_indices.is_empty() {
-            let reverse_indices: Vec<usize> = self.halted_device_indices.drain(..).rev().collect();
-            for idx in reverse_indices {
+            while let Some(idx) = self.halted_device_indices.pop() {
                 let dev = self.devices[idx];
                 let restored = backend.restore_pci_device(dev).map_err(|reason| {
                     QuiesceError::RollbackFailed(format!(
@@ -1429,21 +1591,36 @@ pub struct WarmQuiesceSelftestReport {
 }
 
 impl WarmQuiesceSelftestReport {
+    /// Appends compact selftest report JSON directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"phases_verified\":");
+        push_u64(out, self.phases_verified as u64);
+        out.push_str(",\"expected_aps\":");
+        push_u64(out, self.expected_aps as u64);
+        out.push_str(",\"parked_aps\":");
+        push_u64(out, self.parked_aps as u64);
+        out.push_str(",\"pci_devices_halted\":");
+        push_u64(out, self.pci_devices_halted as u64);
+        out.push_str(",\"receipt_crc_verified\":");
+        push_bool(out, self.receipt_crc_verified);
+        out.push_str(",\"rollback_verified\":");
+        push_bool(out, self.rollback_verified);
+        out.push_str(",\"negative_checks_passed\":");
+        push_u64(out, self.negative_checks_passed as u64);
+        out.push_str(",\"detail\":\"");
+        json_escape_into(&self.detail, out);
+        out.push_str("\"}");
+    }
+
     /// Serializes this self-test report into compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"phases_verified\":{},\"expected_aps\":{},\"parked_aps\":{},\"pci_devices_halted\":{},\"receipt_crc_verified\":{},\"rollback_verified\":{},\"negative_checks_passed\":{},\"detail\":\"{}\"}}",
-            self.passed,
-            self.passed,
-            self.phases_verified,
-            self.expected_aps,
-            self.parked_aps,
-            self.pci_devices_halted,
-            self.receipt_crc_verified,
-            self.rollback_verified,
-            self.negative_checks_passed,
-            json_escape(&self.detail)
-        )
+        let mut out = String::with_capacity(256 + self.detail.len());
+        self.write_json_into(&mut out);
+        out
     }
 }
 

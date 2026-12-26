@@ -18,9 +18,10 @@ use cranos_runtime::host_desktop::{
     MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
 use cranos_runtime::linux_app;
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::surface::Binding;
 
-use crate::desktop::{ALL_APPS, AppId, TOP_BAR_H};
+use crate::desktop::{ALL_APPS, AppId, TOP_BAR_H, WinRect};
 use crate::fb::{self, SnapshotRead};
 use crate::input::{self, InputEvent, KeyCode};
 use crate::live_window::{self, LiveSurfaceCapture};
@@ -58,23 +59,39 @@ enum PendingBridgeAction {
     Toast(String),
 }
 
+fn container_persistence(
+    entries: &[linux_app::Entry],
+    live_surfaces: &[live_window::LiveSurfaceInfo],
+    idx: usize,
+    entry: &linux_app::Entry,
+) -> ContainerPersistence {
+    if !entry.has_persistent_home() {
+        ContainerPersistence::TemporaryOnly
+    } else if live_surfaces.iter().any(|s| {
+        s.saved
+            && s.app_index
+                .is_some_and(|app| linux_app::saved_home_conflict(entries, app, idx))
+    }) {
+        ContainerPersistence::SavedInUse
+    } else {
+        ContainerPersistence::SavedAvailable
+    }
+}
+
+fn push_linux_catalog_id(idx: usize) -> String {
+    let mut id = String::with_capacity(12);
+    id.push_str("linux:");
+    push_u64_dec(&mut id, idx as u64);
+    id
+}
+
 fn build_container_catalog(
     entries: &[linux_app::Entry],
     live_surfaces: &[live_window::LiveSurfaceInfo],
 ) -> Vec<CatalogItem> {
-    let mut items = Vec::new();
+    let mut items = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
-        let persistence = if !entry.has_persistent_home() {
-            ContainerPersistence::TemporaryOnly
-        } else if live_surfaces.iter().any(|s| {
-            s.saved
-                && s.app_index
-                    .is_some_and(|app| linux_app::saved_home_conflict(entries, app, idx))
-        }) {
-            ContainerPersistence::SavedInUse
-        } else {
-            ContainerPersistence::SavedAvailable
-        };
+        let persistence = container_persistence(entries, live_surfaces, idx, entry);
         let mut emitted = false;
         for surf in live_surfaces.iter().filter(|s| s.app_index == Some(idx)) {
             emitted = true;
@@ -83,7 +100,7 @@ fn build_container_catalog(
                 saved: surf.saved,
             });
             items.push(CatalogItem {
-                id: format!("linux:{idx}"),
+                id: push_linux_catalog_id(idx),
                 title: entry.label.clone(),
                 detail: String::from(CatalogItem::container_detail(persistence, running)),
                 kind: CatalogKind::Container {
@@ -94,7 +111,7 @@ fn build_container_catalog(
         }
         if !emitted {
             items.push(CatalogItem {
-                id: format!("linux:{idx}"),
+                id: push_linux_catalog_id(idx),
                 title: entry.label.clone(),
                 detail: String::from(CatalogItem::container_detail(persistence, None)),
                 kind: CatalogKind::Container {
@@ -106,6 +123,88 @@ fn build_container_catalog(
     }
     items
 }
+
+/// Zero-allocation exact equality check between the live catalog inputs and `existing` so
+/// 60–120 Hz BSP desktop ticks skip rebuilding `st.catalog` when no app or container changed.
+fn catalog_matches_live(
+    existing: &[CatalogItem],
+    native_open_mask: u32,
+    entries: &[linux_app::Entry],
+    live_surfaces: &[live_window::LiveSurfaceInfo],
+) -> bool {
+    let mut pos = 0usize;
+    for app in ALL_APPS {
+        if app == AppId::Guest {
+            continue;
+        }
+        let Some(cur) = existing.get(pos) else {
+            return false;
+        };
+        let running = (native_open_mask & (1u32 << app.index())) != 0;
+        if cur.kind != (CatalogKind::Native { running }) || cur.id != app.native_catalog_id() {
+            return false;
+        }
+        pos += 1;
+    }
+    for (idx, entry) in entries.iter().enumerate() {
+        let persistence = container_persistence(entries, live_surfaces, idx, entry);
+        let mut emitted = false;
+        for surf in live_surfaces.iter().filter(|s| s.app_index == Some(idx)) {
+            emitted = true;
+            let running = Some(RunningContainer {
+                binding: surf.binding,
+                saved: surf.saved,
+            });
+            let Some(cur) = existing.get(pos) else {
+                return false;
+            };
+            if cur.title != entry.label
+                || cur.kind
+                    != (CatalogKind::Container {
+                        persistence,
+                        running,
+                    })
+            {
+                return false;
+            }
+            pos += 1;
+        }
+        if !emitted {
+            let Some(cur) = existing.get(pos) else {
+                return false;
+            };
+            if cur.title != entry.label
+                || cur.kind
+                    != (CatalogKind::Container {
+                        persistence,
+                        running: None,
+                    })
+            {
+                return false;
+            }
+            pos += 1;
+        }
+    }
+    pos == existing.len()
+}
+
+struct BspSyncScratch {
+    visible: Vec<(AppId, WinRect)>,
+    emitted_live: Vec<Binding>,
+    descs: Vec<WindowDescriptor>,
+}
+
+impl BspSyncScratch {
+    const fn new() -> Self {
+        Self {
+            visible: Vec::new(),
+            emitted_live: Vec::new(),
+            descs: Vec::new(),
+        }
+    }
+}
+
+static BSP_SCRATCH: SpinMutex<BspSyncScratch> = SpinMutex::new(BspSyncScratch::new());
 
 struct BridgeState {
     policy: HostDesktopPolicy,
@@ -258,21 +357,33 @@ pub fn status_json() -> String {
     let st = BRIDGE.lock();
     let grant = st.policy.active_grant().unwrap_or(0);
     let cursor = fb::cursor_snapshot();
-    format!(
-        r#"{{"granted":{},"grant_id":{},"content_seq":{},"cursor_seq":{},"windows":{},"snapshots_served":{},"snapshots_unchanged":{},"denied_calls":{},"mouse_packets":{},"mouse_button_downs":{},"mouse_button_ups":{},"last_buttons":{}}}"#,
-        grant != 0,
-        grant,
-        fb::content_seq(),
-        cursor.seq,
-        st.policy.windows().len(),
-        st.snapshots_served,
-        st.snapshots_unchanged,
-        st.denied_calls,
-        st.mouse_packets,
-        st.mouse_button_downs,
-        st.mouse_button_ups,
-        st.last_buttons,
-    )
+    let mut out = String::with_capacity(280);
+    out.push_str("{\"granted\":");
+    out.push_str(if grant != 0 { "true" } else { "false" });
+    out.push_str(",\"grant_id\":");
+    push_u64_dec(&mut out, grant);
+    out.push_str(",\"content_seq\":");
+    push_u64_dec(&mut out, fb::content_seq());
+    out.push_str(",\"cursor_seq\":");
+    push_u64_dec(&mut out, cursor.seq);
+    out.push_str(",\"windows\":");
+    push_u64_dec(&mut out, st.policy.windows().len() as u64);
+    out.push_str(",\"snapshots_served\":");
+    push_u64_dec(&mut out, st.snapshots_served);
+    out.push_str(",\"snapshots_unchanged\":");
+    push_u64_dec(&mut out, st.snapshots_unchanged);
+    out.push_str(",\"denied_calls\":");
+    push_u64_dec(&mut out, st.denied_calls);
+    out.push_str(",\"mouse_packets\":");
+    push_u64_dec(&mut out, st.mouse_packets);
+    out.push_str(",\"mouse_button_downs\":");
+    push_u64_dec(&mut out, st.mouse_button_downs);
+    out.push_str(",\"mouse_button_ups\":");
+    push_u64_dec(&mut out, st.mouse_button_ups);
+    out.push_str(",\"last_buttons\":");
+    push_u64_dec(&mut out, st.last_buttons as u64);
+    out.push('}');
+    out
 }
 
 /// Runs on BSP once per desktop loop iteration:
@@ -342,14 +453,16 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     if disp_w == 0 || disp_h == 0 {
         return changed;
     }
-    let visible = shared.desktop.visible_rects();
     let live_surfaces = live_window::list_live_surfaces();
     let v2_windows = live_window::v2_host_windows_for_bridge();
-    let mut descs = Vec::with_capacity(visible.len() + live_surfaces.len() + v2_windows.len());
+    let mut scratch_guard = BSP_SCRATCH.lock();
+    let scratch = &mut *scratch_guard;
+    shared.desktop.visible_rects_into(&mut scratch.visible);
+    scratch.descs.clear();
+    scratch.emitted_live.clear();
 
-    let mut emitted_live = Vec::new();
     for (host_id, binding, title, rect) in &v2_windows {
-        emitted_live.push(*binding);
+        scratch.emitted_live.push(*binding);
         let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
         let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
         let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
@@ -357,7 +470,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         if w == 0 || h == 0 {
             continue;
         }
-        descs.push(WindowDescriptor {
+        scratch.descs.push(WindowDescriptor {
             identity: WindowIdentity::HostWindow(*host_id),
             title: title.clone(),
             owner: String::from("Linux"),
@@ -370,7 +483,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
             isolated_surface: true,
         });
     }
-    for &(app, rect) in visible.iter().rev() {
+    for &(app, rect) in scratch.visible.iter().rev() {
         let x = (rect.x.max(0.0) as u32).min(disp_w.saturating_sub(1));
         let y = ((rect.y + TOP_BAR_H).max(0.0) as u32).min(disp_h.saturating_sub(1));
         let w = (rect.w.max(0.0) as u32).min(disp_w.saturating_sub(x));
@@ -381,10 +494,10 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         if app == AppId::Guest {
             let common = live_window::common_binding();
             if let Some(fg) = live_surfaces.iter().find(|live| Some(live.binding) == common)
-                && !emitted_live.contains(&fg.binding)
+                && !scratch.emitted_live.contains(&fg.binding)
             {
-                emitted_live.push(fg.binding);
-                descs.push(WindowDescriptor {
+                scratch.emitted_live.push(fg.binding);
+                scratch.descs.push(WindowDescriptor {
                     identity: WindowIdentity::LiveSurface(fg.binding),
                     title: fg.title.clone(),
                     owner: String::from("Linux"),
@@ -403,7 +516,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         if open_gen == 0 {
             continue;
         }
-        descs.push(WindowDescriptor {
+        scratch.descs.push(WindowDescriptor {
             identity: WindowIdentity::Native {
                 app_index: app.index() as u8,
                 open_gen,
@@ -421,12 +534,12 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     }
 
     for surf in &live_surfaces {
-        if emitted_live.contains(&surf.binding) {
+        if scratch.emitted_live.contains(&surf.binding) {
             continue;
         }
         let bw = surf.size.0.min(disp_w);
         let bh = surf.size.1.min(disp_h);
-        descs.push(WindowDescriptor {
+        scratch.descs.push(WindowDescriptor {
             identity: WindowIdentity::LiveSurface(surf.binding),
             title: surf.title.clone(),
             owner: String::from("Linux"),
@@ -440,25 +553,36 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
         });
     }
 
-    let mut catalog = Vec::new();
+    let mut native_open_mask = 0u32;
     for app in ALL_APPS {
-        if app == AppId::Guest {
-            continue;
+        if app != AppId::Guest && shared.desktop.windows[app.index()].open {
+            native_open_mask |= 1u32 << app.index();
         }
-        let running = shared.desktop.windows[app.index()].open;
-        catalog.push(CatalogItem {
-            id: format!("native:{}", app.dock_label().to_ascii_lowercase()),
-            title: String::from(app.title()),
-            detail: String::from(app.summary()),
-            kind: CatalogKind::Native { running },
-        });
     }
     let entries = live_window::catalog();
-    catalog.extend(build_container_catalog(&entries, &live_surfaces));
 
     let mut st = BRIDGE.lock();
-    st.policy.sync_windows(&descs);
-    st.catalog = catalog;
+    st.policy.sync_windows(&scratch.descs);
+    if !catalog_matches_live(&st.catalog, native_open_mask, &entries, &live_surfaces) {
+        let mut catalog = Vec::with_capacity(ALL_APPS.len() - 1 + entries.len());
+        for app in ALL_APPS {
+            if app == AppId::Guest {
+                continue;
+            }
+            let running = (native_open_mask & (1u32 << app.index())) != 0;
+            catalog.push(CatalogItem {
+                id: String::from(app.native_catalog_id()),
+                title: String::from(app.title()),
+                detail: String::from(app.summary()),
+                kind: CatalogKind::Native { running },
+            });
+        }
+        catalog.extend(build_container_catalog(&entries, &live_surfaces));
+        st.catalog = catalog;
+    }
+    drop(st);
+    scratch.descs.clear();
+    drop(scratch_guard);
     if changed {
         shared.notify();
     }

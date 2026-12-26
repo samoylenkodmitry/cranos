@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! App Installer readiness checks, progress stage parsing, and job-scoped install lifecycle.
 //!
 //! Pure-Rust state shared by the bare-metal kernel and host integration tests so builder
@@ -6,7 +7,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
+use core::fmt;
 
 /// Where the package builder image (`pkgbuilder.img`) was found on the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,28 +75,102 @@ impl BuilderCapabilities {
         matches!(self.presence, BuilderPresence::Ready)
     }
 
-    /// Says why the page cannot install, in words of a person. [`Self::file_note`] names the file.
-    pub fn readiness_notice(&self) -> Option<String> {
+    /// Static readiness notice without heap allocation, or `None` when [`BuilderPresence::Ready`].
+    pub const fn readiness_notice_static(&self) -> Option<&'static str> {
         let text = match self.presence {
             BuilderPresence::Unknown => "App Installer looks for its file on the disks.",
-            BuilderPresence::Missing => "App Installer needs one more file before it can install programs.",
-            BuilderPresence::CatalogMissingDisk => "The file of App Installer is no longer on the disk.",
+            BuilderPresence::Missing => {
+                "App Installer needs one more file before it can install programs."
+            }
+            BuilderPresence::CatalogMissingDisk => {
+                "The file of App Installer is no longer on the disk."
+            }
             BuilderPresence::Ready => return None,
         };
-        Some(text.into())
+        Some(text)
+    }
+
+    /// Says why the page cannot install, in words of a person. [`Self::file_note`] names the file.
+    pub fn readiness_notice(&self) -> Option<String> {
+        self.readiness_notice_static().map(String::from)
+    }
+
+    /// Writes the file hint note directly into `out` with zero extra allocations.
+    pub fn write_file_note(&self, out: &mut impl fmt::Write) -> fmt::Result {
+        match self.presence {
+            BuilderPresence::CatalogMissingDisk => {
+                write!(
+                    out,
+                    "LINUX.CFG names {}. This file is missing.",
+                    display_disk_path(self.disk_path.as_deref())
+                )?;
+            }
+            _ => out.write_str(
+                "The file is pkgbuilder.img. Its place is the folder /cranos of an ext4 volume.",
+            )?,
+        }
+        out.write_str(
+            " scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds it on a computer with Arch Linux. docs/linux-window.md has the steps.",
+        )
+    }
+
+    /// Writes the file hint note into a reusable `String` buffer (0 allocs when capacity fits).
+    pub fn file_note_into(&self, out: &mut String) {
+        out.clear();
+        let _ = self.write_file_note(out);
     }
 
     /// The file that the installer needs, for the place behind "Details".
     pub fn file_note(&self) -> String {
-        let place = match self.presence {
-            BuilderPresence::CatalogMissingDisk => {
-                format!("LINUX.CFG names {}. This file is missing.", display_disk_path(self.disk_path.as_deref()))
+        let mut out = String::with_capacity(256);
+        let _ = self.write_file_note(&mut out);
+        out
+    }
+
+    /// Constant zero-allocation blocking reason check returning a static explanation slice.
+    pub const fn block_reason_static(
+        &self,
+        is_aur: bool,
+        target_in_use: bool,
+        target_has_aur: bool,
+        non_pkg_image_name: bool,
+    ) -> Option<&'static str> {
+        match self.presence {
+            BuilderPresence::Unknown
+            | BuilderPresence::Missing
+            | BuilderPresence::CatalogMissingDisk => {
+                return self.readiness_notice_static();
             }
-            _ => String::from("The file is pkgbuilder.img. Its place is the folder /cranos of an ext4 volume."),
-        };
-        format!(
-            "{place} scripts/linux_app/build_pkgbuilder.py in the source of CranOS builds it on a computer with Arch Linux. docs/linux-window.md has the steps."
-        )
+            BuilderPresence::Ready => {}
+        }
+
+        let needs_aur = is_aur || target_has_aur;
+        if needs_aur && self.storage_ready && !self.guests_stay_in_folder {
+            return Some(
+                "The storage service is too old for programs from the AUR. It needs a newer STORAGE.CPO.",
+            );
+        }
+        if target_in_use && !self.supports_list {
+            return Some(
+                "App Installer cannot add a program to a container yet. It needs a newer pkgbuilder.img.",
+            );
+        }
+        if non_pkg_image_name && !self.supports_names {
+            return Some(
+                "App Installer cannot use this container yet. It needs a newer pkgbuilder.img.",
+            );
+        }
+        if needs_aur && !self.supports_aur {
+            if is_aur {
+                return Some(
+                    "App Installer cannot install programs from the AUR yet. It needs a newer pkgbuilder.img.",
+                );
+            }
+            return Some(
+                "This container has programs from the AUR. App Installer needs a newer pkgbuilder.img before it can add to it.",
+            );
+        }
+        None
     }
 
     /// Returns a plain-language blocking reason if the selected install cannot run with the
@@ -107,40 +182,8 @@ impl BuilderCapabilities {
         target_has_aur: bool,
         non_pkg_image_name: bool,
     ) -> Option<String> {
-        match self.presence {
-            BuilderPresence::Unknown | BuilderPresence::Missing | BuilderPresence::CatalogMissingDisk => {
-                return self.readiness_notice();
-            }
-            BuilderPresence::Ready => {}
-        }
-
-        let needs_aur = is_aur || target_has_aur;
-        if needs_aur && self.storage_ready && !self.guests_stay_in_folder {
-            return Some(String::from(
-                "The storage service is too old for programs from the AUR. It needs a newer STORAGE.CPO.",
-            ));
-        }
-        if target_in_use && !self.supports_list {
-            return Some(String::from(
-                "App Installer cannot add a program to a container yet. It needs a newer pkgbuilder.img.",
-            ));
-        }
-        if non_pkg_image_name && !self.supports_names {
-            return Some(String::from(
-                "App Installer cannot use this container yet. It needs a newer pkgbuilder.img.",
-            ));
-        }
-        if needs_aur && !self.supports_aur {
-            if is_aur {
-                return Some(String::from(
-                    "App Installer cannot install programs from the AUR yet. It needs a newer pkgbuilder.img.",
-                ));
-            }
-            return Some(String::from(
-                "This container has programs from the AUR. App Installer needs a newer pkgbuilder.img before it can add to it.",
-            ));
-        }
-        None
+        self.block_reason_static(is_aur, target_in_use, target_has_aur, non_pkg_image_name)
+            .map(String::from)
     }
 }
 
@@ -227,30 +270,72 @@ impl InstallStage {
         !matches!(self, Self::Publishing | Self::Cancelling)
     }
 
-    /// Formats the stage label together with an optional real item count and elapsed time.
-    pub fn describe(self, package: &str, item_count: u16, elapsed_secs: u64) -> String {
-        let elapsed = format_elapsed(elapsed_secs);
+    /// Writes the formatted stage description directly into `out` without intermediate allocations.
+    pub fn write_describe(
+        self,
+        package: &str,
+        item_count: u16,
+        elapsed_secs: u64,
+        out: &mut impl fmt::Write,
+    ) -> fmt::Result {
         match (self, item_count) {
             (Self::Downloading, n) if n > 0 => {
-                format!("Installing '{package}': downloading {n} Arch package(s) ({elapsed})")
+                write!(
+                    out,
+                    "Installing '{package}': downloading {n} Arch package(s) ("
+                )?;
             }
             (Self::BuildingAur, n) if n > 0 => {
-                format!("Installing '{package}': building {n} AUR package(s) ({elapsed})")
+                write!(out, "Installing '{package}': building {n} AUR package(s) (")?;
             }
-            (Self::Cancelling, _) => format!("Cancelling install of '{package}' ({elapsed})"),
-            (Self::Publishing, _) => format!("Finishing install of '{package}' ({elapsed})"),
-            _ => format!("Installing '{package}': {} ({elapsed})", self.label()),
+            (Self::Cancelling, _) => write!(out, "Cancelling install of '{package}' (")?,
+            (Self::Publishing, _) => write!(out, "Finishing install of '{package}' (")?,
+            _ => write!(out, "Installing '{package}': {} (", self.label())?,
         }
+        write_elapsed(elapsed_secs, out)?;
+        out.write_str(")")
     }
+
+    /// Formats the stage label into a reusable `String` buffer (0 allocs when capacity fits).
+    pub fn describe_into(
+        self,
+        package: &str,
+        item_count: u16,
+        elapsed_secs: u64,
+        out: &mut String,
+    ) {
+        out.clear();
+        let _ = self.write_describe(package, item_count, elapsed_secs, out);
+    }
+
+    /// Formats the stage label together with an optional real item count and elapsed time.
+    pub fn describe(self, package: &str, item_count: u16, elapsed_secs: u64) -> String {
+        let mut out = String::with_capacity(64 + package.len());
+        let _ = self.write_describe(package, item_count, elapsed_secs, &mut out);
+        out
+    }
+}
+
+/// Writes formatted elapsed duration directly into `out` without heap allocation.
+pub fn write_elapsed(elapsed_secs: u64, out: &mut impl fmt::Write) -> fmt::Result {
+    if elapsed_secs < 60 {
+        write!(out, "{elapsed_secs}s")
+    } else {
+        write!(out, "{}m {:02}s", elapsed_secs / 60, elapsed_secs % 60)
+    }
+}
+
+/// Formats an elapsed duration into a reusable `String` buffer (0 allocs when capacity fits).
+pub fn format_elapsed_into(elapsed_secs: u64, out: &mut String) {
+    out.clear();
+    let _ = write_elapsed(elapsed_secs, out);
 }
 
 /// Formats an elapsed duration in seconds without fabricating percentages.
 pub fn format_elapsed(elapsed_secs: u64) -> String {
-    if elapsed_secs < 60 {
-        format!("{elapsed_secs}s")
-    } else {
-        format!("{}m {:02}s", elapsed_secs / 60, elapsed_secs % 60)
-    }
+    let mut out = String::with_capacity(12);
+    let _ = write_elapsed(elapsed_secs, &mut out);
+    out
 }
 
 /// Packs `(stage, count)` into a single `u32` for lock-free AP-to-BSP progress reporting.
@@ -322,21 +407,38 @@ fn parse_leading_u16(bytes: &[u8]) -> u16 {
     if seen { val as u16 } else { 0 }
 }
 
+/// Zero-allocation constant decimal `u64` job ID parser rejecting empty, zero, and overflowing values.
+pub const fn parse_job_id_bytes(raw: &[u8]) -> Result<u64, &'static str> {
+    if raw.is_empty() {
+        return Err("Invalid job_id: expected non-zero decimal u64.");
+    }
+    let mut i = 0;
+    let mut val = 0u64;
+    while i < raw.len() {
+        let b = raw[i];
+        if !b.is_ascii_digit() {
+            return Err("Invalid job_id: expected non-zero decimal u64.");
+        }
+        let digit = (b - b'0') as u64;
+        let Some(mul) = val.checked_mul(10) else {
+            return Err("Invalid job_id: u64 overflow.");
+        };
+        let Some(next) = mul.checked_add(digit) else {
+            return Err("Invalid job_id: u64 overflow.");
+        };
+        val = next;
+        i += 1;
+    }
+    if val == 0 {
+        return Err("Invalid job_id: must be non-zero.");
+    }
+    Ok(val)
+}
+
 /// Validates a decimal string (e.g. from a JSON client avoiding 2^53 float rounding) as a
 /// non-zero `u64` install job ID.
 pub fn parse_job_id_str(raw: &str) -> Result<u64, String> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(String::from(
-            "Invalid job_id: expected non-zero decimal u64.",
-        ));
-    }
-    let id = raw
-        .parse::<u64>()
-        .map_err(|_| String::from("Invalid job_id: u64 overflow."))?;
-    if id == 0 {
-        return Err(String::from("Invalid job_id: must be non-zero."));
-    }
-    Ok(id)
+    parse_job_id_bytes(raw.as_bytes()).map_err(String::from)
 }
 
 /// Active install job managed by [`InstallLifecycle`].
@@ -405,6 +507,22 @@ impl<T> InstallLifecycle<T> {
     /// Borrows the currently active job (including while `Cancelling` or `Publishing`).
     pub fn active(&self) -> Option<&ActiveInstallJob<T>> {
         self.active.as_ref()
+    }
+
+    /// Returns the currently active job ID without cloning payloads.
+    pub const fn active_job_id(&self) -> Option<u64> {
+        match &self.active {
+            Some(cur) => Some(cur.job_id),
+            None => None,
+        }
+    }
+
+    /// Returns the current stage of the active job without cloning payloads.
+    pub const fn active_stage(&self) -> Option<InstallStage> {
+        match &self.active {
+            Some(cur) => Some(cur.stage),
+            None => None,
+        }
     }
 
     /// Starts a new install job unless another install is still running, publishing, or stopping.
@@ -558,7 +676,12 @@ impl<T> StorageWait<T> {
     pub const LIMIT_NS: u64 = 60_000_000_000;
 
     /// Looks at the service. Every answer except [`StorageWaitStep::Wait`] empties the slot.
-    pub fn step(slot: &mut Option<Self>, ready: bool, running: bool, now_ns: u64) -> StorageWaitStep<T> {
+    pub fn step(
+        slot: &mut Option<Self>,
+        ready: bool,
+        running: bool,
+        now_ns: u64,
+    ) -> StorageWaitStep<T> {
         let Some(wait) = slot.as_ref() else {
             return StorageWaitStep::Wait;
         };
@@ -572,7 +695,8 @@ impl<T> StorageWait<T> {
         match (ready, running) {
             (true, _) => StorageWaitStep::Install(wait.payload),
             (false, false) => StorageWaitStep::Failed(format!(
-                "Cannot install '{}': the storage service did not start.", wait.package
+                "Cannot install '{}': the storage service did not start.",
+                wait.package
             )),
             (false, true) => StorageWaitStep::Failed(format!(
                 "Cannot install '{}': the storage service is not ready after {} s.",
@@ -584,7 +708,8 @@ impl<T> StorageWait<T> {
 
     /// Ends the wait with the number `job_id`. Returns the name of its package.
     pub fn cancel(slot: &mut Option<Self>, job_id: u64) -> Option<String> {
-        slot.take_if(|wait| wait.job_id == job_id).map(|wait| wait.package)
+        slot.take_if(|wait| wait.job_id == job_id)
+            .map(|wait| wait.package)
     }
 }
 
@@ -598,7 +723,10 @@ pub struct TargetChoice {
 
 impl TargetChoice {
     pub const fn new() -> Self {
-        Self { container: None, asks: false }
+        Self {
+            container: None,
+            asks: false,
+        }
     }
 
     /// The identifier of a container, or nothing for a new one.
@@ -612,7 +740,10 @@ impl TargetChoice {
     }
 
     pub fn choose(&mut self, container: Option<String>) {
-        *self = Self { container, asks: false };
+        *self = Self {
+            container,
+            asks: false,
+        };
     }
 
     /// The person or a search selected another package. A package from the AUR runs the code of its
@@ -639,18 +770,50 @@ impl TargetChoice {
     }
 }
 
+/// Writes the AUR confirmation question directly into `out` with zero intermediate heap allocations.
+pub fn write_aur_question(
+    package: &str,
+    programs: &[&str],
+    container: &str,
+    out: &mut impl fmt::Write,
+) -> fmt::Result {
+    const SHOWN: usize = 3;
+    write!(out, "{package} from the AUR can change ")?;
+    if programs.is_empty() {
+        out.write_str("every program in this container")?;
+    } else if programs.len() == 1 {
+        out.write_str(programs[0])?;
+    } else if programs.len() <= SHOWN {
+        let last = programs.len() - 1;
+        for (idx, name) in programs[..last].iter().enumerate() {
+            if idx > 0 {
+                out.write_str(", ")?;
+            }
+            out.write_str(name)?;
+        }
+        write!(out, " and {}", programs[last])?;
+    } else {
+        for (idx, name) in programs[..SHOWN].iter().enumerate() {
+            if idx > 0 {
+                out.write_str(", ")?;
+            }
+            out.write_str(name)?;
+        }
+        write!(out, " and {} more", programs.len() - SHOWN)?;
+    }
+    write!(out, ". Install into {container}?")
+}
+
+/// Formats the AUR confirmation question into a reusable `String` buffer (0 allocs when capacity fits).
+pub fn aur_question_into(package: &str, programs: &[&str], container: &str, out: &mut String) {
+    out.clear();
+    let _ = write_aur_question(package, programs, container, out);
+}
+
 /// The question before a package from the AUR joins a container. `programs`: the programs that use
 /// the image of the container.
 pub fn aur_question(package: &str, programs: &[&str], container: &str) -> String {
-    const SHOWN: usize = 3;
-    let mut names: Vec<String> = programs.iter().take(SHOWN).map(|name| String::from(*name)).collect();
-    if programs.len() > SHOWN {
-        names.push(format!("{} more", programs.len() - SHOWN));
-    }
-    let names = match names.split_last() {
-        None => String::from("every program in this container"),
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-    };
-    format!("{package} from the AUR can change {names}. Install into {container}?")
+    let mut out = String::with_capacity(80 + package.len() + container.len());
+    let _ = write_aur_question(package, programs, container, &mut out);
+    out
 }

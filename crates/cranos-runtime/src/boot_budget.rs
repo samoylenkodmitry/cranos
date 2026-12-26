@@ -6,7 +6,6 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
 use crate::boot_profile::{
@@ -253,89 +252,140 @@ impl BootBudgetVerdict {
     /// Formats a per-stage waterfall summary showing budget, actual ms, margin, and bar fill.
     pub fn waterfall_lines(&self) -> Vec<String> {
         let mut lines = Vec::with_capacity(self.stages.len() + self.violations.len() + 1);
-        lines.push(format!(
-            "profile={} verdict={} monotonic={} no_pre_desktop_blocking={}",
-            self.profile.as_str(),
-            if self.passed { "PASS" } else { "FAIL" },
-            self.monotonic_ok,
-            self.no_pre_desktop_blocking_ok,
-        ));
+        let mut header = String::with_capacity(96);
+        self.push_waterfall_header_into(&mut header);
+        lines.push(header);
         for res in &self.stages {
-            let budget_ms_tenths = res.budget_us / 100;
-            let bar = match res.utilization_pct {
-                Some(pct) => {
-                    let filled = ((pct.min(100) * 16 + 50) / 100) as usize;
-                    let mut s = String::with_capacity(18);
-                    s.push('[');
-                    for i in 0..16 {
-                        if i < filled {
-                            s.push(if res.overrun_us > 0 { '!' } else { '#' });
-                        } else {
-                            s.push('.');
-                        }
-                    }
-                    s.push(']');
-                    s
-                }
-                None => String::from("[????????????????]"),
-            };
-            let timing = match res.actual_us {
-                Some(actual) => {
-                    let actual_ms_tenths = actual / 100;
-                    let signed_delta = res.headroom_us.unwrap_or(0);
-                    let margin_str = if signed_delta >= 0 {
-                        format!(
-                            "headroom={}.{}ms",
-                            signed_delta / 1000,
-                            (signed_delta % 1000) / 100
-                        )
-                    } else {
-                        let over = signed_delta.unsigned_abs();
-                        format!("overrun=+{}.{}ms", over / 1000, (over % 1000) / 100)
-                    };
-                    format!(
-                        "{}.{}ms/{}.{}ms {} ({}%)",
-                        actual_ms_tenths / 10,
-                        actual_ms_tenths % 10,
-                        budget_ms_tenths / 10,
-                        budget_ms_tenths % 10,
-                        margin_str,
-                        res.utilization_pct.unwrap_or(0)
-                    )
-                }
-                None => format!(
-                    "missing/{}.{}ms",
-                    budget_ms_tenths / 10,
-                    budget_ms_tenths % 10
-                ),
-            };
-            lines.push(format!(
-                "{:<19} {:<11} {} {}",
-                res.stage.as_str(),
-                res.status.as_str(),
-                bar,
-                timing
-            ));
+            let mut line = String::with_capacity(96);
+            push_waterfall_stage_line_into(&mut line, res);
+            lines.push(line);
         }
         for v in &self.violations {
-            lines.push(format!("violation: {v}"));
+            let mut line = String::with_capacity(11 + v.len());
+            line.push_str("violation: ");
+            line.push_str(v);
+            lines.push(line);
         }
         lines
     }
 
+    fn push_waterfall_header_into(&self, out: &mut String) {
+        out.push_str("profile=");
+        out.push_str(self.profile.as_str());
+        out.push_str(" verdict=");
+        out.push_str(if self.passed { "PASS" } else { "FAIL" });
+        out.push_str(" monotonic=");
+        push_bool(out, self.monotonic_ok);
+        out.push_str(" no_pre_desktop_blocking=");
+        push_bool(out, self.no_pre_desktop_blocking_ok);
+    }
+
     /// Joins [`Self::waterfall_lines`] into a newline-delimited summary.
     pub fn format_waterfall(&self) -> String {
-        self.waterfall_lines().join("\n")
+        let mut out = String::with_capacity(640 + self.violations.len() * 64);
+        self.push_waterfall_header_into(&mut out);
+        for res in &self.stages {
+            out.push('\n');
+            push_waterfall_stage_line_into(&mut out, res);
+        }
+        for v in &self.violations {
+            out.push_str("\nviolation: ");
+            out.push_str(v);
+        }
+        out
+    }
+
+    /// Appends the budget verdict JSON (with optional rolling history & persistence status)
+    /// directly into `out`, reusing existing `String` capacity with zero intermediate allocations.
+    pub fn write_json_into(
+        &self,
+        history: Option<&BootHistoryRing>,
+        persisted: Option<(bool, &str)>,
+        out: &mut String,
+    ) {
+        let uefi_to_frame_ms = self.stage(BootStage::UefiLoader).actual_us.and_then(|u| {
+            self.stage(BootStage::DesktopInteractive)
+                .actual_us
+                .map(|d| (u + d) / 1000)
+        });
+        out.push_str("{\"profile\":");
+        push_json_str(out, self.profile.as_str());
+        out.push_str(",\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"monotonic_ok\":");
+        push_bool(out, self.monotonic_ok);
+        out.push_str(",\"no_pre_desktop_blocking_ok\":");
+        push_bool(out, self.no_pre_desktop_blocking_ok);
+        out.push_str(",\"target_first_pixel_ms\":");
+        push_u64(out, COLD_BOOT_TARGET_MS);
+        out.push_str(",\"uefi_to_first_frame_ms\":");
+        push_opt_u64(out, uefi_to_frame_ms);
+        out.push_str(",\"stages\":[");
+        for (idx, s) in self.stages.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"stage\":");
+            push_json_str(out, s.stage.as_str());
+            out.push_str(",\"actual_us\":");
+            push_opt_u64(out, s.actual_us);
+            out.push_str(",\"budget_us\":");
+            push_u64(out, s.budget_us);
+            out.push_str(",\"headroom_us\":");
+            push_opt_i64(out, s.headroom_us);
+            out.push_str(",\"overrun_us\":");
+            push_u64(out, s.overrun_us);
+            out.push_str(",\"utilization_pct\":");
+            push_opt_u64(out, s.utilization_pct);
+            out.push_str(",\"status\":");
+            push_json_str(out, s.status.as_str());
+            out.push('}');
+        }
+        out.push_str("],\"missing_stages\":[");
+        write_stage_list(out, &self.missing_stages);
+        out.push_str("],\"failed_stages\":[");
+        write_stage_list(out, &self.failed_stages);
+        out.push_str("],\"violations\":[");
+        write_string_list(out, &self.violations);
+        out.push_str("],\"waterfall\":[\"");
+        self.push_waterfall_header_into(out);
+        out.push('"');
+        for res in &self.stages {
+            out.push_str(",\"");
+            push_waterfall_stage_line_into(out, res);
+            out.push('"');
+        }
+        for v in &self.violations {
+            out.push_str(",\"violation: ");
+            push_json_str_body(out, v);
+            out.push('"');
+        }
+        out.push(']');
+        if let Some(ring) = history {
+            out.push_str(",\"history\":");
+            ring.write_json_into(out);
+        }
+        if let Some((ok, note)) = persisted {
+            out.push_str(",\"persisted\":");
+            push_bool(out, ok);
+            out.push_str(",\"persist_note\":");
+            push_json_str(out, note);
+        }
+        out.push_str("}\n");
     }
 
     /// Serializes the budget verdict and waterfall summary to JSON.
     pub fn to_json(&self) -> String {
-        self.serialize_json(None, None)
+        let mut out = String::with_capacity(1536);
+        self.write_json_into(None, None, &mut out);
+        out
     }
 
     /// Serializes the budget verdict, waterfall summary, and rolling history ring together.
     pub fn to_json_with_history(&self, history: &BootHistoryRing) -> String {
-        self.serialize_json(Some(history), None)
+        let mut out = String::with_capacity(3072);
+        self.write_json_into(Some(history), None, &mut out);
+        out
     }
 
     /// Serializes verdict, rolling history, and optional persistence status to JSON.
@@ -344,68 +394,75 @@ impl BootBudgetVerdict {
         history: &BootHistoryRing,
         persisted: Option<(bool, &str)>,
     ) -> String {
-        self.serialize_json(Some(history), persisted)
-    }
-
-    fn serialize_json(
-        &self,
-        history: Option<&BootHistoryRing>,
-        persisted: Option<(bool, &str)>,
-    ) -> String {
-        let mut out = String::with_capacity(if history.is_some() { 3072 } else { 1536 });
-        let uefi_to_frame_ms = self.stage(BootStage::UefiLoader).actual_us.and_then(|u| {
-            self.stage(BootStage::DesktopInteractive)
-                .actual_us
-                .map(|d| (u + d) / 1000)
-        });
-        out.push_str("{\"profile\":");
-        push_json_str(&mut out, self.profile.as_str());
-        let _ = write!(
-            out,
-            ",\"passed\":{},\"monotonic_ok\":{},\"no_pre_desktop_blocking_ok\":{},\"target_first_pixel_ms\":{},\"uefi_to_first_frame_ms\":{},\"stages\":[",
-            self.passed,
-            self.monotonic_ok,
-            self.no_pre_desktop_blocking_ok,
-            COLD_BOOT_TARGET_MS,
-            opt_u64_json(uefi_to_frame_ms),
-        );
-        for (idx, s) in self.stages.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"stage\":");
-            push_json_str(&mut out, s.stage.as_str());
-            let _ = write!(
-                out,
-                ",\"actual_us\":{},\"budget_us\":{},\"headroom_us\":{},\"overrun_us\":{},\"utilization_pct\":{},\"status\":",
-                opt_u64_json(s.actual_us),
-                s.budget_us,
-                opt_i64_json(s.headroom_us),
-                s.overrun_us,
-                opt_u64_json(s.utilization_pct),
-            );
-            push_json_str(&mut out, s.status.as_str());
-            out.push('}');
-        }
-        out.push_str("],\"missing_stages\":[");
-        write_stage_list(&mut out, &self.missing_stages);
-        out.push_str("],\"failed_stages\":[");
-        write_stage_list(&mut out, &self.failed_stages);
-        out.push_str("],\"violations\":[");
-        write_string_list(&mut out, &self.violations);
-        out.push_str("],\"waterfall\":[");
-        write_string_list(&mut out, &self.waterfall_lines());
-        out.push(']');
-        if let Some(ring) = history {
-            out.push_str(",\"history\":");
-            out.push_str(&ring.to_json());
-        }
-        if let Some((ok, note)) = persisted {
-            let _ = write!(out, ",\"persisted\":{ok},\"persist_note\":");
-            push_json_str(&mut out, note);
-        }
-        out.push_str("}\n");
+        let mut out = String::with_capacity(3072);
+        self.write_json_into(Some(history), persisted, &mut out);
         out
+    }
+}
+
+fn push_waterfall_stage_line_into(out: &mut String, res: &StageBudgetResult) {
+    let budget_ms_tenths = res.budget_us / 100;
+    let stage_name = res.stage.as_str();
+    let status_name = res.status.as_str();
+    out.push_str(stage_name);
+    for _ in stage_name.len()..19 {
+        out.push(' ');
+    }
+    out.push(' ');
+    out.push_str(status_name);
+    for _ in status_name.len()..11 {
+        out.push(' ');
+    }
+    out.push_str(" [");
+    match res.utilization_pct {
+        Some(pct) => {
+            let filled = ((pct.min(100) * 16 + 50) / 100) as usize;
+            let fill_ch = if res.overrun_us > 0 { '!' } else { '#' };
+            for i in 0..16 {
+                out.push(if i < filled { fill_ch } else { '.' });
+            }
+        }
+        None => out.push_str("????????????????"),
+    }
+    out.push_str("] ");
+    match res.actual_us {
+        Some(actual) => {
+            let actual_ms_tenths = actual / 100;
+            push_u64(out, actual_ms_tenths / 10);
+            out.push('.');
+            push_u64(out, actual_ms_tenths % 10);
+            out.push_str("ms/");
+            push_u64(out, budget_ms_tenths / 10);
+            out.push('.');
+            push_u64(out, budget_ms_tenths % 10);
+            out.push_str("ms ");
+            let signed_delta = res.headroom_us.unwrap_or(0);
+            if signed_delta >= 0 {
+                let d = signed_delta as u64;
+                out.push_str("headroom=");
+                push_u64(out, d / 1000);
+                out.push('.');
+                push_u64(out, (d % 1000) / 100);
+                out.push_str("ms");
+            } else {
+                let over = signed_delta.unsigned_abs();
+                out.push_str("overrun=+");
+                push_u64(out, over / 1000);
+                out.push('.');
+                push_u64(out, (over % 1000) / 100);
+                out.push_str("ms");
+            }
+            out.push_str(" (");
+            push_u64(out, res.utilization_pct.unwrap_or(0));
+            out.push_str("%)");
+        }
+        None => {
+            out.push_str("missing/");
+            push_u64(out, budget_ms_tenths / 10);
+            out.push('.');
+            push_u64(out, budget_ms_tenths % 10);
+            out.push_str("ms");
+        }
     }
 }
 
@@ -530,21 +587,23 @@ impl BootTraceComparison {
         &self.stages[stage.index()]
     }
 
-    /// Serializes the comparison result to JSON for `POST /boot/budget/compare`.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(1536);
-        let _ = write!(
-            out,
-            "{{\"passed\":{},\"candidate_monotonic_ok\":{},\"candidate_no_pre_desktop_blocking_ok\":{},\"comparable_stages\":{},\"thresholds\":{{\"max_regression_pct\":{},\"max_regression_us\":{}}},\"worst_offending_stage\":",
-            self.passed,
-            self.candidate_monotonic_ok,
-            self.candidate_no_pre_desktop_blocking_ok,
-            self.comparable_stages,
-            self.thresholds.max_regression_pct,
-            self.thresholds.max_regression_us,
-        );
+    /// Appends JSON representation of the trace comparison directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"passed\":");
+        push_bool(out, self.passed);
+        out.push_str(",\"candidate_monotonic_ok\":");
+        push_bool(out, self.candidate_monotonic_ok);
+        out.push_str(",\"candidate_no_pre_desktop_blocking_ok\":");
+        push_bool(out, self.candidate_no_pre_desktop_blocking_ok);
+        out.push_str(",\"comparable_stages\":");
+        push_u64(out, self.comparable_stages as u64);
+        out.push_str(",\"thresholds\":{\"max_regression_pct\":");
+        push_u64(out, self.thresholds.max_regression_pct as u64);
+        out.push_str(",\"max_regression_us\":");
+        push_u64(out, self.thresholds.max_regression_us);
+        out.push_str("},\"worst_offending_stage\":");
         match self.worst_offending_stage {
-            Some(st) => push_json_str(&mut out, st.as_str()),
+            Some(st) => push_json_str(out, st.as_str()),
             None => out.push_str("null"),
         }
         out.push_str(",\"stages\":[");
@@ -553,27 +612,36 @@ impl BootTraceComparison {
                 out.push(',');
             }
             out.push_str("{\"stage\":");
-            push_json_str(&mut out, s.stage.as_str());
-            let _ = write!(
-                out,
-                ",\"baseline_us\":{},\"candidate_us\":{},\"delta_us\":{},\"delta_bps\":{},\"allowed_delta_us\":{},\"regressed\":{},\"status\":",
-                opt_u64_json(s.baseline_us),
-                opt_u64_json(s.candidate_us),
-                opt_i64_json(s.delta_us),
-                opt_i64_json(s.delta_bps),
-                opt_u64_json(s.allowed_delta_us),
-                s.regressed,
-            );
-            push_json_str(&mut out, s.status.as_str());
+            push_json_str(out, s.stage.as_str());
+            out.push_str(",\"baseline_us\":");
+            push_opt_u64(out, s.baseline_us);
+            out.push_str(",\"candidate_us\":");
+            push_opt_u64(out, s.candidate_us);
+            out.push_str(",\"delta_us\":");
+            push_opt_i64(out, s.delta_us);
+            out.push_str(",\"delta_bps\":");
+            push_opt_i64(out, s.delta_bps);
+            out.push_str(",\"allowed_delta_us\":");
+            push_opt_u64(out, s.allowed_delta_us);
+            out.push_str(",\"regressed\":");
+            push_bool(out, s.regressed);
+            out.push_str(",\"status\":");
+            push_json_str(out, s.status.as_str());
             out.push('}');
         }
         out.push_str("],\"regressed_stages\":[");
-        write_stage_list(&mut out, &self.regressed_stages);
+        write_stage_list(out, &self.regressed_stages);
         out.push_str("],\"missing_in_candidate\":[");
-        write_stage_list(&mut out, &self.missing_in_candidate);
+        write_stage_list(out, &self.missing_in_candidate);
         out.push_str("],\"violations\":[");
-        write_string_list(&mut out, &self.violations);
+        write_string_list(out, &self.violations);
         out.push_str("]}\n");
+    }
+
+    /// Serializes the comparison result to JSON for `POST /boot/budget/compare`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(1536);
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -702,6 +770,9 @@ impl BootHistoryRing {
             entry.boot_seq = self.next_boot_seq();
         }
         self.last_seq = self.last_seq.max(entry.boot_seq);
+        if self.entries.is_empty() {
+            self.entries.reserve_exact(HISTORY_CAPACITY);
+        }
         if self.entries.len() >= HISTORY_CAPACITY {
             let excess = self.entries.len() + 1 - HISTORY_CAPACITY;
             self.entries.drain(..excess);
@@ -772,49 +843,63 @@ impl BootHistoryRing {
         BootStage::ALL.map(|s| self.stage_stats(s))
     }
 
-    /// Encodes the ring as a CRC32-authenticated `CRNBTR01` binary payload.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        if self.entries.len() > HISTORY_CAPACITY {
+    /// Appends the `CRNBTR01` binary ring encoding into reusable `out` without reallocating.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let count = self.entries.len();
+        if count > HISTORY_CAPACITY {
             return Err("boot history exceeds 16-entry ring capacity");
         }
-        let total =
-            HISTORY_HEADER_BYTES + self.entries.len() * HISTORY_ENTRY_BYTES + HISTORY_TRAILER_BYTES;
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&HISTORY_MAGIC);
-        out.push(HISTORY_VERSION);
-        out.push(self.entries.len() as u8);
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.last_seq.to_le_bytes());
-
         for entry in &self.entries {
             if entry.boot_seq == 0 {
                 return Err("boot history entry boot_seq must be non-zero");
             }
-            let start = out.len();
-            out.extend_from_slice(&entry.boot_seq.to_le_bytes());
-            out.extend_from_slice(&entry.kernel_tag_hash.to_le_bytes());
-            out.push(entry.profile.to_u8());
-            let flags = u8::from(entry.has_efi_handoff)
+        }
+        const MAX_WIRE: usize =
+            HISTORY_HEADER_BYTES + HISTORY_CAPACITY * HISTORY_ENTRY_BYTES + HISTORY_TRAILER_BYTES;
+        let total = HISTORY_HEADER_BYTES + count * HISTORY_ENTRY_BYTES + HISTORY_TRAILER_BYTES;
+        let mut buf = [0u8; MAX_WIRE];
+        buf[..8].copy_from_slice(&HISTORY_MAGIC);
+        buf[8] = HISTORY_VERSION;
+        buf[9] = count as u8;
+        buf[12..20].copy_from_slice(&self.last_seq.to_le_bytes());
+
+        for (i, entry) in self.entries.iter().enumerate() {
+            let start = HISTORY_HEADER_BYTES + i * HISTORY_ENTRY_BYTES;
+            let rec = &mut buf[start..start + HISTORY_ENTRY_BYTES];
+            rec[0..8].copy_from_slice(&entry.boot_seq.to_le_bytes());
+            rec[8..16].copy_from_slice(&entry.kernel_tag_hash.to_le_bytes());
+            rec[16] = entry.profile.to_u8();
+            rec[17] = u8::from(entry.has_efi_handoff)
                 | (u8::from(entry.passed) << 1)
                 | (u8::from(entry.monotonic_ok) << 2)
                 | (u8::from(entry.no_pre_desktop_blocking_ok) << 3);
-            out.push(flags);
             let mut present_mask = 0u8;
             for (idx, val) in entry.stage_us.iter().enumerate() {
-                if val.is_some() {
+                if let Some(v) = val {
                     present_mask |= 1u8 << idx;
+                    rec[20 + idx * 8..28 + idx * 8].copy_from_slice(&v.to_le_bytes());
                 }
             }
-            out.push(present_mask);
-            out.push(0);
-            for val in entry.stage_us {
-                out.extend_from_slice(&val.unwrap_or(0).to_le_bytes());
-            }
-            let entry_crc = crc32_ieee(&out[start..]);
-            out.extend_from_slice(&entry_crc.to_le_bytes());
+            rec[18] = present_mask;
+            let entry_crc = crc32_ieee(&rec[..60]);
+            rec[60..64].copy_from_slice(&entry_crc.to_le_bytes());
         }
-        let outer_crc = crc32_ieee(&out);
-        out.extend_from_slice(&outer_crc.to_le_bytes());
+        let body_end = total - HISTORY_TRAILER_BYTES;
+        let outer_crc = crc32_ieee(&buf[..body_end]);
+        buf[body_end..total].copy_from_slice(&outer_crc.to_le_bytes());
+
+        out.clear();
+        out.extend_from_slice(&buf[..total]);
+        Ok(())
+    }
+
+    /// Encodes the ring as a CRC32-authenticated `CRNBTR01` binary payload.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let total = HISTORY_HEADER_BYTES
+            + self.entries.len().min(HISTORY_CAPACITY) * HISTORY_ENTRY_BYTES
+            + HISTORY_TRAILER_BYTES;
+        let mut out = Vec::with_capacity(total);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -906,58 +991,68 @@ impl BootHistoryRing {
         }
     }
 
-    /// Serializes rolling percentiles (`p50`/`p95`/`max`) and retained entries to JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(2048);
-        let _ = write!(
-            out,
-            "{{\"magic\":\"CRNBTR01\",\"capacity\":{},\"count\":{},\"last_boot_seq\":{},\"stage_stats\":[",
-            HISTORY_CAPACITY,
-            self.entries.len(),
-            self.last_seq,
-        );
+    /// Appends rolling percentiles (`p50`/`p95`/`max`) and retained entries directly into `out`.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"magic\":\"CRNBTR01\",\"capacity\":");
+        push_u64(out, HISTORY_CAPACITY as u64);
+        out.push_str(",\"count\":");
+        push_u64(out, self.entries.len() as u64);
+        out.push_str(",\"last_boot_seq\":");
+        push_u64(out, self.last_seq);
+        out.push_str(",\"stage_stats\":[");
         for (idx, st) in self.all_stage_stats().iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
             out.push_str("{\"stage\":");
-            push_json_str(&mut out, st.stage.as_str());
-            let _ = write!(
-                out,
-                ",\"sample_count\":{},\"p50_us\":{},\"p95_us\":{},\"max_us\":{}}}",
-                st.sample_count,
-                opt_u64_json(st.p50_us),
-                opt_u64_json(st.p95_us),
-                opt_u64_json(st.max_us),
-            );
+            push_json_str(out, st.stage.as_str());
+            out.push_str(",\"sample_count\":");
+            push_u64(out, st.sample_count as u64);
+            out.push_str(",\"p50_us\":");
+            push_opt_u64(out, st.p50_us);
+            out.push_str(",\"p95_us\":");
+            push_opt_u64(out, st.p95_us);
+            out.push_str(",\"max_us\":");
+            push_opt_u64(out, st.max_us);
+            out.push('}');
         }
         out.push_str("],\"entries\":[");
         for (idx, e) in self.entries.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"boot_seq\":{},\"kernel_tag_hash\":\"{:016x}\",\"profile\":",
-                e.boot_seq, e.kernel_tag_hash,
-            );
-            push_json_str(&mut out, e.profile.as_str());
-            let _ = write!(
-                out,
-                ",\"has_efi_handoff\":{},\"passed\":{},\"monotonic_ok\":{},\"no_pre_desktop_blocking_ok\":{},\"stage_us\":{{",
-                e.has_efi_handoff, e.passed, e.monotonic_ok, e.no_pre_desktop_blocking_ok,
-            );
+            out.push_str("{\"boot_seq\":");
+            push_u64(out, e.boot_seq);
+            out.push_str(",\"kernel_tag_hash\":\"");
+            push_hex_u64(out, e.kernel_tag_hash);
+            out.push_str("\",\"profile\":");
+            push_json_str(out, e.profile.as_str());
+            out.push_str(",\"has_efi_handoff\":");
+            push_bool(out, e.has_efi_handoff);
+            out.push_str(",\"passed\":");
+            push_bool(out, e.passed);
+            out.push_str(",\"monotonic_ok\":");
+            push_bool(out, e.monotonic_ok);
+            out.push_str(",\"no_pre_desktop_blocking_ok\":");
+            push_bool(out, e.no_pre_desktop_blocking_ok);
+            out.push_str(",\"stage_us\":{");
             for (s_idx, st) in BootStage::ALL.iter().enumerate() {
                 if s_idx > 0 {
                     out.push(',');
                 }
-                push_json_str(&mut out, st.as_str());
+                push_json_str(out, st.as_str());
                 out.push(':');
-                out.push_str(&opt_u64_json(e.stage_us[s_idx]));
+                push_opt_u64(out, e.stage_us[s_idx]);
             }
             out.push_str("}}");
         }
         out.push_str("]}");
+    }
+
+    /// Serializes rolling percentiles (`p50`/`p95`/`max`) and retained entries to JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -1266,101 +1361,34 @@ pub fn compare_boot_traces(
     }
 }
 
-/// Parses a JSON payload emitted by `GET /boot/trace` (`ColdBootTrace::to_json`) back into [`ColdBootTrace`].
-pub fn parse_trace_json(json: &str) -> Result<ColdBootTrace, &'static str> {
+/// Parses a JSON payload emitted by `GET /boot/trace` (`ColdBootTrace::to_json`) directly into
+/// `out`, reusing existing string/vector capacities with zero DOM or key allocations.
+pub fn parse_trace_json_into(json: &str, out: &mut ColdBootTrace) -> Result<(), &'static str> {
     let mut cur = JsonCursor::new(json);
-    let root = cur.parse_value()?;
+    cur.parse_trace_into(out)?;
     cur.skip_ws();
     if !cur.is_eof() {
         return Err("trailing characters after JSON document");
     }
-    parse_trace_json_value(&root)
+    Ok(())
 }
 
-// Parses a ColdBootTrace JSON value cleanly when embedded inside a request wrapper.
-fn parse_trace_json_value(root: &JsonVal) -> Result<ColdBootTrace, &'static str> {
-    let obj = root
-        .as_object()
-        .ok_or("expected JSON object for ColdBootTrace")?;
-    let clock_source = obj.req_str("clock_source")?;
-    let tsc_hz = obj.req_u64("tsc_hz")?;
-    let has_efi_handoff = obj.req_bool("has_efi_handoff")?;
-    let target_first_pixel_ms = obj.req_u64("target_first_pixel_ms")?;
-    let uefi_to_first_frame_ms = obj.opt_u64("uefi_to_first_frame_ms")?;
-    let within_1500ms_target = obj.opt_bool("within_1500ms_target")?;
-    let snapshot_label = obj.opt_str("snapshot_label")?;
-
-    let m_obj = obj
-        .req_field("milestones")?
-        .as_object()
-        .ok_or("milestones must be a JSON object")?;
-    let milestones = ColdBootMilestones {
-        efi_entry_us: m_obj.opt_u64("efi_entry_us")?,
-        uefi_gop_us: m_obj.opt_u64("uefi_gop_us")?,
-        uefi_esp_us: m_obj.opt_u64("uefi_esp_us")?,
-        uefi_kernel_load_us: m_obj.opt_u64("uefi_kernel_load_us")?,
-        uefi_paging_us: m_obj.opt_u64("uefi_paging_us")?,
-        uefi_exit_us: m_obj.opt_u64("uefi_exit_us")?,
-        kernel_entry_us: m_obj.req_u64("kernel_entry_us")?,
-        smp_ready_us: m_obj.opt_u64("smp_ready_us")?,
-        first_desktop_frame_us: m_obj.opt_u64("first_desktop_frame_us")?,
-        nic_link_us: m_obj.opt_u64("nic_link_us")?,
-        ipv4_ready_us: m_obj.opt_u64("ipv4_ready_us")?,
-        dhcp_ready_us: m_obj.opt_u64("dhcp_ready_us")?,
-        dns_configured_us: m_obj.opt_u64("dns_configured_us")?,
-        dns_resolved_us: m_obj.opt_u64("dns_resolved_us")?,
-        dns_ready_us: m_obj.opt_u64("dns_ready_us")?,
-        snapshot_store_ready_us: m_obj.opt_u64("snapshot_store_ready_us")?,
-        snapshot_ready_us: m_obj.opt_u64("snapshot_ready_us")?,
-        zygote_ready_us: m_obj.opt_u64("zygote_ready_us")?,
-        first_app_pixel_us: m_obj.opt_u64("first_app_pixel_us")?,
-        ready_us: m_obj.opt_u64("ready_us")?,
+/// Parses a JSON payload emitted by `GET /boot/trace` (`ColdBootTrace::to_json`) back into [`ColdBootTrace`].
+pub fn parse_trace_json(json: &str) -> Result<ColdBootTrace, &'static str> {
+    let mut out = ColdBootTrace {
+        clock_source: String::new(),
+        tsc_hz: 0,
+        has_efi_handoff: false,
+        target_first_pixel_ms: 0,
+        uefi_to_first_frame_ms: None,
+        within_1500ms_target: None,
+        snapshot_label: None,
+        milestones: ColdBootMilestones::default(),
+        stage_durations_us: StageDurationsUs::default(),
+        phases: Vec::new(),
     };
-
-    let d_obj = obj
-        .req_field("stage_durations_us")?
-        .as_object()
-        .ok_or("stage_durations_us must be a JSON object")?;
-    let stage_durations_us = StageDurationsUs {
-        efi_total_us: d_obj.opt_u64("efi_total_us")?,
-        uefi_to_kernel_entry_us: d_obj.opt_u64("uefi_to_kernel_entry_us")?,
-        kernel_to_smp_us: d_obj.opt_u64("kernel_to_smp_us")?,
-        smp_to_first_desktop_frame_us: d_obj.opt_u64("smp_to_first_desktop_frame_us")?,
-        efi_to_first_desktop_frame_us: d_obj.opt_u64("efi_to_first_desktop_frame_us")?,
-        nic_link_to_dhcp_us: d_obj.opt_u64("nic_link_to_dhcp_us")?,
-        efi_to_snapshot_ready_us: d_obj.opt_u64("efi_to_snapshot_ready_us")?,
-        efi_to_zygote_ready_us: d_obj.opt_u64("efi_to_zygote_ready_us")?,
-        efi_to_first_app_pixel_us: d_obj.opt_u64("efi_to_first_app_pixel_us")?,
-    };
-
-    let phases_arr = obj
-        .req_field("phases")?
-        .as_array()
-        .ok_or("phases must be a JSON array")?;
-    let mut phases = Vec::with_capacity(phases_arr.len());
-    for item in phases_arr {
-        let p_obj = item
-            .as_object()
-            .ok_or("each phase entry must be a JSON object")?;
-        phases.push(BootPhaseUs {
-            name: p_obj.req_str("name")?,
-            at_us: p_obj.req_u64("at_us")?,
-            delta_us: p_obj.req_u64("delta_us")?,
-        });
-    }
-
-    Ok(ColdBootTrace {
-        clock_source,
-        tsc_hz,
-        has_efi_handoff,
-        target_first_pixel_ms,
-        uefi_to_first_frame_ms,
-        within_1500ms_target,
-        snapshot_label,
-        milestones,
-        stage_durations_us,
-        phases,
-    })
+    parse_trace_json_into(json, &mut out)?;
+    Ok(out)
 }
 
 struct TraceInvariants {
@@ -1640,28 +1668,95 @@ fn le_u64(bytes: &[u8]) -> u64 {
     ])
 }
 
+fn push_json_str_body(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if chunk_start < i {
+                out.push_str(&s[chunk_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                _ => out.push(' '),
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&s[chunk_start..]);
+    }
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push(' '),
-            c => out.push(c),
-        }
-    }
+    push_json_str_body(out, s);
     out.push('"');
 }
 
-fn opt_u64_json(v: Option<u64>) -> String {
-    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+#[inline]
+fn push_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
 }
 
-fn opt_i64_json(v: Option<i64>) -> String {
-    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
+}
+
+#[inline]
+fn push_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => push_u64(out, n),
+        None => out.push_str("null"),
+    }
+}
+
+#[inline]
+fn push_opt_i64(out: &mut String, v: Option<i64>) {
+    match v {
+        Some(n) => push_i64(out, n),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_hex_u64(out: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 16];
+    let mut i = 16;
+    while i > 0 {
+        i -= 1;
+        buf[i] = HEX[(v & 0x0F) as usize];
+        v >>= 4;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
 }
 
 fn write_stage_list(out: &mut String, list: &[BootStage]) {
@@ -1682,87 +1777,10 @@ fn write_string_list(out: &mut String, list: &[String]) {
     }
 }
 
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(u64),
-    NegNum,
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(JsonObj),
-}
-
-struct JsonObj(Vec<(String, JsonVal)>);
-
-impl JsonVal {
-    fn as_object(&self) -> Option<&JsonObj> {
-        match self {
-            Self::Obj(o) => Some(o),
-            _ => None,
-        }
-    }
-
-    fn as_array(&self) -> Option<&[JsonVal]> {
-        match self {
-            Self::Arr(a) => Some(a),
-            _ => None,
-        }
-    }
-}
-
-impl JsonObj {
-    fn get(&self, key: &str) -> Option<&JsonVal> {
-        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
-    }
-
-    fn req_field(&self, key: &str) -> Result<&JsonVal, &'static str> {
-        self.get(key).ok_or("missing required JSON field")
-    }
-
-    fn req_str(&self, key: &str) -> Result<String, &'static str> {
-        match self.req_field(key)? {
-            JsonVal::Str(s) => Ok(s.clone()),
-            _ => Err("expected JSON string field"),
-        }
-    }
-
-    fn opt_str(&self, key: &str) -> Result<Option<String>, &'static str> {
-        match self.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Str(s)) => Ok(Some(s.clone())),
-            _ => Err("expected optional JSON string or null"),
-        }
-    }
-
-    fn req_u64(&self, key: &str) -> Result<u64, &'static str> {
-        match self.req_field(key)? {
-            JsonVal::Num(n) => Ok(*n),
-            _ => Err("expected unsigned integer JSON field"),
-        }
-    }
-
-    fn opt_u64(&self, key: &str) -> Result<Option<u64>, &'static str> {
-        match self.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Num(n)) => Ok(Some(*n)),
-            _ => Err("expected optional unsigned integer or null"),
-        }
-    }
-
-    fn req_bool(&self, key: &str) -> Result<bool, &'static str> {
-        match self.req_field(key)? {
-            JsonVal::Bool(b) => Ok(*b),
-            _ => Err("expected boolean JSON field"),
-        }
-    }
-
-    fn opt_bool(&self, key: &str) -> Result<Option<bool>, &'static str> {
-        match self.get(key) {
-            None | Some(JsonVal::Null) => Ok(None),
-            Some(JsonVal::Bool(b)) => Ok(Some(*b)),
-            _ => Err("expected optional boolean or null"),
-        }
-    }
+enum KeySlice {
+    Borrowed { start: usize, len: usize },
+    Scratch(usize),
+    Overflow,
 }
 
 struct JsonCursor<'a> {
@@ -1803,7 +1821,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     fn expect(&mut self, lit: &[u8]) -> Result<(), &'static str> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+        if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
             Ok(())
         } else {
@@ -1811,37 +1829,370 @@ impl<'a> JsonCursor<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<JsonVal, &'static str> {
-        self.parse_value_depth(0)
+    fn parse_object_loop<F>(
+        &mut self,
+        err_not_obj: &'static str,
+        mut on_field: F,
+    ) -> Result<(), &'static str>
+    where
+        F: FnMut(&mut Self, &[u8]) -> Result<(), &'static str>,
+    {
+        self.skip_ws();
+        if self.peek() != Some(b'{') {
+            return Err(err_not_obj);
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(());
+        }
+        let mut key_scratch = [0u8; 64];
+        loop {
+            self.skip_ws();
+            let key_loc = self.parse_key_slice(&mut key_scratch)?;
+            self.skip_ws();
+            if self.next_byte()? != b':' {
+                return Err("expected ':' in JSON object");
+            }
+            match key_loc {
+                KeySlice::Borrowed { start, len } => {
+                    on_field(self, &self.bytes[start..start + len])?;
+                }
+                KeySlice::Scratch(len) => {
+                    on_field(self, &key_scratch[..len])?;
+                }
+                // Key exceeded 64-byte stack buffer (cannot match any known schema key).
+                KeySlice::Overflow => {
+                    self.skip_value_depth(1)?;
+                }
+            }
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => return Ok(()),
+                _ => return Err("expected ',' or '}' in JSON object"),
+            }
+        }
     }
 
-    fn parse_value_depth(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
+    fn parse_key_slice(&mut self, scratch: &mut [u8; 64]) -> Result<KeySlice, &'static str> {
+        if self.next_byte()? != b'"' {
+            return Err("expected JSON string opening quote");
+        }
+        let start = self.pos;
+        let mut scan = start;
+        while let Some(&b) = self.bytes.get(scan) {
+            if b == b'"' {
+                let slice = &self.bytes[start..scan];
+                if !slice.is_ascii() {
+                    let _ =
+                        core::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in JSON string")?;
+                }
+                let len = scan - start;
+                self.pos = scan + 1;
+                return Ok(KeySlice::Borrowed { start, len });
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            scan += 1;
+        }
+        // Fallback for escaped/control/EOF key
+        self.pos = start;
+        let mut w = 0usize;
+        let mut overflow = false;
+        loop {
+            let b = self.next_byte()?;
+            let put: &[u8] = match b {
+                b'"' => {
+                    return Ok(if overflow {
+                        KeySlice::Overflow
+                    } else {
+                        KeySlice::Scratch(w)
+                    });
+                }
+                b'\\' => {
+                    let esc = self.next_byte()?;
+                    match esc {
+                        b'"' => b"\"",
+                        b'\\' => b"\\",
+                        b'/' => b"/",
+                        b'b' => b"\x08",
+                        b'f' => b"\x0c",
+                        b'n' => b"\n",
+                        b'r' => b"\r",
+                        b't' => b"\t",
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            let ch = char::from_u32(code as u32)
+                                .ok_or("invalid unicode escape in JSON string")?;
+                            let mut tmp = [0u8; 4];
+                            let n = ch.encode_utf8(&mut tmp).len();
+                            if w + n <= 64 {
+                                scratch[w..w + n].copy_from_slice(&tmp[..n]);
+                                w += n;
+                            } else {
+                                overflow = true;
+                            }
+                            continue;
+                        }
+                        _ => return Err("invalid JSON escape sequence"),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string"),
+                0x20..=0x7F => {
+                    if w < 64 {
+                        scratch[w] = b;
+                        w += 1;
+                    } else {
+                        overflow = true;
+                    }
+                    continue;
+                }
+                _ => {
+                    let rest = core::str::from_utf8(&self.bytes[self.pos - 1..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = rest.chars().next().ok_or("invalid UTF-8 in JSON string")?;
+                    self.pos += ch.len_utf8() - 1;
+                    let mut tmp = [0u8; 4];
+                    let n = ch.encode_utf8(&mut tmp).len();
+                    if w + n <= 64 {
+                        scratch[w..w + n].copy_from_slice(&tmp[..n]);
+                        w += n;
+                    } else {
+                        overflow = true;
+                    }
+                    continue;
+                }
+            };
+            if w + put.len() <= 64 {
+                scratch[w..w + put.len()].copy_from_slice(put);
+                w += put.len();
+            } else {
+                overflow = true;
+            }
+        }
+    }
+
+    fn parse_string_into(&mut self, dst: &mut String) -> Result<(), &'static str> {
+        self.skip_ws();
+        if self.next_byte()? != b'"' {
+            return Err("expected JSON string field");
+        }
+        let start = self.pos;
+        let mut scan = start;
+        while let Some(&b) = self.bytes.get(scan) {
+            if b == b'"' {
+                let slice = core::str::from_utf8(&self.bytes[start..scan])
+                    .map_err(|_| "invalid UTF-8 in JSON string")?;
+                dst.clear();
+                dst.push_str(slice);
+                self.pos = scan + 1;
+                return Ok(());
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            scan += 1;
+        }
+        self.pos = start;
+        dst.clear();
+        loop {
+            let b = self.next_byte()?;
+            match b {
+                b'"' => return Ok(()),
+                b'\\' => {
+                    let esc = self.next_byte()?;
+                    match esc {
+                        b'"' => dst.push('"'),
+                        b'\\' => dst.push('\\'),
+                        b'/' => dst.push('/'),
+                        b'b' => dst.push('\x08'),
+                        b'f' => dst.push('\x0c'),
+                        b'n' => dst.push('\n'),
+                        b'r' => dst.push('\r'),
+                        b't' => dst.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            let ch = char::from_u32(code as u32)
+                                .ok_or("invalid unicode escape in JSON string")?;
+                            dst.push(ch);
+                        }
+                        _ => return Err("invalid JSON escape sequence"),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string"),
+                0x20..=0x7F => dst.push(b as char),
+                _ => {
+                    let rest = core::str::from_utf8(&self.bytes[self.pos - 1..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = rest.chars().next().ok_or("invalid UTF-8 in JSON string")?;
+                    self.pos += ch.len_utf8() - 1;
+                    dst.push(ch);
+                }
+            }
+        }
+    }
+
+    fn parse_opt_string_into(&mut self, slot: &mut Option<String>) -> Result<(), &'static str> {
+        self.skip_ws();
+        if self.peek() == Some(b'n') {
+            self.expect(b"null")?;
+            *slot = None;
+            return Ok(());
+        }
+        let target = slot.get_or_insert_with(String::new);
+        self.parse_string_into(target)
+            .map_err(|_| "expected optional JSON string or null")
+    }
+
+    fn parse_req_bool(&mut self) -> Result<bool, &'static str> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected end of JSON")? {
+            b't' => {
+                self.expect(b"true")?;
+                Ok(true)
+            }
+            b'f' => {
+                self.expect(b"false")?;
+                Ok(false)
+            }
+            _ => Err("expected boolean JSON field"),
+        }
+    }
+
+    fn parse_opt_bool(&mut self) -> Result<Option<bool>, &'static str> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected end of JSON")? {
+            b'n' => {
+                self.expect(b"null")?;
+                Ok(None)
+            }
+            b't' => {
+                self.expect(b"true")?;
+                Ok(Some(true))
+            }
+            b'f' => {
+                self.expect(b"false")?;
+                Ok(Some(false))
+            }
+            _ => Err("expected optional boolean or null"),
+        }
+    }
+
+    fn parse_req_u64(&mut self) -> Result<u64, &'static str> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected end of JSON")? {
+            b'0'..=b'9' => self.parse_uint(),
+            _ => Err("expected unsigned integer JSON field"),
+        }
+    }
+
+    fn parse_opt_u64(&mut self) -> Result<Option<u64>, &'static str> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected end of JSON")? {
+            b'n' => {
+                self.expect(b"null")?;
+                Ok(None)
+            }
+            b'0'..=b'9' => Ok(Some(self.parse_uint()?)),
+            _ => Err("expected optional unsigned integer or null"),
+        }
+    }
+
+    fn skip_string(&mut self) -> Result<(), &'static str> {
+        if self.next_byte()? != b'"' {
+            return Err("expected JSON string opening quote");
+        }
+        loop {
+            let b = self.next_byte()?;
+            match b {
+                b'"' => return Ok(()),
+                b'\\' => {
+                    let esc = self.next_byte()?;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if char::from_u32(code as u32).is_none() {
+                                return Err("invalid unicode escape in JSON string");
+                            }
+                        }
+                        _ => return Err("invalid JSON escape sequence"),
+                    }
+                }
+                0x00..=0x1F => return Err("unescaped control character in JSON string"),
+                0x20..=0x7F => {}
+                _ => {
+                    let rest = core::str::from_utf8(&self.bytes[self.pos - 1..])
+                        .map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let ch = rest.chars().next().ok_or("invalid UTF-8 in JSON string")?;
+                    self.pos += ch.len_utf8() - 1;
+                }
+            }
+        }
+    }
+
+    fn skip_value_depth(&mut self, depth: usize) -> Result<(), &'static str> {
         if depth > 16 {
             return Err("JSON nesting depth exceeded");
         }
         self.skip_ws();
         match self.peek().ok_or("unexpected end of JSON")? {
-            b'n' => {
-                self.expect(b"null")?;
-                Ok(JsonVal::Null)
-            }
-            b't' => {
-                self.expect(b"true")?;
-                Ok(JsonVal::Bool(true))
-            }
-            b'f' => {
-                self.expect(b"false")?;
-                Ok(JsonVal::Bool(false))
-            }
-            b'"' => Ok(JsonVal::Str(self.parse_string()?)),
-            b'[' => self.parse_array(depth + 1),
-            b'{' => self.parse_object(depth + 1),
+            b'n' => self.expect(b"null"),
+            b't' => self.expect(b"true"),
+            b'f' => self.expect(b"false"),
+            b'"' => self.skip_string(),
             b'-' => {
                 self.pos += 1;
                 let _ = self.parse_uint()?;
-                Ok(JsonVal::NegNum)
+                Ok(())
             }
-            b'0'..=b'9' => Ok(JsonVal::Num(self.parse_uint()?)),
+            b'0'..=b'9' => {
+                let _ = self.parse_uint()?;
+                Ok(())
+            }
+            b'[' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b']') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_value_depth(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b']' => return Ok(()),
+                        _ => return Err("expected ',' or ']' in JSON array"),
+                    }
+                }
+            }
+            b'{' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b'}') {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                loop {
+                    self.skip_ws();
+                    self.skip_string()?;
+                    self.skip_ws();
+                    if self.next_byte()? != b':' {
+                        return Err("expected ':' in JSON object");
+                    }
+                    self.skip_value_depth(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_byte()? {
+                        b',' => continue,
+                        b'}' => return Ok(()),
+                        _ => return Err("expected ',' or '}' in JSON object"),
+                    }
+                }
+            }
             _ => Err("invalid JSON value"),
         }
     }
@@ -1852,6 +2203,9 @@ impl<'a> JsonCursor<'a> {
             self.pos += 1;
             if matches!(self.peek(), Some(b'0'..=b'9')) {
                 return Err("leading zero in JSON number");
+            }
+            if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
+                return Err("floating point not supported in trace integers");
             }
             return Ok(0);
         }
@@ -1872,48 +2226,6 @@ impl<'a> JsonCursor<'a> {
         Ok(val)
     }
 
-    fn parse_string(&mut self) -> Result<String, &'static str> {
-        if self.next_byte()? != b'"' {
-            return Err("expected JSON string opening quote");
-        }
-        let mut out = String::new();
-        loop {
-            let b = self.next_byte()?;
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => {
-                    let esc = self.next_byte()?;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\x08'),
-                        b'f' => out.push('\x0c'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let code = self.parse_hex4()?;
-                            let ch = char::from_u32(code as u32)
-                                .ok_or("invalid unicode escape in JSON string")?;
-                            out.push(ch);
-                        }
-                        _ => return Err("invalid JSON escape sequence"),
-                    }
-                }
-                0x00..=0x1F => return Err("unescaped control character in JSON string"),
-                0x20..=0x7F => out.push(b as char),
-                _ => {
-                    let rest = core::str::from_utf8(&self.bytes[self.pos - 1..])
-                        .map_err(|_| "invalid UTF-8 in JSON string")?;
-                    let ch = rest.chars().next().ok_or("invalid UTF-8 in JSON string")?;
-                    self.pos += ch.len_utf8() - 1;
-                    out.push(ch);
-                }
-            }
-        }
-    }
-
     fn parse_hex4(&mut self) -> Result<u16, &'static str> {
         let mut val = 0u16;
         for _ in 0..4 {
@@ -1929,52 +2241,283 @@ impl<'a> JsonCursor<'a> {
         Ok(val)
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
-        if self.next_byte()? != b'[' {
-            return Err("expected '['");
+    fn parse_trace_into(&mut self, out: &mut ColdBootTrace) -> Result<(), &'static str> {
+        let mut req_mask = 0u8;
+        let mut temp_snapshot = out.snapshot_label.take();
+        let mut saw_snapshot = false;
+        out.clock_source.clear();
+        out.tsc_hz = 0;
+        out.has_efi_handoff = false;
+        out.target_first_pixel_ms = 0;
+        out.uefi_to_first_frame_ms = None;
+        out.within_1500ms_target = None;
+        out.milestones = ColdBootMilestones::default();
+        out.stage_durations_us = StageDurationsUs::default();
+
+        self.parse_object_loop(
+            "expected JSON object for ColdBootTrace",
+            |cur, key| match key {
+                b"clock_source" => {
+                    req_mask |= 1 << 0;
+                    cur.parse_string_into(&mut out.clock_source)
+                        .map_err(|_| "expected JSON string field")
+                }
+                b"tsc_hz" => {
+                    req_mask |= 1 << 1;
+                    out.tsc_hz = cur.parse_req_u64()?;
+                    Ok(())
+                }
+                b"has_efi_handoff" => {
+                    req_mask |= 1 << 2;
+                    out.has_efi_handoff = cur.parse_req_bool()?;
+                    Ok(())
+                }
+                b"target_first_pixel_ms" => {
+                    req_mask |= 1 << 3;
+                    out.target_first_pixel_ms = cur.parse_req_u64()?;
+                    Ok(())
+                }
+                b"uefi_to_first_frame_ms" => {
+                    out.uefi_to_first_frame_ms = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"within_1500ms_target" => {
+                    out.within_1500ms_target = cur.parse_opt_bool()?;
+                    Ok(())
+                }
+                b"snapshot_label" => {
+                    saw_snapshot = true;
+                    cur.parse_opt_string_into(&mut temp_snapshot)
+                }
+                b"milestones" => {
+                    req_mask |= 1 << 4;
+                    cur.parse_milestones_into(&mut out.milestones)
+                }
+                b"stage_durations_us" => {
+                    req_mask |= 1 << 5;
+                    cur.parse_durations_into(&mut out.stage_durations_us)
+                }
+                b"phases" => {
+                    req_mask |= 1 << 6;
+                    cur.parse_phases_into(&mut out.phases)
+                }
+                _ => cur.skip_value_depth(1),
+            },
+        )?;
+
+        if req_mask != 0x7F {
+            return Err("missing required JSON field");
         }
-        let mut items = Vec::new();
+        out.snapshot_label = if saw_snapshot { temp_snapshot } else { None };
+        Ok(())
+    }
+
+    fn parse_milestones_into(&mut self, m: &mut ColdBootMilestones) -> Result<(), &'static str> {
+        *m = ColdBootMilestones::default();
+        let mut saw_kernel_entry = false;
+        self.parse_object_loop("milestones must be a JSON object", |cur, key| match key {
+            b"efi_entry_us" => {
+                m.efi_entry_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"uefi_gop_us" => {
+                m.uefi_gop_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"uefi_esp_us" => {
+                m.uefi_esp_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"uefi_kernel_load_us" => {
+                m.uefi_kernel_load_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"uefi_paging_us" => {
+                m.uefi_paging_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"uefi_exit_us" => {
+                m.uefi_exit_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"kernel_entry_us" => {
+                saw_kernel_entry = true;
+                m.kernel_entry_us = cur.parse_req_u64()?;
+                Ok(())
+            }
+            b"smp_ready_us" => {
+                m.smp_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"first_desktop_frame_us" => {
+                m.first_desktop_frame_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"nic_link_us" => {
+                m.nic_link_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"ipv4_ready_us" => {
+                m.ipv4_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"dhcp_ready_us" => {
+                m.dhcp_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"dns_configured_us" => {
+                m.dns_configured_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"dns_resolved_us" => {
+                m.dns_resolved_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"dns_ready_us" => {
+                m.dns_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"snapshot_store_ready_us" => {
+                m.snapshot_store_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"snapshot_ready_us" => {
+                m.snapshot_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"zygote_ready_us" => {
+                m.zygote_ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"first_app_pixel_us" => {
+                m.first_app_pixel_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            b"ready_us" => {
+                m.ready_us = cur.parse_opt_u64()?;
+                Ok(())
+            }
+            _ => cur.skip_value_depth(2),
+        })?;
+        if !saw_kernel_entry {
+            return Err("missing required JSON field");
+        }
+        Ok(())
+    }
+
+    fn parse_durations_into(&mut self, d: &mut StageDurationsUs) -> Result<(), &'static str> {
+        *d = StageDurationsUs::default();
+        self.parse_object_loop(
+            "stage_durations_us must be a JSON object",
+            |cur, key| match key {
+                b"efi_total_us" => {
+                    d.efi_total_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"uefi_to_kernel_entry_us" => {
+                    d.uefi_to_kernel_entry_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"kernel_to_smp_us" => {
+                    d.kernel_to_smp_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"smp_to_first_desktop_frame_us" => {
+                    d.smp_to_first_desktop_frame_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"efi_to_first_desktop_frame_us" => {
+                    d.efi_to_first_desktop_frame_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"nic_link_to_dhcp_us" => {
+                    d.nic_link_to_dhcp_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"efi_to_snapshot_ready_us" => {
+                    d.efi_to_snapshot_ready_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"efi_to_zygote_ready_us" => {
+                    d.efi_to_zygote_ready_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                b"efi_to_first_app_pixel_us" => {
+                    d.efi_to_first_app_pixel_us = cur.parse_opt_u64()?;
+                    Ok(())
+                }
+                _ => cur.skip_value_depth(2),
+            },
+        )
+    }
+
+    fn parse_phases_into(&mut self, phases: &mut Vec<BootPhaseUs>) -> Result<(), &'static str> {
         self.skip_ws();
+        if self.peek() != Some(b'[') {
+            return Err("phases must be a JSON array");
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut count = 0usize;
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(JsonVal::Arr(items));
+            phases.clear();
+            return Ok(());
         }
         loop {
-            items.push(self.parse_value_depth(depth)?);
+            if count < phases.len() {
+                self.parse_one_phase_into(&mut phases[count])?;
+            } else {
+                let mut item = BootPhaseUs {
+                    name: String::new(),
+                    at_us: 0,
+                    delta_us: 0,
+                };
+                self.parse_one_phase_into(&mut item)?;
+                phases.push(item);
+            }
+            count += 1;
             self.skip_ws();
             match self.next_byte()? {
                 b',' => continue,
-                b']' => return Ok(JsonVal::Arr(items)),
+                b']' => {
+                    phases.truncate(count);
+                    return Ok(());
+                }
                 _ => return Err("expected ',' or ']' in JSON array"),
             }
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, &'static str> {
-        if self.next_byte()? != b'{' {
-            return Err("expected '{'");
+    fn parse_one_phase_into(&mut self, p: &mut BootPhaseUs) -> Result<(), &'static str> {
+        let mut mask = 0u8;
+        p.name.clear();
+        p.at_us = 0;
+        p.delta_us = 0;
+        self.parse_object_loop(
+            "each phase entry must be a JSON object",
+            |cur, key| match key {
+                b"name" => {
+                    mask |= 1 << 0;
+                    cur.parse_string_into(&mut p.name)
+                        .map_err(|_| "expected JSON string field")
+                }
+                b"at_us" => {
+                    mask |= 1 << 1;
+                    p.at_us = cur.parse_req_u64()?;
+                    Ok(())
+                }
+                b"delta_us" => {
+                    mask |= 1 << 2;
+                    p.delta_us = cur.parse_req_u64()?;
+                    Ok(())
+                }
+                _ => cur.skip_value_depth(3),
+            },
+        )?;
+        if mask != 0x07 {
+            return Err("missing required JSON field");
         }
-        let mut pairs = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonVal::Obj(JsonObj(pairs)));
-        }
-        loop {
-            self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.next_byte()? != b':' {
-                return Err("expected ':' in JSON object");
-            }
-            let val = self.parse_value_depth(depth)?;
-            pairs.push((key, val));
-            self.skip_ws();
-            match self.next_byte()? {
-                b',' => continue,
-                b'}' => return Ok(JsonVal::Obj(JsonObj(pairs))),
-                _ => return Err("expected ',' or '}' in JSON object"),
-            }
-        }
+        Ok(())
     }
 }

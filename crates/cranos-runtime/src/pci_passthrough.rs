@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Hardware-independent PCIe passthrough config space, BAR remapping, and MSI/MSI-X
 //! virtualization for the on-demand GPU-service micro-VM.
 //!
@@ -330,11 +331,21 @@ impl PassthroughFunc {
                 return Err(format!("invalid BAR index {}", bar.index));
             }
             if bar.size == 0 || !bar.size.is_power_of_two() {
-                return Err(format!("BAR{} size {:#x} must be a power of two", bar.index, bar.size));
+                return Err(format!(
+                    "BAR{} size {:#x} must be a power of two",
+                    bar.index, bar.size
+                ));
             }
-            let min_size = if matches!(bar.kind, BarKind::Io) { 4 } else { 16 };
+            let min_size = if matches!(bar.kind, BarKind::Io) {
+                4
+            } else {
+                16
+            };
             if bar.size < min_size {
-                return Err(format!("BAR{} size {:#x} below minimum {min_size}", bar.index, bar.size));
+                return Err(format!(
+                    "BAR{} size {:#x} below minimum {min_size}",
+                    bar.index, bar.size
+                ));
             }
             if (bar.host_base & (bar.size - 1)) != 0 {
                 return Err(format!(
@@ -343,14 +354,21 @@ impl PassthroughFunc {
                 ));
             }
             if bars[idx].is_some() || upper_bar_owner[idx].is_some() {
-                return Err(format!("BAR{} overlaps an already registered BAR", bar.index));
+                return Err(format!(
+                    "BAR{} overlaps an already registered BAR",
+                    bar.index
+                ));
             }
             if bar.kind.is_64bit() {
                 if idx == 5 {
                     return Err(String::from("64-bit BAR cannot occupy slot 5"));
                 }
                 if bars[idx + 1].is_some() || upper_bar_owner[idx + 1].is_some() {
-                    return Err(format!("64-bit BAR{} upper dword overlaps BAR{}", bar.index, idx + 1));
+                    return Err(format!(
+                        "64-bit BAR{} upper dword overlaps BAR{}",
+                        bar.index,
+                        idx + 1
+                    ));
                 }
                 upper_bar_owner[idx + 1] = Some(bar.index);
             }
@@ -370,7 +388,9 @@ impl PassthroughFunc {
                     ));
                 }
                 if host_base > u32::MAX as u64 {
-                    return Err(format!("Expansion ROM base {host_base:#x} exceeds 32-bit PCI ROM"));
+                    return Err(format!(
+                        "Expansion ROM base {host_base:#x} exceeds 32-bit PCI ROM"
+                    ));
                 }
                 Some(VirtualRom {
                     host_base,
@@ -386,7 +406,10 @@ impl PassthroughFunc {
         let msi = match spec.msi {
             Some(cap) => {
                 if cap.cap_offset < 0x40 || (cap.cap_offset & 3) != 0 {
-                    return Err(format!("invalid MSI capability offset {:#x}", cap.cap_offset));
+                    return Err(format!(
+                        "invalid MSI capability offset {:#x}",
+                        cap.cap_offset
+                    ));
                 }
                 let end = (cap.cap_offset as usize)
                     + match (cap.is_64bit, cap.per_vector_masking) {
@@ -396,7 +419,10 @@ impl PassthroughFunc {
                         (false, false) => 12,
                     };
                 if end > 256 {
-                    return Err(format!("MSI capability @{:#x} exceeds 256-byte config space", cap.cap_offset));
+                    return Err(format!(
+                        "MSI capability @{:#x} exceeds 256-byte config space",
+                        cap.cap_offset
+                    ));
                 }
                 Some(VirtualMsi {
                     spec: cap,
@@ -413,8 +439,14 @@ impl PassthroughFunc {
 
         let msix = match spec.msix {
             Some(cap) => {
-                if cap.cap_offset < 0x40 || (cap.cap_offset & 3) != 0 || (cap.cap_offset as usize) + 12 > 256 {
-                    return Err(format!("invalid MSI-X capability offset {:#x}", cap.cap_offset));
+                if cap.cap_offset < 0x40
+                    || (cap.cap_offset & 3) != 0
+                    || (cap.cap_offset as usize) + 12 > 256
+                {
+                    return Err(format!(
+                        "invalid MSI-X capability offset {:#x}",
+                        cap.cap_offset
+                    ));
                 }
                 if cap.table_size == 0 || cap.table_size as usize > MAX_MSIX_ENTRIES {
                     return Err(format!("invalid MSI-X table size {}", cap.table_size));
@@ -486,10 +518,8 @@ impl PassthroughFunc {
         match reg {
             0x00 => (self.vendor_id as u32) | ((self.device_id as u32) << 16),
             0x04 => {
-                let mut status = u16::from_le_bytes([
-                    self.config_snapshot[0x06],
-                    self.config_snapshot[0x07],
-                ]);
+                let mut status =
+                    u16::from_le_bytes([self.config_snapshot[0x06], self.config_snapshot[0x07]]);
                 if self.cap_ptr() >= 0x40 {
                     status |= 1 << 4;
                 } else {
@@ -504,7 +534,11 @@ impl PassthroughFunc {
                     | ((self.class_code as u32) << 24)
             }
             0x0C => {
-                let hdr_type = if self.multi_function { 0x80u32 } else { 0x00u32 };
+                let hdr_type = if self.multi_function {
+                    0x80u32
+                } else {
+                    0x00u32
+                };
                 (self.config_snapshot[0x0C] as u32) | (hdr_type << 16)
             }
             0x10..=0x24 => self.read_bar_dword(((reg - 0x10) / 4) as usize),
@@ -795,7 +829,10 @@ impl PassthroughFunc {
                 self.interrupt_line = (val & 0xFF) as u8;
             }
             // The reset clears the physical MSI registers. The guest finds the rest as before.
-            _ if Some(reg) == self.device_control() && val & PCIE_START_RESET != 0 && iommu_isolated => {
+            _ if (val & PCIE_START_RESET) != 0
+                && iommu_isolated
+                && Some(reg) == self.device_control() =>
+            {
                 eff.msi_changed = backend.reset_function(self.host_addr);
             }
             _ => {}
@@ -803,14 +840,17 @@ impl PassthroughFunc {
         eff
     }
 
-    /// The device control register of a function that supports a function level reset.
+    // Returns the PCIe Device Control register offset when Function-Level Reset is supported.
     fn device_control(&self) -> Option<u8> {
         let mut at = self.cap_ptr();
         for _ in 0..48 {
             if at < 0x40 {
                 return None;
             }
-            let [id, next] = [self.config_snapshot[at as usize], self.config_snapshot[at as usize + 1]];
+            let [id, next] = [
+                self.config_snapshot[at as usize],
+                self.config_snapshot[at as usize + 1],
+            ];
             if id == PCI_CAP_ID_PCIE {
                 let can_reset = at <= 0xF4 && self.read_dword(at + 4) & PCIE_CAN_RESET != 0;
                 return can_reset.then_some(at + 8);
@@ -828,7 +868,12 @@ impl PassthroughFunc {
             msi.addr_lo as u64
         };
         let masked = msi.spec.per_vector_masking && (msi.mask_bits & 1) != 0;
-        Some(decode_lapic_msi(msi.enable, address, msi.data as u32, masked))
+        Some(decode_lapic_msi(
+            msi.enable,
+            address,
+            msi.data as u32,
+            masked,
+        ))
     }
 
     fn msix_route(&self, index: usize) -> Option<MsiRoute> {
@@ -884,7 +929,11 @@ impl PassthroughFunc {
             _ => return None,
         };
         let next = (*target & !mask) | ((val & width.mask()) << shift);
-        let next = if (field_off & !3) == 0xC { next & 1 } else { next };
+        let next = if (field_off & !3) == 0xC {
+            next & 1
+        } else {
+            next
+        };
         let changed = *target != next;
         *target = next;
         Some(changed)
@@ -901,7 +950,9 @@ impl PassthroughFunc {
         if msix.spec.table_bar != bar_index {
             return Ok(None);
         }
-        let raw_start = guest_base.checked_add(msix.spec.table_offset as u64).ok_or(())?;
+        let raw_start = guest_base
+            .checked_add(msix.spec.table_offset as u64)
+            .ok_or(())?;
         let raw_end = raw_start
             .checked_add((msix.spec.table_size as u64) * 16)
             .ok_or(())?;
@@ -951,31 +1002,32 @@ pub struct PciPassthroughBus {
     cf8: u32,
     iommu_isolated: bool,
     funcs: Vec<PassthroughFunc>,
+    slot_index: [u8; 256],
 }
 
 impl PciPassthroughBus {
     /// Creates a new passthrough bus for `specs` with explicit AMD-Vi isolation status.
     pub fn new(specs: Vec<PassthroughFuncSpec>, iommu_isolated: bool) -> Result<Self, String> {
         let mut funcs = Vec::with_capacity(specs.len());
+        let mut slot_index = [u8::MAX; 256];
         for spec in specs {
             let func = PassthroughFunc::from_spec(spec)?;
-            if funcs.iter().any(|existing: &PassthroughFunc| existing.guest_addr == func.guest_addr) {
+            let coord = ((func.guest_addr.dev as usize) << 3) | (func.guest_addr.func as usize);
+            if slot_index[coord] != u8::MAX {
                 return Err(format!(
                     "duplicate guest PCI function 00:{:02x}.{}",
                     func.guest_addr.dev, func.guest_addr.func
                 ));
             }
+            slot_index[coord] = funcs.len() as u8;
             funcs.push(func);
         }
 
         // Automatically mark function 0 multi-function when sibling functions share its slot.
-        for i in 0..funcs.len() {
-            if funcs[i].guest_addr.func == 0 {
-                let dev = funcs[i].guest_addr.dev;
-                let has_sibling = funcs
-                    .iter()
-                    .any(|other| other.guest_addr.dev == dev && other.guest_addr.func != 0);
-                funcs[i].multi_function = has_sibling;
+        for func in &mut funcs {
+            if func.guest_addr.func == 0 {
+                let base = (func.guest_addr.dev as usize) << 3;
+                func.multi_function = (1..8).any(|f| slot_index[base | f] != u8::MAX);
             }
         }
 
@@ -983,7 +1035,26 @@ impl PciPassthroughBus {
             cf8: 0,
             iommu_isolated,
             funcs,
+            slot_index,
         })
+    }
+
+    #[inline]
+    fn func_ref(&self, addr: PciAddress) -> Option<&PassthroughFunc> {
+        if addr.bus != 0 || addr.dev >= 32 || addr.func >= 8 {
+            return None;
+        }
+        let idx = self.slot_index[((addr.dev as usize) << 3) | (addr.func as usize)];
+        self.funcs.get(idx as usize)
+    }
+
+    #[inline]
+    fn func_mut(&mut self, addr: PciAddress) -> Option<&mut PassthroughFunc> {
+        if addr.bus != 0 || addr.dev >= 32 || addr.func >= 8 {
+            return None;
+        }
+        let idx = self.slot_index[((addr.dev as usize) << 3) | (addr.func as usize)];
+        self.funcs.get_mut(idx as usize)
     }
 
     /// Updates whether the backing AMD-Vi isolation domain is currently verified active.
@@ -1041,16 +1112,27 @@ impl PciPassthroughBus {
         let Some((addr, reg_base)) = self.decode_cf8() else {
             return ConfigWriteEffect::default();
         };
-        self.config_write(addr, reg_base.wrapping_add(offset_in_dword & 3), width, val, backend)
+        self.config_write(
+            addr,
+            reg_base.wrapping_add(offset_in_dword & 3),
+            width,
+            val,
+            backend,
+        )
     }
 
     /// Reads PCI config register `reg` of `addr` (supports both Type-1 and ECAM callers).
     pub fn config_read(&self, addr: PciAddress, reg: u8, width: AccessWidth) -> u32 {
         let aligned = reg & 0xFC;
         let shift = ((reg & 3) as u32) * 8;
-        let dword = if addr == (PciAddress { bus: 0, dev: 0, func: 0 }) {
+        let dword = if addr
+            == (PciAddress {
+                bus: 0,
+                dev: 0,
+                func: 0,
+            }) {
             read_host_bridge_dword(aligned)
-        } else if let Some(func) = self.funcs.iter().find(|f| f.guest_addr == addr) {
+        } else if let Some(func) = self.func_ref(addr) {
             func.read_dword(aligned)
         } else {
             u32::MAX
@@ -1067,7 +1149,8 @@ impl PciPassthroughBus {
         val: u32,
         backend: &mut impl HostConfigBackend,
     ) -> ConfigWriteEffect {
-        let Some(func) = self.funcs.iter_mut().find(|f| f.guest_addr == addr) else {
+        let isolated = self.iommu_isolated;
+        let Some(func) = self.func_mut(addr) else {
             return ConfigWriteEffect::default();
         };
         let aligned = reg & 0xFC;
@@ -1079,20 +1162,17 @@ impl PciPassthroughBus {
             let mask = width.mask().checked_shl(shift).unwrap_or(0);
             (cur & !mask) | ((val & width.mask()) << shift)
         };
-        func.write_dword(aligned, next_dword, self.iommu_isolated, backend)
+        func.write_dword(aligned, next_dword, isolated, backend)
     }
 
     /// Returns the decoded MSI route for guest function `addr`, if it exposes MSI (`0x05`).
     pub fn msi_route(&self, addr: PciAddress) -> Option<MsiRoute> {
-        self.funcs.iter().find(|f| f.guest_addr == addr)?.msi_route()
+        self.func_ref(addr)?.msi_route()
     }
 
     /// Returns the decoded MSI-X route for `entry_idx` of guest function `addr`.
     pub fn msix_route(&self, addr: PciAddress, entry_idx: usize) -> Option<MsiRoute> {
-        self.funcs
-            .iter()
-            .find(|f| f.guest_addr == addr)?
-            .msix_route(entry_idx)
+        self.func_ref(addr)?.msix_route(entry_idx)
     }
 
     /// Handles a trapped guest MMIO read inside a BAR's virtualized MSI-X table window.
@@ -1103,9 +1183,7 @@ impl PciPassthroughBus {
         bar_offset: u64,
         width: AccessWidth,
     ) -> Option<u32> {
-        self.funcs
-            .iter()
-            .find(|f| f.guest_addr == addr)?
+        self.func_ref(addr)?
             .msix_table_read(bar_index, bar_offset, width)
     }
 
@@ -1118,28 +1196,31 @@ impl PciPassthroughBus {
         width: AccessWidth,
         val: u32,
     ) -> Option<bool> {
-        self.funcs
-            .iter_mut()
-            .find(|f| f.guest_addr == addr)?
+        self.func_mut(addr)?
             .msix_table_write(bar_index, bar_offset, width, val)
     }
 
-    /// Computes all currently active, collision-free MMIO NPT mappings for memory BARs and ROMs.
-    ///
-    /// Excludes any BAR while it is being size-probed, while `PCI_COMMAND.MEM_SPACE` is clear,
-    /// or if its guest physical range collides with guest RAM, reserved CranOS apertures, or
-    /// another active BAR.
-    pub fn active_mmio_mappings(&self, guest_ram_bytes: u64) -> Vec<BarMapping> {
+    /// Populates `out` with all currently active, collision-free MMIO NPT mappings using `claimed_scratch` (0 heap allocations when caller buffers are reused).
+    pub fn active_mmio_mappings_into(
+        &self,
+        guest_ram_bytes: u64,
+        out: &mut Vec<BarMapping>,
+        claimed_scratch: &mut Vec<Range<u64>>,
+    ) {
         let ram_layout = crate::guest_memory::GuestRamLayout::new(guest_ram_bytes as usize);
-        let mut mappings: Vec<BarMapping> = Vec::new();
-        let mut claimed: Vec<Range<u64>> = Vec::new();
+        out.clear();
+        claimed_scratch.clear();
 
         for func in &self.funcs {
             if (func.guest_cmd & PCI_CMD_MEM_SPACE) == 0 {
                 continue;
             }
             for bar in func.bars.iter().flatten() {
-                if !bar.spec.kind.is_mem() || bar.probing_lo || bar.probing_hi || bar.guest_base == 0 {
+                if !bar.spec.kind.is_mem()
+                    || bar.probing_lo
+                    || bar.probing_hi
+                    || bar.guest_base == 0
+                {
                     continue;
                 }
                 let Some(end) = bar.guest_base.checked_add(bar.spec.size) else {
@@ -1149,7 +1230,7 @@ impl PciPassthroughBus {
                 if ram_layout.overlaps_guest_ram(&span)
                     || ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     || ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
-                    || claimed.iter().any(|c| ranges_overlap(&span, c))
+                    || claimed_scratch.iter().any(|c| ranges_overlap(&span, c))
                 {
                     continue;
                 }
@@ -1159,8 +1240,8 @@ impl PciPassthroughBus {
                     // Never map a BAR if computing its required MSI-X trap range overflows.
                     continue;
                 };
-                claimed.push(span);
-                mappings.push(BarMapping {
+                claimed_scratch.push(span);
+                out.push(BarMapping {
                     guest_addr: func.guest_addr,
                     bar_index: Some(bar.spec.index),
                     guest_base: bar.guest_base,
@@ -1181,10 +1262,10 @@ impl PciPassthroughBus {
                 if !ram_layout.overlaps_guest_ram(&span)
                     && !ranges_overlap(&span, &RESERVED_VIRTIO_MMIO)
                     && !ranges_overlap(&span, &RESERVED_X86_APIC_ROM)
-                    && !claimed.iter().any(|c| ranges_overlap(&span, c))
+                    && !claimed_scratch.iter().any(|c| ranges_overlap(&span, c))
                 {
-                    claimed.push(span);
-                    mappings.push(BarMapping {
+                    claimed_scratch.push(span);
+                    out.push(BarMapping {
                         guest_addr: func.guest_addr,
                         bar_index: None,
                         guest_base: rom.guest_base as u64,
@@ -1197,6 +1278,17 @@ impl PciPassthroughBus {
                 }
             }
         }
+    }
+
+    /// Computes all currently active, collision-free MMIO NPT mappings for memory BARs and ROMs.
+    ///
+    /// Excludes any BAR while it is being size-probed, while `PCI_COMMAND.MEM_SPACE` is clear,
+    /// or if its guest physical range collides with guest RAM, reserved CranOS apertures, or
+    /// another active BAR.
+    pub fn active_mmio_mappings(&self, guest_ram_bytes: u64) -> Vec<BarMapping> {
+        let mut mappings = Vec::with_capacity(self.funcs.len() * 4);
+        let mut claimed = Vec::with_capacity(self.funcs.len() * 4);
+        self.active_mmio_mappings_into(guest_ram_bytes, &mut mappings, &mut claimed);
         mappings
     }
 }

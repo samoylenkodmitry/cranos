@@ -9,6 +9,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write;
+use cranos_runtime::fs_hotpath::{
+    ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, decode_utf16_units_fast,
+    exfat_find_volume_label, push_coalesced_disk_extent,
+};
 
 use crate::block;
 use crate::ext4::{self, DiscoveredModel, ModelSource};
@@ -22,9 +27,7 @@ pub struct ExfatEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
-    pub valid_size: u64,
     pub first_cluster: u32,
-    pub no_fat_chain: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,21 +151,16 @@ impl ExfatVolume {
         } else {
             (0, first_cluster)
         };
-        let mut new_cps: Vec<(usize, u32)> = Vec::new();
         while cur_idx < target_cluster {
             cur = cache.next_cluster(self, cur).ok_or("exFAT chain ended early")?;
             cur_idx += 1;
-            if checkpoints.is_some() && cur_idx % CHECKPOINT_STRIDE == 0 {
-                new_cps.push(((cur_idx / CHECKPOINT_STRIDE) as usize - 1, cur));
-            }
-        }
-        if let Some(cp_cell) = checkpoints
-            && !new_cps.is_empty()
-        {
-            let mut cp = cp_cell.borrow_mut();
-            for (slot, cl) in new_cps {
+            if let Some(cp_cell) = checkpoints
+                && cur_idx.is_multiple_of(CHECKPOINT_STRIDE)
+            {
+                let slot = (cur_idx / CHECKPOINT_STRIDE) as usize - 1;
+                let mut cp = cp_cell.borrow_mut();
                 if slot == cp.len() {
-                    cp.push(cl);
+                    cp.push(cur);
                 }
             }
         }
@@ -200,6 +198,78 @@ impl ExfatVolume {
         Ok(())
     }
 
+    fn find_volume_label(&self) -> Option<String> {
+        let cs = (self.cluster_size as usize).min(64 * 1024);
+        let off = self.cluster_offset(self.root_cluster).ok()?;
+        if cs <= 4096 {
+            let mut stack_buf = [0u8; 4096];
+            block::read_bytes(self.disk_idx, off, &mut stack_buf[..cs]).ok()?;
+            exfat_find_volume_label(&stack_buf[..cs])
+        } else {
+            let mut buf = vec![0u8; cs];
+            block::read_bytes(self.disk_idx, off, &mut buf).ok()?;
+            exfat_find_volume_label(&buf)
+        }
+    }
+
+    fn find_entry_in_dir(
+        &self,
+        first_cluster: u32,
+        no_fat_chain: bool,
+        max_len: usize,
+        target: &str,
+    ) -> Result<Option<ExfatRawEntry>, &'static str> {
+        let cs = self.cluster_size as usize;
+        let cap = max_len.clamp(cs, MAX_DIR_BYTES);
+        let mut scanner = ExfatDirScanner::new();
+        if no_fat_chain {
+            let base = self.cluster_offset(first_cluster)?;
+            let mut stack_buf = [0u8; 4096];
+            let mut pos = 0usize;
+            while pos < cap {
+                let take = (cap - pos).min(stack_buf.len());
+                block::read_bytes(self.disk_idx, base + pos as u64, &mut stack_buf[..take])?;
+                match scanner.scan_cluster(&stack_buf[..take], target) {
+                    ExfatDirSearch::Found(e) => return Ok(Some(e)),
+                    ExfatDirSearch::EndOfDir => return Ok(None),
+                    ExfatDirSearch::Continue => {}
+                }
+                pos += take;
+            }
+            return Ok(None);
+        }
+
+        let mut cache = FatCache::new();
+        let mut cur = first_cluster;
+        let mut read_total = 0usize;
+        let mut stack_buf = [0u8; 4096];
+        let mut heap_buf = if cs > stack_buf.len() {
+            vec![0u8; cs]
+        } else {
+            Vec::new()
+        };
+        while read_total < cap {
+            let off = self.cluster_offset(cur)?;
+            let slice = if cs <= stack_buf.len() {
+                &mut stack_buf[..cs]
+            } else {
+                &mut heap_buf[..cs]
+            };
+            block::read_bytes(self.disk_idx, off, slice)?;
+            match scanner.scan_cluster(slice, target) {
+                ExfatDirSearch::Found(e) => return Ok(Some(e)),
+                ExfatDirSearch::EndOfDir => return Ok(None),
+                ExfatDirSearch::Continue => {}
+            }
+            read_total += cs;
+            let Some(next) = cache.next_cluster(self, cur) else {
+                break;
+            };
+            cur = next;
+        }
+        Ok(None)
+    }
+
     fn read_dir_clusters(
         &self,
         first_cluster: u32,
@@ -216,12 +286,13 @@ impl ExfatVolume {
         } else {
             let mut cache = FatCache::new();
             let mut cur = first_cluster;
-            let mut buf = vec![0u8; cs];
             while raw.len() < cap {
                 let off = self.cluster_offset(cur)?;
-                block::read_bytes(self.disk_idx, off, &mut buf)?;
-                let saw_end = buf.chunks_exact(32).any(|e| e[0] == 0x00);
-                raw.extend_from_slice(&buf);
+                let old_len = raw.len();
+                raw.resize(old_len + cs, 0);
+                let chunk = &mut raw[old_len..old_len + cs];
+                block::read_bytes(self.disk_idx, off, chunk)?;
+                let saw_end = chunk.as_chunks::<32>().0.iter().any(|e| e[0] == 0x00);
                 if saw_end {
                     break;
                 }
@@ -233,6 +304,7 @@ impl ExfatVolume {
         }
         let mut entries = Vec::new();
         let mut label = String::new();
+        let mut units = [0u16; 255];
         let slots = raw.len() / 32;
         let mut i = 0usize;
         while i < slots {
@@ -243,11 +315,10 @@ impl ExfatVolume {
             }
             if etype == 0x83 {
                 let n = (e[1] as usize).min(11);
-                let mut units = [0u16; 11];
                 for (k, u) in units.iter_mut().take(n).enumerate() {
                     *u = le16(e, 2 + k * 2);
                 }
-                label = String::from_utf16_lossy(&units[..n]);
+                label = decode_utf16_units_fast(&units[..n]);
                 i += 1;
                 continue;
             }
@@ -257,33 +328,29 @@ impl ExfatVolume {
                     let attrs = le16(e, 4);
                     let st = &raw[(i + 1) * 32..(i + 2) * 32];
                     if st[0] == 0xC0 {
-                        let no_chain = (st[1] & 0x02) != 0;
-                        let name_len = st[3] as usize;
-                        let valid_size = le64(st, 8);
+                        let name_len = (st[3] as usize).min(255);
                         let first_cl = le32(st, 20);
                         let size = le64(st, 24);
-                        let mut units = Vec::with_capacity(name_len);
+                        let mut ulen = 0usize;
                         for s_idx in 2..=sec {
                             let nm = &raw[(i + s_idx) * 32..(i + s_idx + 1) * 32];
                             if nm[0] != 0xC1 {
                                 break;
                             }
                             for k in 0..15 {
-                                if units.len() >= name_len {
+                                if ulen >= name_len {
                                     break;
                                 }
-                                units.push(le16(nm, 2 + k * 2));
+                                units[ulen] = le16(nm, 2 + k * 2);
+                                ulen += 1;
                             }
                         }
-                        let name = String::from_utf16_lossy(&units);
-                        if !name.is_empty() {
+                        if ulen > 0 {
                             entries.push(ExfatEntry {
-                                name,
+                                name: decode_utf16_units_fast(&units[..ulen]),
                                 is_dir: (attrs & 0x10) != 0,
                                 size,
-                                valid_size: valid_size.min(size),
                                 first_cluster: first_cl,
-                                no_fat_chain: no_chain,
                             });
                         }
                     }
@@ -297,21 +364,19 @@ impl ExfatVolume {
         Ok((entries, label))
     }
 
-    fn resolve(&self, rel: &str) -> Result<Option<ExfatEntry>, &'static str> {
-        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        if parts.is_empty() {
+    fn resolve(&self, rel: &str) -> Result<Option<ExfatRawEntry>, &'static str> {
+        let mut parts = rel.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
+        if parts.peek().is_none() {
             return Ok(None);
         }
         let mut cur_cluster = self.root_cluster;
         let mut cur_no_chain = false;
         let mut cur_len = self.cluster_size as usize;
-        for (idx, seg) in parts.iter().enumerate() {
-            let (entries, _) = self.read_dir_clusters(cur_cluster, cur_no_chain, cur_len)?;
-            let found = entries
-                .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(seg))
+        while let Some(seg) = parts.next() {
+            let found = self
+                .find_entry_in_dir(cur_cluster, cur_no_chain, cur_len, seg)?
                 .ok_or("exFAT path not found")?;
-            if idx + 1 == parts.len() {
+            if parts.peek().is_none() {
                 return Ok(Some(found));
             }
             if !found.is_dir {
@@ -364,7 +429,7 @@ fn probe_volume(
         root_cluster,
         label: String::new(),
     };
-    if let Ok((_, label)) = vol.read_dir_clusters(root_cluster, false, cluster_size as usize) {
+    if let Some(label) = vol.find_volume_label() {
         vol.label = label;
     }
     kprintln!(
@@ -416,11 +481,12 @@ pub fn summary_line() -> String {
     if vols.is_empty() {
         return String::from("0 exFAT vol(s)");
     }
-    let items: Vec<String> = vols
-        .iter()
-        .map(|v| format!("exfat{}('{}',{}p{})", v.vol_idx, v.label, v.disk_name, v.part_num))
-        .collect();
-    format!("{} exFAT vol(s): {}", vols.len(), items.join(" "))
+    let mut out = String::with_capacity(24 + vols.len() * 32);
+    let _ = write!(out, "{} exFAT vol(s):", vols.len());
+    for v in vols {
+        let _ = write!(out, " exfat{}('{}',{}p{})", v.vol_idx, v.label, v.disk_name, v.part_num);
+    }
+    out
 }
 
 fn parse_vol_path(raw: &str) -> Result<(usize, &str), &'static str> {
@@ -445,9 +511,7 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<ExfatEntry>, &'static str> {
                 name: format!("exfat{}", v.vol_idx),
                 is_dir: true,
                 size: 0,
-                valid_size: 0,
                 first_cluster: v.root_cluster,
-                no_fat_chain: false,
             })
             .collect());
     }
@@ -539,12 +603,15 @@ impl ExfatFile {
                 0,
                 self.valid_size,
                 |disk_off, len| {
-                    extents.push(cranos_runtime::model_load::DiskExtent {
-                        file_off,
-                        disk_off,
-                        len,
-                        zero: false,
-                    });
+                    push_coalesced_disk_extent(
+                        &mut extents,
+                        cranos_runtime::model_load::DiskExtent {
+                            file_off,
+                            disk_off,
+                            len,
+                            zero: false,
+                        },
+                    );
                     file_off += len;
                     Ok(())
                 },
@@ -597,14 +664,15 @@ pub(crate) fn format_text_slice(
 ) -> String {
     let text = String::from_utf8_lossy(raw);
     let skip = start_line.saturating_sub(1);
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
     for (idx, line) in text.lines().skip(skip).take(max_lines).enumerate() {
-        let row = format!("{:>4}: {}\n", skip + idx + 1, line);
-        if out.len() + row.len() > max_bytes && !out.is_empty() {
+        let prev_len = out.len();
+        let _ = writeln!(out, "{:>4}: {}", skip + idx + 1, line);
+        if out.len() > max_bytes && prev_len > 0 {
+            out.truncate(prev_len);
             out.push_str("... (truncated)\n");
             break;
         }
-        out.push_str(&row);
     }
     if out.is_empty() && total == 0 {
         out.push_str("(empty file)\n");

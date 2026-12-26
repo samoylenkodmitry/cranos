@@ -2912,8 +2912,12 @@ impl vm_snapshot_store::pack::Memory for System {
 }
 
 fn start_system(fill: u8) {
-    let about = vec![fill; 6000];
-    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6 });
+    replace_system(fill, false);
+}
+
+fn replace_system(fill: u8, keeps_old: bool) {
+    let (memory, about) = (std::sync::Arc::new(System(fill)), vec![fill; 6000]);
+    save::start_system(save::System { memory, key: SYSTEM, label: "Other", about, mem_mib: 6, keeps_old });
 }
 
 fn save_system(fill: u8) -> bool {
@@ -3011,18 +3015,24 @@ fn mine_and_system(has_space: bool) {
 }
 
 /// With a free place the disk has a whole system at any time. A new system in the place of the old one can
-/// leave none.
+/// leave none, so an old system that is still of use keeps its place.
 #[test]
 fn a_power_cut_leaves_the_old_system_or_the_new_one() {
-    for (has_space, wanted) in [(true, vec![Some(1), Some(2)]), (false, vec![None, Some(1), Some(2)])] {
+    for (has_space, keeps_old, end, wanted) in [
+        (true, false, 2, vec![Some(1), Some(2)]),
+        (true, true, 2, vec![Some(1), Some(2)]),
+        (false, false, 2, vec![None, Some(1), Some(2)]),
+        (false, true, 1, vec![Some(1)]),
+    ] {
         let mut results = std::collections::BTreeSet::new();
         for passes in 0.. {
             let mut ended = false;
             for order in 0..4 {
                 let _lock = boot();
                 mine_and_system(has_space);
-                start_system(2);
+                replace_system(2, keeps_old);
                 ended = (0..passes).any(|_| !pass());
+                assert!(!ended || save::is_saved(SYSTEM) == (end == 2));
                 power_cut(|i, count| match order {
                     0 => true,
                     1 => i + 1 == count,
@@ -3031,7 +3041,7 @@ fn a_power_cut_leaves_the_old_system_or_the_new_one() {
                 });
                 let loaded = load_system();
                 assert!(matches!(loaded, Ok(1 | 2) | Err(Missing::NoCopy)), "{passes} {order}: {loaded:?}");
-                assert!(!ended || loaded == Ok(2), "{passes} {order}: {loaded:?}");
+                assert!(!ended || loaded == Ok(end), "{passes} {order}: {loaded:?}");
                 assert_eq!(load("mine"), Some(9), "{passes} {order}");
                 results.insert(loaded.ok());
             }
@@ -3039,7 +3049,7 @@ fn a_power_cut_leaves_the_old_system_or_the_new_one() {
                 break;
             }
         }
-        assert_eq!(results.into_iter().collect::<Vec<_>>(), wanted, "space: {has_space}");
+        assert_eq!(results.into_iter().collect::<Vec<_>>(), wanted, "space: {has_space}, keeps the old one: {keeps_old}");
     }
 }
 

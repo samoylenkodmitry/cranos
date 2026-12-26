@@ -1,7 +1,10 @@
 //! Bounded, read-only tasks. A revision describes the view. A sampler runs even
 //! when there is no composition or model. Only an explicit start acquires a source.
+
+#![forbid(unsafe_code)]
+
 use crate::lifecycle::{ActionId, Grant, InstanceId, Lifecycle, Status, SurfaceId, allocate_id};
-use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
 use core::fmt::Write;
 
 pub const MAX_TASKS: usize = 8;
@@ -138,19 +141,28 @@ impl Program {
     pub fn count(self) -> usize {
         self.count
     }
+
+    /// Appends canonical source syntax for this program directly into `out` without allocating.
+    pub fn write_source_into(self, out: &mut String) {
+        out.push_str(self.sensor.key());
+        out.push(' ');
+        push_u64(out, self.period_ms);
+        out.push(' ');
+        push_u64(out, self.count as u64);
+        out.push(' ');
+        push_u64(out, self.mean as u64);
+        out.push(' ');
+        out.push_str(if self.plot == Plot::Line {
+            "line"
+        } else {
+            "bars"
+        });
+    }
+
     pub fn source(self) -> String {
-        format!(
-            "{} {} {} {} {}",
-            self.sensor.key(),
-            self.period_ms,
-            self.count,
-            self.mean,
-            if self.plot == Plot::Line {
-                "line"
-            } else {
-                "bars"
-            }
-        )
+        let mut out = String::with_capacity(40);
+        self.write_source_into(&mut out);
+        out
     }
 }
 
@@ -232,13 +244,17 @@ impl Task {
         self.pinned
     }
 
-    /// Use a gap for any missing observation in the rolling window.
-    pub fn series(&self) -> Vec<Option<f32>> {
+    /// Computes the rolling smoothed series directly into `out`, reusing existing capacity cleanly.
+    pub fn series_into(&self, out: &mut Vec<Option<f32>>) {
+        out.clear();
         let Some(i) = &self.instance else {
-            return Vec::new();
+            return;
         };
+        let len = i.samples.len();
+        if out.capacity() < len {
+            out.reserve(len - out.capacity());
+        }
         let width = self.program().mean;
-        let mut out = Vec::with_capacity(i.samples.len());
         let (mut sum, mut missing) = (0u64, 0usize);
         for (idx, &v) in i.samples.iter().enumerate() {
             sum += v.unwrap_or_default() as u64;
@@ -250,25 +266,68 @@ impl Task {
             }
             out.push((missing == 0).then(|| sum as f32 / width.min(idx + 1) as f32));
         }
+    }
+
+    /// Use a gap for any missing observation in the rolling window.
+    pub fn series(&self) -> Vec<Option<f32>> {
+        let len = self.instance.as_ref().map_or(0, |i| i.samples.len());
+        let mut out = Vec::with_capacity(len);
+        self.series_into(&mut out);
         out
     }
-    pub fn report(&self) -> String {
-        let value =
-            |v: Option<u32>| v.map_or_else(|| String::from("unavailable"), |v| format!("{v}"));
-        let smoothing = match self.program().mean {
-            1 => String::from("off"),
-            // Use the same series as the graph, including partial averages and gaps.
+
+    /// Computes only the latest rolling-window mean with zero allocations (`O(mean)`).
+    pub fn latest_smoothed(&self) -> Option<f32> {
+        let i = self.instance.as_ref()?;
+        let len = i.samples.len();
+        if len == 0 {
+            return None;
+        }
+        let width = self.program().mean.min(len);
+        let start = len - width;
+        let mut sum = 0u64;
+        for &v in i.samples.iter().skip(start) {
+            sum += u64::from(v?);
+        }
+        Some(sum as f32 / width as f32)
+    }
+
+    /// Appends the formatted diagnostic task report directly into `out` without allocating
+    /// intermediate vectors or strings.
+    pub fn write_report_into(&self, out: &mut String) {
+        out.push_str(&self.name);
+        out.push_str(" rev=");
+        push_u64(out, self.revision());
+        out.push_str(" instance=");
+        match self.instance() {
+            Some(id) => push_u64(out, id),
+            None => out.push_str("stopped"),
+        }
+        out.push_str(" visible=");
+        out.push_str(if self.surface().is_some() {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(" pinned=");
+        out.push_str(if self.pinned { "true" } else { "false" });
+        out.push_str(" source='");
+        self.program().write_source_into(out);
+        out.push_str("' smoothing=");
+        match self.program().mean {
+            1 => out.push_str("off"),
             width => {
-                let average = self
-                    .series()
-                    .last()
-                    .copied()
-                    .flatten()
-                    .map_or_else(|| String::from("unavailable"), |v| format!("{v:.2}"));
-                format!("mean({width}) plotted_average={average}")
+                out.push_str("mean(");
+                push_u64(out, width as u64);
+                out.push_str(") plotted_average=");
+                match self.latest_smoothed() {
+                    Some(v) => {
+                        let _ = write!(out, "{v:.2}");
+                    }
+                    None => out.push_str("unavailable"),
+                }
             }
-        };
-        // Count raw observations, independent of gaps in the displayed average.
+        }
         let (slots, valid, readings) = self.instance.as_ref().map_or((0, 0, 0), |i| {
             (
                 i.samples.len(),
@@ -276,19 +335,22 @@ impl Task {
                 i.readings,
             )
         });
-        format!(
-            "{} rev={} instance={} visible={} pinned={} source='{}' smoothing={smoothing} \
-             [raw] latest={} peak={} [window] samples={slots} valid={valid} [since_start] readings={readings}",
-            self.name,
-            self.revision(),
-            self.instance()
-                .map_or_else(|| String::from("stopped"), |id| format!("{id}")),
-            self.surface().is_some(),
-            self.pinned,
-            self.program().source(),
-            value(self.latest()),
-            value(self.peak()),
-        )
+        out.push_str(" [raw] latest=");
+        push_opt_u32(out, self.latest());
+        out.push_str(" peak=");
+        push_opt_u32(out, self.peak());
+        out.push_str(" [window] samples=");
+        push_u64(out, slots as u64);
+        out.push_str(" valid=");
+        push_u64(out, valid as u64);
+        out.push_str(" [since_start] readings=");
+        push_u64(out, readings);
+    }
+
+    pub fn report(&self) -> String {
+        let mut out = String::with_capacity(224);
+        self.write_report_into(&mut out);
+        out
     }
 }
 
@@ -362,11 +424,21 @@ impl Registry {
             .ok_or("task not found")
     }
 
-    /// Stage and validate a task edit on a cloned copy without modifying live state.
-    pub fn preview_run(&self, name: &str, source: &str) -> Result<String> {
+    /// Stage and validate a task edit directly into `out` without modifying live state.
+    pub fn preview_run_into(&self, name: &str, source: &str, out: &mut String) -> Result<()> {
         let mut preview = self.clone();
         preview.change(name, Action::Run(source), 0)?;
-        preview.get(name).map(Task::report)
+        let task = preview.get(name)?;
+        out.clear();
+        task.write_report_into(out);
+        Ok(())
+    }
+
+    /// Stage and validate a task edit on a cloned copy without modifying live state.
+    pub fn preview_run(&self, name: &str, source: &str) -> Result<String> {
+        let mut out = String::with_capacity(224);
+        self.preview_run_into(name, source, &mut out)?;
+        Ok(out)
     }
 
     /// Read raw telemetry sample (`latest` or `peak`), preserving `None` gaps.
@@ -409,8 +481,10 @@ impl Registry {
                     return Err("new sampler requires a new name; existing data retained");
                 }
             }
-            existing.title = String::from(title);
-            existing.task_name = String::from(task_name);
+            existing.title.clear();
+            existing.title.push_str(title);
+            existing.task_name.clear();
+            existing.task_name.push_str(task_name);
             existing.program = program;
             existing.share_sampler = share_sampler;
             return Ok(existing.id);
@@ -441,37 +515,55 @@ impl Registry {
         now: u64,
         save: impl FnOnce(&str) -> Result<()>,
     ) -> Result<ActionLaunch> {
-        let spec = self.action(id)?.clone();
-        let target_name = if let Some(task) = self.tasks.iter().find(|t| t.name == spec.task_name) {
-            let old = task.program();
-            if (old.sensor, old.period_ms, old.count)
-                != (spec.program.sensor, spec.program.period_ms, spec.program.count)
-            {
-                return Err("new sampler requires a new name; existing data retained");
-            }
-            if task.instance.is_none()
-                && spec.share_sampler
+        let (spec_program, spec_share, spec_task_idx, target_name) = {
+            let spec = self.action(id)?;
+            let spec_program = spec.program;
+            let spec_share = spec.share_sampler;
+            let matched = self.tasks.iter().find(|t| t.name == spec.task_name);
+            if let Some(task) = matched {
+                let old = task.program();
+                if (old.sensor, old.period_ms, old.count)
+                    != (
+                        spec_program.sensor,
+                        spec_program.period_ms,
+                        spec_program.count,
+                    )
+                {
+                    return Err("new sampler requires a new name; existing data retained");
+                }
+                if task.instance.is_none()
+                    && spec_share
+                    && let Some(shared) = self.tasks.iter().find(|t| {
+                        t.instance.is_some()
+                            && (t.program().sensor, t.program().period_ms, t.program().count)
+                                == (
+                                    spec_program.sensor,
+                                    spec_program.period_ms,
+                                    spec_program.count,
+                                )
+                    })
+                {
+                    (spec_program, spec_share, false, shared.name.clone())
+                } else {
+                    (spec_program, spec_share, true, spec.task_name.clone())
+                }
+            } else if spec_share
                 && let Some(shared) = self.tasks.iter().find(|t| {
                     t.instance.is_some()
                         && (t.program().sensor, t.program().period_ms, t.program().count)
-                            == (spec.program.sensor, spec.program.period_ms, spec.program.count)
+                            == (
+                                spec_program.sensor,
+                                spec_program.period_ms,
+                                spec_program.count,
+                            )
                 })
             {
-                shared.name.clone()
+                (spec_program, spec_share, false, shared.name.clone())
             } else {
-                spec.task_name.clone()
+                (spec_program, spec_share, false, spec.task_name.clone())
             }
-        } else if spec.share_sampler
-            && let Some(shared) = self.tasks.iter().find(|t| {
-                t.instance.is_some()
-                    && (t.program().sensor, t.program().period_ms, t.program().count)
-                        == (spec.program.sensor, spec.program.period_ms, spec.program.count)
-            })
-        {
-            shared.name.clone()
-        } else {
-            spec.task_name.clone()
         };
+        let _ = (spec_share, spec_task_idx);
 
         let existing_running = self
             .tasks
@@ -480,8 +572,7 @@ impl Registry {
             .is_some_and(|t| t.instance.is_some());
 
         if !existing_running {
-            let source = spec.program.source();
-            self.apply(&target_name, Action::Run(&source), now, save)?;
+            self.apply_program(&target_name, spec_program, now, save)?;
         }
         if open_surface {
             self.change(&target_name, Action::Open, now)?;
@@ -511,15 +602,40 @@ impl Registry {
         now: u64,
         save: impl FnOnce(&str) -> Result<()>,
     ) -> Result<()> {
+        if let Action::Run(source) = action {
+            if !valid_task_name(name) {
+                return Err("task name must be 1..32 ASCII letters, digits, - or _");
+            }
+            let program = Program::parse(source)?;
+            return self.apply_program(name, program, now, save);
+        }
+        if !valid_task_name(name) {
+            return Err("task name must be 1..32 ASCII letters, digits, - or _");
+        }
+        let existing_idx = self.tasks.iter().position(|t| t.name == name);
+        if let Action::Pin(pin) = action {
+            let idx = existing_idx.ok_or("task not found")?;
+            if self.tasks[idx].pinned == pin {
+                return Ok(());
+            }
+        }
+        let is_pinned = existing_idx.is_some_and(|idx| self.tasks[idx].pinned);
         let disk = matches!(action, Action::Pin(_))
-            || (matches!(action, Action::Run(_) | Action::Undo | Action::Remove)
-                && self.get(name).is_ok_and(Task::pinned));
+            || (matches!(action, Action::Undo | Action::Remove) && is_pinned);
         if disk {
+            if matches!(action, Action::Undo)
+                && existing_idx.is_some_and(|idx| self.tasks[idx].previous.is_none())
+            {
+                return Err("no previous revision");
+            }
             let mut next = self.clone();
             next.change(name, action, now)?;
-            let data = next.snapshot();
-            if data != self.snapshot() {
-                save(&data)?;
+            let mut next_snap = String::with_capacity(64 + self.tasks.len() * 48);
+            next.snapshot_into(&mut next_snap);
+            let mut cur_snap = String::with_capacity(64 + self.tasks.len() * 48);
+            self.snapshot_into(&mut cur_snap);
+            if next_snap != cur_snap {
+                save(&next_snap)?;
             }
             *self = next;
             Ok(())
@@ -528,65 +644,58 @@ impl Registry {
         }
     }
 
+    fn apply_program(
+        &mut self,
+        name: &str,
+        program: Program,
+        now: u64,
+        save: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<()> {
+        if !valid_task_name(name) {
+            return Err("task name must be 1..32 ASCII letters, digits, - or _");
+        }
+        let existing = self.tasks.iter().find(|t| t.name == name);
+        let disk_could_change = existing.is_some_and(|t| {
+            t.pinned
+                && t.program() != program
+                && (t.program().sensor, t.program().period_ms, t.program().count)
+                    == (program.sensor, program.period_ms, program.count)
+        });
+        if disk_could_change {
+            let mut next = self.clone();
+            next.change_program(name, program, now)?;
+            let mut next_snap = String::with_capacity(64 + self.tasks.len() * 48);
+            next.snapshot_into(&mut next_snap);
+            let mut cur_snap = String::with_capacity(64 + self.tasks.len() * 48);
+            self.snapshot_into(&mut cur_snap);
+            if next_snap != cur_snap {
+                save(&next_snap)?;
+            }
+            *self = next;
+            Ok(())
+        } else {
+            self.change_program(name, program, now)
+        }
+    }
+
     fn change(&mut self, name: &str, action: Action<'_>, now: u64) -> Result<()> {
         if !valid_task_name(name) {
             return Err("task name must be 1..32 ASCII letters, digits, - or _");
         }
-        let mut index = self.tasks.iter().position(|t| t.name == name);
         if let Action::Run(source) = action {
             let program = Program::parse(source)?;
-            if let Some(idx) = index {
-                let task = &mut self.tasks[idx];
-                let old = task.program();
-                if (old.sensor, old.period_ms, old.count)
-                    != (program.sensor, program.period_ms, program.count)
-                {
-                    return Err("new sampler requires a new name; existing data retained");
-                }
-                if old != program {
-                    self.serial += 1;
-                    task.previous = Some(task.current);
-                    task.current = Revision {
-                        id: self.serial,
-                        program,
-                    };
-                }
-            } else {
-                if self.tasks.len() >= MAX_TASKS {
-                    return Err("task registry full");
-                }
-                self.serial += 1;
-                index = Some(self.tasks.len());
-                self.tasks.push(Task {
-                    name: name.into(),
-                    current: Revision {
-                        id: self.serial,
-                        program,
-                    },
-                    previous: None,
-                    instance: None,
-                    life: Lifecycle::register(),
-                    pinned: false,
-                });
-            }
+            return self.change_program(name, program, now);
         }
-        let idx = index.ok_or("task not found")?;
+        let idx = self
+            .tasks
+            .iter()
+            .position(|t| t.name == name)
+            .ok_or("task not found")?;
         let task = &mut self.tasks[idx];
         match action {
-            Action::Run(_) | Action::Start | Action::Open => {
-                task.life.start();
-                if task.instance.is_none() {
-                    let program = task.program();
-                    task.instance = Some(Instance {
-                        source: task.life.grant(program.sensor).unwrap(),
-                        timer: task.life.grant(program.period_ms).unwrap(),
-                        next_ms: now,
-                        pending: None,
-                        samples: VecDeque::with_capacity(program.count),
-                        readings: 0,
-                        peak: None,
-                    });
-                }
+            Action::Run(_) => unreachable!(),
+            Action::Start | Action::Open => {
+                start_task(task, now);
                 if matches!(action, Action::Open) {
                     task.life.attach();
                 }
@@ -605,6 +714,47 @@ impl Registry {
                 core::mem::swap(prev, &mut task.current);
             }
         }
+        Ok(())
+    }
+
+    fn change_program(&mut self, name: &str, program: Program, now: u64) -> Result<()> {
+        let idx = if let Some(idx) = self.tasks.iter().position(|t| t.name == name) {
+            let task = &mut self.tasks[idx];
+            let old = task.program();
+            if (old.sensor, old.period_ms, old.count)
+                != (program.sensor, program.period_ms, program.count)
+            {
+                return Err("new sampler requires a new name; existing data retained");
+            }
+            if old != program {
+                self.serial += 1;
+                task.previous = Some(task.current);
+                task.current = Revision {
+                    id: self.serial,
+                    program,
+                };
+            }
+            idx
+        } else {
+            if self.tasks.len() >= MAX_TASKS {
+                return Err("task registry full");
+            }
+            self.serial += 1;
+            let idx = self.tasks.len();
+            self.tasks.push(Task {
+                name: name.into(),
+                current: Revision {
+                    id: self.serial,
+                    program,
+                },
+                previous: None,
+                instance: None,
+                life: Lifecycle::register(),
+                pinned: false,
+            });
+            idx
+        };
+        start_task(&mut self.tasks[idx], now);
         Ok(())
     }
 
@@ -667,13 +817,23 @@ impl Registry {
         redraw
     }
 
-    pub fn snapshot(&self) -> String {
-        let mut out = String::from("CRANTASK1\n");
+    /// Appends serialized `CRANTASK1` snapshot records directly into `out` without allocating.
+    pub fn snapshot_into(&self, out: &mut String) {
+        out.push_str("CRANTASK1\n");
         for t in self.tasks.iter().filter(|t| t.pinned) {
-            let _ = writeln!(out, "{} {}", t.name, t.program().source());
+            out.push_str(&t.name);
+            out.push(' ');
+            t.program().write_source_into(out);
+            out.push('\n');
         }
+    }
+
+    pub fn snapshot(&self) -> String {
+        let mut out = String::with_capacity(64 + self.tasks.len() * 48);
+        self.snapshot_into(&mut out);
         out
     }
+
     /// Restored tasks stay dormant until a user or agent explicitly starts them.
     pub fn restore(data: &str) -> Result<Self> {
         let mut lines = data.lines();
@@ -691,5 +851,45 @@ impl Registry {
             r.change(name, Action::Pin(true), 0)?;
         }
         Ok(r)
+    }
+}
+
+fn start_task(task: &mut Task, now: u64) {
+    task.life.start();
+    if task.instance.is_none() {
+        let program = task.program();
+        task.instance = Some(Instance {
+            source: task.life.grant(program.sensor).unwrap(),
+            timer: task.life.grant(program.period_ms).unwrap(),
+            next_ms: now,
+            pending: None,
+            samples: VecDeque::with_capacity(program.count),
+            readings: 0,
+            peak: None,
+        });
+    }
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_opt_u32(out: &mut String, v: Option<u32>) {
+    match v {
+        Some(n) => push_u64(out, n as u64),
+        None => out.push_str("unavailable"),
     }
 }

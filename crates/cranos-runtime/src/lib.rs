@@ -246,6 +246,7 @@ pub mod sticks;
 pub mod storage_driver_sdk;
 pub mod storage_rpc;
 pub mod storage_service;
+pub mod storage_vfs_hotpath;
 pub mod store_keys;
 pub mod surface;
 pub mod svm_msrpm;

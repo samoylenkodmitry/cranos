@@ -402,17 +402,43 @@ impl Table {
     // Leaves out what the present state does not need: other doors to keys that are `known`, and keys without a
     // password on a computer with one. `lock`: the present password. The keys behind another password stay.
     fn tidy(&self, lock: Option<Id>, known: impl Fn(&Id) -> bool) -> Self {
-        let needed = |door: &&Door| {
-            Some(door.lock) == lock || door.programs().any(|closed| !known(&closed.id))
+        self.tidy_with_put(None, lock, known)
+    }
+
+    fn tidy_with_put(
+        &self,
+        put_door: Option<Door>,
+        lock: Option<Id>,
+        known: impl Fn(&Id) -> bool,
+    ) -> Self {
+        let open = if lock.is_some() {
+            Vec::new()
+        } else {
+            self.open.clone()
         };
-        Self {
-            open: if lock.is_some() {
-                Vec::new()
-            } else {
-                self.open.clone()
-            },
-            doors: self.doors.iter().filter(needed).cloned().collect(),
+        let put_lock = put_door.as_ref().map(|d| d.lock);
+        let mut doors = Vec::with_capacity(self.doors.len() + usize::from(put_door.is_some()));
+        let mut inserted = false;
+        for door in &self.doors {
+            if put_lock == Some(door.lock) {
+                if let Some(d) = put_door.as_ref()
+                    && (Some(d.lock) == lock || d.programs().any(|closed| !known(&closed.id)))
+                {
+                    doors.push(d.clone());
+                }
+                inserted = true;
+            } else if Some(door.lock) == lock || door.programs().any(|closed| !known(&closed.id))
+            {
+                doors.push(door.clone());
+            }
         }
+        if !inserted
+            && let Some(d) = put_door
+            && (Some(d.lock) == lock || d.programs().any(|closed| !known(&closed.id)))
+        {
+            doors.push(d);
+        }
+        Self { open, doors }
     }
 
     fn is_same(&self, other: &Self) -> bool {
@@ -596,6 +622,17 @@ impl Keys {
         self.lock_id
     }
 
+    /// Encodes the current in-memory key table into caller-owned `out` without allocating a new
+    /// `Vec`, returning `false` when no table is loaded.
+    pub fn encode_table_into(&self, out: &mut Vec<u8>) -> bool {
+        let Some(table) = &self.table else {
+            out.clear();
+            return false;
+        };
+        table.encode_into(out);
+        true
+    }
+
     pub fn state(&self) -> State {
         match &self.present {
             _ if self.is_open => State::Ready,
@@ -729,8 +766,9 @@ impl Keys {
                 .any(|door| door.programs().any(|closed| closed.id == *id))
     }
 
-    /// A person typed a password from before. Returns one PBKDF2 for each door that it can open.
-    pub fn typed_old(&mut self, typed: &Typed) -> Vec<(u64, Derive)> {
+    /// Reusable-buffer variant of [`Self::typed_old`], clearing `works_out` first.
+    pub fn typed_old_into(&mut self, typed: &Typed, works_out: &mut Vec<(u64, Derive)>) {
+        works_out.clear();
         self.drop_old();
         let has_doors = self.old_doors().next().is_some();
         let is_ready = self.state() == State::Ready && self.is_ready();
@@ -741,17 +779,38 @@ impl Keys {
             _ => Some(Older::Locked),
         };
         if self.old_end.is_some() {
-            return Vec::new();
+            return;
         }
-        let doors: Vec<Door> = self.old_doors().cloned().collect();
-        let mut works = Vec::with_capacity(doors.len());
-        self.old.reserve(doors.len());
-        for door in doors {
-            let (attempt, work) = self.begin(door, typed);
-            let number = attempt.number;
-            self.old.push(attempt);
-            works.push((number, work));
+        let lock = self.lock_id;
+        let ring = &self.ring;
+        let Some(table) = self.table.as_ref() else {
+            return;
+        };
+        for door in &table.doors {
+            if Some(door.lock) == lock
+                || !door
+                    .programs()
+                    .any(|closed| !ring.iter().any(|main| main.key.id == closed.id))
+            {
+                continue;
+            }
+            self.attempts += 1;
+            let number = self.attempts;
+            let work = typed.derive(&door.salt, door.rounds);
+            self.old.push(Attempt {
+                number,
+                door: door.clone(),
+                right: false,
+                key: None,
+            });
+            works_out.push((number, work));
         }
+    }
+
+    /// A person typed a password from before. Returns one PBKDF2 for each door that it can open.
+    pub fn typed_old(&mut self, typed: &Typed) -> Vec<(u64, Derive)> {
+        let mut works = Vec::new();
+        self.typed_old_into(typed, &mut works);
         works
     }
 
@@ -894,22 +953,26 @@ impl Keys {
             self.old_end = Some(Older::Wrong);
             return None;
         }
-        let mut table = self.table.clone()?;
-        match self.lock() {
+        let known = |id: &Id| self.knows(id) || found.iter().any(|main| main.key.id == *id);
+        let cur_table = self.table.as_ref()?;
+        let table = match self.lock() {
             Some(lock) => {
-                let present = table.doors.iter().find(|door| door.lock == lock).cloned();
+                let present = cur_table.doors.iter().find(|door| door.lock == lock).cloned();
                 let (Some(mut door), Some(password)) = (present, &self.password) else {
                     self.old_end = Some(Older::Locked);
                     return None;
                 };
                 door.fill_iter(password, self.ring.iter().chain(&found));
-                table.put(door);
+                cur_table.tidy_with_put(Some(door), Some(lock), known)
             }
             // The memory of the programs lies open on a computer without a password.
-            None => table.open.extend(found.iter().map(|main| main.key.clone())),
-        }
-        let known = |id: &Id| self.knows(id) || found.iter().any(|main| main.key.id == *id);
-        let table = table.tidy(self.lock(), known);
+            None => {
+                let mut tidy = cur_table.tidy(None, known);
+                tidy.open.reserve(found.len());
+                tidy.open.extend(found.iter().map(|main| main.key.clone()));
+                tidy
+            }
+        };
         Some(self.bring(table, found, true, true))
     }
 
@@ -973,18 +1036,16 @@ impl Keys {
         self.password = Some(password);
         let lock = door.lock;
         let table = self.table.as_ref()?;
+        let is_wide = table.needs_tidy(Some(lock), |id| self.knows(id));
         let existing_same =
             door_unchanged && table.doors.iter().find(|other| other.lock == lock) == Some(&door);
-        if existing_same && !table.needs_tidy(Some(lock), |id| self.knows(id)) {
+        if existing_same && !is_wide {
             return None;
         }
-        let mut wide = table.clone();
-        wide.put(door);
-        let new = wide.tidy(Some(lock), |id| self.knows(id));
+        let new = table.tidy_with_put(Some(door), Some(lock), |id| self.knows(id));
         if new.is_same(table) {
             return None;
         }
-        let is_wide = !wide.is_same(&new);
         Some(self.bring(new, fresh, is_wide, false))
     }
 
@@ -1042,10 +1103,13 @@ impl Keys {
         random: Random,
         out: &mut impl Outside,
     ) -> Result<(), String> {
-        let mut wide = self.table.clone().ok_or(UNREADABLE)?;
+        if self.table.is_none() {
+            return Err(UNREADABLE.into());
+        }
         if !self.is_ready() {
             return Err(BUSY.into());
         }
+        let mut wide = self.table.clone().ok_or(UNREADABLE)?;
         let (mut fresh, mut new_password) = (Vec::new(), None);
         match key {
             Some(key) => {
@@ -1062,11 +1126,11 @@ impl Keys {
             }
             None => {
                 let programs = self.ring.iter().filter(|main| main.kind == Kind::Programs);
-                let missing: Vec<_> = programs
-                    .filter(|main| !wide.lies_open(&main.key.id))
-                    .map(|main| main.key.clone())
-                    .collect();
-                wide.open.extend(missing);
+                for main in programs {
+                    if !wide.lies_open(&main.key.id) {
+                        wide.open.push(main.key.clone());
+                    }
+                }
             }
         }
         self.write_table(wide, out)?;

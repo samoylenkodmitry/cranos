@@ -897,12 +897,20 @@ fn normalize_ram_stripped(raw: &str) -> &str {
         .unwrap_or(t)
 }
 
-/// Normalizes a `/ram/...` virtual filesystem path matching `cranscript::norm_ram_path`.
-pub fn normalize_ram_path(raw: &str) -> String {
+/// Writes a normalized `/ram/...` virtual filesystem path into caller-owned `out` without
+/// allocating a new `String` when `out` has capacity.
+pub fn normalize_ram_path_into(raw: &str, out: &mut String) {
     let stripped = normalize_ram_stripped(raw);
-    let mut out = String::with_capacity(5 + stripped.len());
+    out.clear();
+    out.reserve(5 + stripped.len());
     out.push_str("/ram/");
     out.push_str(stripped);
+}
+
+/// Normalizes a `/ram/...` virtual filesystem path matching `cranscript::norm_ram_path`.
+pub fn normalize_ram_path(raw: &str) -> String {
+    let mut out = String::new();
+    normalize_ram_path_into(raw, &mut out);
     out
 }
 
@@ -1121,31 +1129,69 @@ where
     Ok(())
 }
 
-fn parse_workspace_entries(disk: &[u8]) -> Result<Vec<File>, &'static str> {
-    let mut files: Vec<File> = Vec::new();
-    scan_workspace_entries(disk, |count, path, payload| {
-        if files.is_empty() && count > 0 {
-            files.reserve_exact(count);
+/// Parses validated `CRWS0001` workspace entries into reusable `out`, retaining existing
+/// `String` and `Vec<u8>` buffer capacities across repeated invocations.
+pub fn parse_workspace_entries_into(
+    disk: &[u8],
+    out: &mut Vec<File>,
+) -> Result<(), &'static str> {
+    let mut idx = 0usize;
+    let res = scan_workspace_entries(disk, |count, path, payload| {
+        if idx == 0 {
+            out.reserve(count.saturating_sub(out.len()));
         }
-        files.push((String::from(path), payload.to_vec()));
-    })?;
-    Ok(files)
+        if let Some((dst_path, dst_bytes)) = out.get_mut(idx) {
+            dst_path.clear();
+            dst_path.push_str(path);
+            dst_bytes.clear();
+            dst_bytes.extend_from_slice(payload);
+        } else {
+            out.push((String::from(path), payload.to_vec()));
+        }
+        idx += 1;
+    });
+    if let Err(err) = res {
+        out.clear();
+        return Err(err);
+    }
+    out.truncate(idx);
+    Ok(())
 }
 
-/// Returns the last 6000 bytes of the guest log.
-pub fn log_tail(files: &[File]) -> Option<String> {
-    let raw = files
-        .iter()
-        .find(|(p, _)| p == ".vm_log.txt")
-        .map(|(_, data)| data.as_slice())?;
+fn push_log_tail_bytes(raw: &[u8], out: &mut String) -> bool {
     if raw.is_empty() {
-        return None;
+        return false;
     }
     let mut start = raw.len().saturating_sub(6000);
     while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
         start += 1;
     }
-    Some(String::from_utf8_lossy(&raw[start..]).into_owned())
+    out.clear();
+    match core::str::from_utf8(&raw[start..]) {
+        Ok(s) => out.push_str(s),
+        Err(_) => out.push_str(&String::from_utf8_lossy(&raw[start..])),
+    }
+    true
+}
+
+/// Writes the last 6000 bytes of the guest log into caller-owned `out`, returning `true` when
+/// `.vm_log.txt` is present and non-empty.
+pub fn log_tail_into(files: &[File], out: &mut String) -> bool {
+    let Some(raw) = files
+        .iter()
+        .find(|(p, _)| p == ".vm_log.txt")
+        .map(|(_, data)| data.as_slice())
+    else {
+        out.clear();
+        return false;
+    };
+    push_log_tail_bytes(raw, out)
+}
+
+/// Returns the last 6000 bytes of the guest log.
+pub fn log_tail(files: &[File]) -> Option<String> {
+    let mut out = String::new();
+    log_tail_into(files, &mut out).then_some(out)
 }
 
 fn with_diag(reason: impl core::fmt::Display, diag: Option<String>) -> String {
@@ -1155,29 +1201,65 @@ fn with_diag(reason: impl core::fmt::Display, diag: Option<String>) -> String {
     }
 }
 
+fn inspect_workspace_status_and_log<'a>(
+    disk: &'a [u8],
+) -> Result<(Option<&'a [u8]>, Option<u8>), &'static str> {
+    let mut log_slice: Option<&'a [u8]> = None;
+    let mut status: Option<u8> = None;
+    scan_workspace_entries(disk, |_count, path, payload| {
+        if path == ".vm_log.txt" && !payload.is_empty() {
+            log_slice = Some(payload);
+        } else if path == ".vm_status.txt" {
+            status = core::str::from_utf8(payload)
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok());
+        }
+    })?;
+    Ok((log_slice, status))
+}
+
+fn diag_from_log_slice(log: Option<&[u8]>) -> Option<String> {
+    let raw = log?;
+    let mut out = String::new();
+    push_log_tail_bytes(raw, &mut out).then_some(out)
+}
+
 // Reads the files, the command status and the shutdown code of a guest that shut down.
-fn guest_output(disk: &[u8], shutdown: Option<u64>) -> Result<(Vec<File>, u8, u64), String> {
-    let parsed = parse_workspace_entries(disk);
+fn guest_output_for(
+    disk: &[u8],
+    shutdown: Option<u64>,
+    is_ok: impl Fn(u8, u64) -> bool,
+    out: &mut Vec<File>,
+) -> Result<(), String> {
     let Some(code) = shutdown else {
-        let diag = parsed.as_ref().ok().and_then(|files| log_tail(files));
+        let diag = inspect_workspace_status_and_log(disk)
+            .ok()
+            .and_then(|(log, _)| diag_from_log_slice(log));
         return Err(with_diag("guest interrupted before shutdown", diag));
     };
-    let files = match parsed {
-        Ok(files) => files,
-        Err(err) => return Err(String::from(err)),
-    };
-    let status = files
-        .iter()
-        .find(|(p, _)| p == ".vm_status.txt")
-        .and_then(|(_, raw)| core::str::from_utf8(raw).ok())
-        .and_then(|s| s.trim().parse::<u8>().ok());
-    match status {
-        Some(status) => Ok((files, status, code)),
-        None => Err(with_diag(
+    let (log, status) = inspect_workspace_status_and_log(disk).map_err(String::from)?;
+    let Some(status) = status else {
+        return Err(with_diag(
             "missing or invalid guest status",
-            log_tail(&files),
-        )),
+            diag_from_log_slice(log),
+        ));
+    };
+    if !is_ok(status, code) {
+        return Err(with_diag(
+            format!("exit_status={status} shutdown={code}"),
+            diag_from_log_slice(log),
+        ));
     }
+    parse_workspace_entries_into(disk, out).map_err(String::from)
+}
+
+/// Reusable-buffer variant of [`decode_output`] updating `out` in place when execution succeeds.
+pub fn decode_output_into(
+    disk: &[u8],
+    shutdown: Option<u64>,
+    out: &mut Vec<File>,
+) -> Result<(), String> {
+    guest_output_for(disk, shutdown, |status, code| status == 0 && code == 0, out)
 }
 
 /// Validates a completed workspace exchange (`shutdown == Some(0)` + valid `CRWS0001` archive +
@@ -1185,40 +1267,34 @@ fn guest_output(disk: &[u8], shutdown: Option<u64>) -> Result<(Vec<File>, u8, u6
 /// truncated workspace), returns an error preserving available `.vm_log.txt` diagnostics while
 /// never publishing partial outputs.
 pub fn decode_output(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
-    let (files, status, code) = guest_output(disk, shutdown)?;
-    if status != 0 || code != 0 {
-        let diag = log_tail(&files);
-        return Err(with_diag(
-            format!("exit_status={status} shutdown={code}"),
-            diag,
-        ));
-    }
+    let mut files = Vec::new();
+    decode_output_into(disk, shutdown, &mut files)?;
     Ok(files)
 }
 
 /// Reads the result of an installed application. The files of a failed application
 /// hold its status and its log. `application_failure` makes the reason from them.
 pub fn decode_application(disk: &[u8], shutdown: Option<u64>) -> Result<Vec<File>, String> {
-    let (files, status, code) = guest_output(disk, shutdown)?;
-    // The guest init shuts down with 2 after a failed command. Any other code is
-    // an error of the guest itself.
-    if code == if status == 0 { 0 } else { 2 } {
-        return Ok(files);
-    }
-    let diag = log_tail(&files);
-    Err(with_diag(
-        format!("exit_status={status} shutdown={code}"),
-        diag,
-    ))
+    let mut files = Vec::new();
+    guest_output_for(
+        disk,
+        shutdown,
+        |status, code| code == if status == 0 { 0 } else { 2 },
+        &mut files,
+    )?;
+    Ok(files)
 }
 
-/// Names the status of a failed application and the last line of its log. The
-/// desktop shows this line. A session that ended by SIGINT or SIGTERM did not fail.
-pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
-    let (_, raw_status) = files.iter().find(|(path, _)| path == ".vm_status.txt")?;
+/// Formats the failure banner and last log line for a failed application into caller-owned `out`,
+/// returning `true` when the container exited with a non-signal failure.
+pub fn application_failure_into(label: &str, files: &[File], out: &mut String) -> bool {
+    out.clear();
+    let Some((_, raw_status)) = files.iter().find(|(path, _)| path == ".vm_status.txt") else {
+        return false;
+    };
     let trimmed = raw_status.trim_ascii();
     if matches!(trimmed, b"0" | b"130" | b"143") {
-        return None;
+        return false;
     }
     let status = String::from_utf8_lossy(trimmed);
     let log_owned: String;
@@ -1247,7 +1323,7 @@ pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
         _ => None,
     };
     let extra = last_line.map_or(0, |l| 2 + l.len());
-    let mut out = String::with_capacity(38 + label.len() + status.len() + extra);
+    out.reserve(38 + label.len() + status.len() + extra);
     out.push_str("Linux container '");
     out.push_str(label);
     out.push_str("' exited with status ");
@@ -1256,7 +1332,14 @@ pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
         out.push_str(": ");
         out.push_str(line);
     }
-    Some(out)
+    true
+}
+
+/// Names the status of a failed application and the last line of its log. The
+/// desktop shows this line. A session that ended by SIGINT or SIGTERM did not fail.
+pub fn application_failure(label: &str, files: &[File]) -> Option<String> {
+    let mut out = String::new();
+    application_failure_into(label, files, &mut out).then_some(out)
 }
 
 struct PinnedBuild {
@@ -1331,14 +1414,17 @@ impl Builds {
         {
             return Err("invalid kernel_output path");
         }
-        let outputs: Vec<_> = files
-            .into_iter()
-            .filter(|(name, data)| !is_control_output(name) && data.starts_with(b"\x7fELF"))
-            .collect();
-        if kernel
-            .as_ref()
-            .is_some_and(|name| !outputs.iter().any(|(path, _)| path == name))
-        {
+        let mut outputs = Vec::with_capacity(files.len());
+        let mut has_kernel = kernel.is_none();
+        for (name, data) in files {
+            if !is_control_output(&name) && data.starts_with(b"\x7fELF") {
+                if !has_kernel && kernel.as_deref() == Some(name.as_str()) {
+                    has_kernel = true;
+                }
+                outputs.push((name, data));
+            }
+        }
+        if !has_kernel {
             return Err("declared kernel output missing");
         }
         self.backend = Some(backend);
@@ -1402,25 +1488,36 @@ impl Builds {
         Ok(())
     }
 
+    /// Visits every pinned `(build_id, artifact_name, byte_len, is_kernel)` tuple without
+    /// heap allocation.
+    pub fn visit_pinned(&self, mut f: impl FnMut(u64, &str, usize, bool)) {
+        for p in &self.pinned {
+            for (name, data) in &p.outputs {
+                f(
+                    p.id,
+                    name.as_str(),
+                    data.len(),
+                    p.kernel.as_deref() == Some(name.as_str()),
+                );
+            }
+        }
+    }
+
     /// Summarizes all currently pinned builds as `(build_id, [(artifact_name, bytes, is_kernel)])`.
     pub fn pinned_summary(&self) -> Vec<(u64, Vec<(&str, usize, bool)>)> {
-        self.pinned
-            .iter()
-            .map(|p| {
-                let items = p
-                    .outputs
-                    .iter()
-                    .map(|(name, data)| {
-                        (
-                            name.as_str(),
-                            data.len(),
-                            p.kernel.as_deref() == Some(name.as_str()),
-                        )
-                    })
-                    .collect();
-                (p.id, items)
-            })
-            .collect()
+        let mut out = Vec::with_capacity(self.pinned.len());
+        for p in &self.pinned {
+            let mut items = Vec::with_capacity(p.outputs.len());
+            for (name, data) in &p.outputs {
+                items.push((
+                    name.as_str(),
+                    data.len(),
+                    p.kernel.as_deref() == Some(name.as_str()),
+                ));
+            }
+            out.push((p.id, items));
+        }
+        out
     }
 
     /// Selects an explicit non-kernel ELF artifact produced by a deliberately pinned

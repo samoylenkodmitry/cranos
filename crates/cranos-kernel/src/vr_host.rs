@@ -30,8 +30,14 @@ use cranos_runtime::usb_ipv6::{UsbIpv6Event, UsbIpv6Stack};
 use cranos_runtime::video_meter::VideoMeter;
 use cranos_runtime::vr_bus::Codec as BusCodec;
 use cranos_runtime::vr_host_hotpath::{
-    ByteBufPool, MenuStatusFields, UdpPacketArena, downsample_32bpp_into, write_ipv6_link_local,
-    write_menu_status_json,
+    ByteBufPool, MenuStatusFields, UdpPacketArena, downsample_32bpp_into, write_menu_status_json,
+};
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    VrHostStatusView, VrPendingApprovalView, VrRuntimeStatusView, VrSessionSotaView,
+    VrSessionStatusView, VrStreamParamsView, VrTimingView, hex_matches_bytes, write_hex_lower_into,
+    write_vr_lifted_window_label_into, write_vr_menu_request_reply_json_into,
+    write_vr_nvidia_nvenc_name_into, write_vr_pairing_code_into, write_vr_status_json_into,
+    write_vr_stream_config_json_into, write_vr_stream_update_json_into,
 };
 use cranos_runtime::vr_presentation::{
     FrameTimingStats, GameHorizon, GamePredictor, MotionPose, StreamPreferences,
@@ -2550,7 +2556,8 @@ impl VrHostState {
                 }
                 Effect::ForgetPairing(key_hex) => {
                     let before = self.paired_keys.len();
-                    self.paired_keys.retain(|k| to_hex(k) != key_hex);
+                    self.paired_keys
+                        .retain(|k| !hex_matches_bytes(k, &key_hex));
                     if self.paired_keys.len() < before {
                         vr_captures::save_paired_keys(&self.paired_keys);
                         notice = Some(String::from("Removed paired headset."));
@@ -4592,97 +4599,107 @@ pub fn deny_pending_pairing() -> Result<String, String> {
 /// it acquires only `VR_HOST` (leaf lock).
 pub fn status_json() -> String {
     with_host(|st| {
-        let fp = to_hex(&st.fingerprint());
-        let usb_ip = st.usb_stack.as_ref().map(|s| {
-            let mut out = String::with_capacity(28);
-            write_ipv6_link_local(&mut out, s.host_ip());
-            out
-        });
+        let fp = st.fingerprint();
+        let usb_ipv6 = st.usb_stack.as_ref().map(UsbIpv6Stack::host_ip);
         let rt = vr_runtime::summary();
         let active_channels = st.channels.iter().filter(|c| !c.is_idle()).count();
-        let pending = st.session.as_ref().and_then(|s| s.pending_approval.as_ref()).map(|p| {
-            serde_json::json!({
-                "client": p.caps.name,
-                "code": format_code(p.code),
-                "code_raw": p.code,
-                "key_hex": to_hex(&p.client_key),
-            })
-        });
+        let pending = st
+            .session
+            .as_ref()
+            .and_then(|s| s.pending_approval.as_ref())
+            .map(|p| VrPendingApprovalView {
+                client: p.caps.name.as_str(),
+                code: p.code,
+                client_key: &p.client_key,
+            });
         let udp = net::vr_udp_counts();
         let session = st.session.as_ref().map(|s| {
             let video = s.video(rt.game_runs);
-            serde_json::json!({
-                "transport": s.transport.label(),
-                "running": s.core.is_running(),
-                "client": s.caps.as_ref().map(|c| c.name.as_str()),
-                "desktop_enabled": s.desktop_wish.enabled,
-                "lifted_windows": s.lifted.len(),
-                "recording": s.recording_state.running,
-                "frames_sent": s.frames_sent(),
-                "eye_frames_sent": s.eyes.frames,
-                "eye_packetization_errors": s.eyes.failures,
-                "display_frames_sent": s.displays.frames,
-                "display_packetization_errors": s.displays.failures,
-                "fps": video.fps,
-                "mbps": video.mbps,
-                "stream": s.stream.as_ref().map(stream_params_json),
-                "timing": timing_json(s),
-                "capture_source": s.capture_source.key(),
-                "sync_headset_captures": s.sync_headset_captures,
-                "sota": {
-                    "adaptive_bitrate_bps": s.bitrate_ctrl.as_ref().map(bitrate::Control::target),
-                    "bitrate_ceiling_bps": s.bitrate_ctrl.as_ref().map(bitrate::Control::ceiling),
-                    "paced_drops": s.paced_drops,
-                    "ltr_refreshes": s.ltr_refreshes_total,
-                    "idr_recoveries": s.idr_recoveries_total,
-                    "hand_fallback_frames": s.hand_fallback_frames,
+            VrSessionStatusView {
+                transport: s.transport.label(),
+                running: s.core.is_running(),
+                client: s.caps.as_ref().map(|c| c.name.as_str()),
+                desktop_enabled: s.desktop_wish.enabled,
+                lifted_windows: s.lifted.len(),
+                recording: s.recording_state.running,
+                frames_sent: s.frames_sent(),
+                eye_frames_sent: s.eyes.frames,
+                eye_packetization_errors: s.eyes.failures,
+                display_frames_sent: s.displays.frames,
+                display_packetization_errors: s.displays.failures,
+                fps: video.fps,
+                mbps: video.mbps,
+                stream: s.stream.as_ref().map(stream_params_view),
+                timing: timing_view(s),
+                capture_source: s.capture_source.key(),
+                sync_headset_captures: s.sync_headset_captures,
+                sota: VrSessionSotaView {
+                    adaptive_bitrate_bps: s.bitrate_ctrl.as_ref().map(bitrate::Control::target),
+                    bitrate_ceiling_bps: s.bitrate_ctrl.as_ref().map(bitrate::Control::ceiling),
+                    paced_drops: s.paced_drops,
+                    ltr_refreshes: s.ltr_refreshes_total,
+                    idr_recoveries: s.idr_recoveries_total,
+                    hand_fallback_frames: s.hand_fallback_frames,
                 },
-            })
-        });
-        serde_json::json!({
-            "protocol_version": cranvr_proto::PROTOCOL_VERSION,
-            "host_name": HOST_DISPLAY_NAME,
-            "fingerprint": fp,
-            "paired_count": st.paired_keys.len(),
-            "usb_ipv6": usb_ip,
-            "discovery_replies": st.discovery_replies,
-            "sessions_accepted": st.sessions_accepted,
-            "gpu_lease_held": st.lease.is_some(),
-            "gpu_lease_acquiring": st.lease_acquiring.is_some(),
-            "gpu_lease_error": st.lease_error,
-            "nvenc_active_channels": active_channels,
-            "captures_stored": vr_captures::capture_count(),
-            "stream_prefs": stream_prefs_json(st.stream_prefs),
-            "recommend": vr_bench::recommend_state_json(&st.recommend),
-            "benchmark_report": st.last_bench_report,
-            "pending_approval": pending,
-            "session": session,
-            "vr_runtime": {
-                "game_runs": rt.game_runs,
-                "game_name": rt.game_name,
-                "game_fps": st.session.as_ref().filter(|_| rt.game_runs).map_or(0.0, |s| s.eyes.input_fps),
-                "eye_queue_overflows": rt.eye_queue_overflows,
-                "idr_requests_issued": rt.idr_requests_issued,
-                "idr_requests_suppressed": rt.idr_requests_suppressed,
-                "ipv4_udp_attempted": udp.0,
-                "ipv4_udp_rejected": udp.1,
-                "usb_udp_attempted": st.usb_udp_attempted,
-                "usb_udp_rejected": st.usb_udp_rejected,
-                "ipv4_tcp_rejected": st.ipv4_tcp_rejected,
-                "usb_tcp_rejected": st.usb_tcp_rejected,
-                "focus": match rt.focus {
-                    Focus::Focused => "focused",
-                    Focus::Visible => "visible",
-                    Focus::Hidden => "hidden",
-                },
-                "tracking_samples": rt.tracking_samples,
-                "eye_frames_submitted": rt.eye_frames_submitted,
-                "mic_packets_received": rt.mic_packets_received,
-                "host_audio_skipped_frames": rt.host_audio_skipped_frames,
-                "game_audio_queue_overflows": rt.game_audio_queue_overflows,
             }
-        })
-        .to_string()
+        });
+        let recommend_json = vr_bench::recommend_state_json(&st.recommend).to_string();
+        let benchmark_report_json = st
+            .last_bench_report
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r).ok());
+        let mut out = String::with_capacity(1536 + recommend_json.len());
+        write_vr_status_json_into(
+            &mut out,
+            &VrHostStatusView {
+                protocol_version: cranvr_proto::PROTOCOL_VERSION,
+                host_name: HOST_DISPLAY_NAME,
+                fingerprint: &fp,
+                paired_count: st.paired_keys.len(),
+                usb_ipv6,
+                discovery_replies: st.discovery_replies,
+                sessions_accepted: st.sessions_accepted,
+                gpu_lease_held: st.lease.is_some(),
+                gpu_lease_acquiring: st.lease_acquiring.is_some(),
+                gpu_lease_error: st.lease_error.as_deref(),
+                nvenc_active_channels: active_channels,
+                captures_stored: vr_captures::capture_count(),
+                stream_prefs: st.stream_prefs,
+                recommend_json_raw: &recommend_json,
+                benchmark_report_json_raw: benchmark_report_json.as_deref(),
+                pending_approval: pending,
+                session,
+                vr_runtime: VrRuntimeStatusView {
+                    game_runs: rt.game_runs,
+                    game_name: rt.game_name.as_deref(),
+                    game_fps: st
+                        .session
+                        .as_ref()
+                        .filter(|_| rt.game_runs)
+                        .map_or(0.0, |s| s.eyes.input_fps),
+                    eye_queue_overflows: rt.eye_queue_overflows,
+                    idr_requests_issued: rt.idr_requests_issued,
+                    idr_requests_suppressed: rt.idr_requests_suppressed,
+                    ipv4_udp_attempted: udp.0,
+                    ipv4_udp_rejected: udp.1,
+                    usb_udp_attempted: st.usb_udp_attempted,
+                    usb_udp_rejected: st.usb_udp_rejected,
+                    ipv4_tcp_rejected: st.ipv4_tcp_rejected,
+                    usb_tcp_rejected: st.usb_tcp_rejected,
+                    focus: match rt.focus {
+                        Focus::Focused => "focused",
+                        Focus::Visible => "visible",
+                        Focus::Hidden => "hidden",
+                    },
+                    tracking_samples: rt.tracking_samples,
+                    eye_frames_submitted: rt.eye_frames_submitted,
+                    mic_packets_received: rt.mic_packets_received,
+                    host_audio_skipped_frames: rt.host_audio_skipped_frames,
+                    game_audio_queue_overflows: rt.game_audio_queue_overflows,
+                },
+            },
+        );
+        out
     })
 }
 
@@ -4690,12 +4707,20 @@ pub fn status_json() -> String {
 /// `GET /vr/stream`. Safe to call while holding `NET_STATE` (acquires only `VR_HOST`).
 pub fn stream_config_json() -> String {
     with_host(|st| {
-        serde_json::json!({
-            "stream_prefs": stream_prefs_json(st.stream_prefs),
-            "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
-            "timing": st.session.as_ref().map(timing_json),
-        })
-        .to_string()
+        let active_stream = st
+            .session
+            .as_ref()
+            .and_then(|s| s.stream.as_ref())
+            .map(stream_params_view);
+        let timing = st.session.as_ref().map(timing_view);
+        let mut out = String::with_capacity(512);
+        write_vr_stream_config_json_into(
+            &mut out,
+            st.stream_prefs,
+            active_stream.as_ref(),
+            timing.as_ref(),
+        );
+        out
     })
 }
 
@@ -4815,16 +4840,22 @@ pub fn update_stream_config(payload: &str) -> Result<[String; 2], String> {
             st.emit_tcp_to_peer(transport, out_tcp, now_ns, &mut outbox);
         }
         st.flush_usb_tx();
+        let active_stream = st
+            .session
+            .as_ref()
+            .and_then(|s| s.stream.as_ref())
+            .map(stream_params_view);
         Ok([outcome, not_saved].map(|outcome| {
-            let answer = serde_json::json!({
-                "ok": true,
-                "persisted": outcome.persisted,
-                "persistence_warning": outcome.warning,
-                "message": outcome.message,
-                "stream_prefs": stream_prefs_json(st.stream_prefs),
-                "active_stream": st.session.as_ref().and_then(|s| s.stream.as_ref()).map(stream_params_json),
-            });
-            format!("{answer}\n")
+            let mut out = String::with_capacity(384);
+            write_vr_stream_update_json_into(
+                &mut out,
+                outcome.persisted,
+                outcome.warning.as_deref(),
+                &outcome.message,
+                st.stream_prefs,
+                active_stream.as_ref(),
+            );
+            out
         }))
     });
     flush_ipv4_outbox(&mut outbox);
@@ -4885,7 +4916,9 @@ pub fn virtual_displays_summary() -> Vec<VirtualDisplaySummary> {
     }
     for lifted in &sess.lifted {
         let label = if lifted.title.is_empty() {
-            format!("Lifted Window #{}", lifted.window_id)
+            let mut s = String::with_capacity(24);
+            write_vr_lifted_window_label_into(&mut s, u64::from(lifted.window_id));
+            s
         } else {
             lifted.title.clone()
         };
@@ -4941,9 +4974,11 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
     let connected = sess.is_some_and(|s| s.core.is_running());
     let headset_name = sess.and_then(|s| s.caps.as_ref().map(|c| c.name.clone()));
     let transport = sess.map(|s| String::from(s.transport.label()));
-    let pending_code = sess
-        .and_then(|s| s.pending_approval.as_ref())
-        .map(|p| format_code(p.code));
+    let pending_code = sess.and_then(|s| s.pending_approval.as_ref()).map(|p| {
+        let mut s = String::with_capacity(12);
+        write_vr_pairing_code_into(&mut s, p.code);
+        s
+    });
     let notice = sess
         .and_then(|s| s.menu_notice.clone())
         .or_else(|| st.local_notice.clone());
@@ -4960,11 +4995,15 @@ pub fn local_menu_snapshot() -> LocalVrMenuSnapshot {
     let pairing = sess
         .and_then(|s| s.pending_approval.as_ref())
         .map(|p| {
+            let mut key = String::with_capacity(p.client_key.len() * 2);
+            write_hex_lower_into(&mut key, &p.client_key);
+            let mut code = String::with_capacity(12);
+            write_vr_pairing_code_into(&mut code, p.code);
             vec![cranvr_menu_ui::UiPairingRequest {
-                key: to_hex(&p.client_key),
+                key,
                 name: p.caps.name.clone(),
                 ip: String::from(sess.map_or("", |ss| ss.transport.label())),
-                code: format_code(p.code),
+                code,
             }]
         })
         .unwrap_or_default();
@@ -5195,12 +5234,10 @@ pub fn apply_menu_request_json(payload: &str) -> Result<String, String> {
         (notice, vr_bench::recommend_state_json(&st.recommend))
     });
     flush_ipv4_outbox(&mut outbox);
-    Ok(serde_json::json!({
-        "ok": true,
-        "notice": notice,
-        "recommend": recommend_json,
-    })
-    .to_string())
+    let recommend_raw = recommend_json.to_string();
+    let mut out = String::with_capacity(64 + recommend_raw.len());
+    write_vr_menu_request_reply_json_into(&mut out, notice.as_deref(), &recommend_raw);
+    Ok(out)
 }
 
 /// Applies a `cranvr_common::menu::Request` triggered from the standalone CranOS `CranVR` app.
@@ -5381,7 +5418,11 @@ fn detected_gpu_name() -> String {
                 0x1f14 | 0x1f10 | 0x1f11 | 0x1f15 => String::from("NVIDIA GeForce RTX 2070 (NVENC)"),
                 0x1f02 | 0x1f07 => String::from("NVIDIA GeForce RTX 2070 Desktop (NVENC)"),
                 0x1e82 | 0x1e87 | 0x1e90 => String::from("NVIDIA GeForce RTX 2080 (NVENC)"),
-                id => format!("NVIDIA GPU [{:04x}:{:04x}] (NVENC)", dev.vendor, id),
+                id => {
+                    let mut out = String::with_capacity(32);
+                    write_vr_nvidia_nvenc_name_into(&mut out, dev.vendor, id);
+                    out
+                }
             };
         }
     }
@@ -5497,26 +5538,26 @@ fn negotiate_stream(
     Ok(stream)
 }
 
-fn stream_params_json(p: &StreamParams) -> serde_json::Value {
-    serde_json::json!({
-        "eye_size": p.eye_size,
-        "refresh_hz": p.refresh_hz,
-        "bitrate_mbps": p.bitrate_bps / 1_000_000,
-        "codec": wire_codec_name(p.codec),
-        "flip_y": p.flip_y,
-    })
+fn stream_params_view(p: &StreamParams) -> VrStreamParamsView<'static> {
+    VrStreamParamsView {
+        eye_size: p.eye_size,
+        refresh_hz: p.refresh_hz,
+        bitrate_mbps: u64::from(p.bitrate_bps) / 1_000_000,
+        codec: wire_codec_name(p.codec),
+        flip_y: p.flip_y,
+    }
 }
 
-fn timing_json(s: &ActiveSession) -> serde_json::Value {
-    serde_json::json!({
-        "samples": s.timing.samples(),
-        "horizon_ms": s.game_horizon.median_seconds().map(|h| h * 1000.0),
-        "decode_ms_mean": s.timing.mean_decode_ms(),
-        "pose_to_decode_ms_mean": s.timing.mean_pose_to_decode_ms(),
-        "pose_to_display_ms_mean": s.timing.mean_pose_to_display_ms(),
-        "pose_to_display_ms_min": s.timing.min_pose_to_display_ms(),
-        "pose_to_display_ms_max": s.timing.max_pose_to_display_ms(),
-    })
+fn timing_view(s: &ActiveSession) -> VrTimingView {
+    VrTimingView {
+        samples: s.timing.samples(),
+        horizon_ms: s.game_horizon.median_seconds().map(|h| h * 1000.0),
+        decode_ms_mean: s.timing.mean_decode_ms(),
+        pose_to_decode_ms_mean: s.timing.mean_pose_to_decode_ms(),
+        pose_to_display_ms_mean: s.timing.mean_pose_to_display_ms(),
+        pose_to_display_ms_min: s.timing.min_pose_to_display_ms(),
+        pose_to_display_ms_max: s.timing.max_pose_to_display_ms(),
+    }
 }
 
 fn predict_hand(
@@ -5537,19 +5578,6 @@ fn predict_hand(
     } else {
         predictor.reset_hand(hand);
     }
-}
-
-fn stream_prefs_json(prefs: StreamPreferences) -> serde_json::Value {
-    serde_json::json!({
-        "scale_pct": prefs.scale_pct,
-        "fps": prefs.refresh_hz,
-        "bitrate_mbps": prefs.bitrate_mbps,
-        "codec": match prefs.preferred_codec {
-            BusCodec::Hevc => "hevc",
-            BusCodec::H264 => "h264",
-        },
-        "predict_poses": prefs.predict_poses,
-    })
 }
 
 fn bus_codec_to_wire(c: BusCodec) -> Codec {

@@ -24,6 +24,11 @@ use cranos_runtime::live_surface_batch::{
     LiveRenderJson, LiveSessionJsonRow, LiveTimingJson, SmallCopyBatch, V2WindowJsonRow,
     write_live_render_json, write_live_session_json, write_live_timing_json, write_v2_window_json,
 };
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    V2DockTaskJsonView, V2ModalScopeView, V2WindowJsonView, write_guest_session_tag_into,
+    write_guest_subtitle_into, write_next_window_label_into, write_numbered_label_into,
+    write_still_saving_notice_into, write_v2_dock_task_json_into, write_v2_window_json_into,
+};
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::session_end::View;
 use cranos_runtime::silence::{self, Next, Questions, Seen, Why};
@@ -1630,7 +1635,9 @@ pub fn v2_host_windows_for_bridge() -> Vec<(HostWindowId, Binding, String, WinRe
             } else if !w.app_id.is_empty() {
                 w.app_id.clone()
             } else {
-                format!("Window #{}", w.local_win_id)
+                let mut s = String::with_capacity(20);
+                write_numbered_label_into(&mut s, "Window #", u64::from(w.local_win_id));
+                s
             };
             (w.host_id, w.binding, lbl, w.rect)
         })
@@ -1784,64 +1791,70 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
         let tasks = build_v2_dock_tasks(&entries, visible_focused, 9);
         (visible_focused.map(|id| id.0), st.windows.clone(), tasks)
     };
-    let rows = snap
-        .iter()
-        .map(|w| {
-            let kind = match w.kind {
-                WindowKind::Normal => "normal",
-                WindowKind::Dialog => "dialog",
-                WindowKind::Popup => "popup",
-                WindowKind::Tooltip => "tooltip",
-            };
-            let modal_scope = match w.modal_scope {
-                ModalScope::None => String::from("none"),
-                ModalScope::Window(owner) => alloc::format!("window:{}", owner.0),
-                ModalScope::Run(run) => alloc::format!("run:{}", run.0),
-            };
-            let app_label = if !w.app_label.is_empty() {
-                w.app_label.clone()
-            } else {
-                resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id)
-            };
-            serde_json::json!({
-                "host_id": w.host_id.0,
-                "local_win_id": w.local_win_id,
-                "parent_host_id": w.parent_host_id.map(|id| id.0),
-                "modal_scope": modal_scope,
-                "launch_id": w.launch_id,
-                "session_surface": w.binding.surface,
-                "app_id": w.app_id,
-                "app_label": app_label,
-                "title": w.title,
-                "kind": kind,
-                "has_frame": w.has_frame,
-                "focused": focused_id == Some(w.host_id.0),
-                "hidden_by_recovery": rec_binding == Some(w.binding),
-                "minimized": w.minimized,
-                "x": w.rect.x as i32,
-                "y": w.rect.y as i32,
-                "w": w.rect.w as i32,
-                "h": w.rect.h as i32,
-            })
-            .to_string()
-        })
-        .collect();
-    let dock_rows = dock_tasks
-        .iter()
-        .map(|t| {
-            serde_json::json!({
-                "host_id": t.host_id.0,
-                "effective_target_id": t.effective_target_id.0,
-                "app_label": t.app_label,
-                "title": t.title,
-                "dock_badge": t.dock_badge,
-                "dock_label": t.dock_label,
-                "focused": t.focused,
-                "blocked_by_modal": t.blocked_by_modal,
-            })
-            .to_string()
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(snap.len());
+    for w in &snap {
+        let kind = match w.kind {
+            WindowKind::Normal => "normal",
+            WindowKind::Dialog => "dialog",
+            WindowKind::Popup => "popup",
+            WindowKind::Tooltip => "tooltip",
+        };
+        let modal_scope = match w.modal_scope {
+            ModalScope::None => V2ModalScopeView::None,
+            ModalScope::Window(owner) => V2ModalScopeView::Window(owner.0),
+            ModalScope::Run(run) => V2ModalScopeView::Run(run.0),
+        };
+        let resolved_label;
+        let app_label = if !w.app_label.is_empty() {
+            w.app_label.as_str()
+        } else {
+            resolved_label = resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id);
+            resolved_label.as_str()
+        };
+        let mut row = String::with_capacity(288);
+        write_v2_window_json_into(
+            &mut row,
+            &V2WindowJsonView {
+                host_id: w.host_id.0,
+                local_win_id: w.local_win_id,
+                parent_host_id: w.parent_host_id.map(|id| id.0),
+                modal_scope,
+                launch_id: w.launch_id,
+                session_surface: w.binding.surface,
+                app_id: &w.app_id,
+                app_label,
+                title: &w.title,
+                kind,
+                has_frame: w.has_frame,
+                focused: focused_id == Some(w.host_id.0),
+                hidden_by_recovery: rec_binding == Some(w.binding),
+                minimized: w.minimized,
+                x: w.rect.x as i32,
+                y: w.rect.y as i32,
+                w: w.rect.w as i32,
+                h: w.rect.h as i32,
+            },
+        );
+        rows.push(row);
+    }
+    let mut dock_rows = Vec::with_capacity(dock_tasks.len());
+    for t in &dock_tasks {
+        let mut row = String::with_capacity(192);
+        write_v2_dock_task_json_into(
+            &mut row,
+            &V2DockTaskJsonView {
+                host_id: t.host_id.0,
+                effective_target_id: t.effective_target_id.0,
+                app_label: &t.app_label,
+                title: &t.title,
+                dock_badge: &t.dock_badge,
+                dock_label: &t.dock_label,
+                focused: t.focused,
+                blocked_by_modal: t.blocked_by_modal,
+            },
+        );
+        dock_rows.push(row);
+    }
     (focused_id, rows, dock_rows)
 }
 
@@ -2984,7 +2997,9 @@ fn V2GuestWindowFrame(
     } else if !win.app_id.is_empty() {
         win.app_id.clone()
     } else {
-        format!("Window #{}", win.local_win_id)
+        let mut s = String::with_capacity(20);
+        write_numbered_label_into(&mut s, "Window #", u64::from(win.local_win_id));
+        s
     };
     let (pos_x, pos_y) = win.screen_pos();
     let win_state = rememberWindowStateAt(pos_x, pos_y, win.rect.w, win.rect.h);
@@ -3236,7 +3251,11 @@ impl Window {
         self.shared_title
             .clone()
             .or_else(|| self.app.and_then(|idx| catalog.get(idx)).map(|e| e.label.clone()))
-            .unwrap_or_else(|| format!("Container #{}", self.channel.id.surface))
+            .unwrap_or_else(|| {
+                let mut s = String::with_capacity(24);
+                write_numbered_label_into(&mut s, "Container #", self.channel.id.surface);
+                s
+            })
     }
 
     fn pictures_drawn(&self) -> u64 {
@@ -4245,7 +4264,9 @@ pub fn poll_pending_closes(now_ns: u64) -> Vec<u64> {
         crate::kprintln!("[close] {label}: {step:?}");
         match step {
             Step::TellSlow => {
-                crate::zygote_bridge::set_notice(alloc::format!("{label} still saves its files."));
+                let mut msg = String::with_capacity(label.len() + 24);
+                write_still_saving_notice_into(&mut msg, &label);
+                crate::zygote_bridge::set_notice(msg);
             }
             Step::Quit => {
                 crate::session_end::quit(id.surface);
@@ -5160,7 +5181,11 @@ pub fn subtitle() -> String {
         None => "Linux applications".into(),
         Some(w) if w.channel.id.instance == 0 => String::new(),
         Some(w) if w.front.is_none() => "Starting Linux".into(),
-        Some(w) => format!("{}    {} x {}", if w.saved { "Saved" } else { "Temporary" }, w.size.0, w.size.1),
+        Some(w) => {
+            let mut out = String::with_capacity(32);
+            write_guest_subtitle_into(&mut out, w.saved, w.size.0, w.size.1);
+            out
+        }
     }
 }
 
@@ -5223,13 +5248,16 @@ pub fn GuestView(
                             for (surface, name) in &sessions {
                                 let surface = *surface;
                                 let active = surface == from;
-                                ToggleButton(format!("guest:session:{surface}"), name.clone(), active, move || {
+                                let mut tag = String::with_capacity(24);
+                                write_guest_session_tag_into(&mut tag, surface);
+                                ToggleButton(tag, name.clone(), active, move || {
                                     select(from, surface);
                                 });
                             }
                             Spacer(Modifier::empty().weight(1.0));
                             if active_wins >= 2 {
-                                let next = format!("Next Window ({active_wins})");
+                                let mut next = String::with_capacity(24);
+                                write_next_window_label_into(&mut next, active_wins);
                                 PushButton("guest:next".into(), next, ButtonKind::Normal, true, move || {
                                     send_container_ctl(id, 0, true);
                                 });

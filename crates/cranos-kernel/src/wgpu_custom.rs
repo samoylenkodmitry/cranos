@@ -58,6 +58,12 @@ use crate::nvgpu_3d::{
     TicDesc, TscDesc,
 };
 use crate::nvgpu_3d_shaders;
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    WgpuCustomStatusSnapshot, push_pte_kv_into, push_pte_tslot_into, write_colon_pair_into,
+    write_nvidia_adapter_name_into, write_nvidia_driver_info_into, write_pci_bus_id_into,
+    write_shader_stage_tag_into, write_virtio_adapter_name_into,
+    write_wgpu_custom_status_json_into,
+};
 use crate::nvgpu_exec;
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::shader_handles::{
@@ -211,19 +217,23 @@ fn with_shader_registry<R>(
     Ok(out)
 }
 
+fn reclaim_uploaded_stage(stage: UploadedStage) {
+    if let Some(slice) = stage.hdr_slice
+        && slice.pool_alloc_id != 0
+    {
+        vram_arbiter::free_persistent_ui_slice(slice);
+    }
+    if let Some(slice) = stage.const_slice
+        && slice.pool_alloc_id != 0
+    {
+        vram_arbiter::free_persistent_ui_slice(slice);
+    }
+}
+
 fn reclaim_uploaded_stages(reclaimed: Vec<(ShaderHandleAttribution, Option<UploadedStage>)>) {
     for (_, stage_opt) in reclaimed {
         if let Some(stage) = stage_opt {
-            if let Some(slice) = stage.hdr_slice
-                && slice.pool_alloc_id != 0
-            {
-                vram_arbiter::free_persistent_ui_slice(slice);
-            }
-            if let Some(slice) = stage.const_slice
-                && slice.pool_alloc_id != 0
-            {
-                vram_arbiter::free_persistent_ui_slice(slice);
-            }
+            reclaim_uploaded_stage(stage);
         }
     }
 }
@@ -469,21 +479,7 @@ fn bind_crnv_session_stage(
         })
     });
     if let Some(Some(unused_stage)) = stage_slot {
-        reclaim_uploaded_stages(vec![(
-            ShaderHandleAttribution {
-                scope: ShaderPackScope::Session,
-                owner_surface: SurfaceScope::Surface(owner),
-                compiler_id: expected_compiler_id(),
-                source_kind: ShaderSourceKind::Wgsl,
-                source_hash: wgsl_hash,
-                overrides_hash: 0,
-                entry_hash: nvgpu_3d::fnv1a64(entry.as_bytes()),
-                target_sm,
-                pack_id: None,
-                origin: TrustedShaderOrigin::TrustedBuilderCompiler,
-            },
-            Some(unused_stage),
-        )]);
+        reclaim_uploaded_stage(unused_stage);
     }
     let (binding, reclaimed) = match bind_res {
         Ok(Ok(pair)) => pair,
@@ -1183,7 +1179,8 @@ fn record_pack_miss(label: &str, wgsl_hash: u64, entry: &str) {
     if let Ok(mut log) = PACK_MISS_LOG.lock()
         && log.len() < MAX_PACK_MISS_LOG
     {
-        let tag = format!("{label}:{entry}:{wgsl_hash:#018x}");
+        let mut tag = String::with_capacity(label.len() + entry.len() + 20);
+        write_shader_stage_tag_into(&mut tag, label, entry, wgsl_hash);
         if !log.iter().any(|s| s == &tag) {
             log.push(tag);
         }
@@ -1326,21 +1323,7 @@ fn resolve_packed_stage_for_surface(
     // If another thread cached this stage while we uploaded speculatively without the lock,
     // free our duplicate VRAM slice cleanly.
     if let Some(Some(unused_stage)) = stage_slot {
-        reclaim_uploaded_stages(vec![(
-            ShaderHandleAttribution {
-                scope: ShaderPackScope::Base,
-                owner_surface: requester,
-                compiler_id: expected_compiler_id(),
-                source_kind,
-                source_hash,
-                overrides_hash: 0,
-                entry_hash: 0,
-                target_sm,
-                pack_id: None,
-                origin: TrustedShaderOrigin::VerifiedCrnpPack,
-            },
-            Some(unused_stage),
-        )]);
+        reclaim_uploaded_stage(unused_stage);
     }
     match minted {
         Ok(Ok((handle, _cached))) => {
@@ -2708,21 +2691,7 @@ impl DeviceInterface for CranosDevice {
                     Ok(Ok(h)) => Some(h),
                     _ => {
                         if let Some(st) = uploaded {
-                            reclaim_uploaded_stages(vec![(
-                                ShaderHandleAttribution {
-                                    scope: ShaderPackScope::Session,
-                                    owner_surface: self.owner_surface,
-                                    compiler_id: key.compiler_id,
-                                    source_kind: key.source_kind,
-                                    source_hash: key.source_hash,
-                                    overrides_hash: 0,
-                                    entry_hash: key.entry_hash,
-                                    target_sm,
-                                    pack_id: None,
-                                    origin: TrustedShaderOrigin::InternalKernelProbe,
-                                },
-                                Some(st),
-                            )]);
+                            reclaim_uploaded_stage(st);
                         }
                         None
                     }
@@ -2849,7 +2818,9 @@ impl DeviceInterface for CranosDevice {
         let stage_tag = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| {
             let lbl = m.as_custom::<CranosShader>().map_or("?", |s| s.label.as_str());
             let key = semantic_entry_key(ep.unwrap_or("?"), constants);
-            format!("{lbl}:{key}")
+            let mut out = String::with_capacity(lbl.len() + key.len() + 1);
+            write_colon_pair_into(&mut out, lbl, &key);
+            out
         };
         let vs_tag = stage_tag(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants);
         let fs_tag = desc
@@ -3164,14 +3135,21 @@ impl CranosInstance {
     fn detect_info() -> wgpu::AdapterInfo {
         let devs = gpu_hal::pci_probe_nvidia();
         if let Some(d) = devs.first() {
+            let arch_name = d.arch.name();
+            let mut name = String::with_capacity(32 + arch_name.len());
+            write_nvidia_adapter_name_into(&mut name, arch_name, d.vendor_id, d.device_id);
+            let mut pci_bus_id = String::with_capacity(14);
+            write_pci_bus_id_into(&mut pci_bus_id, d.bus, d.dev, d.func);
+            let mut driver_info = String::with_capacity(24 + arch_name.len());
+            write_nvidia_driver_info_into(&mut driver_info, arch_name);
             wgpu::AdapterInfo {
-                name: format!("CranOS NVIDIA {} ({:04x}:{:04x})", d.arch.name(), d.vendor_id, d.device_id),
+                name,
                 vendor: d.vendor_id as u32,
                 device: d.device_id as u32,
                 device_type: wgpu::DeviceType::DiscreteGpu,
-                device_pci_bus_id: format!("0000:{:02x}:{:02x}.{}", d.bus, d.dev, d.func),
+                device_pci_bus_id: pci_bus_id,
                 driver: String::from("cranos-nvgpu-gsp-570.144"),
-                driver_info: format!("0xC46F/0xC5B5/0xC5C0 ({})", d.arch.name()),
+                driver_info,
                 backend: wgpu::Backend::Noop,
                 subgroup_min_size: 32,
                 subgroup_max_size: 32,
@@ -3182,12 +3160,16 @@ impl CranosInstance {
             .into_iter()
             .find(|&(b, d, f, _)| !crate::iommu::is_pci_function_reserved_or_quarantined(b, d, f))
         {
+            let mut name = String::with_capacity(32);
+            write_virtio_adapter_name_into(&mut name, device_id);
+            let mut pci_bus_id = String::with_capacity(14);
+            write_pci_bus_id_into(&mut pci_bus_id, bus, dev, func);
             wgpu::AdapterInfo {
-                name: format!("CranOS virtio-gpu (1af4:{device_id:04x})"),
+                name,
                 vendor: 0x1AF4,
                 device: device_id as u32,
                 device_type: wgpu::DeviceType::VirtualGpu,
-                device_pci_bus_id: format!("0000:{bus:02x}:{dev:02x}.{func}"),
+                device_pci_bus_id: pci_bus_id,
                 driver: String::from("cranos-virtio-gpu-shadow"),
                 driver_info: String::from("virtio-gpu-pci detected; shadow queue fallback"),
                 backend: wgpu::Backend::Noop,
@@ -3466,13 +3448,14 @@ fn format_pass_fault(
         }
         None => String::from("none"),
     };
-    let mut ptes = Vec::new();
+    let mut ptes = String::with_capacity(512);
     if let Some((slot, _, sz, bl)) = last_t0 {
-        ptes.push(format!("tslot={slot}/bl={bl}/sz={sz:#x}"));
+        push_pte_tslot_into(&mut ptes, slot, bl, sz);
     }
     let mut add_pte = |tag: &str, va: u64| {
         if va != 0 {
-            ptes.push(format!("{tag}={}", st.dump_pte(va)));
+            let desc = st.dump_pte(va);
+            push_pte_kv_into(&mut ptes, tag, &desc);
         }
     };
     add_pte("rt", rtva);
@@ -3504,10 +3487,9 @@ fn format_pass_fault(
     }
     let trace = describe_pass_cmds(&cmds[0..end]);
     format!(
-        "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=({pipe_s}) tic0={tic0:x?} tsc1={tsc1:x?} ptes=({}) trace={trace}]",
+        "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=({pipe_s}) tic0={tic0:x?} tsc1={tsc1:x?} ptes=({ptes}) trace={trace}]",
         bl_target.is_some(),
         cmds.len(),
-        ptes.join(" ")
     )
 }
 
@@ -4525,30 +4507,34 @@ pub fn status_json() -> String {
         (reg.pack_stats(), reg.handle_count(), reg.expected_compiler_id())
     })
     .unwrap_or(((0, 0), 0, expected_compiler_id()));
-    format!(
-        "{{\"enabled\":true,\"buffers\":{},\"vram_buffers\":{},\"textures\":{},\"vram_textures\":{},\"shaders\":{},\"naga_shaders\":{},\"passthrough_shaders\":{},\"passthrough_words\":{},\"pack_count\":{},\"pack_entries\":{},\"pack_hits\":{},\"pack_misses\":{},\"shader_handles\":{},\"expected_compiler_id\":\"{:#018x}\",\"dma_copies\":{},\"cpu_copies\":{},\"compute_dispatches\":{},\"render_passes\":{},\"draws\":{},\"submits\":{},\"llm_yields\":{}}}\n",
-        GLOBAL_STATS.buffers.load(Ordering::Relaxed),
-        GLOBAL_STATS.vram_buffers.load(Ordering::Relaxed),
-        GLOBAL_STATS.textures.load(Ordering::Relaxed),
-        GLOBAL_STATS.vram_textures.load(Ordering::Relaxed),
-        GLOBAL_STATS.shaders.load(Ordering::Relaxed),
-        GLOBAL_STATS.naga_shaders.load(Ordering::Relaxed),
-        GLOBAL_STATS.passthrough_shaders.load(Ordering::Relaxed),
-        GLOBAL_STATS.passthrough_words.load(Ordering::Relaxed),
-        pack_count,
-        pack_entries,
-        GLOBAL_STATS.pack_hits.load(Ordering::Relaxed),
-        GLOBAL_STATS.pack_misses.load(Ordering::Relaxed),
-        handle_count,
-        expected_compiler,
-        GLOBAL_STATS.dma_copies.load(Ordering::Relaxed),
-        GLOBAL_STATS.cpu_copies.load(Ordering::Relaxed),
-        GLOBAL_STATS.compute_dispatches.load(Ordering::Relaxed),
-        GLOBAL_STATS.render_passes.load(Ordering::Relaxed),
-        GLOBAL_STATS.draws.load(Ordering::Relaxed),
-        GLOBAL_STATS.submits.load(Ordering::Relaxed),
-        GLOBAL_STATS.llm_yields.load(Ordering::Relaxed),
-    )
+    let mut out = String::with_capacity(512);
+    write_wgpu_custom_status_json_into(
+        &mut out,
+        &WgpuCustomStatusSnapshot {
+            buffers: GLOBAL_STATS.buffers.load(Ordering::Relaxed),
+            vram_buffers: GLOBAL_STATS.vram_buffers.load(Ordering::Relaxed),
+            textures: GLOBAL_STATS.textures.load(Ordering::Relaxed),
+            vram_textures: GLOBAL_STATS.vram_textures.load(Ordering::Relaxed),
+            shaders: GLOBAL_STATS.shaders.load(Ordering::Relaxed),
+            naga_shaders: GLOBAL_STATS.naga_shaders.load(Ordering::Relaxed),
+            passthrough_shaders: GLOBAL_STATS.passthrough_shaders.load(Ordering::Relaxed),
+            passthrough_words: GLOBAL_STATS.passthrough_words.load(Ordering::Relaxed),
+            pack_count,
+            pack_entries,
+            pack_hits: GLOBAL_STATS.pack_hits.load(Ordering::Relaxed),
+            pack_misses: GLOBAL_STATS.pack_misses.load(Ordering::Relaxed),
+            shader_handles: handle_count,
+            expected_compiler_id: expected_compiler,
+            dma_copies: GLOBAL_STATS.dma_copies.load(Ordering::Relaxed),
+            cpu_copies: GLOBAL_STATS.cpu_copies.load(Ordering::Relaxed),
+            compute_dispatches: GLOBAL_STATS.compute_dispatches.load(Ordering::Relaxed),
+            render_passes: GLOBAL_STATS.render_passes.load(Ordering::Relaxed),
+            draws: GLOBAL_STATS.draws.load(Ordering::Relaxed),
+            submits: GLOBAL_STATS.submits.load(Ordering::Relaxed),
+            llm_yields: GLOBAL_STATS.llm_yields.load(Ordering::Relaxed),
+        },
+    );
+    out
 }
 
 fn emit_pass_dry_run_0xc597(

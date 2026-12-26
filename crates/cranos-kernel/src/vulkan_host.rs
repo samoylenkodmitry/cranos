@@ -12,7 +12,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu;
@@ -36,6 +35,10 @@ use crate::nvgpu_ui_kernels;
 use crate::sync::SpinMutex;
 use crate::vram_arbiter::{self, UiVramSlice};
 use cranos_runtime::live_surface_batch::{FlatHandleMap, decode_hex_into, write_hex_lower};
+use cranos_runtime::vr_livewin_gpucomp_hotpath::{
+    VulkanSelfTestSnapshot, VulkanStatusSnapshot, write_venus_exec_json_prefix_into,
+    write_vulkan_selftest_json_into, write_vulkan_status_json_into,
+};
 use cranos_runtime::vulkan::{
     AcquiredStereoEyePair, BandPresentOutcome, CommandBuffer, CompositeDestination, DisplayRect,
     PhysicalDeviceProperties, RecordedCmd, StereoSwapchain, SubmittedStereoFrame, SurfaceBinding,
@@ -1208,35 +1211,27 @@ pub fn status_json() -> String {
     let head = nvgpu_ui::raster_head_pos();
     let slab_mib = VULKAN_SLAB.lock().map_or(0, |s| s.size >> 20);
     let mut out = String::with_capacity(384);
-    let _ = write!(
-        out,
-        "{{\"ready\":{},\"gpu_service_active\":{},\"vram_mode\":{:?},\"slab_mib\":{},\"gop_size\":\"",
-        nvgpu_exec::is_compute_ready() && nvgpu_ui::is_ready(),
-        gpu_leased_to_vm(),
-        vram_arbiter::mode().as_str(),
-        slab_mib,
-    );
-    match gop {
-        Some((w, h, _, _)) => {
-            let _ = write!(out, "{w}x{h}");
-        }
-        None => out.push_str("none"),
-    }
-    let _ = write!(
-        out,
-        "\",\"pdisp_vline\":{},\"total_submits\":{},\"total_render_passes\":{},\"total_compute_dispatches\":{},\"total_dma_copies\":{},\"total_zero_copy_presents\":{},\"total_venus_cmds\":{},\"last_us\":{{\"render_3d\":{},\"compute\":{},\"dma_1mib\":{},\"present\":{},\"venus_roundtrip\":{}}}}}",
-        head.map_or(0, |p| p.vline),
-        TOTAL_SUBMITS.load(Ordering::Relaxed),
-        TOTAL_RENDER_PASSES.load(Ordering::Relaxed),
-        TOTAL_COMPUTE_DISPATCHES.load(Ordering::Relaxed),
-        TOTAL_DMA_COPIES.load(Ordering::Relaxed),
-        TOTAL_ZERO_COPY_PRESENTS.load(Ordering::Relaxed),
-        TOTAL_VENUS_CMDS.load(Ordering::Relaxed),
-        LAST_RENDER_US.load(Ordering::Relaxed),
-        LAST_COMPUTE_US.load(Ordering::Relaxed),
-        LAST_DMA_US.load(Ordering::Relaxed),
-        LAST_PRESENT_US.load(Ordering::Relaxed),
-        LAST_VENUS_US.load(Ordering::Relaxed),
+    write_vulkan_status_json_into(
+        &mut out,
+        &VulkanStatusSnapshot {
+            ready: nvgpu_exec::is_compute_ready() && nvgpu_ui::is_ready(),
+            gpu_service_active: gpu_leased_to_vm(),
+            vram_mode: vram_arbiter::mode().as_str(),
+            slab_mib,
+            gop_dims: gop.map(|(w, h, _, _)| (w, h)),
+            pdisp_vline: head.map_or(0, |p| p.vline),
+            total_submits: TOTAL_SUBMITS.load(Ordering::Relaxed),
+            total_render_passes: TOTAL_RENDER_PASSES.load(Ordering::Relaxed),
+            total_compute_dispatches: TOTAL_COMPUTE_DISPATCHES.load(Ordering::Relaxed),
+            total_dma_copies: TOTAL_DMA_COPIES.load(Ordering::Relaxed),
+            total_zero_copy_presents: TOTAL_ZERO_COPY_PRESENTS.load(Ordering::Relaxed),
+            total_venus_cmds: TOTAL_VENUS_CMDS.load(Ordering::Relaxed),
+            last_render_us: LAST_RENDER_US.load(Ordering::Relaxed),
+            last_compute_us: LAST_COMPUTE_US.load(Ordering::Relaxed),
+            last_dma_us: LAST_DMA_US.load(Ordering::Relaxed),
+            last_present_us: LAST_PRESENT_US.load(Ordering::Relaxed),
+            last_venus_us: LAST_VENUS_US.load(Ordering::Relaxed),
+        },
     );
     out
 }
@@ -1652,51 +1647,49 @@ pub fn run_vulkan_hardware_bench(present_to_screen: bool) -> Result<String, Stri
     };
     let head_vline = nvgpu_ui::raster_head_pos().map_or(0, |p| p.vline);
 
-    Ok(format!(
-        "{{\"ok\":{},\"device\":{:?},\"linux_gpu_vm_used\":false,\"vram_mode\":{:?},\"init_us\":{},\"swapchain\":{{\"images\":2,\"indexed_quad\":true,\"tic_tsc_bound\":true,\"composite_ok\":{},\"composite_passes\":{},\"stereo_ok\":{}}},\"render_3d\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"corner_rgba\":[{},{},{},{}],\"center_rgba\":[{},{},{},{}],\"fnv1a64\":\"{:#018x}\"}},\"compute\":{{\"ok\":{},\"us\":{},\"size\":\"256x256\",\"fnv1a64\":\"{:#018x}\"}},\"dma_copy_1mib\":{{\"ok\":{},\"us\":{},\"approx_mib_s\":{}}},\"zero_copy_present\":{{\"ok\":{},\"us\":{},\"present_seq\":{},\"pdisp_vline\":{},\"cpu_bytes_copied\":0}},\"venus_native\":{{\"ok\":{},\"cmds\":{},\"replies\":{},\"us\":{}}},\"timeline_semaphore\":{},\"fence_signaled\":{},\"slab_used_kib\":{},\"vram_reclaimed\":{}}}\n",
-        all_ok,
-        dev.props.device_name,
-        vram_arbiter::mode().as_str(),
-        init_us,
-        composite_ok,
-        comp_passes,
-        stereo_ok,
-        gfx_ok,
-        render_3d_us,
-        corner_px[0],
-        corner_px[1],
-        corner_px[2],
-        corner_px[3],
-        center_px[0],
-        center_px[1],
-        center_px[2],
-        center_px[3],
-        rt_fnv,
-        comp_ok,
-        compute_us,
-        comp_fnv,
-        dma_ok,
-        dma_1mib_us,
-        dma_mbs,
-        present_ok,
-        present_us,
-        present_seq,
-        head_vline,
-        venus_all_success,
-        venus_cmds,
-        venus_replies.len(),
-        venus_us,
-        sem_val,
-        fence_sig,
-        peak_slab_used_kib,
-        vram_reclaimed,
-    ))
+    let mut out = String::with_capacity(768);
+    write_vulkan_selftest_json_into(
+        &mut out,
+        &VulkanSelfTestSnapshot {
+            all_ok,
+            device_name: &dev.props.device_name,
+            vram_mode: vram_arbiter::mode().as_str(),
+            init_us,
+            composite_ok,
+            composite_passes: comp_passes,
+            stereo_ok,
+            gfx_ok,
+            render_3d_us,
+            corner_px,
+            center_px,
+            rt_fnv,
+            comp_ok,
+            compute_us,
+            comp_fnv,
+            dma_ok,
+            dma_1mib_us,
+            dma_mbs,
+            present_ok,
+            present_us,
+            present_seq,
+            head_vline,
+            venus_ok: venus_all_success,
+            venus_cmds,
+            venus_replies: venus_replies.len(),
+            venus_us,
+            sem_val,
+            fence_sig,
+            peak_slab_used_kib,
+            vram_reclaimed,
+        },
+    );
+    Ok(out)
 }
 
 /// Decodes a hex-encoded VirtIO-GPU Venus wire stream and executes it natively on bare-metal
 /// CranOS Vulkan (`NativeVulkanDevice`) with zero Linux `gpu-service` VM.
 pub fn execute_venus_hex(hex: &str) -> Result<String, String> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
     decode_hex_into(hex, 131_072, &mut bytes).map_err(String::from)?;
     let _ = ensure_turing_ready()?;
     let mut dev = NativeVulkanDevice::create()?;
@@ -1704,13 +1697,7 @@ pub fn execute_venus_hex(hex: &str) -> Result<String, String> {
     let (cmds, reply_bytes) = dev.execute_venus_stream(&bytes)?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
     let mut out = String::with_capacity(112 + reply_bytes.len().saturating_mul(2));
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"linux_gpu_vm_used\":false,\"cmds\":{},\"reply_bytes\":{},\"us\":{},\"reply_hex\":\"",
-        cmds,
-        reply_bytes.len(),
-        us,
-    );
+    write_venus_exec_json_prefix_into(&mut out, cmds, reply_bytes.len(), us);
     write_hex_lower(&mut out, &reply_bytes);
     out.push_str("\"}\n");
     Ok(out)

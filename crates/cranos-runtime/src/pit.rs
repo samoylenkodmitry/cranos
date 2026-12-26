@@ -29,6 +29,7 @@ impl Timer {
     }
 
     /// A guest may never program a PIT. Leave its existing wake policy alone.
+    #[inline]
     pub fn configured(&self) -> bool {
         self.access != 0
     }
@@ -80,7 +81,7 @@ impl Timer {
         let cycles = if left > 0 {
             left as u64
         } else if self.periodic {
-            self.period - now.wrapping_sub(deadline) % self.period
+            next_remaining(self.period, now.wrapping_sub(deadline))
         } else {
             0
         };
@@ -103,10 +104,12 @@ impl Timer {
     }
 
     /// Tells whether an interrupt will come. Linux stops this timer when it has a better one.
+    #[inline]
     pub fn runs(&self) -> bool {
         self.deadline.is_some()
     }
 
+    #[inline]
     pub fn due(&self, now: u64) -> bool {
         self.deadline
             .is_some_and(|d| now.wrapping_sub(d) as i64 >= 0)
@@ -114,12 +117,13 @@ impl Timer {
 
     /// Call only after the PIC accepted IRQ0. Coalesce overdue periods into
     /// one interrupt and retain the original phase across a long pause.
+    #[inline]
     pub fn delivered(&mut self, now: u64) {
         if let Some(d) = self.deadline
             && self.due(now)
         {
             self.deadline = self.periodic.then(|| {
-                let remaining = self.period - now.wrapping_sub(d) % self.period;
+                let remaining = next_remaining(self.period, now.wrapping_sub(d));
                 now.wrapping_add(remaining)
             });
         }
@@ -143,6 +147,7 @@ impl Timer {
 
     /// Invokes `deliver` when a configured timer deadline has expired, advancing
     /// the deadline only if the guest PIC accepted IRQ 0.
+    #[inline]
     pub fn deliver_if_due(&mut self, now: u64, deliver: impl FnOnce() -> bool) -> bool {
         if !self.configured() || !self.due(now) {
             return false;
@@ -154,4 +159,14 @@ impl Timer {
             false
         }
     }
+}
+
+#[inline]
+fn next_remaining(period: u64, elapsed: u64) -> u64 {
+    let rem = if elapsed < period {
+        elapsed
+    } else {
+        elapsed % period
+    };
+    period - rem
 }

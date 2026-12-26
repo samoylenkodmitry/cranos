@@ -1,50 +1,116 @@
 //! Finds a Linux system that sleeps on a disk (hibernation). The memory of such a system holds its
 //! open file systems. A change on the disk would destroy them after the system wakes up.
-use alloc::format;
 use alloc::string::String;
-use core::fmt;
+use core::fmt::{self, Write};
 
 /// The person reads this text.
-pub const ASLEEP: &str = "Linux is asleep on this disk. Start it and shut it down, then CranOS can write here.";
+pub const ASLEEP: &str =
+    "Linux is asleep on this disk. Start it and shut it down, then CranOS can write here.";
 
 const NO_ANSWER_YET: &str = " gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.";
-const ANSWERED_LATE: &str = " answered too late, so CranOS only reads the disks. Restart the computer.";
+const ANSWERED_LATE: &str =
+    " answered too late, so CranOS only reads the disks. Restart the computer.";
 const NO_LOOK: &str = "A disk gave no answer yet, and a Linux can sleep there. CranOS only reads the disks until it answers.";
 const NOT_STARTED: &str = " did not start, and a Linux can sleep there. CranOS only reads the disks. Restart the computer or remove the disk.";
 const NO_START: &str = "A disk did not start, and a Linux can sleep there. CranOS only reads the disks. Restart the computer or remove the disk.";
-const TOO_LATE: &str = "A disk answered too late, so CranOS only reads the disks. Restart the computer.";
+const TOO_LATE: &str =
+    "A disk answered too late, so CranOS only reads the disks. Restart the computer.";
 
 const PAGE: usize = 4096;
 
-/// Returns true for the first page of a swap space that holds the memory of a system.
+// Returns true for the first page of a swap space that holds the memory of a system.
+#[inline]
 fn holds_memory(page: &[u8; PAGE]) -> bool {
-    let kinds: [&[u8]; 4] = [b"S1SUSPEND", b"S2SUSPEND", b"ULSUSPEND", b"LINHIB0001"];
-    kinds.iter().any(|kind| page[PAGE - 10..].starts_with(kind))
+    let tail = &page[PAGE - 10..];
+    matches!(&tail[..9], b"S1SUSPEND" | b"S2SUSPEND" | b"ULSUSPEND") || tail == *b"LINHIB0001"
 }
 
-/// The place of the memory in the EFI variable `HibernateLocation` of systemd.
+// The place of the memory in the EFI variable `HibernateLocation` of systemd.
 struct Location {
-    /// The identifier of the swap partition, or of the file system with the swap file.
+    // The identifier of the swap partition, or of the file system with the swap file.
     uuid: [u8; 16],
     page: u64,
 }
 
-impl Location {
-    /// Reads a text like `{"uuid":"0f3e…","offset":38912,"kernelVersion":"6.18"}`.
-    fn parse(text: &str) -> Option<Self> {
-        let value = |name| Some(text.split_once(name)?.1.trim_start_matches([' ', ':', '"']));
-        let mut digits = value("\"uuid\"")?.chars().filter(|c| *c != '-').map(|c| c.to_digit(16));
-        let mut uuid = [0; 16];
-        for byte in &mut uuid {
-            *byte = (digits.next()?? << 4 | digits.next()??) as u8;
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let first = needle[0];
+    let mut pos = 0usize;
+    let limit = haystack.len().checked_sub(needle.len())?;
+    while pos <= limit {
+        let rel = crate::acpi_fields::find_byte(&haystack[pos..=limit], first)?;
+        let idx = pos + rel;
+        if haystack[idx..idx + needle.len()] == *needle {
+            return Some(idx);
         }
-        let offset = value("\"offset\"")?;
-        let end = offset.find(|c: char| !c.is_ascii_digit())?;
-        Some(Self { uuid, page: offset[..end].parse().ok()? })
+        pos = idx + 1;
+    }
+    None
+}
+
+#[inline]
+fn split_once_after<'a>(bytes: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    let pos = find_subslice(bytes, key)?;
+    let mut rest = &bytes[pos + key.len()..];
+    while let Some(&b) = rest.first() {
+        if matches!(b, b' ' | b':' | b'"') {
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+    Some(rest)
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
-/// Reads the identifier of a swap space or of a file system that can hold a swap file.
+impl Location {
+    // Reads a text like `{"uuid":"0f3e…","offset":38912,"kernelVersion":"6.18"}`.
+    fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let uuid_bytes = split_once_after(bytes, b"\"uuid\"")?;
+        let mut uuid = [0u8; 16];
+        let mut idx = 0usize;
+        for byte in &mut uuid {
+            let mut next_nibble = || -> Option<u8> {
+                while let Some(&b) = uuid_bytes.get(idx) {
+                    idx += 1;
+                    if b == b'-' {
+                        continue;
+                    }
+                    return hex_nibble(b);
+                }
+                None
+            };
+            let hi = next_nibble()?;
+            let lo = next_nibble()?;
+            *byte = (hi << 4) | lo;
+        }
+        let offset = split_once_after(bytes, b"\"offset\"")?;
+        let end = offset.iter().position(|b| !b.is_ascii_digit())?;
+        if end == 0 {
+            return None;
+        }
+        let mut page = 0u64;
+        for &b in &offset[..end] {
+            page = page.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        }
+        Some(Self { uuid, page })
+    }
+}
+
+// Reads the identifier of a swap space or of a file system that can hold a swap file.
 fn uuid(first: &[u8; PAGE], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Option<[u8; 16]> {
     let mut btrfs = [0; 72];
     let at = if first[1024 + 56..].starts_with(&[0x53, 0xef]) {
@@ -64,9 +130,9 @@ fn uuid(first: &[u8; PAGE], mut read: impl FnMut(u64, &mut [u8]) -> bool) -> Opt
 /// What the look at one disk found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OnDisk {
-    /// A swap space here holds the memory of a system, or nobody can see whether it does.
+    // A swap space here holds the memory of a system, or nobody can see whether it does.
     is_asleep: bool,
-    /// The place of the variable is here, and it holds no memory.
+    // The place of the variable is here, and it holds no memory.
     is_old: bool,
 }
 
@@ -78,12 +144,17 @@ pub fn look(
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
 ) -> Option<OnDisk> {
     let location = variable.and_then(Location::parse);
-    let mut found = OnDisk { is_asleep: false, is_old: false };
+    let mut found = OnDisk {
+        is_asleep: false,
+        is_old: false,
+    };
+    let mut page = [0u8; PAGE];
     for &(start, len) in partitions.iter().filter(|part| part.1 >= PAGE as u64) {
         let mut inside = |at: u64, bytes: &mut [u8]| {
-            at.checked_add(bytes.len() as u64).is_some_and(|end| end <= len) && read(start + at, bytes)
+            at.checked_add(bytes.len() as u64)
+                .is_some_and(|end| end <= len)
+                && read(start + at, bytes)
         };
-        let mut page = [0; PAGE];
         if !inside(0, &mut page) {
             return None;
         }
@@ -112,7 +183,8 @@ impl fmt::Display for Place {
     fn fmt(&self, to: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (bus, device, function) = self.pci;
         write!(to, "at PCI {bus:02x}:{device:02x}.{function}")?;
-        self.sata_port.map_or(Ok(()), |port| write!(to, ", SATA port {port}"))
+        self.sata_port
+            .map_or(Ok(()), |port| write!(to, ", SATA port {port}"))
     }
 }
 
@@ -136,7 +208,11 @@ pub enum Closed {
 impl Closed {
     /// `disks` has the last look at each disk. No system falls asleep while CranOS runs, so a look counts
     /// until the next start of CranOS. `not_started` is a disk without a number.
-    pub fn new(variable: Option<&str>, disks: &[Option<OnDisk>], not_started: Option<Place>) -> Self {
+    pub fn new(
+        variable: Option<&str>,
+        disks: &[Option<OnDisk>],
+        not_started: Option<Place>,
+    ) -> Self {
         let known = || disks.iter().flatten();
         if known().any(|disk| disk.is_asleep) {
             Self::Asleep
@@ -166,13 +242,43 @@ impl Closed {
         }
     }
 
+    /// Formats the user-facing reason directly into `out` (after clearing it), returning `false` when open.
+    pub fn write_tell_with_into(
+        self,
+        mut write_name: impl FnMut(usize, &mut String),
+        out: &mut String,
+    ) -> bool {
+        out.clear();
+        match self {
+            Self::No => return false,
+            Self::Asleep => out.push_str(ASLEEP),
+            Self::NotStarted(place) => {
+                out.push_str("The disk ");
+                let _ = write!(out, "{place}");
+                out.push_str(NOT_STARTED);
+            }
+            Self::Unknown(disk) => {
+                out.push_str("The disk ");
+                write_name(disk, out);
+                out.push_str(NO_ANSWER_YET);
+            }
+            Self::Renamed(disk) => {
+                out.push_str("The disk ");
+                write_name(disk, out);
+                out.push_str(ANSWERED_LATE);
+            }
+        }
+        true
+    }
+
+    /// Formats the user-facing reason into `out` (after clearing it), returning `false` when open.
+    pub fn tell_into(self, name: impl Fn(usize) -> String, out: &mut String) -> bool {
+        self.write_tell_with_into(|disk, dst| dst.push_str(&name(disk)), out)
+    }
+
     /// The reason for a person. `name` gives the name of a disk.
     pub fn tell(self, name: impl Fn(usize) -> String) -> Option<String> {
-        Some(match self {
-            Self::NotStarted(place) => format!("The disk {place}{NOT_STARTED}"),
-            Self::Unknown(disk) => format!("The disk {}{NO_ANSWER_YET}", name(disk)),
-            Self::Renamed(disk) => format!("The disk {}{ANSWERED_LATE}", name(disk)),
-            _ => String::from(self.why()?),
-        })
+        let mut out = String::new();
+        self.tell_into(name, &mut out).then_some(out)
     }
 }

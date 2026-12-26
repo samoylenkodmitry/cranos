@@ -92,7 +92,7 @@ The [model session](../crates/cranos-kernel/src/llm_session.rs) submits dense mo
 
 A normal pause retains the model cache. A loss of GPU state may require a rebuild from the exact committed token IDs and pending sample. Replay must never send text twice or repeat a tool call. A session that requires the GPU must report an error if it loses acceleration. A session that allows CPU fallback can rebuild on the CPU.
 
-The thermal guard pauses new model batches at 88 °C and clears the hold at 85 °C. A missing reading keeps the previous state. A manual pause stays in effect until the user resumes. The desktop still accepts input and cancellation. The health endpoint reports `inference.gpu_cooling`. An in-flight batch can raise the temperature after a sample. The log names the begin and the end of each pause.
+The thermal guard pauses new model batches at 88 °C and clears the hold at 85 °C. It reads the sensor in the card itself, also while the service owns the card. The controller of a laptop can repeat a value for 5 s. It still pauses the model at 90 °C, and it decides alone when the sensor gives no value. From 86.5 °C on the model rests for some milliseconds between two tokens, so that the card stays below the pause. The share of its work falls from 100 % at 86.5 °C to 20 % at 87.7 °C. A missing reading keeps the previous state. A manual pause stays in effect until the user resumes. The desktop still accepts input and cancellation. The health endpoint reports `inference.gpu_cooling`. An in-flight batch can raise the temperature after a sample. The log names the begin and the end of each pause.
 
 ### GPU state in a stored container
 

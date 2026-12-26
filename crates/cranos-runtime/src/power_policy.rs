@@ -302,11 +302,49 @@ pub const fn evaluate_cpu_temp_sample(
 
 /// Use raw validated samples. The display average can lag a fast temperature rise.
 /// A missed read cannot release a pause. Cards without a sensor start unpaused.
-pub const fn gpu_cooling(was_cooling: bool, sample_c: Option<u8>) -> bool {
-    match sample_c {
-        Some(88..) => true,
-        Some(..=85) => false,
+///
+/// `controller_c` comes from the controller of a laptop. It can be 5 s old, but a card cools within one second.
+/// So the sensor in the card decides when it answers, and the controller still stops the model at 90 C.
+pub fn gpu_cooling(was_cooling: bool, controller_c: Option<u8>, sensor_c: Option<f32>) -> bool {
+    match (sensor_c, controller_c) {
+        (Some(_), Some(90..)) => true,
+        (Some(c), _) if c >= 88.0 => true,
+        (Some(c), _) if c <= 85.0 => false,
+        (None, Some(88..)) => true,
+        (None, Some(..=85)) => false,
         _ => was_cooling,
+    }
+}
+
+/// The share of the time in which the model may use a card. A warm card gets a part of the work, so that it stays
+/// below the pause of [`gpu_cooling`]. A card without a sensor of its own has no pace.
+pub fn model_share(sensor_c: Option<f32>) -> f32 {
+    sensor_c.map_or(1.0, |c| (1.0 - (c - 86.5) / 1.5).clamp(0.2, 1.0))
+}
+
+/// The rests of the model between two pieces of work of the card.
+#[derive(Default)]
+pub struct ModelPace {
+    began_ns: u64,
+    rests_until_ns: u64,
+}
+
+impl ModelPace {
+    /// More time than this between two calls is a pause of the model and no work.
+    const LONGEST_WORK_NS: u64 = 1_000_000_000;
+
+    /// True when the next piece of work may begin. The caller asks only while the card has no work of the model.
+    pub fn may_begin(&mut self, now_ns: u64, share: impl FnOnce() -> f32) -> bool {
+        let began = core::mem::take(&mut self.began_ns);
+        let work = now_ns.saturating_sub(began);
+        if began != 0 && work < Self::LONGEST_WORK_NS {
+            self.rests_until_ns = now_ns + (work as f32 * (1.0 / share() - 1.0)) as u64;
+        }
+        let begins = now_ns >= self.rests_until_ns;
+        if begins {
+            self.began_ns = now_ns;
+        }
+        begins
     }
 }
 

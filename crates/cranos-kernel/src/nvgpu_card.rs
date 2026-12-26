@@ -1005,6 +1005,10 @@ impl SharedCardState {
     }
 
     #[inline]
+    pub fn bar0(&self) -> u64 {
+        self.bar0
+    }
+
     pub fn is_lost(&self) -> bool {
         self.lost || gpu_bridge::card_is_lost()
     }

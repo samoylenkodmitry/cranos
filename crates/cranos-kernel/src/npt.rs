@@ -532,9 +532,9 @@ impl NptTable {
         }
     }
 
-    /// Lets a container copy small groups of pages, see [`cranos_runtime::page_copies`]. Only for a guest with
-    /// one processor whose loop owns this table: the copy of a page is not safe beside a running processor. No
-    /// caller may take the pieces of such a guest away or store them.
+    /// Lets a container copy small groups of pages, see [`cranos_runtime::page_copies`]. Only for a guest
+    /// whose loop owns this table. The copy of a page is not safe beside a running processor, so a guest with more of
+    /// them needs [`Self::with_others`] too. No caller may take the pieces of such a guest away or store them.
     pub fn with_small_copies(mut self) -> Self {
         self.small = Some(PageCopies::default());
         self

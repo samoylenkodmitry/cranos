@@ -5,10 +5,11 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_llm::{
     CANCELLED_ERR, INKLING2_MAX_BATCH, InferenceState, LogitsMode, LoopCdMode, Model,
-    ParallelRunner, RouteCrackEngine, Sampler, Utf8StreamDecoder,
+    ParallelRunner, RouteCrackEngine, Sampler,
 };
 
 use cranos_runtime::model_load::UploadPriority;
+use cranos_runtime::vram_layout::{discard_utf8_stream, push_json_escaped, push_utf8_stream_into};
 
 use crate::cpu;
 use crate::kprintln;
@@ -210,9 +211,9 @@ fn parse_xml_function_call(raw: &str) -> Option<(String, String)> {
                     }
                     first = false;
                     json.push('"');
-                    json.push_str(&tools::json_escape(pname));
+                    push_json_escaped(&mut json, pname);
                     json.push_str("\":\"");
-                    json.push_str(&tools::json_escape(val));
+                    push_json_escaped(&mut json, val);
                     json.push('"');
                 }
             }
@@ -395,7 +396,8 @@ pub struct LlmSession {
     df2_cooldown: u8,
     df2_dyn_draft: u8,
     sampler: Sampler,
-    decoder: Utf8StreamDecoder,
+    decode_byte_buf: Vec<u8>,
+    utf8_pending: Vec<u8>,
     phase: SessionPhase,
     prompt: Prompt,
     profile: cranos_runtime::boot_profile::BootProfile,
@@ -556,7 +558,8 @@ impl LlmSession {
             df2_cooldown: 0,
             df2_dyn_draft: 0,
             sampler: Sampler::chat(cpu::now_nanos()),
-            decoder: Utf8StreamDecoder::default(),
+            decode_byte_buf: Vec::with_capacity(64),
+            utf8_pending: Vec::with_capacity(16),
             phase: SessionPhase::Idle,
             prompt: Prompt::default(),
             profile,
@@ -1162,7 +1165,7 @@ impl LlmSession {
         }
         self.prompt = Prompt::default();
         self.generated_tokens.clear();
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.header_buf.clear();
         self.tool_name.clear();
         self.tool_json_buf.clear();
@@ -1214,7 +1217,7 @@ impl LlmSession {
     ) -> (usize, usize) {
         self.reclaim_any_job();
         self.waiting_busy_cores = false;
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.generated_tokens.clear();
         self.header_buf.clear();
         self.tool_name.clear();
@@ -1245,44 +1248,53 @@ impl LlmSession {
         };
 
         let enable_thinking = req.enable_thinking.unwrap_or(default_thinking);
-        let (use_builtin, external, tools_owned) = match &req.tool_mode {
-            crate::openai::ToolMode::None => (false, false, None),
+        let (use_builtin, external, builtin_tools_owned, tools_opt) = match &req.tool_mode {
+            crate::openai::ToolMode::None => (false, false, None, None),
             crate::openai::ToolMode::Builtin => {
                 if self.supports_tools() {
-                    (true, false, Some(tools::build_core_tools_declare_json()))
+                    (
+                        true,
+                        false,
+                        Some(tools::build_core_tools_declare_json()),
+                        None,
+                    )
                 } else {
-                    (false, false, None)
+                    (false, false, None, None)
                 }
             }
             crate::openai::ToolMode::External {
                 tools_json,
                 forced_name: _,
-            } => (false, true, Some(tools_json.clone())),
+            } => (false, true, None, Some(tools_json.as_str())),
         };
+        let tools_opt = tools_opt.or(builtin_tools_owned.as_deref());
         self.external_tools = external;
 
-        let mut msgs = req.messages.clone();
-        if let crate::openai::ToolMode::External {
+        let forced_msgs;
+        let msgs_slice: &[cranos_llm::ChatMessage] = if let crate::openai::ToolMode::External {
             forced_name: Some(fname),
             ..
         } = &req.tool_mode
         {
-            msgs.insert(
-                0,
-                cranos_llm::ChatMessage {
-                    role: cranos_llm::ChatRole::System,
-                    content: alloc::format!("You must call the function `{}`.", fname),
-                    reasoning: None,
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                },
-            );
-        }
+            let mut v = Vec::with_capacity(req.messages.len() + 1);
+            v.push(cranos_llm::ChatMessage {
+                role: cranos_llm::ChatRole::System,
+                content: alloc::format!("You must call the function `{}`.", fname),
+                reasoning: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            });
+            v.extend(req.messages.iter().cloned());
+            forced_msgs = v;
+            &forced_msgs
+        } else {
+            &req.messages
+        };
 
         let max_ctx = self.model.config.max_seq_len;
-        let full_tokens = self.model.tokenizer.encode_openai_messages(
-            &msgs,
-            tools_owned.as_deref(),
+        let mut full_tokens = self.model.tokenizer.encode_openai_messages(
+            msgs_slice,
+            tools_opt,
             enable_thinking,
             req.reasoning_effort.as_deref(),
         );
@@ -1327,25 +1339,29 @@ impl LlmSession {
             && full_tokens.len() < max_ctx;
 
         let (cached_tokens, tokens) = if can_exact_extend {
-            let delta = full_tokens[lcp..].to_vec();
+            let rem = full_tokens.len() - lcp;
+            full_tokens.copy_within(lcp.., 0);
+            full_tokens.truncate(rem);
             kprintln!(
                 "[llm] OpenAI KV prefix hit: reused {}/{} tokens, prefilling {} new tokens",
                 lcp,
                 total_prompt_tokens,
-                delta.len()
+                full_tokens.len()
             );
-            (lcp, delta)
+            (lcp, full_tokens)
         } else if can_pure_attn_rewind {
             self.state_mut().set_pos(lcp);
             self.kv_tokens.truncate(lcp);
-            let delta = full_tokens[lcp..].to_vec();
+            let rem = full_tokens.len() - lcp;
+            full_tokens.copy_within(lcp.., 0);
+            full_tokens.truncate(rem);
             kprintln!(
                 "[llm] OpenAI KV rewind hit: reused {}/{} tokens, prefilling {} new tokens",
                 lcp,
                 total_prompt_tokens,
-                delta.len()
+                full_tokens.len()
             );
-            (lcp, delta)
+            (lcp, full_tokens)
         } else {
             if !state_cleared {
                 self.state_mut().reset();
@@ -1358,12 +1374,12 @@ impl LlmSession {
                 }
             }
             let keep = full_tokens.len().min(max_ctx.saturating_sub(1));
-            let slice = if full_tokens.len() > keep {
-                full_tokens[full_tokens.len() - keep..].to_vec()
-            } else {
-                full_tokens
-            };
-            (0, slice)
+            if full_tokens.len() > keep {
+                let drop_n = full_tokens.len() - keep;
+                full_tokens.copy_within(drop_n.., 0);
+                full_tokens.truncate(keep);
+            }
+            (0, full_tokens)
         };
 
         self.active_thinking = enable_thinking;
@@ -1432,7 +1448,7 @@ impl LlmSession {
         greedy: bool,
         max_tokens: usize,
     ) {
-        self.decoder.clear();
+        self.utf8_pending.clear();
         self.generated_tokens.clear();
         self.header_buf.clear();
         self.tool_name.clear();
@@ -1581,19 +1597,19 @@ impl LlmSession {
         let tz = &self.model.tokenizer;
         if tz.inkling2_user_id.is_some() {
             if tz.inkling2_model_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Header;
                 return false;
             }
             if tz.inkling2_content_text_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Text;
                 return false;
             }
             if tz.inkling2_content_thinking_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.header_buf.clear();
                 self.stream_mode = InklingStreamMode::Thinking;
                 if self.active_thinking {
@@ -1602,7 +1618,7 @@ impl LlmSession {
                 return false;
             }
             if tz.inkling2_invoke_tool_json_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_name = String::from(self.header_buf.trim());
                 self.header_buf.clear();
                 self.tool_json_buf.clear();
@@ -1610,7 +1626,7 @@ impl LlmSession {
                 return false;
             }
             if tz.inkling2_end_message_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 match self.stream_mode {
                     InklingStreamMode::ToolJson => {
                         let name = core::mem::take(&mut self.tool_name);
@@ -1636,14 +1652,14 @@ impl LlmSession {
 
         if (self.active_tools || self.external_tools) && tz.tool_call_open_id.is_some() {
             if tz.tool_call_open_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_json_buf.clear();
                 self.stream_mode = InklingStreamMode::QwenTool;
                 return false;
             }
             if tz.tool_call_close_id == Some(tok) && self.stream_mode == InklingStreamMode::QwenTool
             {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 let raw = core::mem::take(&mut self.tool_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
                 if let Some((name, json)) = crate::openai::parse_single_tool_call_body(&raw) {
@@ -1663,14 +1679,18 @@ impl LlmSession {
                 return false;
             }
             if self.stream_mode == InklingStreamMode::QwenTool {
-                let bytes = tz.decode_token_bytes(tok);
-                if bytes.is_empty() {
+                self.decode_byte_buf.clear();
+                tz.decode_token_bytes_into(tok, &mut self.decode_byte_buf);
+                if self.decode_byte_buf.is_empty() {
                     if !tz.is_stop_token(tok) {
                         self.tool_json_buf.push_str(tz.token_str_raw(tok));
                     }
                 } else {
-                    let decoded = self.decoder.push_bytes(&bytes);
-                    self.tool_json_buf.push_str(&decoded);
+                    push_utf8_stream_into(
+                        &mut self.utf8_pending,
+                        &self.decode_byte_buf,
+                        &mut self.tool_json_buf,
+                    );
                 }
                 return false;
             }
@@ -1678,13 +1698,13 @@ impl LlmSession {
 
         if tz.supports_xml_tools() && !self.external_tools {
             if tz.xml_func_open_id == Some(tok) {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 self.tool_json_buf.clear();
                 self.stream_mode = InklingStreamMode::XmlTool;
                 return false;
             }
             if tz.xml_func_close_id == Some(tok) && self.stream_mode == InklingStreamMode::XmlTool {
-                self.decoder.clear();
+                self.utf8_pending.clear();
                 let raw = core::mem::take(&mut self.tool_json_buf);
                 self.stream_mode = InklingStreamMode::Text;
                 if let Some((name, json)) = parse_xml_function_call(&raw) {
@@ -1706,7 +1726,7 @@ impl LlmSession {
         }
 
         if tz.is_qwen4 && self.stream_mode == InklingStreamMode::Thinking && tz.think_end_id == Some(tok) {
-            self.decoder.clear();
+            self.utf8_pending.clear();
             if self.active_thinking {
                 piece.push_str("\n\n");
             }
@@ -1714,22 +1734,38 @@ impl LlmSession {
             return false;
         }
 
-        let bytes = tz.decode_token_bytes(tok);
-        let decoded = self.decoder.push_bytes(&bytes);
-        if !decoded.is_empty() {
+        self.decode_byte_buf.clear();
+        tz.decode_token_bytes_into(tok, &mut self.decode_byte_buf);
+        if !self.decode_byte_buf.is_empty() || !self.utf8_pending.is_empty() {
             match self.stream_mode {
-                InklingStreamMode::Header => self.header_buf.push_str(&decoded),
+                InklingStreamMode::Header => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    &mut self.header_buf,
+                ),
                 InklingStreamMode::ToolJson
                 | InklingStreamMode::XmlTool
-                | InklingStreamMode::QwenTool => {
-                    self.tool_json_buf.push_str(&decoded);
-                }
+                | InklingStreamMode::QwenTool => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    &mut self.tool_json_buf,
+                ),
                 InklingStreamMode::Thinking => {
                     if self.active_thinking {
-                        piece.push_str(&decoded);
+                        push_utf8_stream_into(
+                            &mut self.utf8_pending,
+                            &self.decode_byte_buf,
+                            piece,
+                        );
+                    } else {
+                        discard_utf8_stream(&mut self.utf8_pending, &self.decode_byte_buf);
                     }
                 }
-                InklingStreamMode::Text => piece.push_str(&decoded),
+                InklingStreamMode::Text => push_utf8_stream_into(
+                    &mut self.utf8_pending,
+                    &self.decode_byte_buf,
+                    piece,
+                ),
             }
         }
         false

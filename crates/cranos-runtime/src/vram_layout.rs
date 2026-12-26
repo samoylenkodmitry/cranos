@@ -16,6 +16,7 @@
 //! and allocations are retired only after both the last GPU submission fence completes and
 //! every capture reader pin on that slot is released.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -1836,5 +1837,354 @@ pub fn plan_dense_qmd_patches(
             next_tail_with_logits: false,
             next_down_release_armed: true,
         }
+    }
+}
+
+/// Number of 32-bit pushbuffer words for one `TURING_DMA_COPY_A (0xC5B5)` linear DMA transfer.
+pub const C5B5_COPY_WORDS: usize = 9;
+/// Number of 32-bit pushbuffer words for one `TURING_DMA_COPY_A (0xC5B5)` semaphore release.
+pub const C5B5_SEM_WORDS: usize = 6;
+/// Maximum byte length of one linear `TURING_DMA_COPY_A (0xC5B5)` copy command (1 GiB).
+pub const C5B5_MAX_COPY_CHUNK: usize = 1 << 30;
+/// GSP r570 command/message queue page size in bytes.
+pub const GSP_PAGE_BYTES: usize = 4096;
+/// GSP r570 message envelope header size in bytes (`0x30`).
+pub const GSP_MSG_HDR_BYTES: usize = 0x30;
+/// GSP r570 `rpc_message_header_v03_00` size in bytes (`0x20`).
+pub const GSP_RPC_HDR_BYTES: usize = 0x20;
+/// Maximum page count of a single GSP r570 command queue record.
+pub const GSP_MSG_MAX_PAGES_LIMIT: usize = 16;
+
+const C5B5_HDR_OFFSET_IN_4: u32 = (2u32 << 28) | (4u32 << 16) | (4u32 << 13) | (0x0400 >> 2);
+const C5B5_HDR_LINE_LEN_1: u32 = (2u32 << 28) | (1u32 << 16) | (4u32 << 13) | (0x0418 >> 2);
+const C5B5_HDR_LAUNCH_1: u32 = (2u32 << 28) | (1u32 << 16) | (4u32 << 13) | (0x0300 >> 2);
+const C5B5_HDR_SEM_A_3: u32 = (2u32 << 28) | (3u32 << 16) | (4u32 << 13) | (0x0240 >> 2);
+const C5B5_LAUNCH_PITCH_LINEAR: u32 = 2 | (1 << 2) | (1 << 7) | (1 << 8);
+const C5B5_LAUNCH_SEM_RELEASE: u32 = (1 << 2) | (1 << 3);
+
+/// Appends one `TURING_DMA_COPY_A (0xC5B5)` linear DMA copy command (9 words) into `pb` at `*len`
+/// with zero heap allocations. Returns `false` if `pb` lacks space for 9 words.
+#[inline]
+pub fn push_c5b5_copy_cmd(
+    pb: &mut [u32],
+    len: &mut usize,
+    dst_va: u64,
+    src_va: u64,
+    bytes: u32,
+) -> bool {
+    let end = match len.checked_add(C5B5_COPY_WORDS) {
+        Some(e) if e <= pb.len() => e,
+        _ => return false,
+    };
+    let s = &mut pb[*len..end];
+    s[0] = C5B5_HDR_OFFSET_IN_4;
+    s[1] = (src_va >> 32) as u32;
+    s[2] = src_va as u32;
+    s[3] = (dst_va >> 32) as u32;
+    s[4] = dst_va as u32;
+    s[5] = C5B5_HDR_LINE_LEN_1;
+    s[6] = bytes;
+    s[7] = C5B5_HDR_LAUNCH_1;
+    s[8] = C5B5_LAUNCH_PITCH_LINEAR;
+    *len = end;
+    true
+}
+
+/// Appends one `TURING_DMA_COPY_A (0xC5B5)` semaphore release command (6 words) into `pb` at
+/// `*len` with zero heap allocations. Returns `false` if `pb` lacks space for 6 words.
+#[inline]
+pub fn push_c5b5_sem_release(pb: &mut [u32], len: &mut usize, sem_va: u64, target: u32) -> bool {
+    let end = match len.checked_add(C5B5_SEM_WORDS) {
+        Some(e) if e <= pb.len() => e,
+        _ => return false,
+    };
+    let s = &mut pb[*len..end];
+    s[0] = C5B5_HDR_SEM_A_3;
+    s[1] = (sem_va >> 32) as u32;
+    s[2] = sem_va as u32;
+    s[3] = target;
+    s[4] = C5B5_HDR_LAUNCH_1;
+    s[5] = C5B5_LAUNCH_SEM_RELEASE;
+    *len = end;
+    true
+}
+
+/// Encodes a contiguous run of `count` Turing `NV_MMU_VER2_PTE` entries into `out` with zero heap
+/// allocations. `base_pte` is the encoded first entry (bit 0 set), `page_step` is the 4 KiB-aligned
+/// physical stride (`0x1000` for 4 KiB pages or `2 MiB` for huge pages), and `entry_stride` is `8`
+/// (4 KiB SPT) or `16` (2 MiB PD0 with zeroed upper 8 bytes). Returns `Some(count * entry_stride)`
+/// on success or `None` on invalid stride/alignment/buffer/PA-limit overflow.
+pub fn encode_turing_pte_run(
+    out: &mut [u8],
+    base_pte: u64,
+    count: usize,
+    page_step: u64,
+    entry_stride: usize,
+) -> Option<usize> {
+    if (entry_stride != 8 && entry_stride != 16)
+        || (page_step & (VRAM_PAGE_ALIGN - 1)) != 0
+        || (base_pte & 1) == 0
+    {
+        return None;
+    }
+    let byte_len = count.checked_mul(entry_stride)?;
+    if out.len() < byte_len {
+        return None;
+    }
+    if count == 0 {
+        return Some(0);
+    }
+    // Physical address bits live at [42:8] for Turing's 47-bit PA space (`pa >> 4 < 1 << 43`).
+    const PA_FIELD_MASK: u64 = 0x00FF_FFFF_FFFF_FF00;
+    const TURING_PA_SHIFTED_LIMIT: u64 = 1u64 << 43;
+    let base_pa_shifted = base_pte & PA_FIELD_MASK;
+    let step_shifted = page_step >> 4;
+    let last_delta = ((count - 1) as u64).checked_mul(step_shifted)?;
+    let end_pa_shifted = base_pa_shifted.checked_add(last_delta)?;
+    if end_pa_shifted >= TURING_PA_SHIFTED_LIMIT {
+        return None;
+    }
+
+    let mut cur_pte = base_pte;
+    if entry_stride == 16 {
+        let (slots, _) = out[..byte_len].as_chunks_mut::<16>();
+        for slot in slots {
+            let le = cur_pte.to_le_bytes();
+            slot[..8].copy_from_slice(&le);
+            slot[8..16].fill(0);
+            cur_pte += step_shifted;
+        }
+    } else {
+        let (slots, _) = out[..byte_len].as_chunks_mut::<8>();
+        for slot in slots {
+            *slot = cur_pte.to_le_bytes();
+            cur_pte += step_shifted;
+        }
+    }
+    Some(byte_len)
+}
+
+/// Computes the folded 32-bit XOR checksum used by NVIDIA GSP r570 command/message queue records.
+#[inline]
+pub fn gsp_rpc_checksum(buf: &[u8]) -> u32 {
+    let mut acc = 0u64;
+    let (chunks, _) = buf.as_chunks::<8>();
+    for &chunk in chunks {
+        acc ^= u64::from_le_bytes(chunk);
+    }
+    ((acc >> 32) as u32) ^ (acc as u32)
+}
+
+/// Encodes one 4 KiB-aligned NVIDIA GSP r570 command queue RPC record (`prefix || body`) into `out`,
+/// reusing its backing capacity across calls (zero steady-state heap allocations). Returns
+/// `Some(total_len)` on success or `None` if the combined payload exceeds [`GSP_MSG_MAX_PAGES_LIMIT`].
+pub fn encode_gsp_rpc_record(
+    out: &mut Vec<u8>,
+    seq: u32,
+    func: u32,
+    prefix: &[u8],
+    body: &[u8],
+) -> Option<usize> {
+    const NV_VGPU_MSG_SIGNATURE_VALID: u32 = 0x4350_5256;
+    const NV_VGPU_MSG_RESULT_RPC_PENDING: u32 = 0xFFFF_FFFF;
+
+    let payload_len = prefix.len().checked_add(body.len())?;
+    let rpc_len = GSP_RPC_HDR_BYTES.checked_add(payload_len)?;
+    let raw_len = GSP_MSG_HDR_BYTES.checked_add(rpc_len)?;
+    let total_len = raw_len.checked_add(GSP_PAGE_BYTES - 1)? & !(GSP_PAGE_BYTES - 1);
+    let elem_count = total_len / GSP_PAGE_BYTES;
+    if elem_count == 0 || elem_count > GSP_MSG_MAX_PAGES_LIMIT {
+        return None;
+    }
+
+    if out.len() < total_len {
+        out.resize(total_len, 0);
+    }
+    let msg = &mut out[..total_len];
+    let hdr_end = GSP_MSG_HDR_BYTES + GSP_RPC_HDR_BYTES;
+    msg[..hdr_end].fill(0);
+    msg[36..40].copy_from_slice(&seq.to_le_bytes());
+    msg[40..44].copy_from_slice(&(elem_count as u32).to_le_bytes());
+    msg[0x30..0x34].copy_from_slice(&(3u32 << 24).to_le_bytes());
+    msg[0x34..0x38].copy_from_slice(&NV_VGPU_MSG_SIGNATURE_VALID.to_le_bytes());
+    msg[0x38..0x3C].copy_from_slice(&(rpc_len as u32).to_le_bytes());
+    msg[0x3C..0x40].copy_from_slice(&func.to_le_bytes());
+    msg[0x40..0x44].copy_from_slice(&NV_VGPU_MSG_RESULT_RPC_PENDING.to_le_bytes());
+    msg[0x44..0x48].copy_from_slice(&NV_VGPU_MSG_RESULT_RPC_PENDING.to_le_bytes());
+
+    let p_end = hdr_end + prefix.len();
+    if !prefix.is_empty() {
+        msg[hdr_end..p_end].copy_from_slice(prefix);
+    }
+    let b_end = p_end + body.len();
+    if !body.is_empty() {
+        msg[p_end..b_end].copy_from_slice(body);
+    }
+    if b_end < total_len {
+        msg[b_end..total_len].fill(0);
+    }
+    let csum = gsp_rpc_checksum(msg);
+    msg[32..36].copy_from_slice(&csum.to_le_bytes());
+    Some(total_len)
+}
+
+/// Decodes streamed UTF-8 token bytes directly into `out`, preserving incomplete trailing multi-byte
+/// sequences in `pending` and replacing invalid sequences with `U+FFFD`. Fast-paths valid UTF-8 when
+/// `pending` is empty without copying through `pending` or allocating an intermediate `String`.
+pub fn push_utf8_stream_into(pending: &mut Vec<u8>, bytes: &[u8], out: &mut String) {
+    if pending.is_empty() {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(valid) = core::str::from_utf8(bytes) {
+            out.push_str(valid);
+            return;
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    return;
+                }
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(s) = core::str::from_utf8(&rest[..valid_len]) {
+                            out.push_str(s);
+                        }
+                        rest = &rest[valid_len..];
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        out.push('\u{FFFD}');
+                        rest = &rest[err_len..];
+                    } else {
+                        pending.extend_from_slice(rest);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    pending.extend_from_slice(bytes);
+    let mut pos = 0usize;
+    while pos < pending.len() {
+        match core::str::from_utf8(&pending[pos..]) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                return;
+            }
+            Err(e) => {
+                let valid_len = e.valid_up_to();
+                if valid_len > 0 {
+                    if let Ok(s) = core::str::from_utf8(&pending[pos..pos + valid_len]) {
+                        out.push_str(s);
+                    }
+                    pos += valid_len;
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    pos += err_len;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if pos >= pending.len() {
+        pending.clear();
+    } else if pos > 0 {
+        let rem = pending.len() - pos;
+        pending.copy_within(pos.., 0);
+        pending.truncate(rem);
+    }
+}
+
+/// Advances the streamed UTF-8 decoder state for discarded tokens (such as suppressed thinking
+/// streams) with zero allocations and zero output writes.
+pub fn discard_utf8_stream(pending: &mut Vec<u8>, bytes: &[u8]) {
+    if pending.is_empty() {
+        if bytes.is_empty() || core::str::from_utf8(bytes).is_ok() {
+            return;
+        }
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match core::str::from_utf8(rest) {
+                Ok(_) => return,
+                Err(e) => {
+                    let valid_len = e.valid_up_to();
+                    if valid_len > 0 {
+                        rest = &rest[valid_len..];
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        rest = &rest[err_len..];
+                    } else {
+                        pending.extend_from_slice(rest);
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    pending.extend_from_slice(bytes);
+    let mut pos = 0usize;
+    while pos < pending.len() {
+        match core::str::from_utf8(&pending[pos..]) {
+            Ok(_) => {
+                pending.clear();
+                return;
+            }
+            Err(e) => {
+                pos += e.valid_up_to();
+                if let Some(err_len) = e.error_len() {
+                    pos += err_len;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if pos >= pending.len() {
+        pending.clear();
+    } else if pos > 0 {
+        let rem = pending.len() - pos;
+        pending.copy_within(pos.., 0);
+        pending.truncate(rem);
+    }
+}
+
+/// Appends `s` with JSON string escaping directly into `out` in contiguous safe-span chunks
+/// (zero temporary `String` allocations; matches CranOS tool JSON escaping byte-for-byte).
+pub fn push_json_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0..=0x1F => Some(" "),
+            _ => None,
+        };
+        if let Some(rep) = esc {
+            if start < i {
+                out.push_str(&s[start..i]);
+            }
+            out.push_str(rep);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
 }

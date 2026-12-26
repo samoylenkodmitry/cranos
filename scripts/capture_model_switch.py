@@ -5,6 +5,8 @@ Use an idle test machine with two models from GET /models. Start a moving
 temporary Venus window for each --surface (session surface ID from /vm/window).
 The probe starts fresh conversations. It leaves the windows open. Each result
 covers a streamed answer and the subsequent unload, including deferred cleanup.
+Each read of /desktop/pause resets the maximum. Give this probe exclusive use
+of that counter. The reply limit is 150 ms. The unload limit is 50 ms.
 """
 import argparse
 import json
@@ -79,7 +81,7 @@ def unload(client, surfaces, before, max_pause_us):
                 windows=progress(before, after)), after
 
 
-def capture(client, indices, surfaces, tokens=128, max_pause_us=50_000):
+def capture(client, indices, surfaces, tokens=128, max_pause_us=50_000, max_reply_pause_us=150_000):
     if not surfaces or len(set(indices)) < 2:
         raise ValueError("choose a moving V2 surface and two different models")
     require_idle(client)
@@ -101,7 +103,9 @@ def capture(client, indices, surfaces, tokens=128, max_pause_us=50_000):
             if any(p["model"] != loaded["model"] for p in start):
                 raise ValueError("unexpected active model")
             during_load = progress(previous, start)
+            get(client, "/desktop/pause")
             answer = run(client, tokens, surfaces)
+            reply_pause = get(client, "/desktop/pause")
             # A successful upload can still fault on the first prompt.
             end = sample_windows(client, surfaces)
             if any(p["model"] != loaded["model"] for p in end):
@@ -114,7 +118,10 @@ def capture(client, indices, surfaces, tokens=128, max_pause_us=50_000):
                 post(client, "/models/unload", {})
             raise
         release, last = unload(client, surfaces, end, max_pause_us)
-        yield dict(index=index, load=during_load, reply=answer, unload=release)
+        if reply_pause["longest_us"] >= max_reply_pause_us:
+            raise ValueError(f"desktop paused for {reply_pause['longest_us']} us during reply "
+                             f"(model {index}, unload {release['longest_us']} us)")
+        yield dict(index=index, load=during_load, reply=answer, reply_pause=reply_pause, unload=release)
 
 
 if __name__ == "__main__":

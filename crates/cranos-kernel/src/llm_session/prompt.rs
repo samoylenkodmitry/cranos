@@ -1,7 +1,7 @@
 //! The desktop and HTTP chat share this prefill queue. The queue can rebuild
 //! the cache on another device without running the decoder or any tools.
 use alloc::vec::Vec;
-use cranos_llm::InferenceState;
+use cranos_llm::{InferenceState, LogitsMode};
 
 #[derive(Default)]
 pub(super) struct Prompt {
@@ -17,6 +17,18 @@ impl Prompt {
             tokens,
             ..Self::default()
         }
+    }
+
+    /// The desktop thread can run one synchronous token per pass. Only a
+    /// successful forward commits the slice, so a retry sees the same token.
+    pub fn desktop_slice(&self) -> (&[u32], LogitsMode) {
+        let end = (self.cursor + 1).min(self.tokens.len());
+        let mode = if end == self.tokens.len() {
+            LogitsMode::Last
+        } else {
+            LogitsMode::None
+        };
+        (&self.tokens[self.cursor..end], mode)
     }
 
     /// The old cache contains the committed prompt prefix plus every token

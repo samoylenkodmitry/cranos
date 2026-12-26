@@ -6,10 +6,13 @@ use alloc::vec::Vec;
 use crate::gguf::{GgmlType, GgufFile};
 use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
 use crate::qwen4exp::{Qwen4ExpModel, Qwen4ExpState};
-use crate::math::{f32_exp, f32_sqrt, f64_pow, f64_sin_cos, silu};
+use crate::math::{
+    add_in_place, apply_rope_in_place, exp_sub_sum_in_place, f32_exp, f32_sqrt, f64_pow,
+    f64_sin_cos, rms_norm_in_place, rms_norm_slice, scale_in_place, silu_mul_in_place,
+};
 use crate::quant::{
-    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, f32_to_f16_slice,
-    matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
+    QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4,
+    f32_to_f16_slice, matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -317,7 +320,6 @@ pub struct InferenceState {
     gate: Vec<f32>,
     up: Vec<f32>,
     pub logits: Vec<f32>,
-    scores: Vec<f32>,
     quant_in: QuantInput,
     dense_batch: Option<DenseBatchScratch>,
     inkling2: Option<Inkling2State>,
@@ -346,7 +348,6 @@ impl InferenceState {
             gate: vec![0.0; cfg.ffn_dim],
             up: vec![0.0; cfg.ffn_dim],
             logits: vec![0.0; cfg.vocab_size],
-            scores: vec![0.0; cfg.n_heads * cfg.max_seq_len],
             quant_in: QuantInput::with_max_dim(max_dim),
             dense_batch: None,
             inkling2: None,
@@ -370,7 +371,6 @@ impl InferenceState {
                 gate: Vec::new(),
                 up: Vec::new(),
                 logits: vec![0.0; ink.config.vocab_size_unpadded],
-                scores: Vec::new(),
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
                 inkling2: Some(Inkling2State::new(&ink.config)),
@@ -389,7 +389,6 @@ impl InferenceState {
                 gate: Vec::new(),
                 up: Vec::new(),
                 logits: vec![0.0; q4.config.vocab_size],
-                scores: Vec::new(),
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
                 inkling2: None,
@@ -770,7 +769,7 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn prepare_input(x: &[f32], q_in: &mut QuantInput, types: &[GgmlType]) {
+    fn prepare_input(x: &[f32], q_in: &mut QuantInput, types: &[GgmlType], caps: SimdCaps) {
         let mut want_q8_0 = false;
         let mut want_q8_k = false;
         for &ty in types {
@@ -785,7 +784,7 @@ impl<'a> Model<'a> {
             q_in.prepare_q8_0(x);
         }
         if want_q8_k {
-            q_in.prepare_q8_k(x);
+            q_in.prepare_q8_k_fast(x, caps);
         }
     }
 
@@ -1186,16 +1185,18 @@ impl<'a> Model<'a> {
             }
 
             for t in 0..b_cnt {
-                rms_norm(
+                rms_norm_slice(
                     &bs.x[t * embed..(t + 1) * embed],
                     &layer.attn_norm,
                     eps,
                     &mut bs.xb[t * embed..(t + 1) * embed],
+                    caps,
                 );
                 Self::prepare_input(
                     &bs.xb[t * embed..(t + 1) * embed],
                     &mut bs.quant_ins[t],
                     &[layer.attn_q.ty, layer.attn_k.ty, layer.attn_v.ty],
+                    caps,
                 );
             }
             {
@@ -1218,10 +1219,7 @@ impl<'a> Model<'a> {
                 );
             }
 
-            // Per-token bias, QK-norm, RoPE, KV-cache store, and causal GQA
-            let layer_kv_base = l * state.kv.max_seq_len * kv_dim;
-            let max_seq = state.kv.max_seq_len;
-            let scores_addr = state.scores.as_mut_ptr() as usize;
+            // Per-token bias, QK-norm, RoPE, and KV-cache store (zero barriers).
             for t in 0..b_cnt {
                 let pos = base_pos + t;
                 let rope_c = &dense.rope_cos[pos * half..(pos + 1) * half];
@@ -1231,90 +1229,104 @@ impl<'a> Model<'a> {
                 let v_t = &mut bs.v[t * kv_dim..(t + 1) * kv_dim];
 
                 if let Some(bq) = &layer.attn_q_bias {
-                    add_in_place(q_t, bq);
+                    add_in_place(q_t, bq, caps);
                 }
                 if let Some(bk) = &layer.attn_k_bias {
-                    add_in_place(k_t, bk);
+                    add_in_place(k_t, bk, caps);
                 }
                 if let Some(bv) = &layer.attn_v_bias {
-                    add_in_place(v_t, bv);
+                    add_in_place(v_t, bv, caps);
                 }
                 if let Some(q_norm) = &layer.attn_q_norm {
                     for h in 0..n_heads {
-                        rms_norm_in_place(&mut q_t[h * head_dim..(h + 1) * head_dim], q_norm, eps);
+                        rms_norm_in_place(
+                            &mut q_t[h * head_dim..(h + 1) * head_dim],
+                            q_norm,
+                            eps,
+                            caps,
+                        );
                     }
                 }
                 if let Some(k_norm) = &layer.attn_k_norm {
                     for h in 0..n_kv_heads {
-                        rms_norm_in_place(&mut k_t[h * head_dim..(h + 1) * head_dim], k_norm, eps);
+                        rms_norm_in_place(
+                            &mut k_t[h * head_dim..(h + 1) * head_dim],
+                            k_norm,
+                            eps,
+                            caps,
+                        );
                     }
                 }
                 for h in 0..n_heads {
-                    apply_rope(&mut q_t[h * head_dim..(h + 1) * head_dim], rope_c, rope_s, rope_neox);
+                    apply_rope_in_place(
+                        &mut q_t[h * head_dim..(h + 1) * head_dim],
+                        rope_c,
+                        rope_s,
+                        rope_neox,
+                        caps,
+                    );
                 }
                 for h in 0..n_kv_heads {
-                    apply_rope(&mut k_t[h * head_dim..(h + 1) * head_dim], rope_c, rope_s, rope_neox);
+                    apply_rope_in_place(
+                        &mut k_t[h * head_dim..(h + 1) * head_dim],
+                        rope_c,
+                        rope_s,
+                        rope_neox,
+                        caps,
+                    );
                 }
 
                 let kv_off = state.kv.offset(l, pos);
                 f32_to_f16_slice(k_t, &mut state.kv.k_cache[kv_off..kv_off + kv_dim], caps);
                 f32_to_f16_slice(v_t, &mut state.kv.v_cache[kv_off..kv_off + kv_dim], caps);
+            }
 
-                let seq_len = pos + 1;
-                let k_layer = &state.kv.k_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
-                let v_layer = &state.kv.v_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
-                let q_slice: &[f32] = q_t;
-                let attn_out_addr = bs.attn_out[t * q_dim..(t + 1) * q_dim].as_mut_ptr() as usize;
+            // Single-barrier causal Flash-GQA across all `b_cnt` tokens and KV-head groups.
+            let layer_kv_base = l * state.kv.max_seq_len * kv_dim;
+            let total_seq = base_pos + b_cnt;
+            let k_layer = &state.kv.k_cache[layer_kv_base..layer_kv_base + total_seq * kv_dim];
+            let v_layer = &state.kv.v_cache[layer_kv_base..layer_kv_base + total_seq * kv_dim];
+            let q_all = &bs.q[..b_cnt * q_dim];
+            let attn_out_addr = bs.attn_out.as_mut_ptr() as usize;
+            let workers = runner.worker_count().max(1);
+            let group_max = ((b_cnt * n_heads) / workers).clamp(1, 4).min(kv_group);
+            let sub_per_kv = kv_group.div_ceil(group_max);
+            let groups_per_tok = n_kv_heads * sub_per_kv;
+            let total_jobs = b_cnt * groups_per_tok;
 
-                let attn_head_work = |wid: usize, total: usize| {
-                    let heads_per = (n_heads + total - 1) / total;
-                    let h_start = (wid * heads_per).min(n_heads);
-                    let h_end = (h_start + heads_per).min(n_heads);
-                    for h in h_start..h_end {
-                        let qh = &q_slice[h * head_dim..(h + 1) * head_dim];
-                        let kv_h = h / kv_group;
-                        let kv_h_off = kv_h * head_dim;
-                        let scores = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                (scores_addr as *mut f32).add(h * max_seq),
-                                seq_len,
-                            )
-                        };
-                        let mut max_score = f32::NEG_INFINITY;
-                        for ti in 0..seq_len {
-                            let kh = &k_layer[ti * kv_dim + kv_h_off..ti * kv_dim + kv_h_off + head_dim];
-                            let s = dot_f16_vec(kh, qh, caps) * attn_scale;
-                            scores[ti] = s;
-                            if s > max_score {
-                                max_score = s;
-                            }
-                        }
-                        let mut sum_exp = 0.0f32;
-                        for ti in 0..seq_len {
-                            let e = f32_exp(scores[ti] - max_score);
-                            scores[ti] = e;
-                            sum_exp += e;
-                        }
-                        let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-                        let out_h = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                (attn_out_addr as *mut f32).add(h * head_dim),
-                                head_dim,
-                            )
-                        };
-                        out_h.fill(0.0);
-                        for ti in 0..seq_len {
-                            let w = scores[ti] * inv_sum;
-                            let vh = &v_layer[ti * kv_dim + kv_h_off..ti * kv_dim + kv_h_off + head_dim];
-                            axpy_f16_vec(out_h, vh, w, caps);
-                        }
-                    }
-                };
-                if seq_len >= 16 && runner.worker_count() > 1 {
-                    runner.run_parallel(&attn_head_work);
-                } else {
-                    attn_head_work(0, 1);
+            let attn_batch_work = |wid: usize, total: usize| {
+                let mut job = wid;
+                while job < total_jobs {
+                    let t = job / groups_per_tok;
+                    let g_idx = job % groups_per_tok;
+                    let kv_h = g_idx / sub_per_kv;
+                    let sub = g_idx % sub_per_kv;
+                    let h_start = kv_h * kv_group + sub * group_max;
+                    let h_end = (h_start + group_max).min((kv_h + 1) * kv_group);
+                    let seq_len = base_pos + t + 1;
+                    let q_tok = &q_all[t * q_dim..(t + 1) * q_dim];
+                    let out_tok_ptr = unsafe { (attn_out_addr as *mut f32).add(t * q_dim) };
+                    eval_gqa_sub_group(
+                        q_tok,
+                        k_layer,
+                        v_layer,
+                        seq_len,
+                        kv_dim,
+                        kv_h,
+                        h_start,
+                        h_end,
+                        head_dim,
+                        attn_scale,
+                        out_tok_ptr,
+                        caps,
+                    );
+                    job += total;
                 }
+            };
+            if (total_seq >= 8 || b_cnt > 1) && workers > 1 {
+                runner.run_parallel(&attn_batch_work);
+            } else {
+                attn_batch_work(0, 1);
             }
 
             // Batched attention output projection + residual add
@@ -1323,6 +1335,7 @@ impl<'a> Model<'a> {
                     &bs.attn_out[t * q_dim..(t + 1) * q_dim],
                     &mut bs.quant_ins[t],
                     &[layer.attn_output.ty],
+                    caps,
                 );
             }
             {
@@ -1345,21 +1358,24 @@ impl<'a> Model<'a> {
                 add_in_place(
                     &mut bs.x[t * embed..(t + 1) * embed],
                     &bs.proj_out[t * embed..(t + 1) * embed],
+                    caps,
                 );
             }
 
             // Pre-FFN RMSNorm + fused batched gate/up projection
             for t in 0..b_cnt {
-                rms_norm(
+                rms_norm_slice(
                     &bs.x[t * embed..(t + 1) * embed],
                     &layer.ffn_norm,
                     eps,
                     &mut bs.xb[t * embed..(t + 1) * embed],
+                    caps,
                 );
                 Self::prepare_input(
                     &bs.xb[t * embed..(t + 1) * embed],
                     &mut bs.quant_ins[t],
                     &[layer.ffn_gate.ty, layer.ffn_up.ty],
+                    caps,
                 );
             }
             {
@@ -1384,10 +1400,8 @@ impl<'a> Model<'a> {
             for t in 0..b_cnt {
                 let g = &mut bs.gate[t * ffn..(t + 1) * ffn];
                 let u = &bs.up[t * ffn..(t + 1) * ffn];
-                for i in 0..ffn {
-                    g[i] = silu(g[i]) * u[i];
-                }
-                Self::prepare_input(g, &mut bs.quant_ins[t], &[layer.ffn_down.ty]);
+                silu_mul_in_place(g, u, caps);
+                Self::prepare_input(g, &mut bs.quant_ins[t], &[layer.ffn_down.ty], caps);
             }
             {
                 let mut x_refs: [&[f32]; DENSE_MAX_BATCH] = [&[]; DENSE_MAX_BATCH];
@@ -1409,6 +1423,7 @@ impl<'a> Model<'a> {
                 add_in_place(
                     &mut bs.x[t * embed..(t + 1) * embed],
                     &bs.proj_out[t * embed..(t + 1) * embed],
+                    caps,
                 );
             }
         }
@@ -1417,8 +1432,8 @@ impl<'a> Model<'a> {
 
         if compute_last_logits {
             let last_x = &bs.x[(b_cnt - 1) * embed..b_cnt * embed];
-            rms_norm(last_x, &dense.output_norm, eps, &mut state.xb);
-            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty]);
+            rms_norm_slice(last_x, &dense.output_norm, eps, &mut state.xb, caps);
+            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty], caps);
             self.matvec_parallel(
                 dense.output,
                 &state.xb,
@@ -1472,15 +1487,23 @@ impl<'a> Model<'a> {
                 Ok(())
             }
             ModelBackend::Dense(dense) => {
-                let fast_batch = cfg!(feature = "avx2")
-                    && tokens.len() >= 2
-                    && logits_mode != LogitsMode::All
+                let has_kquant_batch = dense
+                    .layers
+                    .first()
+                    .is_some_and(|l| matches!(l.ffn_gate.ty, GgmlType::Q4K | GgmlType::Q6K));
+                let has_avx2_q8_batch = cfg!(feature = "avx2")
                     && self.caps.avx2
                     && self.caps.fma
                     && self.caps.f16c
                     && dense.layers.first().is_some_and(|l| {
-                        matches!(l.ffn_gate.ty, GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Mxfp4)
+                        matches!(
+                            l.ffn_gate.ty,
+                            GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Mxfp4
+                        )
                     });
+                let fast_batch = tokens.len() >= 2
+                    && logits_mode != LogitsMode::All
+                    && (has_kquant_batch || has_avx2_q8_batch);
                 if fast_batch {
                     let total_chunks = (tokens.len() + DENSE_MAX_BATCH - 1) / DENSE_MAX_BATCH;
                     for (ci, chunk) in tokens.chunks(DENSE_MAX_BATCH).enumerate() {
@@ -1549,12 +1572,12 @@ impl<'a> Model<'a> {
         let n_kv_heads = self.config.n_kv_heads;
         let head_dim = self.config.head_dim;
         let half = head_dim / 2;
-        let kv_group = n_heads / n_kv_heads;
         let attn_scale = 1.0 / f32_sqrt(head_dim as f32);
         let eps = self.config.rms_norm_eps;
         let rope_c = &dense.rope_cos[pos * half..(pos + 1) * half];
         let rope_s = &dense.rope_sin[pos * half..(pos + 1) * half];
         let rope_neox = self.config.rope_neox;
+        let caps = self.caps;
 
         // 2. Transformer layers
         for (l, layer) in dense.layers.iter().enumerate() {
@@ -1565,13 +1588,14 @@ impl<'a> Model<'a> {
                 return Err(CANCELLED_ERR);
             }
             // Pre-attention RMSNorm
-            rms_norm(&state.x, &layer.attn_norm, eps, &mut state.xb);
+            rms_norm_slice(&state.x, &layer.attn_norm, eps, &mut state.xb, caps);
 
             // Quantize normalized hidden state once for fused Q/K/V matvec
             Self::prepare_input(
                 &state.xb,
                 &mut state.quant_in,
                 &[layer.attn_q.ty, layer.attn_k.ty, layer.attn_v.ty],
+                caps,
             );
             self.matvec_qkv_parallel(
                 layer.attn_q,
@@ -1587,35 +1611,47 @@ impl<'a> Model<'a> {
 
             // Optional QKV biases (Qwen2/2.5)
             if let Some(bq) = &layer.attn_q_bias {
-                add_in_place(&mut state.q, bq);
+                add_in_place(&mut state.q, bq, caps);
             }
             if let Some(bk) = &layer.attn_k_bias {
-                add_in_place(&mut state.k, bk);
+                add_in_place(&mut state.k, bk, caps);
             }
             if let Some(bv) = &layer.attn_v_bias {
-                add_in_place(&mut state.v, bv);
+                add_in_place(&mut state.v, bv, caps);
             }
 
             // Per-head QK-Norm (Qwen3!)
             if let Some(q_norm) = &layer.attn_q_norm {
                 for h in 0..n_heads {
                     let s = h * head_dim;
-                    rms_norm_in_place(&mut state.q[s..s + head_dim], q_norm, eps);
+                    rms_norm_in_place(&mut state.q[s..s + head_dim], q_norm, eps, caps);
                 }
             }
             if let Some(k_norm) = &layer.attn_k_norm {
                 for h in 0..n_kv_heads {
                     let s = h * head_dim;
-                    rms_norm_in_place(&mut state.k[s..s + head_dim], k_norm, eps);
+                    rms_norm_in_place(&mut state.k[s..s + head_dim], k_norm, eps, caps);
                 }
             }
 
             // Rotary Position Embeddings (RoPE) on Q and K
             for h in 0..n_heads {
-                apply_rope(&mut state.q[h * head_dim..(h + 1) * head_dim], rope_c, rope_s, rope_neox);
+                apply_rope_in_place(
+                    &mut state.q[h * head_dim..(h + 1) * head_dim],
+                    rope_c,
+                    rope_s,
+                    rope_neox,
+                    caps,
+                );
             }
             for h in 0..n_kv_heads {
-                apply_rope(&mut state.k[h * head_dim..(h + 1) * head_dim], rope_c, rope_s, rope_neox);
+                apply_rope_in_place(
+                    &mut state.k[h * head_dim..(h + 1) * head_dim],
+                    rope_c,
+                    rope_s,
+                    rope_neox,
+                    caps,
+                );
             }
 
             // Store K and V into F16 KV cache at (l, pos)
@@ -1624,81 +1660,40 @@ impl<'a> Model<'a> {
             f32_to_f16_slice(
                 &state.k,
                 &mut state.kv.k_cache[kv_off..kv_off + kv_dim],
-                self.caps,
+                caps,
             );
             f32_to_f16_slice(
                 &state.v,
                 &mut state.kv.v_cache[kv_off..kv_off + kv_dim],
-                self.caps,
+                caps,
             );
 
-            // Grouped-Query Attention (parallelized across heads on all P-cores)
+            // Grouped-Query Attention (KV-head-grouped Flash-GQA across all P-cores)
             let seq_len = pos + 1;
             let layer_kv_base = l * state.kv.max_seq_len * kv_dim;
             let k_layer = &state.kv.k_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
             let v_layer = &state.kv.v_cache[layer_kv_base..layer_kv_base + seq_len * kv_dim];
-            let q_slice: &[f32] = &state.q;
-            let attn_out_addr = state.attn_out.as_mut_ptr() as usize;
-            let scores_addr = state.scores.as_mut_ptr() as usize;
-            let max_seq = state.kv.max_seq_len;
-            let caps = self.caps;
-
-            let attn_head_work = |wid: usize, total: usize| {
-                let heads_per = (n_heads + total - 1) / total;
-                let h_start = (wid * heads_per).min(n_heads);
-                let h_end = (h_start + heads_per).min(n_heads);
-                for h in h_start..h_end {
-                    let qh = &q_slice[h * head_dim..(h + 1) * head_dim];
-                    let kv_h = h / kv_group;
-                    let kv_h_off = kv_h * head_dim;
-                    let scores = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            (scores_addr as *mut f32).add(h * max_seq),
-                            seq_len,
-                        )
-                    };
-
-                    let mut max_score = f32::NEG_INFINITY;
-                    for t in 0..seq_len {
-                        let kh = &k_layer[t * kv_dim + kv_h_off..t * kv_dim + kv_h_off + head_dim];
-                        let s = dot_f16_vec(kh, qh, caps) * attn_scale;
-                        scores[t] = s;
-                        if s > max_score {
-                            max_score = s;
-                        }
-                    }
-
-                    let mut sum_exp = 0.0f32;
-                    for t in 0..seq_len {
-                        let e = f32_exp(scores[t] - max_score);
-                        scores[t] = e;
-                        sum_exp += e;
-                    }
-                    let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
-
-                    let out_h = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            (attn_out_addr as *mut f32).add(h * head_dim),
-                            head_dim,
-                        )
-                    };
-                    out_h.fill(0.0);
-                    for t in 0..seq_len {
-                        let w = scores[t] * inv_sum;
-                        let vh = &v_layer[t * kv_dim + kv_h_off..t * kv_dim + kv_h_off + head_dim];
-                        axpy_f16_vec(out_h, vh, w, caps);
-                    }
-                }
-            };
-
-            if seq_len >= 16 && runner.worker_count() > 1 {
-                runner.run_parallel(&attn_head_work);
-            } else {
-                attn_head_work(0, 1);
-            }
+            gqa_attention_f16_grouped(
+                &state.q,
+                k_layer,
+                v_layer,
+                seq_len,
+                n_heads,
+                n_kv_heads,
+                head_dim,
+                attn_scale,
+                &mut state.attn_out,
+                caps,
+                runner,
+            );
 
             // Attention output projection + residual add
-            Self::prepare_input(&state.attn_out, &mut state.quant_in, &[layer.attn_output.ty]);
+            Self::prepare_input(
+                &state.attn_out,
+                &mut state.quant_in,
+                &[layer.attn_output.ty],
+                caps,
+            );
             self.matvec_parallel(
                 layer.attn_output,
                 &state.attn_out,
@@ -1706,16 +1701,17 @@ impl<'a> Model<'a> {
                 &mut state.proj_out,
                 runner,
             );
-            add_in_place(&mut state.x, &state.proj_out);
+            add_in_place(&mut state.x, &state.proj_out, caps);
 
             // Pre-FFN RMSNorm
-            rms_norm(&state.x, &layer.ffn_norm, eps, &mut state.xb);
+            rms_norm_slice(&state.x, &layer.ffn_norm, eps, &mut state.xb, caps);
 
             // Fused FFN gate + up projections
             Self::prepare_input(
                 &state.xb,
                 &mut state.quant_in,
                 &[layer.ffn_gate.ty, layer.ffn_up.ty],
+                caps,
             );
             self.matvec_pair_parallel(
                 layer.ffn_gate,
@@ -1728,12 +1724,10 @@ impl<'a> Model<'a> {
             );
 
             // SwiGLU activation: gate[i] = silu(gate[i]) * up[i]
-            for i in 0..self.config.ffn_dim {
-                state.gate[i] = silu(state.gate[i]) * state.up[i];
-            }
+            silu_mul_in_place(&mut state.gate[..self.config.ffn_dim], &state.up, caps);
 
             // FFN down projection + residual add
-            Self::prepare_input(&state.gate, &mut state.quant_in, &[layer.ffn_down.ty]);
+            Self::prepare_input(&state.gate, &mut state.quant_in, &[layer.ffn_down.ty], caps);
             self.matvec_parallel(
                 layer.ffn_down,
                 &state.gate,
@@ -1741,15 +1735,15 @@ impl<'a> Model<'a> {
                 &mut state.proj_out,
                 runner,
             );
-            add_in_place(&mut state.x, &state.proj_out);
+            add_in_place(&mut state.x, &state.proj_out, caps);
         }
 
         state.kv.pos += 1;
 
         // 3. Final RMSNorm + LM Head logits (only when predicting next token)
         if compute_logits {
-            rms_norm(&state.x, &dense.output_norm, eps, &mut state.xb);
-            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty]);
+            rms_norm_slice(&state.x, &dense.output_norm, eps, &mut state.xb, caps);
+            Self::prepare_input(&state.xb, &mut state.quant_in, &[dense.output.ty], caps);
             self.matvec_parallel(
                 dense.output,
                 &state.xb,
@@ -1763,58 +1757,175 @@ impl<'a> Model<'a> {
     }
 }
 
-#[inline]
-fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
-    let mut ss = 0.0f32;
-    for &v in x {
-        ss += v * v;
+// Evaluates online Flash-GQA over a sub-group of 1..=4 query heads sharing one KV head.
+#[allow(clippy::too_many_arguments)]
+fn eval_gqa_sub_group(
+    q_tok: &[f32],
+    k_layer: &[u16],
+    v_layer: &[u16],
+    seq_len: usize,
+    kv_dim: usize,
+    kv_h: usize,
+    h_start: usize,
+    h_end: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    out_tok_ptr: *mut f32,
+    caps: SimdCaps,
+) {
+    const TILE: usize = 64;
+    let g_cnt = (h_end - h_start).min(4);
+    if g_cnt == 0 {
+        return;
     }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        out[i] = x[i] * scale * weight[i];
-    }
-}
+    let kv_h_off = kv_h * head_dim;
 
-#[inline]
-fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
+    let mut q_arr: [&[f32]; 4] = [&[]; 4];
+    for (g, slot) in q_arr.iter_mut().enumerate().take(g_cnt) {
+        let h = h_start + g;
+        *slot = &q_tok[h * head_dim..(h + 1) * head_dim];
     }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        x[i] = x[i] * scale * weight[i];
-    }
-}
+    let q_group = &q_arr[..g_cnt];
 
-#[inline]
-fn add_in_place(dst: &mut [f32], src: &[f32]) {
-    for i in 0..dst.len() {
-        dst[i] += src[i];
+    let out_span = unsafe {
+        core::slice::from_raw_parts_mut(out_tok_ptr.add(h_start * head_dim), g_cnt * head_dim)
+    };
+    out_span.fill(0.0);
+    if seq_len == 0 {
+        return;
     }
-}
 
-#[inline]
-fn apply_rope(head: &mut [f32], cos: &[f32], sin: &[f32], neox: bool) {
-    let half = cos.len();
-    if neox {
-        for i in 0..half {
-            let x0 = head[i];
-            let x1 = head[i + half];
-            let c = cos[i];
-            let s = sin[i];
-            head[i] = x0 * c - x1 * s;
-            head[i + half] = x0 * s + x1 * c;
+    let mut out_storage: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+    let mut rest = out_span;
+    for slot in out_storage.iter_mut().take(g_cnt) {
+        let (head, tail) = rest.split_at_mut(head_dim);
+        *slot = head;
+        rest = tail;
+    }
+    let out_group = &mut out_storage[..g_cnt];
+
+    let mut m = [f32::NEG_INFINITY; 4];
+    let mut l = [0.0f32; 4];
+    let mut scores_tile = [[0.0f32; TILE]; 4];
+    let mut t0 = 0usize;
+
+    while t0 < seq_len {
+        let step = (seq_len - t0).min(TILE);
+        let mut tile_max = [f32::NEG_INFINITY; 4];
+        for i in 0..step {
+            let kv_off = (t0 + i) * kv_dim + kv_h_off;
+            let kh = &k_layer[kv_off..kv_off + head_dim];
+            let mut dots = [0.0f32; 4];
+            dot_f16_vec_group4(kh, q_group, &mut dots, caps);
+            for g in 0..g_cnt {
+                let s = dots[g] * attn_scale;
+                scores_tile[g][i] = s;
+                if s > tile_max[g] {
+                    tile_max[g] = s;
+                }
+            }
         }
+
+        for g in 0..g_cnt {
+            let m_new = if tile_max[g] > m[g] { tile_max[g] } else { m[g] };
+            if m_new == f32::NEG_INFINITY
+                && !scores_tile[g][..step].iter().any(|v| v.is_nan())
+            {
+                scores_tile[g][..step].fill(0.0);
+                continue;
+            }
+            if m_new > m[g] && l[g] > 0.0 {
+                let alpha = f32_exp(m[g] - m_new);
+                l[g] *= alpha;
+                scale_in_place(out_group[g], alpha, caps);
+            }
+            let tile_sum = exp_sub_sum_in_place(&mut scores_tile[g][..step], m_new, caps);
+            l[g] += tile_sum;
+            m[g] = m_new;
+        }
+
+        for i in 0..step {
+            let mut w = [0.0f32; 4];
+            let mut any_nz = false;
+            for (g, w_slot) in w.iter_mut().enumerate().take(g_cnt) {
+                let wg = scores_tile[g][i];
+                *w_slot = wg;
+                if wg != 0.0 {
+                    any_nz = true;
+                }
+            }
+            if any_nz {
+                let kv_off = (t0 + i) * kv_dim + kv_h_off;
+                let vh = &v_layer[kv_off..kv_off + head_dim];
+                axpy_f16_vec_group4(out_group, vh, &w, caps);
+            }
+        }
+
+        t0 += step;
+    }
+
+    for (out_h, &lg) in out_group.iter_mut().zip(l.iter()) {
+        let inv_l = if lg > 0.0 { 1.0 / lg } else { 0.0 };
+        scale_in_place(out_h, inv_l, caps);
+    }
+}
+
+/// Evaluates Grouped-Query Attention for one query token against an F16 KV cache using
+/// KV-head-grouped 64-position Flash-GQA tiling with zero heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn gqa_attention_f16_grouped(
+    q: &[f32],
+    k_layer: &[u16],
+    v_layer: &[u16],
+    seq_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    out: &mut [f32],
+    caps: SimdCaps,
+    runner: &dyn ParallelRunner,
+) {
+    if n_heads == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return;
+    }
+    let kv_group = (n_heads / n_kv_heads).max(1);
+    let kv_dim = n_kv_heads * head_dim;
+    let workers = runner.worker_count().max(1);
+    let group_max = (n_heads / workers).clamp(1, 4).min(kv_group);
+    let sub_per_kv = kv_group.div_ceil(group_max);
+    let total_groups = n_kv_heads * sub_per_kv;
+    let out_addr = out.as_mut_ptr() as usize;
+
+    let work = |wid: usize, total: usize| {
+        let mut g_idx = wid;
+        while g_idx < total_groups {
+            let kv_h = g_idx / sub_per_kv;
+            let sub = g_idx % sub_per_kv;
+            let h_start = kv_h * kv_group + sub * group_max;
+            let h_end = (h_start + group_max).min((kv_h + 1) * kv_group);
+            eval_gqa_sub_group(
+                q,
+                k_layer,
+                v_layer,
+                seq_len,
+                kv_dim,
+                kv_h,
+                h_start,
+                h_end,
+                head_dim,
+                attn_scale,
+                out_addr as *mut f32,
+                caps,
+            );
+            g_idx += total;
+        }
+    };
+
+    if seq_len >= 16 && workers > 1 {
+        runner.run_parallel(&work);
     } else {
-        for i in 0..half {
-            let x0 = head[2 * i];
-            let x1 = head[2 * i + 1];
-            let c = cos[i];
-            let s = sin[i];
-            head[2 * i] = x0 * c - x1 * s;
-            head[2 * i + 1] = x0 * s + x1 * c;
-        }
+        work(0, 1);
     }
 }
 

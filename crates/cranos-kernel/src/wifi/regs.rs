@@ -3,6 +3,16 @@
 
 use core::mem::size_of;
 
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    AX200_CSR_INT_ALIVE, AX200_CSR_INT_FH_RX, AX200_CSR_INT_FH_TX, AX200_CSR_INT_HW_ERR,
+    AX200_CSR_INT_RF_KILL, AX200_CSR_INT_RX_PERIODIC, AX200_CSR_INT_SW_ERR, AX200_CSR_INT_SW_RX,
+    AX200_CSR_INT_WAKEUP, AX200_FH_RSCSR_FRAME_INVALID, AX200_FH_RSCSR_FRAME_SIZE_MSK,
+    AX200_RX_MPDU_AMSDU_SUBFRAME_MSK, AX200_RX_MPDU_CRC_OK, AX200_RX_MPDU_DEC_DONE,
+    AX200_RX_MPDU_MFLG2_AMSDU, AX200_RX_MPDU_MFLG2_PAD, AX200_RX_MPDU_MIC_OK,
+    AX200_RX_MPDU_OVERRUN_OK, AX200_RX_MPDU_SEC_CCM_ENC, AX200_RX_MPDU_SEC_ENC_MSK,
+    AX200_TX_CMD_OFFLD_MH_MASK, ax200_tx_cmd_offld_mh_size,
+};
+
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
 pub const AX200_DEVICE_ID: u16 = 0x2723;
 
@@ -298,7 +308,7 @@ pub const TX_CMD_OFFLD_MH_MASK: u16 = 0x1F;
 pub const TX_CMD_OFFLD_PAD: u16 = 1 << 13;
 
 pub const fn tx_cmd_offld_mh_size(hdr_words: u16) -> u16 {
-    (hdr_words & TX_CMD_OFFLD_MH_MASK) << 8
+    ax200_tx_cmd_offld_mh_size(hdr_words)
 }
 
 pub const RATE_MCS_ANT_A_MSK: u32 = 1 << 14;
@@ -963,6 +973,27 @@ const _: () = assert!(size_of::<DevicePowerCmd>() == 4);
 const _: () = assert!(size_of::<SocConfigCmd>() == 8);
 const _: () = assert!(size_of::<BtCoexCmd>() == 8);
 const _: () = assert!(size_of::<RbStatus>() == 8);
+const _: () = assert!(CSR_INT_BIT_FH_RX == AX200_CSR_INT_FH_RX);
+const _: () = assert!(CSR_INT_BIT_HW_ERR == AX200_CSR_INT_HW_ERR);
+const _: () = assert!(CSR_INT_BIT_RX_PERIODIC == AX200_CSR_INT_RX_PERIODIC);
+const _: () = assert!(CSR_INT_BIT_FH_TX == AX200_CSR_INT_FH_TX);
+const _: () = assert!(CSR_INT_BIT_SW_ERR == AX200_CSR_INT_SW_ERR);
+const _: () = assert!(CSR_INT_BIT_RF_KILL == AX200_CSR_INT_RF_KILL);
+const _: () = assert!(CSR_INT_BIT_SW_RX == AX200_CSR_INT_SW_RX);
+const _: () = assert!(CSR_INT_BIT_WAKEUP == AX200_CSR_INT_WAKEUP);
+const _: () = assert!(CSR_INT_BIT_ALIVE == AX200_CSR_INT_ALIVE);
+const _: () = assert!(RX_MPDU_STATUS_CRC_OK == AX200_RX_MPDU_CRC_OK);
+const _: () = assert!(RX_MPDU_STATUS_OVERRUN_OK == AX200_RX_MPDU_OVERRUN_OK);
+const _: () = assert!(RX_MPDU_STATUS_MIC_OK == AX200_RX_MPDU_MIC_OK);
+const _: () = assert!(RX_MPDU_STATUS_SEC_CCM_ENC == AX200_RX_MPDU_SEC_CCM_ENC);
+const _: () = assert!(RX_MPDU_STATUS_SEC_ENC_MSK == AX200_RX_MPDU_SEC_ENC_MSK);
+const _: () = assert!(RX_MPDU_STATUS_DEC_DONE == AX200_RX_MPDU_DEC_DONE);
+const _: () = assert!(RX_MPDU_MFLG2_PAD == AX200_RX_MPDU_MFLG2_PAD);
+const _: () = assert!(RX_MPDU_MFLG2_AMSDU == AX200_RX_MPDU_MFLG2_AMSDU);
+const _: () = assert!(RX_MPDU_AMSDU_SUBFRAME_IDX_MASK == AX200_RX_MPDU_AMSDU_SUBFRAME_MSK);
+const _: () = assert!(TX_CMD_OFFLD_MH_MASK == AX200_TX_CMD_OFFLD_MH_MASK);
+const _: () = assert!(FH_RSCSR_FRAME_SIZE_MSK == AX200_FH_RSCSR_FRAME_SIZE_MSK);
+const _: () = assert!(FH_RSCSR_FRAME_INVALID == AX200_FH_RSCSR_FRAME_INVALID);
 
 pub fn as_bytes<T: Copy>(val: &T) -> &[u8] {
     unsafe { core::slice::from_raw_parts((val as *const T) as *const u8, size_of::<T>()) }

@@ -6,12 +6,14 @@
 //! straight to [`cranvr_host_core::recommend::choose`] so CranOS and macOS share one identical
 //! recommendation engine.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranos_runtime::gpu_protocol::NvencInitReq;
 use cranos_runtime::host_nvenc::HostNvencEvent;
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    fill_synthetic_nvenc_frame_bgrx8, summarize_encode_durations_ns, write_vr_bench_err_into,
+};
 use cranvr_host_core::recommend::{
     BenchmarkReport, LinkSnapshot, ProfileScore, RecommendState, Recommendation, choose,
 };
@@ -83,7 +85,8 @@ enum BenchPhase {
     Encoding {
         frame_idx: usize,
         submit_ns: u64,
-        durations_ns: Vec<u64>,
+        durations_ns: [u64; MEASURED_FRAMES],
+        measured_count: usize,
         total_bytes: u64,
     },
     FreePending,
@@ -154,17 +157,19 @@ impl RecommendBench {
                             gpu_bridge::host_nvenc_alloc_slot(BENCH_CHANNEL, 0, spec.enc_w * 4)
                         {
                             let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
-                            return BenchOutcome::Failed(format!(
-                                "Could not allocate NVENC benchmark slot for {}: {err}",
-                                spec.id
+                            return BenchOutcome::Failed(bench_err(
+                                "Could not allocate NVENC benchmark slot for ",
+                                Some(spec.id),
+                                &err,
                             ));
                         }
                         self.phase = BenchPhase::AllocPending;
                     }
                     Err(err) => {
-                        return BenchOutcome::Failed(format!(
-                            "NVENC init failed for {}: {err}",
-                            PROFILES[self.profile_idx].id
+                        return BenchOutcome::Failed(bench_err(
+                            "NVENC init failed for ",
+                            Some(PROFILES[self.profile_idx].id),
+                            &err,
                         ));
                     }
                 }
@@ -184,13 +189,14 @@ impl RecommendBench {
                             let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
                             return BenchOutcome::Failed(err);
                         }
-                        return self.submit_frame(0, Vec::with_capacity(MEASURED_FRAMES), 0);
+                        return self.submit_frame(0, [0u64; MEASURED_FRAMES], 0, 0);
                     }
                     Err(err) => {
                         let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
-                        return BenchOutcome::Failed(format!(
-                            "NVENC slot allocation failed for {}: {err}",
-                            PROFILES[self.profile_idx].id
+                        return BenchOutcome::Failed(bench_err(
+                            "NVENC slot allocation failed for ",
+                            Some(PROFILES[self.profile_idx].id),
+                            &err,
                         ));
                     }
                 }
@@ -206,6 +212,7 @@ impl RecommendBench {
                     frame_idx,
                     submit_ns,
                     mut durations_ns,
+                    mut measured_count,
                     mut total_bytes,
                 } = core::mem::replace(&mut self.phase, BenchPhase::FreePending)
                 else {
@@ -214,23 +221,37 @@ impl RecommendBench {
                 match result {
                     Ok(frame) => {
                         if frame_idx >= WARMUP_FRAMES {
-                            durations_ns.push(now_ns.saturating_sub(submit_ns).max(1));
+                            if measured_count < MEASURED_FRAMES {
+                                durations_ns[measured_count] =
+                                    now_ns.saturating_sub(submit_ns).max(1);
+                                measured_count += 1;
+                            }
                             total_bytes = total_bytes.saturating_add(frame.bitstream.len() as u64);
                         }
                         let next_idx = frame_idx + 1;
                         if next_idx < TOTAL_FRAMES {
-                            return self.submit_frame(next_idx, durations_ns, total_bytes);
+                            return self.submit_frame(
+                                next_idx,
+                                durations_ns,
+                                measured_count,
+                                total_bytes,
+                            );
                         }
-                        self.record_profile_score(PROFILES[self.profile_idx], &durations_ns, total_bytes);
+                        self.record_profile_score(
+                            PROFILES[self.profile_idx],
+                            &durations_ns[..measured_count],
+                            total_bytes,
+                        );
                         let _ = gpu_bridge::host_nvenc_free_slot(BENCH_CHANNEL, 0);
                         self.phase = BenchPhase::FreePending;
                     }
                     Err(err) => {
                         let _ = gpu_bridge::host_nvenc_free_slot(BENCH_CHANNEL, 0);
                         let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
-                        return BenchOutcome::Failed(format!(
-                            "NVENC encode failed on {}: {err}",
-                            PROFILES[self.profile_idx].id
+                        return BenchOutcome::Failed(bench_err(
+                            "NVENC encode failed on ",
+                            Some(PROFILES[self.profile_idx].id),
+                            &err,
                         ));
                     }
                 }
@@ -271,9 +292,10 @@ impl RecommendBench {
             format: 0, // BGRX8
         };
         if let Err(err) = gpu_bridge::host_nvenc_init(BENCH_CHANNEL, req) {
-            return BenchOutcome::Failed(format!(
-                "Could not start NVENC benchmark channel for {}: {err}",
-                spec.id
+            return BenchOutcome::Failed(bench_err(
+                "Could not start NVENC benchmark channel for ",
+                Some(spec.id),
+                &err,
             ));
         }
         self.phase = BenchPhase::InitPending;
@@ -288,19 +310,7 @@ impl RecommendBench {
         let row_bytes = w * 4;
         let total_bytes = row_bytes.saturating_mul(h);
         self.pattern_row.resize(total_bytes, 0);
-        for y in 0..h {
-            let row_off = y * row_bytes;
-            let gy = (y & 0xFF) as u8;
-            for x in 0..w {
-                let px = row_off + x * 4;
-                let gx = (x & 0xFF) as u8;
-                let checker = if ((x >> 4) ^ (y >> 4)) & 1 == 0 { 40u8 } else { 190u8 };
-                self.pattern_row[px] = gx.wrapping_add(checker);
-                self.pattern_row[px + 1] = gy.wrapping_add(checker >> 1);
-                self.pattern_row[px + 2] = (gx ^ gy).wrapping_add(32);
-                self.pattern_row[px + 3] = 255;
-            }
-        }
+        let _ = fill_synthetic_nvenc_frame_bgrx8(&mut self.pattern_row, w, h);
         gpu_bridge::host_nvenc_write_slot_rows(
             BENCH_CHANNEL,
             0,
@@ -313,7 +323,8 @@ impl RecommendBench {
     fn submit_frame(
         &mut self,
         frame_idx: usize,
-        durations_ns: Vec<u64>,
+        durations_ns: [u64; MEASURED_FRAMES],
+        measured_count: usize,
         total_bytes: u64,
     ) -> BenchOutcome {
         let submit_ns = cpu::now_nanos();
@@ -323,12 +334,17 @@ impl RecommendBench {
         {
             let _ = gpu_bridge::host_nvenc_free_slot(BENCH_CHANNEL, 0);
             let _ = gpu_bridge::host_nvenc_shutdown(BENCH_CHANNEL);
-            return BenchOutcome::Failed(format!("NVENC benchmark submit failed: {err}"));
+            return BenchOutcome::Failed(bench_err(
+                "NVENC benchmark submit failed: ",
+                None,
+                &err,
+            ));
         }
         self.phase = BenchPhase::Encoding {
             frame_idx,
             submit_ns,
             durations_ns,
+            measured_count,
             total_bytes,
         };
         BenchOutcome::Running
@@ -340,15 +356,11 @@ impl RecommendBench {
         durations_ns: &[u64],
         total_bytes: u64,
     ) {
-        let count = durations_ns.len().max(1);
-        let sum_ns: u64 = durations_ns.iter().copied().sum();
-        let mean_ms = (sum_ns as f64) / (count as f64) / 1_000_000.0;
-        let mut sorted = durations_ns.to_vec();
-        sorted.sort_unstable();
-        let p95_idx = ((sorted.len() * 95) / 100).min(sorted.len().saturating_sub(1));
-        let p95_ms = (sorted.get(p95_idx).copied().unwrap_or(1_000_000) as f64) / 1_000_000.0;
-        let max_fps = if mean_ms > 0.05 { 1000.0 / mean_ms } else { 1000.0 };
-        let avg_kb = (total_bytes as f64) / (count as f64) / 1024.0;
+        let summary = summarize_encode_durations_ns(durations_ns, total_bytes);
+        let mean_ms = summary.mean_ms;
+        let p95_ms = summary.p95_ms;
+        let max_fps = summary.max_fps;
+        let avg_kb = summary.avg_kb;
 
         kprintln!(
             "[vr-bench] {} ({}x{}): encode={:.2}ms p95={:.2}ms max_fps={:.0} avg={:.1}KB",
@@ -416,6 +428,12 @@ impl RecommendBench {
         );
         BenchOutcome::Done(rec, report)
     }
+}
+
+fn bench_err(prefix: &str, profile_id: Option<&str>, err: &str) -> String {
+    let mut out = String::new();
+    write_vr_bench_err_into(&mut out, prefix, profile_id, err);
+    out
 }
 
 /// Formats a [`RecommendState`] into JSON for `/vr/status` and `/vr/menu`.

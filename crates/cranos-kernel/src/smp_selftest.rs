@@ -5,10 +5,8 @@
 //! `SpinMutex`, `Arc`, per-core `%fs:` TLS isolation, Ring-0 nested fault TLS preservation,
 //! and AMD SVM `VMSAVE`/`VMLOAD` TLS preservation end-to-end.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::arch::asm;
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -16,6 +14,10 @@ use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use cranos_runtime::futex::{FUTEX_RELATIVE_TIMEOUT, Timespec};
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    SmpSelftestView, SmpWakesView, TlsCheckView, write_smp_selftest_json_into,
+    write_tls_check_json_into,
+};
 
 use crate::core_tls;
 use crate::cpu;
@@ -69,21 +71,23 @@ pub fn tls_check_json() -> String {
         && zero_val == 0
         && scratch_addr < fs_base
         && fs_base - scratch_addr <= layout.tcb_offset as u64;
-    format!(
-        "{{\"ok\":{},\"fs_base\":\"{:#x}\",\"self_ptr\":\"{:#x}\",\"scratch_addr\":\"{:#x}\",\"scratch_val\":\"{:#x}\",\"tdata_ok\":{},\"tbss_ok\":{},\"pt_tls_filesz\":{},\"pt_tls_memsz\":{},\"pt_tls_align\":{},\"tcb_offset\":{},\"active_futex_waiters\":{}}}\n",
+    let view = TlsCheckView {
         ok,
         fs_base,
         self_ptr,
         scratch_addr,
         scratch_val,
-        init_val == TDATA_INIT_MAGIC,
-        zero_val == 0,
-        layout.filesz,
-        layout.memsz,
-        layout.align,
-        layout.tcb_offset,
-        pal::futex_active_waiters(),
-    )
+        tdata_ok: init_val == TDATA_INIT_MAGIC,
+        tbss_ok: zero_val == 0,
+        pt_tls_filesz: layout.filesz,
+        pt_tls_memsz: layout.memsz,
+        pt_tls_align: layout.align,
+        tcb_offset: layout.tcb_offset,
+        active_futex_waiters: pal::futex_active_waiters(),
+    };
+    let mut out = String::with_capacity(288);
+    write_tls_check_json_into(&mut out, &view);
+    out
 }
 
 /// The results of [`wake_cores`].
@@ -204,12 +208,15 @@ fn wake_cores(cores: usize) -> Wakes {
 
 /// Runs the full SMP synchronization + `%fs:` TLS + nested trap + SVM `VMSAVE`/`VMLOAD` selftest.
 pub fn run_selftest_json() -> String {
-    let max_cores = smp::physical_cores().min(16).max(1);
+    const MAX_SELFTEST_CORES: usize = 16;
+    let max_cores = smp::physical_cores().min(MAX_SELFTEST_CORES).max(1);
     let layout = core_tls::layout();
 
     // 1. Per-core TLS isolation + cross-core SpinMutex, std::sync::{Mutex, RwLock, OnceLock}, Arc.
-    let fs_bases: Vec<AtomicU64> = (0..max_cores).map(|_| AtomicU64::new(0)).collect();
-    let tls_addrs: Vec<AtomicU64> = (0..max_cores).map(|_| AtomicU64::new(0)).collect();
+    let fs_bases: [AtomicU64; MAX_SELFTEST_CORES] =
+        [const { AtomicU64::new(0) }; MAX_SELFTEST_CORES];
+    let tls_addrs: [AtomicU64; MAX_SELFTEST_CORES] =
+        [const { AtomicU64::new(0) }; MAX_SELFTEST_CORES];
     let tls_errors = AtomicUsize::new(0);
     let std_mutex = Mutex::new(0u64);
     let spin_mutex = SpinMutex::new(0u64);
@@ -537,42 +544,46 @@ pub fn run_selftest_json() -> String {
         && wakes_ok
         && active_waiters == 0;
 
-    format!(
-        "{{\"ok\":{},\"physical_cores\":{},\"ran_cores\":{},\"distinct_fs\":{},\"distinct_tls\":{},\"tls_errors\":{},\"std_mutex_sum\":{},\"spin_mutex_sum\":{},\"expected_mutex\":{},\"rw_sum\":{},\"expected_rw\":{},\"once_inits\":{},\"arc_sum\":{},\"arc_strong\":{},\"cond_timeout_ok\":{},\"cond_cancel_ok\":{},\"cond_publish_ok\":{},\"futex_unchanged_ok\":{},\"futex_wake_ret\":{},\"recovery_ownership_ok\":{},\"ap_msr_ok\":{},\"fault_tls_ok\":{},\"svm_tested\":{},\"svm_tls_ok\":{},\"svm_note\":\"{}\",\"wakes\":{{\"ok\":{},\"by_interrupt\":{},\"asleep\":{},\"jobs\":{},\"short_jobs\":{},\"longest_us\":{},\"device\":{},\"spare\":{},\"timer_us\":{}}},\"active_futex_waiters\":{}}}\n",
+    let view = SmpSelftestView {
         ok,
-        smp::physical_cores(),
+        physical_cores: smp::physical_cores(),
         ran_cores,
         distinct_fs,
         distinct_tls,
-        tls_errors.load(Ordering::Acquire),
+        tls_errors: tls_errors.load(Ordering::Acquire),
         std_mutex_sum,
         spin_mutex_sum,
         expected_mutex,
         rw_sum,
         expected_rw,
-        once_inits.load(Ordering::Acquire),
+        once_inits: once_inits.load(Ordering::Acquire),
         arc_sum,
         arc_strong,
-        cond_timeout_ok.load(Ordering::Acquire),
-        cond_cancel_ok.load(Ordering::Acquire),
-        cond_publish_ok.load(Ordering::Acquire),
-        futex_unchanged_ok.load(Ordering::Acquire),
-        futex_wake_ret.load(Ordering::Acquire),
-        recovery_ownership_ok.load(Ordering::Acquire),
-        ap_msr_ok.load(Ordering::Acquire),
+        cond_timeout_ok: cond_timeout_ok.load(Ordering::Acquire),
+        cond_cancel_ok: cond_cancel_ok.load(Ordering::Acquire),
+        cond_publish_ok: cond_publish_ok.load(Ordering::Acquire),
+        futex_unchanged_ok: futex_unchanged_ok.load(Ordering::Acquire),
+        futex_wake_ret: futex_wake_ret.load(Ordering::Acquire),
+        recovery_ownership_ok: recovery_ownership_ok.load(Ordering::Acquire),
+        ap_msr_ok: ap_msr_ok.load(Ordering::Acquire),
         fault_tls_ok,
         svm_tested,
         svm_tls_ok,
-        svm_note.replace('"', "'"),
-        wakes_ok,
-        by_interrupt,
-        wakes.asleep,
-        wakes.jobs,
-        wakes.short,
-        wakes.longest_ns / 1_000,
-        wakes.device,
-        wakes.spare,
-        wakes.timer_ns / 1_000,
-        active_waiters,
-    )
+        svm_note: &svm_note,
+        wakes: SmpWakesView {
+            ok: wakes_ok,
+            by_interrupt,
+            asleep: wakes.asleep,
+            jobs: wakes.jobs,
+            short_jobs: wakes.short,
+            longest_us: wakes.longest_ns / 1_000,
+            device: wakes.device,
+            spare: wakes.spare,
+            timer_us: wakes.timer_ns / 1_000,
+        },
+        active_futex_waiters: active_waiters,
+    };
+    let mut out = String::with_capacity(768 + svm_note.len());
+    write_smp_selftest_json_into(&mut out, &view);
+    out
 }

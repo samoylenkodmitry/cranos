@@ -7,6 +7,9 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use cranos_boot_info::bad_memory::{self, Added, BadPages, MAX_BYTES};
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    format_esp_path_stack, write_esp_path_into,
+};
 use cranos_runtime::memory_check::{Found, Memory, Notices, Report, Round, check};
 
 use crate::desktop::AppId;
@@ -304,8 +307,25 @@ impl Progress {
 /// The pages that a notice named as in use. The file has the form of the list of the loader.
 const TOLD: &str = "CRANMEMU.DAT";
 
+fn with_esp_path<R>(file: &str, f: impl FnOnce(&str) -> R) -> R {
+    let mut fallback = alloc::string::String::new();
+    let stack = format_esp_path_stack(file);
+    let path = match stack.as_ref() {
+        Some(p) => p.as_str(),
+        None => {
+            write_esp_path_into(&mut fallback, file);
+            fallback.as_str()
+        }
+    };
+    f(path)
+}
+
 fn read_raw(file: &str) -> Option<Vec<u8>> {
-    fat32::read_file(&alloc::format!("/esp/{file}"), MAX_BYTES + 1).ok().filter(|raw| !raw.is_empty())
+    with_esp_path(file, |path| {
+        fat32::read_file(path, MAX_BYTES + 1)
+            .ok()
+            .filter(|raw| !raw.is_empty())
+    })
 }
 
 /// Reads a list of pages. It gives no list when the file belongs to other memory modules.
@@ -321,7 +341,7 @@ fn pages_of(raw: Option<Vec<u8>>, modules: u64) -> Option<BadPages> {
 fn write_pages(file: &str, list: &BadPages) {
     let mut raw = [0; MAX_BYTES];
     let len = list.encode(&mut raw);
-    match fat32::save(&alloc::format!("/esp/{file}"), &raw[..len]) {
+    match with_esp_path(file, |path| fat32::save(path, &raw[..len])) {
         Ok(()) => kprintln!("[memory] saves {} pages in {} for the next start", list.pages(), file),
         Err(error) => kprintln!("[memory] cannot save {}: {}", file, error),
     }

@@ -8,6 +8,10 @@ use super::{NVME_CTRLS, cpu, pass_time};
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::Poll;
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    nvme_admin_get_log_cdw10, nvme_io_is_slow, validate_nvme_admin_log_len,
+    validate_nvme_page_transfer,
+};
 use cranos_runtime::nvme_recovery::Health;
 use std::sync::{Arc, OnceLock};
 
@@ -62,7 +66,7 @@ impl Slot {
     pub(super) fn io_is_slow(&self, now: u64) -> bool {
         self.command
             .as_ref()
-            .is_some_and(|c| now.saturating_sub(c.started) >= SLOW_IO_LIMIT)
+            .is_some_and(|c| nvme_io_is_slow(c.started, now, SLOW_IO_LIMIT))
     }
 }
 
@@ -136,9 +140,10 @@ impl NvmeController {
     }
 
     fn begin_admin_log(&mut self, lid: u8, len: usize, reply: Reply) -> Result<()> {
-        if len == 0 || len > MAX_ADMIN_BYTES || !len.is_multiple_of(4) {
+        validate_nvme_admin_log_len(len, MAX_ADMIN_BYTES)?;
+        let Some(cdw10) = nvme_admin_get_log_cdw10(lid, len, MAX_ADMIN_BYTES) else {
             return Err("invalid NVMe admin log length");
-        }
+        };
         if !self.admin_ready() {
             return Err("the NVMe controller accepts no admin command");
         }
@@ -147,7 +152,7 @@ impl NvmeController {
         cmd.cdw0 = 0x02; // Admin Get Log Page
         cmd.nsid = 0xFFFF_FFFF;
         cmd.prp1 = self.admin_buf_phys;
-        cmd.cdw10 = (((len / 4 - 1) as u32) << 16) | lid as u32;
+        cmd.cdw10 = cdw10;
         let now = cpu::now_nanos();
         self.command_started_beside(now);
         self.background.admin = Some(AdminCommand {
@@ -384,7 +389,7 @@ pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result
                 return if wait { Poll::Pending } else { Poll::Ready(Err(error)) };
             }
             disk.check_at(controller.epoch())?;
-            controller.begin_io(nsid, sector, &request, reply.clone())?;
+            controller.begin_io(nsid, sector, &request, Arc::clone(&reply))?;
             if let Request::Write { flush: false, .. } = request {
                 disk.wrote(controller.epoch());
             }
@@ -409,17 +414,7 @@ pub(crate) async fn transfer(
 ) -> Result<()> {
     let mut disk = *disk;
     let (controller, _, sector) = locate(disk.index, offset as u64, data.len() as u64)?;
-    if !matches!(sector, 512 | 4096)
-        || offset % PAGE != 0
-        || data.is_empty()
-        || data.len() % PAGE != 0
-    {
-        return Err("invalid NVMe page range");
-    }
-    let chunk = controller.max_xfer_bytes.min(128 * 1024) / PAGE * PAGE;
-    if chunk == 0 {
-        return Err("invalid NVMe transfer limit");
-    }
+    let chunk = validate_nvme_page_transfer(sector, offset, data.len(), controller.max_xfer_bytes)?;
     for (i, part) in data.chunks_mut(chunk).enumerate() {
         let offset = (offset + i * chunk) as u64;
         if write {
@@ -447,7 +442,7 @@ pub(super) async fn admin_log(ctrl_idx: usize, lid: u8, len: usize) -> Result<Ve
             if controller.background.has_admin() || controller.background.io_is_slow(cpu::now_nanos()) {
                 return Poll::Pending;
             }
-            if let Err(error) = controller.begin_admin_log(lid, len, reply.clone()) {
+            if let Err(error) = controller.begin_admin_log(lid, len, Arc::clone(&reply)) {
                 return Poll::Ready(Err(error));
             }
             submitted = true;

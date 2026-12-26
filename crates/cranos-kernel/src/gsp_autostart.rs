@@ -18,6 +18,9 @@ use cranos_runtime::gpu_startup_policy::{
     GpuHostCapabilities, GpuStartupDecision, GpuStartupInputs, GpuStartupMode, SharedServiceState,
     evaluate_gpu_startup, select_gpu_startup_mode,
 };
+use cranos_runtime::kernel_wregs_gsp_nvbg_vrb_hotpath::{
+    decode_tristate_flag, encode_tristate_flag,
+};
 
 use crate::cpu;
 use crate::ext4;
@@ -47,16 +50,12 @@ static IVRS_AVAIL: AtomicU8 = AtomicU8::new(0);
 
 /// Returns the cached `gpu-service` image/asset probe result, or `None` if not yet probed.
 pub fn gpu_service_image_available() -> Option<bool> {
-    match GPU_SERVICE_IMAGE_AVAIL.load(Ordering::Acquire) {
-        1 => Some(false),
-        2 => Some(true),
-        _ => None,
-    }
+    decode_tristate_flag(GPU_SERVICE_IMAGE_AVAIL.load(Ordering::Acquire))
 }
 
 /// Caches the probed availability of `gpu-service` boot assets for this boot.
 pub fn set_gpu_service_image_available(avail: bool) {
-    GPU_SERVICE_IMAGE_AVAIL.store(if avail { 2 } else { 1 }, Ordering::Release);
+    GPU_SERVICE_IMAGE_AVAIL.store(encode_tristate_flag(avail), Ordering::Release);
 }
 
 /// Non-blocking check for `gpu-service` disk image, graphics kernel, and initramfs assets.
@@ -87,15 +86,12 @@ pub fn probe_gpu_service_assets_sync() -> bool {
 }
 
 fn ivrs_available_cached() -> bool {
-    match IVRS_AVAIL.load(Ordering::Acquire) {
-        1 => false,
-        2 => true,
-        _ => {
-            let ok = iommu::probe_ivrs().is_ok();
-            IVRS_AVAIL.store(if ok { 2 } else { 1 }, Ordering::Release);
-            ok
-        }
+    if let Some(cached) = decode_tristate_flag(IVRS_AVAIL.load(Ordering::Acquire)) {
+        return cached;
     }
+    let ok = iommu::probe_ivrs().is_ok();
+    IVRS_AVAIL.store(encode_tristate_flag(ok), Ordering::Release);
+    ok
 }
 
 /// Captures live hardware and system capabilities without consulting any persisted last-owner state.
@@ -206,6 +202,16 @@ impl GspAutoStart {
         }
     }
 
+    fn begin_clear_crash_mark(&mut self, fallback_done: &'static str) {
+        if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
+            let mut look = Look::new();
+            look.start(async move { fat32::wait_result(num).await });
+            self.phase = AutoStartPhase::ClearingCrashMark(look);
+        } else {
+            self.phase = AutoStartPhase::Done(fallback_done);
+        }
+    }
+
     /// Advances asynchronous post-desktop GPU startup by one non-blocking desktop pass.
     /// Returns `true` if desktop UI GPU status changed and should redraw.
     #[allow(clippy::too_many_arguments)]
@@ -222,12 +228,8 @@ impl GspAutoStart {
         match phase {
             AutoStartPhase::Done(reason) => {
                 if matches!(reason, "previous_crash_mark" | "init_failed") && nvgpu::is_ready() {
-                    if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
-                        let mut look = Look::new();
-                        look.start(async move { fat32::wait_result(num).await });
-                        self.phase = AutoStartPhase::ClearingCrashMark(look);
-                        return false;
-                    }
+                    self.begin_clear_crash_mark(reason);
+                    return false;
                 }
                 self.phase = AutoStartPhase::Done(reason);
                 false
@@ -499,13 +501,7 @@ impl GspAutoStart {
                     return false;
                 }
                 if let Some(reason) = cancelled_reason {
-                    if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
-                        let mut clear_look = Look::new();
-                        clear_look.start(async move { fat32::wait_result(num).await });
-                        self.phase = AutoStartPhase::ClearingCrashMark(clear_look);
-                    } else {
-                        self.phase = AutoStartPhase::Done(reason);
-                    }
+                    self.begin_clear_crash_mark(reason);
                     return false;
                 }
                 // Re-check live preconditions before touching GPU hardware in case a graphics
@@ -532,13 +528,7 @@ impl GspAutoStart {
                     | GpuStartupDecision::Skip(_)
                     | GpuStartupDecision::Wait => {
                         // Never touched GPU hardware; remove the armed mark cleanly.
-                        if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
-                            let mut clear_look = Look::new();
-                            clear_look.start(async move { fat32::wait_result(num).await });
-                            self.phase = AutoStartPhase::ClearingCrashMark(clear_look);
-                        } else {
-                            self.phase = AutoStartPhase::Done("preempted");
-                        }
+                        self.begin_clear_crash_mark("preempted");
                     }
                 }
                 false
@@ -553,13 +543,7 @@ impl GspAutoStart {
                     kprintln!(
                         "[nvgpu] auto-start cancelled before hardware touch (graphics service starting)"
                     );
-                    if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
-                        let mut clear_look = Look::new();
-                        clear_look.start(async move { fat32::wait_result(num).await });
-                        self.phase = AutoStartPhase::ClearingCrashMark(clear_look);
-                    } else {
-                        self.phase = AutoStartPhase::Done("preempted");
-                    }
+                    self.begin_clear_crash_mark("preempted");
                     return false;
                 }
                 let Some(res) = job.poll() else {
@@ -578,13 +562,7 @@ impl GspAutoStart {
                                 crate::effective_gpu_status(true, gpu_bridge::desktop_status());
                             s.notify();
                         }
-                        if let Ok(num) = fat32::remove_later(CRASH_MARK_PATH) {
-                            let mut clear_look = Look::new();
-                            clear_look.start(async move { fat32::wait_result(num).await });
-                            self.phase = AutoStartPhase::ClearingCrashMark(clear_look);
-                        } else {
-                            self.phase = AutoStartPhase::Done("ready");
-                        }
+                        self.begin_clear_crash_mark("ready");
                         true
                     }
                     Err(err) => {

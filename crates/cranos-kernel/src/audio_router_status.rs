@@ -1,12 +1,16 @@
 // Kernel status and selftest endpoints for the unified hotplug audio router and VR/speakers
 // sink arbiter (`GET /audio/router/status` and `POST /audio/router/selftest`, #274 / #279 / #1).
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
 use cranos_runtime::audio::OutputSink;
 use cranos_runtime::audio_router::{
     AudioEndpoint, AudioQuantum, AudioRouter, AudioRouterSelftestReport, EndpointId, EndpointKind,
     EndpointState, OutputRouteMode, run_selftest,
+};
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    AudioRouterStatusView, audio_route_mode_label, write_audio_router_selftest_json_into,
+    write_audio_router_status_json_into,
 };
 
 use crate::sync::SpinMutex;
@@ -93,51 +97,39 @@ fn live_router_view() -> AudioRouter {
 pub(crate) fn status_json() -> String {
     let router = live_router_view();
     let snap = router.snapshot();
-    let mode_str = match snap.active_output_mode {
-        Some(OutputRouteMode::SingleActive(_)) => "single_active",
-        Some(OutputRouteMode::DualMirror { .. }) => "dual_mirror",
-        None => "none",
+    let (selftest_runs, last_selftest) = {
+        let guard = AUDIO_ROUTER_STATUS.lock();
+        (guard.runs, guard.last_report)
     };
-
-    let guard = AUDIO_ROUTER_STATUS.lock();
-    let last_selftest = match &guard.last_report {
-        Some(rep) => {
-            let trimmed = rep.to_json();
-            String::from(trimmed.trim_end())
-        }
-        None => String::from("null"),
-    };
-
-    format!(
-        "{{\"ok\":true,\"route_mode\":\"{}\",\"active_output\":{},\"active_input\":{},\"routable_endpoints\":{},\"hardware_mic_mute\":{},\"quantum_frames\":{},\"sample_rate_hz\":{},\"duck_pct\":{},\"last_reason\":\"{}\",\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-        mode_str,
-        snap.active_output.map_or(0, |id| id.0),
-        snap.active_input.map_or(0, |id| id.0),
-        snap.routable_endpoints,
-        snap.hardware_mic_mute,
-        snap.pacing.quantum.frames(),
-        snap.pacing.sample_rate_hz,
-        router.ducking_config().duck_pct,
-        snap.last_route_reason.as_str(),
-        guard.runs,
+    let view = AudioRouterStatusView {
+        route_mode: audio_route_mode_label(snap.active_output_mode),
+        active_output: snap.active_output.map_or(0, |id| id.0),
+        active_input: snap.active_input.map_or(0, |id| id.0),
+        routable_endpoints: snap.routable_endpoints,
+        hardware_mic_mute: snap.hardware_mic_mute,
+        quantum_frames: snap.pacing.quantum.frames(),
+        sample_rate_hz: snap.pacing.sample_rate_hz,
+        duck_pct: router.ducking_config().duck_pct,
+        last_reason: snap.last_route_reason.as_str(),
+        selftest_runs,
         last_selftest,
-    )
+    };
+    let mut out = String::with_capacity(420);
+    write_audio_router_status_json_into(&mut out, &view);
+    out
 }
 
 // Runs `cranos_runtime::audio_router::run_selftest` inside kernel space and returns JSON.
 pub(crate) fn selftest_json() -> Result<String, String> {
     let report = run_selftest();
     let ok = report.ok;
-    let json = report.to_json();
     let runs = {
         let mut guard = AUDIO_ROUTER_STATUS.lock();
         guard.runs = guard.runs.saturating_add(1);
         guard.last_report = Some(report);
         guard.runs
     };
-    let with_runs = match json.trim_end().strip_suffix('}') {
-        Some(prefix) => format!("{prefix},\"runs\":{runs}}}\n"),
-        None => json,
-    };
-    if ok { Ok(with_runs) } else { Err(with_runs) }
+    let mut out = String::with_capacity(224);
+    write_audio_router_selftest_json_into(&mut out, &report, runs);
+    if ok { Ok(out) } else { Err(out) }
 }

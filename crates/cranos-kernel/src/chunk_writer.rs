@@ -10,6 +10,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::nvme::{OpenDisk, Piece, Stream, Ticket};
 use crate::spare_work::{self, Work};
 use crate::sync::SpinMutex;
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    chunk_writer_next_take, count_chunk_parts, validate_chunk_places_fit,
+};
 
 /// So many parts have a buffer at one time. The loads can use the other buffers.
 const OPEN: usize = 8;
@@ -66,15 +69,15 @@ impl<T: Data> ChunkWriter<T> {
 
     /// Takes a block for these places on the disk.
     pub fn add(&mut self, places: Vec<(u64, usize)>, block: T) -> Result<()> {
-        if places.iter().map(|place| place.1).sum::<usize>() != block.bytes().len() {
-            return Err("a block does not fit to its places");
-        }
+        validate_chunk_places_fit(&places, block.bytes().len())?;
+        self.parts.reserve(count_chunk_parts(&places, self.piece));
         let block = Arc::new(block);
         let mut at = 0;
         for (mut place, mut len) in places {
             while len > 0 {
-                let take = len.min(self.piece);
-                self.parts.push_back(Part { place, len: take, block: block.clone(), at });
+                let take = chunk_writer_next_take(len, self.piece);
+                self.parts
+                    .push_back(Part { place, len: take, block: Arc::clone(&block), at });
                 (place, len, at) = (place + take as u64, len - take, at + take);
             }
         }
@@ -103,12 +106,13 @@ impl<T: Data> ChunkWriter<T> {
             };
             self.running.push(ticket);
         }
-        let mut works = Vec::new();
+        let max_new = OPEN.saturating_sub(self.open).min(self.parts.len());
+        let mut works = Vec::with_capacity(max_new);
         while self.open < OPEN && !self.parts.is_empty() {
             let Some(blank) = self.stream.blank()? else { break };
             let Some(Part { place, len, block, at }) = self.parts.pop_front() else { break };
             self.open += 1;
-            let shared = self.shared.clone();
+            let shared = Arc::clone(&self.shared);
             works.push(Work::new(move || {
                 if !shared.left.load(Ordering::Relaxed) {
                     let piece = blank.fill(&block.bytes()[at..at + len]);

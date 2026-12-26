@@ -8,6 +8,9 @@ use alloc::sync::Arc;
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::task::Poll;
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    apply_fat32_queued_change, validate_fat32_write_len,
+};
 use cranos_runtime::write_queue::{Change, ChangeKind, QueuedFile, WriteQueue};
 use std::sync::{Mutex, MutexGuard};
 
@@ -28,9 +31,7 @@ fn queue() -> MutexGuard<'static, WriteQueue> {
 /// Replaces a small file in the background. All readers get the new contents at once. They are on the disk
 /// when [`is_saving`] is false. See [`take_failure`] for a disk that does not take them.
 pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
-    if data.len() > MAX_SAFE_WRITE_BYTES {
-        return Err("ESP write exceeds size limit");
-    }
+    validate_fat32_write_len(data.len(), MAX_SAFE_WRITE_BYTES, "ESP write exceeds size limit")?;
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
     queue().push(Change {
@@ -44,9 +45,7 @@ pub(crate) fn save(path: &str, data: &[u8]) -> Result<()> {
 /// `free` bytes free. An older file stays, and the result is then [`super::EXISTS`]. Returns the number for
 /// [`result`]. The caller tells the person about a failure.
 pub(crate) fn save_new(path: &str, data: Arc<Vec<u8>>, free: u64) -> Result<u64> {
-    if data.len() > u32::MAX as usize {
-        return Err("FAT32 write exceeds size limit");
-    }
+    validate_fat32_write_len(data.len(), u32::MAX as usize, "FAT32 write exceeds size limit")?;
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
     let mut queue = queue();
@@ -71,9 +70,7 @@ pub(crate) fn replace_only_later(path: &str, data: Arc<Vec<u8>>) -> Result<u64> 
 }
 
 fn push(path: &str, data: Arc<Vec<u8>>, limit: usize, kind: ChangeKind) -> Result<u64> {
-    if data.len() > limit || data.len() > u32::MAX as usize {
-        return Err("ESP write exceeds size limit");
-    }
+    validate_fat32_write_len(data.len(), limit, "ESP write exceeds size limit")?;
     let (volume, rel) = resolve_esp(path)?;
     split_name(&rel)?;
     let mut queue = queue();
@@ -213,7 +210,7 @@ pub(super) enum Queued {
 /// Latest queued visibility of `path` (contents or pending removal).
 pub(super) fn newest_state(path: &str) -> Option<Queued> {
     match queue().newest_state(path) {
-        Some(QueuedFile::Data(data)) => Some(Queued::Data(data.clone())),
+        Some(QueuedFile::Data(data)) => Some(Queued::Data(Arc::clone(data))),
         Some(QueuedFile::Removed) => Some(Queued::Removed),
         None => None,
     }
@@ -222,17 +219,12 @@ pub(super) fn newest_state(path: &str) -> Option<Queued> {
 /// Adds the changes to the list of a folder. An entry has a name, a mark for a folder and a size.
 pub(super) fn show_changes(folder: &str, items: &mut Vec<(String, bool, u32)>) {
     for change in queue().files() {
-        let Some((_, name)) = change.path.rsplit_once('/').filter(|(parent, _)| parent.eq_ignore_ascii_case(folder)) else {
-            continue;
-        };
-        if change.kind == ChangeKind::Remove {
-            items.retain(|item| !item.0.eq_ignore_ascii_case(name));
-            continue;
-        }
-        let size = change.data.len() as u32;
-        match items.iter_mut().find(|item| item.0.eq_ignore_ascii_case(name)) {
-            Some(item) => item.2 = size,
-            None => items.push((name.into(), false, size)),
-        }
+        apply_fat32_queued_change(
+            folder,
+            &change.path,
+            change.kind == ChangeKind::Remove,
+            change.data.len(),
+            items,
+        );
     }
 }

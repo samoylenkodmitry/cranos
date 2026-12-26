@@ -5,6 +5,7 @@ use super::disk::{OpenDisk, locate};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{NvmeJobSpan, plan_nvme_job_span};
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -102,7 +103,7 @@ impl OpenDisk {
     /// Reads to the end of `data`.
     pub async fn append_later(&mut self, mut at: u64, mut len: usize, data: &mut Vec<u8>) -> Result<()> {
         while len > 0 {
-            let Span { start, len: whole, skip, take } = span(self, at, len)?;
+            let NvmeJobSpan { start, len: whole, skip, take } = span(self, at, len)?;
             let sectors = command(self, Request::Read { offset: start, len: whole }).await?;
             if data.is_empty() && take == whole {
                 *data = sectors;
@@ -127,32 +128,18 @@ impl OpenDisk {
     }
 }
 
-/// The whole sectors of one command. The request needs `take` bytes after the first `skip` bytes.
-struct Span {
-    start: u64,
-    len: usize,
-    skip: usize,
-    take: usize,
-}
-
-fn span(disk: &OpenDisk, at: u64, len: usize) -> Result<Span> {
+fn span(disk: &OpenDisk, at: u64, len: usize) -> Result<NvmeJobSpan> {
     let (controller, _, sector) = locate(disk.index, at, len as u64)?;
-    let skip = (at % sector as u64) as usize;
-    let limit = controller.max_xfer_bytes / sector * sector;
-    if limit == 0 {
-        return Err("invalid NVMe transfer limit");
-    }
-    let whole = (skip + len).next_multiple_of(sector).min(limit);
-    Ok(Span {
-        start: at - skip as u64,
-        len: whole,
-        skip,
-        take: len.min(whole - skip),
-    })
+    plan_nvme_job_span(at, len, sector, controller.max_xfer_bytes)
 }
 
 async fn read(disk: &mut OpenDisk, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {
-    let mut data = Vec::new();
+    let mut data = if ranges.len() > 1 {
+        let total = ranges.iter().fold(0usize, |acc, &(_, l)| acc.saturating_add(l));
+        Vec::with_capacity(total)
+    } else {
+        Vec::new()
+    };
     for &(at, len) in ranges {
         disk.append_later(at, len, &mut data).await?;
     }
@@ -162,7 +149,7 @@ async fn read(disk: &mut OpenDisk, ranges: &[(u64, usize)]) -> Result<Vec<u8>> {
 async fn write(disk: &mut OpenDisk, ranges: &[(u64, usize)], mut data: &[u8]) -> Result<()> {
     for &(mut at, mut len) in ranges {
         while len > 0 {
-            let Span { start, len: whole, skip, take } = span(disk, at, len)?;
+            let NvmeJobSpan { start, len: whole, skip, take } = span(disk, at, len)?;
             let (part, rest) = data.split_at_checked(take).ok_or("invalid NVMe transfer")?;
             let mut sectors;
             // Partial sectors keep their other bytes.

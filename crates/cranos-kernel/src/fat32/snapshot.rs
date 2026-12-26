@@ -4,7 +4,10 @@ use super::{
     FAT32_EOC, FAT32_MASK, Fat32Volume, FatDirEntry, NOT_FOUND, Ordering, REVISION, resolve_esp,
 };
 use crate::nvme;
-use alloc::collections::BTreeSet;
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    ClusterSeenSet, locate_fat32_entry, plan_snapshot_page_window, should_stop_cluster_run,
+    split_snapshot_path,
+};
 
 const PAGE: usize = 4096;
 type Result<T> = core::result::Result<T, &'static str>;
@@ -18,7 +21,7 @@ pub(crate) struct Snapshot {
 
 /// Reads one file of the boot partition while the desktop goes on. A change of the partition starts it again.
 pub(crate) async fn read_complete_later(path: &str, limit: usize) -> Result<Vec<u8>> {
-    let (folder, name) = path.rsplit_once('/').unwrap_or(("/esp", path));
+    let (folder, name) = split_snapshot_path(path);
     for _ in 0..3 {
         let revision = super::settled().await;
         let result = async { Snapshot::open(folder).await?.file(name, limit).await }.await;
@@ -68,41 +71,38 @@ impl Snapshot {
     }
 
     async fn bytes(&self, offset: u64, count: usize) -> Result<Vec<u8>> {
-        let offset = usize::try_from(offset).map_err(|_| "FAT offset overflow")?;
-        let skip = offset % PAGE;
-        let size = (skip + count).next_multiple_of(PAGE);
-        let mut pages = vec![0; size];
+        let win = plan_snapshot_page_window(offset, count, PAGE)?;
+        let mut pages = vec![0; win.read_size];
         let disk = nvme::OpenDisk::new(self.volume.disk_idx)?;
-        nvme::background::transfer(&disk, offset - skip, &mut pages, false).await?;
+        nvme::background::transfer(&disk, win.aligned_offset, &mut pages, false).await?;
         if !self.current() {
             return Err("FAT revision changed");
         }
-        if skip != 0 {
-            pages.copy_within(skip..skip + count, 0);
+        if win.skip != 0 {
+            pages.copy_within(win.skip..win.skip + count, 0);
         }
         pages.truncate(count);
         Ok(pages)
     }
 
     async fn next(&mut self, cluster: u32) -> Result<u32> {
-        let start = self.volume.fat_byte_start;
-        let relative = u64::from(cluster) * 4;
-        if relative + 4 > self.volume.fat_bytes {
-            return Err("cluster outside FAT");
-        }
-        let address = start + relative;
-        let page = address & !(PAGE as u64 - 1);
-        if self.fat.as_ref().is_none_or(|(p, _)| *p != page) {
-            self.fat = Some((page, self.bytes(page, PAGE).await?));
+        let loc = locate_fat32_entry(
+            self.volume.fat_byte_start,
+            self.volume.fat_bytes,
+            cluster,
+            PAGE as u64,
+        )?;
+        if self.fat.as_ref().is_none_or(|(p, _)| *p != loc.page) {
+            self.fat = Some((loc.page, self.bytes(loc.page, PAGE).await?));
         }
         let (_, bytes) = self.fat.as_ref().unwrap();
-        Ok(super::le32(bytes, (address - page) as usize) & FAT32_MASK)
+        Ok(super::le32(bytes, loc.offset_in_page) & FAT32_MASK)
     }
 
     async fn load_directory(&mut self, mut cluster: u32) -> Result<()> {
         self.entries.clear();
         let mut parts = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = ClusterSeenSet::new();
         for _ in 0..64 {
             if !seen.insert(cluster) {
                 return Err("cyclic FAT directory");
@@ -127,7 +127,7 @@ impl Snapshot {
             return Err("invalid file type or length");
         }
         let mut cluster = entry.first_cluster;
-        let mut seen = BTreeSet::new();
+        let mut seen = ClusterSeenSet::new();
         let mut out = Vec::with_capacity(size);
         let step = self.volume.cluster_bytes;
         // Adjacent clusters share a single bounded read. Do not cross a
@@ -148,9 +148,9 @@ impl Snapshot {
                 if next >= FAT32_EOC {
                     return Err("truncated FAT file");
                 }
-                let adjacent = next == cluster + 1;
+                let stop = should_stop_cluster_run(next, cluster, count, 128 * 1024);
                 cluster = next;
-                if !adjacent || count >= 128 * 1024 {
+                if stop {
                     break;
                 }
             }

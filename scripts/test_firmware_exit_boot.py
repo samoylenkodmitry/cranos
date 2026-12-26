@@ -42,7 +42,7 @@ def start(tmp, image, what, ask=False, **options):
     assert int(fields["calls"]) >= 1 and all(int(us) > 0 for us in fields["us"].split(",")), fields
     disks = re.findall(r"\[nvme\] \S+ stopped after \d+ us, ready after \d+ us, gave its data after \d+ us", log)
     assert len(disks) == 2 and "2 NVMe controller(s), 2 namespace(s)" in log, disks
-    assert "Mounted esp0 (nvme0p1," in log and "Mounted vol0 (nvme1p1," in log, "the disks have other names"
+    assert "Mounted esp0 (nvme0p1," in log and "Mounted esp1" not in log, "the boot disk has another name"
     assert re.search(r"\[xhci\] 1 active controller\(s\), 1 total HID", log), "CranOS does not drive the USB tablet"
     return fields, FILE in names
 

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The rate of the time stamp counter (TSC), measured against the timer of ACPI.
 //!
 //! The first rate comes from the processor or from very short measurements. It can be wrong by more
@@ -7,7 +8,7 @@
 //! The firmware or the host of a virtual machine can stop the processor at any moment. The TSC goes on
 //! during such a pause. A measurement with a pause gives a rate that is too high.
 
-use alloc::{format, string::String};
+use alloc::string::String;
 
 /// No processor with AVX2 has a rate outside of these limits.
 const POSSIBLE_HZ: core::ops::RangeInclusive<u64> = 400_000_000..=10_000_000_000;
@@ -97,7 +98,12 @@ impl First {
                 continue;
             }
             match lowest {
-                Some(other) if !differs(hz, other, SHORT_PPM) => return Some(Self { hz: hz.min(other), agree: true }),
+                Some(other) if !differs(hz, other, SHORT_PPM) => {
+                    return Some(Self {
+                        hz: hz.min(other),
+                        agree: true,
+                    });
+                }
                 Some(other) if other < hz => {}
                 _ => lowest = Some(hz),
             }
@@ -166,12 +172,22 @@ impl Check {
         let error = (self.start.width() + now.width()) / 2 + 2 * self.expected / TIMER_HZ;
         let allowed = cycles / 1_000_000 * if loose { LOOSE_ERROR_PPM } else { ERROR_PPM };
         if allowed < error || self.far.is_some_and(|before| cycles < 4 * before) {
-            return if last { Rate::Unusable(self.shown) } else { Rate::Early };
+            return if last {
+                Rate::Unusable(self.shown)
+            } else {
+                Rate::Early
+            };
         }
-        let hz = (cycles as u128 * TIMER_HZ as u128).checked_div(self.ticks as u128).unwrap_or(0);
+        let hz = (cycles as u128 * TIMER_HZ as u128)
+            .checked_div(self.ticks as u128)
+            .unwrap_or(0);
         let hz = u64::try_from(hz).unwrap_or(0);
         self.shown = hz;
-        let limit = if self.far.is_some() { AGREE_PPM } else { FAR_PPM };
+        let limit = if self.far.is_some() {
+            AGREE_PPM
+        } else {
+            FAR_PPM
+        };
         if self.sure && !differs(hz, self.expected, limit) {
             return Rate::Found(hz);
         }
@@ -187,11 +203,33 @@ impl Check {
     }
 }
 
-/// The rates of the processor clock as a person reads them. `source` gave the first rate, `timer` is the
-/// last result of the ACPI timer or zero, and the clock runs with `used`. `runs` is true before the end
-/// of the check.
-pub fn text(source: &str, first: First, timer: u64, used: u64, runs: bool) -> String {
-    let mhz = |hz: u64| format!("{}.{} MHz", hz / 1_000_000, hz / 100_000 % 10);
+fn push_mhz(out: &mut String, hz: u64) {
+    let mut whole = hz / 1_000_000;
+    let tenths = ((hz / 100_000) % 10) as u8;
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (whole % 10) as u8;
+        whole /= 10;
+        if whole == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+    let tail = [b'.', b'0' + tenths];
+    if let Ok(s) = core::str::from_utf8(&tail) {
+        out.push_str(s);
+    }
+    out.push_str(" MHz");
+}
+
+/// Formats processor clock summary text into `out`, reusing its capacity with zero steady-state
+/// heap allocations.
+pub fn text_into(source: &str, first: First, timer: u64, used: u64, runs: bool, out: &mut String) {
+    out.clear();
     let source = match source {
         "crystal" => "the processor (CPUID 15h)",
         "base_mhz" => "the processor (CPUID 16h)",
@@ -200,15 +238,43 @@ pub fn text(source: &str, first: First, timer: u64, used: u64, runs: bool) -> St
         "pit" => "the PIT timer",
         _ => "a fixed value",
     };
-    let doubt = if first.agree { "" } else { " The first measurements did not agree." };
-    let first = mhz(first.hz);
-    let used_text = mhz(used);
+    push_mhz(out, used);
+    out.push_str(", from ");
     match timer {
-        _ if runs => format!("{used_text}, from {source}. The check with a second timer runs.{doubt}"),
-        0 => format!("{used_text}, from {source}. No second timer checked it.{doubt}"),
-        timer if timer == used => format!("{used_text}, from the ACPI timer. At the start {source} gave {first}.{doubt}"),
-        timer => format!("{used_text}, from {source}. The ACPI timer gave {} and did not repeat it.{doubt}", mhz(timer)),
+        _ if runs => {
+            out.push_str(source);
+            out.push_str(". The check with a second timer runs.");
+        }
+        0 => {
+            out.push_str(source);
+            out.push_str(". No second timer checked it.");
+        }
+        timer if timer == used => {
+            out.push_str("the ACPI timer. At the start ");
+            out.push_str(source);
+            out.push_str(" gave ");
+            push_mhz(out, first.hz);
+            out.push('.');
+        }
+        timer => {
+            out.push_str(source);
+            out.push_str(". The ACPI timer gave ");
+            push_mhz(out, timer);
+            out.push_str(" and did not repeat it.");
+        }
     }
+    if !first.agree {
+        out.push_str(" The first measurements did not agree.");
+    }
+}
+
+/// The rates of the processor clock as a person reads them. `source` gave the first rate, `timer` is the
+/// last result of the ACPI timer or zero, and the clock runs with `used`. `runs` is true before the end
+/// of the check.
+pub fn text(source: &str, first: First, timer: u64, used: u64, runs: bool) -> String {
+    let mut out = String::with_capacity(128);
+    text_into(source, first, timer, used, runs, &mut out);
+    out
 }
 
 /// Returns true when a guest from a boot with the rate `a` keeps the right time in a boot with `b`.
@@ -226,7 +292,11 @@ pub fn guest_ratio(guest_hz: u64, hz: u64) -> u64 {
     }
     let ratio = ((guest_hz as u128) << 32) / hz as u128;
     // The processor takes 8 bits before the point.
-    if ratio >> 40 == 0 && ratio != 0 { ratio as u64 } else { ONE }
+    if ratio >> 40 == 0 && ratio != 0 {
+        ratio as u64
+    } else {
+        ONE
+    }
 }
 
 pub fn scale(tsc: u64, ratio: u64) -> u64 {
@@ -262,7 +332,10 @@ impl Clock {
     /// the same moment.
     pub fn moment(&self, read_tsc: impl FnOnce() -> u64) -> Moment {
         let tsc = read_tsc();
-        Moment { tsc, ns: self.now(tsc) }
+        Moment {
+            tsc,
+            ns: self.now(tsc),
+        }
     }
 
     #[inline]
@@ -273,6 +346,10 @@ impl Clock {
 
     /// Goes on at `tsc` with another rate. The time does not jump.
     pub fn with_rate(&self, tsc: u64, hz: u64) -> Self {
-        Self { tsc, ns: self.now(tsc), hz }
+        Self {
+            tsc,
+            ns: self.now(tsc),
+            hz,
+        }
     }
 }

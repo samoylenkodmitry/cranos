@@ -210,7 +210,7 @@ impl ConfigBundle {
         let needed = estimate_encoded_size(&self.sections);
         out.clear();
         if out.capacity() < needed {
-            out.reserve(needed - out.capacity());
+            out.reserve(needed);
         }
         write_bundle_body(
             out,
@@ -223,6 +223,27 @@ impl ConfigBundle {
         let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
         Ok(())
+    }
+
+    /// Creates an empty bundle container suitable for reuse with [`Self::decode_into`].
+    pub const fn empty() -> Self {
+        Self {
+            version: CONFIG_BACKUP_VERSION,
+            export_mode: ExportMode::PortableNoSecrets,
+            created_epoch_secs: 0,
+            sections: Vec::new(),
+            bundle_sha256: [0u8; 32],
+        }
+    }
+
+    /// Strictly decodes and authenticates a `CRNBCK01` wire buffer into reusable `out`, reusing
+    /// `out.sections` and section payload buffer capacities for zero steady-state allocations.
+    pub fn decode_into(
+        bytes: &[u8],
+        store: Option<&ConfigStore>,
+        out: &mut Self,
+    ) -> Result<(), BackupError> {
+        decode_bundle_into_inner(bytes, store, out)
     }
 
     /// Encodes this bundle into an authenticated `CRNBCK01` wire buffer with trailing CRC32.
@@ -244,13 +265,23 @@ impl ConfigBundle {
     /// SHA-256 tampering, duplicate domains, oversized payloads, empty encryption envelope tags,
     /// and any `contains_secrets == true` section under [`ExportMode::PortableNoSecrets`].
     pub fn decode(bytes: &[u8]) -> Result<Self, BackupError> {
-        decode_bundle_inner(bytes, None)
+        let mut out = Self {
+            sections: Vec::with_capacity(MAX_DOMAINS),
+            ..Self::empty()
+        };
+        decode_bundle_into_inner(bytes, None, &mut out)?;
+        Ok(out)
     }
 
     /// Decodes a `CRNBCK01` bundle and additionally requires every section to match the target
     /// store's supported schema ceiling and expected magic tags.
     pub fn decode_for_store(bytes: &[u8], store: &ConfigStore) -> Result<Self, BackupError> {
-        decode_bundle_inner(bytes, Some(store))
+        let mut out = Self {
+            sections: Vec::with_capacity(MAX_DOMAINS),
+            ..Self::empty()
+        };
+        decode_bundle_into_inner(bytes, Some(store), &mut out)?;
+        Ok(out)
     }
 }
 
@@ -268,6 +299,14 @@ pub struct DryRunDiff {
 }
 
 impl DryRunDiff {
+    /// Clears all diff lists while retaining allocated buffer capacities for reuse.
+    pub fn clear(&mut self) {
+        self.added.clear();
+        self.updated.clear();
+        self.unchanged.clear();
+        self.rejected_incompatible.clear();
+    }
+
     /// Returns `true` only when zero domains are marked incompatible.
     pub fn can_apply_cleanly(&self) -> bool {
         self.rejected_incompatible.is_empty()
@@ -543,14 +582,15 @@ impl ConfigStore {
         })
     }
 
-    /// Previews what `apply_restore_atomic` would add, update, skip, or reject without mutating state.
-    pub fn preview_restore(&self, bundle: &ConfigBundle) -> DryRunDiff {
-        let mut diff = DryRunDiff::default();
+    /// Non-mutating restore preview writing results directly into reusable `diff` with zero heap
+    /// allocations once `diff` buffers have capacity.
+    pub fn preview_restore_into(&self, bundle: &ConfigBundle, diff: &mut DryRunDiff) {
+        diff.clear();
         if verify_bundle_integrity(bundle).is_err() {
             for sec in &bundle.sections {
                 diff.rejected_incompatible.push(sec.domain);
             }
-            return diff;
+            return;
         }
 
         for sec in &bundle.sections {
@@ -564,6 +604,12 @@ impl ConfigStore {
                 Some(_) => diff.updated.push(sec.domain),
             }
         }
+    }
+
+    /// Previews what `apply_restore_atomic` would add, update, skip, or reject without mutating state.
+    pub fn preview_restore(&self, bundle: &ConfigBundle) -> DryRunDiff {
+        let mut diff = DryRunDiff::default();
+        self.preview_restore_into(bundle, &mut diff);
         diff
     }
 
@@ -1281,33 +1327,52 @@ fn verify_wire_inner(bytes: &[u8], store: Option<&ConfigStore>) -> Result<usize,
     Ok(count)
 }
 
-fn decode_bundle_inner(
+fn decode_bundle_into_inner(
     bytes: &[u8],
     store: Option<&ConfigStore>,
-) -> Result<ConfigBundle, BackupError> {
-    let mut sections = Vec::with_capacity(MAX_DOMAINS);
-    let (version, export_mode, created_epoch_secs, _, bundle_sha256) = parse_bundle_wire_sections(
+    out: &mut ConfigBundle,
+) -> Result<(), BackupError> {
+    let mut count = 0usize;
+    let parsed = parse_bundle_wire_sections(
         bytes,
         store,
         |domain, magic, schema_version, contains_secrets, payload_sha256, payload_slice| {
-            sections.push(ConfigSection {
-                domain,
-                magic,
-                schema_version,
-                contains_secrets,
-                payload: payload_slice.to_vec(),
-                payload_sha256,
-            });
+            if let Some(slot) = out.sections.get_mut(count) {
+                slot.domain = domain;
+                slot.magic = magic;
+                slot.schema_version = schema_version;
+                slot.contains_secrets = contains_secrets;
+                slot.payload.clear();
+                slot.payload.extend_from_slice(payload_slice);
+                slot.payload_sha256 = payload_sha256;
+            } else {
+                out.sections.push(ConfigSection {
+                    domain,
+                    magic,
+                    schema_version,
+                    contains_secrets,
+                    payload: payload_slice.to_vec(),
+                    payload_sha256,
+                });
+            }
+            count += 1;
             Ok(())
         },
-    )?;
-    Ok(ConfigBundle {
-        version,
-        export_mode,
-        created_epoch_secs,
-        sections,
-        bundle_sha256,
-    })
+    );
+    match parsed {
+        Ok((version, export_mode, created_epoch_secs, _, bundle_sha256)) => {
+            out.sections.truncate(count);
+            out.version = version;
+            out.export_mode = export_mode;
+            out.created_epoch_secs = created_epoch_secs;
+            out.bundle_sha256 = bundle_sha256;
+            Ok(())
+        }
+        Err(e) => {
+            out.sections.clear();
+            Err(e)
+        }
+    }
 }
 
 fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {

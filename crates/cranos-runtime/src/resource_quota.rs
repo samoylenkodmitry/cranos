@@ -8,7 +8,6 @@
 //! optional LLM workloads without ever starving desktop rendering or core system services.
 
 use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
 /// Maximum concurrent tracked workloads accepted by [`ResourceArbiter`].
 pub const MAX_TRACKED_WORKLOADS: usize = 128;
@@ -349,23 +348,37 @@ impl RebalanceReport {
     /// with zero heap allocations once `out` has sufficient capacity.
     pub fn write_json_into(&self, out: &mut String) {
         out.clear();
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"total_ram_mib\":{},\"physical_cores\":{},\"usable_cores\":{},\"host_desktop_reserve_mib\":{},\"service_reserve_mib\":{},\"guest_pool_mib\":{},\"pressure\":\"{}\",\"effective_host_reserve_mib\":{},\"effective_service_reserve_mib\":{},\"available_guest_mib\":{},\"total_non_protected_target_mib\":{},\"total_non_protected_resident_mib\":{},\"total_balloon_reclaim_mib\":{},\"workloads\":[",
-            self.capacity.total_ram_mib,
-            self.capacity.physical_cores,
-            self.capacity.usable_cores,
-            self.capacity.host_desktop_reserve_mib,
-            self.capacity.service_reserve_mib,
-            self.capacity.guest_pool_mib,
-            self.pressure.as_str(),
-            self.effective_host_reserve_mib,
-            self.effective_service_reserve_mib,
-            self.available_guest_mib,
-            self.total_non_protected_target_mib,
-            self.total_non_protected_resident_mib,
-            self.total_non_protected_balloon_reclaim(),
-        );
+        let want = 288 + self.allocations.len().saturating_mul(192);
+        if out.capacity() < want {
+            out.reserve(want);
+        }
+        out.push_str("{\"ok\":true,\"total_ram_mib\":");
+        push_u64_dec(out, self.capacity.total_ram_mib);
+        out.push_str(",\"physical_cores\":");
+        push_u64_dec(out, self.capacity.physical_cores as u64);
+        out.push_str(",\"usable_cores\":");
+        push_u64_dec(out, self.capacity.usable_cores as u64);
+        out.push_str(",\"host_desktop_reserve_mib\":");
+        push_u64_dec(out, self.capacity.host_desktop_reserve_mib);
+        out.push_str(",\"service_reserve_mib\":");
+        push_u64_dec(out, self.capacity.service_reserve_mib);
+        out.push_str(",\"guest_pool_mib\":");
+        push_u64_dec(out, self.capacity.guest_pool_mib);
+        out.push_str(",\"pressure\":\"");
+        out.push_str(self.pressure.as_str());
+        out.push_str("\",\"effective_host_reserve_mib\":");
+        push_u64_dec(out, self.effective_host_reserve_mib);
+        out.push_str(",\"effective_service_reserve_mib\":");
+        push_u64_dec(out, self.effective_service_reserve_mib);
+        out.push_str(",\"available_guest_mib\":");
+        push_u64_dec(out, self.available_guest_mib);
+        out.push_str(",\"total_non_protected_target_mib\":");
+        push_u64_dec(out, self.total_non_protected_target_mib);
+        out.push_str(",\"total_non_protected_resident_mib\":");
+        push_u64_dec(out, self.total_non_protected_resident_mib);
+        out.push_str(",\"total_balloon_reclaim_mib\":");
+        push_u64_dec(out, self.total_non_protected_balloon_reclaim());
+        out.push_str(",\"workloads\":[");
         for (i, w) in self.allocations.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -375,21 +388,29 @@ impl RebalanceReport {
                 BalloonAction::Inflate { delta_mib } => ("inflate", delta_mib),
                 BalloonAction::Deflate { delta_mib } => ("deflate", delta_mib),
             };
-            let _ = write!(out, "{{\"id\":{},\"name\":\"", w.id.0);
+            out.push_str("{\"id\":");
+            push_u64_dec(out, w.id.0);
+            out.push_str(",\"name\":\"");
             escape_json_into(out, &w.name);
-            let _ = write!(
-                out,
-                "\",\"class\":\"{}\",\"resident_mib\":{},\"target_ram_mib\":{},\"balloon_target_mib\":{},\"balloon_action\":\"{}\",\"balloon_delta_mib\":{},\"over_quota_mib\":{},\"vcpu_cap\":{},\"cpu_share_permille\":{}}}",
-                w.class.as_str(),
-                w.resident_mib,
-                w.target_ram_mib,
-                w.balloon_target_mib,
-                action_str,
-                delta,
-                w.over_quota_mib,
-                w.vcpu_cap,
-                w.cpu_share_permille,
-            );
+            out.push_str("\",\"class\":\"");
+            out.push_str(w.class.as_str());
+            out.push_str("\",\"resident_mib\":");
+            push_u64_dec(out, w.resident_mib);
+            out.push_str(",\"target_ram_mib\":");
+            push_u64_dec(out, w.target_ram_mib);
+            out.push_str(",\"balloon_target_mib\":");
+            push_u64_dec(out, w.balloon_target_mib);
+            out.push_str(",\"balloon_action\":\"");
+            out.push_str(action_str);
+            out.push_str("\",\"balloon_delta_mib\":");
+            push_u64_dec(out, delta);
+            out.push_str(",\"over_quota_mib\":");
+            push_u64_dec(out, w.over_quota_mib);
+            out.push_str(",\"vcpu_cap\":");
+            push_u64_dec(out, w.vcpu_cap as u64);
+            out.push_str(",\"cpu_share_permille\":");
+            push_u64_dec(out, u64::from(w.cpu_share_permille));
+            out.push('}');
         }
         out.push_str("]}\n");
     }
@@ -597,10 +618,7 @@ impl ResourceArbiter {
     /// Promotes non-protected workload `id` to [`WorkloadClass::FocusedForeground`] while
     /// demoting any prior focused foreground workload to [`WorkloadClass::ActiveBackground`],
     /// rebalancing in place with zero heap allocations once warmed.
-    pub fn set_focus_in_place(
-        &mut self,
-        id: WorkloadId,
-    ) -> Result<&RebalanceReport, &'static str> {
+    pub fn set_focus_in_place(&mut self, id: WorkloadId) -> Result<&RebalanceReport, &'static str> {
         let Some(target_idx) = self.workloads.iter().position(|w| w.spec.id == id) else {
             return Err("unknown workload id");
         };
@@ -1235,16 +1253,41 @@ fn compute_cpu_shares_permille_into(
     }
 }
 
-fn escape_json_into(out: &mut String, s: &str) {
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push(' '),
-            c => out.push(c),
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+fn escape_json_into(out: &mut String, s: &str) {
+    if let Some(pos) = s
+        .as_bytes()
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\' || b >= 0x7F)
+    {
+        out.push_str(&s[..pos]);
+        for ch in s[pos..].chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+    } else {
+        out.push_str(s);
     }
 }

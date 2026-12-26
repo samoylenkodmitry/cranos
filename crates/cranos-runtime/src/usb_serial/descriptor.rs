@@ -1,4 +1,4 @@
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use crate::driver_sdk::UsbInterfaceDesc;
 use crate::usb_generic::is_reserved_usb_interface;
@@ -168,7 +168,20 @@ pub struct UsbSerialConfigDescriptor {
     pub ports: Vec<UsbSerialPortDesc>,
 }
 
-#[derive(Clone, Debug)]
+impl UsbSerialConfigDescriptor {
+    /// Creates an empty descriptor container suitable for reuse with
+    /// [`parse_usb_serial_config_into`] or [`discover_serial_ports_from_interfaces_into`].
+    pub const fn empty() -> Self {
+        Self {
+            vendor_id: 0,
+            product_id: 0,
+            total_interfaces: 0,
+            ports: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct RawIface {
     iface_num: u8,
     class: u8,
@@ -176,10 +189,27 @@ struct RawIface {
     acm_caps: u8,
     call_data_iface: Option<u8>,
     union_master: Option<u8>,
-    union_slaves: Vec<u8>,
+    union_first_slave: Option<u8>,
     bulk_in: Option<UsbSerialEndpoint>,
     bulk_out: Option<UsbSerialEndpoint>,
     interrupt_in: Option<UsbSerialEndpoint>,
+}
+
+impl RawIface {
+    const fn empty() -> Self {
+        Self {
+            iface_num: 0,
+            class: 0,
+            subclass: 0,
+            acm_caps: 0,
+            call_data_iface: None,
+            union_master: None,
+            union_first_slave: None,
+            bulk_in: None,
+            bulk_out: None,
+            interrupt_in: None,
+        }
+    }
 }
 
 fn validate_bulk_mps(
@@ -202,15 +232,14 @@ fn validate_bulk_mps(
     })
 }
 
-/// Parses and validates a complete USB Configuration Descriptor for CDC-ACM, FTDI, or CP210x.
-///
-/// Rejects truncated/malformed descriptors, reserved device classes, invalid bulk max packet
-/// sizes outside `8..=512`, missing Bulk IN/OUT endpoints, and broken CDC Union linkages.
-pub fn parse_usb_serial_config(
+/// Zero-allocation reusable-output variant of [`parse_usb_serial_config`] that populates `out`.
+pub fn parse_usb_serial_config_into(
     vendor_id: u16,
     product_id: u16,
     cfg: &[u8],
-) -> Result<UsbSerialConfigDescriptor, SerialError> {
+    out: &mut UsbSerialConfigDescriptor,
+) -> Result<(), SerialError> {
+    out.ports.clear();
     if vendor_id == 0 || product_id == 0 {
         return Err(SerialError::MalformedDescriptor(
             "zero vendor or product ID",
@@ -237,7 +266,8 @@ pub fn parse_usb_serial_config(
         ));
     }
 
-    let mut ifaces: Vec<RawIface> = Vec::new();
+    let mut ifaces = [RawIface::empty(); SERIAL_MAX_INTERFACES];
+    let mut iface_len = 0usize;
     let mut active_idx: Option<usize> = None;
     let mut pos = 0usize;
 
@@ -271,26 +301,21 @@ pub fn parse_usb_serial_config(
                     return Err(SerialError::UnsupportedDevice);
                 }
                 if alt == 0 {
-                    if ifaces.iter().any(|i| i.iface_num == iface_num)
-                        || ifaces.len() >= SERIAL_MAX_INTERFACES
+                    if ifaces[..iface_len].iter().any(|i| i.iface_num == iface_num)
+                        || iface_len >= SERIAL_MAX_INTERFACES
                     {
                         return Err(SerialError::MalformedDescriptor(
                             "duplicate or excessive alt-0 interface",
                         ));
                     }
-                    ifaces.push(RawIface {
+                    ifaces[iface_len] = RawIface {
                         iface_num,
                         class,
                         subclass,
-                        acm_caps: 0,
-                        call_data_iface: None,
-                        union_master: None,
-                        union_slaves: Vec::new(),
-                        bulk_in: None,
-                        bulk_out: None,
-                        interrupt_in: None,
-                    });
-                    active_idx = Some(ifaces.len() - 1);
+                        ..RawIface::empty()
+                    };
+                    active_idx = Some(iface_len);
+                    iface_len += 1;
                 } else {
                     active_idx = None;
                 }
@@ -341,8 +366,7 @@ pub fn parse_usb_serial_config(
                                     ));
                                 }
                                 iface.union_master = Some(master);
-                                iface.union_slaves.clear();
-                                iface.union_slaves.extend_from_slice(&desc[4..]);
+                                iface.union_first_slave = Some(desc[4]);
                             }
                             _ => {}
                         }
@@ -387,13 +411,107 @@ pub fn parse_usb_serial_config(
         pos += len;
     }
 
-    if ifaces.len() != usize::from(b_num_interfaces) {
+    if iface_len != usize::from(b_num_interfaces) {
         return Err(SerialError::MalformedDescriptor(
             "bNumInterfaces does not match parsed interfaces",
         ));
     }
 
-    build_ports_from_raw(vendor_id, product_id, b_num_interfaces, &ifaces)
+    build_ports_from_raw_into(
+        vendor_id,
+        product_id,
+        b_num_interfaces,
+        &ifaces[..iface_len],
+        out,
+    )
+}
+
+/// Parses and validates a complete USB Configuration Descriptor for CDC-ACM, FTDI, or CP210x.
+///
+/// Rejects truncated/malformed descriptors, reserved device classes, invalid bulk max packet
+/// sizes outside `8..=512`, missing Bulk IN/OUT endpoints, and broken CDC Union linkages.
+pub fn parse_usb_serial_config(
+    vendor_id: u16,
+    product_id: u16,
+    cfg: &[u8],
+) -> Result<UsbSerialConfigDescriptor, SerialError> {
+    let mut out = UsbSerialConfigDescriptor {
+        vendor_id,
+        product_id,
+        total_interfaces: 0,
+        ports: Vec::with_capacity(SERIAL_MAX_PORTS.min(4)),
+    };
+    parse_usb_serial_config_into(vendor_id, product_id, cfg, &mut out)?;
+    Ok(out)
+}
+
+fn convert_iface_desc(desc: &UsbInterfaceDesc) -> Result<RawIface, SerialError> {
+    if is_reserved_usb_interface(desc.class, desc.subclass, desc.protocol) {
+        return Err(SerialError::UnsupportedDevice);
+    }
+    let mut bulk_in = None;
+    let mut bulk_out = None;
+    for ep in &desc.endpoints {
+        if ep.is_bulk() {
+            let valid = validate_bulk_mps(ep.ep_addr, ep.mps, ep.interval)?;
+            if valid.is_in() && bulk_in.is_none() {
+                bulk_in = Some(valid);
+            } else if !valid.is_in() && bulk_out.is_none() {
+                bulk_out = Some(valid);
+            }
+        }
+    }
+    Ok(RawIface {
+        iface_num: desc.interface,
+        class: desc.class,
+        subclass: desc.subclass,
+        ..RawIface::empty()
+    }
+    .with_bulk(bulk_in, bulk_out))
+}
+
+impl RawIface {
+    const fn with_bulk(
+        mut self,
+        bulk_in: Option<UsbSerialEndpoint>,
+        bulk_out: Option<UsbSerialEndpoint>,
+    ) -> Self {
+        self.bulk_in = bulk_in;
+        self.bulk_out = bulk_out;
+        self
+    }
+}
+
+/// Zero-allocation reusable-output variant of [`discover_serial_ports_from_interfaces`].
+pub fn discover_serial_ports_from_interfaces_into(
+    vendor_id: u16,
+    product_id: u16,
+    interfaces: &[UsbInterfaceDesc],
+    out: &mut UsbSerialConfigDescriptor,
+) -> Result<(), SerialError> {
+    out.ports.clear();
+    if vendor_id == 0 || product_id == 0 || interfaces.is_empty() {
+        return Err(SerialError::UnsupportedDevice);
+    }
+    let total = interfaces[0].device_interface_count;
+    if interfaces.len() <= SERIAL_MAX_INTERFACES {
+        let mut raws = [RawIface::empty(); SERIAL_MAX_INTERFACES];
+        for (idx, desc) in interfaces.iter().enumerate() {
+            raws[idx] = convert_iface_desc(desc)?;
+        }
+        return build_ports_from_raw_into(
+            vendor_id,
+            product_id,
+            total,
+            &raws[..interfaces.len()],
+            out,
+        );
+    }
+    let mut raws = Vec::with_capacity(interfaces.len());
+    for desc in interfaces {
+        raws.push(convert_iface_desc(desc)?);
+    }
+    build_ports_from_raw_into(vendor_id, product_id, total, &raws, out)
 }
 
 /// Discovers USB serial ports directly from mediated [`UsbInterfaceDesc`] slices
@@ -403,59 +521,33 @@ pub fn discover_serial_ports_from_interfaces(
     product_id: u16,
     interfaces: &[UsbInterfaceDesc],
 ) -> Result<UsbSerialConfigDescriptor, SerialError> {
-    if vendor_id == 0 || product_id == 0 || interfaces.is_empty() {
-        return Err(SerialError::UnsupportedDevice);
-    }
-    let total = interfaces[0].device_interface_count;
-    let mut raws = Vec::with_capacity(interfaces.len());
-    for desc in interfaces {
-        if is_reserved_usb_interface(desc.class, desc.subclass, desc.protocol) {
-            return Err(SerialError::UnsupportedDevice);
-        }
-        let mut bulk_in = None;
-        let mut bulk_out = None;
-        for ep in &desc.endpoints {
-            if ep.is_bulk() {
-                let valid = validate_bulk_mps(ep.ep_addr, ep.mps, ep.interval)?;
-                if valid.is_in() && bulk_in.is_none() {
-                    bulk_in = Some(valid);
-                } else if !valid.is_in() && bulk_out.is_none() {
-                    bulk_out = Some(valid);
-                }
-            }
-        }
-        raws.push(RawIface {
-            iface_num: desc.interface,
-            class: desc.class,
-            subclass: desc.subclass,
-            acm_caps: 0,
-            call_data_iface: None,
-            union_master: None,
-            union_slaves: Vec::new(),
-            bulk_in,
-            bulk_out,
-            interrupt_in: None,
-        });
-    }
-    build_ports_from_raw(vendor_id, product_id, total, &raws)
+    let mut out = UsbSerialConfigDescriptor {
+        vendor_id,
+        product_id,
+        total_interfaces: 0,
+        ports: Vec::with_capacity(interfaces.len().min(SERIAL_MAX_PORTS)),
+    };
+    discover_serial_ports_from_interfaces_into(vendor_id, product_id, interfaces, &mut out)?;
+    Ok(out)
 }
 
-fn build_ports_from_raw(
+fn build_ports_from_raw_into(
     vendor_id: u16,
     product_id: u16,
     total_interfaces: u8,
     ifaces: &[RawIface],
-) -> Result<UsbSerialConfigDescriptor, SerialError> {
-    let mut ports = Vec::new();
-    let mut claimed_data_ifaces: Vec<u8> = Vec::new();
+    out: &mut UsbSerialConfigDescriptor,
+) -> Result<(), SerialError> {
+    out.ports.clear();
+    let mut claimed_bits = [0u64; 4];
 
     // 1. CDC-ACM pairs (02/02 communication + linked 0x0A CDC Data interface).
     for (idx, comm) in ifaces.iter().enumerate() {
         if comm.class != USB_CLASS_CDC || comm.subclass != CDC_SUBCLASS_ACM {
             continue;
         }
-        let (target_data_iface, union_verified) = if let Some(slave) = comm.union_slaves.first() {
-            (*slave, comm.union_master == Some(comm.iface_num))
+        let (target_data_iface, union_verified) = if let Some(slave) = comm.union_first_slave {
+            (slave, comm.union_master == Some(comm.iface_num))
         } else if let Some(call_data) = comm.call_data_iface {
             (call_data, false)
         } else if let Some(next) = ifaces.get(idx + 1)
@@ -463,6 +555,7 @@ fn build_ports_from_raw(
         {
             (next.iface_num, false)
         } else {
+            out.ports.clear();
             return Err(SerialError::MalformedDescriptor(
                 "CDC-ACM missing linked data interface",
             ));
@@ -472,23 +565,34 @@ fn build_ports_from_raw(
             .iter()
             .find(|i| i.iface_num == target_data_iface && i.class == USB_CLASS_CDC_DATA)
         else {
+            out.ports.clear();
             return Err(SerialError::MalformedDescriptor(
                 "CDC union points to missing or non-CDC-Data interface",
             ));
         };
-        if claimed_data_ifaces.contains(&data.iface_num) {
+        let word = usize::from(data.iface_num >> 6);
+        let bit = 1u64 << (data.iface_num & 63);
+        if (claimed_bits[word] & bit) != 0 {
+            out.ports.clear();
             return Err(SerialError::MalformedDescriptor(
                 "duplicate CDC data interface binding",
             ));
         }
-        let bulk_in = data.bulk_in.ok_or(SerialError::MissingBulkEndpoint)?;
-        let bulk_out = data.bulk_out.ok_or(SerialError::MissingBulkEndpoint)?;
-        if ports.len() >= SERIAL_MAX_PORTS {
+        let Some(bulk_in) = data.bulk_in else {
+            out.ports.clear();
+            return Err(SerialError::MissingBulkEndpoint);
+        };
+        let Some(bulk_out) = data.bulk_out else {
+            out.ports.clear();
+            return Err(SerialError::MissingBulkEndpoint);
+        };
+        if out.ports.len() >= SERIAL_MAX_PORTS {
+            out.ports.clear();
             return Err(SerialError::MalformedDescriptor("too many serial ports"));
         }
-        claimed_data_ifaces.push(data.iface_num);
-        ports.push(UsbSerialPortDesc {
-            port_index: ports.len() as u8,
+        claimed_bits[word] |= bit;
+        out.ports.push(UsbSerialPortDesc {
+            port_index: out.ports.len() as u8,
             chipset: SerialChipset::CdcAcm,
             control_interface: comm.iface_num,
             data_interface: data.iface_num,
@@ -512,13 +616,20 @@ fn build_ports_from_raw(
             if iface.class != USB_CLASS_VENDOR_SPEC {
                 continue;
             }
-            let bulk_in = iface.bulk_in.ok_or(SerialError::MissingBulkEndpoint)?;
-            let bulk_out = iface.bulk_out.ok_or(SerialError::MissingBulkEndpoint)?;
-            if ports.len() >= SERIAL_MAX_PORTS {
+            let Some(bulk_in) = iface.bulk_in else {
+                out.ports.clear();
+                return Err(SerialError::MissingBulkEndpoint);
+            };
+            let Some(bulk_out) = iface.bulk_out else {
+                out.ports.clear();
+                return Err(SerialError::MissingBulkEndpoint);
+            };
+            if out.ports.len() >= SERIAL_MAX_PORTS {
+                out.ports.clear();
                 return Err(SerialError::MalformedDescriptor("too many serial ports"));
             }
-            ports.push(UsbSerialPortDesc {
-                port_index: ports.len() as u8,
+            out.ports.push(UsbSerialPortDesc {
+                port_index: out.ports.len() as u8,
                 chipset,
                 control_interface: iface.iface_num,
                 data_interface: iface.iface_num,
@@ -532,33 +643,37 @@ fn build_ports_from_raw(
         }
     }
 
-    if ports.is_empty() {
+    if out.ports.is_empty() {
         return Err(SerialError::UnsupportedDevice);
     }
-    Ok(UsbSerialConfigDescriptor {
-        vendor_id,
-        product_id,
-        total_interfaces,
-        ports,
-    })
+    out.vendor_id = vendor_id;
+    out.product_id = product_id;
+    out.total_interfaces = total_interfaces;
+    Ok(())
 }
 
-/// Builds a standards-compliant USB Configuration Descriptor for CDC-ACM, FTDI, or CP210x serial
-/// devices (including CDC Union Functional Descriptor `0x24/0x06` when `CdcAcm` is selected).
-pub fn build_serial_config_descriptor(
+/// Zero-allocation reusable-buffer variant of [`build_serial_config_descriptor`].
+pub fn build_serial_config_descriptor_into(
     chipset: SerialChipset,
     port_count: u8,
     bulk_in_mps: u16,
     bulk_out_mps: u16,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) {
     let ports = port_count.clamp(1, 4);
-    let mut body = Vec::new();
     let in_le = bulk_in_mps.to_le_bytes();
     let out_le = bulk_out_mps.to_le_bytes();
     let total_ifaces = match chipset {
         SerialChipset::CdcAcm => ports * 2,
         SerialChipset::Ftdi(_) | SerialChipset::Cp210x => ports,
     };
+    let estimated = match chipset {
+        SerialChipset::CdcAcm => 9 + usize::from(ports) * 66,
+        SerialChipset::Ftdi(_) | SerialChipset::Cp210x => 9 + usize::from(ports) * 23,
+    };
+    out.clear();
+    out.reserve(estimated);
+    out.extend_from_slice(&[9, SERIAL_DESC_CONFIG, 0, 0, total_ifaces, 1, 0, 0x80, 50]);
 
     for p in 0..ports {
         match chipset {
@@ -569,7 +684,7 @@ pub fn build_serial_config_descriptor(
                 let in_ep = 0x82 + p * 2;
                 let out_ep = 0x02 + p * 2;
                 if ports > 1 {
-                    body.extend_from_slice(&[
+                    out.extend_from_slice(&[
                         8,
                         SERIAL_DESC_IAD,
                         comm_if,
@@ -580,7 +695,7 @@ pub fn build_serial_config_descriptor(
                         0,
                     ]);
                 }
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     9,
                     SERIAL_DESC_INTERFACE,
                     comm_if,
@@ -592,24 +707,24 @@ pub fn build_serial_config_descriptor(
                     0,
                 ]);
                 // Header FD (1.10), Call Mgmt FD, ACM FD (caps=0x02), Union FD
-                body.extend_from_slice(&[5, SERIAL_DESC_CS_INTERFACE, CDC_FD_HEADER, 0x10, 0x01]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[5, SERIAL_DESC_CS_INTERFACE, CDC_FD_HEADER, 0x10, 0x01]);
+                out.extend_from_slice(&[
                     5,
                     SERIAL_DESC_CS_INTERFACE,
                     CDC_FD_CALL_MGMT,
                     0x00,
                     data_if,
                 ]);
-                body.extend_from_slice(&[4, SERIAL_DESC_CS_INTERFACE, CDC_FD_ACM, 0x02]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[4, SERIAL_DESC_CS_INTERFACE, CDC_FD_ACM, 0x02]);
+                out.extend_from_slice(&[
                     5,
                     SERIAL_DESC_CS_INTERFACE,
                     CDC_FD_UNION,
                     comm_if,
                     data_if,
                 ]);
-                body.extend_from_slice(&[7, SERIAL_DESC_ENDPOINT, int_ep, 0x03, 16, 0, 16]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[7, SERIAL_DESC_ENDPOINT, int_ep, 0x03, 16, 0, 16]);
+                out.extend_from_slice(&[
                     9,
                     SERIAL_DESC_INTERFACE,
                     data_if,
@@ -620,7 +735,7 @@ pub fn build_serial_config_descriptor(
                     0x00,
                     0,
                 ]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     7,
                     SERIAL_DESC_ENDPOINT,
                     in_ep,
@@ -629,7 +744,7 @@ pub fn build_serial_config_descriptor(
                     in_le[1],
                     0,
                 ]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     7,
                     SERIAL_DESC_ENDPOINT,
                     out_ep,
@@ -642,7 +757,7 @@ pub fn build_serial_config_descriptor(
             SerialChipset::Ftdi(_) | SerialChipset::Cp210x => {
                 let in_ep = 0x81 + p * 2;
                 let out_ep = 0x02 + p * 2;
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     9,
                     SERIAL_DESC_INTERFACE,
                     p,
@@ -653,7 +768,7 @@ pub fn build_serial_config_descriptor(
                     0x00,
                     0,
                 ]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     7,
                     SERIAL_DESC_ENDPOINT,
                     in_ep,
@@ -662,7 +777,7 @@ pub fn build_serial_config_descriptor(
                     in_le[1],
                     0,
                 ]);
-                body.extend_from_slice(&[
+                out.extend_from_slice(&[
                     7,
                     SERIAL_DESC_ENDPOINT,
                     out_ep,
@@ -675,19 +790,20 @@ pub fn build_serial_config_descriptor(
         }
     }
 
-    let total_len = (9 + body.len()) as u16;
-    let total_le = total_len.to_le_bytes();
-    let mut cfg = vec![
-        9,
-        SERIAL_DESC_CONFIG,
-        total_le[0],
-        total_le[1],
-        total_ifaces,
-        1,
-        0,
-        0x80,
-        50,
-    ];
-    cfg.extend_from_slice(&body);
+    let total_le = (out.len() as u16).to_le_bytes();
+    out[2] = total_le[0];
+    out[3] = total_le[1];
+}
+
+/// Builds a standards-compliant USB Configuration Descriptor for CDC-ACM, FTDI, or CP210x serial
+/// devices (including CDC Union Functional Descriptor `0x24/0x06` when `CdcAcm` is selected).
+pub fn build_serial_config_descriptor(
+    chipset: SerialChipset,
+    port_count: u8,
+    bulk_in_mps: u16,
+    bulk_out_mps: u16,
+) -> Vec<u8> {
+    let mut cfg = Vec::new();
+    build_serial_config_descriptor_into(chipset, port_count, bulk_in_mps, bulk_out_mps, &mut cfg);
     cfg
 }

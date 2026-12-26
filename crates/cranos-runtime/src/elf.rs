@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Common ELF64 validation. The loader for each address space selects the
 //! allowed ranges and decides whether to accept a relocatable image.
 use alloc::{format, string::String, vec::Vec};
@@ -22,6 +23,7 @@ fn rd_u64(b: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Segment {
     pub index: usize,
     pub file: usize,
@@ -32,13 +34,17 @@ pub struct Segment {
     pub writable: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     pub entry: u64,
     pub dynamic: bool,
     pub segments: Vec<Segment>,
 }
 
-pub fn parse(elf: &[u8]) -> Result<Image, String> {
+/// Validates an ELF64 executable or relocatable image and populates `out`, reusing `out.segments`
+/// capacity with zero steady-state allocations.
+pub fn parse_into(elf: &[u8], out: &mut Image) -> Result<(), String> {
+    out.segments.clear();
     if elf.len() < 64 {
         return Err(String::from("ELF64 image shorter than 64-byte header"));
     }
@@ -79,7 +85,9 @@ pub fn parse(elf: &[u8]) -> Result<Image, String> {
         return Err(String::from("program header table extends past EOF"));
     }
 
-    let mut segments = Vec::new();
+    if out.segments.capacity() < e_phnum {
+        out.segments.reserve(e_phnum - out.segments.len());
+    }
     for i in 0..e_phnum {
         let ph = e_phoff + i * e_phentsize;
         let p_type = rd_u32(elf, ph).ok_or("truncated p_type")?;
@@ -93,15 +101,18 @@ pub fn parse(elf: &[u8]) -> Result<Image, String> {
         let p_memsz = rd_u64(elf, ph + 40).ok_or("truncated p_memsz")? as usize;
 
         if p_filesz > p_memsz {
+            out.segments.clear();
             return Err(format!("PT_LOAD[{}] p_filesz > p_memsz", i));
         }
         if p_offset
             .checked_add(p_filesz)
             .is_none_or(|end| end > elf.len())
         {
+            out.segments.clear();
             return Err(format!("PT_LOAD[{}] exceeds ELF image length", i));
         }
         if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+            out.segments.clear();
             return Err(format!(
                 "PT_LOAD[{}] violates W^X (both PF_W and PF_X set)",
                 i
@@ -111,7 +122,7 @@ pub fn parse(elf: &[u8]) -> Result<Image, String> {
             continue;
         }
 
-        segments.push(Segment {
+        out.segments.push(Segment {
             index: i,
             file: p_offset,
             start: p_vaddr,
@@ -121,9 +132,14 @@ pub fn parse(elf: &[u8]) -> Result<Image, String> {
             writable: p_flags & PF_W != 0,
         });
     }
-    Ok(Image {
-        entry: raw_entry,
-        dynamic: e_type == ET_DYN,
-        segments,
-    })
+    out.entry = raw_entry;
+    out.dynamic = e_type == ET_DYN;
+    Ok(())
+}
+
+/// Validates an ELF64 executable or relocatable image and returns its parsed load segments.
+pub fn parse(elf: &[u8]) -> Result<Image, String> {
+    let mut out = Image::default();
+    parse_into(elf, &mut out)?;
+    Ok(out)
 }

@@ -9,8 +9,11 @@
 
 #![allow(clippy::excessive_precision)]
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use crate::gguf::push_u64_dec;
 
 pub const RC2_MAX_DRAFT: usize = 5;
 const HOT_ZONE_WINDOW: usize = 16_384;
@@ -203,12 +206,10 @@ pub fn select_top_k_indices(
         return 0;
     }
     let mut filled = 0usize;
-    let mut thresh = f32::NEG_INFINITY;
-    for (idx, &val) in scores.iter().enumerate() {
-        if val.is_nan() {
-            continue;
-        }
-        if filled < cap {
+    let mut pos = 0usize;
+    while pos < scores.len() && filled < cap {
+        let val = scores[pos];
+        if !val.is_nan() {
             let mut ins = filled;
             while ins > 0 && val > out_val[ins - 1] {
                 out_val[ins] = out_val[ins - 1];
@@ -216,12 +217,43 @@ pub fn select_top_k_indices(
                 ins -= 1;
             }
             out_val[ins] = val;
-            out_idx[ins] = idx;
+            out_idx[ins] = pos;
             filled += 1;
-            if filled == cap {
-                thresh = out_val[cap - 1];
+        }
+        pos += 1;
+    }
+    if filled < cap || pos >= scores.len() {
+        return filled;
+    }
+
+    let mut thresh = out_val[cap - 1];
+    let (chunks, rem) = scores[pos..].as_chunks::<8>();
+    let mut base = pos;
+    for c in chunks {
+        let m01 = c[0].max(c[1]);
+        let m23 = c[2].max(c[3]);
+        let m45 = c[4].max(c[5]);
+        let m67 = c[6].max(c[7]);
+        let cmax = m01.max(m23).max(m45.max(m67));
+        if cmax > thresh {
+            for (lane, &val) in c.iter().enumerate() {
+                if val > thresh {
+                    let mut ins = cap - 1;
+                    while ins > 0 && val > out_val[ins - 1] {
+                        out_val[ins] = out_val[ins - 1];
+                        out_idx[ins] = out_idx[ins - 1];
+                        ins -= 1;
+                    }
+                    out_val[ins] = val;
+                    out_idx[ins] = base + lane;
+                    thresh = out_val[cap - 1];
+                }
             }
-        } else if val > thresh {
+        }
+        base += 8;
+    }
+    for (lane, &val) in rem.iter().enumerate() {
+        if val > thresh {
             let mut ins = cap - 1;
             while ins > 0 && val > out_val[ins - 1] {
                 out_val[ins] = out_val[ins - 1];
@@ -229,7 +261,7 @@ pub fn select_top_k_indices(
                 ins -= 1;
             }
             out_val[ins] = val;
-            out_idx[ins] = idx;
+            out_idx[ins] = base + lane;
             thresh = out_val[cap - 1];
         }
     }
@@ -481,6 +513,22 @@ impl RouteCrackStats {
             .checked_div(self.total_drafted)
             .unwrap_or(0) as u32
     }
+
+    /// Writes compact JSON telemetry into `out` with zero heap allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"spec_rounds\":");
+        push_u64_dec(out, self.spec_rounds);
+        out.push_str(",\"direct_rounds\":");
+        push_u64_dec(out, self.direct_rounds);
+        out.push_str(",\"total_drafted\":");
+        push_u64_dec(out, self.total_drafted);
+        out.push_str(",\"total_accepted\":");
+        push_u64_dec(out, self.total_accepted);
+        out.push_str(",\"accept_pct\":");
+        push_u64_dec(out, self.accept_pct() as u64);
+        out.push('}');
+    }
 }
 
 /// Complete draftless RouteCrack 2.0 speculative token proposer + telemetry.
@@ -519,9 +567,23 @@ impl RouteCrackEngine {
 
     /// Indexes a slice of committed tokens (prompt or verified output).
     pub fn observe_tokens(&mut self, tokens: &[u32]) {
-        self.history.reserve(tokens.len());
-        for &tok in tokens {
-            self.push_token(tok, false);
+        if tokens.is_empty() {
+            return;
+        }
+        let prev_len = self.history.len();
+        self.history.extend_from_slice(tokens);
+        let new_len = self.history.len();
+        let start = prev_len.max(3);
+        let hist = self.history.as_slice();
+        for n in start..new_len {
+            let bucket = hash_3gram(hist[n - 3], hist[n - 2], hist[n - 1]);
+            let slot = &mut self.suffix_table[bucket];
+            let c = (slot.cursor as usize) & (SUFFIX_SLOTS - 1);
+            slot.pos[c] = n as u32;
+            slot.cursor = ((c + 1) & (SUFFIX_SLOTS - 1)) as u8;
+            if (slot.len as usize) < SUFFIX_SLOTS {
+                slot.len += 1;
+            }
         }
     }
 
@@ -603,7 +665,7 @@ impl RouteCrackEngine {
         let mut best_tok = 0u32;
         let mut best_len = 0usize;
         let mut best_pos = 0usize;
-        let mut cands = [(0u32, 0usize); SUFFIX_SLOTS];
+        let mut cand_toks = [0u32; SUFFIX_SLOTS];
         let mut n_cands = 0usize;
 
         for &pos_u32 in &bucket.pos[..cnt] {
@@ -620,7 +682,7 @@ impl RouteCrackEngine {
                 mlen += 1;
             }
             let next_tok = self.history[p];
-            cands[n_cands] = (next_tok, mlen);
+            cand_toks[n_cands] = next_tok;
             n_cands += 1;
             if mlen > best_len || (mlen == best_len && p > best_pos) {
                 best_len = mlen;
@@ -632,7 +694,7 @@ impl RouteCrackEngine {
             return None;
         }
         let mut hits = 0usize;
-        for &(tok, _) in &cands[..n_cands] {
+        for &tok in &cand_toks[..n_cands] {
             if tok == best_tok {
                 hits += 1;
             }

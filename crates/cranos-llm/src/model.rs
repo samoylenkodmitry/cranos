@@ -1,9 +1,9 @@
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
-use crate::gguf::{GgmlType, GgufFile};
+use crate::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::inkling2::{Inkling2Model, Inkling2State, LogitsMode, LoopCdMode};
 use crate::math::{
     add_in_place, apply_rope_in_place, exp_sub_sum_in_place, f32_exp, f32_sqrt, f64_pow,
@@ -105,8 +105,8 @@ struct DenseWeights<'a> {
 
 enum ModelBackend<'a> {
     Dense(DenseWeights<'a>),
-    Inkling2(Inkling2Model<'a>),
-    Qwen4Exp(Qwen4ExpModel<'a>),
+    Inkling2(Box<Inkling2Model<'a>>),
+    Qwen4Exp(Box<Qwen4ExpModel<'a>>),
 }
 
 pub struct Model<'a> {
@@ -147,7 +147,7 @@ impl<'a> Model<'a> {
             return None;
         };
         let c = &self.config;
-        if c.head_dim != 128 || (c.embed_dim % 512) != 0 || (c.ffn_dim % 512) != 0 {
+        if c.head_dim != 128 || !c.embed_dim.is_multiple_of(512) || !c.ffn_dim.is_multiple_of(512) {
             return None;
         }
         if d.token_embd.ty != GgmlType::Q8_0 || d.output.ty != GgmlType::Q8_0 {
@@ -515,50 +515,71 @@ impl InferenceState {
     }
 }
 
-fn arch_u64(gguf: &GgufFile<'_>, buf: &mut String, arch: &str, suffix: &str) -> Option<u64> {
-    buf.clear();
-    let _ = write!(buf, "{arch}.{suffix}");
-    gguf.get_u64(buf)
-}
-
-fn arch_f32(gguf: &GgufFile<'_>, buf: &mut String, arch: &str, suffix: &str) -> Option<f32> {
-    buf.clear();
-    let _ = write!(buf, "{arch}.{suffix}");
-    gguf.get_f32(buf)
-}
-
-fn blk_key<'b>(buf: &'b mut String, layer: usize, suffix: &str) -> &'b str {
-    buf.clear();
-    let _ = write!(buf, "blk.{layer}.{suffix}");
-    buf
-}
-
-fn load_matrix<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<WeightMatrix<'a>, &'static str> {
-    let (info, data) = gguf.tensor_bytes(name).ok_or("missing weight tensor")?;
+fn load_matrix_from<'a>(info: &TensorInfo, data: &'a [u8]) -> WeightMatrix<'a> {
     let cols = info.dims[0];
     let rows = if info.n_dims >= 2 { info.dims[1] } else { 1 };
-    Ok(WeightMatrix {
+    WeightMatrix {
         ty: info.ty,
         cols,
         rows,
         data,
-    })
+    }
+}
+
+fn load_matrix<'a>(gguf: &GgufFile<'a>, name: &str) -> Result<WeightMatrix<'a>, &'static str> {
+    let (info, data) = gguf.tensor_bytes(name).ok_or("missing weight tensor")?;
+    Ok(load_matrix_from(info, data))
+}
+
+fn load_layer_matrix<'a>(
+    gguf: &GgufFile<'a>,
+    layer: usize,
+    suffix: &str,
+) -> Result<WeightMatrix<'a>, &'static str> {
+    let (info, data) = gguf
+        .tensor_bytes_layer(layer, suffix)
+        .ok_or("missing weight tensor")?;
+    Ok(load_matrix_from(info, data))
+}
+
+fn dequant_1d_f32(info: &TensorInfo, data: &[u8]) -> Vec<f32> {
+    let len = info.dims[0];
+    if info.ty == GgmlType::F32 && data.len() >= len.saturating_mul(4) {
+        return data[..len * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+    }
+    let mut out = vec![0.0f32; len];
+    dequantize_row(info.ty, data, &mut out);
+    out
 }
 
 fn load_f32_vec(gguf: &GgufFile<'_>, name: &str) -> Result<Vec<f32>, &'static str> {
     let (info, data) = gguf.tensor_bytes(name).ok_or("missing 1D weight tensor")?;
-    let len = info.dims[0];
-    let mut out = vec![0.0f32; len];
-    dequantize_row(info.ty, data, &mut out);
-    Ok(out)
+    Ok(dequant_1d_f32(info, data))
 }
 
-fn load_optional_f32_vec(gguf: &GgufFile<'_>, name: &str) -> Option<Vec<f32>> {
-    let (info, data) = gguf.tensor_bytes(name)?;
-    let len = info.dims[0];
-    let mut out = vec![0.0f32; len];
-    dequantize_row(info.ty, data, &mut out);
-    Some(out)
+fn load_layer_f32_vec(
+    gguf: &GgufFile<'_>,
+    layer: usize,
+    suffix: &str,
+) -> Result<Vec<f32>, &'static str> {
+    let (info, data) = gguf
+        .tensor_bytes_layer(layer, suffix)
+        .ok_or("missing 1D weight tensor")?;
+    Ok(dequant_1d_f32(info, data))
+}
+
+fn load_optional_layer_f32_vec(
+    gguf: &GgufFile<'_>,
+    layer: usize,
+    suffix: &str,
+) -> Option<Vec<f32>> {
+    let (info, data) = gguf.tensor_bytes_layer(layer, suffix)?;
+    Some(dequant_1d_f32(info, data))
 }
 
 impl<'a> Model<'a> {
@@ -598,7 +619,7 @@ impl<'a> Model<'a> {
                 config,
                 tokenizer,
                 caps,
-                backend: ModelBackend::Inkling2(ink),
+                backend: ModelBackend::Inkling2(Box::new(ink)),
             });
         }
 
@@ -631,49 +652,70 @@ impl<'a> Model<'a> {
                 config,
                 tokenizer,
                 caps,
-                backend: ModelBackend::Qwen4Exp(q4),
+                backend: ModelBackend::Qwen4Exp(Box::new(q4)),
             });
         }
 
-        let mut key_buf = String::with_capacity(64);
-        let n_layers = arch_u64(&gguf, &mut key_buf, &arch, "block_count")
+        let n_layers = gguf
+            .get_arch_u64(&arch, "block_count")
             .ok_or("missing block_count")? as usize;
-        let embed_dim = arch_u64(&gguf, &mut key_buf, &arch, "embedding_length")
+        let embed_dim = gguf
+            .get_arch_u64(&arch, "embedding_length")
             .ok_or("missing embedding_length")? as usize;
-        let ffn_dim = arch_u64(&gguf, &mut key_buf, &arch, "feed_forward_length")
+        let ffn_dim = gguf
+            .get_arch_u64(&arch, "feed_forward_length")
             .ok_or("missing feed_forward_length")? as usize;
-        let n_heads = arch_u64(&gguf, &mut key_buf, &arch, "attention.head_count")
+        let n_heads = gguf
+            .get_arch_u64(&arch, "attention.head_count")
             .ok_or("missing head_count")? as usize;
-        let n_kv_heads = arch_u64(&gguf, &mut key_buf, &arch, "attention.head_count_kv")
+        let n_kv_heads = gguf
+            .get_arch_u64(&arch, "attention.head_count_kv")
             .unwrap_or(n_heads as u64) as usize;
+        if n_layers == 0
+            || n_layers > gguf.tensors.len() / 6
+            || embed_dim == 0
+            || ffn_dim == 0
+            || n_heads == 0
+            || n_kv_heads == 0
+            || !n_heads.is_multiple_of(n_kv_heads)
+        {
+            return Err("invalid dense model dimensions");
+        }
 
         let token_embd = load_matrix(&gguf, "token_embd.weight")?;
         let vocab_size = token_embd.rows;
+        if vocab_size == 0 {
+            return Err("empty vocabulary");
+        }
         let output_norm = load_f32_vec(&gguf, "output_norm.weight")?;
         // Qwen3-0.6B/1.7B/4B tie lm_head to token_embd when output.weight is absent.
-        let tied_output = gguf.tensor_bytes("output.weight").is_none();
-        let output = load_matrix(&gguf, "output.weight").unwrap_or(token_embd);
+        let (tied_output, output) = match load_matrix(&gguf, "output.weight") {
+            Ok(m) => (false, m),
+            Err(_) => (true, token_embd),
+        };
 
         // Derive head_dim from metadata or blk.0.attn_q.weight rows (CRITICAL for Qwen3!).
-        let q0 = load_matrix(&gguf, "blk.0.attn_q.weight")?;
-        let head_dim = arch_u64(&gguf, &mut key_buf, &arch, "attention.key_length")
+        let q0 = load_layer_matrix(&gguf, 0, "attn_q.weight")?;
+        let head_dim = gguf
+            .get_arch_u64(&arch, "attention.key_length")
             .map(|v| v as usize)
             .unwrap_or_else(|| q0.rows / n_heads);
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err("invalid head_dim");
+        }
 
-        let rms_norm_eps = arch_f32(
-            &gguf,
-            &mut key_buf,
-            &arch,
-            "attention.layer_norm_rms_epsilon",
-        )
-        .unwrap_or(1e-6);
-        let rope_freq_base =
-            arch_f32(&gguf, &mut key_buf, &arch, "rope.freq_base").unwrap_or(1_000_000.0);
+        let rms_norm_eps = gguf
+            .get_arch_f32(&arch, "attention.layer_norm_rms_epsilon")
+            .unwrap_or(1e-6);
+        let rope_freq_base = gguf
+            .get_arch_f32(&arch, "rope.freq_base")
+            .unwrap_or(1_000_000.0);
         // Qwen2 / Qwen3 use NeoX split-half RoPE; Llama uses interleaved RoPE.
         let rope_neox =
             arch.starts_with("qwen") || arch.starts_with("gemma") || arch.starts_with("phi");
 
-        let ctx_len = arch_u64(&gguf, &mut key_buf, &arch, "context_length")
+        let ctx_len = gguf
+            .get_arch_u64(&arch, "context_length")
             .map(|v| (v as usize).min(max_seq_len))
             .unwrap_or(max_seq_len);
 
@@ -684,22 +726,20 @@ impl<'a> Model<'a> {
             (token_embd.data.len() + output.data.len()) as u64
         };
         for l in 0..n_layers {
-            let attn_norm = load_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_norm.weight"))?;
-            let attn_q = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_q.weight"))?;
-            let attn_k = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_k.weight"))?;
-            let attn_v = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_v.weight"))?;
-            let attn_output = load_matrix(&gguf, blk_key(&mut key_buf, l, "attn_output.weight"))?;
-            let attn_q_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_q.bias"));
-            let attn_k_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_k.bias"));
-            let attn_v_bias = load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_v.bias"));
-            let attn_q_norm =
-                load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_q_norm.weight"));
-            let attn_k_norm =
-                load_optional_f32_vec(&gguf, blk_key(&mut key_buf, l, "attn_k_norm.weight"));
-            let ffn_norm = load_f32_vec(&gguf, blk_key(&mut key_buf, l, "ffn_norm.weight"))?;
-            let ffn_gate = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_gate.weight"))?;
-            let ffn_up = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_up.weight"))?;
-            let ffn_down = load_matrix(&gguf, blk_key(&mut key_buf, l, "ffn_down.weight"))?;
+            let attn_norm = load_layer_f32_vec(&gguf, l, "attn_norm.weight")?;
+            let attn_q = load_layer_matrix(&gguf, l, "attn_q.weight")?;
+            let attn_k = load_layer_matrix(&gguf, l, "attn_k.weight")?;
+            let attn_v = load_layer_matrix(&gguf, l, "attn_v.weight")?;
+            let attn_output = load_layer_matrix(&gguf, l, "attn_output.weight")?;
+            let attn_q_bias = load_optional_layer_f32_vec(&gguf, l, "attn_q.bias");
+            let attn_k_bias = load_optional_layer_f32_vec(&gguf, l, "attn_k.bias");
+            let attn_v_bias = load_optional_layer_f32_vec(&gguf, l, "attn_v.bias");
+            let attn_q_norm = load_optional_layer_f32_vec(&gguf, l, "attn_q_norm.weight");
+            let attn_k_norm = load_optional_layer_f32_vec(&gguf, l, "attn_k_norm.weight");
+            let ffn_norm = load_layer_f32_vec(&gguf, l, "ffn_norm.weight")?;
+            let ffn_gate = load_layer_matrix(&gguf, l, "ffn_gate.weight")?;
+            let ffn_up = load_layer_matrix(&gguf, l, "ffn_up.weight")?;
+            let ffn_down = load_layer_matrix(&gguf, l, "ffn_down.weight")?;
 
             total_weight_bytes += (attn_q.data.len()
                 + attn_k.data.len()
@@ -727,31 +767,79 @@ impl<'a> Model<'a> {
             });
         }
 
-        // Precompute exact RoPE cos/sin table for positions 0..ctx_len.
+        // Precompute RoPE cos/sin table for positions 0..ctx_len using f64 angle recurrence
+        // re-anchored every 64 positions (64x fewer sincos calls, 0 ULP drift in f32).
         let half = head_dim / 2;
-        let mut rope_cos = vec![0.0f32; ctx_len * half];
-        let mut rope_sin = vec![0.0f32; ctx_len * half];
+        let rope_elems = ctx_len
+            .checked_mul(half)
+            .ok_or("RoPE table size overflow")?;
+        let mut rope_cos = vec![0.0f32; rope_elems];
+        let mut rope_sin = vec![0.0f32; rope_elems];
         let mut inv_stack = [0.0f64; 128];
-        let mut inv_heap = if half > inv_stack.len() {
-            vec![0.0f64; half]
+        let mut step_c_stack = [1.0f64; 128];
+        let mut step_s_stack = [0.0f64; 128];
+        let mut cur_c_stack = [1.0f64; 128];
+        let mut cur_s_stack = [0.0f64; 128];
+        let (mut inv_heap, mut step_c_heap, mut step_s_heap, mut cur_c_heap, mut cur_s_heap) =
+            if half > inv_stack.len() {
+                (
+                    vec![0.0f64; half],
+                    vec![1.0f64; half],
+                    vec![0.0f64; half],
+                    vec![1.0f64; half],
+                    vec![0.0f64; half],
+                )
+            } else {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            };
+        let (inv_freq, step_c, step_s, cur_c, cur_s) = if half <= inv_stack.len() {
+            (
+                &mut inv_stack[..half],
+                &mut step_c_stack[..half],
+                &mut step_s_stack[..half],
+                &mut cur_c_stack[..half],
+                &mut cur_s_stack[..half],
+            )
         } else {
-            Vec::new()
+            (
+                &mut inv_heap[..half],
+                &mut step_c_heap[..half],
+                &mut step_s_heap[..half],
+                &mut cur_c_heap[..half],
+                &mut cur_s_heap[..half],
+            )
         };
-        let inv_freq = if half <= inv_stack.len() {
-            &mut inv_stack[..half]
-        } else {
-            &mut inv_heap[..half]
-        };
-        for (i, slot) in inv_freq.iter_mut().enumerate() {
-            *slot = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (head_dim as f64));
+        for i in 0..half {
+            let inv = 1.0 / f64_pow(rope_freq_base as f64, (2 * i) as f64 / (head_dim as f64));
+            inv_freq[i] = inv;
+            let (ss, sc) = f64_sin_cos(inv);
+            step_s[i] = ss;
+            step_c[i] = sc;
         }
         for pos in 0..ctx_len {
-            let p = pos as f64;
             let row = pos * half;
-            for (i, &inv) in inv_freq.iter().enumerate() {
-                let (s, c) = f64_sin_cos(p * inv);
-                rope_sin[row + i] = s as f32;
-                rope_cos[row + i] = c as f32;
+            let cos_row = &mut rope_cos[row..row + half];
+            let sin_row = &mut rope_sin[row..row + half];
+            if (pos & 63) == 0 {
+                let p = pos as f64;
+                for i in 0..half {
+                    let (s, c) = f64_sin_cos(p * inv_freq[i]);
+                    cur_s[i] = s;
+                    cur_c[i] = c;
+                    sin_row[i] = s as f32;
+                    cos_row[i] = c as f32;
+                }
+            } else {
+                for i in 0..half {
+                    let c = cur_c[i];
+                    let s = cur_s[i];
+                    let nc = c * step_c[i] - s * step_s[i];
+                    let ns = s * step_c[i] + c * step_s[i];
+                    cur_c[i] = nc;
+                    cur_s[i] = ns;
+                    cos_row[i] = nc as f32;
+                    sin_row[i] = ns as f32;
+                }
             }
         }
 
@@ -905,7 +993,7 @@ impl<'a> Model<'a> {
         let out_addr = out.as_mut_ptr() as usize;
         let caps = self.caps;
         runner.run_parallel(&|wid, total| {
-            let chunk_raw = (rows + total - 1) / total;
+            let chunk_raw = rows.div_ceil(total);
             let chunk = ((chunk_raw + 3) & !3).max(4);
             let start = (wid * chunk).min(rows);
             let end = (start + chunk).min(rows);
@@ -919,6 +1007,7 @@ impl<'a> Model<'a> {
     }
 
     // Fused parallel dispatch for Q, K, V projections sharing a single barrier.
+    #[allow(clippy::too_many_arguments)]
     fn matvec_qkv_parallel(
         &self,
         wq: WeightMatrix<'_>,
@@ -949,7 +1038,7 @@ impl<'a> Model<'a> {
         let v_addr = v_out.as_mut_ptr() as usize;
 
         runner.run_parallel(&|wid, total| {
-            let chunk = ((total_rows + total - 1) / total + 3) & !3;
+            let chunk = (total_rows.div_ceil(total) + 3) & !3;
             let s = (wid * chunk).min(total_rows);
             let e = (s + chunk).min(total_rows);
             if s >= e {
@@ -986,6 +1075,7 @@ impl<'a> Model<'a> {
     }
 
     // Fused parallel dispatch for FFN gate + up projections sharing a single barrier.
+    #[allow(clippy::too_many_arguments)]
     fn matvec_pair_parallel(
         &self,
         wa: WeightMatrix<'_>,
@@ -1011,7 +1101,7 @@ impl<'a> Model<'a> {
         let b_addr = b_out.as_mut_ptr() as usize;
 
         runner.run_parallel(&|wid, total| {
-            let chunk = ((total_rows + total - 1) / total + 3) & !3;
+            let chunk = (total_rows.div_ceil(total) + 3) & !3;
             let s = (wid * chunk).min(total_rows);
             let e = (s + chunk).min(total_rows);
             if s >= e {
@@ -1069,7 +1159,7 @@ impl<'a> Model<'a> {
             return;
         }
         runner.run_parallel(&|wid, total| {
-            let chunk_raw = (rows + total - 1) / total;
+            let chunk_raw = rows.div_ceil(total);
             let chunk = ((chunk_raw + 3) & !3).max(4);
             let start = (wid * chunk).min(rows);
             let end = (start + chunk).min(rows);
@@ -1160,7 +1250,7 @@ impl<'a> Model<'a> {
         }
 
         runner.run_parallel(&|wid, total| {
-            let chunk = ((total_rows + total - 1) / total + 3) & !3;
+            let chunk = (total_rows.div_ceil(total) + 3) & !3;
             let s = (wid * chunk).min(total_rows);
             let e = (s + chunk).min(total_rows);
             if s >= e {
@@ -1272,7 +1362,7 @@ impl<'a> Model<'a> {
         }
 
         runner.run_parallel(&|wid, total| {
-            let chunk = ((total_rows + total - 1) / total + 3) & !3;
+            let chunk = (total_rows.div_ceil(total) + 3) & !3;
             let s = (wid * chunk).min(total_rows);
             let e = (s + chunk).min(total_rows);
             if s >= e {
@@ -1326,7 +1416,7 @@ impl<'a> Model<'a> {
         compute_last_logits: bool,
     ) -> Result<(), &'static str> {
         let b_cnt = tokens.len();
-        debug_assert!(b_cnt >= 2 && b_cnt <= DENSE_MAX_BATCH);
+        debug_assert!((2..=DENSE_MAX_BATCH).contains(&b_cnt));
         let base_pos = state.kv.pos;
         if base_pos + b_cnt > self.config.max_seq_len {
             return Err("KV cache context window full");
@@ -1700,7 +1790,7 @@ impl<'a> Model<'a> {
                     && logits_mode != LogitsMode::All
                     && (has_kquant_batch || has_avx2_q8_batch);
                 if fast_batch {
-                    let total_chunks = (tokens.len() + DENSE_MAX_BATCH - 1) / DENSE_MAX_BATCH;
+                    let total_chunks = tokens.len().div_ceil(DENSE_MAX_BATCH);
                     for (ci, chunk) in tokens.chunks(DENSE_MAX_BATCH).enumerate() {
                         let want_last = logits_mode == LogitsMode::Last && (ci + 1 == total_chunks);
                         if chunk.len() == 1 {
@@ -2008,6 +2098,7 @@ fn eval_gqa_sub_group(
     while t0 < seq_len {
         let step = (seq_len - t0).min(TILE);
         let mut tile_max = [f32::NEG_INFINITY; 4];
+        #[expect(clippy::needless_range_loop)]
         for i in 0..step {
             let kv_off = (t0 + i) * kv_dim + kv_h_off;
             let kh = &k_layer[kv_off..kv_off + head_dim];
@@ -2042,6 +2133,7 @@ fn eval_gqa_sub_group(
             m[g] = m_new;
         }
 
+        #[expect(clippy::needless_range_loop)]
         for i in 0..step {
             let mut w = [0.0f32; 4];
             let mut any_nz = false;
@@ -2160,15 +2252,7 @@ impl Sampler {
 
     /// Deterministic greedy argmax without altering sampler state (used inside ToolJson/Header).
     pub fn sample_greedy(&self, logits: &[f32]) -> u32 {
-        let mut best_idx = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &v) in logits.iter().enumerate() {
-            if v > best_val {
-                best_val = v;
-                best_idx = i;
-            }
-        }
-        best_idx as u32
+        argmax_logits(logits)
     }
 
     fn next_f32(&mut self) -> f32 {
@@ -2190,10 +2274,14 @@ impl Sampler {
             // Apply repeat penalty at most ONCE per unique token ID (never compound-divide!).
             let mut seen = [u32::MAX; 64];
             let mut n_seen = 0usize;
+            let mut bloom = 0u64;
+            let pen = self.repeat_penalty;
             for &tok in window {
-                if seen[..n_seen].contains(&tok) {
+                let bit = 1u64 << (tok & 63);
+                if (bloom & bit) != 0 && seen[..n_seen].contains(&tok) {
                     continue;
                 }
+                bloom |= bit;
                 if n_seen < seen.len() {
                     seen[n_seen] = tok;
                     n_seen += 1;
@@ -2201,18 +2289,70 @@ impl Sampler {
                 let idx = tok as usize;
                 if idx < logits.len() {
                     if logits[idx] > 0.0 {
-                        logits[idx] /= self.repeat_penalty;
+                        logits[idx] /= pen;
                     } else {
-                        logits[idx] *= self.repeat_penalty;
+                        logits[idx] *= pen;
                     }
                 }
             }
         }
 
+        self.sample_after_penalty(logits)
+    }
+
+    /// Samples a token from an immutable `logits` slice without cloning or mutating `logits`,
+    /// preserving identical repeat-penalty, greedy, top-k, and top-p results with zero allocations.
+    pub fn sample_readonly(&mut self, logits: &[f32], recent_tokens: &[u32]) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        if self.repeat_penalty <= 1.0 || recent_tokens.is_empty() {
+            return self.sample_after_penalty(logits);
+        }
+
+        let start = recent_tokens.len().saturating_sub(64);
+        let window = &recent_tokens[start..];
+        let mut pen_ids = [u32::MAX; 64];
+        let mut pen_vals = [0.0f32; 64];
+        let mut n_pen = 0usize;
+        let mut bloom = 0u64;
+        let pen = self.repeat_penalty;
+        for &tok in window {
+            let idx = tok as usize;
+            if idx >= logits.len() {
+                continue;
+            }
+            let bit = 1u64 << (tok & 63);
+            if (bloom & bit) != 0 && pen_ids[..n_pen].contains(&tok) {
+                continue;
+            }
+            bloom |= bit;
+            let raw = logits[idx];
+            pen_ids[n_pen] = tok;
+            pen_vals[n_pen] = if raw > 0.0 { raw / pen } else { raw * pen };
+            n_pen += 1;
+        }
+        if n_pen == 0 {
+            return self.sample_after_penalty(logits);
+        }
+        let lookup_pen = |i: usize| -> Option<f32> {
+            let tok = i as u32;
+            let bit = 1u64 << (tok & 63);
+            if (bloom & bit) != 0 {
+                for j in 0..n_pen {
+                    if pen_ids[j] == tok {
+                        return Some(pen_vals[j]);
+                    }
+                }
+            }
+            None
+        };
+
         if !self.temperature.is_finite() || self.temperature <= 0.01 || self.top_k <= 1 {
             let mut best_idx = 0usize;
             let mut best_val = f32::NEG_INFINITY;
-            for (i, &v) in logits.iter().enumerate() {
+            for (i, &raw) in logits.iter().enumerate() {
+                let v = lookup_pen(i).unwrap_or(raw);
                 if v > best_val {
                     best_val = v;
                     best_idx = i;
@@ -2221,7 +2361,36 @@ impl Sampler {
             return best_idx as u32;
         }
 
-        // Top-K selection using a bounded O(log K) min-heap (no full vocab sort!).
+        let k = self.top_k.min(64).min(logits.len());
+        let mut top: [(usize, f32); 64] = [(0, f32::NEG_INFINITY); 64];
+        let heap = &mut top[..k];
+        for (i, &raw) in logits.iter().take(k).enumerate() {
+            let v = lookup_pen(i).unwrap_or(raw);
+            if v > f32::NEG_INFINITY {
+                heap[i] = (i, v);
+            }
+        }
+        for start_i in (0..(k / 2)).rev() {
+            sift_down_min_heap(heap, start_i);
+        }
+        let mut thresh = heap[0].1;
+        for (i, &raw) in logits.iter().enumerate().skip(k) {
+            let v = lookup_pen(i).unwrap_or(raw);
+            if v > thresh {
+                heap[0] = (i, v);
+                sift_down_min_heap(heap, 0);
+                thresh = heap[0].1;
+            }
+        }
+        self.finish_top_p_sample(&mut top[..k])
+    }
+
+    fn sample_after_penalty(&mut self, logits: &[f32]) -> u32 {
+        if !self.temperature.is_finite() || self.temperature <= 0.01 || self.top_k <= 1 {
+            return argmax_logits(logits);
+        }
+
+        // Top-K selection using an 8-wide SIMD-friendly chunk-max prefilter + bounded O(log K) min-heap.
         let k = self.top_k.min(64).min(logits.len());
         let mut top: [(usize, f32); 64] = [(0, f32::NEG_INFINITY); 64];
         let heap = &mut top[..k];
@@ -2233,15 +2402,39 @@ impl Sampler {
         for start in (0..(k / 2)).rev() {
             sift_down_min_heap(heap, start);
         }
-        for (i, &v) in logits.iter().enumerate().skip(k) {
-            if v > heap[0].1 {
-                heap[0] = (i, v);
+        let mut thresh = heap[0].1;
+        let (chunks, rem) = logits[k..].as_chunks::<8>();
+        let mut base = k;
+        for c in chunks {
+            let m01 = c[0].max(c[1]);
+            let m23 = c[2].max(c[3]);
+            let m45 = c[4].max(c[5]);
+            let m67 = c[6].max(c[7]);
+            let cmax = m01.max(m23).max(m45.max(m67));
+            if cmax > thresh {
+                for (lane, &v) in c.iter().enumerate() {
+                    if v > thresh {
+                        heap[0] = (base + lane, v);
+                        sift_down_min_heap(heap, 0);
+                        thresh = heap[0].1;
+                    }
+                }
+            }
+            base += 8;
+        }
+        for (lane, &v) in rem.iter().enumerate() {
+            if v > thresh {
+                heap[0] = (base + lane, v);
                 sift_down_min_heap(heap, 0);
+                thresh = heap[0].1;
             }
         }
+        self.finish_top_p_sample(&mut top[..k])
+    }
 
-        let cand = &mut top[..k];
-        cand.sort_by(|a, b| b.1.total_cmp(&a.1));
+    fn finish_top_p_sample(&mut self, cand: &mut [(usize, f32)]) -> u32 {
+        let k = cand.len();
+        cand.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
         let max_v = cand[0].1;
         if !max_v.is_finite() {
@@ -2259,7 +2452,7 @@ impl Sampler {
             return cand[0].0 as u32;
         }
 
-        // Top-P truncation
+        // Top-P truncation (cum tracks exact left-to-right sum of probs[0..cut]).
         let mut cum = 0.0f32;
         let mut cut = k;
         for (i, p) in probs.iter_mut().take(k).enumerate() {
@@ -2270,11 +2463,7 @@ impl Sampler {
                 break;
             }
         }
-        let mut norm = 0.0f32;
-        for &p in &probs[..cut] {
-            norm += p;
-        }
-        let r = self.next_f32() * norm;
+        let r = self.next_f32() * cum;
         let mut acc = 0.0f32;
         for i in 0..cut {
             acc += probs[i];
@@ -2284,6 +2473,57 @@ impl Sampler {
         }
         cand[0].0 as u32
     }
+}
+
+#[inline]
+fn argmax_logits(logits: &[f32]) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    let mut b0 = f32::NEG_INFINITY;
+    let mut b1 = f32::NEG_INFINITY;
+    let mut b2 = f32::NEG_INFINITY;
+    let mut b3 = f32::NEG_INFINITY;
+    let mut i0 = 0usize;
+    let mut i1 = 0usize;
+    let mut i2 = 0usize;
+    let mut i3 = 0usize;
+    let (chunks, rem) = logits.as_chunks::<4>();
+    let mut base = 0usize;
+    for c in chunks {
+        if c[0] > b0 {
+            b0 = c[0];
+            i0 = base;
+        }
+        if c[1] > b1 {
+            b1 = c[1];
+            i1 = base + 1;
+        }
+        if c[2] > b2 {
+            b2 = c[2];
+            i2 = base + 2;
+        }
+        if c[3] > b3 {
+            b3 = c[3];
+            i3 = base + 3;
+        }
+        base += 4;
+    }
+    let mut best_val = f32::NEG_INFINITY;
+    let mut best_idx = 0usize;
+    for (v, idx) in [(b0, i0), (b1, i1), (b2, i2), (b3, i3)] {
+        if v > best_val || (v == best_val && v > f32::NEG_INFINITY && idx < best_idx) {
+            best_val = v;
+            best_idx = idx;
+        }
+    }
+    for (lane, &v) in rem.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = base + lane;
+        }
+    }
+    best_idx as u32
 }
 
 #[inline]

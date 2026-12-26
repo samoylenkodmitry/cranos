@@ -4,6 +4,10 @@
 //! inside the bare-metal Qwen4-35B-A3B hybrid GPU+CPU engine. Eliminates per-layer stack zeroing
 //! (~13 KiB/layer) and compresses sysmem descriptor writes to only the active hit ranges.
 
+use alloc::string::String;
+
+use crate::gguf::push_u64_dec;
+
 /// Maximum token batch size supported by the batched GPU MoE pipeline.
 pub const MOE_MAX_BATCH: usize = 8;
 /// Number of experts routed per token by Qwen4-35B-A3B.
@@ -35,6 +39,24 @@ pub struct MoeDispatchPlan {
     pub flush_off: usize,
     /// Byte length from `flush_off` to flush so one fence/flush covers all written ranges.
     pub flush_len: usize,
+}
+
+impl MoeDispatchPlan {
+    /// Writes a compact JSON representation of this dispatch plan into `out` with zero heap allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"hit_cnt\":");
+        push_u64_dec(out, self.hit_cnt as u64);
+        out.push_str(",\"miss_cnt\":");
+        push_u64_dec(out, self.miss_cnt as u64);
+        out.push_str(",\"write_range_cnt\":");
+        push_u64_dec(out, self.write_range_cnt as u64);
+        out.push_str(",\"flush_off\":");
+        push_u64_dec(out, self.flush_off as u64);
+        out.push_str(",\"flush_len\":");
+        push_u64_dec(out, self.flush_len as u64);
+        out.push('}');
+    }
 }
 
 /// Reusable per-engine scratch holding MoE routing state across layers with zero heap allocations
@@ -175,6 +197,64 @@ impl MoeDispatchScratch {
 
         // General B = 2..=8 deduplication touching only the `n_uniq` allocated slots.
         let mut n_uniq = 0usize;
+        if spec_budget == 0 {
+            // Fast lossless path: skip `u_wsum`, `keep`, and `u_hit` staging, fusing lookup + emit.
+            for t in 0..b_clamped {
+                let row = t * MOE_TOP_K;
+                let bit = 1u32 << t;
+                for s in 0..MOE_TOP_K {
+                    let eid = (top_idx[row + s] as usize).min(MOE_MAX_EXPERTS - 1);
+                    let w = top_w[row + s];
+                    let slot = self.eid_to_u[eid];
+                    let u = if slot >= 0 {
+                        slot as usize
+                    } else {
+                        let nu = n_uniq;
+                        self.eid_to_u[eid] = nu as i8;
+                        self.u_eid[nu] = eid;
+                        self.u_mask[nu] = 0;
+                        self.u_w[nu] = [0.0; MOE_MAX_BATCH];
+                        n_uniq += 1;
+                        nu
+                    };
+                    self.u_mask[u] |= bit;
+                    self.u_w[u][t] = w;
+                }
+            }
+            for &eid in &self.u_eid[..n_uniq] {
+                self.eid_to_u[eid] = -1;
+            }
+            let mut hit_cnt = 0usize;
+            let mut miss_cnt = 0usize;
+            for u in 0..n_uniq {
+                let eid = self.u_eid[u];
+                let mask = self.u_mask[u];
+                if let Some((gva, uva, dva)) = lookup_hit(eid, mask.count_ones() as u16) {
+                    wr64(&mut self.exp_desc, hit_cnt * 8, gva);
+                    if merged_gu {
+                        self.uva_tmp[hit_cnt] = uva;
+                        self.msk_tmp[hit_cnt] = mask;
+                    } else {
+                        wr64(&mut self.exp_desc, OFF_U_VA + hit_cnt * 8, uva);
+                    }
+                    wr64(&mut self.exp_desc, OFF_D_VA + hit_cnt * 8, dva);
+                    wr32(&mut self.exp_desc, OFF_MASK + hit_cnt * 4, mask);
+                    wr_tokw_row(
+                        &mut self.exp_desc,
+                        OFF_TOKW + hit_cnt * MOE_MAX_BATCH * 4,
+                        &self.u_w[u],
+                    );
+                    hit_cnt += 1;
+                } else {
+                    self.miss_eids[miss_cnt] = eid;
+                    self.miss_masks[miss_cnt] = mask;
+                    self.miss_w[miss_cnt] = self.u_w[u];
+                    miss_cnt += 1;
+                }
+            }
+            return self.finalize_exp_desc(hit_cnt, miss_cnt, has_gpu_cache, merged_gu);
+        }
+
         for t in 0..b_clamped {
             let row = t * MOE_TOP_K;
             let bit = 1u32 << t;
@@ -212,7 +292,7 @@ impl MoeDispatchScratch {
 
         // Optional MoE-Spec approximate verification budget (OFF by default: spec_budget == 0).
         // Always pins every expert of token t=0 so rejected anchor tokens remain 100% exact.
-        if spec_budget > 0 && n_uniq > spec_budget {
+        if n_uniq > spec_budget {
             let mut pinned = 0usize;
             let mut cand = [0usize; MOE_MAX_UNIQ];
             let mut nc = 0usize;
@@ -242,18 +322,35 @@ impl MoeDispatchScratch {
                 cand.swap(a_i, best);
                 self.keep[cand[a_i]] = true;
             }
-            for t in 1..b_clamped {
-                let mut sw = 0.0f32;
-                for u in 0..n_uniq {
-                    if self.keep[u] && ((self.u_mask[u] >> t) & 1) != 0 {
-                        sw += self.u_w[u][t];
+            // Single-pass token sum + bitmask rescale preserving exact ascending-`u` addition order.
+            let mut sw = [0.0f32; MOE_MAX_BATCH];
+            let valid_mask = ((1u32 << b_clamped) - 1) & !1u32;
+            for u in 0..n_uniq {
+                if self.keep[u] {
+                    let mut m = self.u_mask[u] & valid_mask;
+                    while m != 0 {
+                        let t = m.trailing_zeros() as usize;
+                        sw[t] += self.u_w[u][t];
+                        m &= m - 1;
                     }
                 }
-                if sw > 0.0 && (sw - 1.0).abs() > 1e-5 {
-                    let inv = 1.0 / sw;
-                    for u in 0..n_uniq {
-                        if self.keep[u] && ((self.u_mask[u] >> t) & 1) != 0 {
-                            self.u_w[u][t] *= inv;
+            }
+            let mut inv = [0.0f32; MOE_MAX_BATCH];
+            let mut rescale_mask = 0u32;
+            for t in 1..b_clamped {
+                if sw[t] > 0.0 && (sw[t] - 1.0).abs() > 1e-5 {
+                    inv[t] = 1.0 / sw[t];
+                    rescale_mask |= 1u32 << t;
+                }
+            }
+            if rescale_mask != 0 {
+                for u in 0..n_uniq {
+                    if self.keep[u] {
+                        let mut m = self.u_mask[u] & rescale_mask;
+                        while m != 0 {
+                            let t = m.trailing_zeros() as usize;
+                            self.u_w[u][t] *= inv[t];
+                            m &= m - 1;
                         }
                     }
                 }
@@ -343,13 +440,9 @@ impl MoeDispatchScratch {
                 }
                 wr64(&mut self.exp_desc, OFF_D_VA + hit_cnt * 8, dva);
                 wr32(&mut self.exp_desc, OFF_MASK + hit_cnt * 4, 1);
-                let mut row = [0.0f32; MOE_MAX_BATCH];
-                row[0] = w;
-                wr_tokw_row(
-                    &mut self.exp_desc,
-                    OFF_TOKW + hit_cnt * MOE_MAX_BATCH * 4,
-                    &row,
-                );
+                let tokw_off = OFF_TOKW + hit_cnt * MOE_MAX_BATCH * 4;
+                wr32(&mut self.exp_desc, tokw_off, w.to_bits());
+                self.exp_desc[tokw_off + 4..tokw_off + MOE_MAX_BATCH * 4].fill(0);
                 hit_cnt += 1;
             } else {
                 self.miss_eids[miss_cnt] = eid;

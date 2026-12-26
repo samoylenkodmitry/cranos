@@ -27,6 +27,7 @@ pub struct BootInfoV2 {
     pub firmware_random: FirmwareRandom,
     pub board_key: BoardKey,
     pub loader_timing: LoaderTiming,
+    pub firmware_exit: FirmwareExit,
 }
 
 /// Sub-stage raw TSC milestones recorded inside the UEFI bootloader.
@@ -75,6 +76,63 @@ impl LoaderTiming {
             && self.kernel <= self.paging
             && self.paging <= self.exit;
         (self.mark == Self::MARK && monotonic).then_some(*self)
+    }
+}
+
+/// The kinds of controllers whose firmware drivers the test of the power-on stops: name, PCI class and subclass.
+pub const DRIVER_CLASSES: [(&str, u8, u8); 4] =
+    [("USB", 0x0C, 0x03), ("NVMe", 0x01, 0x08), ("SATA", 0x01, 0x06), ("network", 0x02, 0x00)];
+
+/// How the firmware used its time at its end. All times are ticks of the TSC.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FirmwareExit {
+    /// A loader without this field leaves other bytes here.
+    mark: u64,
+    calls: u64,
+    /// The first calls of `ExitBootServices`. The firmware refuses a call after a change of the memory map.
+    ticks: [u64; 4],
+    /// The number of controllers and the time to stop their drivers, for each of [`DRIVER_CLASSES`].
+    stopped: [[u64; 2]; DRIVER_CLASSES.len()],
+}
+
+impl FirmwareExit {
+    const MARK: u64 = u64::from_le_bytes(*b"CRANEXI1");
+    pub const NONE: Self = Self { mark: 0, calls: 0, ticks: [0; 4], stopped: [[0; 2]; DRIVER_CLASSES.len()] };
+
+    pub const fn begin() -> Self {
+        Self { mark: Self::MARK, ..Self::NONE }
+    }
+
+    pub fn call(&mut self, ticks: u64) {
+        if let Some(place) = self.ticks.get_mut(self.calls as usize) {
+            *place = ticks;
+        }
+        self.calls += 1;
+    }
+
+    pub fn stop(&mut self, class: usize, ticks: u64) {
+        self.stopped[class][0] += 1;
+        self.stopped[class][1] += ticks;
+    }
+
+    pub fn get(&self) -> Option<Self> {
+        (self.mark == Self::MARK && self.calls > 0).then_some(*self)
+    }
+
+    /// Writes the times for the log. `hz` is the clock of the TSC.
+    pub fn write(&self, out: &mut impl core::fmt::Write, hz: u64) -> core::fmt::Result {
+        let us = |ticks| crate::timing::elapsed_us(0, ticks, hz).unwrap_or(0);
+        write!(out, "calls={} us=", self.calls)?;
+        for (n, ticks) in self.ticks.iter().take(self.calls as usize).enumerate() {
+            write!(out, "{}{}", if n == 0 { "" } else { "," }, us(*ticks))?;
+        }
+        for ((name, ..), [count, ticks]) in DRIVER_CLASSES.iter().zip(self.stopped) {
+            if count > 0 {
+                write!(out, " {name}={count}:{}", us(ticks))?;
+            }
+        }
+        Ok(())
     }
 }
 

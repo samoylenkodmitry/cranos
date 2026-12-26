@@ -2267,6 +2267,7 @@ fn kernel_main(
         &*(boot_info_ptr as *const cranos_boot_info::slots::BootInfoV2)
     });
     trace.set_loader_timing(extended.and_then(|b| b.loader_timing.get()));
+    trace.firmware_exit = extended.and_then(|b| b.firmware_exit.get());
     let update = extended.map(|b| b.update);
     boot_slots::init(boot_info.active_slot, boot_info.watchdog_secs, extended);
     pal::seed_random(extended.and_then(|b| b.firmware_random.bytes()).map_or(&[], |bytes| &bytes[..]));

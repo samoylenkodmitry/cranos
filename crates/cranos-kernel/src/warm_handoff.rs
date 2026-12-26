@@ -25,7 +25,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
 use cranos_boot_info::board_key::BoardKey;
 use cranos_boot_info::slots::{
-    BootInfoV2, BootUpdate, FirmwareRandom, HibernateLocation, LoaderTiming,
+    BootInfoV2, BootUpdate, FirmwareExit, FirmwareRandom, HibernateLocation, LoaderTiming,
 };
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_PAGES, KERNEL_STACK_TOP, MemoryKind,
@@ -934,6 +934,7 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
             firmware_random,
             board_key: BoardKey::NONE,
             loader_timing: LoaderTiming::NONE,
+            firmware_exit: FirmwareExit::NONE,
         });
     }
 

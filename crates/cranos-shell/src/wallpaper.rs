@@ -87,7 +87,9 @@ pub struct Picture {
 pub struct Column {
     /// Number of the front hill, or 0 for the sky.
     front: usize,
-    /// Place where the next hill or its shade begins.
+    /// Lowest ridge among hills still in front of `front` (`i32::MAX` when `front == 5`).
+    next_ridge: i32,
+    /// Place where the next hill or its shade begins (`next_ridge.saturating_sub(reach)`).
     calm: i32,
 }
 
@@ -126,12 +128,13 @@ impl Picture {
 
     /// Memory that `draw` needs. A processor without an allocator gets it from its caller.
     pub fn columns(&self) -> Vec<Column> {
-        vec![Column { front: 0, calm: i32::MIN }; self.width]
+        vec![Column { front: 0, next_ridge: i32::MIN, calm: i32::MIN }; self.width]
     }
 
+    #[inline]
     fn color(&self, hill: usize, depth: i32) -> Fixed {
         let table = &self.colors[hill];
-        table[((depth / STEP) as usize).min(table.len() - 1)]
+        table[((depth as u32 >> 2) as usize).min(table.len() - 1)]
     }
 
     /// Draws whole RGBA rows from row `first` on, with fresh `columns`.
@@ -145,41 +148,55 @@ impl Picture {
             let t = (y as f32 * 1.7 / self.height as f32).min(1.0);
             let sky = fixed(mix(self.sky[0], self.sky[1], t));
             let pattern = &PATTERN[y & 3];
-            for (x, ((px, ridges), Column { front, calm })) in
-                row.chunks_exact_mut(4).zip(&self.ridges).zip(&mut *columns).enumerate()
+            let max_r = at + reach;
+            let (pixels, _) = row.as_chunks_mut::<4>();
+            for (x, ((px, ridges), col)) in
+                pixels.iter_mut().zip(&self.ridges).zip(&mut *columns).enumerate()
             {
-                let busy = at >= *calm;
-                if busy {
+                if at >= col.next_ridge {
                     // Every hill that has begun hides the hills behind it.
-                    *front = ridges.iter().rposition(|&ridge| at >= ridge).map_or(0, |i| i + 1);
-                    *calm = ridges[*front..].iter().fold(i32::MAX, |row, &r| row.min(r - reach));
+                    col.front = ridges.iter().rposition(|&ridge| at >= ridge).map_or(0, |i| i + 1);
+                    let next = ridges[col.front..].iter().copied().min().unwrap_or(i32::MAX);
+                    col.next_ridge = next;
+                    col.calm = next.saturating_sub(reach);
                 }
-                let mut c = match *front {
-                    0 => sky,
-                    front => self.color(front - 1, at - ridges[front - 1]),
+                let mut c = if col.front == 0 {
+                    sky
+                } else {
+                    self.color(col.front - 1, at - ridges[col.front - 1])
                 };
-                if busy {
-                    for (i, &ridge) in ridges.iter().enumerate().skip(*front) {
-                        c = self.approach(c, i, ridge - at, reach);
+                if at >= col.calm {
+                    for (i, &ridge) in ridges.iter().enumerate().skip(col.front) {
+                        if ridge < max_r {
+                            c = self.approach(c, i, ridge - at);
+                        }
                     }
                 }
                 let dither = pattern[x & 3];
-                let rgb = c.map(|c| ((c + dither) >> 8) as u8);
-                px.copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                *px = [
+                    ((c[0] + dither) >> 8) as u8,
+                    ((c[1] + dither) >> 8) as u8,
+                    ((c[2] + dither) >> 8) as u8,
+                    255,
+                ];
             }
         }
     }
 
     /// Color of a pixel at `above` its next hill: the shade of this hill, then its soft edge.
-    fn approach(&self, c: Fixed, hill: usize, above: i32, reach: i32) -> Fixed {
-        if above >= reach {
-            c
-        } else if above >= EDGE {
-            let shade = self.shades[(above / STEP) as usize];
-            c.map(|c| (c * shade) >> 8)
+    #[inline]
+    fn approach(&self, c: Fixed, hill: usize, above: i32) -> Fixed {
+        if above >= EDGE {
+            let shade = self.shades[(above as u32 >> 2) as usize];
+            [(c[0] * shade) >> 8, (c[1] * shade) >> 8, (c[2] * shade) >> 8]
         } else {
             let (ridge, rest) = (self.color(hill, 0), above as u32);
-            core::array::from_fn(|n| (c[n] * rest + ridge[n] * (EDGE as u32 - rest)) / EDGE as u32)
+            let inv = EDGE as u32 - rest;
+            [
+                (c[0] * rest + ridge[0] * inv) / EDGE as u32,
+                (c[1] * rest + ridge[1] * inv) / EDGE as u32,
+                (c[2] * rest + ridge[2] * inv) / EDGE as u32,
+            ]
         }
     }
 }
@@ -193,33 +210,5 @@ pub fn render(appearance: Appearance, width: u32, height: u32) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn covers_every_pixel_and_repeats_exactly() {
-        for look in [Appearance::Dark, Appearance::Light] {
-            let a = render(look, 320, 200);
-            assert_eq!(a.len(), 320 * 200 * 4);
-            assert!(a.chunks_exact(4).all(|p| p[3] == 255));
-            // Bands that several processors draw join without a seam.
-            let picture = Picture::new(look, 320, 200);
-            let mut bands = vec![0; a.len()];
-            for (i, band) in bands.chunks_mut(picture.row_bytes() * 17).enumerate() {
-                picture.draw(i * 17, band, &mut picture.columns());
-            }
-            assert!(a == bands);
-        }
-    }
-
-    #[test]
-    fn neighbor_pixels_stay_close_outside_the_ridges() {
-        let a = render(Appearance::Dark, 640, 400);
-        let jumps = a
-            .chunks_exact(4)
-            .zip(a[4..].chunks_exact(4))
-            .filter(|(p, q)| p[0].abs_diff(q[0]) > 24)
-            .count();
-        assert!(jumps < 640 * 400 / 100, "{jumps}");
-    }
-}
+#[path = "tests/wallpaper_tests.rs"]
+mod tests;

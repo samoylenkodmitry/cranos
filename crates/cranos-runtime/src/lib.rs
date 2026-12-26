@@ -121,6 +121,7 @@ pub mod vtx_ept;
 pub mod vtx_fs_pool;
 pub mod vtx_gpu_snap;
 pub mod vtx_input;
+pub mod vtx_linux_zygote;
 pub mod vtx_mmio;
 pub mod vtx_net_fb;
 pub mod vtx_ovmf_platform;

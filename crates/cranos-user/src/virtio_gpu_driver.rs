@@ -12,8 +12,11 @@ use core::arch::asm;
 use cranos_runtime::driver_sdk::GrantInfoEntry;
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
 
-use crate::virtio_pci::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, encode_desc};
-use crate::{pci_dma_info, pci_dma_read, pci_dma_write, pci_mmio_read, svc_poll_next_bytes, svc_send_reply, sys};
+use crate::virtio_pci::{
+    VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
+    encode_desc, svc_poll_into, svc_reply_inline,
+};
+use crate::{pci_dma_info, pci_mmio_read, sys};
 
 const VIRTIO_GPU_DEVICE_ID: u16 = 0x1050;
 
@@ -38,6 +41,7 @@ const FB_BACKING_OFF: u32 = 0x6000; // 16 KiB 64x64 BGRA8 backing (0x6000..0xA00
 const FB_WIDTH: u32 = 64;
 const FB_HEIGHT: u32 = 64;
 const FB_BYTES: usize = (FB_WIDTH as usize) * (FB_HEIGHT as usize) * 4;
+const FB_UPLOAD_CHUNK_BYTES: usize = 4096; // 16 rows per INT 0x81 DMA write (4 syscalls vs 64)
 const CMD_TIMEOUT_NS: u64 = 2_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +113,7 @@ impl VirtioGpu {
         if req.len() > 4096 || resp.len() < 24 || resp.len() > 4096 {
             return Err(GpuError::Fatal(223));
         }
-        if pci_dma_write(self.queue.dma_h, REQ_BUF_OFF, req) != req.len() as i64 {
+        if dma_write_inline(self.queue.dma_h, REQ_BUF_OFF, req) != req.len() as i64 {
             return Err(GpuError::Fatal(223));
         }
         // Zero response buffer before submission so stale bytes can never pass as a reply.
@@ -117,7 +121,7 @@ impl VirtioGpu {
         let mut off = 0usize;
         while off < resp.len() {
             let chunk = (resp.len() - off).min(zeros.len());
-            if pci_dma_write(self.queue.dma_h, RESP_BUF_OFF + off as u32, &zeros[..chunk])
+            if dma_write_inline(self.queue.dma_h, RESP_BUF_OFF + off as u32, &zeros[..chunk])
                 != chunk as i64
             {
                 return Err(GpuError::Fatal(223));
@@ -127,8 +131,18 @@ impl VirtioGpu {
         let req_iova = self.queue.info.iova_base + u64::from(REQ_BUF_OFF);
         let resp_iova = self.queue.info.iova_base + u64::from(RESP_BUF_OFF);
         let mut chain = [0u8; 32];
-        chain[0..16].copy_from_slice(&encode_desc(req_iova, req.len() as u32, VIRTQ_DESC_F_NEXT, 1));
-        chain[16..32].copy_from_slice(&encode_desc(resp_iova, resp.len() as u32, VIRTQ_DESC_F_WRITE, 0));
+        chain[0..16].copy_from_slice(&encode_desc(
+            req_iova,
+            req.len() as u32,
+            VIRTQ_DESC_F_NEXT,
+            1,
+        ));
+        chain[16..32].copy_from_slice(&encode_desc(
+            resp_iova,
+            resp.len() as u32,
+            VIRTQ_DESC_F_WRITE,
+            0,
+        ));
 
         let (used_len, irqs) = self
             .queue
@@ -138,7 +152,7 @@ impl VirtioGpu {
             eprintln!("vgpu malformed used_len={used_len} (resp_cap={})", resp.len());
             return Err(GpuError::Fatal(224));
         }
-        if pci_dma_read(self.queue.dma_h, RESP_BUF_OFF, resp) != resp.len() as i64 {
+        if dma_read_inline(self.queue.dma_h, RESP_BUF_OFF, resp) != resp.len() as i64 {
             return Err(GpuError::Fatal(225));
         }
         let resp_ty = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]);
@@ -217,6 +231,7 @@ impl VirtioGpu {
 
     /// Renders a 64x64 two-band BGRA8 frame (`top_rgb` upper half, `bot_rgb` lower half) via
     /// 4 KiB IOMMU-isolated backing IOVA + VirtIO-GPU 2D commands and flushes scanout 0.
+    /// Uploads the 16 KiB backing in four 4 KiB stack-framed DMA writes (16x fewer syscalls).
     fn render_bands(
         &mut self,
         top_rgb: [u8; 3],
@@ -225,18 +240,25 @@ impl VirtioGpu {
         let top_bgra = [top_rgb[2], top_rgb[1], top_rgb[0], 0xFF];
         let bot_bgra = [bot_rgb[2], bot_rgb[1], bot_rgb[0], 0xFF];
         let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
-        let mut row = [0u8; (FB_WIDTH as usize) * 4];
-        for y in 0..FB_HEIGHT {
-            let px = if y < FB_HEIGHT / 2 { top_bgra } else { bot_bgra };
-            for chunk in row.chunks_exact_mut(4) {
-                chunk.copy_from_slice(&px);
+        let mut chunk_buf = [0u8; FB_UPLOAD_CHUNK_BYTES];
+        let half_bytes = FB_BYTES / 2;
+        for chunk_idx in 0..(FB_BYTES / FB_UPLOAD_CHUNK_BYTES) {
+            let byte_off = chunk_idx * FB_UPLOAD_CHUNK_BYTES;
+            let px = if byte_off < half_bytes {
+                top_bgra
+            } else {
+                bot_bgra
+            };
+            let (pixels, _) = chunk_buf.as_chunks_mut::<4>();
+            for dst in pixels {
+                *dst = px;
             }
-            for &b in &row {
+            for &b in &chunk_buf {
                 fnv ^= u64::from(b);
                 fnv = fnv.wrapping_mul(0x0000_0100_0000_01B3);
             }
-            let off = FB_BACKING_OFF + y * FB_WIDTH * 4;
-            if pci_dma_write(self.queue.dma_h, off, &row) != row.len() as i64 {
+            let off = FB_BACKING_OFF + byte_off as u32;
+            if dma_write_inline(self.queue.dma_h, off, &chunk_buf) != FB_UPLOAD_CHUNK_BYTES as i64 {
                 return Err(GpuError::Fatal(226));
             }
         }
@@ -340,7 +362,7 @@ impl VirtioGpu {
     fn trigger_oob_dma_and_spin(&mut self) -> ! {
         let mut req = [0u8; 24];
         req[0..4].copy_from_slice(&VIRTIO_GPU_CMD_GET_DISPLAY_INFO.to_le_bytes());
-        let _ = pci_dma_write(self.queue.dma_h, REQ_BUF_OFF, &req);
+        let _ = dma_write_inline(self.queue.dma_h, REQ_BUF_OFF, &req);
         let req_iova = self.queue.info.iova_base + u64::from(REQ_BUF_OFF);
         let unmapped_iova = self.queue.info.iova_base + self.queue.info.mapped_bytes;
         let mut chain = [0u8; 32];
@@ -355,24 +377,8 @@ impl VirtioGpu {
 }
 
 fn parse_rgb_hex(s: &str) -> Option<[u8; 3]> {
-    let b = s.as_bytes();
-    if b.len() != 6 {
-        return None;
-    }
-    let hex_byte = |hi: u8, lo: u8| -> Option<u8> {
-        let nib = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        };
-        Some((nib(hi)? << 4) | nib(lo)?)
-    };
-    Some([
-        hex_byte(b[0], b[1])?,
-        hex_byte(b[2], b[3])?,
-        hex_byte(b[4], b[5])?,
-    ])
+    let mut rgb = [0u8; 3];
+    (cranos_runtime::driver_sdk::hex_decode_into(s, &mut rgb) == Some(3)).then_some(rgb)
 }
 
 /// One-shot trial probe for VirtIO 1.0 PCIe GPU (`1af4:1050`): verifies HPA masking, queries
@@ -442,15 +448,16 @@ pub(crate) fn run_service_vgpu(
     let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
 
     loop {
-        let (req_id, payload) = match svc_poll_next_bytes(&mut buf) {
+        let (req_id, payload_len) = match svc_poll_into(&mut buf) {
             Ok(v) => v,
             Err(rc) => {
                 gpu.shutdown();
                 return rc;
             }
         };
-        let Ok(text) = core::str::from_utf8(&payload) else {
-            if let Err(rc) = svc_send_reply(req_id, -1, b"ERR_UTF8") {
+        let Ok(text) = core::str::from_utf8(&buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len])
+        else {
+            if let Err(rc) = svc_reply_inline(req_id, -1, b"ERR_UTF8") {
                 gpu.shutdown();
                 return rc;
             }
@@ -468,7 +475,7 @@ pub(crate) fn run_service_vgpu(
                 gpu.active_res_id,
                 gpu.queue.total_irqs
             );
-            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
                 gpu.shutdown();
                 return rc;
             }
@@ -476,7 +483,7 @@ pub(crate) fn run_service_vgpu(
             let mut parts = rest.split_whitespace();
             let (Some(top_hex), Some(bot_hex), None) = (parts.next(), parts.next(), parts.next())
             else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"ERR_RENDER_SYNTAX") {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"ERR_RENDER_SYNTAX") {
                     gpu.shutdown();
                     return rc;
                 }
@@ -484,7 +491,7 @@ pub(crate) fn run_service_vgpu(
             };
             let (Some(top_rgb), Some(bot_rgb)) = (parse_rgb_hex(top_hex), parse_rgb_hex(bot_hex))
             else {
-                if let Err(rc) = svc_send_reply(req_id, -1, b"ERR_RENDER_HEX") {
+                if let Err(rc) = svc_reply_inline(req_id, -1, b"ERR_RENDER_HEX") {
                     gpu.shutdown();
                     return rc;
                 }
@@ -496,14 +503,14 @@ pub(crate) fn run_service_vgpu(
                         "VGPU_RENDER_OK res={res_id} frames={} hash={fnv:016x} irqs={irqs} total_irqs={}",
                         gpu.frames_rendered, gpu.queue.total_irqs
                     );
-                    if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }
                 }
                 Err(GpuError::Recoverable(ty)) => {
                     let msg = format!("VGPU_ERR_PROTO resp={ty:#x}");
-                    if let Err(rc) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }
@@ -516,14 +523,14 @@ pub(crate) fn run_service_vgpu(
         } else if trimmed == "bad_res" {
             match gpu.flush_resource(999_999, FB_WIDTH, FB_HEIGHT) {
                 Ok(_) => {
-                    if let Err(rc) = svc_send_reply(req_id, -1, b"VGPU_UNEXPECTED_OK") {
+                    if let Err(rc) = svc_reply_inline(req_id, -1, b"VGPU_UNEXPECTED_OK") {
                         gpu.shutdown();
                         return rc;
                     }
                 }
                 Err(GpuError::Recoverable(ty)) => {
                     let msg = format!("VGPU_BAD_RES_REJECTED resp={ty:#x}");
-                    if let Err(rc) = svc_send_reply(req_id, 0, msg.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }
@@ -545,7 +552,7 @@ pub(crate) fn run_service_vgpu(
             }
         } else if trimmed == "oob" {
             gpu.trigger_oob_dma_and_spin();
-        } else if let Err(rc) = svc_send_reply(req_id, -1, b"ERR_UNKNOWN_CMD") {
+        } else if let Err(rc) = svc_reply_inline(req_id, -1, b"ERR_UNKNOWN_CMD") {
             gpu.shutdown();
             return rc;
         }

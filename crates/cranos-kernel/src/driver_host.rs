@@ -25,14 +25,16 @@ use cranos_runtime::driver_sdk::{
     DRV_OP_PCI_CFG_READ, DRV_OP_PCI_DMA_INFO, DRV_OP_PCI_DMA_READ, DRV_OP_PCI_DMA_WRITE,
     DRV_OP_PCI_MMIO_READ, DRV_OP_PCI_MMIO_WRITE, DRV_OP_REG_READ, DRV_OP_REG_WRITE,
     DRV_OP_SVC_POLL_REQ, DRV_OP_SVC_REPLY, DRV_OP_USB_BULK_IN, DRV_OP_USB_BULK_OUT,
-    DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability, DriverLaunchMode,
-    DriverManifest, DriverRegistry, DriverStoreIo, GrantHandle, GrantTable, HID_REPORT_WIRE_LEN,
-    HidQueue, HidReport, IrqGrantTarget, MAX_PCI_DMA_COPY_LEN, MAX_RECEIPT_DETAIL_BYTES,
-    PCI_DMA_BUF_HDR_LEN, PCI_MMIO_REQ_WIRE_LEN, PciDmaBufHeader, PciDmaInfo, PciGrantSpec,
-    PciMmioReq, SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
-    USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader,
-    UsbControlReqHeader, driver_elf_filename, persist_registry_to, restore_registry_from,
-    truncate_utf8_bytes,
+    DRV_OP_USB_CONTROL, DRV_OP_USB_DESC, DRV_OP_USB_RESET_EP, DeviceMatch, DriverCapability,
+    DriverLaunchMode, DriverManifest, DriverRegistry, DriverStoreIo, GRANT_INFO_WIRE_LEN,
+    GrantHandle, GrantTable, HID_REPORT_WIRE_LEN, HidQueue, HidReport, IrqGrantTarget,
+    MAX_DRIVER_GRANTS, MAX_RECEIPT_DETAIL_BYTES, MappedPciBarEntry, PCI_DMA_BUF_HDR_LEN,
+    PCI_MMIO_REQ_WIRE_LEN, PciBarTable, PciDmaBufHeader, PciDmaInfo, PciGrantSpec, PciMmioReq,
+    SIM_REG_COUNT, SimDevice, SimFaultMode, USB_BULK_HDR_LEN, USB_CONTROL_HDR_LEN,
+    USB_EP_DESC_WIRE_LEN, USB_IFACE_DESC_HDR_LEN, USB_MAX_BULK_LEN, USB_MAX_CONTROL_LEN,
+    USB_MAX_IFACE_EPS, USB_MAX_SYSCALL_TIMEOUT_MS, UsbBulkReqHeader, UsbControlReqHeader,
+    driver_elf_filename, hex_decode_into, hex_encode_into, persist_registry_to,
+    restore_registry_from, truncate_utf8_bytes,
 };
 use cranos_runtime::driver_service::{
     SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN, ServiceChannel, ServiceIpcHeader,
@@ -356,14 +358,6 @@ pub struct PciTeardownTelemetry {
     pub flr_ok: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct MappedPciBar {
-    bar_index: u8,
-    phys_base: u64,
-    effective_len: usize,
-    allow_write: bool,
-}
-
 struct DriverDmaBuffer {
     ptr: *mut u8,
     layout: Layout,
@@ -435,7 +429,7 @@ pub struct PciDriverBinding {
     pci_lease: iommu::PciFunctionLease,
     target: PciDeviceTarget,
     pcie_cap_present: bool,
-    bars: Vec<MappedPciBar>,
+    bars: PciBarTable,
     msix_guard: Option<iommu::PciMsixCapability>,
     dma_buf: Option<DriverDmaBuffer>,
     iommu_guard: Option<iommu::DriverPciIsolationGuard>,
@@ -467,7 +461,7 @@ impl PciDriverBinding {
         // Always discover any PCIe MSI-X Table/PBA BAR layout independently of `spec.irq` or MSI
         // selection so no Ring-3 PciMmio binding can ever map or touch kernel-owned MSI-X regions.
         let msix_guard = iommu::probe_pci_msix_capability(&pci_lease)?;
-        let mut bars = Vec::with_capacity(spec.mmio_bars.len());
+        let mut bars = PciBarTable::new();
         for (bar_index, max_bytes, allow_write) in spec.mmio_bars {
             let probed = iommu::probe_unclaimed_pci_bar_mmio(&pci_lease, bar_index)?;
             let bar_size = usize::try_from(probed.size).unwrap_or(usize::MAX);
@@ -492,12 +486,17 @@ impl PciDriverBinding {
                     target.bus, target.dev, target.func, probed.phys_base
                 )
             })?;
-            bars.push(MappedPciBar {
+            if !bars.insert(MappedPciBarEntry {
                 bar_index,
                 phys_base: probed.phys_base,
                 effective_len,
                 allow_write,
-            });
+            }) {
+                return Err(format!(
+                    "duplicate or invalid PCI {:02x}:{:02x}.{} BAR{bar_index}",
+                    target.bus, target.dev, target.func
+                ));
+            }
         }
         let (dma_buf, iommu_guard, msi_lease) = if let Some(dma_bytes) = spec.dma_bytes {
             let buf = DriverDmaBuffer::alloc_zeroed_pages(dma_bytes)?;
@@ -637,35 +636,26 @@ impl PciDriverBinding {
                 .is_some_and(|g| g.has_io_page_fault_for(self.target.to_func_info().devid()))
     }
 
-    fn find_bar(&self, bus: u8, dev: u8, func: u8, bar_index: u8) -> Option<MappedPciBar> {
-        if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
-        {
-            return None;
-        }
-        self.bars.iter().copied().find(|b| b.bar_index == bar_index)
-    }
-
     fn cfg_read32(&self, bus: u8, dev: u8, func: u8, offset: u32) -> Result<u32, i64> {
         if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
         {
             return Err(EACCES);
         }
+        GrantTable::validate_pci_cfg_offset(offset)?;
         Ok(iommu::read_leased_pci_cfg32(&self.pci_lease, offset as u8))
     }
 
     fn mmio_read(&self, bus: u8, dev: u8, func: u8, bar_index: u8, req: PciMmioReq) -> Result<u64, i64> {
-        let Some(bar) = self.find_bar(bus, dev, func, bar_index) else {
-            return Err(EACCES);
-        };
-        if !req.valid_bounds(bar.effective_len) {
+        if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
+        {
             return Err(EACCES);
         }
+        let addr = self.bars.validate_mmio(bar_index, req, false)?;
         if let Some(msix) = self.msix_guard
             && msix.overlaps_bar_range(bar_index, u64::from(req.offset), u64::from(req.width))
         {
             return Err(EACCES);
         }
-        let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
         let val = unsafe {
             match req.width {
                 1 => u64::from(read_volatile(addr as *const u8)),
@@ -686,18 +676,16 @@ impl PciDriverBinding {
         bar_index: u8,
         req: PciMmioReq,
     ) -> Result<(), i64> {
-        let Some(bar) = self.find_bar(bus, dev, func, bar_index) else {
-            return Err(EACCES);
-        };
-        if !bar.allow_write || !req.valid_bounds(bar.effective_len) {
+        if self.torn_down || (self.target.bus, self.target.dev, self.target.func) != (bus, dev, func)
+        {
             return Err(EACCES);
         }
+        let addr = self.bars.validate_mmio(bar_index, req, true)?;
         if let Some(msix) = self.msix_guard
             && msix.overlaps_bar_range(bar_index, u64::from(req.offset), u64::from(req.width))
         {
             return Err(EACCES);
         }
-        let addr = bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)?;
         self.mmio_writes = self.mmio_writes.saturating_add(1);
         fence(Ordering::SeqCst);
         unsafe {
@@ -780,11 +768,7 @@ impl PciDriverBinding {
             let kernel_verified_legacy_idle =
                 if msi_silenced && !self.pcie_cap_present && self.mmio_writes > 0 && !abnormal_termination
                 {
-                    let bar0 = self
-                        .bars
-                        .iter()
-                        .find(|b| b.bar_index == 0)
-                        .map(|b| (b.phys_base, b.effective_len));
+                    let bar0 = self.bars.get(0).map(|b| (b.phys_base, b.effective_len));
                     iommu::verify_legacy_pci_dma_idle(&self.pci_lease, bar0, 50)
                 } else {
                     false
@@ -1045,13 +1029,18 @@ pub fn push_hid_report(report: HidReport) {
     HOST.lock().hid_queue.push(report);
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use core::fmt::Write as _;
-        let _ = write!(out, "{b:02x}");
+fn write_sha256_hex(out: &mut String, digest: &[u8; 32]) {
+    let mut hex = [0u8; 64];
+    let _ = hex_encode_into(digest, &mut hex);
+    if let Ok(s) = core::str::from_utf8(&hex) {
+        out.push_str(s);
     }
-    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut raw = vec![0u8; bytes.len() * 2];
+    let _ = hex_encode_into(bytes, &mut raw);
+    String::from_utf8(raw).unwrap_or_default()
 }
 
 fn hex_decode_32(text: &str) -> Result<[u8; 32], String> {
@@ -1060,20 +1049,8 @@ fn hex_decode_32(text: &str) -> Result<[u8; 32], String> {
         return Err(String::from("expected 64-character hex SHA-256 digest"));
     }
     let mut out = [0u8; 32];
-    let raw = trimmed.as_bytes();
-    for (i, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(raw[i * 2])?;
-        let lo = hex_nibble(raw[i * 2 + 1])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
+    match hex_decode_into(trimmed, &mut out) {
+        Some(32) => Ok(out),
         _ => Err(String::from("invalid hex digit in SHA-256 digest")),
     }
 }
@@ -1113,8 +1090,9 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EACCES;
             }
-            let encoded = grants.encode_active_grants();
-            crate::worker::write_sized_reply(space, &encoded, arg0, arg1)
+            let mut scratch = [0u8; MAX_DRIVER_GRANTS * GRANT_INFO_WIRE_LEN];
+            let len = grants.encode_active_grants_into(&mut scratch).unwrap_or(0);
+            crate::worker::write_sized_reply(space, &scratch[..len], arg0, arg1)
         }
         DRV_OP_REG_READ => {
             let Ok(reg) = u16::try_from(arg0) else {
@@ -1228,8 +1206,9 @@ pub fn handle_syscall(
             let Some(desc) = xhci::generic_usb_desc(instance_id, iface) else {
                 return ENOENT;
             };
-            let encoded = desc.encode();
-            let reply = crate::worker::write_sized_reply(space, &encoded, arg0, arg1);
+            let mut scratch = [0u8; USB_IFACE_DESC_HDR_LEN + USB_MAX_IFACE_EPS * USB_EP_DESC_WIRE_LEN];
+            let len = desc.encode_into(&mut scratch).unwrap_or(0);
+            let reply = crate::worker::write_sized_reply(space, &scratch[..len], arg0, arg1);
             if reply >= 0 {
                 grants.record_granted();
             } else if reply == EFAULT {
@@ -1267,20 +1246,23 @@ pub fn handle_syscall(
                 return EFAULT;
             };
             let mut data_out = Vec::new();
-            let mut data_in = Vec::new();
-            if hdr.dir_in() {
+            let mut data_in_buf = [0u8; USB_MAX_CONTROL_LEN];
+            let data_in_len = if hdr.dir_in() {
                 if !space.user_writable(data_va, w_len) {
                     grants.record_unauthorized();
                     return EFAULT;
                 }
-                data_in.resize(w_len, 0);
-            } else if w_len > 0 {
-                let Some(bytes) = space.read_user(data_va, w_len) else {
-                    grants.record_unauthorized();
-                    return EFAULT;
-                };
-                data_out = bytes;
-            }
+                w_len
+            } else {
+                if w_len > 0 {
+                    let Some(bytes) = space.read_user(data_va, w_len) else {
+                        grants.record_unauthorized();
+                        return EFAULT;
+                    };
+                    data_out = bytes;
+                }
+                0
+            };
             let Some(instance_id) = instance_id else {
                 return ENOENT;
             };
@@ -1294,11 +1276,11 @@ pub fn handle_syscall(
                 iface,
                 hdr.setup,
                 &data_out,
-                &mut data_in,
+                &mut data_in_buf[..data_in_len],
                 timeout_ms,
             ) {
                 Ok(n) => {
-                    if hdr.dir_in() && n > 0 && !space.write_user(data_va, &data_in[..n]) {
+                    if hdr.dir_in() && n > 0 && !space.write_user(data_va, &data_in_buf[..n]) {
                         grants.record_unauthorized();
                         return EFAULT;
                     }
@@ -1398,10 +1380,17 @@ pub fn handle_syscall(
                 return ENOENT;
             };
             let timeout_ms = hdr.timeout_ms.min(USB_MAX_SYSCALL_TIMEOUT_MS) as u64;
-            let mut buf = vec![0u8; payload_len];
-            match xhci::generic_usb_bulk_in(instance_id, iface, hdr.ep_addr, &mut buf, timeout_ms) {
+            let mut stack_buf = [0u8; 512];
+            let mut heap_buf = Vec::new();
+            let dst: &mut [u8] = if payload_len <= stack_buf.len() {
+                &mut stack_buf[..payload_len]
+            } else {
+                heap_buf.resize(payload_len, 0);
+                &mut heap_buf
+            };
+            match xhci::generic_usb_bulk_in(instance_id, iface, hdr.ep_addr, dst, timeout_ms) {
                 Ok(n) => {
-                    if n > 0 && !space.write_user(data_va, &buf[..n]) {
+                    if n > 0 && !space.write_user(data_va, &dst[..n]) {
                         grants.record_unauthorized();
                         return EFAULT;
                     }
@@ -1574,26 +1563,19 @@ pub fn handle_syscall(
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
-            if req_len <= PCI_DMA_BUF_HDR_LEN
-                || req_len > PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN
-            {
-                return EINVAL;
-            }
             let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
                 grants.record_unauthorized();
                 return EFAULT;
             };
-            let Some(hdr) = PciDmaBufHeader::decode(&hdr_raw) else {
+            let Some((dma_offset, payload_len)) =
+                PciDmaBufHeader::validate_copy_request(req_len, &hdr_raw)
+            else {
                 return EINVAL;
             };
-            let payload_len = req_len - PCI_DMA_BUF_HDR_LEN;
-            if usize::try_from(hdr.len) != Ok(payload_len) {
-                return EINVAL;
-            }
             let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
             let (bus, dev, func) = match grants.check_pci_dma_copy(
                 GrantHandle(handle_raw),
-                hdr.offset as usize,
+                dma_offset,
                 payload_len,
                 active_bdf,
             ) {
@@ -1612,7 +1594,7 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EACCES;
             };
-            match pci.dma_write(bus, dev, func, hdr.offset as usize, &payload) {
+            match pci.dma_write(bus, dev, func, dma_offset, &payload) {
                 Ok(n) => {
                     grants.record_granted();
                     n as i64
@@ -1629,26 +1611,19 @@ pub fn handle_syscall(
             let Ok(req_len) = usize::try_from(arg1) else {
                 return EINVAL;
             };
-            if req_len <= PCI_DMA_BUF_HDR_LEN
-                || req_len > PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN
-            {
-                return EINVAL;
-            }
             let Some(hdr_raw) = space.read_user(arg0, PCI_DMA_BUF_HDR_LEN) else {
                 grants.record_unauthorized();
                 return EFAULT;
             };
-            let Some(hdr) = PciDmaBufHeader::decode(&hdr_raw) else {
+            let Some((dma_offset, payload_len)) =
+                PciDmaBufHeader::validate_copy_request(req_len, &hdr_raw)
+            else {
                 return EINVAL;
             };
-            let payload_len = req_len - PCI_DMA_BUF_HDR_LEN;
-            if usize::try_from(hdr.len) != Ok(payload_len) {
-                return EINVAL;
-            }
             let active_bdf = pci_binding.as_deref().and_then(PciDriverBinding::active_iommu_bdf);
             let (bus, dev, func) = match grants.check_pci_dma_copy(
                 GrantHandle(handle_raw),
-                hdr.offset as usize,
+                dma_offset,
                 payload_len,
                 active_bdf,
             ) {
@@ -1667,23 +1642,30 @@ pub fn handle_syscall(
                 grants.record_unauthorized();
                 return EACCES;
             };
-            let mut buf = vec![0u8; payload_len];
-            match pci.dma_read(bus, dev, func, hdr.offset as usize, &mut buf) {
-                Ok(n) => {
-                    if !space.write_user(data_va, &buf[..n]) {
-                        grants.record_unauthorized();
-                        return EFAULT;
+            // Stream DMA reads through a 512-byte stack scratch buffer so high-frequency Ring-3
+            // virtqueue/IGB polling and sector reads execute with zero kernel heap allocations.
+            let mut scratch = [0u8; 512];
+            let mut copied = 0usize;
+            while copied < payload_len {
+                let chunk = (payload_len - copied).min(scratch.len());
+                match pci.dma_read(bus, dev, func, dma_offset + copied, &mut scratch[..chunk]) {
+                    Ok(n) => {
+                        if !space.write_user(data_va + copied as u64, &scratch[..n]) {
+                            grants.record_unauthorized();
+                            return EFAULT;
+                        }
+                        copied += n;
                     }
-                    grants.record_granted();
-                    n as i64
-                }
-                Err(e) => {
-                    if e == EACCES {
-                        grants.record_unauthorized();
+                    Err(e) => {
+                        if e == EACCES {
+                            grants.record_unauthorized();
+                        }
+                        return e;
                     }
-                    e
                 }
             }
+            grants.record_granted();
+            copied as i64
         }
         DRV_OP_SVC_POLL_REQ => {
             if handle_raw != 0 {
@@ -1705,16 +1687,20 @@ pub fn handle_syscall(
             if cap < total {
                 return ENOSPC;
             }
+            if !space.user_writable(arg0, total) {
+                grants.record_unauthorized();
+                return EFAULT;
+            }
             let hdr = ServiceIpcHeader {
                 req_id,
                 status: 0,
                 payload_len: payload.len() as u32,
             }
             .encode();
-            let mut frame = Vec::with_capacity(total);
-            frame.extend_from_slice(&hdr);
-            frame.extend_from_slice(payload);
-            if !space.write_user(arg0, &frame) {
+            if !space.write_user(arg0, &hdr)
+                || (!payload.is_empty()
+                    && !space.write_user(arg0 + SVC_IPC_HDR_LEN as u64, payload))
+            {
                 grants.record_unauthorized();
                 return EFAULT;
             }
@@ -1787,7 +1773,7 @@ pub fn restore() {
     }
     let mut probe_targets: VecDeque<BootProbeTarget> = VecDeque::new();
     let mut service_targets: Vec<(String, u32, [u8; 32])> = Vec::new();
-    for (cur, _) in restored.registry.installed_entries() {
+    for (cur, _) in restored.registry.iter_installed() {
         match cur.launch_mode {
             DriverLaunchMode::OneShot => probe_targets.push_back(BootProbeTarget {
                 name: cur.name.clone(),
@@ -2811,307 +2797,384 @@ pub fn job_status_json(id: u64) -> String {
 }
 
 pub fn receipts_json() -> String {
+    use core::fmt::Write as _;
+
     let esc = crate::tools::json_escape;
     let host = HOST.lock();
-    let items: Vec<String> = host
-        .registry
-        .receipts()
-        .iter()
-        .map(|r| {
-            let fv = r
-                .fault_vector
-                .map_or_else(|| String::from("null"), |v| format!("{v}"));
-            format!(
-                "{{\"action\":\"{}\",\"driver\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"ok\":{},\"fault_vector\":{},\"detail\":\"{}\"}}",
-                esc(&r.action),
-                esc(&r.driver),
-                r.revision,
-                hex_encode(&r.elf_sha256),
-                r.ok,
-                fv,
-                esc(&r.detail)
-            )
-        })
-        .collect();
-    format!("{{\"ok\":true,\"receipts\":[{}]}}\n", items.join(","))
+    let receipts = host.registry.receipts();
+    let mut out = String::with_capacity(32 + receipts.len() * 192);
+    out.push_str("{\"ok\":true,\"receipts\":[");
+    for (i, r) in receipts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"action\":\"{}\",\"driver\":\"{}\",\"revision\":{},\"elf_sha256\":\"",
+            esc(&r.action),
+            esc(&r.driver),
+            r.revision,
+        );
+        write_sha256_hex(&mut out, &r.elf_sha256);
+        let _ = write!(out, "\",\"ok\":{},\"fault_vector\":", r.ok);
+        match r.fault_vector {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"detail\":\"{}\"}}", esc(&r.detail));
+    }
+    out.push_str("]}\n");
+    out
 }
 
 pub fn status_json() -> String {
+    use core::fmt::Write as _;
+
     let esc = crate::tools::json_escape;
     let slot = driver_slot();
     let busy = slot.busy();
-    let running_id = slot
-        .running_id()
-        .map_or_else(|| String::from("null"), |id| format!("{id}"));
+    let running_id = slot.running_id();
     drop(slot);
     let (services_running, service_autostart_pending, services_json) =
         crate::driver_service::status_snapshot();
-
-    let usb_hids: Vec<String> = xhci::generic_hid_devices()
-        .into_iter()
-        .map(|(vid, pid, iface, events)| {
-            format!(
-                "{{\"vendor_id\":{vid},\"product_id\":{pid},\"vid_hex\":\"{vid:04x}\",\"pid_hex\":\"{pid:04x}\",\"interface\":{iface},\"events\":{events}}}"
-            )
-        })
-        .collect();
-    let usb_interfaces: Vec<String> = xhci::generic_usb_devices()
-        .into_iter()
-        .map(|u| {
-            let eps: Vec<String> = u
-                .endpoints
-                .iter()
-                .map(|e| {
-                    format!(
-                        "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"attrs\":{},\"mps\":{},\"burst\":{},\"interval\":{}}}",
-                        e.ep_addr, e.ep_addr, e.attrs, e.mps, e.burst, e.interval
-                    )
-                })
-                .collect();
-            format!(
-                "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[{}]}}",
-                u.instance_id,
-                u.vendor_id,
-                u.product_id,
-                u.vendor_id,
-                u.product_id,
-                u.interface,
-                u.class,
-                u.subclass,
-                u.protocol,
-                u.speed,
-                u.device_interface_count,
-                eps.join(",")
-            )
-        })
-        .collect();
+    let usb_hids = xhci::generic_hid_devices();
+    let usb_interfaces = xhci::generic_usb_devices();
+    let iommu_hw = iommu_hw_present();
+    let iommu_iso = iommu_pci_isolatable();
+    let iommu_dom = iommu_driver_domain_active();
+    let allocated_bytes = process::allocated();
 
     let mut host = HOST.lock();
     host.ensure_default_sim();
-    let sims: Vec<String> = host
-        .sim_devices
-        .values()
-        .map(|d| {
-            format!(
-                "{{\"device_id\":{},\"fault_mode\":\"{:?}\",\"resets\":{},\"reads\":{},\"writes\":{}}}",
-                d.device_id,
-                d.fault_mode(),
-                d.resets,
-                d.reads,
-                d.writes
-            )
-        })
-        .collect();
-    let installed: Vec<String> = host
-        .registry
-        .installed_entries()
-        .into_iter()
-        .map(|(cur, prev)| {
-            let prev_rev = prev.map_or_else(|| String::from("null"), |p| format!("{}", p.revision));
-            let src_json = cur
-                .source_sha256
-                .map_or_else(|| String::from("null"), |h| format!("\"{}\"", hex_encode(&h)));
-            let dev_kind = match cur.device {
-                DeviceMatch::Sim { device_id } => format!("sim:{device_id}"),
-                DeviceMatch::UsbHid {
-                    vendor_id,
-                    product_id,
-                    interface,
-                } => format!("usb_hid:{vendor_id:04x}:{product_id:04x}:{interface}"),
-                DeviceMatch::UsbInterface {
-                    vendor_id,
-                    product_id,
-                    interface,
-                } => format!("usb_interface:{vendor_id:04x}:{product_id:04x}:{interface}"),
-                DeviceMatch::Pci {
-                    vendor_id,
-                    device_id,
-                } => format!("pci:{vendor_id:04x}:{device_id:04x}"),
-            };
-            format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"launch_mode\":\"{}\",\"device\":\"{}\",\"elf_file\":\"{}\",\"elf_sha256\":\"{}\",\"source_sha256\":{}}}",
-                esc(&cur.name),
-                cur.revision,
-                prev_rev,
-                cur.launch_mode.as_str(),
-                esc(&dev_kind),
-                esc(&driver_elf_filename(&cur.elf_sha256)),
-                hex_encode(&cur.elf_sha256),
-                src_json
-            )
-        })
-        .collect();
-    let boot_restored: Vec<String> = host
-        .boot_restored
-        .iter()
-        .map(|b| {
-            let fv = b
-                .fault_vector
-                .map_or_else(|| String::from("null"), |v| format!("{v}"));
-            format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"ok\":{},\"exit_code\":{},\"fault_vector\":{},\"granted_ops\":{},\"active_grants_after\":{},\"detail\":\"{}\"}}",
-                esc(&b.name),
-                b.revision,
-                esc(&b.elf_sha256),
-                b.ok,
-                b.exit_code,
-                fv,
-                b.granted_ops,
-                b.active_grants_after,
-                esc(&b.detail)
-            )
-        })
-        .collect();
     let hid_queue_len = host.hid_queue.len();
     let hid_queue_dropped = host.hid_queue.dropped;
     let autostart_pending = host.boot_probe_queue.len();
     let receipts_count = host.registry.receipts().len();
     let store_generation = host.registry.generation();
-    let active_bank = host
-        .active_bank
-        .map_or_else(|| String::from("null"), |b| format!("{b}"));
-    drop(host);
+    let active_bank = host.active_bank;
 
-    format!(
-        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":{},\"autostart_pending\":{},\"service_autostart_pending\":{},\"services_running\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":{},\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[{}],\"usb_hid_devices\":[{}],\"usb_interface_devices\":[{}],\"installed\":[{}],\"services\":[{}],\"boot_restored\":[{}],\"receipts_count\":{}}}\n",
+    let mut out = String::with_capacity(1024);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"abi_version\":{},\"iommu_hw_present\":{},\"iommu_pci_isolatable\":{},\"iommu_driver_domain_active\":{},\"busy\":{},\"running_id\":",
         DRIVER_ABI_VERSION,
-        iommu_hw_present(),
-        iommu_pci_isolatable(),
-        iommu_driver_domain_active(),
+        iommu_hw,
+        iommu_iso,
+        iommu_dom,
         busy,
-        running_id,
+    );
+    match running_id {
+        Some(id) => {
+            let _ = write!(out, "{id}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"autostart_pending\":{},\"service_autostart_pending\":{},\"services_running\":{},\"allocated_bytes\":{},\"store_generation\":{},\"active_bank\":",
         autostart_pending,
         service_autostart_pending,
         services_running,
-        process::allocated(),
+        allocated_bytes,
         store_generation,
-        active_bank,
-        hid_queue_len,
-        hid_queue_dropped,
-        sims.join(","),
-        usb_hids.join(","),
-        usb_interfaces.join(","),
-        installed.join(","),
-        services_json.join(","),
-        boot_restored.join(","),
-        receipts_count
-    )
+    );
+    match active_bank {
+        Some(b) => {
+            let _ = write!(out, "{b}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"hid_queue_len\":{},\"hid_queue_dropped\":{},\"sim_devices\":[",
+        hid_queue_len, hid_queue_dropped,
+    );
+    for (i, d) in host.sim_devices.values().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"device_id\":{},\"fault_mode\":\"{:?}\",\"resets\":{},\"reads\":{},\"writes\":{}}}",
+            d.device_id,
+            d.fault_mode(),
+            d.resets,
+            d.reads,
+            d.writes
+        );
+    }
+    out.push_str("],\"usb_hid_devices\":[");
+    for (i, &(vid, pid, iface, events)) in usb_hids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"vendor_id\":{vid},\"product_id\":{pid},\"vid_hex\":\"{vid:04x}\",\"pid_hex\":\"{pid:04x}\",\"interface\":{iface},\"events\":{events}}}"
+        );
+    }
+    out.push_str("],\"usb_interface_devices\":[");
+    for (i, u) in usb_interfaces.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"interface\":{},\"class\":{},\"subclass\":{},\"protocol\":{},\"speed\":{},\"device_interface_count\":{},\"endpoints\":[",
+            u.instance_id,
+            u.vendor_id,
+            u.product_id,
+            u.vendor_id,
+            u.product_id,
+            u.interface,
+            u.class,
+            u.subclass,
+            u.protocol,
+            u.speed,
+            u.device_interface_count,
+        );
+        for (j, e) in u.endpoints.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"attrs\":{},\"mps\":{},\"burst\":{},\"interval\":{}}}",
+                e.ep_addr, e.ep_addr, e.attrs, e.mps, e.burst, e.interval
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"installed\":[");
+    for (i, (cur, prev)) in host.registry.iter_installed().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":",
+            esc(&cur.name),
+            cur.revision,
+        );
+        match prev {
+            Some(p) => {
+                let _ = write!(out, "{}", p.revision);
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"launch_mode\":\"{}\",\"device\":\"", cur.launch_mode.as_str());
+        match cur.device {
+            DeviceMatch::Sim { device_id } => {
+                let _ = write!(out, "sim:{device_id}");
+            }
+            DeviceMatch::UsbHid {
+                vendor_id,
+                product_id,
+                interface,
+            } => {
+                let _ = write!(out, "usb_hid:{vendor_id:04x}:{product_id:04x}:{interface}");
+            }
+            DeviceMatch::UsbInterface {
+                vendor_id,
+                product_id,
+                interface,
+            } => {
+                let _ = write!(
+                    out,
+                    "usb_interface:{vendor_id:04x}:{product_id:04x}:{interface}"
+                );
+            }
+            DeviceMatch::Pci {
+                vendor_id,
+                device_id,
+            } => {
+                let _ = write!(out, "pci:{vendor_id:04x}:{device_id:04x}");
+            }
+        }
+        let _ = write!(
+            out,
+            "\",\"elf_file\":\"{}\",\"elf_sha256\":\"",
+            esc(&driver_elf_filename(&cur.elf_sha256)),
+        );
+        write_sha256_hex(&mut out, &cur.elf_sha256);
+        out.push_str("\",\"source_sha256\":");
+        match cur.source_sha256 {
+            Some(h) => {
+                out.push('"');
+                write_sha256_hex(&mut out, &h);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("],\"services\":[");
+    for (i, s) in services_json.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(s);
+    }
+    out.push_str("],\"boot_restored\":[");
+    for (i, b) in host.boot_restored.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"name\":\"{}\",\"revision\":{},\"elf_sha256\":\"{}\",\"ok\":{},\"exit_code\":{},\"fault_vector\":",
+            esc(&b.name),
+            b.revision,
+            esc(&b.elf_sha256),
+            b.ok,
+            b.exit_code,
+        );
+        match b.fault_vector {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"granted_ops\":{},\"active_grants_after\":{},\"detail\":\"{}\"}}",
+            b.granted_ops,
+            b.active_grants_after,
+            esc(&b.detail)
+        );
+    }
+    drop(host);
+    let _ = write!(out, "],\"receipts_count\":{receipts_count}}}\n");
+    out
 }
 
 /// Read-only status snapshot of mediated USB-UVC cameras discovered behind trusted `xhci`,
 /// matching isolated Ring-3 `usb_interface` drivers, and camera frame lease pool bounds.
 pub fn camera_status_json() -> String {
+    use core::fmt::Write as _;
+
     let esc = crate::tools::json_escape;
     let cameras_raw = xhci::generic_uvc_cameras();
-    let cameras: Vec<String> = cameras_raw
-        .iter()
-        .map(|cam| {
-            let eps: Vec<String> = cam
-                .uvc
-                .endpoints
-                .iter()
-                .map(|e| {
-                    format!(
-                        "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"alt_setting\":{},\"mode\":\"{}\",\"max_packet_size\":{}}}",
-                        e.ep_addr,
-                        e.ep_addr,
-                        e.alt_setting,
-                        e.mode.as_str(),
-                        e.max_packet_size
-                    )
-                })
-                .collect();
-            let formats: Vec<String> = cam
-                .uvc
-                .formats
-                .iter()
-                .map(|f| {
-                    let frames: Vec<String> = f
-                        .frames
-                        .iter()
-                        .map(|fr| {
-                            format!(
-                                "{{\"frame_index\":{},\"width\":{},\"height\":{},\"default_interval_100ns\":{},\"max_frame_bytes\":{}}}",
-                                fr.frame_index,
-                                fr.width,
-                                fr.height,
-                                fr.default_interval_100ns,
-                                fr.max_frame_bytes
-                            )
-                        })
-                        .collect();
-                    format!(
-                        "{{\"format_index\":{},\"pixel_format\":\"{}\",\"default_frame_index\":{},\"frames\":[{}]}}",
-                        f.format_index,
-                        f.pixel_format.as_str(),
-                        f.default_frame_index,
-                        frames.join(",")
-                    )
-                })
-                .collect();
-            format!(
-                "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"speed\":{},\"uvc_version\":\"{}\",\"vc_interface\":{},\"vs_interface\":{},\"clock_hz\":{},\"endpoints\":[{}],\"formats\":[{}]}}",
-                cam.instance_id,
-                cam.vendor_id,
-                cam.product_id,
-                cam.vendor_id,
-                cam.product_id,
-                cam.speed,
-                cam.uvc.version.as_str(),
-                cam.uvc.vc_interface,
-                cam.uvc.vs_interface,
-                cam.uvc.clock_hz,
-                eps.join(","),
-                formats.join(",")
-            )
-        })
-        .collect();
-
     let (services_running, _, _) = crate::driver_service::status_snapshot();
-    let host = HOST.lock();
-    let drivers: Vec<String> = host
-        .registry
-        .installed_entries()
-        .into_iter()
-        .filter_map(|(cur, prev)| {
-            let DeviceMatch::UsbInterface {
-                vendor_id,
-                product_id,
-                interface,
-            } = cur.device
-            else {
-                return None;
-            };
-            let matched = cameras_raw.iter().any(|c| {
-                c.vendor_id == vendor_id
-                    && c.product_id == product_id
-                    && (c.uvc.vs_interface == interface || c.uvc.vc_interface == interface)
-            });
-            if !matched {
-                return None;
-            }
-            let prev_rev = prev.map_or_else(|| String::from("null"), |p| format!("{}", p.revision));
-            Some(format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":{},\"launch_mode\":\"{}\",\"vendor_id\":{},\"product_id\":{},\"interface\":{}}}",
-                esc(&cur.name),
-                cur.revision,
-                prev_rev,
-                cur.launch_mode.as_str(),
-                vendor_id,
-                product_id,
-                interface
-            ))
-        })
-        .collect();
-    drop(host);
-
-    format!(
-        "{{\"ok\":true,\"mediated_ring3_only\":true,\"services_running\":{},\"lease_pool\":{{\"default_slots\":{},\"max_slots\":{},\"max_frame_bytes\":{}}},\"cameras\":[{}],\"drivers\":[{}]}}\n",
+    let mut out = String::with_capacity(512 + cameras_raw.len() * 384);
+    let _ = write!(
+        out,
+        "{{\"ok\":true,\"mediated_ring3_only\":true,\"services_running\":{},\"lease_pool\":{{\"default_slots\":{},\"max_slots\":{},\"max_frame_bytes\":{}}},\"cameras\":[",
         services_running,
         cranos_runtime::usb_uvc::UVC_DEFAULT_LEASE_SLOTS,
         cranos_runtime::usb_uvc::UVC_MAX_LEASE_SLOTS,
         cranos_runtime::usb_uvc::UVC_MAX_FRAME_BYTES,
-        cameras.join(","),
-        drivers.join(",")
-    )
+    );
+    for (i, cam) in cameras_raw.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"instance_id\":{},\"vendor_id\":{},\"product_id\":{},\"vid_hex\":\"{:04x}\",\"pid_hex\":\"{:04x}\",\"speed\":{},\"uvc_version\":\"{}\",\"vc_interface\":{},\"vs_interface\":{},\"clock_hz\":{},\"endpoints\":[",
+            cam.instance_id,
+            cam.vendor_id,
+            cam.product_id,
+            cam.vendor_id,
+            cam.product_id,
+            cam.speed,
+            cam.uvc.version.as_str(),
+            cam.uvc.vc_interface,
+            cam.uvc.vs_interface,
+            cam.uvc.clock_hz,
+        );
+        for (j, e) in cam.uvc.endpoints.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"ep_addr\":{},\"ep_hex\":\"{:#04x}\",\"alt_setting\":{},\"mode\":\"{}\",\"max_packet_size\":{}}}",
+                e.ep_addr,
+                e.ep_addr,
+                e.alt_setting,
+                e.mode.as_str(),
+                e.max_packet_size
+            );
+        }
+        out.push_str("],\"formats\":[");
+        for (j, f) in cam.uvc.formats.iter().enumerate() {
+            if j > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"format_index\":{},\"pixel_format\":\"{}\",\"default_frame_index\":{},\"frames\":[",
+                f.format_index,
+                f.pixel_format.as_str(),
+                f.default_frame_index,
+            );
+            for (k, fr) in f.frames.iter().enumerate() {
+                if k > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"frame_index\":{},\"width\":{},\"height\":{},\"default_interval_100ns\":{},\"max_frame_bytes\":{}}}",
+                    fr.frame_index,
+                    fr.width,
+                    fr.height,
+                    fr.default_interval_100ns,
+                    fr.max_frame_bytes
+                );
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+    }
+    out.push_str("],\"drivers\":[");
+    let host = HOST.lock();
+    let mut written_drivers = 0usize;
+    for (cur, prev) in host.registry.iter_installed() {
+        let DeviceMatch::UsbInterface {
+            vendor_id,
+            product_id,
+            interface,
+        } = cur.device
+        else {
+            continue;
+        };
+        let matched = cameras_raw.iter().any(|c| {
+            c.vendor_id == vendor_id
+                && c.product_id == product_id
+                && (c.uvc.vs_interface == interface || c.uvc.vc_interface == interface)
+        });
+        if !matched {
+            continue;
+        }
+        if written_drivers > 0 {
+            out.push(',');
+        }
+        written_drivers += 1;
+        let _ = write!(
+            out,
+            "{{\"name\":\"{}\",\"revision\":{},\"previous_revision\":",
+            esc(&cur.name),
+            cur.revision,
+        );
+        match prev {
+            Some(p) => {
+                let _ = write!(out, "{}", p.revision);
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"launch_mode\":\"{}\",\"vendor_id\":{},\"product_id\":{},\"interface\":{}}}",
+            cur.launch_mode.as_str(),
+            vendor_id,
+            product_id,
+            interface
+        );
+    }
+    drop(host);
+    out.push_str("]}\n");
+    out
 }

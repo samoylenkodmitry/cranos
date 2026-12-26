@@ -94,6 +94,56 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
     s.truncate(end);
 }
 
+/// Maximum number of standard PCI Base Address Registers per function (`BAR0..BAR5`).
+pub const MAX_PCI_BARS: usize = 6;
+/// Fixed wire size of a split virtqueue descriptor (`struct virtq_desc`, 16 bytes).
+pub const VIRTQ_DESC_WIRE_LEN: usize = 16;
+/// Fixed wire size of a split virtqueue used-ring element (`struct virtq_used_elem`, 8 bytes).
+pub const VIRTQ_USED_ELEM_WIRE_LEN: usize = 8;
+/// Fixed wire size of an Intel 82576 (`igb`) legacy TX / advanced 1-buffer RX descriptor.
+pub const IGB_DESC_WIRE_LEN: usize = 16;
+
+/// Encodes `bytes` as lowercase ASCII hex directly into caller scratch `out` without allocating.
+/// Returns `Some(bytes.len() * 2)` on success or `None` if `out` is too small.
+#[inline]
+pub fn hex_encode_into(bytes: &[u8], out: &mut [u8]) -> Option<usize> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let needed = bytes.len().checked_mul(2)?;
+    let dst = out.get_mut(..needed)?;
+    for (i, &b) in bytes.iter().enumerate() {
+        dst[i * 2] = HEX[usize::from(b >> 4)];
+        dst[i * 2 + 1] = HEX[usize::from(b & 0x0F)];
+    }
+    Some(needed)
+}
+
+#[inline]
+const fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes an even-length ASCII hex string directly into caller scratch `out` without allocating.
+/// Returns `Some(written)` on success or `None` on odd length, non-hex byte, or overflow of `out`.
+#[inline]
+pub fn hex_decode_into(hex: &str, out: &mut [u8]) -> Option<usize> {
+    let raw = hex.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return None;
+    }
+    let byte_len = raw.len() / 2;
+    let dst = out.get_mut(..byte_len)?;
+    let (pairs, _) = raw.as_chunks::<2>();
+    for (slot, &[hi, lo]) in dst.iter_mut().zip(pairs.iter()) {
+        *slot = (decode_hex_nibble(hi)? << 4) | decode_hex_nibble(lo)?;
+    }
+    Some(byte_len)
+}
+
 /// Truncates `s` to at most `max_bytes` bytes without splitting a multibyte UTF-8 scalar.
 pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     let end = utf8_prefix_len(s, max_bytes);
@@ -1375,6 +1425,423 @@ impl PciDmaBufHeader {
             len: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
         })
     }
+
+    /// Encodes a `DRV_OP_PCI_DMA_WRITE` request frame (header + payload) directly into caller
+    /// scratch `out` without allocating.
+    #[inline]
+    pub fn encode_write_frame_into(offset: u32, payload: &[u8], out: &mut [u8]) -> Option<usize> {
+        if payload.is_empty() || payload.len() > MAX_PCI_DMA_COPY_LEN {
+            return None;
+        }
+        let total = PCI_DMA_BUF_HDR_LEN.checked_add(payload.len())?;
+        let dst = out.get_mut(..total)?;
+        let hdr = Self {
+            offset,
+            len: payload.len() as u32,
+        };
+        dst[..PCI_DMA_BUF_HDR_LEN].copy_from_slice(&hdr.encode());
+        dst[PCI_DMA_BUF_HDR_LEN..].copy_from_slice(payload);
+        Some(total)
+    }
+
+    /// Validates a `DRV_OP_PCI_DMA_WRITE` or `DRV_OP_PCI_DMA_READ` request length and wire header,
+    /// returning `(dma_offset, payload_len)` or `None` if malformed or out of copy bounds.
+    #[inline]
+    pub fn validate_copy_request(req_len: usize, hdr_raw: &[u8]) -> Option<(usize, usize)> {
+        if req_len <= PCI_DMA_BUF_HDR_LEN || req_len > PCI_DMA_BUF_HDR_LEN + MAX_PCI_DMA_COPY_LEN {
+            return None;
+        }
+        let hdr = Self::decode(hdr_raw)?;
+        let payload_len = req_len - PCI_DMA_BUF_HDR_LEN;
+        if usize::try_from(hdr.len) != Ok(payload_len) {
+            return None;
+        }
+        Some((hdr.offset as usize, payload_len))
+    }
+}
+
+/// One kernel-mapped PCI BAR slot stored inline inside [`PciBarTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MappedPciBarEntry {
+    /// PCI BAR index (`0..6`).
+    pub bar_index: u8,
+    /// Kernel-owned physical base address of the mapped BAR aperture.
+    pub phys_base: u64,
+    /// Effective accessible byte length (`min(bar_size, granted_max_bytes)`).
+    pub effective_len: usize,
+    /// Whether Ring-3 MMIO writes are permitted on this BAR.
+    pub allow_write: bool,
+}
+
+/// Fixed 6-slot inline PCI BAR lookup table providing O(1) MMIO dispatch with zero heap
+/// allocations per driver binding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciBarTable {
+    slots: [Option<MappedPciBarEntry>; MAX_PCI_BARS],
+}
+
+impl PciBarTable {
+    /// Creates an empty inline BAR table.
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_PCI_BARS],
+        }
+    }
+
+    /// Inserts a validated BAR mapping at its direct slot index (`0..6`).
+    /// Returns `false` if `entry.bar_index >= 6` or the slot is already populated.
+    #[inline]
+    pub fn insert(&mut self, entry: MappedPciBarEntry) -> bool {
+        let idx = usize::from(entry.bar_index);
+        if idx >= MAX_PCI_BARS || self.slots[idx].is_some() {
+            return false;
+        }
+        self.slots[idx] = Some(entry);
+        true
+    }
+
+    /// O(1) lookup of BAR `bar_index`.
+    #[inline]
+    pub const fn get(&self, bar_index: u8) -> Option<MappedPciBarEntry> {
+        let idx = bar_index as usize;
+        if idx >= MAX_PCI_BARS {
+            return None;
+        }
+        self.slots[idx]
+    }
+
+    /// Validates an MMIO read or write against BAR `bar_index`, returning the checked physical
+    /// address (`phys_base + offset`) or `Err(EACCES)` on any missing, read-only, misaligned,
+    /// or out-of-bounds access.
+    #[inline]
+    pub fn validate_mmio(&self, bar_index: u8, req: PciMmioReq, is_write: bool) -> Result<u64, i64> {
+        let Some(bar) = self.get(bar_index) else {
+            return Err(EACCES);
+        };
+        if (is_write && !bar.allow_write) || !req.valid_bounds(bar.effective_len) {
+            return Err(EACCES);
+        }
+        bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)
+    }
+
+    /// Returns the number of populated BAR slots.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Returns `true` when no BARs are mapped.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Discovered Modern VirtIO 1.0 PCI capability offsets within a single granted BAR.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioPciLayout {
+    /// Byte offset of `virtio_pci_common_cfg` inside the granted BAR.
+    pub common_off: u32,
+    /// Byte offset of `virtio_pci_notify_cap` doorbell area inside the granted BAR.
+    pub notify_off: u32,
+    /// Byte length of the doorbell area declared by `virtio_pci_notify_cap`.
+    pub notify_len: u32,
+    /// Queue doorbell stride multiplier (`notify_off_multiplier`).
+    pub notify_mul: u32,
+    /// Byte offset of device-specific configuration inside the granted BAR.
+    pub device_off: u32,
+}
+
+/// Failure modes returned by [`VirtioPciLayout::discover`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirtioPciCapError<E> {
+    /// Underlying PCI config read callback failed.
+    CfgRead(E),
+    /// Vendor/device ID did not match `0x1AF4:expected_device_id`.
+    UnexpectedPciId { vendor: u16, device: u16 },
+    /// PCI Status Register Capabilities List bit (`bit 4`, word bit 20) is clear.
+    MissingCapabilitiesList,
+    /// Capability pointer was misaligned, out of `0x40..=0xF0`, or formed a cycle.
+    MalformedCapList,
+    /// One or more required Modern VirtIO 1.0 capabilities (`common`, `notify`, `isr`, `device`)
+    /// were missing or out of bounds of the granted BAR.
+    IncompleteCapabilities,
+}
+
+impl VirtioPciLayout {
+    /// Walks a device's PCI configuration space capability list using `cfg_read32` and extracts
+    /// validated Modern VirtIO 1.0 capability offsets strictly bounded within `granted_bar` and
+    /// `granted_len`. Uses a `u64` visited bitmask for O(1) cycle detection with zero allocations.
+    pub fn discover<E>(
+        granted_bar: u8,
+        granted_len: u64,
+        expected_device_id: u16,
+        min_device_cfg_len: u32,
+        mut cfg_read32: impl FnMut(u32) -> Result<u32, E>,
+    ) -> Result<Self, VirtioPciCapError<E>> {
+        const PCI_CAP_ID_VNDR: u8 = 0x09;
+        const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
+        const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
+        const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
+        const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
+
+        let id = cfg_read32(0x00).map_err(VirtioPciCapError::CfgRead)?;
+        let vendor = (id & 0xFFFF) as u16;
+        let device = ((id >> 16) & 0xFFFF) as u16;
+        if vendor != 0x1AF4 || device != expected_device_id {
+            return Err(VirtioPciCapError::UnexpectedPciId { vendor, device });
+        }
+        let cmd_st = cfg_read32(0x04).map_err(VirtioPciCapError::CfgRead)?;
+        if (cmd_st & (1 << 20)) == 0 {
+            return Err(VirtioPciCapError::MissingCapabilitiesList);
+        }
+        let mut ptr = cfg_read32(0x34).map_err(VirtioPciCapError::CfgRead)? & 0xFC;
+        let mut visited_mask: u64 = 0;
+
+        let mut common_off = None;
+        let mut notify_cfg = None;
+        let mut isr_seen = false;
+        let mut device_off = None;
+
+        for _ in 0..48 {
+            if ptr == 0 {
+                break;
+            }
+            if !(0x40..=0xF0).contains(&ptr) || (ptr & 3) != 0 {
+                return Err(VirtioPciCapError::MalformedCapList);
+            }
+            let bit = 1u64 << (ptr >> 2);
+            if (visited_mask & bit) != 0 {
+                return Err(VirtioPciCapError::MalformedCapList);
+            }
+            visited_mask |= bit;
+
+            let w0 = cfg_read32(ptr).map_err(VirtioPciCapError::CfgRead)?;
+            let cap_id = (w0 & 0xFF) as u8;
+            let next = (w0 >> 8) & 0xFC;
+            let cap_len = ((w0 >> 16) & 0xFF) as u8;
+            let cfg_type = ((w0 >> 24) & 0xFF) as u8;
+
+            if cap_id == PCI_CAP_ID_VNDR && cap_len >= 16 && ptr + 16 <= 256 {
+                let bar = (cfg_read32(ptr + 4).map_err(VirtioPciCapError::CfgRead)? & 0xFF) as u8;
+                let off = cfg_read32(ptr + 8).map_err(VirtioPciCapError::CfgRead)?;
+                let len = cfg_read32(ptr + 12).map_err(VirtioPciCapError::CfgRead)?;
+                if bar == granted_bar
+                    && u64::from(off)
+                        .checked_add(u64::from(len))
+                        .is_some_and(|end| end <= granted_len)
+                {
+                    match cfg_type {
+                        VIRTIO_PCI_CAP_COMMON_CFG if len >= 56 => common_off = Some(off),
+                        VIRTIO_PCI_CAP_NOTIFY_CFG
+                            if cap_len >= 20 && ptr + 20 <= 256 && len >= 2 =>
+                        {
+                            let mul = cfg_read32(ptr + 16).map_err(VirtioPciCapError::CfgRead)?;
+                            notify_cfg = Some((off, len, mul));
+                        }
+                        VIRTIO_PCI_CAP_ISR_CFG if len >= 1 => isr_seen = true,
+                        VIRTIO_PCI_CAP_DEVICE_CFG if len >= min_device_cfg_len => {
+                            device_off = Some(off);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ptr = next;
+        }
+
+        let (Some(common_off), Some((notify_off, notify_len, notify_mul)), true, Some(device_off)) =
+            (common_off, notify_cfg, isr_seen, device_off)
+        else {
+            return Err(VirtioPciCapError::IncompleteCapabilities);
+        };
+        Ok(Self {
+            common_off,
+            notify_off,
+            notify_len,
+            notify_mul,
+            device_off,
+        })
+    }
+
+    /// Computes and bounds-checks the 16-bit doorbell BAR offset for `queue_notify_off` against
+    /// both `self.notify_len` and `granted_bar_len`, returning `None` on overflow or out-of-bounds.
+    #[inline]
+    pub const fn doorbell_offset(self, queue_notify_off: u16, granted_bar_len: u64) -> Option<u32> {
+        let Some(notify_rel) = (queue_notify_off as u32).checked_mul(self.notify_mul) else {
+            return None;
+        };
+        match notify_rel.checked_add(2) {
+            Some(end) if end <= self.notify_len => {}
+            _ => return None,
+        }
+        let Some(doorbell_off) = self.notify_off.checked_add(notify_rel) else {
+            return None;
+        };
+        match (doorbell_off as u64).checked_add(2) {
+            Some(end) if end <= granted_bar_len => Some(doorbell_off),
+            _ => None,
+        }
+    }
+}
+
+/// Split virtqueue descriptor (`struct virtq_desc`) wire encoder/decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioDesc {
+    /// Device-visible IOMMU IOVA of the buffer.
+    pub addr: u64,
+    /// Buffer byte length.
+    pub len: u32,
+    /// `VIRTQ_DESC_F_*` flags.
+    pub flags: u16,
+    /// Chained descriptor index when `VIRTQ_DESC_F_NEXT` is set.
+    pub next: u16,
+}
+
+impl VirtioDesc {
+    /// Encodes a split virtqueue descriptor into its 16-byte little-endian wire layout.
+    #[inline]
+    pub fn encode(addr: u64, len: u32, flags: u16, next: u16) -> [u8; VIRTQ_DESC_WIRE_LEN] {
+        let mut d = [0u8; VIRTQ_DESC_WIRE_LEN];
+        d[0..8].copy_from_slice(&addr.to_le_bytes());
+        d[8..12].copy_from_slice(&len.to_le_bytes());
+        d[12..14].copy_from_slice(&flags.to_le_bytes());
+        d[14..16].copy_from_slice(&next.to_le_bytes());
+        d
+    }
+
+    /// Decodes a 16-byte little-endian split virtqueue descriptor.
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        let raw = raw.first_chunk::<VIRTQ_DESC_WIRE_LEN>()?;
+        Some(Self {
+            addr: u64::from_le_bytes([
+                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+            ]),
+            len: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            flags: u16::from_le_bytes([raw[12], raw[13]]),
+            next: u16::from_le_bytes([raw[14], raw[15]]),
+        })
+    }
+}
+
+/// Split virtqueue used-ring completion element (`struct virtq_used_elem`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtioUsedElem {
+    /// Head descriptor index completed by the device.
+    pub id: u32,
+    /// Total bytes written into writable descriptors of the chain.
+    pub len: u32,
+}
+
+impl VirtioUsedElem {
+    /// Decodes an 8-byte little-endian used-ring element.
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        let raw = raw.first_chunk::<VIRTQ_USED_ELEM_WIRE_LEN>()?;
+        Some(Self {
+            id: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+            len: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        })
+    }
+
+    /// Validates that a completion refers to `expected_head` and wrote within `[min_len, max_len]`.
+    #[inline]
+    pub const fn matches_single_head(self, expected_head: u16, min_len: u32, max_len: u32) -> bool {
+        self.id == (expected_head as u32) && self.len >= min_len && self.len <= max_len
+    }
+}
+
+/// Intel 82576 (`igb`) legacy 16-byte TX descriptor wire codec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IgbTxDesc {
+    /// Device-visible IOMMU IOVA of the transmit frame buffer.
+    pub buf_iova: u64,
+    /// Ethernet frame byte length.
+    pub length: u16,
+    /// TX command flags (`EOP | IFCS | RS`).
+    pub cmd: u8,
+    /// Hardware writeback status byte (`DESC_STAT_DD`).
+    pub status: u8,
+}
+
+impl IgbTxDesc {
+    /// Descriptor Done status bit in byte 12 of a legacy TX descriptor.
+    pub const STAT_DD: u8 = 0x01;
+
+    /// Encodes a 16-byte legacy TX descriptor ready for DMA write.
+    #[inline]
+    pub fn encode(buf_iova: u64, length: u16, cmd: u8) -> [u8; IGB_DESC_WIRE_LEN] {
+        let mut desc = [0u8; IGB_DESC_WIRE_LEN];
+        desc[0..8].copy_from_slice(&buf_iova.to_le_bytes());
+        desc[8..10].copy_from_slice(&length.to_le_bytes());
+        desc[11] = cmd;
+        desc
+    }
+
+    /// Returns `true` when byte 12 of `raw` carries the hardware `DD` completion bit.
+    #[inline]
+    pub fn is_done(raw: &[u8]) -> bool {
+        raw.first_chunk::<IGB_DESC_WIRE_LEN>()
+            .is_some_and(|d| (d[12] & Self::STAT_DD) != 0)
+    }
+}
+
+/// Classification of an Intel 82576 (`igb`) Advanced 1-buffer RX descriptor writeback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgbRxVerdict {
+    /// Hardware has not yet written back `DD=1` for this slot.
+    NotReady,
+    /// Descriptor completed without `EOP=1`; caller must drain continuation fragments.
+    Fragmented,
+    /// Descriptor carried a hardware error bit or an out-of-range Ethernet frame length.
+    ErrorOrBadLen,
+    /// Valid single-descriptor Ethernet frame of `len` bytes ready in the slot's DMA buffer.
+    Ready(usize),
+}
+
+/// Intel 82576 (`igb`) Advanced 1-buffer RX descriptor writeback decoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IgbRxDesc {
+    /// Extended status/error dword (`bytes 8..12`).
+    pub status_err: u32,
+    /// Received packet length in bytes (`bytes 12..14`).
+    pub frame_len: u16,
+}
+
+impl IgbRxDesc {
+    /// Descriptor Done bit (`status_err` bit 0).
+    pub const STAT_DD: u32 = 1 << 0;
+    /// End-of-Packet bit (`status_err` bit 1).
+    pub const STAT_EOP: u32 = 1 << 1;
+    /// Upper 12-bit hardware error bitmask (`bits 31:20`).
+    pub const ERR_MASK: u32 = 0xFFF0_0000;
+
+    /// Decodes a 16-byte Advanced 1-buffer RX descriptor writeback.
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        let raw = raw.first_chunk::<IGB_DESC_WIRE_LEN>()?;
+        Some(Self {
+            status_err: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            frame_len: u16::from_le_bytes([raw[12], raw[13]]),
+        })
+    }
+
+    /// Classifies the RX writeback against `[min_len, max_len]` Ethernet frame bounds.
+    #[inline]
+    pub const fn classify(self, min_len: usize, max_len: usize) -> IgbRxVerdict {
+        if (self.status_err & Self::STAT_DD) == 0 {
+            return IgbRxVerdict::NotReady;
+        }
+        if (self.status_err & Self::STAT_EOP) == 0 {
+            return IgbRxVerdict::Fragmented;
+        }
+        let len = self.frame_len as usize;
+        if (self.status_err & Self::ERR_MASK) != 0 || len < min_len || len > max_len {
+            return IgbRxVerdict::ErrorOrBadLen;
+        }
+        IgbRxVerdict::Ready(len)
+    }
 }
 
 /// Summary of PCI hardware resources declared by a manifest's active grants.
@@ -1646,6 +2113,7 @@ impl GrantTable {
         }
     }
 
+    #[inline]
     pub fn authorize_sim_write(&mut self, handle: GrantHandle, reg: u16) -> Result<u32, i64> {
         match self.lookup(handle)? {
             DriverCapability::SimDevice {
@@ -1889,20 +2357,31 @@ impl GrantTable {
         }
     }
 
+    /// Validates a 32-bit PCI configuration-space read offset, rejecting misaligned/out-of-range
+    /// offsets with `EINVAL` and forbidding BAR0..BAR5 / Cardbus CIS / Expansion ROM HPA registers
+    /// (`0x10..=0x28`, `0x30`) with `EACCES`.
+    #[inline]
+    pub const fn validate_pci_cfg_offset(offset: u32) -> Result<(), i64> {
+        if offset > 0xFC || (offset & 3) != 0 {
+            return Err(EINVAL);
+        }
+        if matches!(offset, 0x10..=0x28 | 0x30) {
+            return Err(EACCES);
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn check_pci_cfg_read(
         &mut self,
         handle: GrantHandle,
         offset: u32,
     ) -> Result<(u8, u8, u8), i64> {
-        if offset > 0xFC || (offset & 3) != 0 {
-            return Err(EINVAL);
-        }
-        // Forbid BAR0..BAR5, Cardbus CIS (`0x10..=0x28`), and Expansion ROM BAR (`0x30`) so
-        // physical MMIO base addresses (HPAs) are never exposed to Ring-3 drivers.
-        if (0x10..=0x28).contains(&offset) || offset == 0x30 {
-            self.unauthorized_attempts += 1;
-            return Err(EACCES);
+        if let Err(err) = Self::validate_pci_cfg_offset(offset) {
+            if err == EACCES {
+                self.unauthorized_attempts += 1;
+            }
+            return Err(err);
         }
         match self.lookup(handle)? {
             DriverCapability::PciMmio { bus, dev, func, .. } => Ok((bus, dev, func)),
@@ -2241,11 +2720,15 @@ impl DriverRegistry {
         self.installed.get(name).map(|e| &e.current)
     }
 
-    pub fn installed_entries(&self) -> Vec<(&DriverManifest, Option<&DriverManifest>)> {
+    /// Iterates every installed driver and its optional rollback revision without allocating.
+    pub fn iter_installed(&self) -> impl Iterator<Item = (&DriverManifest, Option<&DriverManifest>)> {
         self.installed
             .values()
             .map(|e| (&e.current, e.previous.as_ref()))
-            .collect()
+    }
+
+    pub fn installed_entries(&self) -> Vec<(&DriverManifest, Option<&DriverManifest>)> {
+        self.iter_installed().collect()
     }
 
     pub fn receipts(&self) -> &[DriverReceipt] {

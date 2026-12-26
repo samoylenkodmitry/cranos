@@ -8,14 +8,13 @@
 use core::arch::asm;
 
 use cranos_runtime::driver_sdk::{
-    DRV_OP_IRQ_POLL, GrantInfoEntry, PciDmaInfo,
+    DRV_OP_IRQ_POLL, GrantInfoEntry, IGB_DESC_WIRE_LEN, IgbRxDesc, IgbRxVerdict, IgbTxDesc,
+    PciDmaInfo,
 };
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
 
-use crate::{
-    pci_dma_info, pci_dma_read, pci_dma_write, pci_mmio_read, pci_mmio_write, svc_poll_next_bytes,
-    svc_send_reply, sys,
-};
+use crate::virtio_pci::{dma_read_inline, dma_write_inline, svc_poll_into, svc_reply_inline};
+use crate::{pci_dma_info, pci_mmio_read, pci_mmio_write, sys};
 
 // Intel 82576 (igb) BAR0 MMIO register offsets.
 const IGB_CTRL: u32 = 0x0000;
@@ -69,17 +68,13 @@ const IMS_TXDW: u64 = 1 << 0;
 const IMS_RXT0: u64 = 1 << 7;
 const SRRCTL_BSIZE_2K_ADV_ONEBUF: u64 = (1 << 25) | 2; // 2 KiB packet buffer, DESCTYPE=1 (82576 Advanced 1-buffer)
 
-// Legacy TX & 82576 Advanced 1-buffer RX descriptor flags.
+// Legacy TX command flags.
 const TX_CMD_EOP_IFCS_RS: u8 = 0x01 | 0x02 | 0x08;
-const DESC_STAT_DD: u8 = 0x01;
-const RX_ADV_STAT_DD: u32 = 1 << 0;
-const RX_ADV_STAT_EOP: u32 = 1 << 1;
-const RX_ADV_ERR_MASK: u32 = 0xFFF0_0000;
 
 // 4 KiB-isolated 64 KiB DMA buffer layout (zero HPAs ever exposed to Ring-3).
 const MIN_IGB_DMA_BYTES: u64 = 65_536;
 const RING_LEN: usize = 8;
-const DESC_BYTES: usize = 16;
+const DESC_BYTES: usize = IGB_DESC_WIRE_LEN;
 const RING_BYTES: usize = RING_LEN * DESC_BYTES; // 128 B (128-byte aligned requirement)
 const TX_RING_OFF: u32 = 0x0000;
 const RX_RING_OFF: u32 = 0x1000;
@@ -149,10 +144,12 @@ impl IgbNic {
             eprintln!("igb pci_dma_info failed: {e}");
             174
         })?;
-        if info.mapped_bytes < MIN_IGB_DMA_BYTES {
+        if info.mapped_bytes < MIN_IGB_DMA_BYTES
+            || info.iova_base.checked_add(info.mapped_bytes).is_none()
+        {
             eprintln!(
-                "igb DMA window {} B < required {MIN_IGB_DMA_BYTES} B",
-                info.mapped_bytes
+                "igb invalid DMA window iova={:#x} bytes={} (need >= {MIN_IGB_DMA_BYTES})",
+                info.iova_base, info.mapped_bytes
             );
             return Err(175);
         }
@@ -232,9 +229,9 @@ impl IgbNic {
         }
         let mac = Self::read_mac(mmio_h).unwrap_or(mac_before);
 
-        // Initialize 8-slot TX & RX legacy descriptor rings inside the 4 KiB-isolated IOVA span.
+        // Initialize 8-slot TX & RX descriptor rings inside the 4 KiB-isolated IOVA span.
         let zeros = [0u8; RING_BYTES];
-        if pci_dma_write(dma_h, TX_RING_OFF, &zeros) != RING_BYTES as i64 {
+        if dma_write_inline(dma_h, TX_RING_OFF, &zeros) != RING_BYTES as i64 {
             return Err(182);
         }
         let mut rx_ring = [0u8; RING_BYTES];
@@ -242,7 +239,7 @@ impl IgbNic {
             let buf_iova = info.iova_base + u64::from(RX_BUFS_OFF + (i as u32) * BUF_STRIDE);
             rx_ring[i * DESC_BYTES..i * DESC_BYTES + 8].copy_from_slice(&buf_iova.to_le_bytes());
         }
-        if pci_dma_write(dma_h, RX_RING_OFF, &rx_ring) != RING_BYTES as i64 {
+        if dma_write_inline(dma_h, RX_RING_OFF, &rx_ring) != RING_BYTES as i64 {
             return Err(183);
         }
 
@@ -336,8 +333,7 @@ impl IgbNic {
     }
 
     fn link_up(&self) -> bool {
-        pci_mmio_read(self.mmio_h, IGB_STATUS, 4)
-            .is_ok_and(|st| (st & STATUS_LU) != 0)
+        pci_mmio_read(self.mmio_h, IGB_STATUS, 4).is_ok_and(|st| (st & STATUS_LU) != 0)
     }
 
     fn drain_msi_and_ack(&mut self) -> u32 {
@@ -362,15 +358,12 @@ impl IgbNic {
         let slot = self.tx_tail;
         let buf_off = TX_BUFS_OFF + (slot as u32) * BUF_STRIDE;
         let buf_iova = self.info.iova_base + u64::from(buf_off);
-        if pci_dma_write(self.dma_h, buf_off, frame) != frame.len() as i64 {
+        if dma_write_inline(self.dma_h, buf_off, frame) != frame.len() as i64 {
             return Err(NicError::Fatal(192));
         }
-        let mut desc = [0u8; DESC_BYTES];
-        desc[0..8].copy_from_slice(&buf_iova.to_le_bytes());
-        desc[8..10].copy_from_slice(&(frame.len() as u16).to_le_bytes());
-        desc[11] = TX_CMD_EOP_IFCS_RS;
+        let desc = IgbTxDesc::encode(buf_iova, frame.len() as u16, TX_CMD_EOP_IFCS_RS);
         let desc_off = TX_RING_OFF + (slot as u32) * (DESC_BYTES as u32);
-        if pci_dma_write(self.dma_h, desc_off, &desc) != DESC_BYTES as i64 {
+        if dma_write_inline(self.dma_h, desc_off, &desc) != DESC_BYTES as i64 {
             return Err(NicError::Fatal(193));
         }
         // Advance software tail ONLY after the hardware doorbell (TDT0) write succeeds.
@@ -387,11 +380,11 @@ impl IgbNic {
             irqs = irqs.saturating_add(self.drain_msi_and_ack());
             if !dd_seen {
                 let mut cur = [0u8; DESC_BYTES];
-                if pci_dma_read(self.dma_h, desc_off, &mut cur) != DESC_BYTES as i64 {
+                if dma_read_inline(self.dma_h, desc_off, &mut cur) != DESC_BYTES as i64 {
                     eprintln!("igb TX descriptor DMA read failed slot={slot}");
                     return Err(NicError::Fatal(195));
                 }
-                if (cur[12] & DESC_STAT_DD) != 0 {
+                if IgbTxDesc::is_done(&cur) {
                     dd_seen = true;
                 }
             }
@@ -416,7 +409,7 @@ impl IgbNic {
         let buf_iova = self.info.iova_base + u64::from(buf_off);
         let mut fresh = [0u8; DESC_BYTES];
         fresh[0..8].copy_from_slice(&buf_iova.to_le_bytes());
-        if pci_dma_write(self.dma_h, desc_off, &fresh) != DESC_BYTES as i64 {
+        if dma_write_inline(self.dma_h, desc_off, &fresh) != DESC_BYTES as i64 {
             return Err(NicError::Fatal(199));
         }
         if pci_mmio_write(self.mmio_h, IGB_RDT0, 4, slot as u64) != 0 {
@@ -433,16 +426,18 @@ impl IgbNic {
         for _ in 0..RING_LEN {
             let slot = self.rx_next;
             let desc_off = RX_RING_OFF + (slot as u32) * (DESC_BYTES as u32);
-            let mut desc = [0u8; DESC_BYTES];
+            let mut desc_raw = [0u8; DESC_BYTES];
             loop {
                 let _ = self.drain_msi_and_ack();
-                if pci_dma_read(self.dma_h, desc_off, &mut desc) != DESC_BYTES as i64 {
+                if dma_read_inline(self.dma_h, desc_off, &mut desc_raw) != DESC_BYTES as i64 {
                     return Err(NicError::Fatal(198));
                 }
-                let status_err = u32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]);
-                if (status_err & RX_ADV_STAT_DD) != 0 {
+                let Some(rx_desc) = IgbRxDesc::decode(&desc_raw) else {
+                    return Err(NicError::Fatal(198));
+                };
+                if (rx_desc.status_err & IgbRxDesc::STAT_DD) != 0 {
                     self.rearm_rx_slot(slot)?;
-                    if (status_err & RX_ADV_STAT_EOP) != 0 {
+                    if (rx_desc.status_err & IgbRxDesc::STAT_EOP) != 0 {
                         return Ok(());
                     }
                     break;
@@ -458,7 +453,11 @@ impl IgbNic {
         Err(NicError::Fatal(197))
     }
 
-    fn receive_frame(&mut self, timeout_ms: u64) -> Result<(Vec<u8>, u32), NicError> {
+    fn receive_frame_into(
+        &mut self,
+        timeout_ms: u64,
+        out: &mut [u8; MAX_ETH_FRAME],
+    ) -> Result<(usize, u32), NicError> {
         let slot = self.rx_next;
         let desc_off = RX_RING_OFF + (slot as u32) * (DESC_BYTES as u32);
         let buf_off = RX_BUFS_OFF + (slot as u32) * BUF_STRIDE;
@@ -467,15 +466,17 @@ impl IgbNic {
         let start = sys::clock_nanos();
         let deadline = start.saturating_add(timeout_ns);
         let mut irqs = 0u32;
-        let mut desc = [0u8; DESC_BYTES];
-        loop {
+        let mut desc_raw = [0u8; DESC_BYTES];
+        let rx_desc = loop {
             irqs = irqs.saturating_add(self.drain_msi_and_ack());
-            if pci_dma_read(self.dma_h, desc_off, &mut desc) != DESC_BYTES as i64 {
+            if dma_read_inline(self.dma_h, desc_off, &mut desc_raw) != DESC_BYTES as i64 {
                 eprintln!("igb RX descriptor DMA read failed slot={slot}");
                 return Err(NicError::Fatal(198));
             }
-            let status_err = u32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]);
-            if (status_err & RX_ADV_STAT_DD) != 0 {
+            let Some(parsed) = IgbRxDesc::decode(&desc_raw) else {
+                return Err(NicError::Fatal(198));
+            };
+            if (parsed.status_err & IgbRxDesc::STAT_DD) != 0 {
                 // Briefly poll for any trailing RX MSI delivery that raced the descriptor writeback.
                 if irqs == 0 {
                     let irq_wait = sys::clock_nanos();
@@ -484,7 +485,7 @@ impl IgbNic {
                         core::hint::spin_loop();
                     }
                 }
-                break;
+                break parsed;
             }
             if sys::clock_nanos() >= deadline {
                 let rctl = pci_mmio_read(self.mmio_h, IGB_RCTL, 4).unwrap_or(0);
@@ -496,50 +497,48 @@ impl IgbNic {
                 let rah = pci_mmio_read(self.mmio_h, IGB_RAH0, 4).unwrap_or(0);
                 let st = pci_mmio_read(self.mmio_h, IGB_STATUS, 4).unwrap_or(0);
                 eprintln!(
-                    "igb RX timed out slot={slot} rctl={rctl:#x} rdh={rdh} rdt={rdt} rxdctl={rxdctl:#x} srrctl={srrctl:#x} ral={ral:#x} rah={rah:#x} st={st:#x} desc={desc:02x?}"
+                    "igb RX timed out slot={slot} rctl={rctl:#x} rdh={rdh} rdt={rdt} rxdctl={rxdctl:#x} srrctl={srrctl:#x} ral={ral:#x} rah={rah:#x} st={st:#x} desc={desc_raw:02x?}"
                 );
                 return Err(NicError::Recoverable(196));
             }
             core::hint::spin_loop();
-        }
+        };
 
-        let status_err = u32::from_le_bytes([desc[8], desc[9], desc[10], desc[11]]);
-        let frame_len = usize::from(u16::from_le_bytes([desc[12], desc[13]]));
-        if (status_err & RX_ADV_STAT_EOP) == 0 {
-            eprintln!("igb fragmented RX descriptor (EOP=0) slot={slot} status_err={status_err:#010x}; draining");
-            self.rearm_rx_slot(slot)?;
-            self.drain_fragment_to_eop(deadline)?;
-            return Err(NicError::Recoverable(197));
-        }
-        if (status_err & RX_ADV_ERR_MASK) != 0
-            || frame_len < MIN_ETH_FRAME
-            || frame_len > MAX_ETH_FRAME
-        {
-            eprintln!(
-                "igb bad RX descriptor slot={slot}: status_err={status_err:#010x} len={frame_len} desc={desc:02x?}"
-            );
-            self.rearm_rx_slot(slot)?;
-            return Err(NicError::Recoverable(197));
-        }
-        let mut out = vec![0u8; frame_len];
-        if pci_dma_read(self.dma_h, buf_off, &mut out) != frame_len as i64 {
+        let frame_len = match rx_desc.classify(MIN_ETH_FRAME, MAX_ETH_FRAME) {
+            IgbRxVerdict::Ready(len) => len,
+            IgbRxVerdict::Fragmented => {
+                eprintln!(
+                    "igb fragmented RX descriptor (EOP=0) slot={slot} status_err={:#010x}; draining",
+                    rx_desc.status_err
+                );
+                self.rearm_rx_slot(slot)?;
+                self.drain_fragment_to_eop(deadline)?;
+                return Err(NicError::Recoverable(197));
+            }
+            IgbRxVerdict::ErrorOrBadLen | IgbRxVerdict::NotReady => {
+                eprintln!(
+                    "igb bad RX descriptor slot={slot}: status_err={:#010x} len={} desc={desc_raw:02x?}",
+                    rx_desc.status_err, rx_desc.frame_len
+                );
+                self.rearm_rx_slot(slot)?;
+                return Err(NicError::Recoverable(197));
+            }
+        };
+        if dma_read_inline(self.dma_h, buf_off, &mut out[..frame_len]) != frame_len as i64 {
             let _ = self.rearm_rx_slot(slot);
             return Err(NicError::Fatal(198));
         }
         self.rearm_rx_slot(slot)?;
         self.rx_frames = self.rx_frames.saturating_add(1);
-        Ok((out, irqs))
+        Ok((frame_len, irqs))
     }
 
     fn trigger_oob_dma_and_spin(&mut self) -> ! {
         let slot = self.tx_tail;
         let desc_off = TX_RING_OFF + (slot as u32) * (DESC_BYTES as u32);
         let unmapped_iova = self.info.iova_base + self.info.mapped_bytes;
-        let mut desc = [0u8; DESC_BYTES];
-        desc[0..8].copy_from_slice(&unmapped_iova.to_le_bytes());
-        desc[8..10].copy_from_slice(&(64u16).to_le_bytes());
-        desc[11] = TX_CMD_EOP_IFCS_RS;
-        let _ = pci_dma_write(self.dma_h, desc_off, &desc);
+        let desc = IgbTxDesc::encode(unmapped_iova, 64, TX_CMD_EOP_IFCS_RS);
+        let _ = dma_write_inline(self.dma_h, desc_off, &desc);
         self.tx_tail = (slot + 1) % RING_LEN;
         let _ = pci_mmio_write(self.mmio_h, IGB_TDT0, 4, self.tx_tail as u64);
         let mut acc = 0u64;
@@ -588,7 +587,7 @@ pub(crate) fn run_pci_igb_probe(
         || pci_mmio_read(mmio_h, mmio.param2 as u32, 4) != Err(sys::EACCES)
         || sys::drv_op(mmio_h, DRV_OP_IRQ_POLL, 0, 0) != sys::EACCES
         || sys::drv_op(dma_h, DRV_OP_IRQ_POLL, 0, 0) != sys::EACCES
-        || pci_dma_write(dma_h, (info.mapped_bytes - 8) as u32, &[0u8; 16]) != sys::EACCES
+        || dma_write_inline(dma_h, (info.mapped_bytes - 8) as u32, &[0u8; 16]) != sys::EACCES
     {
         eprintln!("igb negative capability guard failed");
         return 169;
@@ -600,13 +599,13 @@ pub(crate) fn run_pci_igb_probe(
     };
 
     // Build a 64-byte IEEE 802.1 Local Experimental (0x88B5) probe frame with binary bytes.
-    let mut tx = Vec::with_capacity(64);
-    tx.extend_from_slice(&[0x02, 0x42, 0xAC, 0x11, 0x00, 0x99]); // peer dst MAC
-    tx.extend_from_slice(&nic.mac); // our hardware MAC
-    tx.extend_from_slice(&[0x88, 0xB5]); // EtherType 0x88B5
-    tx.extend_from_slice(b"IGB-PROBE\x00\x80\xfe\xff");
-    while tx.len() < 64 {
-        tx.push((tx.len() as u8).wrapping_mul(7));
+    let mut tx = [0u8; 64];
+    tx[0..6].copy_from_slice(&[0x02, 0x42, 0xAC, 0x11, 0x00, 0x99]); // peer dst MAC
+    tx[6..12].copy_from_slice(&nic.mac); // our hardware MAC
+    tx[12..14].copy_from_slice(&[0x88, 0xB5]); // EtherType 0x88B5
+    tx[14..27].copy_from_slice(b"IGB-PROBE\x00\x80\xfe\xff");
+    for (i, slot) in tx.iter_mut().enumerate().skip(27) {
+        *slot = (i as u8).wrapping_mul(7);
     }
 
     let tx_irqs = match nic.transmit_frame(&tx) {
@@ -616,15 +615,17 @@ pub(crate) fn run_pci_igb_probe(
             return err.code();
         }
     };
-    let (rx, rx_irqs) = match nic.receive_frame(3_000) {
+    let mut rx_buf = [0u8; MAX_ETH_FRAME];
+    let (rx_len, rx_irqs) = match nic.receive_frame_into(3_000, &mut rx_buf) {
         Ok(v) => v,
         Err(err) => {
             nic.shutdown();
             return err.code();
         }
     };
+    let rx = &rx_buf[..rx_len];
     let total_irqs = tx_irqs.saturating_add(rx_irqs);
-    if rx.len() < 18 || &rx[0..6] != &nic.mac || rx[12..14] != [0x88, 0xB5] || total_irqs == 0 {
+    if rx.len() < 18 || rx[0..6] != nic.mac || rx[12..14] != [0x88, 0xB5] || total_irqs == 0 {
         eprintln!(
             "igb probe reply check failed: rx_len={} irqs={total_irqs}",
             rx.len()
@@ -658,12 +659,17 @@ pub(crate) fn run_service_igb(
         Err(rc) => return rc,
     };
 
-    let mut buf = vec![0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut rx_buf = [0u8; MAX_ETH_FRAME];
     loop {
-        let (req_id, payload) = match svc_poll_next_bytes(&mut buf) {
+        let (req_id, payload_len) = match svc_poll_into(&mut buf) {
             Ok(v) => v,
-            Err(rc) => return rc,
+            Err(rc) => {
+                nic.shutdown();
+                return rc;
+            }
         };
+        let payload = &buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len];
         if payload == b"info" {
             let reply = format!(
                 "IGB_INFO mac={} link={} devid={:#06x} iova={:#x} mapped={} tx={} rx={} irqs={}",
@@ -676,7 +682,8 @@ pub(crate) fn run_service_igb(
                 nic.rx_frames,
                 nic.total_irqs
             );
-            if let Err(rc) = svc_send_reply(req_id, 0, reply.as_bytes()) {
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+                nic.shutdown();
                 return rc;
             }
         } else if payload == b"crash" {
@@ -691,24 +698,27 @@ pub(crate) fn run_service_igb(
                 let _ = nic.drain_msi_and_ack();
                 core::hint::spin_loop();
             }
-            if let Err(rc) = svc_send_reply(req_id, 0, b"IGB_RX_WAIT_DONE") {
+            if let Err(rc) = svc_reply_inline(req_id, 0, b"IGB_RX_WAIT_DONE") {
+                nic.shutdown();
                 return rc;
             }
         } else if payload == b"oob" {
             nic.trigger_oob_dma_and_spin();
         } else if payload.len() >= MIN_ETH_FRAME && payload.len() <= MAX_ETH_FRAME {
-            match nic
-                .transmit_frame(&payload)
-                .and_then(|tx_irqs| nic.receive_frame(3_000).map(|(rx, rx_irqs)| (rx, tx_irqs + rx_irqs)))
-            {
-                Ok((rx_frame, _irqs)) => {
-                    if let Err(rc) = svc_send_reply(req_id, 0, &rx_frame) {
+            match nic.transmit_frame(payload).and_then(|tx_irqs| {
+                nic.receive_frame_into(3_000, &mut rx_buf)
+                    .map(|(rx_len, rx_irqs)| (rx_len, tx_irqs + rx_irqs))
+            }) {
+                Ok((rx_len, _irqs)) => {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, &rx_buf[..rx_len]) {
+                        nic.shutdown();
                         return rc;
                     }
                 }
                 Err(NicError::Recoverable(rc)) => {
                     let msg = format!("IGB_XFER_ERR rc={rc}");
-                    if let Err(r) = svc_send_reply(req_id, -1, msg.as_bytes()) {
+                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                        nic.shutdown();
                         return r;
                     }
                 }
@@ -716,11 +726,13 @@ pub(crate) fn run_service_igb(
                     // Uncertain hardware/ring ownership: send error reply and exit immediately so
                     // the kernel supervisor tears down grants and performs hardware PCIe FLR.
                     let msg = format!("IGB_FATAL_ERR rc={rc}");
-                    let _ = svc_send_reply(req_id, -1, msg.as_bytes());
+                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    nic.shutdown();
                     return rc;
                 }
             }
-        } else if let Err(rc) = svc_send_reply(req_id, -1, b"IGB_UNKNOWN_CMD") {
+        } else if let Err(rc) = svc_reply_inline(req_id, -1, b"IGB_UNKNOWN_CMD") {
+            nic.shutdown();
             return rc;
         }
     }

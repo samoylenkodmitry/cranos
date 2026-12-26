@@ -22,7 +22,10 @@ use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
 use cranos_runtime::iommu_domain::ReadWindow;
-use cranos_runtime::vram_layout::{SHARED_LLM_FALLBACK_TOTAL_MIB, shared_llm_budget_mib};
+use cranos_runtime::vram_layout::{
+    C5B5_MAX_COPY_CHUNK, SHARED_LLM_FALLBACK_TOTAL_MIB, push_c5b5_copy_cmd, push_c5b5_sem_release,
+    shared_llm_budget_mib,
+};
 
 use crate::cpu;
 use crate::gpu_bridge;
@@ -1670,51 +1673,50 @@ impl SharedCardState {
     }
 
     /// Submits one or more `(dst_va, src_va, len)` copies on `0xC5B5`, chunked to `<= 60` words
-    /// per `CardQueue::submit` (`SLOT_WORDS = 64`), returning the final semaphore target.
+    /// per `CardQueue::submit` (`SLOT_WORDS = 64`), with zero heap allocations.
     pub fn dma_copy_batch_async(&mut self, copies: &[(u64, u64, usize)]) -> Result<u32, String> {
-        // Flatten any >1 GiB segment and pack up to 6 copies (54 words) + 6 semaphore words = 60 <= 64.
-        let mut segs: Vec<(u64, u64, u32)> = Vec::with_capacity(copies.len());
+        // Stream <= 1 GiB segments directly into a stack 64-word buffer: up to 6 copies (54 words)
+        // + 6 semaphore words = 60 <= 64 words per ring slot, zero Vec allocations.
+        let sem_va = self.copy_q.ended_address();
+        let mut pb = [0u32; 64];
+        let mut pb_len = 0usize;
+        let mut chunk_copies = 0usize;
+        let mut submitted_any = false;
+        let mut last_target = self.last_copy_sem;
+
         for &(dst, src, len) in copies {
             let mut off = 0usize;
             while off < len {
-                let chunk = (len - off).min(1 << 30);
-                segs.push((dst + off as u64, src + off as u64, chunk as u32));
+                let chunk = (len - off).min(C5B5_MAX_COPY_CHUNK);
+                let pushed = push_c5b5_copy_cmd(
+                    &mut pb,
+                    &mut pb_len,
+                    dst + off as u64,
+                    src + off as u64,
+                    chunk as u32,
+                );
+                debug_assert!(pushed);
+                chunk_copies += 1;
                 off += chunk;
+                if chunk_copies == 6 {
+                    let target = self.copy_q.next_number();
+                    let sem_ok = push_c5b5_sem_release(&mut pb, &mut pb_len, sem_va, target);
+                    debug_assert!(sem_ok);
+                    self.submit_copy_words(&pb[..pb_len])?;
+                    last_target = target;
+                    self.last_copy_sem = target;
+                    submitted_any = true;
+                    pb_len = 0;
+                    chunk_copies = 0;
+                }
             }
         }
-        let sem_va = self.copy_q.ended_address();
-        if segs.is_empty() {
+
+        if chunk_copies > 0 || !submitted_any {
             let target = self.copy_q.next_number();
-            let pb = [
-                head(4, 0x0240, 3), (sem_va >> 32) as u32, sem_va as u32, target,
-                head(4, 0x0300, 1), (1 << 2) | (1 << 3),
-            ];
-            self.submit_copy_words(&pb)?;
-            self.last_copy_sem = target;
-            return Ok(target);
-        }
-        let mut last_target = self.last_copy_sem;
-        for chunk in segs.chunks(6) {
-            let target = self.copy_q.next_number();
-            let mut pb = Vec::with_capacity(chunk.len() * 9 + 6);
-            for &(dst, src, bytes) in chunk {
-                pb.push(head(4, 0x0400, 4));
-                pb.push((src >> 32) as u32);
-                pb.push(src as u32);
-                pb.push((dst >> 32) as u32);
-                pb.push(dst as u32);
-                pb.push(head(4, 0x0418, 1));
-                pb.push(bytes);
-                pb.push(head(4, 0x0300, 1));
-                pb.push(2 | (1 << 2) | (1 << 7) | (1 << 8));
-            }
-            pb.push(head(4, 0x0240, 3));
-            pb.push((sem_va >> 32) as u32);
-            pb.push(sem_va as u32);
-            pb.push(target);
-            pb.push(head(4, 0x0300, 1));
-            pb.push((1 << 2) | (1 << 3));
-            self.submit_copy_words(&pb)?;
+            let sem_ok = push_c5b5_sem_release(&mut pb, &mut pb_len, sem_va, target);
+            debug_assert!(sem_ok);
+            self.submit_copy_words(&pb[..pb_len])?;
             last_target = target;
             self.last_copy_sem = target;
         }

@@ -97,6 +97,211 @@ impl ControllerInputPersistedPolicy {
         }
         Ok(engine)
     }
+    /// Encodes this policy directly into a fixed 270-byte `CRNCTL01` stack buffer with zero
+    /// heap allocations.
+    #[inline]
+    pub fn encode_into_array(&self) -> Result<[u8; CONTROLLER_POLICY_WIRE_BYTES], ControllerError> {
+        let mut buf = [0u8; CONTROLLER_POLICY_WIRE_BYTES];
+        self.encode_into_fixed(&mut buf, false)?;
+        Ok(buf)
+    }
+
+    /// Encodes this policy directly into `out[..CONTROLLER_POLICY_WIRE_BYTES]` with zero heap
+    /// allocations, returning the number of bytes written (`270`).
+    #[inline]
+    pub fn encode_into_slice(&self, out: &mut [u8]) -> Result<usize, ControllerError> {
+        let dst: &mut [u8; CONTROLLER_POLICY_WIRE_BYTES] = out
+            .get_mut(..CONTROLLER_POLICY_WIRE_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(ControllerError::CorruptLedger(
+                "CRNCTL01 output buffer too small",
+            ))?;
+        self.encode_into_fixed(dst, true)?;
+        Ok(CONTROLLER_POLICY_WIRE_BYTES)
+    }
+
+    /// Encodes this policy into `out`, reusing `out`'s existing capacity with zero steady-state
+    /// heap allocations.
+    #[inline]
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ControllerError> {
+        self.validate()?;
+        let prev_len = out.len();
+        out.resize(CONTROLLER_POLICY_WIRE_BYTES, 0);
+        let dst: &mut [u8; CONTROLLER_POLICY_WIRE_BYTES] = out
+            .as_mut_slice()
+            .try_into()
+            .expect("resized buffer matches CONTROLLER_POLICY_WIRE_BYTES");
+        self.write_wire_validated(dst, prev_len != 0);
+        Ok(())
+    }
+
+    /// Validates and decodes a 270-byte `CRNCTL01` wire record with zero heap allocations.
+    #[inline]
+    pub fn decode_from_slice(raw: &[u8]) -> Result<Self, ControllerError> {
+        decode_controller_policy(raw)
+    }
+
+    #[inline]
+    fn encode_into_fixed(
+        &self,
+        out: &mut [u8; CONTROLLER_POLICY_WIRE_BYTES],
+        zero_tail: bool,
+    ) -> Result<(), ControllerError> {
+        self.validate()?;
+        self.write_wire_validated(out, zero_tail);
+        Ok(())
+    }
+
+    #[inline]
+    fn write_wire_validated(&self, out: &mut [u8; CONTROLLER_POLICY_WIRE_BYTES], zero_tail: bool) {
+        out[0..8].copy_from_slice(CONTROLLER_POLICY_MAGIC);
+        out[8..10].copy_from_slice(&CONTROLLER_POLICY_VERSION.to_le_bytes());
+
+        out[10] = self.hand_preference.to_wire();
+        out[11] = u8::from(self.default_haptics.enabled);
+        out[12..14].copy_from_slice(&self.handoff_dwell_ms.to_le_bytes());
+
+        // 12 bytes stick calibration:
+        out[14..16].copy_from_slice(&self.default_stick.inner_deadzone_permille.to_le_bytes());
+        out[16..18].copy_from_slice(&self.default_stick.outer_saturation_permille.to_le_bytes());
+        out[18..20].copy_from_slice(&self.default_stick.center_bias_x.to_le_bytes());
+        out[20..22].copy_from_slice(&self.default_stick.center_bias_y.to_le_bytes());
+        out[22..24].copy_from_slice(&self.default_stick.axial_clamp_permille.to_le_bytes());
+        out[24] = self.default_stick.curve.to_wire();
+        out[25] = 0;
+
+        // 16 bytes haptics + app_profile_count + 2 zero pad bytes:
+        out[26..28].copy_from_slice(&self.default_haptics.max_intensity_permille.to_le_bytes());
+        out[28..30].copy_from_slice(&self.default_haptics.max_pulse_ms.to_le_bytes());
+        out[30..34].copy_from_slice(&self.default_haptics.duty_window_ms.to_le_bytes());
+        out[34..38].copy_from_slice(&self.default_haptics.max_active_ms_per_window.to_le_bytes());
+        out[38] = self.default_haptics.low_battery_threshold_pct;
+        out[39] = self.app_profile_count;
+        out[40] = 0;
+        out[41] = 0;
+
+        let active = usize::from(self.app_profile_count).min(MAX_APP_PROFILES);
+        for (idx, slot) in self.app_profiles[..active].iter().enumerate() {
+            if let Some(p) = *slot {
+                let base = HEADER_BYTES + idx * APP_SLOT_BYTES;
+                out[base..base + 4].copy_from_slice(&p.app_id.0.to_le_bytes());
+                out[base + 4..base + 6]
+                    .copy_from_slice(&p.stick.inner_deadzone_permille.to_le_bytes());
+                out[base + 6..base + 8]
+                    .copy_from_slice(&p.stick.outer_saturation_permille.to_le_bytes());
+                out[base + 8] = p.stick.curve.to_wire();
+                out[base + 9] = 0;
+                out[base + 10..base + 26].copy_from_slice(p.remap.as_bytes());
+                out[base + 26] = 0;
+                out[base + 27] = 0;
+            }
+        }
+
+        let crc_off = CONTROLLER_POLICY_WIRE_BYTES - 4;
+        let unused_start = HEADER_BYTES + active * APP_SLOT_BYTES;
+        if zero_tail && unused_start < crc_off {
+            for pos in (unused_start..crc_off).step_by(APP_SLOT_BYTES) {
+                out[pos..pos + APP_SLOT_BYTES].copy_from_slice(&[0u8; APP_SLOT_BYTES]);
+            }
+        }
+        let crc =
+            crc32_append_zero_slots(crc32_ieee(&out[..unused_start]), MAX_APP_PROFILES - active);
+        out[crc_off..].copy_from_slice(&crc.to_le_bytes());
+    }
+}
+
+const fn build_zero_slot_lut(zero_bytes: usize) -> [[u32; 16]; 8] {
+    let mut cols = [0u32; 32];
+    let mut bit = 0usize;
+    while bit < 32 {
+        let mut s = 1u32 << bit;
+        let mut z = 0usize;
+        while z < zero_bytes {
+            let mut k = 0usize;
+            while k < 8 {
+                s = if (s & 1) != 0 {
+                    (s >> 1) ^ 0xEDB8_8320
+                } else {
+                    s >> 1
+                };
+                k += 1;
+            }
+            z += 1;
+        }
+        cols[bit] = s;
+        bit += 1;
+    }
+    let mut lut = [[0u32; 16]; 8];
+    let mut nib = 0usize;
+    while nib < 8 {
+        let base = nib * 4;
+        let mut v = 0usize;
+        while v < 16 {
+            let mut acc = 0u32;
+            if (v & 1) != 0 {
+                acc ^= cols[base];
+            }
+            if (v & 2) != 0 {
+                acc ^= cols[base + 1];
+            }
+            if (v & 4) != 0 {
+                acc ^= cols[base + 2];
+            }
+            if (v & 8) != 0 {
+                acc ^= cols[base + 3];
+            }
+            lut[nib][v] = acc;
+            v += 1;
+        }
+        nib += 1;
+    }
+    lut
+}
+
+const ZERO_SLOT_LUTS: [[[u32; 16]; 8]; 4] = [
+    build_zero_slot_lut(APP_SLOT_BYTES),
+    build_zero_slot_lut(APP_SLOT_BYTES * 2),
+    build_zero_slot_lut(APP_SLOT_BYTES * 4),
+    build_zero_slot_lut(APP_SLOT_BYTES * 8),
+];
+
+#[inline]
+const fn apply_zero_lut(lut: &[[u32; 16]; 8], s: u32) -> u32 {
+    lut[0][(s & 0xF) as usize]
+        ^ lut[1][((s >> 4) & 0xF) as usize]
+        ^ lut[2][((s >> 8) & 0xF) as usize]
+        ^ lut[3][((s >> 12) & 0xF) as usize]
+        ^ lut[4][((s >> 16) & 0xF) as usize]
+        ^ lut[5][((s >> 20) & 0xF) as usize]
+        ^ lut[6][((s >> 24) & 0xF) as usize]
+        ^ lut[7][((s >> 28) & 0xF) as usize]
+}
+
+#[inline]
+const fn crc32_append_zero_slots(prefix_crc: u32, empty_slots: usize) -> u32 {
+    if empty_slots == 0 {
+        return prefix_crc;
+    }
+    let mut s = !prefix_crc;
+    if empty_slots == 8 {
+        s = apply_zero_lut(&ZERO_SLOT_LUTS[3], s);
+    } else {
+        if (empty_slots & 1) != 0 {
+            s = apply_zero_lut(&ZERO_SLOT_LUTS[0], s);
+        }
+        if (empty_slots & 2) != 0 {
+            s = apply_zero_lut(&ZERO_SLOT_LUTS[1], s);
+        }
+        if (empty_slots & 4) != 0 {
+            s = apply_zero_lut(&ZERO_SLOT_LUTS[2], s);
+        }
+    }
+    !s
+}
+
+fn bytes_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    chunks.iter().all(|&c| u64::from_ne_bytes(c) == 0) && tail.iter().all(|&b| b == 0)
 }
 
 /// Encodes `policy` into a 270-byte `CRNCTL01` record authenticated with IEEE CRC32.
@@ -104,55 +309,12 @@ pub fn encode_controller_policy(
     policy: &ControllerInputPersistedPolicy,
 ) -> Result<Vec<u8>, ControllerError> {
     policy.validate()?;
-    let mut out = Vec::with_capacity(CONTROLLER_POLICY_WIRE_BYTES);
-    out.extend_from_slice(CONTROLLER_POLICY_MAGIC);
-    out.extend_from_slice(&CONTROLLER_POLICY_VERSION.to_le_bytes());
-
-    out.push(policy.hand_preference.to_wire());
-    let flags: u8 = u8::from(policy.default_haptics.enabled);
-    out.push(flags);
-    out.extend_from_slice(&policy.handoff_dwell_ms.to_le_bytes());
-
-    // 12 bytes stick calibration:
-    out.extend_from_slice(&policy.default_stick.inner_deadzone_permille.to_le_bytes());
-    out.extend_from_slice(&policy.default_stick.outer_saturation_permille.to_le_bytes());
-    out.extend_from_slice(&policy.default_stick.center_bias_x.to_le_bytes());
-    out.extend_from_slice(&policy.default_stick.center_bias_y.to_le_bytes());
-    out.extend_from_slice(&policy.default_stick.axial_clamp_permille.to_le_bytes());
-    out.push(policy.default_stick.curve.to_wire());
-    out.push(0u8);
-
-    // 16 bytes haptics + app_profile_count + pad:
-    out.extend_from_slice(&policy.default_haptics.max_intensity_permille.to_le_bytes());
-    out.extend_from_slice(&policy.default_haptics.max_pulse_ms.to_le_bytes());
-    out.extend_from_slice(&policy.default_haptics.duty_window_ms.to_le_bytes());
-    out.extend_from_slice(
-        &policy
-            .default_haptics
-            .max_active_ms_per_window
-            .to_le_bytes(),
-    );
-    out.push(policy.default_haptics.low_battery_threshold_pct);
-    out.push(policy.app_profile_count);
-    out.extend_from_slice(&[0u8; 2]);
-
-    for slot in policy.app_profiles {
-        match slot {
-            None => out.extend_from_slice(&[0u8; APP_SLOT_BYTES]),
-            Some(p) => {
-                out.extend_from_slice(&p.app_id.0.to_le_bytes());
-                out.extend_from_slice(&p.stick.inner_deadzone_permille.to_le_bytes());
-                out.extend_from_slice(&p.stick.outer_saturation_permille.to_le_bytes());
-                out.push(p.stick.curve.to_wire());
-                out.push(0u8);
-                out.extend_from_slice(p.remap.as_bytes());
-                out.extend_from_slice(&[0u8; 2]);
-            }
-        }
-    }
-
-    let crc = crc32_ieee(&out);
-    out.extend_from_slice(&crc.to_le_bytes());
+    let mut out = alloc::vec![0u8; CONTROLLER_POLICY_WIRE_BYTES];
+    let dst: &mut [u8; CONTROLLER_POLICY_WIRE_BYTES] = out
+        .as_mut_slice()
+        .try_into()
+        .expect("allocated buffer matches CONTROLLER_POLICY_WIRE_BYTES");
+    policy.write_wire_validated(dst, false);
     Ok(out)
 }
 
@@ -179,7 +341,20 @@ pub fn decode_controller_policy(
         raw[crc_off + 2],
         raw[crc_off + 3],
     ]);
-    if crc32_ieee(&raw[..crc_off]) != expected_crc {
+    let app_profile_count = raw[39];
+    let active_count = usize::from(app_profile_count);
+    let unused_start = HEADER_BYTES + active_count.min(MAX_APP_PROFILES) * APP_SLOT_BYTES;
+    let tail_all_zero =
+        active_count <= MAX_APP_PROFILES && bytes_all_zero(&raw[unused_start..crc_off]);
+    let actual_crc = if tail_all_zero {
+        crc32_append_zero_slots(
+            crc32_ieee(&raw[..unused_start]),
+            MAX_APP_PROFILES - active_count,
+        )
+    } else {
+        crc32_ieee(&raw[..crc_off])
+    };
+    if actual_crc != expected_crc {
         return Err(ControllerError::CorruptLedger("CRNCTL01 CRC32 mismatch"));
     }
 
@@ -218,30 +393,21 @@ pub fn decode_controller_policy(
         max_active_ms_per_window: u32::from_le_bytes([raw[34], raw[35], raw[36], raw[37]]),
         low_battery_threshold_pct: raw[38],
     };
-    let app_profile_count = raw[39];
     if raw[40] != 0 || raw[41] != 0 {
         return Err(ControllerError::CorruptLedger(
             "non-zero header padding in CRNCTL01",
         ));
     }
-    if usize::from(app_profile_count) > MAX_APP_PROFILES {
+    if active_count > MAX_APP_PROFILES {
         return Err(ControllerError::CorruptLedger(
             "app_profile_count out of bounds",
         ));
     }
 
     let mut app_profiles = [None; MAX_APP_PROFILES];
-    for (idx, dst) in app_profiles.iter_mut().enumerate() {
+    for (idx, dst) in app_profiles[..active_count].iter_mut().enumerate() {
         let base = HEADER_BYTES + idx * APP_SLOT_BYTES;
         let slice = &raw[base..base + APP_SLOT_BYTES];
-        if idx >= usize::from(app_profile_count) {
-            if slice.iter().any(|&b| b != 0) {
-                return Err(ControllerError::CorruptLedger(
-                    "non-zero unused app profile slot in CRNCTL01",
-                ));
-            }
-            continue;
-        }
         if slice[9] != 0 || slice[26] != 0 || slice[27] != 0 {
             return Err(ControllerError::CorruptLedger(
                 "non-zero app slot padding in CRNCTL01",
@@ -264,6 +430,12 @@ pub fn decode_controller_policy(
             stick,
             remap,
         });
+    }
+
+    if !tail_all_zero {
+        return Err(ControllerError::CorruptLedger(
+            "non-zero unused app profile slot in CRNCTL01",
+        ));
     }
 
     let policy = ControllerInputPersistedPolicy {
@@ -377,7 +549,7 @@ pub fn run_selftest() -> ControllerInputSelftestReport {
     let haptics_safety_passed = matches!(f1, Ok(b) if b.haptics == HapticsCommand::StopAllHaptics);
 
     let persisted = ControllerInputPersistedPolicy::default();
-    let persistence_passed = if let Ok(mut wire) = encode_controller_policy(&persisted) {
+    let persistence_passed = if let Ok(mut wire) = persisted.encode_into_array() {
         let ok = decode_controller_policy(&wire).ok() == Some(persisted);
         wire[12] ^= 0x01;
         let (fallback, loaded) = decode_controller_policy_or_default(&wire);

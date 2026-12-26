@@ -84,7 +84,12 @@ pub struct ControllerInputEngine {
     default_stick: StickCalibration,
     default_haptics: HapticsSafetyConfig,
     controllers: [Option<ControllerSlot>; MAX_CONTROLLERS],
+    controller_len: usize,
+    last_controller_slot: usize,
     app_profiles: [Option<AppControlProfile>; MAX_APP_PROFILES],
+    app_profile_len: usize,
+    last_app_id: AppId,
+    last_app_slot: u8,
     pointer_arbiter: VrPointerArbitrator,
     frames_processed: u64,
     stuck_buttons_flushed: u64,
@@ -117,7 +122,12 @@ impl ControllerInputEngine {
             default_stick,
             default_haptics,
             controllers: [None; MAX_CONTROLLERS],
+            controller_len: 0,
+            last_controller_slot: 0,
             app_profiles: [None; MAX_APP_PROFILES],
+            app_profile_len: 0,
+            last_app_id: AppId(0),
+            last_app_slot: u8::MAX,
             pointer_arbiter,
             frames_processed: 0,
             stuck_buttons_flushed: 0,
@@ -148,7 +158,7 @@ impl ControllerInputEngine {
     ) -> Result<(), ControllerError> {
         haptics.validate()?;
         self.default_haptics = haptics;
-        for slot in self.controllers.iter_mut().flatten() {
+        for slot in self.controllers[..self.controller_len].iter_mut().flatten() {
             slot.haptics.set_config(haptics)?;
         }
         Ok(())
@@ -167,28 +177,51 @@ impl ControllerInputEngine {
     /// Registers or updates a per-app stick & button remap override.
     pub fn set_app_profile(&mut self, profile: AppControlProfile) -> Result<(), ControllerError> {
         profile.validate()?;
-        if let Some(slot) = self
-            .app_profiles
-            .iter_mut()
-            .find(|s| s.is_some_and(|p| p.app_id == profile.app_id))
-        {
-            *slot = Some(profile);
-            return Ok(());
+        for idx in 0..self.app_profile_len {
+            if self.app_profiles[idx].is_some_and(|p| p.app_id == profile.app_id) {
+                self.app_profiles[idx] = Some(profile);
+                if self.last_app_id == profile.app_id {
+                    self.last_app_slot = idx as u8;
+                }
+                return Ok(());
+            }
         }
-        let Some(empty) = self.app_profiles.iter_mut().find(|s| s.is_none()) else {
+        if self.app_profile_len >= MAX_APP_PROFILES {
             return Err(ControllerError::AppProfileTableFull);
-        };
-        *empty = Some(profile);
+        }
+        let idx = self.app_profile_len;
+        self.app_profiles[idx] = Some(profile);
+        self.app_profile_len += 1;
+        if self.last_app_id == profile.app_id {
+            self.last_app_slot = idx as u8;
+        }
         Ok(())
+    }
+
+    fn find_app_profile_slot(&self, app_id: AppId) -> u8 {
+        if app_id == self.last_app_id {
+            return self.last_app_slot;
+        }
+        for (idx, p) in self.app_profiles[..self.app_profile_len].iter().enumerate() {
+            if p.is_some_and(|prof| prof.app_id == app_id) {
+                return idx as u8;
+            }
+        }
+        u8::MAX
+    }
+
+    fn resolve_app_profile_slot(&mut self, app_id: AppId) -> u8 {
+        let slot = self.find_app_profile_slot(app_id);
+        self.last_app_id = app_id;
+        self.last_app_slot = slot;
+        slot
     }
 
     /// Looks up stick calibration + remap table for `app_id`, falling back to defaults.
     pub fn profile_for(&self, app_id: AppId) -> (StickCalibration, ButtonRemapTable) {
-        if let Some(p) = self
-            .app_profiles
-            .iter()
-            .flatten()
-            .find(|p| p.app_id == app_id)
+        let slot = self.find_app_profile_slot(app_id);
+        if slot != u8::MAX
+            && let Some(p) = self.app_profiles[usize::from(slot)]
         {
             (p.stick, p.remap)
         } else {
@@ -203,11 +236,49 @@ impl ControllerInputEngine {
     ) -> usize {
         *out = [None; MAX_APP_PROFILES];
         let mut n = 0usize;
-        for p in self.app_profiles.iter().flatten() {
+        for p in self.app_profiles[..self.app_profile_len].iter().flatten() {
             out[n] = Some(*p);
             n += 1;
         }
         n
+    }
+
+    fn find_or_insert_controller(
+        &mut self,
+        input: &ControllerFrameInput,
+    ) -> Result<usize, ControllerError> {
+        if self.controller_len > 0
+            && self.controllers[self.last_controller_slot]
+                .as_ref()
+                .is_some_and(|c| c.controller_id == input.controller_id)
+        {
+            return Ok(self.last_controller_slot);
+        }
+        for (idx, slot) in self.controllers[..self.controller_len].iter().enumerate() {
+            if slot
+                .as_ref()
+                .is_some_and(|c| c.controller_id == input.controller_id)
+            {
+                self.last_controller_slot = idx;
+                return Ok(idx);
+            }
+        }
+        if self.controller_len >= MAX_CONTROLLERS {
+            return Err(ControllerError::ControllerTableFull);
+        }
+        let idx = self.controller_len;
+        self.controllers[idx] = Some(ControllerSlot {
+            controller_id: input.controller_id,
+            kind: input.kind,
+            connected: input.connected,
+            last_app_id: input.focused_app_id,
+            held_raw_mask: 0,
+            held_mapped_mask: 0,
+            haptics: HapticsSafetyState::new(self.default_haptics)?,
+        });
+        self.controller_len += 1;
+        self.last_controller_slot = idx;
+        Ok(idx)
     }
 
     /// Processes a single 120 Hz controller frame with ZERO heap allocations:
@@ -217,30 +288,25 @@ impl ControllerInputEngine {
         &mut self,
         input: &ControllerFrameInput,
     ) -> Result<ControllerFrameOutput, ControllerError> {
-        let slot_idx = match self
-            .controllers
-            .iter()
-            .position(|s| s.is_some_and(|c| c.controller_id == input.controller_id))
-        {
-            Some(i) => i,
-            None => {
-                let Some(free) = self.controllers.iter().position(|s| s.is_none()) else {
-                    return Err(ControllerError::ControllerTableFull);
-                };
-                self.controllers[free] = Some(ControllerSlot {
-                    controller_id: input.controller_id,
-                    kind: input.kind,
-                    connected: input.connected,
-                    last_app_id: input.focused_app_id,
-                    held_raw_mask: 0,
-                    held_mapped_mask: 0,
-                    haptics: HapticsSafetyState::new(self.default_haptics)?,
-                });
-                free
-            }
+        let slot_idx = self.find_or_insert_controller(input)?;
+        let disconnecting = !input.connected || input.app_exiting || input.lock_screen;
+        let app_slot = if disconnecting {
+            u8::MAX
+        } else {
+            self.resolve_app_profile_slot(input.focused_app_id)
         };
 
-        let (stick, remap) = self.profile_for(input.focused_app_id);
+        let profile_ref = if app_slot != u8::MAX {
+            self.app_profiles[usize::from(app_slot)].as_ref()
+        } else {
+            None
+        };
+        let stick = match profile_ref {
+            Some(p) => &p.stick,
+            None => &self.default_stick,
+        };
+        let remap = profile_ref.map(|p| &p.remap);
+
         let slot = self.controllers[slot_idx]
             .as_mut()
             .expect("slot_idx guarantees occupied controller slot");
@@ -248,7 +314,6 @@ impl ControllerInputEngine {
         self.frames_processed = self.frames_processed.saturating_add(1);
 
         let app_switched = slot.last_app_id != input.focused_app_id;
-        let disconnecting = !input.connected || input.app_exiting || input.lock_screen;
 
         let mut flushed_release_mask = 0u16;
         if (app_switched || disconnecting) && slot.held_mapped_mask != 0 {
@@ -273,7 +338,10 @@ impl ControllerInputEngine {
         } else {
             let (lx, ly) = stick.shape_stick(input.raw_left_x, input.raw_left_y);
             let (rx, ry) = stick.shape_stick(input.raw_right_x, input.raw_right_y);
-            let mapped = remap.apply_mask(input.buttons_mask);
+            let mapped = match remap {
+                Some(table) => table.apply_mask(input.buttons_mask),
+                None => input.buttons_mask,
+            };
             slot.held_raw_mask = input.buttons_mask;
             slot.held_mapped_mask = mapped;
             (lx, ly, rx, ry, mapped)
@@ -313,8 +381,8 @@ impl ControllerInputEngine {
     }
 
     /// Number of active controller slots registered.
-    pub fn controller_count(&self) -> usize {
-        self.controllers.iter().filter(|s| s.is_some()).count()
+    pub const fn controller_count(&self) -> usize {
+        self.controller_len
     }
 
     /// Total frames processed cleanly since engine creation.
@@ -329,7 +397,7 @@ impl ControllerInputEngine {
 
     /// Cumulative emergency haptics stops across all registered controller slots.
     pub fn total_emergency_haptics_stops(&self) -> u64 {
-        self.controllers
+        self.controllers[..self.controller_len]
             .iter()
             .flatten()
             .map(|c| c.haptics.emergency_stops())

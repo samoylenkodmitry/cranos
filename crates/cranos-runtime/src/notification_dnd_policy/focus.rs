@@ -114,6 +114,7 @@ impl QuietHoursWindow {
 
     /// Returns `true` when `minute_of_day` falls inside `[start, end)`, wrapping over midnight
     /// cleanly when `start > end` (e.g. `22:30 -> 07:30`).
+    #[inline]
     pub const fn is_active_at(self, minute_of_day: u16) -> bool {
         if !self.enabled
             || self.start_minute_of_day >= MINUTES_PER_DAY
@@ -176,6 +177,7 @@ pub enum NotificationOrigin {
 
 impl NotificationOrigin {
     /// Only kernel hardware and trusted host system services may emit `CriticalHardware`.
+    #[inline]
     pub const fn may_emit_critical_hardware(self) -> bool {
         matches!(self, Self::KernelHardware | Self::HostSystemService)
     }
@@ -239,6 +241,7 @@ impl Default for DesktopContext {
 impl DesktopContext {
     /// Resolves the active effective focus mode from manual selection, fullscreen/VR state,
     /// active screen share, and quiet hours (with optional privacy-indicator capture signal).
+    #[inline]
     pub const fn effective_mode(self, privacy_capture_live: bool) -> FocusMode {
         if matches!(self.manual_mode, FocusMode::SleepQuiet) {
             return FocusMode::SleepQuiet;
@@ -308,6 +311,7 @@ impl DeliveryDecision {
     }
 
     /// Returns `true` when an on-screen toast/HUD popup may interrupt the active frame.
+    #[inline]
     pub const fn shows_popup(self) -> bool {
         matches!(self, Self::ShowBanner | Self::ShowRedactedBanner)
     }

@@ -18,6 +18,11 @@ use cranos_runtime::fs_hotpath::{
 };
 use cranos_runtime::linux_app::image_disk;
 use cranos_runtime::program_types::{MAX_TYPES_BYTES, ProgramTypes};
+use cranos_runtime::storage_fs_hotpath::{
+    Ext4DirEntryIter, PathComponents, TextPreviewWindow, ascii_contains_ignore_case,
+    find_ext4_dir_entry_multi_block, peek_gguf_metadata_borrowed, scan_ext4_etc_markers,
+    scan_ext4_root_markers, write_numbered_text_lines_into,
+};
 use cranos_runtime::storage_service::Ext4Part;
 
 use crate::block;
@@ -132,20 +137,6 @@ fn le16(b: &[u8], off: usize) -> u16 {
 #[inline]
 fn le32(b: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
-#[inline]
-fn le64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
 }
 
 /// Logical holes have no disk extent. The destination can be a reused
@@ -623,17 +614,8 @@ impl Ext4Volume {
         if depth > 8 {
             return Err("symlink loop");
         }
-        let mut stack: Vec<&str> = Vec::new();
-        for part in path.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." {
-                stack.pop();
-            } else {
-                stack.push(part);
-            }
-        }
+        let comps = PathComponents::parse(path);
+        let stack = comps.as_slice();
         let mut cur_ino = ROOT_INO;
         for (idx, &part) in stack.iter().enumerate() {
             let next_ino = self.find_child_inode(cur_ino, part)?;
@@ -645,24 +627,15 @@ impl Ext4Volume {
             }
             cur_ino = next_ino;
         }
-        Ok((cur_ino, stack.into_iter().map(String::from).collect()))
+        Ok((cur_ino, stack.iter().copied().map(String::from).collect()))
     }
 
     fn resolve_path_only(&self, path: &str, depth: usize) -> Result<u32, &'static str> {
         if depth > 8 {
             return Err("symlink loop");
         }
-        let mut stack: Vec<&str> = Vec::new();
-        for part in path.split('/') {
-            if part.is_empty() || part == "." {
-                continue;
-            }
-            if part == ".." {
-                stack.pop();
-            } else {
-                stack.push(part);
-            }
-        }
+        let comps = PathComponents::parse(path);
+        let stack = comps.as_slice();
         let mut cur_ino = ROOT_INO;
         for (idx, &part) in stack.iter().enumerate() {
             let next_ino = self.find_child_inode(cur_ino, part)?;
@@ -716,32 +689,8 @@ fn label(sb: &[u8; 1024]) -> String {
 
 /// Extracts `general.name` and `general.architecture` from the leading bytes of a `.gguf` header.
 pub fn peek_gguf_metadata_bytes(hdr: &[u8]) -> (String, String) {
-    if hdr.len() < 24 || &hdr[0..4] != b"GGUF" {
-        return (String::new(), String::new());
-    }
-    let extract_str = |key: &[u8]| -> Option<String> {
-        let klen = (key.len() as u64).to_le_bytes();
-        let mut i = 24usize;
-        while i + 8 + key.len() + 12 <= hdr.len() {
-            if hdr[i..i + 8] == klen && &hdr[i + 8..i + 8 + key.len()] == key {
-                let off = i + 8 + key.len();
-                let vtype = le32(hdr, off);
-                if vtype == 8 {
-                    let vlen = le64(hdr, off + 4) as usize;
-                    if vlen <= 128 && off + 12 + vlen <= hdr.len() {
-                        if let Ok(s) = core::str::from_utf8(&hdr[off + 12..off + 12 + vlen]) {
-                            return Some(String::from(s.trim()));
-                        }
-                    }
-                }
-            }
-            i += 1;
-        }
-        None
-    };
-    let name = extract_str(b"general.name").unwrap_or_default();
-    let arch = extract_str(b"general.architecture").unwrap_or_default();
-    (name, arch)
+    let (name, arch) = peek_gguf_metadata_borrowed(hdr);
+    (String::from(name), String::from(arch))
 }
 
 fn peek_gguf_metadata(vol: &Ext4Volume, inode: &Inode) -> (String, String) {
@@ -1107,20 +1056,18 @@ pub fn read_text_file(
     let cap = (inode.size as usize).min(256 * 1024);
     let data = vol.read_inode_prefix(&inode, cap)?;
     let text = core::str::from_utf8(&data).map_err(|_| "file is binary or invalid UTF-8")?;
-    let mut out = String::new();
-    let skip = start_line.saturating_sub(1);
-    let limit = max_lines.clamp(1, 200);
-    for (idx, line) in text.lines().skip(skip).take(limit).enumerate() {
-        let entry = format!("{}: {}\n", skip + idx + 1, line);
-        if out.len() + entry.len() > max_bytes {
-            out.push_str("...[truncated]\n");
-            break;
-        }
-        out.push_str(&entry);
-    }
-    if out.is_empty() {
-        out.push_str("(empty or past end of file)");
-    }
+    let mut out = String::with_capacity(max_bytes.min(4096));
+    write_numbered_text_lines_into(
+        text,
+        TextPreviewWindow {
+            start_line,
+            max_lines,
+            max_bytes,
+        },
+        "...[truncated]\n",
+        Some("(empty or past end of file)"),
+        &mut out,
+    );
     Ok(out)
 }
 
@@ -1179,8 +1126,7 @@ pub fn read_file_all(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
 
 pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<String>, &'static str> {
     let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
-    let q_lower = query.to_ascii_lowercase();
-    if q_lower.is_empty() {
+    if query.is_empty() {
         return Err("empty search query");
     }
     let mut results = Vec::new();
@@ -1202,19 +1148,33 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
             if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
                 continue;
             }
-            let full = if cur_path == "/" {
-                format!("/{}", e.name)
-            } else {
-                format!("{}/{}", cur_path, e.name)
-            };
-            if e.name.to_ascii_lowercase().contains(&q_lower) {
-                results.push(format!(
-                    "{}{}",
-                    full,
-                    if e.is_dir { "/" } else { "" }
-                ));
+            let matched = ascii_contains_ignore_case(&e.name, query);
+            let push_child = e.is_dir && depth < 3;
+            if !matched && !push_child {
+                continue;
             }
-            if e.is_dir && depth < 3 {
+            let mut full = String::with_capacity(
+                (if cur_path == "/" { 1 } else { cur_path.len() + 1 }) + e.name.len() + 1,
+            );
+            if cur_path != "/" {
+                full.push_str(&cur_path);
+            }
+            full.push('/');
+            full.push_str(&e.name);
+            if matched {
+                if push_child {
+                    let mut hit = String::with_capacity(full.len() + 1);
+                    hit.push_str(&full);
+                    hit.push('/');
+                    results.push(hit);
+                    stack.push((full, e.inode, depth + 1));
+                } else {
+                    if e.is_dir {
+                        full.push('/');
+                    }
+                    results.push(full);
+                }
+            } else if push_child {
                 stack.push((full, e.inode, depth + 1));
             }
         }
@@ -1225,13 +1185,15 @@ pub fn search_files(dir: &str, query: &str, max_results: usize) -> Result<Vec<St
 /// Recursive case-insensitive full-text grep across UTF-8 config/log files on ext4 SSDs
 /// (designed for offline rescue inspection of `/etc`, `/var/log`, `/boot`, or user projects).
 pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'static str> {
+    use core::fmt::Write as _;
+
     let (vol, rel, start_ino) = resolve_vol_and_inode(dir)?;
-    let pat = pattern.trim().to_ascii_lowercase();
+    let pat = pattern.trim();
     if pat.is_empty() {
         return Err("empty grep pattern");
     }
     let limit = max_hits.clamp(1, 40);
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     let mut hits = 0usize;
     let mut files_scanned = 0usize;
     let mut dirs_visited = 0usize;
@@ -1252,13 +1214,16 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
             if e.name.starts_with('.') || e.name == "target" || e.name == "node_modules" {
                 continue;
             }
-            let full = if cur_path == "/" {
-                format!("/{}", e.name)
-            } else {
-                format!("{}/{}", cur_path, e.name)
-            };
             if e.is_dir {
                 if depth < 3 {
+                    let mut full = String::with_capacity(
+                        (if cur_path == "/" { 1 } else { cur_path.len() + 1 }) + e.name.len(),
+                    );
+                    if cur_path != "/" {
+                        full.push_str(&cur_path);
+                    }
+                    full.push('/');
+                    full.push_str(&e.name);
                     stack.push((full, e.inode, depth + 1));
                 }
                 continue;
@@ -1284,7 +1249,7 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
                 continue;
             };
             for (li, line) in text.lines().enumerate() {
-                if line.to_ascii_lowercase().contains(&pat) {
+                if ascii_contains_ignore_case(line, pat) {
                     let trimmed = line.trim();
                     let snippet = if trimmed.len() > 140 {
                         let mut cut = 140;
@@ -1295,7 +1260,10 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
                     } else {
                         trimmed
                     };
-                    out.push_str(&format!("{}:{}: {}\n", full, li + 1, snippet));
+                    if cur_path != "/" {
+                        out.push_str(&cur_path);
+                    }
+                    let _ = writeln!(out, "/{}:{}: {}", e.name, li + 1, snippet);
                     hits += 1;
                     if hits >= limit || out.len() >= 2600 {
                         break;
@@ -1305,15 +1273,13 @@ pub fn grep_dir(dir: &str, pattern: &str, max_hits: usize) -> Result<String, &'s
         }
     }
     if hits == 0 {
-        Ok(format!(
-            "0 matches for '{}' under {} (scanned {} files)",
-            pattern, dir, files_scanned
-        ))
+        let _ = write!(
+            out,
+            "0 matches for '{pattern}' under {dir} (scanned {files_scanned} files)",
+        );
+        Ok(out)
     } else {
-        out.push_str(&format!(
-            "({} match(es) across {} scanned files)",
-            hits, files_scanned
-        ));
+        let _ = write!(out, "({hits} match(es) across {files_scanned} scanned files)");
         Ok(out)
     }
 }
@@ -1584,7 +1550,17 @@ impl OpenFile {
 pub fn locate(path: &str) -> Result<(usize, u64, String), &'static str> {
     let (vol, rel) = resolve_vol_and_path(path)?;
     let names = vol.resolve_path_depth(rel, 0)?.1;
-    Ok((vol.disk_idx, vol.part_byte_start, format!("/{}", names.join("/"))))
+    let total_len: usize = names.iter().map(|n| 1 + n.len()).sum::<usize>().max(1);
+    let mut joined = String::with_capacity(total_len);
+    if names.is_empty() {
+        joined.push('/');
+    } else {
+        for name in &names {
+            joined.push('/');
+            joined.push_str(name);
+        }
+    }
+    Ok((vol.disk_idx, vol.part_byte_start, joined))
 }
 
 /// Returns true when no change of the file system waits in its journal.
@@ -1704,33 +1680,36 @@ fn nested_read_bytes(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, 
     }
 }
 
-fn nested_list_dir(file: &mut crate::svm_mmio::GuestDiskFile, sb: &Ext4Super, dir_ino: u32) -> Option<Vec<(String, u32)>> {
+fn nested_read_dir_bytes(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    dir_ino: u32,
+) -> Option<Vec<u8>> {
     let inode = nested_read_inode(file, sb, dir_ino).filter(Inode::is_dir)?;
-    let data = nested_read_bytes(file, sb, &inode)?;
+    nested_read_bytes(file, sb, &inode)
+}
+
+fn nested_find_child(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    dir_ino: u32,
+    target: &[u8],
+) -> Option<u32> {
+    let data = nested_read_dir_bytes(file, sb, dir_ino)?;
+    find_ext4_dir_entry_multi_block(&data, sb.block_size as usize, target)
+}
+
+fn nested_list_dir(
+    file: &mut crate::svm_mmio::GuestDiskFile,
+    sb: &Ext4Super,
+    dir_ino: u32,
+) -> Option<Vec<(String, u32)>> {
+    let data = nested_read_dir_bytes(file, sb, dir_ino)?;
     let mut out = Vec::new();
-    let bs = (sb.block_size as usize).max(1024);
-    let mut pos = 0usize;
-    while pos + 8 <= data.len() {
-        let entry_ino = le32(&data, pos);
-        let rec_len = le16(&data, pos + 4) as usize;
-        let name_len = data[pos + 6] as usize;
-        if rec_len < 8 || pos + rec_len > data.len() {
-            let next_blk = (pos / bs + 1) * bs;
-            if next_blk >= data.len() {
-                break;
-            }
-            pos = next_blk;
-            continue;
+    for (entry_ino, name_bytes) in Ext4DirEntryIter::new(&data, sb.block_size as usize) {
+        if let Ok(name) = core::str::from_utf8(name_bytes) {
+            out.push((String::from(name), entry_ino));
         }
-        if entry_ino != 0 && name_len > 0 && pos + 8 + name_len <= data.len() {
-            if let Ok(name) = core::str::from_utf8(&data[pos + 8..pos + 8 + name_len])
-                && name != "."
-                && name != ".."
-            {
-                out.push((String::from(name), entry_ino));
-            }
-        }
-        pos += rec_len;
     }
     Some(out)
 }
@@ -1750,14 +1729,12 @@ fn inspect_container_image(
     size_bytes: u64,
 ) -> Option<DiscoveredContainerImage> {
     let sb = nested_parse_super(&mut file)?;
-    let root = nested_list_dir(&mut file, &sb, ROOT_INO)?;
-    let apps_ino = root.iter().find(|(n, _)| n == "apps").map(|(_, i)| *i);
-    let etc_ino = root.iter().find(|(n, _)| n == "etc").map(|(_, i)| *i);
-    let names_types = root.iter().any(|(n, _)| n == "cran-open-v1");
+    let root_data = nested_read_dir_bytes(&mut file, &sb, ROOT_INO)?;
+    let root = scan_ext4_root_markers(&root_data, sb.block_size as usize);
 
     let mut programs: Vec<String> = Vec::new();
     let mut program_types: Vec<ProgramTypes> = Vec::new();
-    if let Some(aino) = apps_ino
+    if let Some(aino) = root.apps_ino
         && let Some(entries) = nested_list_dir(&mut file, &sb, aino)
     {
         for (name, _) in &entries {
@@ -1766,7 +1743,7 @@ fn inspect_container_image(
                 && !programs.iter().any(|p| p == stem)
             {
                 programs.push(String::from(stem));
-                if names_types {
+                if root.has_cran_open_v1 {
                     let text = entries
                         .iter()
                         .find(|(n, _)| n.strip_suffix(".open") == Some(stem))
@@ -1781,28 +1758,12 @@ fn inspect_container_image(
     }
     programs.sort();
 
-    let mut is_guest = false;
-    let mut has_home = false;
-    let mut has_audio = false;
-    let mut has_vfs_ro = false;
-    let mut has_venus_core = false;
-    let mut has_vr_audio = false;
-    if let Some(eino) = etc_ino
-        && let Some(entries) = nested_list_dir(&mut file, &sb, eino)
-    {
-        for (name, _) in entries {
-            match name.as_str() {
-                "cran-guest" => is_guest = true,
-                "cran-home-v1" => has_home = true,
-                "cran-audio-v1" => has_audio = true,
-                "cran-vfs-ro-v1" => has_vfs_ro = true,
-                "cran-venus-core" => has_venus_core = true,
-                "cran-vr-audio" => has_vr_audio = true,
-                _ => {}
-            }
-        }
-    }
-    if !is_guest && programs.is_empty() {
+    let etc = root
+        .etc_ino
+        .and_then(|eino| nested_read_dir_bytes(&mut file, &sb, eino))
+        .map(|data| scan_ext4_etc_markers(&data, sb.block_size as usize))
+        .unwrap_or_default();
+    if !etc.is_guest && programs.is_empty() {
         return None;
     }
     Some(DiscoveredContainerImage {
@@ -1810,11 +1771,11 @@ fn inspect_container_image(
         path,
         size_mib: size_bytes >> 20,
         programs,
-        has_home,
-        has_audio,
-        has_vfs_ro,
-        has_venus_core,
-        has_vr_audio,
+        has_home: etc.has_home,
+        has_audio: etc.has_audio,
+        has_vfs_ro: etc.has_vfs_ro,
+        has_venus_core: etc.has_venus_core,
+        has_vr_audio: etc.has_vr_audio,
         program_types,
     })
 }
@@ -1831,11 +1792,17 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path)?;
     let broken = || String::from("cannot read the installed image");
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
-    let root = nested_list_dir(&mut file, &sb, ROOT_INO).ok_or_else(broken)?;
-    let Some((_, ino)) = root.iter().find(|(name, _)| name == file_name) else {
+    let root_data = nested_read_dir_bytes(&mut file, &sb, ROOT_INO).ok_or_else(broken)?;
+    let Some(ino) = find_ext4_dir_entry_multi_block(
+        &root_data,
+        sb.block_size as usize,
+        file_name.as_bytes(),
+    ) else {
         return Ok(None);
     };
-    let inode = nested_read_inode(&mut file, &sb, *ino).filter(Inode::is_regular).ok_or_else(broken)?;
+    let inode = nested_read_inode(&mut file, &sb, ino)
+        .filter(Inode::is_regular)
+        .ok_or_else(broken)?;
     let bytes = nested_read_bytes(&mut file, &sb, &inode).ok_or_else(broken)?;
     String::from_utf8(bytes).map(Some).map_err(|_| broken())
 }
@@ -1844,11 +1811,11 @@ pub fn read_container_root_file(disk_path: &str, file_name: &str) -> Result<Opti
 pub fn container_folder(disk_path: &str, folder: &str) -> Option<Vec<String>> {
     let mut file = crate::svm_mmio::GuestDiskFile::look(disk_path).ok()?;
     let sb = nested_parse_super(&mut file)?;
-    let mut entries = nested_list_dir(&mut file, &sb, ROOT_INO)?;
+    let mut ino = ROOT_INO;
     for part in folder.split('/') {
-        let (_, ino) = entries.into_iter().find(|(name, _)| name == part)?;
-        entries = nested_list_dir(&mut file, &sb, ino)?;
+        ino = nested_find_child(&mut file, &sb, ino, part.as_bytes())?;
     }
+    let entries = nested_list_dir(&mut file, &sb, ino)?;
     Some(entries.into_iter().map(|(name, _)| name).collect())
 }
 
@@ -1860,10 +1827,7 @@ pub fn container_image_has_root_file(disk_path: &str, file_name: &str) -> bool {
     let Some(sb) = nested_parse_super(&mut file) else {
         return false;
     };
-    let Some(root) = nested_list_dir(&mut file, &sb, 2) else {
-        return false;
-    };
-    root.iter().any(|(name, _)| name == file_name)
+    nested_find_child(&mut file, &sb, ROOT_INO, file_name.as_bytes()).is_some()
 }
 
 /// Scans `vol0:/cranos/*.img` for installed CranOS Linux container ext4 images and inspects
@@ -1904,8 +1868,10 @@ pub fn read_container_app_file(disk_path: &str, name: &str) -> Result<Option<Vec
     let sb = nested_parse_super(&mut file).ok_or_else(broken)?;
     let mut ino = ROOT_INO;
     for part in ["apps", name] {
-        let entries = nested_list_dir(&mut file, &sb, ino).ok_or_else(broken)?;
-        let Some((_, found)) = entries.into_iter().find(|(entry, _)| entry == part) else {
+        let dir_data = nested_read_dir_bytes(&mut file, &sb, ino).ok_or_else(broken)?;
+        let Some(found) =
+            find_ext4_dir_entry_multi_block(&dir_data, sb.block_size as usize, part.as_bytes())
+        else {
             return Ok(None);
         };
         ino = found;

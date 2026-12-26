@@ -18,7 +18,10 @@ use core::task::{Context, Poll, Waker};
 use cranos_runtime::capture_storage::{WritableVolumeInfo, is_strict_83, make_unique_short_name};
 use cranos_runtime::fs_hotpath::{
     Fat32ClusterRunIter, Fat32DirSearch, Fat32LfnAccum, Fat32RawEntry,
-    fat32_find_entry_in_cluster, fat32_format_short_name,
+    fat32_find_entry_in_cluster, fat32_format_short_name, fat32_short_name_eq_ignore_ascii_case,
+};
+use cranos_runtime::storage_fs_hotpath::{
+    is_preferred_fat32_data_label, write_fat32_full_path_into, write_fat32_summary_line_into,
 };
 
 #[path = "fat32/queue.rs"] // The host tests include these files by their paths.
@@ -559,7 +562,8 @@ impl Fat32Volume {
             }
             let name = if !lfn_parts.is_empty() {
                 lfn_parts.sort_by_key(|p| p.0);
-                let mut full = String::new();
+                let total_len: usize = lfn_parts.iter().map(|(_, s)| s.len()).sum();
+                let mut full = String::with_capacity(total_len);
                 for (_, s) in lfn_parts.drain(..) {
                     full.push_str(&s);
                 }
@@ -673,7 +677,7 @@ impl Fat32Volume {
         let short11 = make_unique_short_name(name, &existing_shorts);
         let need_lfn = !is_strict_83(name)
             || existing_shorts.contains(&short11)
-            || !format_short_name(&short11).eq_ignore_ascii_case(name);
+            || !fat32_short_name_eq_ignore_ascii_case(&short11, name);
         let mut entries = if need_lfn {
             build_lfn_entries(name, &short11)
         } else {
@@ -1231,15 +1235,25 @@ pub fn summary_line() -> String {
     if vols.is_empty() && data.is_empty() {
         return String::from("no FAT32 volume mounted");
     }
-    let mut s = format!("{} FAT32 ESP(s)", vols.len());
-    for (i, v) in vols.iter().enumerate() {
-        s.push_str(&format!(" esp{}(nvme{}p{})", i, v.disk_idx, v.part_num));
+    let mut esp_coords = [(0usize, 0usize); 16];
+    let mut esp_n = 0usize;
+    for v in vols.iter().take(esp_coords.len()) {
+        esp_coords[esp_n] = (v.disk_idx, v.part_num);
+        esp_n += 1;
     }
-    if !data.is_empty() {
-        s.push_str(&format!(" | {} data:", data.len()));
-        for (i, v) in data.iter().enumerate() {
-            s.push_str(&format!(" data{}(nvme{}p{})", i, v.disk_idx, v.part_num));
-        }
+    let mut data_coords = [(0usize, 0usize); 16];
+    let mut data_n = 0usize;
+    for v in data.iter().take(data_coords.len()) {
+        data_coords[data_n] = (v.disk_idx, v.part_num);
+        data_n += 1;
+    }
+    let mut s = String::with_capacity(32 + (esp_n + data_n) * 20);
+    if vols.len() <= esp_coords.len() && data.len() <= data_coords.len() {
+        write_fat32_summary_line_into(&esp_coords[..esp_n], &data_coords[..data_n], &mut s);
+    } else {
+        let esps_v: Vec<_> = vols.iter().map(|v| (v.disk_idx, v.part_num)).collect();
+        let data_v: Vec<_> = data.iter().map(|v| (v.disk_idx, v.part_num)).collect();
+        write_fat32_summary_line_into(&esps_v, &data_v, &mut s);
     }
     s
 }
@@ -1254,10 +1268,7 @@ pub(crate) fn mounted_esp(guid: [u8; 16]) -> Option<usize> {
 
 fn preferred_data_vol(data: &'static [Fat32Volume]) -> Option<&'static Fat32Volume> {
     data.iter()
-        .find(|v| {
-            let up = v.label.trim().to_ascii_uppercase();
-            matches!(up.as_str(), "CRANOS" | "CRANOS_DATA" | "CRANOSDATA")
-        })
+        .find(|v| is_preferred_fat32_data_label(&v.label))
         .or_else(|| data.first())
 }
 
@@ -1314,11 +1325,8 @@ fn full_path(volume: &Fat32Volume, rel: &str) -> String {
         Some(index) => ("data", index),
         None => ("esp", place(&raw const ESP_VOLUMES).unwrap_or(0)),
     };
-    let mut path = format!("/{kind}{index}");
-    for part in rel.trim().split('/').filter(|part| !part.is_empty()) {
-        path.push('/');
-        path.push_str(part);
-    }
+    let mut path = String::with_capacity(12 + rel.len());
+    write_fat32_full_path_into(kind, index, rel, &mut path);
     path
 }
 

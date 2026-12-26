@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Portable, SHA-256-verified `CRANSNP1` hypervisor VM snapshot format for sub-100 ms
 //! CoW-fork isolated VM restores over AMD SVM NPT + 2 MiB `FramePool` sparse frames.
 
@@ -335,16 +337,22 @@ pub fn cache_name(slot: &str) -> String {
 /// The name of the saved memory of a program. A folder home is a part of the name, because two entries
 /// can start the same program with different homes.
 pub fn app_slot(container_key: &str, home: Option<&str>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let Some(home) = home else { return String::from(container_key) };
     let mut h = Sha256::new();
     h.update((container_key.len() as u64).to_le_bytes());
     h.update(container_key);
     h.update(home);
     // The store takes names of 128 bytes.
-    let mut slot: String = container_key.chars().filter(char::is_ascii).take(100).collect();
+    let prefix_len = container_key.chars().filter(char::is_ascii).take(100).count();
+    let mut slot = String::with_capacity(prefix_len + 1 + 16);
+    for ch in container_key.chars().filter(char::is_ascii).take(100) {
+        slot.push(ch);
+    }
     slot.push('~');
-    for byte in &h.finalize()[..8] {
-        slot.push_str(&alloc::format!("{byte:02x}"));
+    for &byte in &h.finalize()[..8] {
+        slot.push(HEX[(byte >> 4) as usize] as char);
+        slot.push(HEX[(byte & 0x0F) as usize] as char);
     }
     slot
 }
@@ -785,9 +793,31 @@ fn rd_seg(b: &[u8], pos: &mut usize) -> Result<SegmentSnapshot, &'static str> {
     })
 }
 
-/// Validates and serializes a [`SnapshotManifest`] into `CRANSNP1` wire format (v1 when
-/// `platform` is `None`, v2 when `platform` is `Some`) with a trailing SHA-256 digest.
-pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
+const VCPU_FIXED_BYTES: usize = 1 + 32 * 8 + 10 * 16 + 2; // 419
+const CHUNK_WIRE_BYTES: usize = 4 + 8 + 4 + 32; // 48
+const VIRTIO_DEV_WIRE_BYTES: usize = 45 + 3 * 31; // 138
+const SMP_VCPU_WIRE_BYTES: usize = 8 + 1 + 14 * 4 + 2 * 8 + 8 * 8; // 145
+const PLATFORM_V2_FIXED_BYTES: usize = 104;
+
+fn le_u16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+fn le_u32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+fn le_u64(b: &[u8]) -> u64 {
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+fn le_seg(b: &[u8]) -> SegmentSnapshot {
+    SegmentSnapshot {
+        selector: le_u16(&b[0..2]),
+        attrib: le_u16(&b[2..4]),
+        limit: le_u32(&b[4..8]),
+        base: le_u64(&b[8..16]),
+    }
+}
+
+fn manifest_body_len(m: &SnapshotManifest) -> Result<(u32, usize, bool), &'static str> {
     if m.name.is_empty() || m.name.len() > 64 {
         return Err("invalid snapshot name length");
     }
@@ -824,12 +854,60 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     } else {
         SNAPSHOT_VERSION
     };
-    let mut out = Vec::with_capacity(1024 + m.vcpus.len() * 512 + m.chunks.len() * 48);
+
+    let mut body_len = 8 + 4 + 4 + 8 + 2 + m.name.len() + 6 + 2;
+    for vc in &m.vcpus {
+        if vc.xsave.len() > MAX_XSAVE_BYTES {
+            return Err("snapshot xsave payload too large");
+        }
+        body_len += VCPU_FIXED_BYTES + vc.xsave.len();
+    }
+    body_len += 4 + m.chunks.len() * CHUNK_WIRE_BYTES;
+    if let Some(ref p) = m.platform {
+        body_len += PLATFORM_V2_FIXED_BYTES + p.virtio_devs.len() * VIRTIO_DEV_WIRE_BYTES;
+        if version >= SNAPSHOT_VERSION_V3 {
+            if p.smp_vcpus.len() > MAX_SNAPSHOT_VCPUS {
+                return Err("too many smp vcpu snapshots");
+            }
+            if p.app_key.len() > 128 {
+                return Err("snapshot app_key too long");
+            }
+            body_len += 2
+                + p.app_key.len()
+                + 8
+                + if has_image_id { 32 } else { 0 }
+                + 8
+                + 2
+                + p.smp_vcpus.len() * SMP_VCPU_WIRE_BYTES;
+        }
+    }
+    if let Some(group) = group {
+        if group.apps.len() > MAX_ZYGOTE_APPS_PER_GROUP {
+            return Err("too many programs in the copy of a shared guest");
+        }
+        body_len += 4 + 4 + 1;
+        for app in &group.apps {
+            let plen = u8::try_from(app.program.len()).map_err(|_| "the name of a program is too long")?;
+            let llen = u8::try_from(app.label.len()).map_err(|_| "the name of a program is too long")?;
+            body_len += 4 + 4 + 1 + usize::from(plen) + 1 + usize::from(llen);
+        }
+    }
+    Ok((version, body_len, has_image_id))
+}
+
+fn append_manifest_with_hash(
+    m: &SnapshotManifest,
+    version: u32,
+    has_image_id: bool,
+    body_len: usize,
+    out: &mut Vec<u8>,
+) {
+    let start = out.len();
     out.extend_from_slice(SNAPSHOT_MAGIC);
-    push_u32(&mut out, version);
-    push_u32(&mut out, m.mem_mib);
-    push_u64(&mut out, m.tsc_hz);
-    push_u16(&mut out, m.name.len() as u16);
+    push_u32(out, version);
+    push_u32(out, m.mem_mib);
+    push_u64(out, m.tsc_hz);
+    push_u16(out, m.name.len() as u16);
     out.extend_from_slice(m.name.as_bytes());
     out.push(m.device.pic_master_imr);
     out.push(m.device.pic_slave_imr);
@@ -837,11 +915,8 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
     out.push(m.device.pic_slave_vec);
     out.push(m.device.uart_ier);
     out.push(m.device.uart_lcr);
-    push_u16(&mut out, m.vcpus.len() as u16);
+    push_u16(out, m.vcpus.len() as u16);
     for vc in &m.vcpus {
-        if vc.xsave.len() > MAX_XSAVE_BYTES {
-            return Err("snapshot xsave payload too large");
-        }
         out.push(vc.vcpu_id);
         for reg in [
             vc.rax,
@@ -877,21 +952,21 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
             vc.dr7,
             vc.xcr0,
         ] {
-            push_u64(&mut out, reg);
+            push_u64(out, reg);
         }
         for seg in [
             vc.es, vc.cs, vc.ss, vc.ds, vc.fs, vc.gs, vc.gdtr, vc.idtr, vc.ldtr, vc.tr,
         ] {
-            push_seg(&mut out, seg);
+            push_seg(out, seg);
         }
-        push_u16(&mut out, vc.xsave.len() as u16);
+        push_u16(out, vc.xsave.len() as u16);
         out.extend_from_slice(&vc.xsave);
     }
-    push_u32(&mut out, m.chunks.len() as u32);
+    push_u32(out, m.chunks.len() as u32);
     for c in &m.chunks {
-        push_u32(&mut out, c.chunk_idx);
-        push_u64(&mut out, c.gpa);
-        push_u32(&mut out, c.byte_len);
+        push_u32(out, c.chunk_idx);
+        push_u64(out, c.gpa);
+        push_u32(out, c.byte_len);
         out.extend_from_slice(&c.sha256);
     }
     if let Some(ref p) = m.platform {
@@ -901,101 +976,110 @@ pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
         out.push(p.uart_scr);
         out.push(p.pit_access);
         out.push(u8::from(p.pit_periodic));
-        push_u64(&mut out, p.pit_period);
-        push_u64(&mut out, p.capture_tsc);
-        push_u64(&mut out, p.lapic.apic_base);
-        push_u32(&mut out, p.lapic.tpr);
-        push_u32(&mut out, p.lapic.ldr);
-        push_u32(&mut out, p.lapic.dfr);
-        push_u32(&mut out, p.lapic.svr);
-        push_u32(&mut out, p.lapic.icr_lo);
-        push_u32(&mut out, p.lapic.icr_hi);
+        push_u64(out, p.pit_period);
+        push_u64(out, p.capture_tsc);
+        push_u64(out, p.lapic.apic_base);
+        push_u32(out, p.lapic.tpr);
+        push_u32(out, p.lapic.ldr);
+        push_u32(out, p.lapic.dfr);
+        push_u32(out, p.lapic.svr);
+        push_u32(out, p.lapic.icr_lo);
+        push_u32(out, p.lapic.icr_hi);
         for v in p.lapic.lvt {
-            push_u32(&mut out, v);
+            push_u32(out, v);
         }
-        push_u32(&mut out, p.lapic.timer_init);
-        push_u32(&mut out, p.lapic.timer_dcr);
-        push_u64(&mut out, p.cookie_gpa);
-        push_u64(&mut out, p.cookie_gva);
-        push_u16(&mut out, p.virtio_devs.len() as u16);
+        push_u32(out, p.lapic.timer_init);
+        push_u32(out, p.lapic.timer_dcr);
+        push_u64(out, p.cookie_gpa);
+        push_u64(out, p.cookie_gva);
+        push_u16(out, p.virtio_devs.len() as u16);
         for d in &p.virtio_devs {
-            push_u64(&mut out, d.base_gpa);
-            push_u32(&mut out, d.device_id);
-            push_u32(&mut out, d.feat_lo);
+            push_u64(out, d.base_gpa);
+            push_u32(out, d.device_id);
+            push_u32(out, d.feat_lo);
             out.push(d.queue_count);
-            push_u32(&mut out, d.dev_feat_sel);
-            push_u32(&mut out, d.drv_feat_sel);
-            push_u32(&mut out, d.drv_feat[0]);
-            push_u32(&mut out, d.drv_feat[1]);
-            push_u32(&mut out, d.queue_sel);
-            push_u32(&mut out, d.status);
-            push_u32(&mut out, d.irq_status);
+            push_u32(out, d.dev_feat_sel);
+            push_u32(out, d.drv_feat_sel);
+            push_u32(out, d.drv_feat[0]);
+            push_u32(out, d.drv_feat[1]);
+            push_u32(out, d.queue_sel);
+            push_u32(out, d.status);
+            push_u32(out, d.irq_status);
             for q in d.queues {
-                push_u16(&mut out, q.num);
+                push_u16(out, q.num);
                 out.push(u8::from(q.ready));
-                push_u64(&mut out, q.desc);
-                push_u64(&mut out, q.driver);
-                push_u64(&mut out, q.device);
-                push_u16(&mut out, q.last_avail);
-                push_u16(&mut out, q.used_idx);
+                push_u64(out, q.desc);
+                push_u64(out, q.driver);
+                push_u64(out, q.device);
+                push_u16(out, q.last_avail);
+                push_u16(out, q.used_idx);
             }
         }
         if version >= SNAPSHOT_VERSION_V3 {
-            if p.smp_vcpus.len() > MAX_SNAPSHOT_VCPUS {
-                return Err("too many smp vcpu snapshots");
-            }
-            if p.app_key.len() > 128 {
-                return Err("snapshot app_key too long");
-            }
-            push_u16(&mut out, p.app_key.len() as u16);
+            push_u16(out, p.app_key.len() as u16);
             out.extend_from_slice(p.app_key.as_bytes());
-            push_u64(&mut out, p.image.size);
+            push_u64(out, p.image.size);
             if has_image_id {
                 out.extend_from_slice(&p.image.superblock_sha256);
             }
-            push_u64(&mut out, p.home_write_seq);
-            push_u16(&mut out, p.smp_vcpus.len() as u16);
+            push_u64(out, p.home_write_seq);
+            push_u16(out, p.smp_vcpus.len() as u16);
             for sv in &p.smp_vcpus {
-                push_u64(&mut out, sv.apic_base);
+                push_u64(out, sv.apic_base);
                 let flags = u8::from(sv.x2apic)
                     | (u8::from(sv.initialized) << 1)
                     | (u8::from(sv.halted) << 2)
                     | (u8::from(sv.capturing) << 3);
                 out.push(flags);
-                push_u32(&mut out, sv.lapic.tpr);
-                push_u32(&mut out, sv.lapic.ldr);
-                push_u32(&mut out, sv.lapic.dfr);
-                push_u32(&mut out, sv.lapic.svr);
-                push_u32(&mut out, sv.lapic.icr_lo);
-                push_u32(&mut out, sv.lapic.icr_hi);
+                push_u32(out, sv.lapic.tpr);
+                push_u32(out, sv.lapic.ldr);
+                push_u32(out, sv.lapic.dfr);
+                push_u32(out, sv.lapic.svr);
+                push_u32(out, sv.lapic.icr_lo);
+                push_u32(out, sv.lapic.icr_hi);
                 for v in sv.lapic.lvt {
-                    push_u32(&mut out, v);
+                    push_u32(out, v);
                 }
-                push_u32(&mut out, sv.lapic.timer_init);
-                push_u32(&mut out, sv.lapic.timer_dcr);
-                push_u64(&mut out, sv.timer_remaining_tsc);
-                push_u64(&mut out, sv.timer_period_tsc);
+                push_u32(out, sv.lapic.timer_init);
+                push_u32(out, sv.lapic.timer_dcr);
+                push_u64(out, sv.timer_remaining_tsc);
+                push_u64(out, sv.timer_period_tsc);
                 for w in sv.isr {
-                    push_u64(&mut out, w);
+                    push_u64(out, w);
                 }
                 for w in sv.irr {
-                    push_u64(&mut out, w);
+                    push_u64(out, w);
                 }
             }
         }
+        if let Some(ref group) = p.group {
+            push_group(out, group);
+        }
     }
-    if let Some(group) = group {
-        push_group(&mut out, group)?;
-    }
-    let digest = Sha256::digest(&out);
+    debug_assert_eq!(out.len() - start, body_len);
+    let digest = Sha256::digest(&out[start..start + body_len]);
     out.extend_from_slice(&digest);
+}
+
+/// Validates and serializes a [`SnapshotManifest`] into `out`, reusing `out`'s existing heap
+/// capacity with zero intermediate allocations.
+pub fn encode_manifest_into(m: &SnapshotManifest, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let (version, body_len, has_image_id) = manifest_body_len(m)?;
+    out.clear();
+    out.reserve(body_len + 32);
+    append_manifest_with_hash(m, version, has_image_id, body_len, out);
+    Ok(())
+}
+
+/// Validates and serializes a [`SnapshotManifest`] into `CRANSNP1` wire format (v1 when
+/// `platform` is `None`, v2+ when `platform` is `Some`) with a trailing SHA-256 digest.
+pub fn encode_manifest(m: &SnapshotManifest) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    encode_manifest_into(m, &mut out)?;
     Ok(out)
 }
 
-fn push_group(out: &mut Vec<u8>, group: &SavedGroup) -> Result<(), &'static str> {
-    if group.apps.len() > MAX_ZYGOTE_APPS_PER_GROUP {
-        return Err("too many programs in the copy of a shared guest");
-    }
+fn push_group(out: &mut Vec<u8>, group: &SavedGroup) {
     push_u32(out, group.capabilities);
     push_u32(out, group.next_app_id);
     out.push(group.apps.len() as u8);
@@ -1003,12 +1087,10 @@ fn push_group(out: &mut Vec<u8>, group: &SavedGroup) -> Result<(), &'static str>
         push_u32(out, app.app_id);
         push_u32(out, app.guest_pid);
         for text in [&app.program, &app.label] {
-            let len = u8::try_from(text.len()).map_err(|_| "the name of a program is too long")?;
-            out.push(len);
+            out.push(text.len() as u8);
             out.extend_from_slice(text.as_bytes());
         }
     }
-    Ok(())
 }
 
 fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> {
@@ -1024,6 +1106,7 @@ fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> 
     if count > MAX_ZYGOTE_APPS_PER_GROUP {
         return Err("too many programs in the copy of a shared guest");
     }
+    group.apps.reserve_exact(count);
     for _ in 0..count {
         let (app_id, guest_pid) = (rd_u32(body, pos)?, rd_u32(body, pos)?);
         let mut text = || {
@@ -1034,6 +1117,76 @@ fn read_group(body: &[u8], pos: &mut usize) -> Result<SavedGroup, &'static str> 
         group.apps.push(SavedApp { app_id, guest_pid, program: text()?, label: text()? });
     }
     Ok(group)
+}
+
+fn decode_vcpu(body: &[u8], pos: &mut usize) -> Result<VcpuSnapshot, &'static str> {
+    if let Some(rec) = body.get(*pos..*pos + VCPU_FIXED_BYTES) {
+        *pos += VCPU_FIXED_BYTES;
+        let xlen = le_u16(&rec[417..419]) as usize;
+        if xlen > MAX_XSAVE_BYTES || *pos + xlen > body.len() {
+            return Err("invalid snapshot xsave length");
+        }
+        let xsave = body[*pos..*pos + xlen].to_vec();
+        *pos += xlen;
+        return Ok(VcpuSnapshot {
+            vcpu_id: rec[0],
+            rax: le_u64(&rec[1..9]),
+            rbx: le_u64(&rec[9..17]),
+            rcx: le_u64(&rec[17..25]),
+            rdx: le_u64(&rec[25..33]),
+            rsi: le_u64(&rec[33..41]),
+            rdi: le_u64(&rec[41..49]),
+            rbp: le_u64(&rec[49..57]),
+            rsp: le_u64(&rec[57..65]),
+            r8: le_u64(&rec[65..73]),
+            r9: le_u64(&rec[73..81]),
+            r10: le_u64(&rec[81..89]),
+            r11: le_u64(&rec[89..97]),
+            r12: le_u64(&rec[97..105]),
+            r13: le_u64(&rec[105..113]),
+            r14: le_u64(&rec[113..121]),
+            r15: le_u64(&rec[121..129]),
+            rip: le_u64(&rec[129..137]),
+            rflags: le_u64(&rec[137..145]),
+            cr0: le_u64(&rec[145..153]),
+            cr2: le_u64(&rec[153..161]),
+            cr3: le_u64(&rec[161..169]),
+            cr4: le_u64(&rec[169..177]),
+            efer: le_u64(&rec[177..185]),
+            g_pat: le_u64(&rec[185..193]),
+            star: le_u64(&rec[193..201]),
+            lstar: le_u64(&rec[201..209]),
+            cstar: le_u64(&rec[209..217]),
+            sfmask: le_u64(&rec[217..225]),
+            kernel_gs_base: le_u64(&rec[225..233]),
+            dr6: le_u64(&rec[233..241]),
+            dr7: le_u64(&rec[241..249]),
+            xcr0: le_u64(&rec[249..257]),
+            es: le_seg(&rec[257..273]),
+            cs: le_seg(&rec[273..289]),
+            ss: le_seg(&rec[289..305]),
+            ds: le_seg(&rec[305..321]),
+            fs: le_seg(&rec[321..337]),
+            gs: le_seg(&rec[337..353]),
+            gdtr: le_seg(&rec[353..369]),
+            idtr: le_seg(&rec[369..385]),
+            ldtr: le_seg(&rec[385..401]),
+            tr: le_seg(&rec[401..417]),
+            xsave,
+        });
+    }
+    if *pos >= body.len() {
+        return Err("truncated vcpu snapshot");
+    }
+    *pos += 1;
+    for _ in 0..32 {
+        let _ = rd_u64(body, pos)?;
+    }
+    for _ in 0..10 {
+        let _ = rd_seg(body, pos)?;
+    }
+    let _ = rd_u16(body, pos)?;
+    unreachable!("*pos + VCPU_FIXED_BYTES would have succeeded above")
 }
 
 /// Verifies the `CRANSNP1` magic, version (`1` or `2`), and trailing SHA-256 checksum,
@@ -1080,128 +1233,41 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
     }
     let mut vcpus = Vec::with_capacity(vc_count);
     for _ in 0..vc_count {
-        if pos >= body.len() {
-            return Err("truncated vcpu snapshot");
-        }
-        let vcpu_id = body[pos];
-        pos += 1;
-        let rax = rd_u64(body, &mut pos)?;
-        let rbx = rd_u64(body, &mut pos)?;
-        let rcx = rd_u64(body, &mut pos)?;
-        let rdx = rd_u64(body, &mut pos)?;
-        let rsi = rd_u64(body, &mut pos)?;
-        let rdi = rd_u64(body, &mut pos)?;
-        let rbp = rd_u64(body, &mut pos)?;
-        let rsp = rd_u64(body, &mut pos)?;
-        let r8 = rd_u64(body, &mut pos)?;
-        let r9 = rd_u64(body, &mut pos)?;
-        let r10 = rd_u64(body, &mut pos)?;
-        let r11 = rd_u64(body, &mut pos)?;
-        let r12 = rd_u64(body, &mut pos)?;
-        let r13 = rd_u64(body, &mut pos)?;
-        let r14 = rd_u64(body, &mut pos)?;
-        let r15 = rd_u64(body, &mut pos)?;
-        let rip = rd_u64(body, &mut pos)?;
-        let rflags = rd_u64(body, &mut pos)?;
-        let cr0 = rd_u64(body, &mut pos)?;
-        let cr2 = rd_u64(body, &mut pos)?;
-        let cr3 = rd_u64(body, &mut pos)?;
-        let cr4 = rd_u64(body, &mut pos)?;
-        let efer = rd_u64(body, &mut pos)?;
-        let g_pat = rd_u64(body, &mut pos)?;
-        let star = rd_u64(body, &mut pos)?;
-        let lstar = rd_u64(body, &mut pos)?;
-        let cstar = rd_u64(body, &mut pos)?;
-        let sfmask = rd_u64(body, &mut pos)?;
-        let kernel_gs_base = rd_u64(body, &mut pos)?;
-        let dr6 = rd_u64(body, &mut pos)?;
-        let dr7 = rd_u64(body, &mut pos)?;
-        let xcr0 = rd_u64(body, &mut pos)?;
-        let es = rd_seg(body, &mut pos)?;
-        let cs = rd_seg(body, &mut pos)?;
-        let ss = rd_seg(body, &mut pos)?;
-        let ds = rd_seg(body, &mut pos)?;
-        let fs = rd_seg(body, &mut pos)?;
-        let gs = rd_seg(body, &mut pos)?;
-        let gdtr = rd_seg(body, &mut pos)?;
-        let idtr = rd_seg(body, &mut pos)?;
-        let ldtr = rd_seg(body, &mut pos)?;
-        let tr = rd_seg(body, &mut pos)?;
-        let xlen = rd_u16(body, &mut pos)? as usize;
-        if xlen > MAX_XSAVE_BYTES || pos + xlen > body.len() {
-            return Err("invalid snapshot xsave length");
-        }
-        let xsave = body[pos..pos + xlen].to_vec();
-        pos += xlen;
-        vcpus.push(VcpuSnapshot {
-            vcpu_id,
-            rax,
-            rbx,
-            rcx,
-            rdx,
-            rsi,
-            rdi,
-            rbp,
-            rsp,
-            r8,
-            r9,
-            r10,
-            r11,
-            r12,
-            r13,
-            r14,
-            r15,
-            rip,
-            rflags,
-            cr0,
-            cr2,
-            cr3,
-            cr4,
-            efer,
-            g_pat,
-            star,
-            lstar,
-            cstar,
-            sfmask,
-            kernel_gs_base,
-            dr6,
-            dr7,
-            es,
-            cs,
-            ss,
-            ds,
-            fs,
-            gs,
-            gdtr,
-            idtr,
-            ldtr,
-            tr,
-            xcr0,
-            xsave,
-        });
+        vcpus.push(decode_vcpu(body, &mut pos)?);
     }
     let chunk_count = rd_u32(body, &mut pos)? as usize;
     if chunk_count > MAX_SNAPSHOT_CHUNKS {
         return Err("too many snapshot chunks");
     }
-    let mut chunks = Vec::with_capacity(chunk_count);
-    for _ in 0..chunk_count {
-        let chunk_idx = rd_u32(body, &mut pos)?;
-        let gpa = rd_u64(body, &mut pos)?;
-        let byte_len = rd_u32(body, &mut pos)?;
-        if pos + 32 > body.len() {
-            return Err("truncated snapshot chunk sha256");
+    let chunks = if let Some(chunk_bytes) = chunk_count
+        .checked_mul(CHUNK_WIRE_BYTES)
+        .and_then(|n| body.get(pos..pos + n))
+    {
+        pos += chunk_bytes.len();
+        let mut out = Vec::with_capacity(chunk_count);
+        for rec in chunk_bytes.as_chunks::<CHUNK_WIRE_BYTES>().0 {
+            let mut sha256 = [0u8; 32];
+            sha256.copy_from_slice(&rec[16..48]);
+            out.push(SnapshotChunkDesc {
+                chunk_idx: le_u32(&rec[0..4]),
+                gpa: le_u64(&rec[4..12]),
+                byte_len: le_u32(&rec[12..16]),
+                sha256,
+            });
         }
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(&body[pos..pos + 32]);
-        pos += 32;
-        chunks.push(SnapshotChunkDesc {
-            chunk_idx,
-            gpa,
-            byte_len,
-            sha256,
-        });
-    }
+        out
+    } else {
+        for _ in 0..chunk_count {
+            let _ = rd_u32(body, &mut pos)?;
+            let _ = rd_u64(body, &mut pos)?;
+            let _ = rd_u32(body, &mut pos)?;
+            if pos + 32 > body.len() {
+                return Err("truncated snapshot chunk sha256");
+            }
+            pos += 32;
+        }
+        unreachable!("chunk_count * CHUNK_WIRE_BYTES would have succeeded above");
+    };
     let platform = if ver >= SNAPSHOT_VERSION_V2 {
         if pos + 6 > body.len() {
             return Err("truncated v2 platform header");
@@ -1235,57 +1301,64 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
             return Err("too many snapshot virtio devices");
         }
         let mut virtio_devs = Vec::with_capacity(vdev_count);
-        for _ in 0..vdev_count {
-            let base_gpa = rd_u64(body, &mut pos)?;
-            let device_id = rd_u32(body, &mut pos)?;
-            let feat_lo = rd_u32(body, &mut pos)?;
-            if pos >= body.len() {
-                return Err("truncated virtio device snapshot");
-            }
-            let queue_count = body[pos];
-            pos += 1;
-            let dev_feat_sel = rd_u32(body, &mut pos)?;
-            let drv_feat_sel = rd_u32(body, &mut pos)?;
-            let drv_feat = [rd_u32(body, &mut pos)?, rd_u32(body, &mut pos)?];
-            let queue_sel = rd_u32(body, &mut pos)?;
-            let status = rd_u32(body, &mut pos)?;
-            let irq_status = rd_u32(body, &mut pos)?;
-            let mut queues = [VirtioQueueSnapshot::default(); 3];
-            for q in &mut queues {
-                let num = rd_u16(body, &mut pos)?;
-                if pos >= body.len() {
-                    return Err("truncated virtio queue snapshot");
+        if let Some(vdev_bytes) = vdev_count
+            .checked_mul(VIRTIO_DEV_WIRE_BYTES)
+            .and_then(|n| body.get(pos..pos + n))
+        {
+            pos += vdev_bytes.len();
+            for rec in vdev_bytes.as_chunks::<VIRTIO_DEV_WIRE_BYTES>().0 {
+                let mut queues = [VirtioQueueSnapshot::default(); 3];
+                for (qi, qrec) in rec[45..138].as_chunks::<31>().0.iter().enumerate() {
+                    queues[qi] = VirtioQueueSnapshot {
+                        num: le_u16(&qrec[0..2]),
+                        ready: qrec[2] != 0,
+                        desc: le_u64(&qrec[3..11]),
+                        driver: le_u64(&qrec[11..19]),
+                        device: le_u64(&qrec[19..27]),
+                        last_avail: le_u16(&qrec[27..29]),
+                        used_idx: le_u16(&qrec[29..31]),
+                    };
                 }
-                let ready = body[pos] != 0;
-                pos += 1;
-                let desc = rd_u64(body, &mut pos)?;
-                let driver = rd_u64(body, &mut pos)?;
-                let device = rd_u64(body, &mut pos)?;
-                let last_avail = rd_u16(body, &mut pos)?;
-                let used_idx = rd_u16(body, &mut pos)?;
-                *q = VirtioQueueSnapshot {
-                    num,
-                    ready,
-                    desc,
-                    driver,
-                    device,
-                    last_avail,
-                    used_idx,
-                };
+                virtio_devs.push(VirtioDevSnapshot {
+                    base_gpa: le_u64(&rec[0..8]),
+                    device_id: le_u32(&rec[8..12]),
+                    feat_lo: le_u32(&rec[12..16]),
+                    queue_count: rec[16],
+                    dev_feat_sel: le_u32(&rec[17..21]),
+                    drv_feat_sel: le_u32(&rec[21..25]),
+                    drv_feat: [le_u32(&rec[25..29]), le_u32(&rec[29..33])],
+                    queue_sel: le_u32(&rec[33..37]),
+                    status: le_u32(&rec[37..41]),
+                    irq_status: le_u32(&rec[41..45]),
+                    queues,
+                });
             }
-            virtio_devs.push(VirtioDevSnapshot {
-                base_gpa,
-                device_id,
-                feat_lo,
-                queue_count,
-                dev_feat_sel,
-                drv_feat_sel,
-                drv_feat,
-                queue_sel,
-                status,
-                irq_status,
-                queues,
-            });
+        } else {
+            for _ in 0..vdev_count {
+                let _ = rd_u64(body, &mut pos)?;
+                let _ = rd_u32(body, &mut pos)?;
+                let _ = rd_u32(body, &mut pos)?;
+                if pos >= body.len() {
+                    return Err("truncated virtio device snapshot");
+                }
+                pos += 1;
+                for _ in 0..7 {
+                    let _ = rd_u32(body, &mut pos)?;
+                }
+                for _ in 0..3 {
+                    let _ = rd_u16(body, &mut pos)?;
+                    if pos >= body.len() {
+                        return Err("truncated virtio queue snapshot");
+                    }
+                    pos += 1;
+                    let _ = rd_u64(body, &mut pos)?;
+                    let _ = rd_u64(body, &mut pos)?;
+                    let _ = rd_u64(body, &mut pos)?;
+                    let _ = rd_u16(body, &mut pos)?;
+                    let _ = rd_u16(body, &mut pos)?;
+                }
+            }
+            unreachable!("vdev_count * VIRTIO_DEV_WIRE_BYTES would have succeeded above");
         }
         let (app_key, image, home_write_seq, smp_vcpus) = if ver >= SNAPSHOT_VERSION_V3 {
             let klen = rd_u16(body, &mut pos)? as usize;
@@ -1312,58 +1385,70 @@ pub fn decode_manifest(bytes: &[u8]) -> Result<SnapshotManifest, &'static str> {
                 return Err("too many smp vcpu snapshots");
             }
             let mut smp_vcpus = Vec::with_capacity(sv_count);
-            for _ in 0..sv_count {
-                let sv_apic_base = rd_u64(body, &mut pos)?;
-                if pos >= body.len() {
-                    return Err("truncated smp vcpu flags");
-                }
-                let flags = body[pos];
-                pos += 1;
-                let sv_tpr = rd_u32(body, &mut pos)?;
-                let sv_ldr = rd_u32(body, &mut pos)?;
-                let sv_dfr = rd_u32(body, &mut pos)?;
-                let sv_svr = rd_u32(body, &mut pos)?;
-                let sv_icr_lo = rd_u32(body, &mut pos)?;
-                let sv_icr_hi = rd_u32(body, &mut pos)?;
-                let mut sv_lvt = [0u32; 6];
-                for slot in &mut sv_lvt {
-                    *slot = rd_u32(body, &mut pos)?;
-                }
-                let sv_timer_init = rd_u32(body, &mut pos)?;
-                let sv_timer_dcr = rd_u32(body, &mut pos)?;
-                let timer_remaining_tsc = rd_u64(body, &mut pos)?;
-                let timer_period_tsc = rd_u64(body, &mut pos)?;
-                let mut isr = [0u64; 4];
-                for w in &mut isr {
-                    *w = rd_u64(body, &mut pos)?;
-                }
-                let mut irr = [0u64; 4];
-                for w in &mut irr {
-                    *w = rd_u64(body, &mut pos)?;
-                }
-                smp_vcpus.push(SmpVcpuSnapshot {
-                    apic_base: sv_apic_base,
-                    x2apic: (flags & 1) != 0,
-                    lapic: LapicSnapshot {
+            if let Some(sv_bytes) = sv_count
+                .checked_mul(SMP_VCPU_WIRE_BYTES)
+                .and_then(|n| body.get(pos..pos + n))
+            {
+                pos += sv_bytes.len();
+                for rec in sv_bytes.as_chunks::<SMP_VCPU_WIRE_BYTES>().0 {
+                    let sv_apic_base = le_u64(&rec[0..8]);
+                    let flags = rec[8];
+                    smp_vcpus.push(SmpVcpuSnapshot {
                         apic_base: sv_apic_base,
-                        tpr: sv_tpr,
-                        ldr: sv_ldr,
-                        dfr: sv_dfr,
-                        svr: sv_svr,
-                        icr_lo: sv_icr_lo,
-                        icr_hi: sv_icr_hi,
-                        lvt: sv_lvt,
-                        timer_init: sv_timer_init,
-                        timer_dcr: sv_timer_dcr,
-                    },
-                    timer_remaining_tsc,
-                    timer_period_tsc,
-                    isr,
-                    irr,
-                    initialized: (flags & (1 << 1)) != 0,
-                    halted: (flags & (1 << 2)) != 0,
-                    capturing: (flags & (1 << 3)) != 0,
-                });
+                        x2apic: (flags & 1) != 0,
+                        lapic: LapicSnapshot {
+                            apic_base: sv_apic_base,
+                            tpr: le_u32(&rec[9..13]),
+                            ldr: le_u32(&rec[13..17]),
+                            dfr: le_u32(&rec[17..21]),
+                            svr: le_u32(&rec[21..25]),
+                            icr_lo: le_u32(&rec[25..29]),
+                            icr_hi: le_u32(&rec[29..33]),
+                            lvt: [
+                                le_u32(&rec[33..37]),
+                                le_u32(&rec[37..41]),
+                                le_u32(&rec[41..45]),
+                                le_u32(&rec[45..49]),
+                                le_u32(&rec[49..53]),
+                                le_u32(&rec[53..57]),
+                            ],
+                            timer_init: le_u32(&rec[57..61]),
+                            timer_dcr: le_u32(&rec[61..65]),
+                        },
+                        timer_remaining_tsc: le_u64(&rec[65..73]),
+                        timer_period_tsc: le_u64(&rec[73..81]),
+                        isr: [
+                            le_u64(&rec[81..89]),
+                            le_u64(&rec[89..97]),
+                            le_u64(&rec[97..105]),
+                            le_u64(&rec[105..113]),
+                        ],
+                        irr: [
+                            le_u64(&rec[113..121]),
+                            le_u64(&rec[121..129]),
+                            le_u64(&rec[129..137]),
+                            le_u64(&rec[137..145]),
+                        ],
+                        initialized: (flags & (1 << 1)) != 0,
+                        halted: (flags & (1 << 2)) != 0,
+                        capturing: (flags & (1 << 3)) != 0,
+                    });
+                }
+            } else {
+                for _ in 0..sv_count {
+                    let _ = rd_u64(body, &mut pos)?;
+                    if pos >= body.len() {
+                        return Err("truncated smp vcpu flags");
+                    }
+                    pos += 1;
+                    for _ in 0..14 {
+                        let _ = rd_u32(body, &mut pos)?;
+                    }
+                    for _ in 0..10 {
+                        let _ = rd_u64(body, &mut pos)?;
+                    }
+                }
+                unreachable!("sv_count * SMP_VCPU_WIRE_BYTES would have succeeded above");
             }
             (app_key, image, home_write_seq, smp_vcpus)
         } else {
@@ -1427,11 +1512,38 @@ pub struct DiskSnapshotHeader {
     pub stored: Vec<u32>,
 }
 
+/// Encodes the 4 KiB-aligned `CRANDSK2` disk snapshot header directly into reusable `out` and
+/// `offsets_out` buffers with zero intermediate `manifest_bytes` allocations.
+pub fn encode_disk_header_into(
+    m: &SnapshotManifest,
+    out: &mut Vec<u8>,
+    offsets_out: &mut Vec<u64>,
+) -> Result<(), &'static str> {
+    encode_header_into(m, None, out, offsets_out)
+}
+
+/// Encodes the 4 KiB-aligned `CRANDSK3` packed disk snapshot header directly into reusable `out`
+/// and `offsets_out` buffers.
+pub fn encode_packed_header_into(
+    m: &SnapshotManifest,
+    stored: &[u32],
+    out: &mut Vec<u8>,
+    offsets_out: &mut Vec<u64>,
+) -> Result<(), &'static str> {
+    if stored.len() != m.chunks.len() {
+        return Err("disk snapshot payload count mismatch");
+    }
+    encode_header_into(m, Some(stored), out, offsets_out)
+}
+
 /// Encodes the 4 KiB-aligned `CRANDSK2` disk snapshot header (magic, lengths, SHA-256-verified
 /// `CRANSNP1` manifest, per-chunk 4 KiB-aligned file offsets, and header SHA-256) and returns
 /// `(header_bytes, chunk_offsets)` so the caller can stream raw 2 MiB chunks sequentially to disk.
 pub fn encode_disk_header(m: &SnapshotManifest) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
-    encode_header(m, None)
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    encode_header_into(m, None, &mut out, &mut offsets)?;
+    Ok((out, offsets))
 }
 
 /// The header of an entry with packed chunks. `stored` has the length of each chunk on the disk.
@@ -1439,24 +1551,35 @@ pub fn encode_packed_header(m: &SnapshotManifest, stored: &[u32]) -> Result<(Vec
     if stored.len() != m.chunks.len() {
         return Err("disk snapshot payload count mismatch");
     }
-    encode_header(m, Some(stored))
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    encode_header_into(m, Some(stored), &mut out, &mut offsets)?;
+    Ok((out, offsets))
 }
 
-fn encode_header(m: &SnapshotManifest, stored: Option<&[u32]>) -> Result<(Vec<u8>, Vec<u64>), &'static str> {
-    let manifest_bytes = encode_manifest(m)?;
+fn encode_header_into(
+    m: &SnapshotManifest,
+    stored: Option<&[u32]>,
+    out: &mut Vec<u8>,
+    offsets_out: &mut Vec<u64>,
+) -> Result<(), &'static str> {
+    let (version, body_len, has_image_id) = manifest_body_len(m)?;
+    let manifest_len = body_len + 32;
     let chunk_count = m.chunks.len();
     // Fixed prefix (24 B) + manifest + offset table (chunk_count * 8) + trailing SHA-256 (32 B).
     let raw_len = 24usize
-        .checked_add(manifest_bytes.len())
+        .checked_add(manifest_len)
         .and_then(|v| v.checked_add(chunk_count.checked_mul(8)?))
         .and_then(|v| v.checked_add(stored.map_or(0, |stored| stored.len() * 4)))
         .and_then(|v| v.checked_add(32))
         .ok_or("disk snapshot header overflow")?;
     let aligned_header_len = raw_len.div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
-    let mut offsets = Vec::with_capacity(chunk_count);
+
+    offsets_out.clear();
+    offsets_out.reserve(chunk_count);
     let mut cur_off = aligned_header_len as u64;
     for (i, c) in m.chunks.iter().enumerate() {
-        offsets.push(cur_off);
+        offsets_out.push(cur_off);
         let padded = (stored.map_or(c.byte_len, |stored| stored[i]) as u64)
             .div_ceil(DISK_SNAPSHOT_ALIGN as u64)
             .checked_mul(DISK_SNAPSHOT_ALIGN as u64)
@@ -1466,23 +1589,24 @@ fn encode_header(m: &SnapshotManifest, stored: Option<&[u32]>) -> Result<(Vec<u8
             .ok_or("disk snapshot total size overflow")?;
     }
 
-    let mut out = Vec::with_capacity(aligned_header_len);
+    out.clear();
+    out.reserve(aligned_header_len);
     out.extend_from_slice(if stored.is_some() { PACKED_SNAPSHOT_MAGIC } else { DISK_SNAPSHOT_MAGIC });
-    push_u32(&mut out, aligned_header_len as u32);
-    push_u32(&mut out, manifest_bytes.len() as u32);
-    push_u32(&mut out, chunk_count as u32);
-    push_u32(&mut out, 0);
-    out.extend_from_slice(&manifest_bytes);
-    for &off in &offsets {
-        push_u64(&mut out, off);
+    push_u32(out, aligned_header_len as u32);
+    push_u32(out, manifest_len as u32);
+    push_u32(out, chunk_count as u32);
+    push_u32(out, 0);
+    append_manifest_with_hash(m, version, has_image_id, body_len, out);
+    for &off in offsets_out.iter() {
+        push_u64(out, off);
     }
     for &len in stored.unwrap_or_default() {
-        push_u32(&mut out, len);
+        push_u32(out, len);
     }
-    let digest = Sha256::digest(&out);
+    let digest = Sha256::digest(out.as_slice());
     out.extend_from_slice(&digest);
     out.resize(aligned_header_len, 0);
-    Ok((out, offsets))
+    Ok(())
 }
 
 /// The start of an entry in the store. The length of the header stands behind it.
@@ -1530,24 +1654,38 @@ pub fn decode_disk_header(bytes: &[u8]) -> Result<DiskSnapshotHeader, &'static s
     }
     pos = 24 + manifest_len;
     let mut chunk_offsets = Vec::with_capacity(chunk_count);
-    for (i, c) in manifest.chunks.iter().enumerate() {
-        let off = rd_u64(bytes, &mut pos)?;
+    for (i, rec) in bytes[pos..pos + chunk_count * 8].as_chunks::<8>().0.iter().enumerate() {
+        let off = le_u64(rec);
         if off < header_len as u64 || !off.is_multiple_of(DISK_SNAPSHOT_ALIGN as u64) {
             return Err("invalid disk snapshot chunk offset");
         }
         if i > 0 && off <= chunk_offsets[i - 1] {
             return Err("non-monotonic disk snapshot chunk offset");
         }
-        let _ = c;
         chunk_offsets.push(off);
     }
+    pos += chunk_count * 8;
     let mut stored = Vec::with_capacity(chunk_count);
-    for c in &manifest.chunks {
-        let len = if packed { rd_u32(bytes, &mut pos)? } else { c.byte_len };
-        if len == 0 || len > c.byte_len || !(len as usize).is_multiple_of(DISK_SNAPSHOT_ALIGN) {
-            return Err("invalid length of a disk snapshot chunk");
+    if packed {
+        for (c, rec) in manifest
+            .chunks
+            .iter()
+            .zip(bytes[pos..pos + chunk_count * 4].as_chunks::<4>().0)
+        {
+            let len = le_u32(rec);
+            if len == 0 || len > c.byte_len || !(len as usize).is_multiple_of(DISK_SNAPSHOT_ALIGN) {
+                return Err("invalid length of a disk snapshot chunk");
+            }
+            stored.push(len);
         }
-        stored.push(len);
+    } else {
+        for c in &manifest.chunks {
+            let len = c.byte_len;
+            if len == 0 || !(len as usize).is_multiple_of(DISK_SNAPSHOT_ALIGN) {
+                return Err("invalid length of a disk snapshot chunk");
+            }
+            stored.push(len);
+        }
     }
     Ok(DiskSnapshotHeader {
         header_bytes: header_len,
@@ -1576,7 +1714,15 @@ pub fn encode_disk_snapshot(
     if chunk_payloads.len() != m.chunks.len() {
         return Err("disk snapshot payload count mismatch");
     }
-    let (mut out, offsets) = encode_disk_header(m)?;
+    let mut out = Vec::new();
+    let mut offsets = Vec::new();
+    encode_disk_header_into(m, &mut out, &mut offsets)?;
+    if let Some((&last_off, last_desc)) = offsets.last().zip(m.chunks.last()) {
+        let last_padded = (last_desc.byte_len as usize).div_ceil(DISK_SNAPSHOT_ALIGN) * DISK_SNAPSHOT_ALIGN;
+        if let Some(total) = (last_off as usize).checked_add(last_padded) {
+            out.reserve(total.saturating_sub(out.len()));
+        }
+    }
     for (idx, (desc, payload)) in m.chunks.iter().zip(chunk_payloads.iter()).enumerate() {
         verify_disk_chunk(desc, payload)?;
         let expected_off = offsets[idx] as usize;
@@ -1658,6 +1804,141 @@ fn is_image_base(slot: &SnapshotStoreSlot) -> bool {
     slot.app_key.starts_with("base:") && !slot.app_key.starts_with("base:@")
 }
 
+const PLANNER_STACK_LIMIT: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct SlotPlanMeta {
+    offset: u64,
+    end_no_reserve: u64,
+    end_with_reserve: u64,
+    entry_bytes: usize,
+    rank: (u8, u32, u64),
+    used: u32,
+    has_note: bool,
+    is_prepared: bool,
+    is_held: bool,
+    is_base: bool,
+    is_old_image_base: bool,
+    is_linux_base: bool,
+    same_key_mask: u64,
+}
+
+const fn aligned_slot_size(bytes: u64, reserve: u64) -> u64 {
+    bytes
+        .saturating_add(bytes / 16 * reserve)
+        .div_ceil(SnapshotStoreIndex::SLOT_ALIGN)
+        * SnapshotStoreIndex::SLOT_ALIGN
+}
+
+fn iter_mask_bits(mut mask: u64) -> impl Iterator<Item = usize> {
+    core::iter::from_fn(move || {
+        if mask == 0 {
+            None
+        } else {
+            let bit = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(bit)
+        }
+    })
+}
+
+fn has_entry_masked(metas: &[SlotPlanMeta], alive: u64, clean_len: usize) -> bool {
+    let count = alive.count_ones() as usize;
+    if count < OLD_STORE_SLOTS {
+        return true;
+    }
+    if count >= MAX_SNAPSHOT_STORE_SLOTS {
+        return false;
+    }
+    let marks = CLEAN_MAGIC.len() + 2 + clean_len * 8;
+    let slots_bytes: usize = iter_mask_bits(alive).map(|i| metas[i].entry_bytes).sum();
+    let max_entry = slot_bytes(MAX_KEY) + program_note::bytes(MAX_KEY);
+    marks + slots_bytes + max_entry <= SNAPSHOT_STORE_INDEX_BYTES - INDEX_HEAD - INDEX_TAIL
+}
+
+fn find_place_masked(
+    metas: &[SlotPlanMeta],
+    alive: u64,
+    capacity_bytes: u64,
+    need_bytes: u64,
+    reserve: u64,
+) -> Option<u64> {
+    let aligned_need = aligned_slot_size(need_bytes, reserve);
+    if aligned_need == 0
+        || capacity_bytes < SnapshotStoreIndex::DATA_BASE_OFFSET.saturating_add(aligned_need)
+    {
+        return None;
+    }
+    let mut occupied = [(0u64, 0u64); PLANNER_STACK_LIMIT];
+    let mut len = 0usize;
+    for i in iter_mask_bits(alive) {
+        let end = if reserve == 0 {
+            metas[i].end_no_reserve
+        } else {
+            metas[i].end_with_reserve
+        };
+        occupied[len] = (metas[i].offset, end);
+        len += 1;
+    }
+    occupied[..len].sort_unstable_by_key(|&(start, _)| start);
+    let mut cursor = SnapshotStoreIndex::DATA_BASE_OFFSET;
+    for &(start, end) in &occupied[..len] {
+        if cursor.saturating_add(aligned_need) <= start {
+            return Some(cursor);
+        }
+        if end > cursor {
+            cursor = end;
+        }
+    }
+    (cursor.saturating_add(aligned_need) <= capacity_bytes).then_some(cursor)
+}
+
+fn plan_take_place_masked(
+    metas: &[SlotPlanMeta],
+    mut alive: u64,
+    clean_len: usize,
+    capacity_bytes: u64,
+    need_bytes: u64,
+    reserve: u64,
+    may_go: impl Fn(&SlotPlanMeta) -> bool,
+) -> Option<(u64, [usize; PLANNER_STACK_LIMIT], usize)> {
+    let aligned_need_0 = aligned_slot_size(need_bytes, 0);
+    if aligned_need_0 == 0
+        || capacity_bytes < SnapshotStoreIndex::DATA_BASE_OFFSET.saturating_add(aligned_need_0)
+    {
+        return None;
+    }
+    let mut evicted = [0usize; PLANNER_STACK_LIMIT];
+    let mut evicted_len = 0usize;
+    loop {
+        if has_entry_masked(metas, alive, clean_len) {
+            let place = find_place_masked(metas, alive, capacity_bytes, need_bytes, reserve)
+                .or_else(|| {
+                    (reserve != 0)
+                        .then(|| find_place_masked(metas, alive, capacity_bytes, need_bytes, 0))
+                        .flatten()
+                });
+            if let Some(place) = place {
+                return Some((place, evicted, evicted_len));
+            }
+        }
+        let mut best: Option<(usize, (u8, u32, u64))> = None;
+        for i in iter_mask_bits(alive) {
+            if !may_go(&metas[i]) {
+                continue;
+            }
+            let r = metas[i].rank;
+            if best.is_none_or(|(_, best_r)| r < best_r) {
+                best = Some((i, r));
+            }
+        }
+        let (winner, _) = best?;
+        evicted[evicted_len] = winner;
+        evicted_len += 1;
+        alive &= !metas[winner].same_key_mask;
+    }
+}
+
 impl SnapshotStoreIndex {
     /// First byte offset after the A/B index headers (2 MiB aligned for clean NVMe alignment).
     pub const DATA_BASE_OFFSET: u64 = 2 * 1024 * 1024;
@@ -1683,19 +1964,45 @@ impl SnapshotStoreIndex {
         allow_reuse_key: Option<&str>,
         reserve: u64,
     ) -> Option<u64> {
-        let size = |bytes: u64| {
-            bytes.saturating_add(bytes / 16 * reserve).div_ceil(Self::SLOT_ALIGN) * Self::SLOT_ALIGN
-        };
-        let aligned_need = size(need_bytes);
+        let aligned_need = aligned_slot_size(need_bytes, reserve);
         if aligned_need == 0 || capacity_bytes < Self::DATA_BASE_OFFSET.saturating_add(aligned_need)
         {
             return None;
+        }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let mut occupied = [(0u64, 0u64); PLANNER_STACK_LIMIT];
+            let mut len = 0usize;
+            for s in &self.slots {
+                if allow_reuse_key != Some(s.app_key.as_str()) {
+                    occupied[len] = (
+                        s.offset,
+                        s.offset.saturating_add(aligned_slot_size(s.byte_len, reserve)),
+                    );
+                    len += 1;
+                }
+            }
+            occupied[..len].sort_unstable_by_key(|&(start, _)| start);
+            let mut cursor = Self::DATA_BASE_OFFSET;
+            for &(start, end) in &occupied[..len] {
+                if cursor.saturating_add(aligned_need) <= start {
+                    return Some(cursor);
+                }
+                if end > cursor {
+                    cursor = end;
+                }
+            }
+            return (cursor.saturating_add(aligned_need) <= capacity_bytes).then_some(cursor);
         }
         let mut occupied: Vec<(u64, u64)> = self
             .slots
             .iter()
             .filter(|s| allow_reuse_key != Some(s.app_key.as_str()))
-            .map(|s| (s.offset, s.offset.saturating_add(size(s.byte_len))))
+            .map(|s| {
+                (
+                    s.offset,
+                    s.offset.saturating_add(aligned_slot_size(s.byte_len, reserve)),
+                )
+            })
             .collect();
         occupied.sort_unstable_by_key(|&(start, _)| start);
         let mut cursor = Self::DATA_BASE_OFFSET;
@@ -1707,11 +2014,82 @@ impl SnapshotStoreIndex {
                 cursor = end;
             }
         }
-        if cursor.saturating_add(aligned_need) <= capacity_bytes {
-            Some(cursor)
-        } else {
-            None
+        (cursor.saturating_add(aligned_need) <= capacity_bytes).then_some(cursor)
+    }
+
+    fn build_plan_metas(&self) -> ([SlotPlanMeta; PLANNER_STACK_LIMIT], usize, u64) {
+        let n = self.slots.len();
+        debug_assert!(n <= PLANNER_STACK_LIMIT);
+        let mut metas = [SlotPlanMeta::default(); PLANNER_STACK_LIMIT];
+        for (i, slot) in self.slots.iter().enumerate() {
+            let note = self.note(&slot.app_key);
+            let is_prepared = note.is_some_and(|n| n.prepared);
+            let used = note.map_or(0, |n| n.used);
+            let rank = if is_prepared {
+                (0, used, slot.generation)
+            } else {
+                (if slot.app_key.starts_with("base:") { 1 } else { 2 }, 0, slot.generation)
+            };
+            metas[i] = SlotPlanMeta {
+                offset: slot.offset,
+                end_no_reserve: slot.offset.saturating_add(aligned_slot_size(slot.byte_len, 0)),
+                end_with_reserve: slot.offset.saturating_add(aligned_slot_size(slot.byte_len, 1)),
+                entry_bytes: slot_bytes(slot.app_key.len()) + program_note::bytes(slot.app_key.len()),
+                rank,
+                used,
+                has_note: note.is_some(),
+                is_prepared,
+                is_held: self.is_held(&slot.app_key),
+                is_base: slot.app_key.starts_with("base:"),
+                is_old_image_base: is_image_base(slot),
+                is_linux_base: slot.app_key == crate::linux_base::KEY,
+                same_key_mask: 1u64 << i,
+            };
         }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if self.slots[i].app_key == self.slots[j].app_key {
+                    metas[i].same_key_mask |= 1u64 << j;
+                    metas[j].same_key_mask |= 1u64 << i;
+                }
+            }
+        }
+        let all = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        (metas, n, all)
+    }
+
+    fn clean_len_after_replace(&self, key: &str) -> usize {
+        let mark = crate::kept_memory::mark(key);
+        let removed_mark = usize::from(self.clean.contains(&mark));
+        self.clean.len() - removed_mark
+    }
+
+    fn alive_after_remove(&self, all_mask: u64, key: &str) -> u64 {
+        let mut alive = all_mask;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.app_key == key {
+                alive &= !(1u64 << i);
+            }
+        }
+        alive
+    }
+
+    fn commit_evictions(
+        &mut self,
+        replace_key: Option<&str>,
+        evicted: &[usize],
+    ) -> Vec<String> {
+        let mut removed = Vec::with_capacity(evicted.len());
+        for &idx in evicted {
+            removed.push(self.slots[idx].app_key.clone());
+        }
+        if let Some(key) = replace_key {
+            self.replace(key);
+        }
+        for evicted_key in &removed {
+            self.remove(evicted_key);
+        }
+        removed
     }
 
     /// Removes the entry of `key` and the oldest entries until `need_bytes` are free. Returns the free
@@ -1726,10 +2104,70 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        if self.slots.len() > PLANNER_STACK_LIMIT {
+            return self.make_room_fallback(capacity_bytes, need_bytes, key);
+        }
+        let (metas, n, all_mask) = self.build_plan_metas();
+        let clean_len = self.clean_len_after_replace(key);
+        let alive_replaced = self.alive_after_remove(all_mask, key);
+
+        if key == crate::linux_base::KEY {
+            let mut alive = alive_replaced;
+            let mut old_count = 0usize;
+            for (i, meta) in metas[..n].iter().enumerate() {
+                if (alive & (1u64 << i)) != 0 && meta.is_old_image_base {
+                    alive &= !(1u64 << i);
+                    old_count += 1;
+                }
+            }
+            let (at, evicted, evicted_len) = [false, true].into_iter().find_map(|systems| {
+                plan_take_place_masked(&metas[..n], alive, clean_len, capacity_bytes, need_bytes, 0, |m| {
+                    m.is_prepared || (systems && m.is_base)
+                })
+            })?;
+            let mut removed = Vec::with_capacity(old_count + evicted_len);
+            for (i, meta) in metas[..n].iter().enumerate() {
+                if (alive_replaced & (1u64 << i)) != 0 && meta.is_old_image_base {
+                    removed.push(self.slots[i].app_key.clone());
+                }
+            }
+            for &idx in &evicted[..evicted_len] {
+                removed.push(self.slots[idx].app_key.clone());
+            }
+            self.replace(key);
+            self.slots.retain(|s| !is_image_base(s));
+            for evicted_key in &removed[old_count..] {
+                self.remove(evicted_key);
+            }
+            return Some((at, removed));
+        }
+
+        for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
+            if let Some((at, evicted, evicted_len)) = plan_take_place_masked(
+                &metas[..n],
+                alive_replaced,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                1,
+                |m| !m.is_held && (linux || !m.is_linux_base) && (persons || m.rank.0 < 2),
+            ) {
+                let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
+                return Some((at, removed));
+            }
+        }
+        self.remove(key);
+        None
+    }
+
+    fn make_room_fallback(
+        &mut self,
+        capacity_bytes: u64,
+        need_bytes: u64,
+        key: &str,
+    ) -> Option<(u64, Vec<String>)> {
         let mut next = self.clone();
         next.replace(key);
-        // The old per-image bases hold no user work. Retire them on upgrade only
-        // when the new system actually fits. A failed attempt leaves the index intact.
         if key == crate::linux_base::KEY {
             let mut removed = Vec::new();
             next.slots.retain(|s| {
@@ -1739,7 +2177,6 @@ impl SnapshotStoreIndex {
                 }
                 !old
             });
-            // Each Linux program starts from this copy. So it can also take the place of another system.
             let (index, (at, others)) = [false, true].into_iter().find_map(|systems| {
                 let mut index = next.clone();
                 let place = index.take_place(capacity_bytes, need_bytes, 0, |index, slot| {
@@ -1751,9 +2188,6 @@ impl SnapshotStoreIndex {
             removed.extend(others);
             return Some((at, removed));
         }
-        // CranOS can make its own copies again, so they leave before the memory of a person. The common Linux
-        // is small, and each program starts from it. It leaves only when this saves the memory of a person or
-        // when nothing else is left.
         for (persons, linux) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut index = next.clone();
             let place = index.take_place(capacity_bytes, need_bytes, 1, |index, slot| {
@@ -1783,6 +2217,23 @@ impl SnapshotStoreIndex {
         if self.has_version(key, version) && !self.is_prepared(key) {
             return None;
         }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let used = self.note(key).map_or(0, |note| note.used);
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let clean_len = self.clean_len_after_replace(key);
+            let alive = self.alive_after_remove(all_mask, key);
+            let (at, evicted, evicted_len) = plan_take_place_masked(
+                &metas[..n],
+                alive,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                0,
+                |m| m.is_prepared && m.has_note && m.used < used,
+            )?;
+            let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
+            return Some((at, removed));
+        }
         let used = self.note(key).map_or(0, |note| note.used);
         let mut next = self.clone();
         next.replace(key);
@@ -1801,6 +2252,23 @@ impl SnapshotStoreIndex {
         need_bytes: u64,
         key: &str,
     ) -> Option<(u64, Vec<String>)> {
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let clean_len = self.clean_len_after_replace(key);
+            let alive = self.alive_after_remove(all_mask, key);
+            let (at, evicted, evicted_len) = plan_take_place_masked(
+                &metas[..n],
+                alive,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                0,
+                |m| m.is_prepared,
+            )?;
+            let removed = self.commit_evictions(Some(key), &evicted[..evicted_len]);
+            self.note_system(key);
+            return Some((at, removed));
+        }
         let mut next = self.clone();
         next.replace(key);
         let place =
@@ -1825,12 +2293,35 @@ impl SnapshotStoreIndex {
     /// The older copy of a started system stays until [`Self::add_copy`], so a power cut before that leaves it.
     /// The older copy of a program does not fit its home any more, so it leaves now.
     pub fn free_place(&mut self, capacity_bytes: u64, most_bytes: u64, key: &str, system: bool) -> Option<u64> {
+        // `make_room` retires the old copies.
+        if key == crate::linux_base::KEY && self.slots.iter().any(is_image_base) {
+            return None;
+        }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let (alive, clean_len) = if system {
+                let used = system_mark(key);
+                let kept = self.clean.iter().filter(|&&m| m != used).count().min(MAX_CLEAN_MARKS - 1) + 1;
+                (all_mask, kept)
+            } else {
+                (self.alive_after_remove(all_mask, key), self.clean_len_after_replace(key))
+            };
+            if !has_entry_masked(&metas[..n], alive, clean_len) {
+                return None;
+            }
+            let place = find_place_masked(&metas[..n], alive, capacity_bytes, most_bytes, 0)?;
+            if system {
+                self.note_system(key);
+            } else {
+                self.replace(key);
+            }
+            return Some(place);
+        }
         let mut next = self.clone();
         match system {
             true => next.note_system(key),
             false => next.replace(key),
         }
-        // `make_room` retires the old copies.
         let has_old = key == crate::linux_base::KEY && next.slots.iter().any(is_image_base);
         let place = next.find_free_region(capacity_bytes, most_bytes, None);
         let place = place.filter(|_| next.has_entry() && !has_old)?;
@@ -1842,6 +2333,27 @@ impl SnapshotStoreIndex {
     /// programs leave for it, because CranOS can make them again.
     pub fn place_beside(&mut self, capacity_bytes: u64, need_bytes: u64, key: &str) -> Option<u64> {
         if let Some(place) = self.find_free_region(capacity_bytes, need_bytes, None) {
+            return Some(place);
+        }
+        if self.slots.len() <= PLANNER_STACK_LIMIT {
+            let (metas, n, all_mask) = self.build_plan_metas();
+            let clean_len = self.clean.len();
+            let mut key_mask = 0u64;
+            for (i, slot) in self.slots.iter().enumerate() {
+                if slot.app_key == key {
+                    key_mask |= 1u64 << i;
+                }
+            }
+            let (place, evicted, evicted_len) = plan_take_place_masked(
+                &metas[..n],
+                all_mask,
+                clean_len,
+                capacity_bytes,
+                need_bytes,
+                0,
+                |m| (m.same_key_mask & key_mask) == 0 && m.is_prepared,
+            )?;
+            let _ = self.commit_evictions(None, &evicted[..evicted_len]);
             return Some(place);
         }
         let mut next = self.clone();
@@ -1865,6 +2377,24 @@ impl SnapshotStoreIndex {
         let known = self.note(key).filter(|note| note.version == version && note.mib != 0);
         known.is_none_or(|note| {
             let need_bytes = u64::from(note.mib) << 20;
+            if self.has_version(key, version) && !self.is_prepared(key) {
+                return false;
+            }
+            if self.slots.len() <= PLANNER_STACK_LIMIT {
+                let (metas, n, all_mask) = self.build_plan_metas();
+                let clean_len = self.clean_len_after_replace(key);
+                let alive = self.alive_after_remove(all_mask, key);
+                return plan_take_place_masked(
+                    &metas[..n],
+                    alive,
+                    clean_len,
+                    capacity_bytes,
+                    need_bytes,
+                    0,
+                    |m| m.is_prepared && m.has_note && m.used < note.used,
+                )
+                .is_some();
+            }
             self.clone().make_room_for_prepared(capacity_bytes, need_bytes, key, version).is_some()
         })
     }
@@ -1989,23 +2519,33 @@ impl SnapshotStoreIndex {
             self.slots.iter().filter(|slot| refused(slot)).map(|slot| slot.app_key.clone()).collect();
         let mut off = rules.off();
         off.truncate(MAX_CLEAN_MARKS);
-        let refused = |mark: &u64| rules.refused_systems().iter().any(|key| *mark == system_mark(key));
+        let is_refused_mark =
+            |mark: &u64| rules.refused_systems().iter().any(|key| *mark == system_mark(key));
         if self.wiping
             && names.is_empty()
             && off.iter().all(|mark| self.clean.contains(mark))
-            && !self.clean.iter().any(refused)
+            && !self.clean.iter().any(is_refused_mark)
         {
             return None;
         }
-        names.iter().for_each(|name| {
+        for name in &names {
             self.remove(name);
-        });
+        }
         // The wipe reaches the old blocks of an allowed system too, but its entry stays.
-        let systems = self.slots.iter().filter(|slot| slot.app_key.starts_with("base:")).map(|slot| system_mark(&slot.app_key));
-        let systems: Vec<u64> = systems.filter(|mark| self.clean.contains(mark)).collect();
-        off.truncate(MAX_CLEAN_MARKS - systems.len());
+        let mut sys_marks = [0u64; MAX_SNAPSHOT_STORE_SLOTS];
+        let mut sys_len = 0usize;
+        for slot in &self.slots {
+            if slot.app_key.starts_with("base:") {
+                let mark = system_mark(&slot.app_key);
+                if self.clean.contains(&mark) && sys_len < sys_marks.len() {
+                    sys_marks[sys_len] = mark;
+                    sys_len += 1;
+                }
+            }
+        }
+        off.truncate(MAX_CLEAN_MARKS - sys_len);
         self.clean = off;
-        self.clean.extend(systems);
+        self.clean.extend_from_slice(&sys_marks[..sys_len]);
         self.wiping = true;
         Some(names)
     }
@@ -2054,7 +2594,10 @@ pub fn memory_of_closed_programs(copies: &[Option<u64>], patience_ns: Option<u64
 /// The index has this mark while its blocks can hold the system `key`. It stands beside the marks of
 /// [`crate::kept_memory::mark`], which say the opposite about a program.
 fn system_mark(key: &str) -> u64 {
-    crate::kept_memory::mark(&alloc::format!("used {key}"))
+    let mut h = Sha256::new();
+    h.update(b"used ");
+    h.update(key.as_bytes());
+    h.finalize().first_chunk().map_or(0, |bytes| u64::from_le_bytes(*bytes))
 }
 
 const MAX_KEY: usize = 128;
@@ -2067,18 +2610,24 @@ const fn slot_bytes(key_len: usize) -> usize {
     2 + key_len + 5 * 8 + 2 * 4 + 1
 }
 
-fn push_slot(out: &mut Vec<u8>, slot: &SnapshotStoreSlot) -> Result<(), &'static str> {
+fn write_slot_slice(dst: &mut [u8], pos: &mut usize, slot: &SnapshotStoreSlot) -> Result<(), &'static str> {
     if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
         return Err("invalid snapshot store slot key");
     }
-    push_u16(out, slot.app_key.len() as u16);
-    out.extend_from_slice(slot.app_key.as_bytes());
+    let key = slot.app_key.as_bytes();
+    let total = slot_bytes(key.len());
+    let slice = dst.get_mut(*pos..*pos + total).ok_or("snapshot store index exceeds 4 KiB")?;
+    slice[0..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
+    slice[2..2 + key.len()].copy_from_slice(key);
+    let mut off = 2 + key.len();
     for number in [slot.offset, slot.byte_len, slot.image_size, slot.home_write_seq, slot.generation] {
-        push_u64(out, number);
+        slice[off..off + 8].copy_from_slice(&number.to_le_bytes());
+        off += 8;
     }
-    push_u32(out, slot.mem_mib);
-    push_u32(out, slot.chunk_count);
-    out.push(slot.vcpu_count);
+    slice[off..off + 4].copy_from_slice(&slot.mem_mib.to_le_bytes());
+    slice[off + 4..off + 8].copy_from_slice(&slot.chunk_count.to_le_bytes());
+    slice[off + 8] = slot.vcpu_count;
+    *pos += total;
     Ok(())
 }
 
@@ -2089,30 +2638,45 @@ fn rd_slot(bytes: &[u8], pos: &mut usize) -> Result<SnapshotStoreSlot, &'static 
     }
     let key = core::str::from_utf8(&bytes[*pos..*pos + len]).map_err(|_| "non-utf8 slot key")?;
     *pos += len;
-    let slot = SnapshotStoreSlot {
+    let rec = &bytes[*pos..*pos + 49];
+    *pos += 49;
+    Ok(SnapshotStoreSlot {
         app_key: String::from(key),
-        offset: rd_u64(bytes, pos)?,
-        byte_len: rd_u64(bytes, pos)?,
-        image_size: rd_u64(bytes, pos)?,
-        home_write_seq: rd_u64(bytes, pos)?,
-        generation: rd_u64(bytes, pos)?,
-        mem_mib: rd_u32(bytes, pos)?,
-        chunk_count: rd_u32(bytes, pos)?,
-        vcpu_count: bytes[*pos],
-    };
-    *pos += 1;
-    Ok(slot)
+        offset: le_u64(&rec[0..8]),
+        byte_len: le_u64(&rec[8..16]),
+        image_size: le_u64(&rec[16..24]),
+        home_write_seq: le_u64(&rec[24..32]),
+        generation: le_u64(&rec[32..40]),
+        mem_mib: le_u32(&rec[40..44]),
+        chunk_count: le_u32(&rec[44..48]),
+        vcpu_count: rec[48],
+    })
 }
 
-/// Splits the end of the index into the notes and the entries behind them. Their length stands at the end.
-fn later_slots(rest: &[u8]) -> Option<(&[u8], Vec<SnapshotStoreSlot>)> {
+/// Validates and appends later entries stored before the index notes, returning the note slice.
+fn append_later_slots<'a>(rest: &'a [u8], slots: &mut Vec<SnapshotStoreSlot>) -> Option<&'a [u8]> {
     let (rest, len) = rest.split_last_chunk()?;
     let (notes, later) = rest.split_at_checked(rest.len().checked_sub(u16::from_le_bytes(*len).into())?)?;
-    let (mut slots, mut pos) = (Vec::new(), 0);
+    if later.is_empty() {
+        return None;
+    }
+    let (mut count, mut pos) = (0usize, 0usize);
     while pos < later.len() {
+        let len = rd_u16(later, &mut pos).ok()? as usize;
+        if len == 0 || len > MAX_KEY || later.len() < pos + slot_bytes(len) - 2 {
+            return None;
+        }
+        core::str::from_utf8(&later[pos..pos + len]).ok()?;
+        pos += slot_bytes(len) - 2;
+        count += 1;
+    }
+    let room = MAX_SNAPSHOT_STORE_SLOTS.saturating_sub(slots.len());
+    slots.reserve(count.min(room));
+    let mut pos = 0usize;
+    while pos < later.len() && slots.len() < MAX_SNAPSHOT_STORE_SLOTS {
         slots.push(rd_slot(later, &mut pos).ok()?);
     }
-    (!slots.is_empty()).then_some((notes, slots))
+    Some(notes)
 }
 
 /// Encodes one bank: the first entries, the notes, then the later entries at the end before the hash.
@@ -2121,32 +2685,69 @@ pub fn encode_store_index(idx: &SnapshotStoreIndex) -> Result<[u8; SNAPSHOT_STOR
         return Err("too many snapshot store slots");
     }
     let (first, later) = idx.slots.split_at(idx.slots.len().min(OLD_STORE_SLOTS));
-    let mut out = Vec::with_capacity(SNAPSHOT_STORE_INDEX_BYTES);
-    out.extend_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
-    push_u32(&mut out, 1);
-    push_u32(&mut out, first.len() as u32);
-    push_u64(&mut out, idx.seq);
-    first.iter().try_for_each(|slot| push_slot(&mut out, slot))?;
+    let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
+    let body_end = SNAPSHOT_STORE_INDEX_BYTES - 32;
+    let mut pos = 0usize;
+
+    page[pos..pos + 8].copy_from_slice(SNAPSHOT_STORE_INDEX_MAGIC);
+    page[pos + 8..pos + 12].copy_from_slice(&1u32.to_le_bytes());
+    page[pos + 12..pos + 16].copy_from_slice(&(first.len() as u32).to_le_bytes());
+    page[pos + 16..pos + 24].copy_from_slice(&idx.seq.to_le_bytes());
+    pos += 24;
+
+    for slot in first {
+        write_slot_slice(&mut page[..body_end], &mut pos, slot)?;
+    }
+
     // An older CranOS ignores the bytes behind the entries and does not write them again. The wipe then
     // begins anew.
     if idx.wiping || !idx.clean.is_empty() {
-        out.extend_from_slice(CLEAN_MAGIC);
-        out.push(idx.wiping as u8);
-        out.push(idx.clean.len().min(MAX_CLEAN_MARKS) as u8);
-        idx.clean.iter().take(MAX_CLEAN_MARKS).for_each(|mark| push_u64(&mut out, *mark));
+        let count = idx.clean.len().min(MAX_CLEAN_MARKS);
+        let clean_bytes = CLEAN_MAGIC.len() + 2 + count * 8;
+        let dst = page
+            .get_mut(pos..pos + clean_bytes)
+            .filter(|_| pos + clean_bytes <= body_end)
+            .ok_or("snapshot store index exceeds 4 KiB")?;
+        dst[..CLEAN_MAGIC.len()].copy_from_slice(CLEAN_MAGIC);
+        dst[CLEAN_MAGIC.len()] = u8::from(idx.wiping);
+        dst[CLEAN_MAGIC.len() + 1] = count as u8;
+        for (slot_out, &mark) in dst[CLEAN_MAGIC.len() + 2..]
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(idx.clean.iter().take(MAX_CLEAN_MARKS))
+        {
+            *slot_out = mark.to_le_bytes();
+        }
+        pos += clean_bytes;
     }
-    let mut tail = Vec::new();
-    later.iter().try_for_each(|slot| push_slot(&mut tail, slot))?;
-    let len = tail.len() as u16;
-    push_u16(&mut tail, len);
-    let at = (SNAPSHOT_STORE_INDEX_BYTES - 32).checked_sub(tail.len()).filter(|&at| at >= out.len());
-    let at = at.ok_or("snapshot store index exceeds 4 KiB")?;
-    out.extend_from_slice(&program_note::encode(&idx.notes, at - out.len()));
-    let mut page = [0u8; SNAPSHOT_STORE_INDEX_BYTES];
-    page[..out.len()].copy_from_slice(&out);
-    page[at..at + tail.len()].copy_from_slice(&tail);
-    let digest = Sha256::digest(&page[..SNAPSHOT_STORE_INDEX_BYTES - 32]);
-    page[SNAPSHOT_STORE_INDEX_BYTES - 32..].copy_from_slice(&digest);
+
+    let mut tail_payload_len = 0usize;
+    for slot in later {
+        if slot.app_key.is_empty() || slot.app_key.len() > MAX_KEY {
+            return Err("invalid snapshot store slot key");
+        }
+        tail_payload_len = tail_payload_len
+            .checked_add(slot_bytes(slot.app_key.len()))
+            .ok_or("snapshot store index exceeds 4 KiB")?;
+    }
+    let tail_total = tail_payload_len + 2;
+    let at = body_end
+        .checked_sub(tail_total)
+        .filter(|&at| at >= pos)
+        .ok_or("snapshot store index exceeds 4 KiB")?;
+    let mut tail_pos = at;
+    for slot in later {
+        write_slot_slice(&mut page[..body_end - 2], &mut tail_pos, slot)?;
+    }
+    page[body_end - 2..body_end].copy_from_slice(&(tail_payload_len as u16).to_le_bytes());
+
+    if !idx.notes.is_empty() {
+        let encoded_notes = program_note::encode(&idx.notes, at - pos);
+        page[pos..pos + encoded_notes.len()].copy_from_slice(&encoded_notes);
+    }
+    let digest = Sha256::digest(&page[..body_end]);
+    page[body_end..].copy_from_slice(&digest);
     Ok(page)
 }
 
@@ -2174,9 +2775,8 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
     let mut slots = (0..count).map(|_| rd_slot(page, &mut pos)).collect::<Result<Vec<_>, _>>()?;
     // The notes of an older CranOS can reach the end of the page. Then no later entries stand there.
     let rest = &page[pos..];
-    let (rest, later) = later_slots(rest).unwrap_or((rest, Vec::new()));
+    let rest = append_later_slots(rest, &mut slots).unwrap_or(rest);
     let (wiping, clean, notes) = clean_marks(rest).unwrap_or((false, Vec::new(), rest));
-    slots.extend(later);
     slots.truncate(MAX_SNAPSHOT_STORE_SLOTS);
     Ok(SnapshotStoreIndex { seq, slots, clean, wiping, notes: program_note::decode(notes), held: Vec::new() })
 }
@@ -2184,8 +2784,12 @@ pub fn decode_store_index(bytes: &[u8]) -> Result<SnapshotStoreIndex, &'static s
 /// Reads the marks at the start of `rest` and returns the bytes behind them.
 fn clean_marks(rest: &[u8]) -> Option<(bool, Vec<u64>, &[u8])> {
     let (head, rest) = rest.strip_prefix(CLEAN_MAGIC)?.split_first_chunk::<2>()?;
-    let (marks, rest) = rest.split_at_checked(head[1] as usize * 8)?;
-    let marks = marks.chunks_exact(8).map(|b| b.iter().rev().fold(0, |n, b| n << 8 | *b as u64)).collect();
+    let count = head[1] as usize;
+    let (marks_raw, rest) = rest.split_at_checked(count * 8)?;
+    let mut marks = Vec::with_capacity(count);
+    for chunk in marks_raw.as_chunks::<8>().0 {
+        marks.push(le_u64(chunk));
+    }
     Some((head[0] != 0, marks, rest))
 }
 

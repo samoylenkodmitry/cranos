@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Atomic dual-bank ping-pong persistent store for `CRANWIN1` Windows base snapshots.
 //!
 //! Layout on a dedicated extent-mapped NVMe file (`vol0:/cranos/win_snapshots.img`) or host-test
@@ -28,8 +30,9 @@ use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 
-use crate::virtual_nvme::{COW_PAGE_BYTES, CowOverlay, FrozenCowLayer};
+use crate::virtual_nvme::{COW_PAGE_BYTES, CowOverlay, CowRun, FrozenCowLayer};
 use super::bin::{BinReader, BinWriter};
 use super::manifest::{
     MAX_WIN_COW_PAGES, MAX_WIN_MANIFEST_BYTES, WIN_DISK_SNAPSHOT_MAGIC, WIN_STORE_DATA_OFFSET,
@@ -37,6 +40,44 @@ use super::manifest::{
     WinCowPageDesc, WinSnapshotError, WinSnapshotManifest, WinSourceFingerprint, decode_manifest,
     encode_manifest, sha256_bytes,
 };
+
+static ZERO_COW_PAGE: [u8; COW_PAGE_BYTES] = [0u8; COW_PAGE_BYTES];
+
+struct FixedWriter<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl<'a> FixedWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn put_u8(&mut self, v: u8) {
+        self.buf[self.pos] = v;
+        self.pos += 1;
+    }
+
+    fn put_u32(&mut self, v: u32) {
+        self.put_raw(&v.to_le_bytes());
+    }
+
+    fn put_u64(&mut self, v: u64) {
+        self.put_raw(&v.to_le_bytes());
+    }
+
+    fn put_raw(&mut self, src: &[u8]) {
+        self.buf[self.pos..self.pos + src.len()].copy_from_slice(src);
+        self.pos += src.len();
+    }
+}
+
+fn sha256_reset(hasher: &mut Sha256, bytes: &[u8]) -> [u8; 32] {
+    hasher.update(bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&hasher.finalize_reset());
+    out
+}
 
 const BANK_A_OFFSET: u64 = 0;
 const BANK_B_OFFSET: u64 = WIN_STORE_INDEX_BYTES as u64;
@@ -154,12 +195,19 @@ impl WinStoreKeyHeader {
         }
     }
 
-    pub(crate) fn write_to(&self, w: &mut BinWriter) {
+    pub(crate) fn write_to_slice(&self, dst: &mut [u8; KEY_HEADER_BYTES]) {
+        let mut w = FixedWriter::new(dst);
         w.put_u8(self.cipher as u8);
         w.put_raw(&self.key_id);
         w.put_raw(&self.reserved);
         w.put_raw(&self.wrap_nonce);
         w.put_raw(&self.wrapped_key);
+    }
+
+    pub(crate) fn write_to(&self, w: &mut BinWriter) {
+        let mut buf = [0u8; KEY_HEADER_BYTES];
+        self.write_to_slice(&mut buf);
+        w.put_raw(&buf);
     }
 
     pub(crate) fn read_from(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
@@ -221,16 +269,16 @@ pub fn encode_disk_header(hdr: &WinDiskHeader) -> Result<[u8; WIN_DISK_HEADER_BY
         return Err(WinSnapshotError::Codec("unsupported CRANWDSK version"));
     }
     hdr.key_header.validate().map_err(WinSnapshotError::Codec)?;
-    let mut w = BinWriter::with_capacity(WIN_DISK_HEADER_BYTES);
+    let mut out = [0u8; WIN_DISK_HEADER_BYTES];
+    let mut w = FixedWriter::new(&mut out);
     w.put_raw(WIN_DISK_SNAPSHOT_MAGIC);
     w.put_u32(hdr.version);
     w.put_u32(hdr.manifest_len);
     w.put_raw(&hdr.manifest_sha256);
     w.put_u64(hdr.total_len);
-    hdr.key_header.write_to(&mut w);
-    let raw = w.into_vec();
-    let mut out = [0u8; WIN_DISK_HEADER_BYTES];
-    out.copy_from_slice(&raw);
+    let mut key_buf = [0u8; KEY_HEADER_BYTES];
+    hdr.key_header.write_to_slice(&mut key_buf);
+    w.put_raw(&key_buf);
     Ok(out)
 }
 
@@ -265,31 +313,33 @@ pub struct WinStoreIndex {
 
 /// Encodes a [`WinStoreIndex`] into a 4 KiB bank with trailing SHA-256 digest.
 pub fn encode_store_index(idx: &WinStoreIndex) -> [u8; WIN_STORE_INDEX_BYTES] {
-    let mut w = BinWriter::with_capacity(WIN_STORE_INDEX_BYTES);
-    w.put_raw(WIN_STORE_INDEX_MAGIC);
-    w.put_u32(WIN_STORE_INDEX_VERSION);
-    w.put_u64(idx.generation);
-    match idx.active {
-        None => {
-            w.put_u8(0);
-            w.put_u8(0);
-            w.put_u64(0);
-            w.put_u64(0);
-            w.put_raw(&[0u8; 32]);
-            WinStoreKeyHeader::plaintext().write_to(&mut w);
-        }
-        Some(slot) => {
-            w.put_u8(1);
-            w.put_u8(slot.half);
-            w.put_u64(slot.offset);
-            w.put_u64(slot.byte_len);
-            w.put_raw(&slot.manifest_sha256);
-            slot.key_header.write_to(&mut w);
-        }
-    }
     let mut bank = [0u8; WIN_STORE_INDEX_BYTES];
-    let body = w.into_vec();
-    bank[..body.len()].copy_from_slice(&body);
+    let mut key_buf = [0u8; KEY_HEADER_BYTES];
+    {
+        let mut w = FixedWriter::new(&mut bank[..WIN_STORE_INDEX_BYTES - 32]);
+        w.put_raw(WIN_STORE_INDEX_MAGIC);
+        w.put_u32(WIN_STORE_INDEX_VERSION);
+        w.put_u64(idx.generation);
+        match idx.active {
+            None => {
+                w.put_u8(0);
+                w.put_u8(0);
+                w.put_u64(0);
+                w.put_u64(0);
+                w.put_raw(&[0u8; 32]);
+                WinStoreKeyHeader::plaintext().write_to_slice(&mut key_buf);
+            }
+            Some(slot) => {
+                w.put_u8(1);
+                w.put_u8(slot.half);
+                w.put_u64(slot.offset);
+                w.put_u64(slot.byte_len);
+                w.put_raw(&slot.manifest_sha256);
+                slot.key_header.write_to_slice(&mut key_buf);
+            }
+        }
+        w.put_raw(&key_buf);
+    }
     let digest = sha256_bytes(&bank[..WIN_STORE_INDEX_BYTES - 32]);
     bank[WIN_STORE_INDEX_BYTES - 32..].copy_from_slice(&digest);
     bank
@@ -374,17 +424,18 @@ impl WinSnapshotPayload {
         if self.fb_chunks.len() != self.manifest.fb_chunks.len() {
             return Err(WinSnapshotError::Codec("fb_chunks count mismatch"));
         }
+        let mut hasher = Sha256::new();
         for (desc, raw) in self.manifest.ram_chunks.iter_mut().zip(&self.ram_chunks) {
             if raw.len() != desc.byte_len as usize {
                 return Err(WinSnapshotError::Codec("ram chunk byte_len mismatch"));
             }
-            desc.sha256 = sha256_bytes(raw);
+            desc.sha256 = sha256_reset(&mut hasher, raw);
         }
         for (desc, raw) in self.manifest.fb_chunks.iter_mut().zip(&self.fb_chunks) {
             if raw.len() != desc.byte_len as usize {
                 return Err(WinSnapshotError::Codec("fb chunk byte_len mismatch"));
             }
-            desc.sha256 = sha256_bytes(raw);
+            desc.sha256 = sha256_reset(&mut hasher, raw);
         }
 
         let mut total_cow = 0usize;
@@ -397,13 +448,15 @@ impl WinSnapshotPayload {
         if total_cow > MAX_WIN_COW_PAGES {
             return Err(WinSnapshotError::Codec("too many frozen Windows CoW pages"));
         }
-        let mut cow_pages = Vec::with_capacity(total_cow);
+        self.manifest.cow_pages.clear();
+        self.manifest.cow_pages.reserve(total_cow);
         for (&nsid, layer) in &self.base_cow_layers {
             for (page_idx, page) in layer.pages() {
-                cow_pages.push(WinCowPageDesc { nsid, page_idx, sha256: sha256_bytes(page) });
+                self.manifest
+                    .cow_pages
+                    .push(WinCowPageDesc { nsid, page_idx, sha256: sha256_reset(&mut hasher, page) });
             }
         }
-        self.manifest.cow_pages = cow_pages;
         Ok(())
     }
 }
@@ -460,6 +513,67 @@ enum WriteStep {
     Failed,
 }
 
+struct CowLayerStream {
+    layer: Arc<FrozenCowLayer>,
+    runs: Vec<CowRun>,
+    places: Vec<u32>,
+    run_idx: usize,
+    run_page: u32,
+    place_idx: usize,
+}
+
+impl CowLayerStream {
+    fn new(layer: Arc<FrozenCowLayer>) -> Self {
+        let places = layer.places();
+        let runs = if places.len() == layer.page_count() {
+            Vec::new()
+        } else {
+            layer.runs()
+        };
+        Self {
+            layer,
+            runs,
+            places,
+            run_idx: 0,
+            run_page: 0,
+            place_idx: 0,
+        }
+    }
+
+    fn peek_page(&self) -> Option<&[u8; COW_PAGE_BYTES]> {
+        if self.runs.is_empty() {
+            let place = *self.places.get(self.place_idx)?;
+            return Some(self.layer.page_at(place));
+        }
+        let run = self.runs.get(self.run_idx)?;
+        if run.dropped {
+            Some(&ZERO_COW_PAGE)
+        } else {
+            let place = *self.places.get(self.place_idx)?;
+            Some(self.layer.page_at(place))
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        if self.runs.is_empty() {
+            self.place_idx += 1;
+            return self.place_idx < self.places.len();
+        }
+        let Some(run) = self.runs.get(self.run_idx) else {
+            return false;
+        };
+        if !run.dropped {
+            self.place_idx += 1;
+        }
+        self.run_page += 1;
+        if self.run_page >= run.pages {
+            self.run_idx += 1;
+            self.run_page = 0;
+        }
+        self.run_idx < self.runs.len()
+    }
+}
+
 /// Cooperative, cancellable streaming write job targeting the inactive ping-pong store half.
 pub struct WinStoreWriteJob {
     target_half: u8,
@@ -471,8 +585,8 @@ pub struct WinStoreWriteJob {
     key_header: WinStoreKeyHeader,
     ram_chunks: Vec<Vec<u8>>,
     fb_chunks: Vec<Vec<u8>>,
-    base_cow_layers: BTreeMap<u32, Arc<FrozenCowLayer>>,
-    cow_order: Vec<(u32, u64)>,
+    cow_layers: Vec<CowLayerStream>,
+    cow_layer_idx: usize,
     next_generation: u64,
     target_bank: u8,
     step: WriteStep,
@@ -536,12 +650,13 @@ impl WinStoreWriteJob {
                 raw.extend_from_slice(&self.manifest_bytes);
                 raw.resize(padded_len, 0);
                 self.write_or_fail(dev, self.base_offset, &raw)?;
+                self.manifest_bytes = Vec::new();
                 self.next_offset = self.base_offset + padded_len as u64;
                 self.step = if !self.ram_chunks.is_empty() {
                     WriteStep::RamChunk(0)
                 } else if !self.fb_chunks.is_empty() {
                     WriteStep::FbChunk(0)
-                } else if !self.cow_order.is_empty() {
+                } else if self.cow_layer_idx < self.cow_layers.len() {
                     WriteStep::CowPage(0)
                 } else {
                     WriteStep::Commit
@@ -560,7 +675,7 @@ impl WinStoreWriteJob {
                     WriteStep::RamChunk(i + 1)
                 } else if !self.fb_chunks.is_empty() {
                     WriteStep::FbChunk(0)
-                } else if !self.cow_order.is_empty() {
+                } else if self.cow_layer_idx < self.cow_layers.len() {
                     WriteStep::CowPage(0)
                 } else {
                     WriteStep::Commit
@@ -577,7 +692,7 @@ impl WinStoreWriteJob {
                 self.next_offset += align_up(len as u64, DISK_HEADER_ALIGN);
                 self.step = if i + 1 < self.fb_chunks.len() {
                     WriteStep::FbChunk(i + 1)
-                } else if !self.cow_order.is_empty() {
+                } else if self.cow_layer_idx < self.cow_layers.len() {
                     WriteStep::CowPage(0)
                 } else {
                     WriteStep::Commit
@@ -586,17 +701,23 @@ impl WinStoreWriteJob {
             }
             WriteStep::CowPage(i) => {
                 let off = self.next_offset;
-                let (nsid, page_idx) = self.cow_order[i];
-                let Some(page) = self.base_cow_layers.get(&nsid).and_then(|l| l.get_page(page_idx)) else {
+                let Some(page) = self
+                    .cow_layers
+                    .get(self.cow_layer_idx)
+                    .and_then(CowLayerStream::peek_page)
+                else {
                     self.step = WriteStep::Failed;
                     return Err(WinSnapshotError::Codec("missing frozen CoW page during write"));
                 };
-                dev.write_at(off, page).map_err(|e| {
+                if let Err(e) = dev.write_at(off, page) {
                     self.step = WriteStep::Failed;
-                    WinSnapshotError::BlockIo(e)
-                })?;
+                    return Err(WinSnapshotError::BlockIo(e));
+                }
+                if !self.cow_layers[self.cow_layer_idx].advance() {
+                    self.cow_layer_idx += 1;
+                }
                 self.next_offset += COW_PAGE_BYTES as u64;
-                self.step = if i + 1 < self.cow_order.len() {
+                self.step = if self.cow_layer_idx < self.cow_layers.len() {
                     WriteStep::CowPage(i + 1)
                 } else {
                     WriteStep::Commit
@@ -663,9 +784,6 @@ impl WinSnapshotStore {
         }
         let manifest_sha256 = sha256_bytes(&manifest_bytes);
 
-        let cow_order: Vec<(u32, u64)> =
-            payload.manifest.cow_pages.iter().map(|d| (d.nsid, d.page_idx)).collect();
-
         let header_padded =
             align_up((WIN_DISK_HEADER_BYTES + manifest_bytes.len()) as u64, DISK_HEADER_ALIGN);
         let mut total_len = header_padded;
@@ -680,7 +798,7 @@ impl WinSnapshotStore {
                 .ok_or(WinSnapshotError::InsufficientStoreSpace)?;
         }
         total_len = total_len
-            .checked_add((cow_order.len() as u64).saturating_mul(COW_PAGE_BYTES as u64))
+            .checked_add((payload.manifest.cow_pages.len() as u64).saturating_mul(COW_PAGE_BYTES as u64))
             .ok_or(WinSnapshotError::InsufficientStoreSpace)?;
 
         let (half0, half1, half_bytes) = half_geometry(dev.capacity_bytes())?;
@@ -701,6 +819,13 @@ impl WinSnapshotStore {
         };
         let base_offset = if target_half == 0 { half0 } else { half1 };
 
+        let cow_layers: Vec<CowLayerStream> = payload
+            .base_cow_layers
+            .into_values()
+            .filter(|layer| layer.page_count() > 0)
+            .map(CowLayerStream::new)
+            .collect();
+
         Ok(WinStoreWriteJob {
             target_half,
             base_offset,
@@ -711,8 +836,8 @@ impl WinSnapshotStore {
             key_header: WinStoreKeyHeader::plaintext(),
             ram_chunks: payload.ram_chunks,
             fb_chunks: payload.fb_chunks,
-            base_cow_layers: payload.base_cow_layers,
-            cow_order,
+            cow_layers,
+            cow_layer_idx: 0,
             next_generation,
             target_bank,
             step: WriteStep::Header,
@@ -781,17 +906,25 @@ impl WinSnapshotStore {
             return Err(WinSnapshotError::Codec("manifest extends past slot"));
         }
 
-        let mut header_buf = vec![0u8; header_padded as usize];
-        header_buf[..DISK_HEADER_ALIGN as usize].copy_from_slice(&first_block);
-        if header_padded > DISK_HEADER_ALIGN {
-            dev.read_at(slot.offset + DISK_HEADER_ALIGN, &mut header_buf[DISK_HEADER_ALIGN as usize..])
-                .map_err(WinSnapshotError::BlockIo)?;
-        }
-        let manifest_bytes = &header_buf[WIN_DISK_HEADER_BYTES..WIN_DISK_HEADER_BYTES + manifest_len];
-        if sha256_bytes(manifest_bytes) != slot.manifest_sha256 {
+        let mut header_extra = Vec::new();
+        let manifest_bytes: &[u8] = if header_padded == DISK_HEADER_ALIGN {
+            &first_block[WIN_DISK_HEADER_BYTES..WIN_DISK_HEADER_BYTES + manifest_len]
+        } else {
+            header_extra.resize(header_padded as usize, 0);
+            header_extra[..DISK_HEADER_ALIGN as usize].copy_from_slice(&first_block);
+            dev.read_at(
+                slot.offset + DISK_HEADER_ALIGN,
+                &mut header_extra[DISK_HEADER_ALIGN as usize..],
+            )
+            .map_err(WinSnapshotError::BlockIo)?;
+            &header_extra[WIN_DISK_HEADER_BYTES..WIN_DISK_HEADER_BYTES + manifest_len]
+        };
+        let mut hasher = Sha256::new();
+        if sha256_reset(&mut hasher, manifest_bytes) != slot.manifest_sha256 {
             return Err(WinSnapshotError::ChecksumMismatch("manifest"));
         }
         let manifest = decode_manifest(manifest_bytes)?;
+        drop(header_extra);
         if manifest.source.origin.requires_encryption_at_rest() {
             return Err(WinSnapshotError::EncryptionRequired);
         }
@@ -808,7 +941,7 @@ impl WinSnapshotStore {
             }
             let mut raw = vec![0u8; desc.byte_len as usize];
             dev.read_at(cursor, &mut raw).map_err(WinSnapshotError::BlockIo)?;
-            if sha256_bytes(&raw) != desc.sha256 {
+            if sha256_reset(&mut hasher, &raw) != desc.sha256 {
                 return Err(WinSnapshotError::ChecksumMismatch("RAM chunk"));
             }
             cursor += aligned;
@@ -823,7 +956,7 @@ impl WinSnapshotStore {
             }
             let mut raw = vec![0u8; desc.byte_len as usize];
             dev.read_at(cursor, &mut raw).map_err(WinSnapshotError::BlockIo)?;
-            if sha256_bytes(&raw) != desc.sha256 {
+            if sha256_reset(&mut hasher, &raw) != desc.sha256 {
                 return Err(WinSnapshotError::ChecksumMismatch("framebuffer chunk"));
             }
             cursor += aligned;
@@ -837,7 +970,7 @@ impl WinSnapshotStore {
                 return Err(WinSnapshotError::Codec("CoW page extends past slot"));
             }
             dev.read_at(cursor, &mut page).map_err(WinSnapshotError::BlockIo)?;
-            if sha256_bytes(&page) != desc.sha256 {
+            if sha256_reset(&mut hasher, &page) != desc.sha256 {
                 return Err(WinSnapshotError::ChecksumMismatch("frozen CoW page"));
             }
             cursor += COW_PAGE_BYTES as u64;

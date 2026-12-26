@@ -5,12 +5,15 @@
 //! reads arbitrary 48-bit LBAs (`READ DMA EXT`, supporting >2 TiB drives), and audits
 //! ATA SMART health/temperature attributes.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
 use cranos_runtime::disk_look::{SataPort, sata_port};
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    AhciPortReportView, AhciSmartSummary, decode_ata_identify_string_into, parse_ata_smart_sector,
+    write_ahci_smart_report_into, write_ahci_summary_line_into,
+};
 use cranos_runtime::sleeping_linux::Place;
 
 use crate::block;
@@ -127,19 +130,8 @@ fn wait_mask(addr: u64, mask: u32, want: u32, timeout_ms: u64) -> bool {
 }
 
 fn ata_swap_string(words: &[u16]) -> String {
-    let mut out = String::with_capacity(words.len() * 2);
-    for &w in words {
-        let hi = (w >> 8) as u8;
-        let lo = (w & 0xFF) as u8;
-        out.push(if (0x20..0x7F).contains(&hi) { hi as char } else { ' ' });
-        out.push(if (0x20..0x7F).contains(&lo) { lo as char } else { ' ' });
-    }
-    let trimmed_end = out.trim_end().len();
-    out.truncate(trimmed_end);
-    let trimmed_start = out.len() - out.trim_start().len();
-    if trimmed_start > 0 {
-        out.drain(..trimmed_start);
-    }
+    let mut out = String::new();
+    decode_ata_identify_string_into(words, &mut out);
     out
 }
 
@@ -351,7 +343,7 @@ impl AhciPort {
         Ok(())
     }
 
-    fn read_smart_attrs(&self) -> Option<SmartSummary> {
+    fn read_smart_attrs(&self) -> Option<AhciSmartSummary> {
         if !self.smart_enabled {
             return None;
         }
@@ -376,46 +368,8 @@ impl AhciPort {
         unsafe {
             core::ptr::copy_nonoverlapping(self.bounce_phys as *const u8, buf.as_mut_ptr(), 512);
         }
-        let mut out = SmartSummary::default();
-        for i in 0..30 {
-            let off = 2 + i * 12;
-            let id = buf[off];
-            if id == 0 {
-                continue;
-            }
-            let raw48 = u64::from_le_bytes([
-                buf[off + 5],
-                buf[off + 6],
-                buf[off + 7],
-                buf[off + 8],
-                buf[off + 9],
-                buf[off + 10],
-                0,
-                0,
-            ]);
-            match id {
-                0xC2 => out.temp_c = Some(buf[off + 5]),
-                0xBE if out.temp_c.is_none() => out.temp_c = Some(buf[off + 5]),
-                0x05 => out.reallocated = raw48,
-                0xC5 => out.pending = raw48,
-                0xC6 => out.uncorrectable = raw48,
-                0x09 => out.power_on_hours = Some(raw48 & 0xFFFF_FFFF),
-                0xB1 => out.wear_val = Some(buf[off + 3]),
-                _ => {}
-            }
-        }
-        Some(out)
+        parse_ata_smart_sector(&buf)
     }
-}
-
-#[derive(Default, Clone, Copy)]
-struct SmartSummary {
-    temp_c: Option<u8>,
-    reallocated: u64,
-    pending: u64,
-    uncorrectable: u64,
-    power_on_hours: Option<u64>,
-    wear_val: Option<u8>,
 }
 
 fn probe_port(
@@ -719,42 +673,21 @@ pub fn smart_report() -> String {
         if ports.is_empty() {
             return String::from("SATA AHCI: none\n");
         }
-        let mut out = String::new();
-        for (i, p) in ports.iter().enumerate() {
-            let gib = p.total_sectors.saturating_mul(p.sector_size as u64) / (1024 * 1024 * 1024);
-            out.push_str(&format!(
-                "sata{}: '{}' fw={} ({} GiB, {}, {:02x}:{:02x}.{} p{})",
-                i,
-                p.model,
-                p.firmware,
-                gib,
-                if p.is_ssd { "SSD" } else { "HDD" },
-                p.pci_loc.0,
-                p.pci_loc.1,
-                p.pci_loc.2,
-                p.port_num
-            ));
-            if let Some(s) = p.read_smart_attrs() {
-                if let Some(tc) = s.temp_c {
-                    out.push_str(&format!(" temp={}C", tc));
-                }
-                if let Some(poh) = s.power_on_hours {
-                    out.push_str(&format!(" poh={}h", poh));
-                }
-                if let Some(w) = s.wear_val {
-                    out.push_str(&format!(" wear={}", w));
-                }
-                if s.reallocated > 0 || s.pending > 0 || s.uncorrectable > 0 {
-                    out.push_str(&format!(
-                        " [WARN realloc={} pend={} uncorr={}]",
-                        s.reallocated, s.pending, s.uncorrectable
-                    ));
-                } else {
-                    out.push_str(" SMART=OK");
-                }
-            }
-            out.push('\n');
-        }
+        let mut out = String::with_capacity(ports.len() * 144);
+        let _ = write_ahci_smart_report_into(
+            &mut out,
+            ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
+                index: i,
+                model: &p.model,
+                firmware: &p.firmware,
+                gib: p.total_sectors.saturating_mul(p.sector_size as u64)
+                    / (1024 * 1024 * 1024),
+                is_ssd: p.is_ssd,
+                pci_loc: p.pci_loc,
+                port_num: p.port_num,
+                smart: p.read_smart_attrs(),
+            }),
+        );
         out
     }
 }
@@ -765,16 +698,22 @@ pub fn summary_line() -> String {
         if ports.is_empty() {
             return String::from("none");
         }
-        let mut parts = Vec::new();
-        for (i, p) in ports.iter().enumerate() {
-            let gib = p.total_sectors.saturating_mul(p.sector_size as u64) / (1024 * 1024 * 1024);
-            let t = p
-                .read_smart_attrs()
-                .and_then(|s| s.temp_c)
-                .map(|c| format!(" {}C", c))
-                .unwrap_or_default();
-            parts.push(format!("sata{}('{}',{}GiB{})", i, p.model, gib, t));
-        }
-        format!("{} SATA drive(s): {}", ports.len(), parts.join(", "))
+        let mut out = String::with_capacity(24 + ports.len() * 56);
+        let _ = write_ahci_summary_line_into(
+            &mut out,
+            ports.len(),
+            ports.iter().enumerate().map(|(i, p)| AhciPortReportView {
+                index: i,
+                model: &p.model,
+                firmware: &p.firmware,
+                gib: p.total_sectors.saturating_mul(p.sector_size as u64)
+                    / (1024 * 1024 * 1024),
+                is_ssd: p.is_ssd,
+                pci_loc: p.pci_loc,
+                port_num: p.port_num,
+                smart: p.read_smart_attrs(),
+            }),
+        );
+        out
     }
 }

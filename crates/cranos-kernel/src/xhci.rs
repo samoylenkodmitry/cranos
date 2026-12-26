@@ -9,6 +9,9 @@ use cranos_runtime::hda_xhci_hotpath::{
     XhciSlotDispatch, adb_rx_prepare_append, advance_event_ring, decode_hid_boot_keyboard,
     decode_hid_button_changes, decode_xhci_event_trb, format_usb_port_into,
 };
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    UsbPortDisplay, XhciHidStatusView, write_xhci_hid_status_line_into,
+};
 use cranos_runtime::hid_mouse::MouseReport;
 use cranos_runtime::usb_generic::{
     Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES,
@@ -1930,7 +1933,7 @@ impl XhciController {
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,
-            format_port(route.root_port, route.route_string),
+            UsbPortDisplay::new(route.root_port, route.route_string),
             slot_id,
             speed,
             ncm.bulk_in_mps,
@@ -1981,7 +1984,7 @@ impl XhciController {
                 "[xhci] Bound composite USB ADB {:04x}:{:04x} on port={} (slot={} in_ep={:#x}/{} out_ep={:#x}/{} serial='{}')",
                 vendor,
                 product,
-                format_port(route.root_port, route.route_string),
+                UsbPortDisplay::new(route.root_port, route.route_string),
                 slot_id,
                 adb.bulk_in_ep,
                 adb.bulk_in_mps,
@@ -2088,7 +2091,7 @@ impl XhciController {
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,
-            format_port(route.root_port, route.route_string),
+            UsbPortDisplay::new(route.root_port, route.route_string),
             slot_id,
             speed,
             adb.bulk_in_ep,
@@ -2469,7 +2472,7 @@ impl XhciController {
     /// Forgets the device at this position and all devices behind it.
     fn detach(&mut self, gone: Position) {
         let holds = |root_port: u8, route: u32| gone.holds(Position { root_port, route });
-        let name = format_port(gone.root_port, gone.route);
+        let name = UsbPortDisplay::new(gone.root_port, gone.route);
         let prev_count = self.hid_devices.len();
         self.hid_devices.iter().filter(|d| holds(d.port, d.route)).for_each(HidDevice::release_keys);
         self.hid_devices.retain(|d| !holds(d.port, d.route));
@@ -2477,11 +2480,11 @@ impl XhciController {
         let gone_sticks: Vec<Stick> = self.sticks.extract_if(.., |stick| gone.holds(stick.position())).collect();
         if let Some(ncm) = self.ncm_device.take_if(|d| holds(d.port, d.route)) {
             crate::net::usb::detach_device();
-            kprintln!("[xhci] Unplugged USB CDC-NCM device on port {}", format_port(ncm.port, ncm.route));
+            kprintln!("[xhci] Unplugged USB CDC-NCM device on port {}", UsbPortDisplay::new(ncm.port, ncm.route));
         }
         if let Some(adb) = self.adb_device.take_if(|d| holds(d.port, d.route)) {
             crate::adb::on_usb_detached();
-            kprintln!("[xhci] Unplugged USB ADB device on port {}", format_port(adb.port, adb.route));
+            kprintln!("[xhci] Unplugged USB ADB device on port {}", UsbPortDisplay::new(adb.port, adb.route));
         }
         let mut detached_generic: Vec<GenericUsbDevice> = Vec::new();
         for slot_opt in &mut self.generic_usb_devices {
@@ -2491,7 +2494,7 @@ impl XhciController {
                     dev.vendor_id,
                     dev.product_id,
                     dev.instance_id,
-                    format_port(dev.port, dev.route)
+                    UsbPortDisplay::new(dev.port, dev.route)
                 );
                 detached_generic.push(dev);
             }
@@ -2769,7 +2772,7 @@ impl XhciController {
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,
-            format_port(route.root_port, route.route_string),
+            UsbPortDisplay::new(route.root_port, route.route_string),
             slot_id,
             speed,
             num_ports,
@@ -2848,7 +2851,7 @@ impl XhciController {
         hub.faults = hub.faults.saturating_add(1);
         hub.next_look = if hub.faults < 5 { now.saturating_add(500_000_000) } else { u64::MAX };
         if hub.faults == 5 {
-            kprintln!("[xhci] The USB hub on port {} does not answer", format_port(route.root_port, route.route_string));
+            kprintln!("[xhci] The USB hub on port {} does not answer", UsbPortDisplay::new(route.root_port, route.route_string));
         }
     }
 
@@ -3259,7 +3262,7 @@ impl XhciController {
                 kprintln!(
                     "[xhci] Skipping USB hub beyond max depth {} on port {}",
                     MAX_HUB_DEPTH,
-                    format_port(route.root_port, route.route_string),
+                    UsbPortDisplay::new(route.root_port, route.route_string),
                 );
             }
             self.disable_slot(slot_id);
@@ -3495,7 +3498,7 @@ impl XhciController {
             kprintln!(
                 "[xhci] Bound {} on port {} (slot={} dci={} speed={} mps={})",
                 label,
-                format_port(route.root_port, route.route_string),
+                UsbPortDisplay::new(route.root_port, route.route_string),
                 slot_id,
                 ep.dci,
                 speed,
@@ -3778,7 +3781,7 @@ impl XhciController {
             self.pci_loc.0,
             self.pci_loc.1,
             self.pci_loc.2,
-            format_port(route.root_port, route.route_string),
+            UsbPortDisplay::new(route.root_port, route.route_string),
             slot_id,
             speed,
             interfaces.len(),
@@ -4559,21 +4562,29 @@ pub fn hid_device_count() -> usize {
 
 /// Returns descriptor summaries for all USB devices enumerated across active xHCI root ports.
 pub fn list_devices() -> Vec<UsbDeviceInfo> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let total: usize = ctrls.iter().map(|c| c.usb_devices.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for ctrl in ctrls {
             out.extend(ctrl.usb_devices.iter().cloned());
         }
+        out
     }
-    out
 }
 
 /// Returns `(vendor_id, product_id, interface, events)` for bound nonessential USB HID interfaces
 /// mediated to isolated Ring-3 drivers (excluding boot-critical keyboard and mouse interfaces).
 pub fn generic_hid_devices() -> Vec<(u16, u16, u8, u64)> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let total: usize = ctrls
+            .iter()
+            .flat_map(|c| c.hid_devices.iter())
+            .filter(|d| matches!(d.kind, HidKind::Generic { .. }))
+            .count();
+        let mut out = Vec::with_capacity(total);
+        for ctrl in ctrls {
             for dev in &ctrl.hid_devices {
                 if let HidKind::Generic {
                     vendor_id,
@@ -4585,25 +4596,30 @@ pub fn generic_hid_devices() -> Vec<(u16, u16, u8, u64)> {
                 }
             }
         }
+        out
     }
-    out
 }
 
 /// Returns unclaimed nonessential USB interfaces with configured Bulk endpoints mediated for
 /// isolated Ring-3 drivers (never includes boot keyboard/mouse, hubs, MSC, NCM, or ADB).
 pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let total: usize = ctrls
+            .iter()
+            .flat_map(|c| c.generic_usb_devices.iter().flatten())
+            .map(|d| d.interfaces.len())
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for ctrl in ctrls {
             for dev in ctrl.generic_usb_devices.iter().flatten() {
                 let device_interface_count = dev.total_alt0_ifaces;
                 for iface in &dev.interfaces {
-                    let endpoints = iface
-                        .endpoints
-                        .iter()
-                        .flatten()
-                        .map(GenericUsbEp::descriptor)
-                        .collect();
+                    let ep_count = iface.endpoints.iter().flatten().count();
+                    let mut endpoints = Vec::with_capacity(ep_count);
+                    for ep in iface.endpoints.iter().flatten() {
+                        endpoints.push(ep.descriptor());
+                    }
                     out.push(GenericUsbSummary {
                         instance_id: dev.instance_id,
                         vendor_id: dev.vendor_id,
@@ -4619,15 +4635,21 @@ pub fn generic_usb_devices() -> Vec<GenericUsbSummary> {
                 }
             }
         }
+        out
     }
-    out
 }
 
 /// Returns attached USB-UVC cameras mediated behind trusted `xhci` for isolated Ring-3 drivers.
 pub fn generic_uvc_cameras() -> Vec<GenericUvcCameraSummary> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let total: usize = ctrls
+            .iter()
+            .flat_map(|c| c.generic_usb_devices.iter().flatten())
+            .filter(|d| d.uvc_camera.is_some())
+            .count();
+        let mut out = Vec::with_capacity(total);
+        for ctrl in ctrls {
             for dev in ctrl.generic_usb_devices.iter().flatten() {
                 if let Some(ref uvc) = dev.uvc_camera {
                     out.push(GenericUvcCameraSummary {
@@ -4640,8 +4662,8 @@ pub fn generic_uvc_cameras() -> Vec<GenericUvcCameraSummary> {
                 }
             }
         }
+        out
     }
-    out
 }
 
 /// Resolves a `(vid, pid, iface_num)` grant to a unique live mediated USB `instance_id`.
@@ -4683,6 +4705,11 @@ pub fn generic_usb_desc(instance_id: u64, iface_num: u8) -> Option<UsbInterfaceD
                 if dev.instance_id == instance_id {
                     let device_interface_count = dev.total_alt0_ifaces;
                     if let Some(iface) = dev.interfaces.iter().find(|i| i.iface_num == iface_num) {
+                        let ep_count = iface.endpoints.iter().flatten().count();
+                        let mut endpoints = Vec::with_capacity(ep_count);
+                        for ep in iface.endpoints.iter().flatten() {
+                            endpoints.push(ep.descriptor());
+                        }
                         return Some(UsbInterfaceDesc {
                             vendor_id: dev.vendor_id,
                             product_id: dev.product_id,
@@ -4692,12 +4719,7 @@ pub fn generic_usb_desc(instance_id: u64, iface_num: u8) -> Option<UsbInterfaceD
                             protocol: iface.protocol,
                             speed: dev.speed,
                             device_interface_count,
-                            endpoints: iface
-                                .endpoints
-                                .iter()
-                                .flatten()
-                                .map(GenericUsbEp::descriptor)
-                                .collect(),
+                            endpoints,
                         });
                     }
                 }
@@ -4790,9 +4812,10 @@ pub fn generic_usb_quiesce_interface(instance_id: u64, iface_num: u8) {
 
 /// Returns `(bus, dev, func, cap_base, max_ports, connected_ports)` for each initialized xHCI controller.
 pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let mut out = Vec::with_capacity(ctrls.len());
+        for ctrl in ctrls {
             let mut connected = Vec::new();
             let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
             for port in 1..=limit {
@@ -4809,8 +4832,8 @@ pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
                 connected,
             ));
         }
+        out
     }
-    out
 }
 
 /// Executes a raw USB EP0 control transfer against an unbound connected root port.
@@ -4967,9 +4990,11 @@ pub fn adb_write(data: &[u8], send_zlp: bool, timeout_ms: u64) -> Result<(), Str
 
 /// Returns live Interrupt IN ring diagnostics for every bound USB HID endpoint.
 pub fn hid_status_lines() -> Vec<String> {
-    let mut out = Vec::new();
     unsafe {
-        for ctrl in &*(&raw const XHCI_CONTROLLERS) {
+        let ctrls = &*(&raw const XHCI_CONTROLLERS);
+        let total: usize = ctrls.iter().map(|c| c.hid_devices.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for ctrl in ctrls {
             for dev in &ctrl.hid_devices {
                 let kind = match dev.kind {
                     HidKind::Keyboard => "keyboard",
@@ -4978,23 +5003,24 @@ pub fn hid_status_lines() -> Vec<String> {
                     HidKind::AbsMouse => "abs_mouse",
                     HidKind::Generic { .. } => "generic_hid",
                 };
-                out.push(alloc::format!(
-                    "  xhci {:02x}:{:02x}.{} port={} slot={} dci={} {} mps={} report_len={} events={} errors={} halted={}",
-                    ctrl.pci_loc.0,
-                    ctrl.pci_loc.1,
-                    ctrl.pci_loc.2,
-                    format_port(dev.port, dev.route),
-                    dev.slot_id,
-                    dev.dci,
+                let view = XhciHidStatusView {
+                    pci_loc: ctrl.pci_loc,
+                    port: dev.port,
+                    route: dev.route,
+                    slot_id: dev.slot_id,
+                    dci: dev.dci,
                     kind,
-                    dev.mps,
-                    dev.report_len,
-                    dev.events,
-                    dev.errors,
-                    dev.halted,
-                ));
+                    mps: dev.mps,
+                    report_len: usize::from(dev.report_len),
+                    events: dev.events,
+                    errors: u64::from(dev.errors),
+                    halted: dev.halted,
+                };
+                let mut line = String::with_capacity(112);
+                let _ = write_xhci_hid_status_line_into(&mut line, &view);
+                out.push(line);
             }
         }
+        out
     }
-    out
 }

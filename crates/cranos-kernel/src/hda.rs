@@ -12,11 +12,13 @@
 
 pub mod stream;
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::kernel_io_drivers_hotpath::{
+    HdaSummaryView, HdaVisitedSet, expand_hda_conn_list_into, write_hda_summary_line_into,
+};
 use cranos_runtime::process::is_device_range;
 
 use crate::cpu;
@@ -339,7 +341,7 @@ impl HdaController {
         let raw_len = self.get_param(nid, 0x0E);
         let long_form = (raw_len & 0x80) != 0;
         let count = (raw_len & 0x7F) as usize;
-        let mut raw_nodes: Vec<u16> = Vec::new();
+        let mut raw_nodes = [0u16; 128];
         let step = if long_form { 2 } else { 4 };
         let mut idx = 0usize;
         while idx < count {
@@ -348,39 +350,29 @@ impl HdaController {
                 if idx + k >= count {
                     break;
                 }
-                if long_form {
-                    raw_nodes.push(((word >> (k * 16)) & 0xFFFF) as u16);
+                raw_nodes[idx + k] = if long_form {
+                    ((word >> (k * 16)) & 0xFFFF) as u16
                 } else {
-                    raw_nodes.push(((word >> (k * 8)) & 0xFF) as u16);
-                }
+                    ((word >> (k * 8)) & 0xFF) as u16
+                };
             }
             idx += step;
         }
-        // Expand HDA range entries (MSB set means range from previous node..=this node).
-        let mut out: Vec<u8> = Vec::new();
-        let range_bit: u16 = if long_form { 0x8000 } else { 0x80 };
-        let mask: u16 = if long_form { 0x7FFF } else { 0x7F };
-        for entry in raw_nodes {
-            let node = (entry & mask) as u8;
-            if (entry & range_bit) != 0
-                && let Some(&prev) = out.last()
-                && node > prev
-            {
-                for n in (prev + 1)..=node {
-                    out.push(n);
-                }
-            } else if node != 0 {
-                out.push(node);
-            }
-        }
+        let mut out = Vec::with_capacity(count);
+        expand_hda_conn_list_into(&raw_nodes[..count], long_form, &mut out);
         out
     }
 
-    fn find_dac_path(&mut self, nid: u8, depth: u8, visited: &mut Vec<u8>) -> Option<Vec<(u8, u8)>> {
-        if depth > 4 || visited.contains(&nid) {
+    fn find_dac_path(
+        &mut self,
+        nid: u8,
+        depth: u8,
+        visited: &mut HdaVisitedSet,
+    ) -> Option<Vec<(u8, u8)>> {
+        if depth > 4 || visited.contains(nid) {
             return None;
         }
-        visited.push(nid);
+        visited.insert(nid);
         let wcaps = self.get_param(nid, 0x09);
         let wtype = (wcaps >> 20) & 0xF;
         if wtype == 0x0 && depth > 0 {
@@ -481,12 +473,12 @@ impl HdaController {
         &mut self,
         nid: u8,
         depth: u8,
-        visited: &mut Vec<u8>,
+        visited: &mut HdaVisitedSet,
     ) -> Option<(u8, Vec<(u8, u8)>)> {
-        if depth > 4 || visited.contains(&nid) {
+        if depth > 4 || visited.contains(nid) {
             return None;
         }
-        visited.push(nid);
+        visited.insert(nid);
         let conns = self.get_conn_list(nid);
         let mut best: Option<(u8, Vec<(u8, u8)>)> = None;
         for (idx, &child) in conns.iter().enumerate() {
@@ -527,7 +519,7 @@ impl HdaController {
                 best = Some((prio, path));
             }
         }
-        visited.pop();
+        visited.remove(nid);
         best
     }
 
@@ -645,7 +637,7 @@ impl HdaController {
             if wtype != 0x1 || (wcaps & (1 << 9)) != 0 {
                 continue; // Not an analog Audio Input (ADC)
             }
-            let mut visited = Vec::new();
+            let mut visited = HdaVisitedSet::new();
             if let Some((prio, path)) = self.find_input_pin_path(nid, 0, &mut visited) {
                 candidates.push((prio, nid, path));
             }
@@ -1115,7 +1107,7 @@ fn try_init_controller(pml4_phys: u64, dev: &pci::Device) -> Option<HdaControlle
         candidate_pins.sort_by_key(|p| p.0);
 
         for (_, pin_nid, pincap) in candidate_pins {
-            let mut visited = Vec::new();
+            let mut visited = HdaVisitedSet::new();
             if let Some(path) = ctrl.find_dac_path(pin_nid, 0, &mut visited)
                 && let Some((dac, nsteps)) = ctrl.configure_output_path(pin_nid, pincap, &path)
             {
@@ -1336,22 +1328,24 @@ pub fn state() -> &'static str {
 pub fn summary_line() -> String {
     let stream::Status { underruns, dropped_frames, .. } = stream::status();
     match DEVICE.lock().as_ref().filter(|_| is_ready()) {
-        Some(c) => format!(
-            "{:02x}:{:02x}.{} {:04x}:{:04x} codec={:#010x} pins={:?} dacs={:?} dma={} output={} restarts={} underruns={} dropped={}",
-            c.pci_loc.0,
-            c.pci_loc.1,
-            c.pci_loc.2,
-            c.vendor,
-            c.device,
-            c.codec_vendor,
-            c.pin_nids,
-            c.dac_nids,
-            if c.dma_verified { "ok" } else { "init" },
-            state(),
-            restarts(),
-            underruns,
-            dropped_frames,
-        ),
+        Some(c) => {
+            let view = HdaSummaryView {
+                pci_loc: c.pci_loc,
+                vendor: c.vendor,
+                device: c.device,
+                codec_vendor: c.codec_vendor,
+                pin_nids: &c.pin_nids,
+                dac_nids: &c.dac_nids,
+                dma_verified: c.dma_verified,
+                output_state: state(),
+                restarts: restarts(),
+                underruns,
+                dropped_frames,
+            };
+            let mut out = String::with_capacity(160);
+            let _ = write_hda_summary_line_into(&mut out, &view);
+            out
+        }
         None => String::from("none"),
     }
 }
@@ -1555,8 +1549,12 @@ impl StepEvent {
     }
 }
 
-/// Return the samples and their length in milliseconds.
-fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
+static HEADSET_SCALE_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
+static F32_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
+static SYNTH_PCM_SCRATCH: SpinMutex<Vec<u8>> = SpinMutex::new(Vec::new());
+
+// Render synthesized events directly into `pcm`, returning duration in milliseconds.
+fn render_events_into(events: &[StepEvent], volume: f64, pcm: &mut Vec<u8>) -> u64 {
     let max_frames = (PCM_BUF_BYTES / 4).saturating_sub(512);
     let mut total_frames = 0usize;
     for ev in events {
@@ -1568,7 +1566,9 @@ fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
         total_frames += n;
     }
     let tail_frames = SAMPLE_RATE * 12 / 1000;
-    let mut pcm = alloc::vec![0u8; (total_frames + tail_frames) * 4];
+    let total_bytes = (total_frames + tail_frames) * 4;
+    pcm.clear();
+    pcm.resize(total_bytes, 0);
     let mut frame_idx = 0usize;
     let mut total_ms = 0u64;
     let mut rng = 0x1234_5678u32;
@@ -1683,7 +1683,7 @@ fn render_events(events: &[StepEvent], volume: f64) -> (Vec<u8>, u64) {
         frame_idx += n_frames;
     }
 
-    (pcm, total_ms)
+    total_ms
 }
 
 fn parse_voice(token: &str, wave: WaveKind) -> Option<SynthVoice> {
@@ -1822,9 +1822,13 @@ fn clip(pcm: &[u8], owner: u64) -> Result<(), OutputError> {
                 scale_s16le(pcm, dst, vr_vol);
                 crate::vr_runtime::push_host_pcm_s16le(dst, now);
             } else {
-                let mut scaled = alloc::vec![0u8; pcm.len()];
-                scale_s16le(pcm, &mut scaled, vr_vol);
-                crate::vr_runtime::push_host_pcm_s16le(&scaled, now);
+                let mut scaled = HEADSET_SCALE_SCRATCH.lock();
+                if scaled.len() < pcm.len() {
+                    scaled.resize(pcm.len(), 0);
+                }
+                let dst = &mut scaled[..pcm.len()];
+                scale_s16le(pcm, dst, vr_vol);
+                crate::vr_runtime::push_host_pcm_s16le(dst, now);
             }
         }
     }
@@ -1856,8 +1860,11 @@ pub fn play_pcm_f32_stereo(samples: &[f32]) -> bool {
         let written = convert_f32_stereo_to_s16le(&samples[..count], &mut stack_pcm[..byte_len]);
         return submit(&stack_pcm[..written]);
     }
-    let mut pcm = alloc::vec![0u8; byte_len];
-    let written = convert_f32_stereo_to_s16le(&samples[..count], &mut pcm);
+    let mut pcm = F32_PCM_SCRATCH.lock();
+    if pcm.len() < byte_len {
+        pcm.resize(byte_len, 0);
+    }
+    let written = convert_f32_stereo_to_s16le(&samples[..count], &mut pcm[..byte_len]);
     submit(&pcm[..written])
 }
 
@@ -1888,7 +1895,8 @@ fn play_event_async(ev: StepEvent) -> bool {
     if !audible() {
         return false;
     }
-    let (pcm, _) = render_events(&[ev], 0.70);
+    let mut pcm = SYNTH_PCM_SCRATCH.lock();
+    let _ = render_events_into(&[ev], 0.70, &mut pcm);
     if stream::RUNNING.load(Ordering::Acquire) {
         let max_len = cranos_runtime::audio::mixer::CAPACITY & !3usize;
         return stream::submit_chime(&pcm[..pcm.len().min(max_len)]);
@@ -1919,8 +1927,12 @@ fn play_events_blocking(events: &[StepEvent]) -> Result<(usize, u64), &'static s
             idx += 1;
         }
         let slice = &events[start..idx];
-        let (pcm, dur_ms) = render_events(slice, 0.74);
-        clip(&pcm, 0).map_err(|_| "HDA start failed")?;
+        let dur_ms = {
+            let mut pcm = SYNTH_PCM_SCRATCH.lock();
+            let dur_ms = render_events_into(slice, 0.74, &mut pcm);
+            clip(&pcm, 0).map_err(|_| "HDA start failed")?;
+            dur_ms
+        };
         let deadline = cpu::now_nanos() + (dur_ms + 18) * 1_000_000;
         let mut aborted = false;
         while cpu::now_nanos() < deadline && !aborted {

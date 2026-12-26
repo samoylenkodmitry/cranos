@@ -22,6 +22,7 @@ use cranos_runtime::card_queue::{
     CardQueue, QUEUE_BYTES, SLOTS, SharedMemory, head, is_token, launch,
 };
 use cranos_runtime::iommu_domain::ReadWindow;
+use cranos_runtime::nvgpu_host_hotpath::{CardVaSummary, write_card_va_summary_into};
 use cranos_runtime::vram_layout::{
     C5B5_MAX_COPY_CHUNK, SHARED_LLM_FALLBACK_TOTAL_MIB, push_c5b5_copy_cmd, push_c5b5_sem_release,
     shared_llm_budget_mib,
@@ -1735,18 +1736,19 @@ impl SharedCardState {
 
     /// Summarizes the fixed shared-card GPU VA regions for fault diagnostics.
     pub fn debug_va_summary(&self) -> String {
-        let win = self.weights_window.map_or(0, |(_, _, va)| va);
-        format!(
-            "open={:#x} lmem={:#x} code={:#x}+{:#x} stage={:#x} win={:#x} vram={} sys={}",
-            self.open.address,
-            self.local_mem.address,
-            self.code_mem.address,
-            self.code_cur,
-            self.stage_mem.address,
-            win,
-            self.vram_allocs.len(),
-            self.sys_allocs.len()
-        )
+        let snap = CardVaSummary {
+            open_va: self.open.address,
+            local_va: self.local_mem.address,
+            code_va: self.code_mem.address,
+            code_cur: self.code_cur,
+            stage_va: self.stage_mem.address,
+            win_va: self.weights_window.map_or(0, |(_, _, va)| va),
+            vram_count: self.vram_allocs.len(),
+            sys_count: self.sys_allocs.len(),
+        };
+        let mut out = String::with_capacity(144);
+        write_card_va_summary_into(&mut out, &snap);
+        out
     }
 
     fn log_recent_service_dmesg(label: &str) {
@@ -2041,10 +2043,13 @@ pub fn run_card_link_smoke() -> Result<String, String> {
 
     // Exercise cross-page byte read/write through GpuSysBuf on real pinned Linux guest RAM.
     let buf = GpuSysBuf::from_shared(shared.address, shared_mem, 0, shared.bytes as usize);
-    let pattern: Vec<u8> = (0..53u8).map(|i| i.wrapping_mul(13).wrapping_add(5)).collect();
+    let mut pattern = [0u8; 53];
+    for (i, slot) in pattern.iter_mut().enumerate() {
+        *slot = (i as u8).wrapping_mul(13).wrapping_add(5);
+    }
     let rw_res = (|| -> Result<(), String> {
         buf.write_bytes(4096 - 17, &pattern)?;
-        let mut back = alloc::vec![0u8; pattern.len()];
+        let mut back = [0u8; 53];
         buf.read_bytes(4096 - 17, &mut back)?;
         if back != pattern {
             return Err(String::from("shared memory readback mismatch"));

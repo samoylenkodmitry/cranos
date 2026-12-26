@@ -4,6 +4,10 @@ use crate::{cpu, idt, sandbox, services::Services, smp};
 use alloc::alloc::{alloc_zeroed, dealloc};
 use core::alloc::Layout;
 use core::arch::asm;
+use cranos_runtime::kernel_net_process_hotpath::{
+    check_dynamic_map_budget, compute_pte_indices, copy_frame_slice_into,
+    user_range_covered_with, write_budget_fault_error_into, write_user_fault_error_into,
+};
 use cranos_runtime::process::{self as abi, BASE, FRAME_CAP};
 use cranos_runtime::{audio, files, service, service_ipc};
 
@@ -128,15 +132,12 @@ impl Space {
     }
 
     fn pte_slot(&mut self, va: u64, allocate: bool) -> Result<Option<*mut u64>, String> {
-        let rel = va
-            .checked_sub(BASE)
-            .ok_or_else(|| String::from("outside application region"))?;
-        let pdpt_idx = (rel >> 30) as usize;
-        let pd_idx = ((rel >> 21) & 511) as usize;
-        let pt_idx = ((rel >> 12) & 511) as usize;
-        if pdpt_idx >= 512 {
+        let Some(indices) = compute_pte_indices(va) else {
             return Err("outside application region".into());
-        }
+        };
+        let pdpt_idx = indices.pdpt_idx;
+        let pd_idx = indices.pd_idx;
+        let pt_idx = indices.pt_idx;
         let pd_entry = &mut self.directory.page()[pdpt_idx];
         if *pd_entry == 0 {
             if !allocate {
@@ -222,13 +223,7 @@ impl Space {
         pages: usize,
         memory_limit: usize,
     ) -> Result<(), String> {
-        let len = pages
-            .checked_mul(PAGE)
-            .filter(|&n| n > 0)
-            .ok_or_else(|| String::from("invalid page count"))?;
-        if self.bytes().saturating_add(len) > memory_limit {
-            return Err("process memory limit exceeded".into());
-        }
+        let len = check_dynamic_map_budget(self.bytes(), pages, PAGE, memory_limit)?;
         self.map_inner(va, len, WRITE | NX, true)?;
         Ok(())
     }
@@ -255,50 +250,51 @@ impl Space {
         Ok(())
     }
 
-    /// Copies bytes out of mapped user virtual memory safely without switching CR3.
-    pub(crate) fn read_user(&self, va: u64, len: usize) -> Option<Vec<u8>> {
-        if len == 0 {
-            return Some(Vec::new());
-        }
-        let end = va.checked_add(len as u64)?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(len).ok()?;
-        let mut cur = va;
-        while cur < end {
-            let region = self
-                .regions
-                .iter()
-                .find(|r| cur >= r.va && cur < r.va + r.pages.len as u64)?;
-            let reg_off = (cur - region.va) as usize;
-            let avail = region.pages.len - reg_off;
-            let take = avail.min((end - cur) as usize);
-            out.extend_from_slice(&region.pages.bytes_ref()[reg_off..reg_off + take]);
-            cur += take as u64;
-        }
-        Some(out)
-    }
-
-    /// Copies bytes into mapped writable user virtual memory safely without switching CR3.
-    pub(crate) fn user_writable(&self, va: u64, len: usize) -> bool {
+    /// Copies bytes out of mapped user virtual memory into reusable `out` without switching CR3.
+    pub(crate) fn read_user_into(&self, va: u64, len: usize, out: &mut Vec<u8>) -> bool {
+        out.clear();
         if len == 0 {
             return true;
         }
         let Some(end) = va.checked_add(len as u64) else {
             return false;
         };
+        if out.capacity() < len && out.try_reserve_exact(len).is_err() {
+            return false;
+        }
         let mut cur = va;
         while cur < end {
             let Some(region) = self
                 .regions
                 .iter()
-                .find(|r| r.writable && cur >= r.va && cur < r.va + r.pages.len as u64)
+                .find(|r| cur >= r.va && cur < r.va + r.pages.len as u64)
             else {
+                out.clear();
                 return false;
             };
-            let take = (region.va + region.pages.len as u64 - cur).min(end - cur);
-            cur += take;
+            let reg_off = (cur - region.va) as usize;
+            let avail = region.pages.len - reg_off;
+            let take = avail.min((end - cur) as usize);
+            out.extend_from_slice(&region.pages.bytes_ref()[reg_off..reg_off + take]);
+            cur += take as u64;
         }
         true
+    }
+
+    /// Copies bytes out of mapped user virtual memory safely without switching CR3.
+    pub(crate) fn read_user(&self, va: u64, len: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_user_into(va, len, &mut out).then_some(out)
+    }
+
+    /// Copies bytes into mapped writable user virtual memory safely without switching CR3.
+    pub(crate) fn user_writable(&self, va: u64, len: usize) -> bool {
+        user_range_covered_with(va, len, |cur| {
+            self.regions
+                .iter()
+                .find(|r| r.writable && cur >= r.va && cur < r.va + r.pages.len as u64)
+                .map(|r| (r.va, r.pages.len))
+        })
     }
 
     pub(crate) fn write_user(&mut self, va: u64, src: &[u8]) -> bool {
@@ -487,6 +483,12 @@ impl Process {
     /// One dispatch runs up to the next eligible timer tick, the end of the
     /// frame, or a service request. The next dispatch can select another app.
     pub fn advance(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let mut frame = Vec::new();
+        Ok(self.advance_into(&mut frame)?.map(|(w, h)| (w, h, frame)))
+    }
+
+    /// Zero-allocation variant of [`Self::advance`] that writes rendered frame bytes into reusable `frame_out`.
+    pub fn advance_into(&mut self, frame_out: &mut Vec<u8>) -> Result<Option<(u32, u32)>, String> {
         let work = self.work.as_mut().ok_or("process has no pending frame")?;
         if let Some((started, request)) = work.io.as_mut() {
             use core::task::{Context, Poll, Waker};
@@ -559,15 +561,21 @@ impl Process {
         self.stats.turns += 1;
         self.stats.longest_ns = self.stats.longest_ns.max(elapsed);
         self.stats.cpu_ns = self.stats.cpu_ns.saturating_add(elapsed);
-        let result = result.map_err(|f| format!("user fault {} at {:#x}", f.vector, f.rip))?;
+        let result = result.map_err(|f| {
+            let mut msg = String::with_capacity(40);
+            write_user_fault_error_into(&mut msg, f.vector, f.rip);
+            msg
+        })?;
         if !work.budget.charge(elapsed) {
-            return Err(format!(
-                "user fault 64 at {:#x} yields={} charged_ns={} longest_ns={}",
+            let mut msg = String::with_capacity(96);
+            write_budget_fault_error_into(
+                &mut msg,
                 context.instruction(),
-                work.budget.yields,
+                u64::from(work.budget.yields),
                 work.budget.charged_ns,
-                work.budget.longest_ns
-            ));
+                work.budget.longest_ns,
+            );
+            return Err(msg);
         }
         let Some(reply) = result else {
             self.stats.yields += 1;
@@ -609,14 +617,14 @@ impl Process {
             return Ok(None);
         }
         let (w, h, n, adaptive) = abi::window_size(reply).ok_or("invalid user frame")?;
-        let frame = buffer[..n].to_vec();
         if self.stats.frames != 0 && self.adaptive != adaptive {
             return Err("changed window protocol during a run".into());
         }
+        copy_frame_slice_into(&buffer[..n], frame_out);
         self.adaptive = adaptive;
         self.animate = abi::requests_frame(reply);
         self.stats.frames += 1;
         self.work = None;
-        Ok(Some((w, h, frame)))
+        Ok(Some((w, h)))
     }
 }

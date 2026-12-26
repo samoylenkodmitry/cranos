@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Read-only inventory of the GPU service's render card at startup.
 //! Layout matches scripts/gpu_service/display_inventory.h. Counts include
 //! connectors and modes beyond the fixed prefixes in the message.
@@ -68,9 +69,22 @@ impl Connector {
         CONNECTOR_TYPES.get(self.kind as usize).copied().unwrap_or("Unknown")
     }
 
+    /// Writes the DRM connector identifier (`eDP-1`, `HDMI-A-1`, `DP-1`, etc.) into `out` without
+    /// extra allocations when `out` is reused.
+    pub fn write_name_into(&self, out: &mut String) {
+        out.clear();
+        let kind = self.kind_name();
+        out.reserve(kind.len() + 4);
+        out.push_str(kind);
+        out.push('-');
+        let _ = write!(out, "{}", self.index);
+    }
+
     /// Formats the DRM connector identifier (`eDP-1`, `HDMI-A-1`, `DP-1`, etc.).
     pub fn name(&self) -> String {
-        alloc::format!("{}-{}", self.kind_name(), self.index)
+        let mut out = String::new();
+        self.write_name_into(&mut out);
+        out
     }
 
     /// Returns the preferred mode advertised by this connector, if present.
@@ -137,10 +151,15 @@ impl DisplayInventory {
         if total > i32::MAX as u32 {
             return Err("invalid connector count".into());
         }
-        let mut items = Vec::<Connector>::new();
+        let mut items = Vec::<Connector>::with_capacity((total as usize).min(MAX_OUTPUTS));
         // Fixed record boundaries cap iteration and allocation even for a
         // large untrusted total. Never use reported counts as capacities.
-        for record in raw[8..].chunks_exact(OUTPUT_BYTES).take(total as usize) {
+        for record in raw[8..]
+            .as_chunks::<OUTPUT_BYTES>()
+            .0
+            .iter()
+            .take(total as usize)
+        {
             let id = read_u32(record, 0);
             if id == 0 || items.iter().any(|c| c.id == id) {
                 return Err("invalid connector ID".into());
@@ -164,9 +183,11 @@ impl DisplayInventory {
             } else {
                 Some(Mode::decode(raw_mode)?)
             };
-            let mut modes = Vec::new();
+            let mut modes = Vec::with_capacity((mode_count as usize).min(MAX_MODES));
             for mode in record[40..]
-                .chunks_exact(MODE_BYTES)
+                .as_chunks::<MODE_BYTES>()
+                .0
+                .iter()
                 .take(mode_count as usize)
             {
                 modes.push(Mode::decode(mode)?);
@@ -185,9 +206,10 @@ impl DisplayInventory {
         Ok(Self { total, items })
     }
 
-    /// Emit only numbers and fixed strings. No EDID text crosses the bridge.
-    pub fn json(&self) -> String {
-        let mut out = String::new();
+    /// Writes display inventory JSON into `out` (reusing capacity; no EDID text crosses bridge).
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(64 + self.items.len() * 160);
         write!(out, r#"{{"total":{},"items":["#, self.total).unwrap();
         for (i, c) in self.items.iter().enumerate() {
             if i != 0 {
@@ -202,7 +224,7 @@ impl DisplayInventory {
             write!(out, r#"{{"id":{},"type":{},"name":"{kind}-{}","connected":{state},"crtc":{},"current":"#,
                 c.id, c.kind, c.index, c.crtc).unwrap();
             if let Some(mode) = &c.current {
-                mode.append(&mut out);
+                mode.append(out);
             } else {
                 out.push_str("null");
             }
@@ -211,11 +233,17 @@ impl DisplayInventory {
                 if j != 0 {
                     out.push(',');
                 }
-                mode.append(&mut out);
+                mode.append(out);
             }
             out.push_str("]}");
         }
         out.push_str("]}");
+    }
+
+    /// Emit only numbers and fixed strings. No EDID text crosses the bridge.
+    pub fn json(&self) -> String {
+        let mut out = String::new();
+        self.write_json_into(&mut out);
         out
     }
 }

@@ -53,13 +53,24 @@ pub const RNG_PROTOCOL_GUID: Guid = Guid {
 pub struct RngProtocol {
     pub get_info: *const c_void,
     /// The algorithm can be null. Then the firmware takes its default.
-    pub get_rng:
-        extern "efiapi" fn(this: *mut RngProtocol, algorithm: *const Guid, len: usize, out: *mut u8) -> Status,
+    pub get_rng: extern "efiapi" fn(
+        this: *mut RngProtocol,
+        algorithm: *const Guid,
+        len: usize,
+        out: *mut u8,
+    ) -> Status,
 }
 
 pub const SIMPLE_FILE_SYSTEM_PROTOCOL_GUID: Guid = Guid {
     data1: 0x0964e5b22,
     data2: 0x6459,
+    data3: 0x11d2,
+    data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
+pub const DEVICE_PATH_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x09576e91,
+    data2: 0x6d3f,
     data3: 0x11d2,
     data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
@@ -202,8 +213,12 @@ pub struct BootServices {
     pub raise_tpl: *const c_void,
     pub restore_tpl: *const c_void,
     // Memory Services (5)
-    pub allocate_pages:
-        extern "efiapi" fn(alloc_type: u32, mem_type: u32, pages: usize, memory: *mut u64) -> Status,
+    pub allocate_pages: extern "efiapi" fn(
+        alloc_type: u32,
+        mem_type: u32,
+        pages: usize,
+        memory: *mut u64,
+    ) -> Status,
     pub free_pages: extern "efiapi" fn(memory: u64, pages: usize) -> Status,
     pub get_memory_map: extern "efiapi" fn(
         map_size: *mut usize,
@@ -212,7 +227,8 @@ pub struct BootServices {
         descriptor_size: *mut usize,
         descriptor_version: *mut u32,
     ) -> Status,
-    pub allocate_pool: extern "efiapi" fn(pool_type: u32, size: usize, buffer: *mut *mut c_void) -> Status,
+    pub allocate_pool:
+        extern "efiapi" fn(pool_type: u32, size: usize, buffer: *mut *mut c_void) -> Status,
     pub free_pool: extern "efiapi" fn(buffer: *mut c_void) -> Status,
     // Event & Timer Services (6)
     pub create_event: *const c_void,
@@ -225,7 +241,11 @@ pub struct BootServices {
     pub install_protocol_interface: *const c_void,
     pub reinstall_protocol_interface: *const c_void,
     pub uninstall_protocol_interface: *const c_void,
-    pub handle_protocol: extern "efiapi" fn(handle: Handle, protocol: *const Guid, interface: *mut *mut c_void) -> Status,
+    pub handle_protocol: extern "efiapi" fn(
+        handle: Handle,
+        protocol: *const Guid,
+        interface: *mut *mut c_void,
+    ) -> Status,
     pub reserved: *const c_void,
     pub register_protocol_notify: *const c_void,
     pub locate_handle: *const c_void,
@@ -240,11 +260,16 @@ pub struct BootServices {
     // Misc Services (3)
     pub get_next_monotonic_count: *const c_void,
     pub stall: extern "efiapi" fn(microseconds: usize) -> Status,
-    pub set_watchdog_timer:
-        extern "efiapi" fn(timeout: usize, watchdog_code: u64, data_size: usize, watchdog_data: *const u16) -> Status,
+    pub set_watchdog_timer: extern "efiapi" fn(
+        timeout: usize,
+        watchdog_code: u64,
+        data_size: usize,
+        watchdog_data: *const u16,
+    ) -> Status,
     // DriverSupport Services (2)
     pub connect_controller: *const c_void,
-    pub disconnect_controller: extern "efiapi" fn(controller: Handle, driver: Handle, child: Handle) -> Status,
+    pub disconnect_controller:
+        extern "efiapi" fn(controller: Handle, driver: Handle, child: Handle) -> Status,
     // Open and Close Protocol Services (3)
     pub open_protocol: *const c_void,
     pub close_protocol: *const c_void,
@@ -258,8 +283,11 @@ pub struct BootServices {
         no_handles: *mut usize,
         buffer: *mut *mut Handle,
     ) -> Status,
-    pub locate_protocol:
-        extern "efiapi" fn(protocol: *const Guid, registration: *mut c_void, interface: *mut *mut c_void) -> Status,
+    pub locate_protocol: extern "efiapi" fn(
+        protocol: *const Guid,
+        registration: *mut c_void,
+        interface: *mut *mut c_void,
+    ) -> Status,
     pub install_multiple_protocol_interfaces: *const c_void,
     pub uninstall_multiple_protocol_interfaces: *const c_void,
     // CRC32 + CopyMem + SetMem (3)
@@ -322,7 +350,8 @@ pub struct FileProtocol {
     /// It closes the file too. A warning means that the file stays.
     pub delete: extern "efiapi" fn(*mut Self) -> Status,
     pub read: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *mut c_void) -> Status,
-    pub write: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *const c_void) -> Status,
+    pub write:
+        extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *const c_void) -> Status,
     pub get_position: *const c_void,
     pub set_position: extern "efiapi" fn(*mut Self, position: u64) -> Status,
     pub get_info: extern "efiapi" fn(

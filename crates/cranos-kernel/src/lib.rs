@@ -222,6 +222,7 @@ mod dev_loop;
 mod disk_look;
 mod tools_look;
 mod unsaved_files;
+mod url_scheme_router;
 mod usb_device_policy;
 mod usb_serial;
 mod triage_look;

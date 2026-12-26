@@ -1,4 +1,3 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::{Display, Formatter};
@@ -232,11 +231,16 @@ impl Display for HotkeyError {
 
 /// Returns `true` when `chord` uses zero modifiers on a regular typing/navigation/Escape key.
 pub fn is_unsafe_unmodified_key(chord: &HotkeyChord) -> bool {
-    if chord.mods != HotkeyModifiers::none() {
+    is_unsafe_unmodified_key_parts(chord.mods, &chord.key)
+}
+
+#[inline]
+fn is_unsafe_unmodified_key_parts(mods: HotkeyModifiers, key: &str) -> bool {
+    if mods != HotkeyModifiers::none() {
         return false;
     }
     !matches!(
-        chord.key.as_str(),
+        key,
         "printscreen"
             | "f1"
             | "f2"
@@ -261,47 +265,236 @@ fn is_vt_function_key(key: &str) -> bool {
     )
 }
 
-/// Returns `Some(reason)` if `chord` is a protected OS security chord that no app may claim.
-pub fn reserved_security_reason(
-    chord: &HotkeyChord,
+#[inline]
+fn reserved_security_reason_parts(
+    m: HotkeyModifiers,
+    key: &str,
     system_hotkeys: &[HotkeyBinding],
 ) -> Option<&'static str> {
-    let m = chord.mods;
-    if m.ctrl && m.alt && !m.meta && chord.key == "delete" {
+    if m.ctrl && m.alt && !m.meta && key == "delete" {
         return Some("emergency session kill (Ctrl+Alt+Delete)");
     }
-    if m.ctrl && m.alt && !m.meta && chord.key == "backspace" {
+    if m.ctrl && m.alt && !m.meta && key == "backspace" {
         return Some("display escape reset (Ctrl+Alt+Backspace)");
     }
-    if (m.ctrl && m.shift && chord.key == "escape") || (m.meta && m.shift && chord.key == "escape")
-    {
+    if (m.ctrl && m.shift && key == "escape") || (m.meta && m.shift && key == "escape") {
         return Some("emergency force-quit escape");
     }
-    if m.ctrl && m.alt && !m.shift && !m.meta && is_vt_function_key(&chord.key) {
+    if m.ctrl && m.alt && !m.shift && !m.meta && is_vt_function_key(key) {
         return Some("reserved VT/console escape");
     }
     if system_hotkeys
         .iter()
-        .any(|b| b.action == HotkeyAction::LockScreen && b.chord == *chord)
+        .any(|b| b.action == HotkeyAction::LockScreen && b.chord.mods == m && b.chord.key == key)
     {
         return Some("reserved OS lock screen");
     }
     if m == (HotkeyModifiers {
         meta: true,
         ..HotkeyModifiers::none()
-    }) && chord.key == "l"
+    }) && key == "l"
     {
         return Some("reserved OS lock screen (Super+L)");
     }
     None
 }
 
-/// Encodes user hotkey overrides into a deterministic, CRC32-authenticated text store.
-pub fn encode_overrides(overrides: &[UserHotkeyOverride]) -> Result<String, HotkeyError> {
+/// Returns `Some(reason)` if `chord` is a protected OS security chord that no app may claim.
+pub fn reserved_security_reason(
+    chord: &HotkeyChord,
+    system_hotkeys: &[HotkeyBinding],
+) -> Option<&'static str> {
+    reserved_security_reason_parts(chord.mods, &chord.key, system_hotkeys)
+}
+
+#[derive(Clone, Copy)]
+enum CanonicalKey {
+    Static(&'static str),
+    AsciiLowerChar(u8),
+}
+
+fn canonicalize_hotkey_key_noalloc(raw: &str) -> Result<CanonicalKey, &'static str> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err("unsupported hotkey key");
+    }
+    if t.eq_ignore_ascii_case("printscreen")
+        || t.eq_ignore_ascii_case("prtscr")
+        || t.eq_ignore_ascii_case("prtsc")
+        || t.eq_ignore_ascii_case("sysrq")
+    {
+        return Ok(CanonicalKey::Static("printscreen"));
+    }
+    if t.eq_ignore_ascii_case("space") {
+        return Ok(CanonicalKey::Static("space"));
+    }
+    if t.eq_ignore_ascii_case("tab") {
+        return Ok(CanonicalKey::Static("tab"));
+    }
+    if t.eq_ignore_ascii_case("enter") || t.eq_ignore_ascii_case("return") {
+        return Ok(CanonicalKey::Static("enter"));
+    }
+    if t.eq_ignore_ascii_case("escape") || t.eq_ignore_ascii_case("esc") {
+        return Ok(CanonicalKey::Static("escape"));
+    }
+    if t.eq_ignore_ascii_case("backspace") {
+        return Ok(CanonicalKey::Static("backspace"));
+    }
+    if t.eq_ignore_ascii_case("delete") || t.eq_ignore_ascii_case("del") {
+        return Ok(CanonicalKey::Static("delete"));
+    }
+    if t.eq_ignore_ascii_case("home") {
+        return Ok(CanonicalKey::Static("home"));
+    }
+    if t.eq_ignore_ascii_case("end") {
+        return Ok(CanonicalKey::Static("end"));
+    }
+    if t.eq_ignore_ascii_case("pageup") || t.eq_ignore_ascii_case("pgup") {
+        return Ok(CanonicalKey::Static("pageup"));
+    }
+    if t.eq_ignore_ascii_case("pagedown") || t.eq_ignore_ascii_case("pgdn") {
+        return Ok(CanonicalKey::Static("pagedown"));
+    }
+    for tok in [
+        "up", "down", "left", "right", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
+        "f11", "f12", "f13",
+    ] {
+        if t.eq_ignore_ascii_case(tok) {
+            return Ok(CanonicalKey::Static(tok));
+        }
+    }
+    if t.len() == 1 && t.as_bytes()[0].is_ascii_alphanumeric() {
+        return Ok(CanonicalKey::AsciiLowerChar(
+            t.as_bytes()[0].to_ascii_lowercase(),
+        ));
+    }
+    Err("unsupported hotkey key")
+}
+
+fn write_validated_chord_wire_into(
+    out: &mut String,
+    chord: &HotkeyChord,
+) -> Result<(), &'static str> {
+    let key = canonicalize_hotkey_key_noalloc(&chord.key)?;
+    for (held, label) in [
+        (chord.mods.ctrl, "ctrl+"),
+        (chord.mods.alt, "alt+"),
+        (chord.mods.shift, "shift+"),
+        (chord.mods.meta, "meta+"),
+    ] {
+        if held {
+            out.push_str(label);
+        }
+    }
+    match key {
+        CanonicalKey::Static(s) => out.push_str(s),
+        CanonicalKey::AsciiLowerChar(b) => out.push(b as char),
+    }
+    Ok(())
+}
+
+fn parse_chord_noalloc_key(raw: &str) -> Result<(HotkeyModifiers, CanonicalKey), &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty hotkey chord");
+    }
+    let mut mods = HotkeyModifiers::none();
+    let mut key: Option<CanonicalKey> = None;
+    for part in trimmed.split('+') {
+        let p = part.trim();
+        if p.eq_ignore_ascii_case("ctrl") || p.eq_ignore_ascii_case("control") {
+            mods.ctrl = true;
+        } else if p.eq_ignore_ascii_case("alt")
+            || p.eq_ignore_ascii_case("opt")
+            || p.eq_ignore_ascii_case("option")
+        {
+            mods.alt = true;
+        } else if p.eq_ignore_ascii_case("shift") {
+            mods.shift = true;
+        } else if p.eq_ignore_ascii_case("meta")
+            || p.eq_ignore_ascii_case("super")
+            || p.eq_ignore_ascii_case("win")
+            || p.eq_ignore_ascii_case("cmd")
+        {
+            mods.meta = true;
+        } else if p.is_empty() {
+            return Err("empty hotkey token");
+        } else {
+            if key.is_some() {
+                return Err("multiple primary keys in hotkey chord");
+            }
+            key = Some(canonicalize_hotkey_key_noalloc(p)?);
+        }
+    }
+    let Some(key) = key else {
+        return Err("hotkey chord missing key");
+    };
+    Ok((mods, key))
+}
+
+#[inline]
+fn canonical_key_as_str(key: CanonicalKey, byte_buf: &mut [u8; 1]) -> &str {
+    match key {
+        CanonicalKey::Static(s) => s,
+        CanonicalKey::AsciiLowerChar(b) => {
+            byte_buf[0] = b;
+            core::str::from_utf8(byte_buf).unwrap_or("")
+        }
+    }
+}
+
+fn push_u32_hex8(out: &mut String, val: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = [
+        HEX[((val >> 28) & 0xf) as usize],
+        HEX[((val >> 24) & 0xf) as usize],
+        HEX[((val >> 20) & 0xf) as usize],
+        HEX[((val >> 16) & 0xf) as usize],
+        HEX[((val >> 12) & 0xf) as usize],
+        HEX[((val >> 8) & 0xf) as usize],
+        HEX[((val >> 4) & 0xf) as usize],
+        HEX[(val & 0xf) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&bytes) {
+        out.push_str(s);
+    }
+}
+
+impl UserHotkeyOverride {
+    /// Encodes `overrides` into `out` reusing `body_scratch` and `out` capacity with zero
+    /// intermediate allocations.
+    pub fn encode_into(
+        overrides: &[Self],
+        body_scratch: &mut String,
+        out: &mut String,
+    ) -> Result<(), HotkeyError> {
+        encode_overrides_into(overrides, body_scratch, out)
+    }
+
+    /// Decodes and security-validates a persisted override store into `out`, reusing existing
+    /// vector and string capacities for zero heap allocations on steady-state reloads.
+    pub fn decode_into(
+        raw: &str,
+        system_hotkeys: &[HotkeyBinding],
+        out: &mut Vec<Self>,
+    ) -> Result<(), HotkeyError> {
+        decode_overrides_into(raw, system_hotkeys, out)
+    }
+}
+
+fn encode_overrides_into(
+    overrides: &[UserHotkeyOverride],
+    body_scratch: &mut String,
+    out: &mut String,
+) -> Result<(), HotkeyError> {
     if overrides.len() > MAX_USER_OVERRIDES {
         return Err(HotkeyError::QuotaExceeded("too many user hotkey overrides"));
     }
-    let mut lines = String::new();
+    body_scratch.clear();
+    let want_body = overrides.len() * 64;
+    if body_scratch.capacity() < want_body {
+        body_scratch.reserve(want_body - body_scratch.capacity());
+    }
     for (i, ov) in overrides.iter().enumerate() {
         if !valid_hotkey_ident(&ov.stable_owner_key) || !valid_hotkey_ident(&ov.binding_id) {
             return Err(HotkeyError::InvalidIdentifier(
@@ -313,19 +506,159 @@ pub fn encode_overrides(overrides: &[UserHotkeyOverride]) -> Result<String, Hotk
         }) {
             return Err(HotkeyError::InvalidIdentifier("duplicate override entry"));
         }
-        let chord = ov.chord.encode().map_err(HotkeyError::InvalidChord)?;
-        let guest = match ov.intercept_in_guest {
+        body_scratch.push_str(&ov.stable_owner_key);
+        body_scratch.push('|');
+        body_scratch.push_str(&ov.binding_id);
+        body_scratch.push('|');
+        write_validated_chord_wire_into(body_scratch, &ov.chord)
+            .map_err(HotkeyError::InvalidChord)?;
+        body_scratch.push('|');
+        body_scratch.push_str(match ov.intercept_in_guest {
             Some(true) => "on",
             Some(false) => "off",
             None => "inherit",
-        };
-        lines.push_str(&format!(
-            "{}|{}|{}|{}\n",
-            ov.stable_owner_key, ov.binding_id, chord, guest
-        ));
+        });
+        body_scratch.push('\n');
     }
-    let crc = crc32_ieee(lines.as_bytes());
-    Ok(format!("{OVERRIDE_STORE_MAGIC}\ncrc32={crc:08x}\n{lines}"))
+    let crc = crc32_ieee(body_scratch.as_bytes());
+    out.clear();
+    let want_out = OVERRIDE_STORE_MAGIC.len() + 16 + body_scratch.len();
+    if out.capacity() < want_out {
+        out.reserve(want_out - out.capacity());
+    }
+    out.push_str(OVERRIDE_STORE_MAGIC);
+    out.push_str("\ncrc32=");
+    push_u32_hex8(out, crc);
+    out.push('\n');
+    out.push_str(body_scratch);
+    Ok(())
+}
+
+/// Encodes user hotkey overrides into a deterministic, CRC32-authenticated text store.
+pub fn encode_overrides(overrides: &[UserHotkeyOverride]) -> Result<String, HotkeyError> {
+    let mut body_scratch = String::with_capacity(overrides.len() * 64);
+    let mut out = String::with_capacity(OVERRIDE_STORE_MAGIC.len() + 16 + overrides.len() * 64);
+    encode_overrides_into(overrides, &mut body_scratch, &mut out)?;
+    Ok(out)
+}
+
+fn decode_overrides_into(
+    raw: &str,
+    system_hotkeys: &[HotkeyBinding],
+    out: &mut Vec<UserHotkeyOverride>,
+) -> Result<(), HotkeyError> {
+    let res = (|| -> Result<usize, HotkeyError> {
+        let mut lines = raw.lines();
+        let Some(magic) = lines.next() else {
+            return Err(HotkeyError::InvalidChord("empty hotkey override store"));
+        };
+        if magic != OVERRIDE_STORE_MAGIC {
+            return Err(HotkeyError::InvalidChord("bad hotkey override magic"));
+        }
+        let Some(crc_line) = lines.next() else {
+            return Err(HotkeyError::InvalidChord("missing hotkey override crc32"));
+        };
+        let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
+            return Err(HotkeyError::InvalidChord("malformed crc32 header"));
+        };
+        let expected_crc = u32::from_str_radix(crc_hex, 16)
+            .map_err(|_| HotkeyError::InvalidChord("bad crc32 hex"))?;
+        let body_start = raw
+            .find('\n')
+            .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
+            .unwrap_or(raw.len());
+        let actual_crc = crc32_ieee(&raw.as_bytes()[body_start..]);
+        if actual_crc != expected_crc {
+            return Err(HotkeyError::InvalidChord(
+                "corrupted hotkey override checksum",
+            ));
+        }
+
+        let mut count = 0usize;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if count >= MAX_USER_OVERRIDES {
+                return Err(HotkeyError::QuotaExceeded(
+                    "user hotkey override count exceeded",
+                ));
+            }
+            let mut parts = line.split('|');
+            let stable_owner_key = parts
+                .next()
+                .filter(|s| valid_hotkey_ident(s))
+                .ok_or(HotkeyError::InvalidIdentifier("bad override owner key"))?;
+            let binding_id = parts
+                .next()
+                .filter(|s| valid_hotkey_ident(s))
+                .ok_or(HotkeyError::InvalidIdentifier("bad override binding_id"))?;
+            let chord_raw = parts
+                .next()
+                .ok_or(HotkeyError::InvalidChord("missing override chord"))?;
+            let guest_raw = parts
+                .next()
+                .ok_or(HotkeyError::InvalidChord("missing override guest flag"))?;
+            if parts.next().is_some() {
+                return Err(HotkeyError::InvalidChord("unexpected override fields"));
+            }
+            let (mods, parsed_key) =
+                parse_chord_noalloc_key(chord_raw).map_err(HotkeyError::InvalidChord)?;
+            let mut byte_buf = [0u8; 1];
+            let key_str = canonical_key_as_str(parsed_key, &mut byte_buf);
+            if is_unsafe_unmodified_key_parts(mods, key_str) {
+                return Err(HotkeyError::UnsafeUnmodifiedKey(String::from(key_str)));
+            }
+            if let Some(reason) = reserved_security_reason_parts(mods, key_str, system_hotkeys) {
+                return Err(HotkeyError::ReservedSecurityChord(String::from(reason)));
+            }
+            let intercept_in_guest = match guest_raw {
+                "on" => Some(true),
+                "off" => Some(false),
+                "inherit" => None,
+                _ => return Err(HotkeyError::InvalidChord("invalid guest intercept token")),
+            };
+            if out[..count]
+                .iter()
+                .any(|o| o.stable_owner_key == stable_owner_key && o.binding_id == binding_id)
+            {
+                return Err(HotkeyError::InvalidIdentifier("duplicate override entry"));
+            }
+            if count < out.len() {
+                let slot = &mut out[count];
+                slot.stable_owner_key.clear();
+                slot.stable_owner_key.push_str(stable_owner_key);
+                slot.binding_id.clear();
+                slot.binding_id.push_str(binding_id);
+                slot.chord.mods = mods;
+                slot.chord.key.clear();
+                slot.chord.key.push_str(key_str);
+                slot.intercept_in_guest = intercept_in_guest;
+            } else {
+                out.push(UserHotkeyOverride {
+                    stable_owner_key: String::from(stable_owner_key),
+                    binding_id: String::from(binding_id),
+                    chord: HotkeyChord {
+                        mods,
+                        key: String::from(key_str),
+                    },
+                    intercept_in_guest,
+                });
+            }
+            count += 1;
+        }
+        Ok(count)
+    })();
+    match res {
+        Ok(count) => {
+            out.truncate(count);
+            Ok(())
+        }
+        Err(err) => {
+            out.clear();
+            Err(err)
+        }
+    }
 }
 
 /// Decodes and security-validates a persisted [`UserHotkeyOverride`] store.
@@ -333,86 +666,24 @@ pub fn decode_overrides(
     raw: &str,
     system_hotkeys: &[HotkeyBinding],
 ) -> Result<Vec<UserHotkeyOverride>, HotkeyError> {
-    let mut lines = raw.lines();
-    let Some(magic) = lines.next() else {
-        return Err(HotkeyError::InvalidChord("empty hotkey override store"));
-    };
-    if magic != OVERRIDE_STORE_MAGIC {
-        return Err(HotkeyError::InvalidChord("bad hotkey override magic"));
-    }
-    let Some(crc_line) = lines.next() else {
-        return Err(HotkeyError::InvalidChord("missing hotkey override crc32"));
-    };
-    let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
-        return Err(HotkeyError::InvalidChord("malformed crc32 header"));
-    };
-    let expected_crc =
-        u32::from_str_radix(crc_hex, 16).map_err(|_| HotkeyError::InvalidChord("bad crc32 hex"))?;
-    let body_start = raw
-        .find('\n')
-        .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
-        .unwrap_or(raw.len());
-    let actual_crc = crc32_ieee(&raw.as_bytes()[body_start..]);
-    if actual_crc != expected_crc {
-        return Err(HotkeyError::InvalidChord(
-            "corrupted hotkey override checksum",
-        ));
-    }
-
     let mut out = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if out.len() >= MAX_USER_OVERRIDES {
-            return Err(HotkeyError::QuotaExceeded(
-                "user hotkey override count exceeded",
-            ));
-        }
-        let mut parts = line.split('|');
-        let stable_owner_key = parts
-            .next()
-            .filter(|s| valid_hotkey_ident(s))
-            .ok_or(HotkeyError::InvalidIdentifier("bad override owner key"))?;
-        let binding_id = parts
-            .next()
-            .filter(|s| valid_hotkey_ident(s))
-            .ok_or(HotkeyError::InvalidIdentifier("bad override binding_id"))?;
-        let chord_raw = parts
-            .next()
-            .ok_or(HotkeyError::InvalidChord("missing override chord"))?;
-        let guest_raw = parts
-            .next()
-            .ok_or(HotkeyError::InvalidChord("missing override guest flag"))?;
-        if parts.next().is_some() {
-            return Err(HotkeyError::InvalidChord("unexpected override fields"));
-        }
-        let chord = HotkeyChord::parse(chord_raw).map_err(HotkeyError::InvalidChord)?;
-        if is_unsafe_unmodified_key(&chord) {
-            return Err(HotkeyError::UnsafeUnmodifiedKey(chord.key));
-        }
-        if let Some(reason) = reserved_security_reason(&chord, system_hotkeys) {
-            return Err(HotkeyError::ReservedSecurityChord(String::from(reason)));
-        }
-        let intercept_in_guest = match guest_raw {
-            "on" => Some(true),
-            "off" => Some(false),
-            "inherit" => None,
-            _ => return Err(HotkeyError::InvalidChord("invalid guest intercept token")),
-        };
-        if out.iter().any(|o: &UserHotkeyOverride| {
-            o.stable_owner_key == stable_owner_key && o.binding_id == binding_id
-        }) {
-            return Err(HotkeyError::InvalidIdentifier("duplicate override entry"));
-        }
-        out.push(UserHotkeyOverride {
-            stable_owner_key: String::from(stable_owner_key),
-            binding_id: String::from(binding_id),
-            chord,
-            intercept_in_guest,
-        });
-    }
+    decode_overrides_into(raw, system_hotkeys, &mut out)?;
     Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinnerRef {
+    System(usize),
+    App(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+struct RecomputeScratch {
+    has_override: Vec<bool>,
+    winners: Vec<WinnerRef>,
+    sys_winner: Vec<usize>,
+    app_winner: Vec<usize>,
+    winner_sources: Vec<Option<HotkeyConflictSource>>,
 }
 
 /// Brokers system and application global hotkeys with security gating, conflict
@@ -424,6 +695,8 @@ pub struct GlobalHotkeyBroker {
     app_hotkeys: Vec<AppHotkeyBinding>,
     user_overrides: Vec<UserHotkeyOverride>,
     system_shadowed_by: Vec<Option<HotkeyConflictSource>>,
+    system_security_reserved: Vec<bool>,
+    scratch: RecomputeScratch,
 }
 
 impl Default for GlobalHotkeyBroker {
@@ -441,6 +714,8 @@ impl GlobalHotkeyBroker {
             app_hotkeys: Vec::new(),
             user_overrides: Vec::new(),
             system_shadowed_by: Vec::new(),
+            system_security_reserved: Vec::new(),
+            scratch: RecomputeScratch::default(),
         };
         broker.recompute();
         broker
@@ -554,17 +829,11 @@ impl GlobalHotkeyBroker {
         }
         self.validate_app_chord(&req.chord)?;
 
-        let stable = owner.stable_key();
-        let override_match = self
-            .user_overrides
-            .iter()
-            .find(|o| o.stable_owner_key == stable && o.binding_id == req.binding_id)
-            .cloned();
-        let effective_chord = override_match
-            .as_ref()
-            .map_or_else(|| req.chord.clone(), |o| o.chord.clone());
+        let override_match = self.user_overrides.iter().find(|o| {
+            owner.matches_stable_key(&o.stable_owner_key) && o.binding_id == req.binding_id
+        });
+        let effective_chord = override_match.map_or_else(|| req.chord.clone(), |o| o.chord.clone());
         let effective_guest = override_match
-            .as_ref()
             .and_then(|o| o.intercept_in_guest)
             .unwrap_or(req.intercept_in_guest);
 
@@ -676,26 +945,37 @@ impl GlobalHotkeyBroker {
     }
 
     fn recompute(&mut self) {
-        self.system_shadowed_by = alloc::vec![None; self.system_hotkeys.len()];
+        let sys_len = self.system_hotkeys.len();
         let app_count = self.app_hotkeys.len();
-        let mut has_override = alloc::vec![false; app_count];
+
+        self.system_security_reserved.clear();
+        self.system_security_reserved.resize(sys_len, false);
+        for (i, sys) in self.system_hotkeys.iter().enumerate() {
+            self.system_security_reserved[i] =
+                reserved_security_reason(&sys.chord, &self.system_hotkeys).is_some();
+        }
+
+        self.system_shadowed_by.clear();
+        self.system_shadowed_by.resize(sys_len, None);
+
+        let scratch = &mut self.scratch;
+        scratch.has_override.clear();
+        scratch.has_override.resize(app_count, false);
 
         for (idx, entry) in self.app_hotkeys.iter_mut().enumerate() {
-            let stable = entry.owner.stable_key();
-            if let Some(ov) = self
-                .user_overrides
-                .iter()
-                .find(|o| o.stable_owner_key == stable && o.binding_id == entry.binding_id)
-                && !is_unsafe_unmodified_key(&ov.chord)
+            if let Some(ov) = self.user_overrides.iter().find(|o| {
+                entry.owner.matches_stable_key(&o.stable_owner_key)
+                    && o.binding_id == entry.binding_id
+            }) && !is_unsafe_unmodified_key(&ov.chord)
                 && reserved_security_reason(&ov.chord, &self.system_hotkeys).is_none()
             {
-                entry.effective_chord = ov.chord.clone();
+                assign_chord_in_place(&mut entry.effective_chord, &ov.chord);
                 if let Some(guest) = ov.intercept_in_guest {
                     entry.intercept_in_guest = guest;
                 }
-                has_override[idx] = true;
+                scratch.has_override[idx] = true;
             } else {
-                entry.effective_chord = entry.requested_chord.clone();
+                assign_chord_in_place(&mut entry.effective_chord, &entry.requested_chord);
             }
         }
 
@@ -704,148 +984,166 @@ impl GlobalHotkeyBroker {
         // 2) Explicit user-overridden app entries (earliest user override wins among overrides)
         // 3) Ordinary non-security OS system bindings (earliest wins)
         // 4) Ordinary app registrations (earliest wins)
-        #[derive(Clone)]
-        enum Winner {
-            System(usize, HotkeyConflictSource),
-            App(usize, HotkeyConflictSource),
-        }
-
-        let mut chord_winners: Vec<(HotkeyChord, Winner)> = Vec::new();
+        scratch.winners.clear();
+        scratch.sys_winner.clear();
+        scratch.sys_winner.resize(sys_len, usize::MAX);
+        scratch.app_winner.clear();
+        scratch.app_winner.resize(app_count, usize::MAX);
 
         // Pass 1: Security-reserved OS system bindings.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if reserved_security_reason(&sys.chord, &self.system_hotkeys).is_some()
-                && !chord_winners.iter().any(|(c, _)| *c == sys.chord)
+            if self.system_security_reserved[i]
+                && find_winner_slot(
+                    &scratch.winners,
+                    &self.system_hotkeys,
+                    &self.app_hotkeys,
+                    &sys.chord,
+                )
+                .is_none()
             {
-                chord_winners.push((
-                    sys.chord.clone(),
-                    Winner::System(
-                        i,
-                        HotkeyConflictSource::SystemBinding {
-                            binding_id: sys.id.clone(),
-                            action_label: sys.action.label(),
-                        },
-                    ),
-                ));
+                scratch.winners.push(WinnerRef::System(i));
             }
         }
 
         // Pass 2: Explicit user-overridden app registrations.
         for (idx, entry) in self.app_hotkeys.iter().enumerate() {
-            if !has_override[idx] {
+            if !scratch.has_override[idx] {
                 continue;
             }
-            if !chord_winners
-                .iter()
-                .any(|(c, _)| *c == entry.effective_chord)
-            {
-                chord_winners.push((
-                    entry.effective_chord.clone(),
-                    Winner::App(
-                        idx,
-                        HotkeyConflictSource::AppBinding {
-                            runtime_id: entry.id,
-                            owner_key: entry.owner.owner_key(),
-                            binding_id: entry.binding_id.clone(),
-                        },
-                    ),
-                ));
-            }
+            let slot = match find_winner_slot(
+                &scratch.winners,
+                &self.system_hotkeys,
+                &self.app_hotkeys,
+                &entry.effective_chord,
+            ) {
+                Some(s) => s,
+                None => {
+                    let s = scratch.winners.len();
+                    scratch.winners.push(WinnerRef::App(idx));
+                    s
+                }
+            };
+            scratch.app_winner[idx] = slot;
         }
 
         // Pass 3: Remaining non-security OS system bindings.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if !chord_winners.iter().any(|(c, _)| *c == sys.chord) {
-                chord_winners.push((
-                    sys.chord.clone(),
-                    Winner::System(
-                        i,
-                        HotkeyConflictSource::SystemBinding {
-                            binding_id: sys.id.clone(),
-                            action_label: sys.action.label(),
-                        },
-                    ),
-                ));
-            }
+            let slot = match find_winner_slot(
+                &scratch.winners,
+                &self.system_hotkeys,
+                &self.app_hotkeys,
+                &sys.chord,
+            ) {
+                Some(s) => s,
+                None => {
+                    let s = scratch.winners.len();
+                    scratch.winners.push(WinnerRef::System(i));
+                    s
+                }
+            };
+            scratch.sys_winner[i] = slot;
         }
 
         // Pass 4: Remaining ordinary app registrations.
         for (idx, entry) in self.app_hotkeys.iter().enumerate() {
-            if has_override[idx] {
+            if scratch.has_override[idx] {
                 continue;
             }
-            if !chord_winners
-                .iter()
-                .any(|(c, _)| *c == entry.effective_chord)
-            {
-                chord_winners.push((
-                    entry.effective_chord.clone(),
-                    Winner::App(
-                        idx,
-                        HotkeyConflictSource::AppBinding {
-                            runtime_id: entry.id,
-                            owner_key: entry.owner.owner_key(),
-                            binding_id: entry.binding_id.clone(),
-                        },
-                    ),
-                ));
+            let slot = match find_winner_slot(
+                &scratch.winners,
+                &self.system_hotkeys,
+                &self.app_hotkeys,
+                &entry.effective_chord,
+            ) {
+                Some(s) => s,
+                None => {
+                    let s = scratch.winners.len();
+                    scratch.winners.push(WinnerRef::App(idx));
+                    s
+                }
+            };
+            scratch.app_winner[idx] = slot;
+        }
+
+        scratch.winner_sources.clear();
+        scratch.winner_sources.resize(scratch.winners.len(), None);
+
+        for i in 0..sys_len {
+            let w_slot = scratch.sys_winner[i];
+            if !matches!(scratch.winners[w_slot], WinnerRef::System(wi) if wi == i) {
+                let src = build_winner_source(
+                    w_slot,
+                    &scratch.winners,
+                    &mut scratch.winner_sources,
+                    &self.system_hotkeys,
+                    &self.app_hotkeys,
+                );
+                self.system_shadowed_by[i] = Some(src.clone());
             }
         }
 
-        for (i, sys) in self.system_hotkeys.iter().enumerate() {
-            if let Some((_, winner)) = chord_winners.iter().find(|(c, _)| *c == sys.chord) {
-                let is_self = matches!(winner, Winner::System(wi, _) if *wi == i);
-                if !is_self {
-                    let src = match winner {
-                        Winner::System(_, s) | Winner::App(_, s) => s.clone(),
-                    };
-                    self.system_shadowed_by[i] = Some(src);
-                }
+        for idx in 0..app_count {
+            let w_slot = scratch.app_winner[idx];
+            if !matches!(scratch.winners[w_slot], WinnerRef::App(wi) if wi == idx) {
+                build_winner_source(
+                    w_slot,
+                    &scratch.winners,
+                    &mut scratch.winner_sources,
+                    &self.system_hotkeys,
+                    &self.app_hotkeys,
+                );
             }
         }
 
         for (idx, entry) in self.app_hotkeys.iter_mut().enumerate() {
-            let winner = chord_winners
-                .iter()
-                .find(|(c, _)| *c == entry.effective_chord)
-                .map(|(_, w)| w);
-            entry.status = match winner {
-                Some(Winner::App(wi, _)) if *wi == idx => {
-                    if has_override[idx] {
-                        HotkeyBindStatus::ActiveOverridden {
-                            original_chord: entry.requested_chord.clone(),
+            let w_slot = scratch.app_winner[idx];
+            match scratch.winners[w_slot] {
+                WinnerRef::App(wi) if wi == idx => {
+                    if scratch.has_override[idx] {
+                        match &mut entry.status {
+                            HotkeyBindStatus::ActiveOverridden { original_chord } => {
+                                assign_chord_in_place(original_chord, &entry.requested_chord);
+                            }
+                            _ => {
+                                entry.status = HotkeyBindStatus::ActiveOverridden {
+                                    original_chord: entry.requested_chord.clone(),
+                                };
+                            }
                         }
-                    } else {
-                        HotkeyBindStatus::Active
+                    } else if !matches!(entry.status, HotkeyBindStatus::Active) {
+                        entry.status = HotkeyBindStatus::Active;
                     }
                 }
-                Some(Winner::System(_, src)) | Some(Winner::App(_, src)) => {
-                    HotkeyBindStatus::Conflicted {
-                        blocked_by: src.clone(),
-                    }
+                WinnerRef::System(_) | WinnerRef::App(_) => {
+                    let src = scratch.winner_sources[w_slot]
+                        .as_ref()
+                        .expect("conflict winner materialized")
+                        .clone();
+                    entry.status = HotkeyBindStatus::Conflicted { blocked_by: src };
                 }
-                None => HotkeyBindStatus::Active,
-            };
+            }
         }
     }
 
-    /// Evaluates `(mods, key)` against effective system + app hotkeys and [`FocusSnapshot`].
-    pub fn dispatch(
+    /// Evaluates `(mods, key)` against effective system + app hotkeys and [`FocusSnapshot`] with
+    /// zero heap allocations, invoking either `on_system` or `on_app` for the winning binding.
+    pub fn dispatch_with<R>(
         &self,
         mods: HotkeyModifiers,
         key: &str,
         snap: &FocusSnapshot,
-    ) -> Option<HotkeyDispatchTarget> {
+        on_system: impl FnOnce(&HotkeyBinding) -> R,
+        on_app: impl FnOnce(&AppHotkeyBinding) -> R,
+    ) -> Option<R> {
         let guest_active = snap.is_guest && !snap.has_host_popover;
 
         // Reserved OS security bindings always trigger first regardless of focus.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
             if self.system_shadowed_by[i].is_none()
-                && reserved_security_reason(&sys.chord, &self.system_hotkeys).is_some()
+                && self.system_security_reserved[i]
                 && sys.chord.matches(mods, key)
             {
-                return (!guest_active || sys.intercept_in_guest)
-                    .then(|| HotkeyDispatchTarget::System(sys.clone()));
+                return (!guest_active || sys.intercept_in_guest).then(|| on_system(sys));
             }
         }
 
@@ -857,31 +1155,71 @@ impl GlobalHotkeyBroker {
                 if guest_active && !entry.intercept_in_guest {
                     return None;
                 }
-                return Some(HotkeyDispatchTarget::App {
-                    runtime_id: entry.id,
-                    owner: entry.owner.clone(),
-                    binding_id: entry.binding_id.clone(),
-                    action_id: entry.action_id.clone(),
-                    chord: entry.effective_chord.clone(),
-                    intercept_in_guest: entry.intercept_in_guest,
-                });
+                return Some(on_app(entry));
             }
         }
 
         // Active non-shadowed system bindings.
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
             if self.system_shadowed_by[i].is_none() && sys.chord.matches(mods, key) {
-                return (!guest_active || sys.intercept_in_guest)
-                    .then(|| HotkeyDispatchTarget::System(sys.clone()));
+                return (!guest_active || sys.intercept_in_guest).then(|| on_system(sys));
             }
         }
 
         None
     }
 
-    /// Returns all active conflict diagnostics across system and app runtime bindings.
-    pub fn conflicts(&self) -> Vec<HotkeyConflictDiagnostic> {
-        let mut out = Vec::new();
+    /// Evaluates `(mods, key)` against effective system + app hotkeys and [`FocusSnapshot`].
+    pub fn dispatch(
+        &self,
+        mods: HotkeyModifiers,
+        key: &str,
+        snap: &FocusSnapshot,
+    ) -> Option<HotkeyDispatchTarget> {
+        self.dispatch_with(
+            mods,
+            key,
+            snap,
+            |sys| HotkeyDispatchTarget::System(sys.clone()),
+            |entry| HotkeyDispatchTarget::App {
+                runtime_id: entry.id,
+                owner: entry.owner.clone(),
+                binding_id: entry.binding_id.clone(),
+                action_id: entry.action_id.clone(),
+                chord: entry.effective_chord.clone(),
+                intercept_in_guest: entry.intercept_in_guest,
+            },
+        )
+    }
+
+    /// Visits active conflict diagnostics `(shadowed_kind, shadowed_id, shadowed_owner, chord, winner)`
+    /// with zero heap allocations.
+    pub fn visit_conflicts(
+        &self,
+        mut visitor: impl FnMut(&str, &str, Option<&DesktopOwner>, &HotkeyChord, &HotkeyConflictSource),
+    ) {
+        for (i, sys) in self.system_hotkeys.iter().enumerate() {
+            if let Some(winner) = &self.system_shadowed_by[i] {
+                visitor("system", &sys.id, None, &sys.chord, winner);
+            }
+        }
+        for entry in &self.app_hotkeys {
+            if let HotkeyBindStatus::Conflicted { blocked_by } = &entry.status {
+                visitor(
+                    "app",
+                    &entry.binding_id,
+                    Some(&entry.owner),
+                    &entry.effective_chord,
+                    blocked_by,
+                );
+            }
+        }
+    }
+
+    /// Populates `out` with all active conflict diagnostics, reusing existing `out` vector
+    /// capacity across calls.
+    pub fn conflicts_into(&self, out: &mut Vec<HotkeyConflictDiagnostic>) {
+        out.clear();
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
             if let Some(winner) = &self.system_shadowed_by[i] {
                 out.push(HotkeyConflictDiagnostic {
@@ -904,12 +1242,20 @@ impl GlobalHotkeyBroker {
                 });
             }
         }
+    }
+
+    /// Returns all active conflict diagnostics across system and app runtime bindings.
+    pub fn conflicts(&self) -> Vec<HotkeyConflictDiagnostic> {
+        let mut out = Vec::new();
+        self.conflicts_into(&mut out);
         out
     }
 
-    /// Returns the combined effective system + app hotkey table for inspection and HTTP status.
-    pub fn snapshot(&self) -> Vec<HotkeySnapshotEntry> {
-        let mut out = Vec::with_capacity(self.system_hotkeys.len() + self.app_hotkeys.len());
+    /// Populates `out` with the combined effective system + app hotkey table, reusing existing
+    /// vector capacity.
+    pub fn snapshot_into(&self, out: &mut Vec<HotkeySnapshotEntry>) {
+        out.clear();
+        out.reserve(self.system_hotkeys.len() + self.app_hotkeys.len());
         for (i, sys) in self.system_hotkeys.iter().enumerate() {
             let blocked_by = self.system_shadowed_by[i].clone();
             out.push(HotkeySnapshotEntry {
@@ -920,8 +1266,7 @@ impl GlobalHotkeyBroker {
                 action: sys.action.label(),
                 intercept_in_guest: sys.intercept_in_guest,
                 active: blocked_by.is_none(),
-                security_reserved: reserved_security_reason(&sys.chord, &self.system_hotkeys)
-                    .is_some(),
+                security_reserved: self.system_security_reserved[i],
                 blocked_by,
             });
         }
@@ -942,6 +1287,76 @@ impl GlobalHotkeyBroker {
                 blocked_by,
             });
         }
+    }
+
+    /// Returns the combined effective system + app hotkey table for inspection and HTTP status.
+    pub fn snapshot(&self) -> Vec<HotkeySnapshotEntry> {
+        let mut out = Vec::with_capacity(self.system_hotkeys.len() + self.app_hotkeys.len());
+        self.snapshot_into(&mut out);
         out
     }
+}
+
+#[inline]
+fn assign_chord_in_place(dst: &mut HotkeyChord, src: &HotkeyChord) {
+    dst.mods = src.mods;
+    if dst.key != src.key {
+        dst.key.clear();
+        dst.key.push_str(&src.key);
+    }
+}
+
+#[inline]
+fn winner_chord<'a>(
+    w: WinnerRef,
+    sys: &'a [HotkeyBinding],
+    apps: &'a [AppHotkeyBinding],
+) -> &'a HotkeyChord {
+    match w {
+        WinnerRef::System(i) => &sys[i].chord,
+        WinnerRef::App(i) => &apps[i].effective_chord,
+    }
+}
+
+#[inline]
+fn find_winner_slot(
+    winners: &[WinnerRef],
+    sys: &[HotkeyBinding],
+    apps: &[AppHotkeyBinding],
+    chord: &HotkeyChord,
+) -> Option<usize> {
+    winners.iter().position(|&w| {
+        let wc = winner_chord(w, sys, apps);
+        wc.mods == chord.mods && wc.key == chord.key
+    })
+}
+
+fn build_winner_source<'a>(
+    slot: usize,
+    winners: &[WinnerRef],
+    cache: &'a mut [Option<HotkeyConflictSource>],
+    sys: &[HotkeyBinding],
+    apps: &[AppHotkeyBinding],
+) -> &'a HotkeyConflictSource {
+    if cache[slot].is_none() {
+        let built = match winners[slot] {
+            WinnerRef::System(si) => {
+                let s = &sys[si];
+                HotkeyConflictSource::SystemBinding {
+                    binding_id: s.id.clone(),
+                    action_label: s.action.label(),
+                }
+            }
+            WinnerRef::App(ai) => {
+                let a = &apps[ai];
+                HotkeyConflictSource::AppBinding {
+                    runtime_id: a.id,
+                    owner_key: a.owner.owner_key(),
+                    binding_id: a.binding_id.clone(),
+                }
+            }
+        };
+        cache[slot] = Some(built);
+    }
+    cache[slot].as_ref().expect("populated source")
 }

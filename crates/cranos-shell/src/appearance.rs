@@ -14,12 +14,27 @@ const PICTURE: (f32, f32) = (112.0, 72.0);
 const RING: f32 = 3.0;
 const DOT: f32 = 18.0;
 
-fn title(name: &str) -> String {
-    let mut letters = name.chars();
-    letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+fn appearance_meta(appearance: Appearance) -> (&'static str, &'static str) {
+    match appearance {
+        Appearance::Dark => ("Dark", "look:dark"),
+        Appearance::Light => ("Light", "look:light"),
+    }
 }
 
-/// Small desktop with one window in the colors of `appearance`.
+fn accent_meta(accent: Accent) -> (&'static str, &'static str) {
+    match accent {
+        Accent::Blue => ("Blue", "accent:blue"),
+        Accent::Purple => ("Purple", "accent:purple"),
+        Accent::Pink => ("Pink", "accent:pink"),
+        Accent::Red => ("Red", "accent:red"),
+        Accent::Orange => ("Orange", "accent:orange"),
+        Accent::Yellow => ("Yellow", "accent:yellow"),
+        Accent::Green => ("Green", "accent:green"),
+        Accent::Graphite => ("Graphite", "accent:graphite"),
+    }
+}
+
+// Small desktop with one window in the colors of `appearance`.
 fn draw_desktop(scope: &mut dyn DrawScope, appearance: Appearance, accent: Accent) {
     let p = palette_of(DesktopLook { appearance, accent });
     let area = |x: f32, y: f32, width: f32, height: f32| Rect { x, y, width, height };
@@ -42,7 +57,7 @@ fn draw_desktop(scope: &mut dyn DrawScope, appearance: Appearance, accent: Accen
 #[composable]
 fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
     let p = palette();
-    let name = title(appearance.as_str());
+    let (name, tag) = appearance_meta(appearance);
     let picture = rememberMutableStateOf(|| {
         let (width, height) = (PICTURE.0 as u32 * 2, PICTURE.1 as u32 * 2);
         ImageBitmap::from_rgba8(width, height, wallpaper::render(appearance, width, height)).ok()
@@ -60,8 +75,8 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
             let ring = if selected { p.accent } else { Color::TRANSPARENT };
             Button(
                 Modifier::empty()
-                    .test_tag(format!("look:{}", appearance.as_str()))
-                    .content_description(name.clone())
+                    .test_tag(tag)
+                    .content_description(name)
                     .semantics(move |c| c.selected = Some(selected))
                     .size_points(PICTURE.0 + 2.0 * RING, PICTURE.1 + 2.0 * RING)
                     .border(RING, ring, RoundedCornerShape::uniform(radius::GROUP))
@@ -88,7 +103,7 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
                 },
             );
             let style = if selected { strong(p.label, size::CAPTION) } else { text(p.label_secondary, size::CAPTION) };
-            Text(name.clone(), Modifier::empty(), style);
+            Text(name, Modifier::empty(), style);
         },
     );
 }
@@ -96,12 +111,13 @@ fn LookCard(appearance: Appearance, accent: Accent, selected: bool, on_select: i
 #[composable]
 fn AccentDot(accent: Accent, selected: bool, on_select: impl Fn() + 'static) {
     let p = palette();
+    let (name, tag) = accent_meta(accent);
     let color = accent_color(accent, crate::theme::appearance());
     let mark = palette_of(DesktopLook { appearance: crate::theme::appearance(), accent }).on_accent;
     Button(
         Modifier::empty()
-            .test_tag(format!("accent:{}", accent.as_str()))
-            .content_description(title(accent.as_str()))
+            .test_tag(tag)
+            .content_description(name)
             .semantics(move |c| c.selected = Some(selected))
             .size_points(DOT + 6.0, DOT + 6.0)
             .rounded_corners(radius::PILL)
@@ -135,7 +151,7 @@ pub fn LookPicker(look: DesktopLook, on_change: impl Fn(DesktopLook) + 'static) 
         });
         Separator(0.0);
         let change = Rc::clone(&on_change);
-        GroupRow("Accent Color".into(), title(look.accent.as_str()), move || {
+        GroupRow("Accent Color".into(), accent_meta(look.accent).0.into(), move || {
             Row(Modifier::empty(), RowSpec::default(), {
                 let change = Rc::clone(&change);
                 move || {

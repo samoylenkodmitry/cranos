@@ -19,16 +19,36 @@ pub const WIDTH: f32 = 7.0 * CELL_W + 2.0 * space::M;
 pub const HEIGHT: f32 =
     2.0 * space::M + 2.0 * LINE_H + 2.0 * metric::CONTROL_H + (WEEKS as f32 + 1.0) * CELL_H + 4.0 * space::S;
 
+const DAY_LABELS: [&str; 32] = [
+    "", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+];
+
+/// Static label for an optional calendar day (`1..=31`), or `""` when empty.
+pub fn day_label(day: Option<u8>) -> &'static str {
+    day.and_then(|d| DAY_LABELS.get(usize::from(d)).copied()).unwrap_or("")
+}
+
+/// Computes the 6x7 day grid for `page` with zero heap allocations.
+pub fn month_grid(page: Month) -> [Option<u8>; 42] {
+    let lead = page.lead();
+    let days = page.days();
+    core::array::from_fn(|place| {
+        ((place as u8) + 1)
+            .checked_sub(lead)
+            .filter(|day| (1..=days).contains(day))
+    })
+}
+
 #[composable]
-fn Cell(value: String, ink: Color, fill: Color, bold: bool, tag: &'static str) {
+fn Cell(value: &'static str, ink: Color, fill: Color, bold: bool, tag: &'static str) {
     let place = Modifier::empty().size_points(CELL_W, CELL_H);
     Box(place, BoxSpec::default().content_alignment(Alignment::CENTER), move || {
         let mark = Modifier::empty().size_points(CELL_H, CELL_H).background(fill).rounded_corners(radius::PILL);
         let mark = if tag.is_empty() { mark } else { mark.test_tag(tag) };
-        let value = value.clone();
         Box(mark, BoxSpec::default().content_alignment(Alignment::CENTER), move || {
             let style = if bold { strong(ink, size::BODY) } else { text(ink, size::BODY) };
-            Text(value.clone(), Modifier::empty(), style);
+            Text(value, Modifier::empty(), style);
         });
     });
 }
@@ -44,6 +64,7 @@ pub fn Calendar(
 ) {
     let on_page: Rc<dyn Fn(Month)> = Rc::new(on_page);
     let on_settings = Rc::new(on_settings);
+    let grid = month_grid(page);
     Column(
         Modifier::empty().fill_max_size().padding(space::M),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
@@ -51,9 +72,9 @@ pub fn Calendar(
             let p = palette();
             let zone = zone.clone();
             Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
-                let line = || Modifier::empty().fill_max_width().height(LINE_H);
-                Label(now.long_date(), strong(p.label, size::BODY), line());
-                Label(zone.clone(), text(p.label_secondary, size::CAPTION), line());
+                let line = Modifier::empty().fill_max_width().height(LINE_H);
+                Label(now.long_date(), strong(p.label, size::BODY), line.clone());
+                Label(zone.clone(), text(p.label_secondary, size::CAPTION), line);
             });
             let on_page = Rc::clone(&on_page);
             Row(
@@ -73,20 +94,16 @@ pub fn Calendar(
             Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
                 Row(Modifier::empty(), RowSpec::default(), move || {
                     for day in ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"] {
-                        Cell(day.into(), p.label_tertiary, Color::TRANSPARENT, false, "");
+                        Cell(day, p.label_tertiary, Color::TRANSPARENT, false, "");
                     }
                 });
-                for week in 0..WEEKS {
+                let same_month = page == now.month();
+                for week in 0..usize::from(WEEKS) {
                     Row(Modifier::empty().height(CELL_H), RowSpec::default(), move || {
-                        for place in week * 7..week * 7 + 7 {
-                            let day = (place + 1).checked_sub(page.lead()).filter(|day| (1..=page.days()).contains(day));
-                            let today = page == now.month() && day == Some(now.day);
-                            let (ink, fill) = match today {
-                                true => (p.on_accent, p.accent),
-                                false => (p.label, Color::TRANSPARENT),
-                            };
-                            let value = day.map_or_else(String::new, |day| day.to_string());
-                            Cell(value, ink, fill, today, if today { "calendar:today" } else { "" });
+                        for &day in &grid[week * 7..week * 7 + 7] {
+                            let today = same_month && day == Some(now.day);
+                            let (ink, fill) = if today { (p.on_accent, p.accent) } else { (p.label, Color::TRANSPARENT) };
+                            Cell(day_label(day), ink, fill, today, if today { "calendar:today" } else { "" });
                         }
                     });
                 }

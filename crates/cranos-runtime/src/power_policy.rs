@@ -300,51 +300,85 @@ pub const fn evaluate_cpu_temp_sample(
     }
 }
 
+/// The temperature of a card on the scale of its maker, by which the limits below stand.
+///
+/// The controller of a laptop has this scale. It follows the load within a second, but it gives a new value only each
+/// 5 s. The sensor in the card misses the fast part: on a laptop with an RTX 2070 it gave 4 C less at rest and 11 C
+/// less at full work. So it counts only for a computer without a controller, with the larger difference.
+pub fn card_temperature(controller_c: Option<u8>, sensor_c: Option<f32>) -> Option<f32> {
+    controller_c.map(f32::from).or(sensor_c.map(|c| c + 11.0))
+}
+
 /// Use raw validated samples. The display average can lag a fast temperature rise.
 /// A missed read cannot release a pause. Cards without a sensor start unpaused.
 ///
-/// `controller_c` comes from the controller of a laptop. It can be 5 s old, but a card cools within one second.
-/// So the sensor in the card decides when it answers, and the controller still stops the model at 90 C.
-pub fn gpu_cooling(was_cooling: bool, controller_c: Option<u8>, sensor_c: Option<f32>) -> bool {
-    match (sensor_c, controller_c) {
-        (Some(_), Some(90..)) => true,
-        (Some(c), _) if c >= 88.0 => true,
-        (Some(c), _) if c <= 85.0 => false,
-        (None, Some(88..)) => true,
-        (None, Some(..=85)) => false,
+/// The driver of the maker reduces the clock from 87 C on. With quiet fans it held a laptop between 88 and 90 C.
+/// [`ModelPace`] does the same work here, so this pause is for a card that gets warmer all the same.
+pub fn gpu_cooling(was_cooling: bool, card_c: Option<f32>) -> bool {
+    match card_c {
+        Some(c) if c >= 90.0 => true,
+        Some(c) if c <= 85.0 => false,
         _ => was_cooling,
     }
 }
 
-/// The share of the time in which the model may use a card. A warm card gets a part of the work, so that it stays
-/// below the pause of [`gpu_cooling`]. A card without a sensor of its own has no pace.
-pub fn model_share(sensor_c: Option<f32>) -> f32 {
-    sensor_c.map_or(1.0, |c| (1.0 - (c - 86.5) / 1.5).clamp(0.2, 1.0))
-}
-
-/// The rests of the model between two pieces of work of the card.
-#[derive(Default)]
+/// The rests of the model between two pieces of work of the card. A warm card gets a part of the work, so that it
+/// stays below the pause of [`gpu_cooling`].
 pub struct ModelPace {
     began_ns: u64,
     rests_until_ns: u64,
+    /// The share of the time in which the model may use the card.
+    share: f32,
+    warmth: usize,
+    stepped_ns: u64,
+    rested_ns: u64,
+}
+
+impl Default for ModelPace {
+    fn default() -> Self {
+        Self { began_ns: 0, rests_until_ns: 0, share: 1.0, warmth: 0, stepped_ns: 0, rested_ns: 0 }
+    }
 }
 
 impl ModelPace {
     /// More time than this between two calls is a pause of the model and no work.
     const LONGEST_WORK_NS: u64 = 1_000_000_000;
+    /// The controller of a laptop gives a new value each 5 s.
+    const STEP_NS: u64 = 5_000_000_000;
+    /// The change of the share below 88 C, at 88 C, at 89 C and from 90 C on.
+    const STEPS: [f32; 4] = [0.1, 0.02, -0.05, -0.3];
 
     /// True when the next piece of work may begin. The caller asks only while the card has no work of the model.
-    pub fn may_begin(&mut self, now_ns: u64, share: impl FnOnce() -> f32) -> bool {
+    pub fn may_begin(&mut self, now_ns: u64, card_c: impl FnOnce() -> Option<f32>) -> bool {
         let began = core::mem::take(&mut self.began_ns);
         let work = now_ns.saturating_sub(began);
         if began != 0 && work < Self::LONGEST_WORK_NS {
-            self.rests_until_ns = now_ns + (work as f32 * (1.0 / share() - 1.0)) as u64;
+            self.look(now_ns, card_c());
+            let rest = (work as f32 * (1.0 / self.share - 1.0)) as u64;
+            self.rests_until_ns = now_ns + rest;
+            self.rested_ns += rest;
         }
         let begins = now_ns >= self.rests_until_ns;
         if begins {
             self.began_ns = now_ns;
         }
         begins
+    }
+
+    /// Fits the share to the temperature. A pause of the model needs this call too, because its cause is the warmest
+    /// value. A warmer card counts at once. Otherwise one value counts once.
+    pub fn look(&mut self, now_ns: u64, card_c: Option<f32>) {
+        let Some(card_c) = card_c else { return };
+        let warmth = [88.0, 89.0, 90.0].iter().filter(|&&from| card_c >= from).count();
+        if warmth > self.warmth || now_ns.saturating_sub(self.stepped_ns) >= Self::STEP_NS {
+            (self.warmth, self.stepped_ns) = (warmth, now_ns);
+            self.share = (self.share + Self::STEPS[warmth]).clamp(0.2, 1.0);
+        }
+    }
+
+    /// The share of the time for the model, and the time of all its rests.
+    pub fn share_and_rests(&self) -> (f32, u64) {
+        (self.share, self.rested_ns)
     }
 }
 

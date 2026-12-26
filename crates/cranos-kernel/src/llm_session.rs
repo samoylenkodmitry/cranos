@@ -13,7 +13,7 @@ use cranos_runtime::kernel_session_docs_hotpath::{
     push_tool_context_full_notice, token_prefix_lcp,
 };
 use cranos_runtime::model_load::UploadPriority;
-use cranos_runtime::power_policy::{ModelPace, model_share};
+use cranos_runtime::power_policy::ModelPace;
 use cranos_runtime::vram_layout::{discard_utf8_stream, push_utf8_stream_into};
 
 use crate::cpu;
@@ -2141,14 +2141,18 @@ impl LlmSession {
         // An upload or recovery can attach a GPU during this step. Check again before
         // submitting a batch. A pause keeps the channel, weights and KV cache intact.
         if self.is_busy() && self.inference.gpu_paused() {
+            self.pace.look(cpu::now_nanos(), crate::power::card_c());
             self.compute_pool_claim = None;
             return StepResult::empty();
         }
         // The card has no work of the model here. A warm card rests for some milliseconds.
         if self.is_busy()
             && self.inference.gpu_attached()
-            && !self.pace.may_begin(cpu::now_nanos(), || model_share(crate::nvgpu::sensor_c()))
+            && !self.pace.may_begin(cpu::now_nanos(), crate::power::card_c)
         {
+            let (share, rests_ns) = self.pace.share_and_rests();
+            crate::power::MODEL_PACE.0.store((share * 100.0) as u8, core::sync::atomic::Ordering::Relaxed);
+            crate::power::MODEL_PACE.1.store(rests_ns / 1_000_000, core::sync::atomic::Ordering::Relaxed);
             return StepResult::empty();
         }
         if self.is_busy()

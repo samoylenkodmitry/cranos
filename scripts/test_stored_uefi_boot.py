@@ -152,14 +152,14 @@ def check_steps(seen: list[dict], what: str, in_time: bool = True) -> None:
         assert min(rates) > 0 and max(rates) < 1.1 * min(rates), f"{what}: {name} runs unevenly {rates}"
 
 
-def check_goes_on(base: dict, container: Run, what: str) -> None:
+def check_goes_on(base: dict, container: Run, what: str, longest_step: float = 2) -> None:
     """The container continues where the stored guest stopped. The pause of the test does not count."""
     first = container.seen[0]
     print(f"{what}: first line after {container.first_line_after:.3f} s, count {first['n']}", flush=True)
     assert first["born"] == base["born"] and first["n"] > 1, f"{what}: the program began again: {first}"
     check_steps([base, first], what)
     pause = (first["ref"] - base["ref"]) / 1e7
-    assert 0 < pause < 2, f"{what}: the clock of the guest jumped by {pause} s"
+    assert 0 < pause < longest_step, f"{what}: the clock of the guest jumped by {pause} s"
     for name in ("tsc", "hpet"):
         assert first[name] > base[name], f"{what}: {name} went back"
     behind = (int(time.time()) - first["clock"]) % 86400

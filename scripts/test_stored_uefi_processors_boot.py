@@ -82,6 +82,8 @@ def control(tmp: Path, image: Path, what: str) -> None:
 
 def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
     what = "guest that works" if works else "guest that sleeps"
+    # Two processors on one core take turns of 2 ms, and each step has many meetings of them.
+    patience = 60 if in_time else 240
     cranos.call("/config", {"time_zone": "UTC"})
     base = Run(cranos, image=image)
     base.until(lambda seen: seen[-1]["n"] >= 9)
@@ -92,9 +94,10 @@ def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
     print(f"{what}: stored copy {stored}", flush=True)
 
     one = Run(cranos, image=image)
-    state = one.until(lambda seen: seen[-1]["n"] >= last["n"] + 25)
+    state = one.until(lambda seen: True)
     assert state["started_from"] == "copy", state["copy_refused"]
-    check_goes_on(last, one, f"first container of the {what}")
+    check_goes_on(last, one, f"first container of the {what}", 2 if in_time else 5)
+    state = one.until(lambda seen: seen[-1]["n"] >= last["n"] + 25, patience)
     check_steps(one.seen, f"first container of the {what}", in_time)
     check_both(one.text, f"first container of the {what}", 24)
     print(f"{state['memory_copies']} copies of memory, {state['memory_copied_mib']} MiB", flush=True)
@@ -102,11 +105,11 @@ def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
 
     # CranOS copies the pages that the first container changed before this one runs. Its later steps meet new ones.
     two = Run(cranos, image=image)
-    two.until(lambda seen: seen[-1]["n"] >= last["n"] + 50)
+    two.until(lambda seen: seen[-1]["n"] >= last["n"] + 50, patience)
     check_steps(two.seen, f"second container of the {what}", in_time)
     check_both(two.text, f"second container of the {what}", 49)
     if not works:
-        state = two.until(lambda seen: seen[-1]["born"] != last["born"] and seen[-1]["n"] >= 10, 120)
+        state = two.until(lambda seen: seen[-1]["born"] != last["born"] and seen[-1]["n"] >= 10, 2 * patience)
         assert state["warm_resets"] == 1, state["warm_resets"]
     cranos.stop()
     assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == stored["hash"], "a container changed the stored copy"
@@ -138,9 +141,10 @@ def without_the_second(cranos: Cranos, image: str, what: str, in_time: bool) -> 
     quick(begin, "the store")
     assert state["shutdown_reason"] == "stored", state["store_error"]
     one = Run(cranos, image=image)
-    state = goes_on(one, RESET_AT - 1)
+    state = one.until(lambda seen: True)
     assert state["started_from"] == "copy", state["copy_refused"]
-    check_goes_on(base.seen[-1], one, what)
+    check_goes_on(base.seen[-1], one, what, 2 if in_time else 5)
+    goes_on(one, RESET_AT - 1)
     state = one.until(lambda seen: seen[-1]["born"] != base.seen[-1]["born"] and seen[-1]["n"] >= 9, 120)
     assert state["warm_resets"] == 1, state["warm_resets"]
     begin = time.monotonic()

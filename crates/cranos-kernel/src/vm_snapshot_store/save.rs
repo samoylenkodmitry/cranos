@@ -44,6 +44,7 @@ use cranos_runtime::checkpoint;
 use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::linux_base;
 use cranos_runtime::packed_chunk::CHUNK;
+use cranos_runtime::session_end::Hold;
 use cranos_runtime::store_keys::Kind;
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, SnapshotManifest, SnapshotStoreIndex, SnapshotStoreSlot, encode_manifest,
@@ -153,6 +154,12 @@ pub fn step() -> bool {
     removals.retain_mut(|work| work.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
     let removing = !removals.is_empty();
     REMOVALS.lock().splice(0..0, removals);
+    if removing {
+        // These works get no step during a removal, because zeros must not land on a copy that the disk still names.
+        // Such a work can have the turn for the index, and the removal needs it.
+        close::stop();
+        wipe::stop();
+    }
     let creating = super::create::step() | removing;
     // A poll can reach the other functions of this file, so it runs without the lock.
     let next = JOBS.lock().pop_front();
@@ -161,12 +168,11 @@ pub fn step() -> bool {
         crate::spare_work::help(now_nanos() + super::STEP_NS);
         if super::create::is_ending() {
             close::stop();
-            wipe::stop();
-            return creating;
+            return creating || wipe::step(true);
         }
         super::find_lost();
         // The store closes for the growth and then forgets the heads of removed copies, so this work comes last.
-        return creating || super::closed::step() || close::step() || wipe::step() || super::grow::step();
+        return creating || super::closed::step() || close::step() || wipe::step(false) || super::grow::step();
     };
     // The copy can take a block that gets zeros or an older copy now.
     close::stop();
@@ -182,11 +188,10 @@ pub fn step() -> bool {
     true
 }
 
-/// Lists the copies that a restart would lose now. The first one is on its way to the disk.
-pub fn busy() -> Vec<Saving> {
+/// The copies on their way to the disk. The first one runs.
+fn copies() -> Vec<Saving> {
     let mut done = DONE_MIB.load(Ordering::Relaxed);
-    let jobs = JOBS.lock();
-    let mut list: Vec<Saving> = jobs
+    JOBS.lock()
         .iter()
         .map(|job| Saving {
             label: job
@@ -197,7 +202,12 @@ pub fn busy() -> Vec<Saving> {
             done_mib: core::mem::take(&mut done).min(job.total_mib),
             total_mib: job.total_mib,
         })
-        .collect();
+        .collect()
+}
+
+/// Lists the copies that a restart would lose now.
+pub fn busy() -> Vec<Saving> {
+    let mut list = copies();
     if list.is_empty() && super::create::is_running() {
         let (done_mib, total_mib) = super::create::progress_mib().unwrap_or((0, 0));
         list.push(Saving {
@@ -249,13 +259,18 @@ pub fn cancel_prepared() {
     prepared.iter().for_each(|key| cancel(key));
 }
 
-/// Returns true while a copy or a removal can still reach the disk. The last eject before a restart waits for it.
-/// Nobody starts the storage service at that time, so a store that waits for a new one never opens.
-pub fn holds_eject(service_runs: bool) -> bool {
-    let waits = !JOBS.lock().is_empty() || !REMOVALS.lock().is_empty() || wipe::has_heads();
-    crate::prepare::is_running()
-        || (waits && (service_runs || !STORE_COMES.load(Ordering::Acquire)))
-        || (service_runs && (super::create::is_running() || super::grow::is_away()))
+/// The last eject before a restart waits for these works. [`step`] and [`crate::prepare::poll`] bring each one to its
+/// end. Nobody starts the storage service at that time, so a store that waits for a new one never opens.
+pub fn holds(service_runs: bool) -> Vec<Hold> {
+    let mut holds = Vec::new();
+    if service_runs || !STORE_COMES.load(Ordering::Acquire) {
+        holds.extend(copies().into_iter().map(|copy| Hold::Copy(copy.label)));
+        holds.extend((!REMOVALS.lock().is_empty()).then_some(Hold::List));
+        holds.extend(wipe::has_heads().then_some(Hold::OldMemory));
+    }
+    holds.extend((service_runs && (super::create::is_running() || super::grow::is_away())).then_some(Hold::File));
+    holds.extend(crate::prepare::is_running().then_some(Hold::Prepared));
+    holds
 }
 
 /// Ends all jobs. These programs start fresh after a restart.

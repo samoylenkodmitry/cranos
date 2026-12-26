@@ -108,14 +108,51 @@ pub struct Program {
     pub picture: Option<u64>,
 }
 
+/// Why the volumes cannot save yet. Each reason ends by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// The memory of this closed program goes to a disk.
+    Copy(String),
+    /// The list of the kept programs goes to a disk.
+    List,
+    /// The old memory of closed programs leaves a disk.
+    OldMemory,
+    /// CranOS makes the file for the memory of closed programs, or makes it larger.
+    File,
+    /// A program that CranOS started without a person ends.
+    Prepared,
+}
+
+impl Hold {
+    fn what(&self) -> String {
+        match self {
+            Self::Copy(name) => format!("{name} is being saved and comes back at the next start."),
+            Self::List => "CranOS saves the list of the closed programs.".into(),
+            Self::OldMemory => "CranOS deletes old memory of closed programs from the disk.".into(),
+            Self::File => "CranOS makes room on the disk for the memory of closed programs.".into(),
+            Self::Prepared => "CranOS ends a program that it started in the background.".into(),
+        }
+    }
+
+    /// The panel also says what a click on "Restart Anyway" leaves behind.
+    fn line(&self) -> String {
+        let rest = match self {
+            Self::List => " Without this a program that has quit can come back.",
+            Self::OldMemory => " Without this a part of it stays there.",
+            Self::Copy(_) | Self::File | Self::Prepared => "",
+        };
+        self.what() + rest
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Disks {
     /// Nothing has to be saved, or everything is saved.
     Clean,
     /// Changes can be in memory. [`Step::Eject`] starts the save.
     InUse,
-    /// The memory of these closed programs still goes to a disk. The volumes save after it.
-    Copying(Vec<String>),
+    /// The volumes save after this. The list has at least one reason.
+    Held(Vec<Hold>),
     Saving,
     /// A text for the person.
     Failed(String),
@@ -139,7 +176,7 @@ pub enum Step {
     Stop(u64),
     /// Save the volumes of the storage service and stop it.
     Eject,
-    /// Forget the copies of [`Disks::Copying`]. These programs start new.
+    /// End everything in [`Disks::Held`] at once. The programs without a copy start new.
     DropCopies,
     Finish(Goal),
 }
@@ -330,7 +367,7 @@ impl Member {
 #[derive(Clone, Debug)]
 enum Phase {
     Programs,
-    /// `drop_copies`: the click was about [`Disks::Copying`]. The volumes still save.
+    /// `drop_copies`: the click was about [`Disks::Held`]. The volumes still save.
     Disks { since: u64, anyway: bool, drop_copies: bool },
     Finished,
 }
@@ -508,7 +545,7 @@ impl SessionEnd {
     pub fn anyway(&mut self, now: u64) {
         let Some(run) = &mut self.run else { return };
         if let Phase::Disks { anyway, drop_copies, .. } = &mut run.phase {
-            let copies = matches!(run.disks, Disks::Copying(_));
+            let copies = matches!(run.disks, Disks::Held(_));
             *(if copies { drop_copies } else { anyway }) = true;
         }
         run.accept(now);
@@ -599,7 +636,10 @@ impl Run {
         let open = self.open();
         let why = match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => why.clone(),
-            (Phase::Disks { .. }, Disks::Copying(_)) => format!("CranOS still saves {}.", names(&open)),
+            (Phase::Disks { .. }, Disks::Held(holds)) => match holds.iter().find(|hold| !matches!(hold, Hold::Copy(_))) {
+                Some(hold) => hold.what(),
+                None => format!("CranOS still saves {}.", names(&open)),
+            },
             _ => format!("{} still {}.", names(&open), if open.len() > 1 { "run" } else { "runs" }),
         };
         format!("The computer did not {what}. {why}")
@@ -631,7 +671,7 @@ impl Run {
     fn can_cancel(&self) -> bool {
         match self.phase {
             Phase::Programs => true,
-            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_) | Disks::Copying(_)),
+            Phase::Disks { .. } => matches!(self.disks, Disks::Failed(_) | Disks::Held(_)),
             Phase::Finished => false,
         }
     }
@@ -639,7 +679,10 @@ impl Run {
     fn open(&self) -> Vec<String> {
         match (&self.phase, &self.disks) {
             (Phase::Disks { .. }, Disks::Failed(why)) => return alloc::vec![why.clone()],
-            (Phase::Disks { .. }, Disks::Copying(names)) => return names.clone(),
+            (Phase::Disks { .. }, Disks::Held(holds)) => {
+                let name = |hold: &Hold| if let Hold::Copy(name) = hold { name.clone() } else { hold.what() };
+                return holds.iter().map(name).collect();
+            }
             _ => {}
         }
         self.members.iter().map(|member| member.program.name.clone()).collect()
@@ -665,7 +708,7 @@ impl Run {
         }
         if let Phase::Disks { since, drop_copies, .. } = &mut self.phase {
             let clicked = core::mem::take(drop_copies);
-            if matches!(self.disks, Disks::Copying(_)) {
+            if matches!(self.disks, Disks::Held(_)) {
                 // The time of a slow disk starts after the copies.
                 *since = now;
                 steps.extend(clicked.then_some(Step::DropCopies));
@@ -721,9 +764,8 @@ impl Run {
                 view.lines.push(why.clone());
                 view.anyway = Some(force);
             }
-            (Phase::Disks { .. }, Disks::Copying(names)) => {
-                let line = |name| format!("{name} is being saved and comes back at the next start.");
-                view.lines.extend(names.iter().map(line));
+            (Phase::Disks { .. }, Disks::Held(holds)) => {
+                view.lines.extend(holds.iter().map(Hold::line));
                 view.anyway = Some(force);
             }
             (Phase::Disks { since, .. }, Disks::Saving | Disks::InUse) => {

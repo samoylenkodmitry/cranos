@@ -36,8 +36,15 @@ const TRIES: u64 = 3;
 type Work = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
 
 static RULES: SpinMutex<Rules> = SpinMutex::new(Rules::unknown());
-/// The number of its store, and the work.
-static WORK: SpinMutex<Option<(u64, Work)>> = SpinMutex::new(None);
+struct Running {
+    /// The number of its store.
+    number: u64,
+    /// It only clears the heads of removed copies.
+    is_short: bool,
+    work: Work,
+}
+
+static WORK: SpinMutex<Option<Running>> = SpinMutex::new(None);
 /// The number of the store and the end of the zeros in it.
 static WIPED: SpinMutex<(u64, u64)> = SpinMutex::new((u64::MAX, 0));
 /// The store with this number needs no wipe after so many changes.
@@ -111,24 +118,27 @@ pub(super) fn has_failed() -> bool {
     FAILED.load(Ordering::Relaxed) >= TRIES && is_due()
 }
 
-fn begin() -> Option<(u64, Work)> {
+fn begin(is_ending: bool) -> Option<Running> {
     let number = STORE.lock().as_ref()?.number;
-    let work: Work = if has_heads() {
+    let is_short = has_heads();
+    let work: Work = if is_short {
         Box::pin(clear_heads())
-    } else if FAILED.load(Ordering::Relaxed) < TRIES && is_due() {
+    } else if !is_ending && FAILED.load(Ordering::Relaxed) < TRIES && is_due() {
         Box::pin(wipe())
     } else {
         return None;
     };
-    Some((number, work))
+    Some(Running { number, is_short, work })
 }
 
-/// Does one short step. Returns false when it has nothing to do.
-pub(super) fn step() -> bool {
-    let work = WORK.lock().take();
-    let Some((number, mut work)) = work.or_else(begin) else { return false };
-    match work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Pending => *WORK.lock() = Some((number, work)),
+/// Does one short step. Returns false when it has nothing to do. `is_ending`: the computer restarts soon. This
+/// waits for the heads. The wipe of all free blocks takes long, so the next boot does it.
+pub(super) fn step(is_ending: bool) -> bool {
+    let running = WORK.lock().take().filter(|running| running.is_short || !is_ending);
+    let Some(mut running) = running.or_else(|| begin(is_ending)) else { return false };
+    let number = running.number;
+    match running.work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Pending => *WORK.lock() = Some(running),
         Poll::Ready(Ok(())) => FAILED.store(0, Ordering::Relaxed),
         Poll::Ready(Err(_)) if changes_after_fault(number).is_none() => {}
         Poll::Ready(Err(error)) => {

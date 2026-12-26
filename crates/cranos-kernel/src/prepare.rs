@@ -116,6 +116,16 @@ pub fn is_running() -> bool {
     JOB.lock().is_some()
 }
 
+/// Ends the program at once. A person does not wait for it.
+pub fn abandon() {
+    let job = JOB.lock().take();
+    if let Some(mut job) = job {
+        crate::tools::close_guest(job.instance, true);
+        job.phase = Phase::Writes { until_ns: u64::MAX };
+        *JOB.lock() = Some(job);
+    }
+}
+
 /// The program that CranOS prepares now and the programs that it could not keep.
 pub fn status_json() -> String {
     let job = JOB.lock();

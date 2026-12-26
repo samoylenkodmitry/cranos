@@ -11,6 +11,7 @@ use cranos_runtime::vm_snapshot::{
     sha256_chunk,
 };
 use cranos_runtime::kept_memory::Rules;
+use cranos_runtime::session_end::Hold;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use vm_snapshot_host::LiveVmSnapshot;
@@ -799,8 +800,10 @@ fn guest_samples() -> Vec<cranos_runtime::snapshot_store_init::GuestSample> {
 }
 
 mod prepare {
+    use super::{AtomicBool, Ordering};
+    pub static RUNS: AtomicBool = AtomicBool::new(false);
     pub fn is_running() -> bool {
-        false
+        RUNS.load(Ordering::Relaxed)
     }
 }
 
@@ -1197,6 +1200,10 @@ fn save_large(key: &str, fill: u8, chunks: usize) -> Result<(), ()> {
     start_large(key, fill, chunks);
     while pass() {}
     save::is_saved(key).then_some(()).ok_or(())
+}
+
+fn holds_eject(service_runs: bool) -> bool {
+    !save::holds(service_runs).is_empty()
 }
 
 /// Runs the main loop until the work of a start ends.
@@ -1636,7 +1643,7 @@ fn a_restart_sees_each_copy_until_it_is_on_the_disk() {
     assert_eq!(last, 0);
     start("one", 4);
     start("two", 5);
-    while save::holds_eject(true) {
+    while holds_eject(true) {
         pass();
     }
     assert!(names().is_empty());
@@ -1928,7 +1935,7 @@ fn a_disk_without_an_answer_never_stops_the_desktop() {
     without_an_answer(|| {
         delete_slot("two");
     });
-    assert!(save::holds_eject(true) && entries_in(&disk().flushed).iter().any(|slot| slot.app_key == "two"));
+    assert!(holds_eject(true) && entries_in(&disk().flushed).iter().any(|slot| slot.app_key == "two"));
     while poll().is_pending() {}
     while pass() {}
     power_cut(|_, _| false);
@@ -2279,14 +2286,44 @@ fn a_start_goes_on_after_a_reset_of_the_disk() {
     assert_eq!(memory, Some(1));
 }
 
+/// The panel of the restart shows these reasons.
+#[test]
+fn each_work_that_holds_a_restart_gives_its_reason() {
+    let _lock = boot();
+    assert!(save::holds(true).is_empty());
+    prepare::RUNS.store(true, Ordering::Relaxed);
+    let holds = [save::holds(true), save::holds(false)];
+    prepare::RUNS.store(false, Ordering::Relaxed);
+    assert_eq!(holds, [[Hold::Prepared], [Hold::Prepared]]);
+    start("one", 1);
+    start("two", 2);
+    assert_eq!(save::holds(true), [Hold::Copy("ONE".into()), Hold::Copy("TWO".into())]);
+    while pass() {}
+    assert!(delete_slot("one"));
+    assert_eq!(save::holds(true), [Hold::List]);
+    while save::holds(true) == [Hold::List] {
+        pass();
+    }
+    assert_eq!(save::holds(true), [Hold::OldMemory]);
+    while pass() {}
+    assert!(save::holds(true).is_empty());
+    reset_probe();
+    enable_service(1024, 320, true);
+    start("one", 1);
+    (0..10).for_each(|_| assert!(pass()));
+    // The program starts again, and the work on the file goes on.
+    save::cancel("one");
+    assert_eq!((save::holds(true), save::holds(false)), (vec![Hold::File], Vec::new()));
+}
+
 #[test]
 fn a_restart_waits_only_for_a_storage_service_that_runs() {
     let _lock = boot();
     start("one", 1);
-    assert!(save::holds_eject(false));
+    assert!(holds_eject(false));
     disk().service_thinks = true;
     assert!(pass());
-    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    assert!(holds_eject(true) && !holds_eject(false));
 }
 
 fn enable_service(total_mib: u64, free_mib: u64, rw: bool) {
@@ -2554,9 +2591,9 @@ fn restart_anyway_abandons_creation_and_last_eject_blocks_new_creation() {
     for _ in 0..10 {
         assert!(pass());
     }
-    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    assert!(holds_eject(true) && !holds_eject(false));
     save::abandon();
-    assert!(!save::holds_eject(true) && !pass());
+    assert!(!holds_eject(true) && !pass());
 
     // During a final shutdown eject, starting a save must not begin creating a store.
     reset_probe();
@@ -2827,7 +2864,7 @@ fn first_launch_never_waits_for_an_empty_store_to_be_created() {
     for _ in 0..10 {
         assert!(pass());
     }
-    assert!(save::holds_eject(true) && !save::holds_eject(false));
+    assert!(holds_eject(true) && !holds_eject(false));
     // Creation pauses while a guest starts. This lookup must finish without another write.
     let mut opening = std::pin::pin!(vm_snapshot_store::opened());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -3629,16 +3666,150 @@ fn a_copy_that_leaves_the_store_loses_its_head() {
     save("mine", 7).unwrap();
     assert!(vm_snapshot_store::delete_slot("other"));
     while !is_empty(other) {
-        assert!(save::holds_eject(true), "a power-off does not wait for the heads");
+        assert!(holds_eject(true), "a power-off does not wait for the heads");
         pass();
     }
     work("the heads");
-    assert!(!save::holds_eject(true));
+    assert!(!holds_eject(true));
     assert!(place("mine") == other || is_empty(other), "the head of a removed copy is on the disk");
     assert!(place("mine") == mine || is_empty(mine), "the head of a replaced copy is on the disk");
     start_computer();
     assert!(store_key::unlock(PASSWORD));
     assert_eq!((load("mine"), load("other")), (Some(7), None));
+}
+
+/// The passes of the main loop until nothing holds the restart. `None`: it waits for ever.
+fn passes_until_the_restart() -> Option<usize> {
+    disk().svc_last_eject = true;
+    let passes = (0..1000).find(|_| {
+        let holds = holds_eject(true);
+        pass();
+        !holds
+    });
+    disk().svc_last_eject = false;
+    passes
+}
+
+/// The end of a session quits a program or saves it at another place. The restart waits for the old heads.
+#[test]
+fn a_restart_ends_after_copies_left_the_store() {
+    for has_password in [false, true] {
+        let ends: [(&str, fn()); 3] = [
+            ("one program quits", || assert!(delete_slot("mine"))),
+            ("two programs quit", || assert!(delete_slot("mine") && delete_slot("other"))),
+            ("a program saves again", || start("mine", 7)),
+        ];
+        for (name, end) in ends {
+            let _lock = boot();
+            if has_password {
+                store_key::change("", PASSWORD);
+                all_closed("an empty store");
+            }
+            save("mine", 9).unwrap();
+            save("other", 8).unwrap();
+            work("before the end");
+            let old = entries();
+            end();
+            let passes = passes_until_the_restart();
+            assert!(passes.is_some(), "{name}, password: {has_password}: the restart waits for ever");
+            let now = entries_in(&disk().flushed);
+            assert_eq!(now.iter().map(|slot| &slot.app_key).collect::<Vec<_>>(), entries().iter().map(|slot| &slot.app_key).collect::<Vec<_>>());
+            for slot in old.iter().filter(|slot| now.iter().all(|new| new.offset != slot.offset)) {
+                let at = START as usize + slot.offset as usize;
+                assert!(disk().flushed[at..at + 4096] == [0; 4096], "{name}: the head of a removed copy stays");
+            }
+        }
+    }
+}
+
+/// The computer restarts in the middle of the work after the first password. The rest comes in the next boot.
+#[test]
+fn a_restart_during_the_work_of_the_password_leaves_no_open_memory() {
+    for steps in (0..360).step_by(24) {
+        for quits in [false, true] {
+            let _lock = boot();
+            first_password();
+            (0..steps).for_each(|_| _ = pass());
+            assert!(!quits || delete_slot("later"));
+            let at = format!("a restart after {steps} steps, a program quits: {quits}");
+            let passes = passes_until_the_restart().unwrap_or_else(|| panic!("{at}: it never comes"));
+            assert!(passes < 20, "{at}: it waits for the long work");
+            start_computer();
+            assert!(store_key::unlock(PASSWORD));
+            all_closed(&at);
+            assert_eq!(readable_early(), 0, "{at}");
+            check_free_blocks(&at);
+            assert_eq!((load("early"), load("later")), (Some(7), (!quits).then_some(8)), "{at}");
+        }
+    }
+}
+
+/// The passes after which this work waits for a write of the index. One pass later it waits for the flush.
+fn index_writes(begin: fn()) -> Vec<usize> {
+    let _lock = boot();
+    begin();
+    let mut found = Vec::new();
+    for passes in 1.. {
+        if !pass() {
+            break;
+        }
+        if matches!(&disk().in_flight, Some(Some(parts)) if parts.iter().any(|part| part.0 <= BANK_B)) {
+            found.push(passes);
+        }
+    }
+    found
+}
+
+/// Such a work has the turn for the index while it waits. A removal comes at that moment.
+#[test]
+fn a_removal_ends_during_each_write_of_the_index() {
+    let works: [(&str, fn()); 3] = [
+        ("the older copies close", first_password),
+        ("the head of another copy goes away", || {
+            save_early();
+            assert!(delete_slot("early"));
+        }),
+        ("a wipe", || {
+            save_early();
+            switch(&[("early", false), ("sparse", true), ("later", true)]);
+        }),
+    ];
+    let mut waits = Vec::new();
+    for (name, begin) in works {
+        let writes = index_writes(begin);
+        assert!(!writes.is_empty(), "{name}: the test finds no write of the index");
+        for passes in writes.into_iter().flat_map(|passes| [passes, passes + 1]) {
+            let _lock = boot();
+            begin();
+            (0..passes).for_each(|_| _ = pass());
+            assert!(delete_slot("later"));
+            if !(0..1000).any(|_| !pass()) {
+                waits.push((name, passes));
+            }
+        }
+    }
+    assert!(waits.is_empty(), "the removal waits for ever after so many passes: {waits:?}");
+}
+
+/// The work on the older copies stands still while a program reads its memory.
+#[test]
+fn a_removal_during_a_load_ends_after_it() {
+    for steps in 0..8 {
+        let _lock = boot();
+        first_password();
+        (0..steps).for_each(|_| _ = pass());
+        disk().read_ns = 100_000_000;
+        let mut load = begin_start("early");
+        assert!(load.pass().is_none());
+        assert!(delete_slot("later"));
+        (0..200).for_each(|_| _ = pass());
+        let memory = (0..1000).find_map(|_| {
+            pass();
+            load.pass()
+        });
+        assert_eq!(memory, Some(Some(7)), "after {steps} steps");
+        assert!((0..1000).any(|_| !pass()), "the removal waits for ever after {steps} steps");
+    }
 }
 
 #[test]

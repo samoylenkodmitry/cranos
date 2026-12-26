@@ -1651,3 +1651,190 @@ impl UiVramPool {
         self.free.len()
     }
 }
+
+/// Compacts a strided `stride_px * height` pixel buffer in place into contiguous `width * height`
+/// pixels with zero heap allocations. Uses non-overlapping `memcpy` (`split_at_mut`) on all rows
+/// where destination and source do not overlap. Returns `Some(width * height)` on success or
+/// `None` when `width > stride_px`, dimensions overflow, or `buf.len() < stride_px * height`.
+#[inline]
+pub fn compact_strided_pixels_in_place(
+    buf: &mut [u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> Option<usize> {
+    if width > stride_px {
+        return None;
+    }
+    let strided_len = stride_px.checked_mul(height)?;
+    if buf.len() < strided_len {
+        return None;
+    }
+    let packed_len = width.checked_mul(height)?;
+    if stride_px == width || height <= 1 || width == 0 {
+        return Some(packed_len);
+    }
+    for row in 1..height {
+        let src_start = row * stride_px;
+        let dst_start = row * width;
+        if dst_start + width <= src_start {
+            let (dst_half, src_half) = buf.split_at_mut(src_start);
+            dst_half[dst_start..dst_start + width].copy_from_slice(&src_half[..width]);
+        } else {
+            buf.copy_within(src_start..src_start + width, dst_start);
+        }
+    }
+    Some(packed_len)
+}
+
+/// Copies a strided `stride_px * height` pixel buffer directly into a packed `width * height`
+/// destination slice in a single non-overlapping pass with zero heap allocations.
+/// Returns `Some(width * height)` on success or `None` when geometry is invalid or slices are short.
+#[inline]
+pub fn copy_strided_pixels_into(
+    dst: &mut [u32],
+    src: &[u32],
+    width: usize,
+    height: usize,
+    stride_px: usize,
+) -> Option<usize> {
+    if width > stride_px {
+        return None;
+    }
+    let strided_len = stride_px.checked_mul(height)?;
+    let packed_len = width.checked_mul(height)?;
+    if src.len() < strided_len || dst.len() < packed_len {
+        return None;
+    }
+    if packed_len == 0 {
+        return Some(0);
+    }
+    if stride_px == width {
+        dst[..packed_len].copy_from_slice(&src[..packed_len]);
+        return Some(packed_len);
+    }
+    for (dst_row, src_row) in dst[..packed_len]
+        .chunks_exact_mut(width)
+        .zip(src[..strided_len].chunks_exact(stride_px))
+    {
+        dst_row.copy_from_slice(&src_row[..width]);
+    }
+    Some(packed_len)
+}
+
+/// Packs a `0x00RR_GGBB` glass tint color into framebuffer native channel order (`BGRX` or `RGBX`).
+#[inline]
+pub const fn pack_rgb_tint(tint_rgb: u32, is_bgrx: bool) -> u32 {
+    let r = (tint_rgb >> 16) & 0xFF;
+    let g = (tint_rgb >> 8) & 0xFF;
+    let b = tint_rgb & 0xFF;
+    if is_bgrx {
+        b | (g << 8) | (r << 16)
+    } else {
+        r | (g << 8) | (b << 16)
+    }
+}
+
+/// Tail QMD mutation required before launching one dense GPU LLM forward token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DenseTailPatchKind {
+    /// Tail already chains into `output_norm -> lm_head -> argmax`; only write 4-byte `release0` payload.
+    PatchArgmaxSemOnly,
+    /// Re-arm `last_layer_down -> output_norm`, clear `down.release0`, and write `argmax` 4-byte payload.
+    WireLogitsAndArgmaxSem,
+    /// Clear `last_layer_down.dependent`, arm `down.release0(sem_va, target)` for prefill mode.
+    WireNoLogitsDownSem,
+    /// Tail already terminates at `last_layer_down`; only write 4-byte `down.release0` payload.
+    PatchDownSemOnly,
+}
+
+/// Pure layout descriptor for incremental dense GPU QMD patching (`nvgpu_llm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseQmdPatchArgs<'a> {
+    /// Base GPU virtual address of the QMD pipeline resident in VRAM.
+    pub graph_vram_va: u64,
+    /// Base GPU virtual address of the CPU-writable coherent sysmem QMD shadow.
+    pub graph_sys_va: u64,
+    /// Byte offset of the `tok` parameter word in the embedding QMD cbuf0.
+    pub tok_patch_off: usize,
+    /// Per-layer byte offsets of the `pos` parameter word in RoPE QMDs.
+    pub rope_pos_offs: &'a [usize],
+    /// Per-layer byte offsets of the `seq_len` parameter word in GQA attention QMDs.
+    pub attn_seq_offs: &'a [usize],
+    /// Byte offset of the final transformer layer's `ffn_down` QMD slot.
+    pub down_off: usize,
+    /// Byte offset of the `argmax` QMD slot.
+    pub argmax_off: usize,
+    /// Byte offset of `RELEASE0_PAYLOAD` within a 256-byte `QMDV02_03`.
+    pub rel0_payload_off: usize,
+}
+
+/// Result of planning minimal dense GPU QMD DMA patches for one forward token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DenseTailPatchPlan {
+    /// Tail QMD mutation that must be applied to the sysmem QMD shadow before DMA.
+    pub kind: DenseTailPatchKind,
+    /// Next value of `tail_with_logits` to commit only after patch + DMA succeed.
+    pub next_tail_with_logits: bool,
+    /// Next value of `down_release_armed` to commit only after patch + DMA succeed.
+    pub next_down_release_armed: bool,
+}
+
+/// Populates `patch_copies` with the exact minimal `(dst_vram_va, src_sys_va, byte_len)` DMA spans
+/// for one dense GPU LLM token and returns the fail-closed next tail state to commit after DMA.
+pub fn plan_dense_qmd_patches(
+    args: &DenseQmdPatchArgs<'_>,
+    compute_logits: bool,
+    tail_with_logits: bool,
+    down_release_armed: bool,
+    patch_copies: &mut Vec<(u64, u64, usize)>,
+) -> DenseTailPatchPlan {
+    patch_copies.clear();
+    let gv = args.graph_vram_va;
+    let sv = args.graph_sys_va;
+    let mut push_span = |off: usize, len: usize| {
+        let o = off as u64;
+        patch_copies.push((gv + o, sv + o, len));
+    };
+
+    push_span(args.tok_patch_off, 4);
+    for &off in args.rope_pos_offs {
+        push_span(off, 4);
+    }
+    for &off in args.attn_seq_offs {
+        push_span(off, 4);
+    }
+
+    if compute_logits {
+        let (kind, next_tail, next_down) = if !tail_with_logits {
+            push_span(args.down_off, 256);
+            (DenseTailPatchKind::WireLogitsAndArgmaxSem, true, false)
+        } else {
+            (
+                DenseTailPatchKind::PatchArgmaxSemOnly,
+                tail_with_logits,
+                down_release_armed,
+            )
+        };
+        push_span(args.argmax_off + args.rel0_payload_off, 4);
+        DenseTailPatchPlan {
+            kind,
+            next_tail_with_logits: next_tail,
+            next_down_release_armed: next_down,
+        }
+    } else if tail_with_logits || !down_release_armed {
+        push_span(args.down_off, 256);
+        DenseTailPatchPlan {
+            kind: DenseTailPatchKind::WireNoLogitsDownSem,
+            next_tail_with_logits: false,
+            next_down_release_armed: true,
+        }
+    } else {
+        push_span(args.down_off + args.rel0_payload_off, 4);
+        DenseTailPatchPlan {
+            kind: DenseTailPatchKind::PatchDownSemOnly,
+            next_tail_with_logits: false,
+            next_down_release_armed: true,
+        }
+    }
+}

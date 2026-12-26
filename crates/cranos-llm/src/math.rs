@@ -277,6 +277,92 @@ pub fn f64_sin_cos(x: f64) -> (f64, f64) {
     (sin_v, cos_v * cos_sign)
 }
 
+/// Fills RoPE `cos_out` and `sin_out` tables (`[max_seq_len * (rope_dim / 2)]`) using
+/// double-precision angle-addition recurrence with exact [`f64_sin_cos`] re-anchoring every 32
+/// positions. Eliminates 31/32 of Taylor trig evaluations with zero heap allocations.
+pub fn build_rope_tables_recurrence(
+    cos_out: &mut [f32],
+    sin_out: &mut [f32],
+    max_seq_len: usize,
+    rope_dim: usize,
+    rope_base: f32,
+) {
+    let half = rope_dim / 2;
+    if half == 0 || max_seq_len == 0 {
+        return;
+    }
+    let need = match max_seq_len.checked_mul(half) {
+        Some(n) if cos_out.len() >= n && sin_out.len() >= n => n,
+        _ => return,
+    };
+    let _ = need;
+    const ANCHOR_STEP: usize = 32;
+    const MAX_STACK_HALF: usize = 128;
+
+    let base_f64 = rope_base as f64;
+    let dim_f64 = rope_dim as f64;
+    let mut tile_start = 0usize;
+    while tile_start < half {
+        let tile_len = (half - tile_start).min(MAX_STACK_HALF);
+        let mut inv_freq = [0.0f64; MAX_STACK_HALF];
+        let mut step_cos = [0.0f64; MAX_STACK_HALF];
+        let mut step_sin = [0.0f64; MAX_STACK_HALF];
+        let mut cur_cos = [0.0f64; MAX_STACK_HALF];
+        let mut cur_sin = [0.0f64; MAX_STACK_HALF];
+
+        for j in 0..tile_len {
+            let i = tile_start + j;
+            let inv = 1.0 / f64_pow(base_f64, (2 * i) as f64 / dim_f64);
+            inv_freq[j] = inv;
+            let (ds, dc) = f64_sin_cos(inv);
+            step_sin[j] = ds;
+            step_cos[j] = dc;
+        }
+
+        let mut pos = 0usize;
+        while pos < max_seq_len {
+            let block_end = (pos + ANCHOR_STEP).min(max_seq_len);
+            if pos == 0 {
+                for j in 0..tile_len {
+                    cur_cos[j] = 1.0;
+                    cur_sin[j] = 0.0;
+                }
+            } else {
+                let pf = pos as f64;
+                for j in 0..tile_len {
+                    let (sv, cv) = f64_sin_cos(pf * inv_freq[j]);
+                    cur_sin[j] = sv;
+                    cur_cos[j] = cv;
+                }
+            }
+
+            let row0 = pos * half + tile_start;
+            for j in 0..tile_len {
+                cos_out[row0 + j] = cur_cos[j] as f32;
+                sin_out[row0 + j] = cur_sin[j] as f32;
+            }
+
+            for p in (pos + 1)..block_end {
+                let row = p * half + tile_start;
+                for j in 0..tile_len {
+                    let c = cur_cos[j];
+                    let s = cur_sin[j];
+                    let dc = step_cos[j];
+                    let ds = step_sin[j];
+                    let nc = c * dc - s * ds;
+                    let ns = s * dc + c * ds;
+                    cur_cos[j] = nc;
+                    cur_sin[j] = ns;
+                    cos_out[row + j] = nc as f32;
+                    sin_out[row + j] = ns as f32;
+                }
+            }
+            pos = block_end;
+        }
+        tile_start += tile_len;
+    }
+}
+
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + f32_exp(-x))

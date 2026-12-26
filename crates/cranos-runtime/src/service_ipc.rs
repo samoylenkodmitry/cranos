@@ -11,6 +11,8 @@
 //!   explicit grant revocation and process termination atomically reclaim all
 //!   leases, streams, frames, and handles with zero leaks.
 
+#![forbid(unsafe_code)]
+
 use alloc::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     string::String,
@@ -374,7 +376,676 @@ pub enum ServiceRequest {
     },
 }
 
+/// Exact encoded wire byte length for `req`.
+pub fn encoded_request_len(req: &ServiceRequest) -> Result<usize, IpcCodecError> {
+    match req {
+        ServiceRequest::TlsHttpRequest {
+            host,
+            path,
+            headers,
+            body,
+            ..
+        } => {
+            if headers.len() > MAX_HTTP_HEADERS {
+                return Err(IpcCodecError::PayloadTooLarge(headers.len()));
+            }
+            let mut n = 4usize
+                .saturating_add(checked_len16_field(host.len())?)
+                .saturating_add(checked_len16_field(path.len())?)
+                .saturating_add(2);
+            for (k, v) in headers {
+                n = n
+                    .saturating_add(checked_len16_field(k.len())?)
+                    .saturating_add(checked_len16_field(v.len())?);
+            }
+            let payload_len = n.saturating_add(checked_len32_field(body.len())?);
+            if payload_len > SERVICE_IPC_MAX_PAYLOAD {
+                return Err(IpcCodecError::PayloadTooLarge(payload_len));
+            }
+            Ok(SERVICE_IPC_HEADER_LEN + payload_len)
+        }
+        _ => encoded_request_ref_len(&req.as_ref()),
+    }
+}
+
+/// Exact encoded wire byte length for a borrowed [`ServiceRequestRef`].
+pub fn encoded_request_ref_len(req: &ServiceRequestRef<'_>) -> Result<usize, IpcCodecError> {
+    let payload_len = match req {
+        ServiceRequestRef::PreferencesGet { namespace, key }
+        | ServiceRequestRef::PreferencesRemove { namespace, key } => {
+            checked_len16_field(namespace.len())?.saturating_add(checked_len16_field(key.len())?)
+        }
+        ServiceRequestRef::PreferencesSet {
+            namespace,
+            key,
+            value,
+        } => checked_len16_field(namespace.len())?
+            .saturating_add(checked_len16_field(key.len())?)
+            .saturating_add(checked_len32_field(value.len())?),
+        ServiceRequestRef::PreferencesKeys { namespace } => checked_len16_field(namespace.len())?,
+        ServiceRequestRef::AudioOpenStream { .. } => 8,
+        ServiceRequestRef::AudioWritePcm { pcm, .. } => 8usize.saturating_add(checked_len32_field(pcm.len())?),
+        ServiceRequestRef::AudioCloseStream { .. }
+        | ServiceRequestRef::MicCloseStream { .. }
+        | ServiceRequestRef::CameraAcquireFrame { .. }
+        | ServiceRequestRef::CameraReleaseLease { .. }
+        | ServiceRequestRef::StorageStat { .. } => 8,
+        ServiceRequestRef::MicOpenStream => 0,
+        ServiceRequestRef::MicReadPcm { .. } | ServiceRequestRef::StorageTruncate { .. } => 12,
+        ServiceRequestRef::CameraAcquireLease { .. } => 4,
+        ServiceRequestRef::CameraReleaseFrame { .. }
+        | ServiceRequestRef::StorageRead { .. } => 16,
+        ServiceRequestRef::TlsHttpRequest {
+            host,
+            path,
+            headers,
+            body,
+            ..
+        } => 4usize
+            .saturating_add(checked_len16_field(host.len())?)
+            .saturating_add(checked_len16_field(path.len())?)
+            .saturating_add(2)
+            .saturating_add(headers.wire.len())
+            .saturating_add(checked_len32_field(body.len())?),
+        ServiceRequestRef::StorageWrite { data, .. } => {
+            12usize.saturating_add(checked_len32_field(data.len())?)
+        }
+    };
+    if payload_len > SERVICE_IPC_MAX_PAYLOAD {
+        return Err(IpcCodecError::PayloadTooLarge(payload_len));
+    }
+    Ok(SERVICE_IPC_HEADER_LEN + payload_len)
+}
+
+fn encoded_response_len(resp: &ServiceResponse) -> Result<usize, IpcCodecError> {
+    let payload_len = match resp {
+        ServiceResponse::Ack => 0,
+        ServiceResponse::PreferencesValue(None) => 1,
+        ServiceResponse::PreferencesValue(Some(v)) => 1usize.saturating_add(checked_len32_field(v.len())?),
+        ServiceResponse::PreferencesKeys(keys) => {
+            if keys.len() > MAX_PREFS_NAMESPACE_KEYS {
+                return Err(IpcCodecError::PayloadTooLarge(keys.len()));
+            }
+            let mut n = 4usize;
+            for k in keys {
+                n = n.saturating_add(checked_len16_field(k.len())?);
+            }
+            n
+        }
+        ServiceResponse::StreamOpened { .. } | ServiceResponse::CameraLeaseAcquired { .. } => 12,
+        ServiceResponse::BytesTransferred(_) => 4,
+        ServiceResponse::DataChunk(b) => checked_len32_field(b.len())?,
+        ServiceResponse::CameraFrameAcquired { bytes, .. } => {
+            24usize.saturating_add(checked_len32_field(bytes.len())?)
+        }
+        ServiceResponse::TlsHttpResponse { headers, body, .. } => {
+            if headers.len() > MAX_HTTP_HEADERS {
+                return Err(IpcCodecError::PayloadTooLarge(headers.len()));
+            }
+            let mut n = 4usize;
+            for (k, v) in headers {
+                n = n
+                    .saturating_add(checked_len16_field(k.len())?)
+                    .saturating_add(checked_len16_field(v.len())?);
+            }
+            n.saturating_add(checked_len32_field(body.len())?)
+        }
+        ServiceResponse::StorageInfo { .. } => 17,
+    };
+    if payload_len > SERVICE_IPC_MAX_PAYLOAD {
+        return Err(IpcCodecError::PayloadTooLarge(payload_len));
+    }
+    Ok(SERVICE_IPC_HEADER_LEN + payload_len)
+}
+
+#[inline]
+fn checked_len16_field(len: usize) -> Result<usize, IpcCodecError> {
+    if len > usize::from(u16::MAX) {
+        return Err(IpcCodecError::PayloadTooLarge(len));
+    }
+    Ok(2 + len)
+}
+
+#[inline]
+fn checked_len32_field(len: usize) -> Result<usize, IpcCodecError> {
+    if u32::try_from(len).is_err() {
+        return Err(IpcCodecError::PayloadTooLarge(len));
+    }
+    Ok(4 + len)
+}
+
+/// Zero-copy borrowed HTTP `(name, value)` header pairs validated directly against an IPC frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpHeadersRef<'a> {
+    count: u16,
+    wire: &'a [u8],
+}
+
+impl<'a> HttpHeadersRef<'a> {
+    /// Empty header list.
+    pub const EMPTY: Self = Self {
+        count: 0,
+        wire: &[],
+    };
+
+    /// Number of header pairs.
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Returns `true` when zero headers are present.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Iterates `(name, value)` pairs directly from the validated wire slice without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        let mut r = ByteReader::new(self.wire);
+        let mut rem = self.count;
+        core::iter::from_fn(move || {
+            if rem == 0 {
+                return None;
+            }
+            rem -= 1;
+            let name = r.read_len16_str_ref(MAX_HTTP_HEADER_NAME_LEN).ok()?;
+            let val = r.read_len16_str_ref(MAX_HTTP_HEADER_VALUE_LEN).ok()?;
+            Some((name, val))
+        })
+    }
+
+    /// Materializes owned header `(name, value)` pairs into a `Vec`.
+    pub fn to_vec(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.len());
+        for (k, v) in self.iter() {
+            out.push((String::from(k), String::from(v)));
+        }
+        out
+    }
+}
+
+/// Zero-copy borrowed preferences key list validated directly against an IPC frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefKeysRef<'a> {
+    count: u32,
+    wire: &'a [u8],
+}
+
+impl<'a> PrefKeysRef<'a> {
+    /// Empty key list.
+    pub const EMPTY: Self = Self {
+        count: 0,
+        wire: &[],
+    };
+
+    /// Number of key entries.
+    pub const fn len(&self) -> usize {
+        self.count as usize
+    }
+
+    /// Returns `true` when empty.
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Iterates keys directly from the validated wire slice without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = &'a str> + '_ {
+        let mut r = ByteReader::new(self.wire);
+        let mut rem = self.count;
+        core::iter::from_fn(move || {
+            if rem == 0 {
+                return None;
+            }
+            rem -= 1;
+            r.read_len16_str_ref(MAX_PREFS_KEY_LEN).ok()
+        })
+    }
+
+    /// Materializes owned key strings into a `Vec`.
+    pub fn to_vec(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.len());
+        for k in self.iter() {
+            out.push(String::from(k));
+        }
+        out
+    }
+}
+
+/// Zero-allocation borrowed Ring-3 -> kernel service IPC request view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRequestRef<'a> {
+    PreferencesGet {
+        namespace: &'a str,
+        key: &'a str,
+    },
+    PreferencesSet {
+        namespace: &'a str,
+        key: &'a str,
+        value: &'a str,
+    },
+    PreferencesRemove {
+        namespace: &'a str,
+        key: &'a str,
+    },
+    PreferencesKeys {
+        namespace: &'a str,
+    },
+    AudioOpenStream {
+        sample_rate_hz: u32,
+        channels: u8,
+    },
+    AudioWritePcm {
+        lease_id: u64,
+        pcm: &'a [u8],
+    },
+    AudioCloseStream {
+        lease_id: u64,
+    },
+    MicOpenStream,
+    MicReadPcm {
+        lease_id: u64,
+        max_bytes: u32,
+    },
+    MicCloseStream {
+        lease_id: u64,
+    },
+    CameraAcquireLease {
+        device_id: u32,
+    },
+    CameraAcquireFrame {
+        lease_id: u64,
+    },
+    CameraReleaseFrame {
+        lease_id: u64,
+        frame_id: u64,
+    },
+    CameraReleaseLease {
+        lease_id: u64,
+    },
+    TlsHttpRequest {
+        method: HttpMethod,
+        host: &'a str,
+        port: u16,
+        path: &'a str,
+        headers: HttpHeadersRef<'a>,
+        body: &'a [u8],
+    },
+    StorageStat {
+        handle_id: u64,
+    },
+    StorageRead {
+        handle_id: u64,
+        offset: u32,
+        len: u32,
+    },
+    StorageWrite {
+        handle_id: u64,
+        offset: u32,
+        data: &'a [u8],
+    },
+    StorageTruncate {
+        handle_id: u64,
+        new_len: u32,
+    },
+}
+
+impl<'a> ServiceRequestRef<'a> {
+    /// Returns the [`ServiceKind`] domain handling this request.
+    pub const fn kind(&self) -> ServiceKind {
+        match self {
+            Self::PreferencesGet { .. }
+            | Self::PreferencesSet { .. }
+            | Self::PreferencesRemove { .. }
+            | Self::PreferencesKeys { .. } => ServiceKind::Preferences,
+            Self::AudioOpenStream { .. }
+            | Self::AudioWritePcm { .. }
+            | Self::AudioCloseStream { .. } => ServiceKind::AudioPlayback,
+            Self::MicOpenStream | Self::MicReadPcm { .. } | Self::MicCloseStream { .. } => {
+                ServiceKind::MicStream
+            }
+            Self::CameraAcquireLease { .. }
+            | Self::CameraAcquireFrame { .. }
+            | Self::CameraReleaseFrame { .. }
+            | Self::CameraReleaseLease { .. } => ServiceKind::CameraLease,
+            Self::TlsHttpRequest { .. } => ServiceKind::TlsHttp,
+            Self::StorageStat { .. }
+            | Self::StorageRead { .. }
+            | Self::StorageWrite { .. }
+            | Self::StorageTruncate { .. } => ServiceKind::ScopedStorage,
+        }
+    }
+
+    /// Returns the wire operation discriminant paired with [`Self::kind`].
+    pub const fn op(&self) -> u16 {
+        match self {
+            Self::PreferencesGet { .. } => OP_PREFS_GET,
+            Self::PreferencesSet { .. } => OP_PREFS_SET,
+            Self::PreferencesRemove { .. } => OP_PREFS_REMOVE,
+            Self::PreferencesKeys { .. } => OP_PREFS_KEYS,
+            Self::AudioOpenStream { .. } => OP_AUDIO_OPEN,
+            Self::AudioWritePcm { .. } => OP_AUDIO_WRITE,
+            Self::AudioCloseStream { .. } => OP_AUDIO_CLOSE,
+            Self::MicOpenStream => OP_MIC_OPEN,
+            Self::MicReadPcm { .. } => OP_MIC_READ,
+            Self::MicCloseStream { .. } => OP_MIC_CLOSE,
+            Self::CameraAcquireLease { .. } => OP_CAM_ACQUIRE_LEASE,
+            Self::CameraAcquireFrame { .. } => OP_CAM_ACQUIRE_FRAME,
+            Self::CameraReleaseFrame { .. } => OP_CAM_RELEASE_FRAME,
+            Self::CameraReleaseLease { .. } => OP_CAM_RELEASE_LEASE,
+            Self::TlsHttpRequest { .. } => OP_TLS_HTTP_REQUEST,
+            Self::StorageStat { .. } => OP_STORAGE_STAT,
+            Self::StorageRead { .. } => OP_STORAGE_READ,
+            Self::StorageWrite { .. } => OP_STORAGE_WRITE,
+            Self::StorageTruncate { .. } => OP_STORAGE_TRUNCATE,
+        }
+    }
+
+    /// Converts this borrowed view into an owned [`ServiceRequest`].
+    pub fn to_owned(&self) -> ServiceRequest {
+        match self {
+            Self::PreferencesGet { namespace, key } => ServiceRequest::PreferencesGet {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+            },
+            Self::PreferencesSet {
+                namespace,
+                key,
+                value,
+            } => ServiceRequest::PreferencesSet {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+                value: String::from(*value),
+            },
+            Self::PreferencesRemove { namespace, key } => ServiceRequest::PreferencesRemove {
+                namespace: String::from(*namespace),
+                key: String::from(*key),
+            },
+            Self::PreferencesKeys { namespace } => ServiceRequest::PreferencesKeys {
+                namespace: String::from(*namespace),
+            },
+            Self::AudioOpenStream {
+                sample_rate_hz,
+                channels,
+            } => ServiceRequest::AudioOpenStream {
+                sample_rate_hz: *sample_rate_hz,
+                channels: *channels,
+            },
+            Self::AudioWritePcm { lease_id, pcm } => ServiceRequest::AudioWritePcm {
+                lease_id: *lease_id,
+                pcm: pcm.to_vec(),
+            },
+            Self::AudioCloseStream { lease_id } => ServiceRequest::AudioCloseStream {
+                lease_id: *lease_id,
+            },
+            Self::MicOpenStream => ServiceRequest::MicOpenStream,
+            Self::MicReadPcm {
+                lease_id,
+                max_bytes,
+            } => ServiceRequest::MicReadPcm {
+                lease_id: *lease_id,
+                max_bytes: *max_bytes,
+            },
+            Self::MicCloseStream { lease_id } => ServiceRequest::MicCloseStream {
+                lease_id: *lease_id,
+            },
+            Self::CameraAcquireLease { device_id } => ServiceRequest::CameraAcquireLease {
+                device_id: *device_id,
+            },
+            Self::CameraAcquireFrame { lease_id } => ServiceRequest::CameraAcquireFrame {
+                lease_id: *lease_id,
+            },
+            Self::CameraReleaseFrame { lease_id, frame_id } => {
+                ServiceRequest::CameraReleaseFrame {
+                    lease_id: *lease_id,
+                    frame_id: *frame_id,
+                }
+            }
+            Self::CameraReleaseLease { lease_id } => ServiceRequest::CameraReleaseLease {
+                lease_id: *lease_id,
+            },
+            Self::TlsHttpRequest {
+                method,
+                host,
+                port,
+                path,
+                headers,
+                body,
+            } => ServiceRequest::TlsHttpRequest {
+                method: *method,
+                host: String::from(*host),
+                port: *port,
+                path: String::from(*path),
+                headers: headers.to_vec(),
+                body: body.to_vec(),
+            },
+            Self::StorageStat { handle_id } => ServiceRequest::StorageStat {
+                handle_id: *handle_id,
+            },
+            Self::StorageRead {
+                handle_id,
+                offset,
+                len,
+            } => ServiceRequest::StorageRead {
+                handle_id: *handle_id,
+                offset: *offset,
+                len: *len,
+            },
+            Self::StorageWrite {
+                handle_id,
+                offset,
+                data,
+            } => ServiceRequest::StorageWrite {
+                handle_id: *handle_id,
+                offset: *offset,
+                data: data.to_vec(),
+            },
+            Self::StorageTruncate { handle_id, new_len } => ServiceRequest::StorageTruncate {
+                handle_id: *handle_id,
+                new_len: *new_len,
+            },
+        }
+    }
+}
+
+/// Zero-allocation borrowed kernel -> Ring-3 service IPC response view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceResponseRef<'a> {
+    Ack,
+    PreferencesValue(Option<&'a str>),
+    PreferencesKeys(PrefKeysRef<'a>),
+    StreamOpened {
+        lease_id: u64,
+        max_chunk_bytes: u32,
+    },
+    BytesTransferred(u32),
+    DataChunk(&'a [u8]),
+    CameraLeaseAcquired {
+        lease_id: u64,
+        max_frame_bytes: u32,
+    },
+    CameraFrameAcquired {
+        frame_id: u64,
+        seq: u64,
+        width: u32,
+        height: u32,
+        bytes: &'a [u8],
+    },
+    TlsHttpResponse {
+        status_code: u16,
+        headers: HttpHeadersRef<'a>,
+        body: &'a [u8],
+    },
+    StorageInfo {
+        size: u64,
+        capacity: u64,
+        writable: bool,
+    },
+}
+
+impl<'a> ServiceResponseRef<'a> {
+    /// Converts this borrowed view into an owned [`ServiceResponse`].
+    pub fn to_owned(&self) -> ServiceResponse {
+        match self {
+            Self::Ack => ServiceResponse::Ack,
+            Self::PreferencesValue(v) => ServiceResponse::PreferencesValue(v.map(String::from)),
+            Self::PreferencesKeys(k) => ServiceResponse::PreferencesKeys(k.to_vec()),
+            Self::StreamOpened {
+                lease_id,
+                max_chunk_bytes,
+            } => ServiceResponse::StreamOpened {
+                lease_id: *lease_id,
+                max_chunk_bytes: *max_chunk_bytes,
+            },
+            Self::BytesTransferred(n) => ServiceResponse::BytesTransferred(*n),
+            Self::DataChunk(b) => ServiceResponse::DataChunk(b.to_vec()),
+            Self::CameraLeaseAcquired {
+                lease_id,
+                max_frame_bytes,
+            } => ServiceResponse::CameraLeaseAcquired {
+                lease_id: *lease_id,
+                max_frame_bytes: *max_frame_bytes,
+            },
+            Self::CameraFrameAcquired {
+                frame_id,
+                seq,
+                width,
+                height,
+                bytes,
+            } => ServiceResponse::CameraFrameAcquired {
+                frame_id: *frame_id,
+                seq: *seq,
+                width: *width,
+                height: *height,
+                bytes: bytes.to_vec(),
+            },
+            Self::TlsHttpResponse {
+                status_code,
+                headers,
+                body,
+            } => ServiceResponse::TlsHttpResponse {
+                status_code: *status_code,
+                headers: headers.to_vec(),
+                body: body.to_vec(),
+            },
+            Self::StorageInfo {
+                size,
+                capacity,
+                writable,
+            } => ServiceResponse::StorageInfo {
+                size: *size,
+                capacity: *capacity,
+                writable: *writable,
+            },
+        }
+    }
+}
+
 impl ServiceRequest {
+    /// Returns a zero-allocation borrowed view referencing this request.
+    pub fn as_ref(&self) -> ServiceRequestRef<'_> {
+        match self {
+            Self::PreferencesGet { namespace, key } => ServiceRequestRef::PreferencesGet {
+                namespace,
+                key,
+            },
+            Self::PreferencesSet {
+                namespace,
+                key,
+                value,
+            } => ServiceRequestRef::PreferencesSet {
+                namespace,
+                key,
+                value,
+            },
+            Self::PreferencesRemove { namespace, key } => ServiceRequestRef::PreferencesRemove {
+                namespace,
+                key,
+            },
+            Self::PreferencesKeys { namespace } => {
+                ServiceRequestRef::PreferencesKeys { namespace }
+            }
+            Self::AudioOpenStream {
+                sample_rate_hz,
+                channels,
+            } => ServiceRequestRef::AudioOpenStream {
+                sample_rate_hz: *sample_rate_hz,
+                channels: *channels,
+            },
+            Self::AudioWritePcm { lease_id, pcm } => ServiceRequestRef::AudioWritePcm {
+                lease_id: *lease_id,
+                pcm,
+            },
+            Self::AudioCloseStream { lease_id } => ServiceRequestRef::AudioCloseStream {
+                lease_id: *lease_id,
+            },
+            Self::MicOpenStream => ServiceRequestRef::MicOpenStream,
+            Self::MicReadPcm {
+                lease_id,
+                max_bytes,
+            } => ServiceRequestRef::MicReadPcm {
+                lease_id: *lease_id,
+                max_bytes: *max_bytes,
+            },
+            Self::MicCloseStream { lease_id } => ServiceRequestRef::MicCloseStream {
+                lease_id: *lease_id,
+            },
+            Self::CameraAcquireLease { device_id } => ServiceRequestRef::CameraAcquireLease {
+                device_id: *device_id,
+            },
+            Self::CameraAcquireFrame { lease_id } => ServiceRequestRef::CameraAcquireFrame {
+                lease_id: *lease_id,
+            },
+            Self::CameraReleaseFrame { lease_id, frame_id } => {
+                ServiceRequestRef::CameraReleaseFrame {
+                    lease_id: *lease_id,
+                    frame_id: *frame_id,
+                }
+            }
+            Self::CameraReleaseLease { lease_id } => ServiceRequestRef::CameraReleaseLease {
+                lease_id: *lease_id,
+            },
+            Self::TlsHttpRequest {
+                method,
+                host,
+                port,
+                path,
+                body,
+                ..
+            } => ServiceRequestRef::TlsHttpRequest {
+                method: *method,
+                host,
+                port: *port,
+                path,
+                headers: HttpHeadersRef::EMPTY,
+                body,
+            },
+            Self::StorageStat { handle_id } => ServiceRequestRef::StorageStat {
+                handle_id: *handle_id,
+            },
+            Self::StorageRead {
+                handle_id,
+                offset,
+                len,
+            } => ServiceRequestRef::StorageRead {
+                handle_id: *handle_id,
+                offset: *offset,
+                len: *len,
+            },
+            Self::StorageWrite {
+                handle_id,
+                offset,
+                data,
+            } => ServiceRequestRef::StorageWrite {
+                handle_id: *handle_id,
+                offset: *offset,
+                data,
+            },
+            Self::StorageTruncate { handle_id, new_len } => ServiceRequestRef::StorageTruncate {
+                handle_id: *handle_id,
+                new_len: *new_len,
+            },
+        }
+    }
+
     /// Returns the [`ServiceKind`] domain handling this request.
     pub const fn kind(&self) -> ServiceKind {
         match self {
@@ -461,66 +1132,38 @@ pub enum ServiceResponse {
     },
 }
 
-enum ByteSink<'a> {
-    Owned(Vec<u8>),
-    Borrowed { buf: &'a mut [u8], pos: usize },
-}
+trait FrameSink {
+    fn reserve_header(&mut self) -> Result<(), IpcCodecError>;
+    fn len(&self) -> usize;
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError>;
+    fn patch_header(&mut self, header: [u8; SERVICE_IPC_HEADER_LEN]) -> Result<(), IpcCodecError>;
 
-impl<'a> ByteSink<'a> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(v) => v.len(),
-            Self::Borrowed { pos, .. } => *pos,
-        }
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError> {
-        let next = self
-            .len()
-            .checked_add(bytes.len())
-            .ok_or(IpcCodecError::PayloadTooLarge(usize::MAX))?;
-        if next > SERVICE_IPC_MAX_FRAME {
-            return Err(IpcCodecError::PayloadTooLarge(
-                next.saturating_sub(SERVICE_IPC_HEADER_LEN),
-            ));
-        }
-        match self {
-            Self::Owned(v) => v.extend_from_slice(bytes),
-            Self::Borrowed { buf, pos } => {
-                let end = *pos + bytes.len();
-                if end > buf.len() {
-                    return Err(IpcCodecError::OutputBufferTooSmall {
-                        needed: end,
-                        available: buf.len(),
-                    });
-                }
-                buf[*pos..end].copy_from_slice(bytes);
-                *pos = end;
-            }
-        }
-        Ok(())
-    }
-
+    #[inline]
     fn write_u8(&mut self, val: u8) -> Result<(), IpcCodecError> {
         self.write_bytes(&[val])
     }
 
+    #[inline]
     fn write_u16(&mut self, val: u16) -> Result<(), IpcCodecError> {
         self.write_bytes(&val.to_le_bytes())
     }
 
+    #[inline]
     fn write_u32(&mut self, val: u32) -> Result<(), IpcCodecError> {
         self.write_bytes(&val.to_le_bytes())
     }
 
+    #[inline]
     fn write_u64(&mut self, val: u64) -> Result<(), IpcCodecError> {
         self.write_bytes(&val.to_le_bytes())
     }
 
+    #[inline]
     fn write_bool(&mut self, val: bool) -> Result<(), IpcCodecError> {
         self.write_u8(u8::from(val))
     }
 
+    #[inline]
     fn write_len16_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError> {
         let len = u16::try_from(bytes.len())
             .map_err(|_| IpcCodecError::PayloadTooLarge(bytes.len()))?;
@@ -528,10 +1171,12 @@ impl<'a> ByteSink<'a> {
         self.write_bytes(bytes)
     }
 
+    #[inline]
     fn write_len16_str(&mut self, s: &str) -> Result<(), IpcCodecError> {
         self.write_len16_bytes(s.as_bytes())
     }
 
+    #[inline]
     fn write_len32_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| IpcCodecError::PayloadTooLarge(bytes.len()))?;
@@ -539,6 +1184,7 @@ impl<'a> ByteSink<'a> {
         self.write_bytes(bytes)
     }
 
+    #[inline]
     fn write_len32_str(&mut self, s: &str) -> Result<(), IpcCodecError> {
         self.write_len32_bytes(s.as_bytes())
     }
@@ -555,21 +1201,114 @@ impl<'a> ByteSink<'a> {
         Ok(())
     }
 
-    fn patch_header(&mut self, header: [u8; SERVICE_IPC_HEADER_LEN]) -> Result<(), IpcCodecError> {
-        match self {
-            Self::Owned(v) => {
-                v[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header);
-            }
-            Self::Borrowed { buf, .. } => {
-                if buf.len() < SERVICE_IPC_HEADER_LEN {
-                    return Err(IpcCodecError::OutputBufferTooSmall {
-                        needed: SERVICE_IPC_HEADER_LEN,
-                        available: buf.len(),
-                    });
-                }
-                buf[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header);
-            }
+    fn write_headers_ref(&mut self, headers: HttpHeadersRef<'_>) -> Result<(), IpcCodecError> {
+        if usize::from(headers.count) > MAX_HTTP_HEADERS {
+            return Err(IpcCodecError::PayloadTooLarge(usize::from(headers.count)));
         }
+        self.write_u16(headers.count)?;
+        self.write_bytes(headers.wire)
+    }
+
+    fn write_pref_keys_ref(&mut self, keys: PrefKeysRef<'_>) -> Result<(), IpcCodecError> {
+        if (keys.count as usize) > MAX_PREFS_NAMESPACE_KEYS {
+            return Err(IpcCodecError::PayloadTooLarge(keys.count as usize));
+        }
+        self.write_u32(keys.count)?;
+        self.write_bytes(keys.wire)
+    }
+}
+
+struct VecSink(Vec<u8>);
+
+impl FrameSink for VecSink {
+    #[inline]
+    fn reserve_header(&mut self) -> Result<(), IpcCodecError> {
+        self.0.resize(SERVICE_IPC_HEADER_LEN, 0);
+        Ok(())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError> {
+        let next = self
+            .0
+            .len()
+            .checked_add(bytes.len())
+            .ok_or(IpcCodecError::PayloadTooLarge(usize::MAX))?;
+        if next > SERVICE_IPC_MAX_FRAME {
+            return Err(IpcCodecError::PayloadTooLarge(
+                next.saturating_sub(SERVICE_IPC_HEADER_LEN),
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    fn patch_header(&mut self, header: [u8; SERVICE_IPC_HEADER_LEN]) -> Result<(), IpcCodecError> {
+        self.0[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header);
+        Ok(())
+    }
+}
+
+struct SliceSink<'a> {
+    buf: &'a mut [u8],
+    pos: usize,
+}
+
+impl FrameSink for SliceSink<'_> {
+    #[inline]
+    fn reserve_header(&mut self) -> Result<(), IpcCodecError> {
+        if self.buf.len() < SERVICE_IPC_HEADER_LEN {
+            return Err(IpcCodecError::OutputBufferTooSmall {
+                needed: SERVICE_IPC_HEADER_LEN,
+                available: self.buf.len(),
+            });
+        }
+        self.pos = SERVICE_IPC_HEADER_LEN;
+        Ok(())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IpcCodecError> {
+        let next = self
+            .pos
+            .checked_add(bytes.len())
+            .ok_or(IpcCodecError::PayloadTooLarge(usize::MAX))?;
+        if next > SERVICE_IPC_MAX_FRAME {
+            return Err(IpcCodecError::PayloadTooLarge(
+                next.saturating_sub(SERVICE_IPC_HEADER_LEN),
+            ));
+        }
+        if next > self.buf.len() {
+            return Err(IpcCodecError::OutputBufferTooSmall {
+                needed: next,
+                available: self.buf.len(),
+            });
+        }
+        self.buf[self.pos..next].copy_from_slice(bytes);
+        self.pos = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn patch_header(&mut self, header: [u8; SERVICE_IPC_HEADER_LEN]) -> Result<(), IpcCodecError> {
+        if self.buf.len() < SERVICE_IPC_HEADER_LEN {
+            return Err(IpcCodecError::OutputBufferTooSmall {
+                needed: SERVICE_IPC_HEADER_LEN,
+                available: self.buf.len(),
+            });
+        }
+        self.buf[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header);
         Ok(())
     }
 }
@@ -629,7 +1368,7 @@ impl<'a> ByteReader<'a> {
         ]))
     }
 
-    fn read_len16_bytes(&mut self, max_len: usize) -> Result<Vec<u8>, IpcCodecError> {
+    fn read_len16_bytes_ref(&mut self, max_len: usize) -> Result<&'a [u8], IpcCodecError> {
         let len = usize::from(self.read_u16()?);
         if len > max_len {
             return Err(IpcCodecError::PayloadTooLarge(len));
@@ -637,15 +1376,15 @@ impl<'a> ByteReader<'a> {
         if len > self.remaining() {
             return Err(IpcCodecError::TruncatedPayload);
         }
-        Ok(self.read_exact(len)?.to_vec())
+        self.read_exact(len)
     }
 
-    fn read_len16_str(&mut self, max_len: usize) -> Result<String, IpcCodecError> {
-        let raw = self.read_len16_bytes(max_len)?;
-        String::from_utf8(raw).map_err(|_| IpcCodecError::MalformedPayload)
+    fn read_len16_str_ref(&mut self, max_len: usize) -> Result<&'a str, IpcCodecError> {
+        let raw = self.read_len16_bytes_ref(max_len)?;
+        core::str::from_utf8(raw).map_err(|_| IpcCodecError::MalformedPayload)
     }
 
-    fn read_len32_bytes(&mut self, max_len: usize) -> Result<Vec<u8>, IpcCodecError> {
+    fn read_len32_bytes_ref(&mut self, max_len: usize) -> Result<&'a [u8], IpcCodecError> {
         let len = usize::try_from(self.read_u32()?)
             .map_err(|_| IpcCodecError::PayloadTooLarge(usize::MAX))?;
         if len > max_len {
@@ -654,26 +1393,46 @@ impl<'a> ByteReader<'a> {
         if len > self.remaining() {
             return Err(IpcCodecError::TruncatedPayload);
         }
-        Ok(self.read_exact(len)?.to_vec())
+        self.read_exact(len)
     }
 
-    fn read_len32_str(&mut self, max_len: usize) -> Result<String, IpcCodecError> {
-        let raw = self.read_len32_bytes(max_len)?;
-        String::from_utf8(raw).map_err(|_| IpcCodecError::MalformedPayload)
+    fn read_len32_str_ref(&mut self, max_len: usize) -> Result<&'a str, IpcCodecError> {
+        let raw = self.read_len32_bytes_ref(max_len)?;
+        core::str::from_utf8(raw).map_err(|_| IpcCodecError::MalformedPayload)
     }
 
-    fn read_headers(&mut self) -> Result<Vec<(String, String)>, IpcCodecError> {
-        let count = usize::from(self.read_u16()?);
+    fn read_headers_ref(&mut self) -> Result<HttpHeadersRef<'a>, IpcCodecError> {
+        let count_u16 = self.read_u16()?;
+        let count = usize::from(count_u16);
         if count > MAX_HTTP_HEADERS {
             return Err(IpcCodecError::PayloadTooLarge(count));
         }
-        let mut out = Vec::with_capacity(count);
+        let start = self.pos;
         for _ in 0..count {
-            let name = self.read_len16_str(MAX_HTTP_HEADER_NAME_LEN)?;
-            let val = self.read_len16_str(MAX_HTTP_HEADER_VALUE_LEN)?;
-            out.push((name, val));
+            let _ = self.read_len16_str_ref(MAX_HTTP_HEADER_NAME_LEN)?;
+            let _ = self.read_len16_str_ref(MAX_HTTP_HEADER_VALUE_LEN)?;
         }
-        Ok(out)
+        Ok(HttpHeadersRef {
+            count: count_u16,
+            wire: &self.buf[start..self.pos],
+        })
+    }
+
+    fn read_pref_keys_ref(&mut self) -> Result<PrefKeysRef<'a>, IpcCodecError> {
+        let count_u32 = self.read_u32()?;
+        let count = usize::try_from(count_u32)
+            .map_err(|_| IpcCodecError::PayloadTooLarge(usize::MAX))?;
+        if count > MAX_PREFS_NAMESPACE_KEYS {
+            return Err(IpcCodecError::PayloadTooLarge(count));
+        }
+        let start = self.pos;
+        for _ in 0..count {
+            let _ = self.read_len16_str_ref(MAX_PREFS_KEY_LEN)?;
+        }
+        Ok(PrefKeysRef {
+            count: count_u32,
+            wire: &self.buf[start..self.pos],
+        })
     }
 
     fn finish(self) -> Result<(), IpcCodecError> {
@@ -685,59 +1444,11 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-fn encode_request_payload(sink: &mut ByteSink<'_>, req: &ServiceRequest) -> Result<(), IpcCodecError> {
+fn encode_request_payload<S: FrameSink>(
+    sink: &mut S,
+    req: &ServiceRequest,
+) -> Result<(), IpcCodecError> {
     match req {
-        ServiceRequest::PreferencesGet { namespace, key }
-        | ServiceRequest::PreferencesRemove { namespace, key } => {
-            sink.write_len16_str(namespace)?;
-            sink.write_len16_str(key)?;
-        }
-        ServiceRequest::PreferencesSet {
-            namespace,
-            key,
-            value,
-        } => {
-            sink.write_len16_str(namespace)?;
-            sink.write_len16_str(key)?;
-            sink.write_len32_str(value)?;
-        }
-        ServiceRequest::PreferencesKeys { namespace } => {
-            sink.write_len16_str(namespace)?;
-        }
-        ServiceRequest::AudioOpenStream {
-            sample_rate_hz,
-            channels,
-        } => {
-            sink.write_u32(*sample_rate_hz)?;
-            sink.write_u8(*channels)?;
-            // Explicit zero-reserved padding bytes for fixed 8-byte open payload.
-            sink.write_bytes(&[0u8; 3])?;
-        }
-        ServiceRequest::AudioWritePcm { lease_id, pcm } => {
-            sink.write_u64(*lease_id)?;
-            sink.write_len32_bytes(pcm)?;
-        }
-        ServiceRequest::AudioCloseStream { lease_id }
-        | ServiceRequest::MicCloseStream { lease_id }
-        | ServiceRequest::CameraAcquireFrame { lease_id }
-        | ServiceRequest::CameraReleaseLease { lease_id } => {
-            sink.write_u64(*lease_id)?;
-        }
-        ServiceRequest::MicOpenStream => {}
-        ServiceRequest::MicReadPcm {
-            lease_id,
-            max_bytes,
-        } => {
-            sink.write_u64(*lease_id)?;
-            sink.write_u32(*max_bytes)?;
-        }
-        ServiceRequest::CameraAcquireLease { device_id } => {
-            sink.write_u32(*device_id)?;
-        }
-        ServiceRequest::CameraReleaseFrame { lease_id, frame_id } => {
-            sink.write_u64(*lease_id)?;
-            sink.write_u64(*frame_id)?;
-        }
         ServiceRequest::TlsHttpRequest {
             method,
             host,
@@ -753,11 +1464,88 @@ fn encode_request_payload(sink: &mut ByteSink<'_>, req: &ServiceRequest) -> Resu
             sink.write_len16_str(path)?;
             sink.write_headers(headers)?;
             sink.write_len32_bytes(body)?;
+            Ok(())
         }
-        ServiceRequest::StorageStat { handle_id } => {
+        _ => encode_request_ref_payload(sink, &req.as_ref()),
+    }
+}
+
+fn encode_request_ref_payload<S: FrameSink>(
+    sink: &mut S,
+    req: &ServiceRequestRef<'_>,
+) -> Result<(), IpcCodecError> {
+    match req {
+        ServiceRequestRef::PreferencesGet { namespace, key }
+        | ServiceRequestRef::PreferencesRemove { namespace, key } => {
+            sink.write_len16_str(namespace)?;
+            sink.write_len16_str(key)?;
+        }
+        ServiceRequestRef::PreferencesSet {
+            namespace,
+            key,
+            value,
+        } => {
+            sink.write_len16_str(namespace)?;
+            sink.write_len16_str(key)?;
+            sink.write_len32_str(value)?;
+        }
+        ServiceRequestRef::PreferencesKeys { namespace } => {
+            sink.write_len16_str(namespace)?;
+        }
+        ServiceRequestRef::AudioOpenStream {
+            sample_rate_hz,
+            channels,
+        } => {
+            sink.write_u32(*sample_rate_hz)?;
+            sink.write_u8(*channels)?;
+            // Explicit zero-reserved padding bytes for fixed 8-byte open payload.
+            sink.write_bytes(&[0u8; 3])?;
+        }
+        ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
+            sink.write_u64(*lease_id)?;
+            sink.write_len32_bytes(pcm)?;
+        }
+        ServiceRequestRef::AudioCloseStream { lease_id }
+        | ServiceRequestRef::MicCloseStream { lease_id }
+        | ServiceRequestRef::CameraAcquireFrame { lease_id }
+        | ServiceRequestRef::CameraReleaseLease { lease_id } => {
+            sink.write_u64(*lease_id)?;
+        }
+        ServiceRequestRef::MicOpenStream => {}
+        ServiceRequestRef::MicReadPcm {
+            lease_id,
+            max_bytes,
+        } => {
+            sink.write_u64(*lease_id)?;
+            sink.write_u32(*max_bytes)?;
+        }
+        ServiceRequestRef::CameraAcquireLease { device_id } => {
+            sink.write_u32(*device_id)?;
+        }
+        ServiceRequestRef::CameraReleaseFrame { lease_id, frame_id } => {
+            sink.write_u64(*lease_id)?;
+            sink.write_u64(*frame_id)?;
+        }
+        ServiceRequestRef::TlsHttpRequest {
+            method,
+            host,
+            port,
+            path,
+            headers,
+            body,
+        } => {
+            sink.write_u8(*method as u8)?;
+            sink.write_u8(0)?;
+            sink.write_u16(*port)?;
+            sink.write_len16_str(host)?;
+            sink.write_len16_str(path)?;
+            sink.write_headers_ref(*headers)?;
+            sink.write_len32_bytes(body)?;
+        }
+        ServiceRequestRef::StorageStat { handle_id } => {
             sink.write_u64(*handle_id)?;
         }
-        ServiceRequest::StorageRead {
+        ServiceRequestRef::StorageRead {
             handle_id,
             offset,
             len,
@@ -766,7 +1554,7 @@ fn encode_request_payload(sink: &mut ByteSink<'_>, req: &ServiceRequest) -> Resu
             sink.write_u32(*offset)?;
             sink.write_u32(*len)?;
         }
-        ServiceRequest::StorageWrite {
+        ServiceRequestRef::StorageWrite {
             handle_id,
             offset,
             data,
@@ -775,7 +1563,7 @@ fn encode_request_payload(sink: &mut ByteSink<'_>, req: &ServiceRequest) -> Resu
             sink.write_u32(*offset)?;
             sink.write_len32_bytes(data)?;
         }
-        ServiceRequest::StorageTruncate { handle_id, new_len } => {
+        ServiceRequestRef::StorageTruncate { handle_id, new_len } => {
             sink.write_u64(*handle_id)?;
             sink.write_u32(*new_len)?;
         }
@@ -783,8 +1571,8 @@ fn encode_request_payload(sink: &mut ByteSink<'_>, req: &ServiceRequest) -> Resu
     Ok(())
 }
 
-fn encode_response_payload(
-    sink: &mut ByteSink<'_>,
+fn encode_response_payload<S: FrameSink>(
+    sink: &mut S,
     kind: ServiceKind,
     op: u16,
     resp: &ServiceResponse,
@@ -865,12 +1653,89 @@ fn encode_response_payload(
     Ok(())
 }
 
-fn encode_frame_into_sink(
-    sink: &mut ByteSink<'_>,
+fn encode_response_ref_payload<S: FrameSink>(
+    sink: &mut S,
+    kind: ServiceKind,
+    op: u16,
+    resp: &ServiceResponseRef<'_>,
+) -> Result<(), IpcCodecError> {
+    if !response_ref_matches_op(kind, op, resp) {
+        return Err(IpcCodecError::UnsupportedOp { kind, op });
+    }
+    match resp {
+        ServiceResponseRef::Ack => {}
+        ServiceResponseRef::PreferencesValue(None) => {
+            sink.write_u8(0)?;
+        }
+        ServiceResponseRef::PreferencesValue(Some(val)) => {
+            sink.write_u8(1)?;
+            sink.write_len32_str(val)?;
+        }
+        ServiceResponseRef::PreferencesKeys(keys) => {
+            sink.write_pref_keys_ref(*keys)?;
+        }
+        ServiceResponseRef::StreamOpened {
+            lease_id,
+            max_chunk_bytes,
+        } => {
+            sink.write_u64(*lease_id)?;
+            sink.write_u32(*max_chunk_bytes)?;
+        }
+        ServiceResponseRef::BytesTransferred(n) => {
+            sink.write_u32(*n)?;
+        }
+        ServiceResponseRef::DataChunk(bytes) => {
+            sink.write_len32_bytes(bytes)?;
+        }
+        ServiceResponseRef::CameraLeaseAcquired {
+            lease_id,
+            max_frame_bytes,
+        } => {
+            sink.write_u64(*lease_id)?;
+            sink.write_u32(*max_frame_bytes)?;
+        }
+        ServiceResponseRef::CameraFrameAcquired {
+            frame_id,
+            seq,
+            width,
+            height,
+            bytes,
+        } => {
+            sink.write_u64(*frame_id)?;
+            sink.write_u64(*seq)?;
+            sink.write_u32(*width)?;
+            sink.write_u32(*height)?;
+            sink.write_len32_bytes(bytes)?;
+        }
+        ServiceResponseRef::TlsHttpResponse {
+            status_code,
+            headers,
+            body,
+        } => {
+            sink.write_u16(*status_code)?;
+            sink.write_headers_ref(*headers)?;
+            sink.write_len32_bytes(body)?;
+        }
+        ServiceResponseRef::StorageInfo {
+            size,
+            capacity,
+            writable,
+        } => {
+            sink.write_u64(*size)?;
+            sink.write_u64(*capacity)?;
+            sink.write_bool(*writable)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn encode_frame_into_sink<S: FrameSink>(
+    sink: &mut S,
     header: ServiceIpcHeader,
-    write_payload: impl FnOnce(&mut ByteSink<'_>) -> Result<(), IpcCodecError>,
+    write_payload: impl FnOnce(&mut S) -> Result<(), IpcCodecError>,
 ) -> Result<usize, IpcCodecError> {
-    sink.write_bytes(&[0u8; SERVICE_IPC_HEADER_LEN])?;
+    sink.reserve_header()?;
     write_payload(sink)?;
     let payload_len = sink.len() - SERVICE_IPC_HEADER_LEN;
     if payload_len > SERVICE_IPC_MAX_PAYLOAD {
@@ -884,12 +1749,13 @@ fn encode_frame_into_sink(
     Ok(sink.len())
 }
 
-/// Encodes a versioned Ring-3 request frame into an owned byte buffer.
+/// Encodes a versioned Ring-3 request frame into an owned byte buffer with exact single allocation.
 pub fn encode_request_frame(req_id: u64, req: &ServiceRequest) -> Result<Vec<u8>, IpcCodecError> {
     if req_id == 0 {
         return Err(IpcCodecError::InvalidRequestId);
     }
-    let mut sink = ByteSink::Owned(Vec::with_capacity(64));
+    let cap = encoded_request_len(req)?;
+    let mut sink = VecSink(Vec::with_capacity(cap));
     let header = ServiceIpcHeader {
         magic: CRANOS_ABI_IPC_MAGIC,
         version: CRANOS_ABI_IPC_VERSION,
@@ -902,10 +1768,7 @@ pub fn encode_request_frame(req_id: u64, req: &ServiceRequest) -> Result<Vec<u8>
         payload_len: 0,
     };
     let _ = encode_frame_into_sink(&mut sink, header, |s| encode_request_payload(s, req))?;
-    match sink {
-        ByteSink::Owned(v) => Ok(v),
-        ByteSink::Borrowed { .. } => unreachable!(),
-    }
+    Ok(sink.0)
 }
 
 /// Encodes a versioned Ring-3 request frame into caller-provided scratch memory with zero heap allocation.
@@ -917,7 +1780,7 @@ pub fn encode_request_into(
     if req_id == 0 {
         return Err(IpcCodecError::InvalidRequestId);
     }
-    let mut sink = ByteSink::Borrowed { buf: out, pos: 0 };
+    let mut sink = SliceSink { buf: out, pos: 0 };
     let header = ServiceIpcHeader {
         magic: CRANOS_ABI_IPC_MAGIC,
         version: CRANOS_ABI_IPC_VERSION,
@@ -932,8 +1795,32 @@ pub fn encode_request_into(
     encode_frame_into_sink(&mut sink, header, |s| encode_request_payload(s, req))
 }
 
-/// Strictly decodes and validates a framed request without mutating any state.
-pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCodecError> {
+/// Encodes a borrowed [`ServiceRequestRef`] directly into caller scratch memory with zero heap allocations.
+pub fn encode_request_ref_into(
+    req_id: u64,
+    req: &ServiceRequestRef<'_>,
+    out: &mut [u8],
+) -> Result<usize, IpcCodecError> {
+    if req_id == 0 {
+        return Err(IpcCodecError::InvalidRequestId);
+    }
+    let mut sink = SliceSink { buf: out, pos: 0 };
+    let header = ServiceIpcHeader {
+        magic: CRANOS_ABI_IPC_MAGIC,
+        version: CRANOS_ABI_IPC_VERSION,
+        kind: req.kind(),
+        op: req.op(),
+        flags: SERVICE_IPC_FLAG_REQUEST,
+        reserved: 0,
+        req_id,
+        status: 0,
+        payload_len: 0,
+    };
+    encode_frame_into_sink(&mut sink, header, |s| encode_request_ref_payload(s, req))
+}
+
+/// Strictly decodes and validates a framed request into a zero-allocation borrowed [`ServiceRequestRef`].
+pub fn decode_request_ref(raw: &[u8]) -> Result<(u64, ServiceRequestRef<'_>), IpcCodecError> {
     let hdr = ServiceIpcHeader::decode(raw)?;
     if hdr.flags != SERVICE_IPC_FLAG_REQUEST {
         return Err(IpcCodecError::InvalidFlags(hdr.flags));
@@ -944,21 +1831,21 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCode
     let payload = split_exact_payload(raw, hdr.payload_len)?;
     let mut r = ByteReader::new(payload);
     let req = match (hdr.kind, hdr.op) {
-        (ServiceKind::Preferences, OP_PREFS_GET) => ServiceRequest::PreferencesGet {
-            namespace: r.read_len16_str(MAX_PREFS_NAMESPACE_LEN)?,
-            key: r.read_len16_str(MAX_PREFS_KEY_LEN)?,
+        (ServiceKind::Preferences, OP_PREFS_GET) => ServiceRequestRef::PreferencesGet {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
         },
-        (ServiceKind::Preferences, OP_PREFS_SET) => ServiceRequest::PreferencesSet {
-            namespace: r.read_len16_str(MAX_PREFS_NAMESPACE_LEN)?,
-            key: r.read_len16_str(MAX_PREFS_KEY_LEN)?,
-            value: r.read_len32_str(MAX_PREFS_VALUE_LEN)?,
+        (ServiceKind::Preferences, OP_PREFS_SET) => ServiceRequestRef::PreferencesSet {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
+            value: r.read_len32_str_ref(MAX_PREFS_VALUE_LEN)?,
         },
-        (ServiceKind::Preferences, OP_PREFS_REMOVE) => ServiceRequest::PreferencesRemove {
-            namespace: r.read_len16_str(MAX_PREFS_NAMESPACE_LEN)?,
-            key: r.read_len16_str(MAX_PREFS_KEY_LEN)?,
+        (ServiceKind::Preferences, OP_PREFS_REMOVE) => ServiceRequestRef::PreferencesRemove {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
+            key: r.read_len16_str_ref(MAX_PREFS_KEY_LEN)?,
         },
-        (ServiceKind::Preferences, OP_PREFS_KEYS) => ServiceRequest::PreferencesKeys {
-            namespace: r.read_len16_str(MAX_PREFS_NAMESPACE_LEN)?,
+        (ServiceKind::Preferences, OP_PREFS_KEYS) => ServiceRequestRef::PreferencesKeys {
+            namespace: r.read_len16_str_ref(MAX_PREFS_NAMESPACE_LEN)?,
         },
         (ServiceKind::AudioPlayback, OP_AUDIO_OPEN) => {
             let sample_rate_hz = r.read_u32()?;
@@ -969,39 +1856,47 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCode
                     pad[0], pad[1], pad[2], 0,
                 ])));
             }
-            ServiceRequest::AudioOpenStream {
+            ServiceRequestRef::AudioOpenStream {
                 sample_rate_hz,
                 channels,
             }
         }
-        (ServiceKind::AudioPlayback, OP_AUDIO_WRITE) => ServiceRequest::AudioWritePcm {
+        (ServiceKind::AudioPlayback, OP_AUDIO_WRITE) => ServiceRequestRef::AudioWritePcm {
             lease_id: r.read_u64()?,
-            pcm: r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?,
+            pcm: r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
         },
-        (ServiceKind::AudioPlayback, OP_AUDIO_CLOSE) => ServiceRequest::AudioCloseStream {
+        (ServiceKind::AudioPlayback, OP_AUDIO_CLOSE) => ServiceRequestRef::AudioCloseStream {
             lease_id: r.read_u64()?,
         },
-        (ServiceKind::MicStream, OP_MIC_OPEN) => ServiceRequest::MicOpenStream,
-        (ServiceKind::MicStream, OP_MIC_READ) => ServiceRequest::MicReadPcm {
+        (ServiceKind::MicStream, OP_MIC_OPEN) => ServiceRequestRef::MicOpenStream,
+        (ServiceKind::MicStream, OP_MIC_READ) => ServiceRequestRef::MicReadPcm {
             lease_id: r.read_u64()?,
             max_bytes: r.read_u32()?,
         },
-        (ServiceKind::MicStream, OP_MIC_CLOSE) => ServiceRequest::MicCloseStream {
+        (ServiceKind::MicStream, OP_MIC_CLOSE) => ServiceRequestRef::MicCloseStream {
             lease_id: r.read_u64()?,
         },
-        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_LEASE) => ServiceRequest::CameraAcquireLease {
-            device_id: r.read_u32()?,
-        },
-        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_FRAME) => ServiceRequest::CameraAcquireFrame {
-            lease_id: r.read_u64()?,
-        },
-        (ServiceKind::CameraLease, OP_CAM_RELEASE_FRAME) => ServiceRequest::CameraReleaseFrame {
-            lease_id: r.read_u64()?,
-            frame_id: r.read_u64()?,
-        },
-        (ServiceKind::CameraLease, OP_CAM_RELEASE_LEASE) => ServiceRequest::CameraReleaseLease {
-            lease_id: r.read_u64()?,
-        },
+        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_LEASE) => {
+            ServiceRequestRef::CameraAcquireLease {
+                device_id: r.read_u32()?,
+            }
+        }
+        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_FRAME) => {
+            ServiceRequestRef::CameraAcquireFrame {
+                lease_id: r.read_u64()?,
+            }
+        }
+        (ServiceKind::CameraLease, OP_CAM_RELEASE_FRAME) => {
+            ServiceRequestRef::CameraReleaseFrame {
+                lease_id: r.read_u64()?,
+                frame_id: r.read_u64()?,
+            }
+        }
+        (ServiceKind::CameraLease, OP_CAM_RELEASE_LEASE) => {
+            ServiceRequestRef::CameraReleaseLease {
+                lease_id: r.read_u64()?,
+            }
+        }
         (ServiceKind::TlsHttp, OP_TLS_HTTP_REQUEST) => {
             let method_raw = r.read_u8()?;
             let method =
@@ -1011,11 +1906,11 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCode
                 return Err(IpcCodecError::NonZeroReserved(u32::from(reserved)));
             }
             let port = r.read_u16()?;
-            let host = r.read_len16_str(MAX_HTTP_HOST_LEN)?;
-            let path = r.read_len16_str(MAX_HTTP_PATH_LEN)?;
-            let headers = r.read_headers()?;
-            let body = r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?;
-            ServiceRequest::TlsHttpRequest {
+            let host = r.read_len16_str_ref(MAX_HTTP_HOST_LEN)?;
+            let path = r.read_len16_str_ref(MAX_HTTP_PATH_LEN)?;
+            let headers = r.read_headers_ref()?;
+            let body = r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?;
+            ServiceRequestRef::TlsHttpRequest {
                 method,
                 host,
                 port,
@@ -1024,20 +1919,20 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCode
                 body,
             }
         }
-        (ServiceKind::ScopedStorage, OP_STORAGE_STAT) => ServiceRequest::StorageStat {
+        (ServiceKind::ScopedStorage, OP_STORAGE_STAT) => ServiceRequestRef::StorageStat {
             handle_id: r.read_u64()?,
         },
-        (ServiceKind::ScopedStorage, OP_STORAGE_READ) => ServiceRequest::StorageRead {
+        (ServiceKind::ScopedStorage, OP_STORAGE_READ) => ServiceRequestRef::StorageRead {
             handle_id: r.read_u64()?,
             offset: r.read_u32()?,
             len: r.read_u32()?,
         },
-        (ServiceKind::ScopedStorage, OP_STORAGE_WRITE) => ServiceRequest::StorageWrite {
+        (ServiceKind::ScopedStorage, OP_STORAGE_WRITE) => ServiceRequestRef::StorageWrite {
             handle_id: r.read_u64()?,
             offset: r.read_u32()?,
-            data: r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?,
+            data: r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
         },
-        (ServiceKind::ScopedStorage, OP_STORAGE_TRUNCATE) => ServiceRequest::StorageTruncate {
+        (ServiceKind::ScopedStorage, OP_STORAGE_TRUNCATE) => ServiceRequestRef::StorageTruncate {
             handle_id: r.read_u64()?,
             new_len: r.read_u32()?,
         },
@@ -1047,30 +1942,54 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCode
     Ok((hdr.req_id, req))
 }
 
-/// Encodes a versioned kernel -> Ring-3 response frame.
-pub fn encode_response_frame(
+/// Strictly decodes and validates a framed request without mutating any state.
+pub fn decode_request_frame(raw: &[u8]) -> Result<(u64, ServiceRequest), IpcCodecError> {
+    let (req_id, req_ref) = decode_request_ref(raw)?;
+    Ok((req_id, req_ref.to_owned()))
+}
+
+fn validate_response_envelope(
     req_id: u64,
     kind: ServiceKind,
     op: u16,
-    result: &Result<ServiceResponse, i64>,
-) -> Result<Vec<u8>, IpcCodecError> {
+    status_err: Option<i64>,
+) -> Result<i32, IpcCodecError> {
     if req_id == 0 {
         return Err(IpcCodecError::InvalidRequestId);
     }
     if !is_valid_op(kind, op) {
         return Err(IpcCodecError::UnsupportedOp { kind, op });
     }
-    let status = match result {
-        Ok(_) => 0i32,
-        Err(errno) => {
-            let code = i32::try_from(*errno).map_err(|_| IpcCodecError::InvalidStatus(-1))?;
+    match status_err {
+        None => Ok(0i32),
+        Some(errno) => {
+            let code = i32::try_from(errno).map_err(|_| IpcCodecError::InvalidStatus(-1))?;
             if code >= 0 {
                 return Err(IpcCodecError::InvalidStatus(code));
             }
-            code
+            Ok(code)
         }
+    }
+}
+
+/// Encodes a versioned kernel -> Ring-3 response frame into an exact pre-sized owned buffer.
+pub fn encode_response_frame(
+    req_id: u64,
+    kind: ServiceKind,
+    op: u16,
+    result: &Result<ServiceResponse, i64>,
+) -> Result<Vec<u8>, IpcCodecError> {
+    let status = validate_response_envelope(req_id, kind, op, result.as_ref().err().copied())?;
+    let cap = match result {
+        Ok(resp) => {
+            if !response_matches_op(kind, op, resp) {
+                return Err(IpcCodecError::UnsupportedOp { kind, op });
+            }
+            encoded_response_len(resp)?
+        }
+        Err(_) => SERVICE_IPC_HEADER_LEN,
     };
-    let mut sink = ByteSink::Owned(Vec::with_capacity(64));
+    let mut sink = VecSink(Vec::with_capacity(cap));
     let header = ServiceIpcHeader {
         magic: CRANOS_ABI_IPC_MAGIC,
         version: CRANOS_ABI_IPC_VERSION,
@@ -1086,16 +2005,67 @@ pub fn encode_response_frame(
         Ok(resp) => encode_response_payload(s, kind, op, resp),
         Err(_) => Ok(()),
     })?;
-    match sink {
-        ByteSink::Owned(v) => Ok(v),
-        ByteSink::Borrowed { .. } => unreachable!(),
-    }
+    Ok(sink.0)
 }
 
-/// Decodes and validates a kernel -> Ring-3 response frame.
-pub fn decode_response_frame(
+/// Encodes a versioned kernel -> Ring-3 response frame into caller scratch `out` with zero heap allocations.
+pub fn encode_response_into(
+    req_id: u64,
+    kind: ServiceKind,
+    op: u16,
+    result: &Result<ServiceResponse, i64>,
+    out: &mut [u8],
+) -> Result<usize, IpcCodecError> {
+    let status = validate_response_envelope(req_id, kind, op, result.as_ref().err().copied())?;
+    let mut sink = SliceSink { buf: out, pos: 0 };
+    let header = ServiceIpcHeader {
+        magic: CRANOS_ABI_IPC_MAGIC,
+        version: CRANOS_ABI_IPC_VERSION,
+        kind,
+        op,
+        flags: SERVICE_IPC_FLAG_RESPONSE,
+        reserved: 0,
+        req_id,
+        status,
+        payload_len: 0,
+    };
+    encode_frame_into_sink(&mut sink, header, |s| match result {
+        Ok(resp) => encode_response_payload(s, kind, op, resp),
+        Err(_) => Ok(()),
+    })
+}
+
+/// Encodes a borrowed [`ServiceResponseRef`] directly into caller scratch `out` with zero heap allocations.
+pub fn encode_response_ref_into(
+    req_id: u64,
+    kind: ServiceKind,
+    op: u16,
+    result: &Result<ServiceResponseRef<'_>, i64>,
+    out: &mut [u8],
+) -> Result<usize, IpcCodecError> {
+    let status = validate_response_envelope(req_id, kind, op, result.as_ref().err().copied())?;
+    let mut sink = SliceSink { buf: out, pos: 0 };
+    let header = ServiceIpcHeader {
+        magic: CRANOS_ABI_IPC_MAGIC,
+        version: CRANOS_ABI_IPC_VERSION,
+        kind,
+        op,
+        flags: SERVICE_IPC_FLAG_RESPONSE,
+        reserved: 0,
+        req_id,
+        status,
+        payload_len: 0,
+    };
+    encode_frame_into_sink(&mut sink, header, |s| match result {
+        Ok(resp) => encode_response_ref_payload(s, kind, op, resp),
+        Err(_) => Ok(()),
+    })
+}
+
+/// Strictly decodes a kernel -> Ring-3 response frame into a zero-allocation borrowed view.
+pub fn decode_response_ref(
     raw: &[u8],
-) -> Result<(u64, ServiceKind, u16, Result<ServiceResponse, i64>), IpcCodecError> {
+) -> Result<(u64, ServiceKind, u16, Result<ServiceResponseRef<'_>, i64>), IpcCodecError> {
     let hdr = ServiceIpcHeader::decode(raw)?;
     if hdr.flags != SERVICE_IPC_FLAG_RESPONSE {
         return Err(IpcCodecError::InvalidFlags(hdr.flags));
@@ -1119,57 +2089,54 @@ pub fn decode_response_frame(
     let mut r = ByteReader::new(payload);
     let resp = match (hdr.kind, hdr.op) {
         (ServiceKind::Preferences, OP_PREFS_GET) => match r.read_u8()? {
-            0 => ServiceResponse::PreferencesValue(None),
-            1 => ServiceResponse::PreferencesValue(Some(r.read_len32_str(MAX_PREFS_VALUE_LEN)?)),
+            0 => ServiceResponseRef::PreferencesValue(None),
+            1 => ServiceResponseRef::PreferencesValue(Some(
+                r.read_len32_str_ref(MAX_PREFS_VALUE_LEN)?,
+            )),
             _ => return Err(IpcCodecError::MalformedPayload),
         },
         (ServiceKind::Preferences, OP_PREFS_KEYS) => {
-            let count = usize::try_from(r.read_u32()?)
-                .map_err(|_| IpcCodecError::PayloadTooLarge(usize::MAX))?;
-            if count > MAX_PREFS_NAMESPACE_KEYS {
-                return Err(IpcCodecError::PayloadTooLarge(count));
-            }
-            let mut keys = Vec::with_capacity(count);
-            for _ in 0..count {
-                keys.push(r.read_len16_str(MAX_PREFS_KEY_LEN)?);
-            }
-            ServiceResponse::PreferencesKeys(keys)
+            ServiceResponseRef::PreferencesKeys(r.read_pref_keys_ref()?)
         }
         (ServiceKind::Preferences, OP_PREFS_SET | OP_PREFS_REMOVE)
         | (ServiceKind::AudioPlayback, OP_AUDIO_CLOSE)
         | (ServiceKind::MicStream, OP_MIC_CLOSE)
         | (ServiceKind::CameraLease, OP_CAM_RELEASE_FRAME | OP_CAM_RELEASE_LEASE)
-        | (ServiceKind::ScopedStorage, OP_STORAGE_TRUNCATE) => ServiceResponse::Ack,
+        | (ServiceKind::ScopedStorage, OP_STORAGE_TRUNCATE) => ServiceResponseRef::Ack,
         (ServiceKind::AudioPlayback, OP_AUDIO_OPEN)
-        | (ServiceKind::MicStream, OP_MIC_OPEN) => ServiceResponse::StreamOpened {
+        | (ServiceKind::MicStream, OP_MIC_OPEN) => ServiceResponseRef::StreamOpened {
             lease_id: r.read_u64()?,
             max_chunk_bytes: r.read_u32()?,
         },
         (ServiceKind::AudioPlayback, OP_AUDIO_WRITE)
         | (ServiceKind::ScopedStorage, OP_STORAGE_WRITE) => {
-            ServiceResponse::BytesTransferred(r.read_u32()?)
+            ServiceResponseRef::BytesTransferred(r.read_u32()?)
         }
         (ServiceKind::MicStream, OP_MIC_READ)
         | (ServiceKind::ScopedStorage, OP_STORAGE_READ) => {
-            ServiceResponse::DataChunk(r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?)
+            ServiceResponseRef::DataChunk(r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?)
         }
-        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_LEASE) => ServiceResponse::CameraLeaseAcquired {
-            lease_id: r.read_u64()?,
-            max_frame_bytes: r.read_u32()?,
-        },
-        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_FRAME) => ServiceResponse::CameraFrameAcquired {
-            frame_id: r.read_u64()?,
-            seq: r.read_u64()?,
-            width: r.read_u32()?,
-            height: r.read_u32()?,
-            bytes: r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?,
-        },
-        (ServiceKind::TlsHttp, OP_TLS_HTTP_REQUEST) => ServiceResponse::TlsHttpResponse {
+        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_LEASE) => {
+            ServiceResponseRef::CameraLeaseAcquired {
+                lease_id: r.read_u64()?,
+                max_frame_bytes: r.read_u32()?,
+            }
+        }
+        (ServiceKind::CameraLease, OP_CAM_ACQUIRE_FRAME) => {
+            ServiceResponseRef::CameraFrameAcquired {
+                frame_id: r.read_u64()?,
+                seq: r.read_u64()?,
+                width: r.read_u32()?,
+                height: r.read_u32()?,
+                bytes: r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
+            }
+        }
+        (ServiceKind::TlsHttp, OP_TLS_HTTP_REQUEST) => ServiceResponseRef::TlsHttpResponse {
             status_code: r.read_u16()?,
-            headers: r.read_headers()?,
-            body: r.read_len32_bytes(SERVICE_IPC_MAX_PAYLOAD)?,
+            headers: r.read_headers_ref()?,
+            body: r.read_len32_bytes_ref(SERVICE_IPC_MAX_PAYLOAD)?,
         },
-        (ServiceKind::ScopedStorage, OP_STORAGE_STAT) => ServiceResponse::StorageInfo {
+        (ServiceKind::ScopedStorage, OP_STORAGE_STAT) => ServiceResponseRef::StorageInfo {
             size: r.read_u64()?,
             capacity: r.read_u64()?,
             writable: r.read_bool()?,
@@ -1178,6 +2145,14 @@ pub fn decode_response_frame(
     };
     r.finish()?;
     Ok((hdr.req_id, hdr.kind, hdr.op, Ok(resp)))
+}
+
+/// Decodes and validates a kernel -> Ring-3 response frame.
+pub fn decode_response_frame(
+    raw: &[u8],
+) -> Result<(u64, ServiceKind, u16, Result<ServiceResponse, i64>), IpcCodecError> {
+    let (req_id, kind, op, outcome) = decode_response_ref(raw)?;
+    Ok((req_id, kind, op, outcome.map(|r| r.to_owned())))
 }
 
 fn split_exact_payload(raw: &[u8], payload_len: u32) -> Result<&[u8], IpcCodecError> {
@@ -1216,6 +2191,89 @@ const fn is_valid_op(kind: ServiceKind, op: u16) -> bool {
             | (
                 ServiceKind::ScopedStorage,
                 OP_STORAGE_STAT | OP_STORAGE_READ | OP_STORAGE_WRITE | OP_STORAGE_TRUNCATE
+            )
+    )
+}
+
+const fn response_ref_matches_op(
+    kind: ServiceKind,
+    op: u16,
+    resp: &ServiceResponseRef<'_>,
+) -> bool {
+    matches!(
+        (kind, op, resp),
+        (
+            ServiceKind::Preferences,
+            OP_PREFS_GET,
+            ServiceResponseRef::PreferencesValue(_)
+        ) | (
+            ServiceKind::Preferences,
+            OP_PREFS_KEYS,
+            ServiceResponseRef::PreferencesKeys(_)
+        ) | (
+            ServiceKind::Preferences,
+            OP_PREFS_SET | OP_PREFS_REMOVE,
+            ServiceResponseRef::Ack
+        ) | (
+            ServiceKind::AudioPlayback,
+            OP_AUDIO_OPEN,
+            ServiceResponseRef::StreamOpened { .. }
+        ) | (
+            ServiceKind::AudioPlayback,
+            OP_AUDIO_WRITE,
+            ServiceResponseRef::BytesTransferred(_)
+        ) | (
+            ServiceKind::AudioPlayback,
+            OP_AUDIO_CLOSE,
+            ServiceResponseRef::Ack
+        ) | (
+            ServiceKind::MicStream,
+            OP_MIC_OPEN,
+            ServiceResponseRef::StreamOpened { .. }
+        ) | (
+            ServiceKind::MicStream,
+            OP_MIC_READ,
+            ServiceResponseRef::DataChunk(_)
+        ) | (ServiceKind::MicStream, OP_MIC_CLOSE, ServiceResponseRef::Ack)
+            | (
+                ServiceKind::CameraLease,
+                OP_CAM_ACQUIRE_LEASE,
+                ServiceResponseRef::CameraLeaseAcquired { .. }
+            )
+            | (
+                ServiceKind::CameraLease,
+                OP_CAM_ACQUIRE_FRAME,
+                ServiceResponseRef::CameraFrameAcquired { .. }
+            )
+            | (
+                ServiceKind::CameraLease,
+                OP_CAM_RELEASE_FRAME | OP_CAM_RELEASE_LEASE,
+                ServiceResponseRef::Ack
+            )
+            | (
+                ServiceKind::TlsHttp,
+                OP_TLS_HTTP_REQUEST,
+                ServiceResponseRef::TlsHttpResponse { .. }
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_STAT,
+                ServiceResponseRef::StorageInfo { .. }
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_READ,
+                ServiceResponseRef::DataChunk(_)
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_WRITE,
+                ServiceResponseRef::BytesTransferred(_)
+            )
+            | (
+                ServiceKind::ScopedStorage,
+                OP_STORAGE_TRUNCATE,
+                ServiceResponseRef::Ack
             )
     )
 }
@@ -1862,44 +2920,59 @@ impl ServiceBroker {
         summary: &mut RevocationSummary,
         provider: &mut dyn ServiceProvider,
     ) {
-        let audio_ids: Vec<u64> = self
-            .audio_streams
-            .iter()
-            .filter_map(|(&id, s)| (s.grant_id == grant_id).then_some(id))
-            .collect();
-        for lease_id in audio_ids {
-            if self.audio_streams.remove(&lease_id).is_some() {
-                summary.audio_streams_closed += 1;
-                provider.on_audio_close(proc_id, lease_id);
-            }
-        }
-
-        let mic_ids: Vec<u64> = self
-            .mic_streams
-            .iter()
-            .filter_map(|(&id, s)| (s.grant_id == grant_id).then_some(id))
-            .collect();
-        for lease_id in mic_ids {
-            if let Some(mut stream) = self.mic_streams.remove(&lease_id) {
-                stream.buffer.clear();
-                summary.mic_streams_closed += 1;
-            }
-        }
-
-        let cam_ids: Vec<u64> = self
-            .camera_leases
-            .iter()
-            .filter_map(|(&id, s)| (s.grant_id == grant_id).then_some(id))
-            .collect();
-        for lease_id in cam_ids {
-            if let Some(lease) = self.camera_leases.remove(&lease_id) {
-                summary.camera_leases_closed += 1;
-                for frame_id in lease.inflight_frames {
-                    summary.camera_frames_reclaimed += 1;
-                    self.camera_frames_released = self.camera_frames_released.saturating_add(1);
-                    provider.on_camera_frame_released(proc_id, lease_id, frame_id);
+        if !self.audio_streams.is_empty() {
+            let mut audio_ids = [0u64; MAX_TOTAL_AUDIO_STREAMS];
+            let mut count = 0usize;
+            for (&id, s) in &self.audio_streams {
+                if s.grant_id == grant_id && count < audio_ids.len() {
+                    audio_ids[count] = id;
+                    count += 1;
                 }
-                provider.on_camera_lease_released(proc_id, lease_id);
+            }
+            for &lease_id in &audio_ids[..count] {
+                if self.audio_streams.remove(&lease_id).is_some() {
+                    summary.audio_streams_closed += 1;
+                    provider.on_audio_close(proc_id, lease_id);
+                }
+            }
+        }
+
+        if !self.mic_streams.is_empty() {
+            let mut mic_ids = [0u64; MAX_TOTAL_MIC_STREAMS];
+            let mut count = 0usize;
+            for (&id, s) in &self.mic_streams {
+                if s.grant_id == grant_id && count < mic_ids.len() {
+                    mic_ids[count] = id;
+                    count += 1;
+                }
+            }
+            for &lease_id in &mic_ids[..count] {
+                if let Some(mut stream) = self.mic_streams.remove(&lease_id) {
+                    stream.buffer.clear();
+                    summary.mic_streams_closed += 1;
+                }
+            }
+        }
+
+        if !self.camera_leases.is_empty() {
+            let mut cam_ids = [0u64; MAX_TOTAL_CAMERA_LEASES];
+            let mut count = 0usize;
+            for (&id, s) in &self.camera_leases {
+                if s.grant_id == grant_id && count < cam_ids.len() {
+                    cam_ids[count] = id;
+                    count += 1;
+                }
+            }
+            for &lease_id in &cam_ids[..count] {
+                if let Some(lease) = self.camera_leases.remove(&lease_id) {
+                    summary.camera_leases_closed += 1;
+                    for frame_id in lease.inflight_frames {
+                        summary.camera_frames_reclaimed += 1;
+                        self.camera_frames_released = self.camera_frames_released.saturating_add(1);
+                        provider.on_camera_frame_released(proc_id, lease_id, frame_id);
+                    }
+                    provider.on_camera_lease_released(proc_id, lease_id);
+                }
             }
         }
 
@@ -1980,11 +3053,158 @@ impl ServiceBroker {
         raw: &[u8],
         provider: &mut dyn ServiceProvider,
     ) -> Result<Vec<u8>, IpcCodecError> {
-        let (req_id, req) = decode_request_frame(raw)?;
+        let (req_id, req) = decode_request_ref(raw)?;
         let kind = req.kind();
         let op = req.op();
-        let result = self.execute_with(proc_id, req, provider);
+        let result = self.execute_ref_with(proc_id, &req, None, provider);
         encode_response_frame(req_id, kind, op, &result)
+    }
+
+    /// Decodes a framed Ring-3 request and encodes the reply directly into caller scratch `out`
+    /// with zero heap allocations on steady-state fast paths.
+    pub fn dispatch_frame_into(
+        &mut self,
+        proc_id: u64,
+        raw: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, IpcCodecError> {
+        let mut provider = NoopServiceProvider;
+        self.dispatch_frame_into_with(proc_id, raw, &mut provider, out)
+    }
+
+    /// Decodes a framed Ring-3 request and executes it against `provider`, writing the serialized
+    /// response frame directly into `out` without allocating response buffers.
+    pub fn dispatch_frame_into_with(
+        &mut self,
+        proc_id: u64,
+        raw: &[u8],
+        provider: &mut dyn ServiceProvider,
+        out: &mut [u8],
+    ) -> Result<usize, IpcCodecError> {
+        let (req_id, req) = decode_request_ref(raw)?;
+        if out.len() < SERVICE_IPC_HEADER_LEN {
+            return Err(IpcCodecError::OutputBufferTooSmall {
+                needed: SERVICE_IPC_HEADER_LEN,
+                available: out.len(),
+            });
+        }
+        let kind = req.kind();
+        let op = req.op();
+
+        if proc_id == 0 {
+            return self.encode_dispatch_err(req_id, kind, op, EACCES, out);
+        }
+
+        // Fast zero-alloc paths that serialize directly from internal stores into `out`:
+        let handled = match &req {
+            ServiceRequestRef::PreferencesGet { namespace, key } => {
+                match self.lookup_prefs_val(proc_id, namespace, key) {
+                    Ok(val) => encode_response_ref_into(
+                        req_id,
+                        kind,
+                        op,
+                        &Ok(ServiceResponseRef::PreferencesValue(val)),
+                        out,
+                    ),
+                    Err(e) => return self.encode_dispatch_err(req_id, kind, op, e, out),
+                }
+            }
+            ServiceRequestRef::PreferencesKeys { namespace } => {
+                match self.write_prefs_keys_into(proc_id, req_id, kind, op, namespace, out) {
+                    Ok(len) => Ok(len),
+                    Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+                    Err(DispatchIntoErr::Errno(e)) => {
+                        return self.encode_dispatch_err(req_id, kind, op, e, out);
+                    }
+                }
+            }
+            ServiceRequestRef::MicReadPcm {
+                lease_id,
+                max_bytes,
+            } => match self.exec_mic_read_into(
+                proc_id, req_id, kind, op, *lease_id, *max_bytes, provider, out,
+            ) {
+                Ok(len) => Ok(len),
+                Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+                Err(DispatchIntoErr::Errno(e)) => {
+                    return self.encode_dispatch_err(req_id, kind, op, e, out);
+                }
+            },
+            ServiceRequestRef::CameraAcquireFrame { lease_id } => {
+                match self.exec_camera_acquire_frame_into(
+                    proc_id, req_id, kind, op, *lease_id, provider, out,
+                ) {
+                    Ok(len) => Ok(len),
+                    Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+                    Err(DispatchIntoErr::Errno(e)) => {
+                        return self.encode_dispatch_err(req_id, kind, op, e, out);
+                    }
+                }
+            }
+            ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
+                match self.exec_audio_write_checked(proc_id, *lease_id, pcm, provider, out.len()) {
+                    Ok(ServiceResponseRef::BytesTransferred(n)) => {
+                        let header = ServiceIpcHeader {
+                            magic: CRANOS_ABI_IPC_MAGIC,
+                            version: CRANOS_ABI_IPC_VERSION,
+                            kind,
+                            op,
+                            flags: SERVICE_IPC_FLAG_RESPONSE,
+                            reserved: 0,
+                            req_id,
+                            status: 0,
+                            payload_len: 4,
+                        };
+                        out[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header.encode());
+                        out[SERVICE_IPC_HEADER_LEN..SERVICE_IPC_HEADER_LEN + 4]
+                            .copy_from_slice(&n.to_le_bytes());
+                        Ok(SERVICE_IPC_HEADER_LEN + 4)
+                    }
+                    Ok(_) => unreachable!(),
+                    Err(DispatchIntoErr::Ipc(err)) => return Err(err),
+                    Err(DispatchIntoErr::Errno(e)) => {
+                        return self.encode_dispatch_err(req_id, kind, op, e, out);
+                    }
+                }
+            }
+            ServiceRequestRef::StorageRead {
+                handle_id,
+                offset,
+                len,
+            } => match self.lookup_storage_slice(proc_id, *handle_id, *offset, *len) {
+                Ok(slice) => encode_response_ref_into(
+                    req_id,
+                    kind,
+                    op,
+                    &Ok(ServiceResponseRef::DataChunk(slice)),
+                    out,
+                ),
+                Err(e) => return self.encode_dispatch_err(req_id, kind, op, e, out),
+            },
+            _ => {
+                return self.execute_scalar_or_alloc(
+                    proc_id, &req, provider, req_id, kind, op, out,
+                );
+            }
+        };
+        if handled.is_ok() {
+            self.requests_handled = self.requests_handled.saturating_add(1);
+        }
+        handled
+    }
+
+    fn encode_dispatch_err(
+        &mut self,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        err: i64,
+        out: &mut [u8],
+    ) -> Result<usize, IpcCodecError> {
+        if err == EACCES {
+            self.unauthorized_attempts = self.unauthorized_attempts.saturating_add(1);
+        }
+        encode_response_ref_into(req_id, kind, op, &Err(err), out)
     }
 
     /// Executes a typed [`ServiceRequest`] on behalf of `proc_id` with [`NoopServiceProvider`].
@@ -2004,74 +3224,109 @@ impl ServiceBroker {
         req: ServiceRequest,
         provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
+        let req_ref = req.as_ref();
+        let owned_headers = match &req {
+            ServiceRequest::TlsHttpRequest { headers, .. } => Some(headers.as_slice()),
+            _ => None,
+        };
+        self.execute_ref_with(proc_id, &req_ref, owned_headers, provider)
+    }
+
+    fn execute_ref_with(
+        &mut self,
+        proc_id: u64,
+        req: &ServiceRequestRef<'_>,
+        owned_headers: Option<&[(String, String)]>,
+        provider: &mut dyn ServiceProvider,
+    ) -> Result<ServiceResponse, i64> {
         if proc_id == 0 {
             self.unauthorized_attempts = self.unauthorized_attempts.saturating_add(1);
             return Err(EACCES);
         }
         let res = match req {
-            ServiceRequest::PreferencesGet { namespace, key } => {
-                self.exec_prefs_get(proc_id, &namespace, &key)
+            ServiceRequestRef::PreferencesGet { namespace, key } => {
+                self.exec_prefs_get(proc_id, namespace, key)
             }
-            ServiceRequest::PreferencesSet {
+            ServiceRequestRef::PreferencesSet {
                 namespace,
                 key,
                 value,
-            } => self.exec_prefs_set(proc_id, &namespace, &key, &value),
-            ServiceRequest::PreferencesRemove { namespace, key } => {
-                self.exec_prefs_remove(proc_id, &namespace, &key)
+            } => self.exec_prefs_set(proc_id, namespace, key, value),
+            ServiceRequestRef::PreferencesRemove { namespace, key } => {
+                self.exec_prefs_remove(proc_id, namespace, key)
             }
-            ServiceRequest::PreferencesKeys { namespace } => {
-                self.exec_prefs_keys(proc_id, &namespace)
+            ServiceRequestRef::PreferencesKeys { namespace } => {
+                self.exec_prefs_keys(proc_id, namespace)
             }
-            ServiceRequest::AudioOpenStream {
+            ServiceRequestRef::AudioOpenStream {
                 sample_rate_hz,
                 channels,
-            } => self.exec_audio_open(proc_id, sample_rate_hz, channels),
-            ServiceRequest::AudioWritePcm { lease_id, pcm } => {
-                self.exec_audio_write(proc_id, lease_id, &pcm, provider)
+            } => self.exec_audio_open(proc_id, *sample_rate_hz, *channels),
+            ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
+                self.exec_audio_write(proc_id, *lease_id, pcm, provider)
             }
-            ServiceRequest::AudioCloseStream { lease_id } => {
-                self.exec_audio_close(proc_id, lease_id, provider)
+            ServiceRequestRef::AudioCloseStream { lease_id } => {
+                self.exec_audio_close(proc_id, *lease_id, provider)
             }
-            ServiceRequest::MicOpenStream => self.exec_mic_open(proc_id),
-            ServiceRequest::MicReadPcm {
+            ServiceRequestRef::MicOpenStream => self.exec_mic_open(proc_id),
+            ServiceRequestRef::MicReadPcm {
                 lease_id,
                 max_bytes,
-            } => self.exec_mic_read(proc_id, lease_id, max_bytes, provider),
-            ServiceRequest::MicCloseStream { lease_id } => self.exec_mic_close(proc_id, lease_id),
-            ServiceRequest::CameraAcquireLease { device_id } => {
-                self.exec_camera_acquire_lease(proc_id, device_id)
+            } => self.exec_mic_read(proc_id, *lease_id, *max_bytes, provider),
+            ServiceRequestRef::MicCloseStream { lease_id } => {
+                self.exec_mic_close(proc_id, *lease_id)
             }
-            ServiceRequest::CameraAcquireFrame { lease_id } => {
-                self.exec_camera_acquire_frame(proc_id, lease_id, provider)
+            ServiceRequestRef::CameraAcquireLease { device_id } => {
+                self.exec_camera_acquire_lease(proc_id, *device_id)
             }
-            ServiceRequest::CameraReleaseFrame { lease_id, frame_id } => {
-                self.exec_camera_release_frame(proc_id, lease_id, frame_id, provider)
+            ServiceRequestRef::CameraAcquireFrame { lease_id } => {
+                self.exec_camera_acquire_frame(proc_id, *lease_id, provider)
             }
-            ServiceRequest::CameraReleaseLease { lease_id } => {
-                self.exec_camera_release_lease(proc_id, lease_id, provider)
+            ServiceRequestRef::CameraReleaseFrame { lease_id, frame_id } => {
+                self.exec_camera_release_frame(proc_id, *lease_id, *frame_id, provider)
             }
-            ServiceRequest::TlsHttpRequest {
+            ServiceRequestRef::CameraReleaseLease { lease_id } => {
+                self.exec_camera_release_lease(proc_id, *lease_id, provider)
+            }
+            ServiceRequestRef::TlsHttpRequest {
                 method,
                 host,
                 port,
                 path,
                 headers,
                 body,
-            } => self.exec_tls_http(proc_id, method, &host, port, &path, &headers, &body, provider),
-            ServiceRequest::StorageStat { handle_id } => self.exec_storage_stat(proc_id, handle_id),
-            ServiceRequest::StorageRead {
+            } => self
+                .exec_tls_http_flex(
+                    proc_id,
+                    *method,
+                    host,
+                    *port,
+                    path,
+                    owned_headers,
+                    *headers,
+                    body,
+                    provider,
+                    usize::MAX,
+                )
+                .map_err(|e| match e {
+                    DispatchIntoErr::Errno(err) => err,
+                    DispatchIntoErr::Ipc(ipc) => ipc.as_errno(),
+                }),
+            ServiceRequestRef::StorageStat { handle_id } => {
+                self.exec_storage_stat(proc_id, *handle_id)
+            }
+            ServiceRequestRef::StorageRead {
                 handle_id,
                 offset,
                 len,
-            } => self.exec_storage_read(proc_id, handle_id, offset, len),
-            ServiceRequest::StorageWrite {
+            } => self.exec_storage_read(proc_id, *handle_id, *offset, *len),
+            ServiceRequestRef::StorageWrite {
                 handle_id,
                 offset,
                 data,
-            } => self.exec_storage_write(proc_id, handle_id, offset, &data),
-            ServiceRequest::StorageTruncate { handle_id, new_len } => {
-                self.exec_storage_truncate(proc_id, handle_id, new_len)
+            } => self.exec_storage_write(proc_id, *handle_id, *offset, data),
+            ServiceRequestRef::StorageTruncate { handle_id, new_len } => {
+                self.exec_storage_truncate(proc_id, *handle_id, *new_len)
             }
         };
         match &res {
@@ -2082,6 +3337,118 @@ impl ServiceBroker {
             Err(_) => {}
         }
         res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_scalar_or_alloc(
+        &mut self,
+        proc_id: u64,
+        req: &ServiceRequestRef<'_>,
+        provider: &mut dyn ServiceProvider,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        out: &mut [u8],
+    ) -> Result<usize, IpcCodecError> {
+        let out_len = out.len();
+        let scalar: Option<Result<ServiceResponseRef<'static>, DispatchIntoErr>> = match req {
+            ServiceRequestRef::PreferencesSet {
+                namespace,
+                key,
+                value,
+            } => Some(
+                self.exec_prefs_set(proc_id, namespace, key, value)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::PreferencesRemove { namespace, key } => Some(
+                self.exec_prefs_remove(proc_id, namespace, key)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::AudioOpenStream {
+                sample_rate_hz,
+                channels,
+            } => Some(self.exec_audio_open_checked(proc_id, *sample_rate_hz, *channels, out_len)),
+            ServiceRequestRef::AudioWritePcm { lease_id, pcm } => {
+                Some(self.exec_audio_write_checked(proc_id, *lease_id, pcm, provider, out_len))
+            }
+            ServiceRequestRef::AudioCloseStream { lease_id } => Some(
+                self.exec_audio_close(proc_id, *lease_id, provider)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::MicOpenStream => Some(self.exec_mic_open_checked(proc_id, out_len)),
+            ServiceRequestRef::MicCloseStream { lease_id } => Some(
+                self.exec_mic_close(proc_id, *lease_id)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::CameraAcquireLease { device_id } => {
+                Some(self.exec_camera_acquire_lease_checked(proc_id, *device_id, out_len))
+            }
+            ServiceRequestRef::CameraReleaseFrame { lease_id, frame_id } => Some(
+                self.exec_camera_release_frame(proc_id, *lease_id, *frame_id, provider)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::CameraReleaseLease { lease_id } => Some(
+                self.exec_camera_release_lease(proc_id, *lease_id, provider)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::StorageStat { handle_id } => Some(
+                self.exec_storage_stat_ref(proc_id, *handle_id)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            ServiceRequestRef::StorageWrite {
+                handle_id,
+                offset,
+                data,
+            } => Some(self.exec_storage_write_checked(proc_id, *handle_id, *offset, data, out_len)),
+            ServiceRequestRef::StorageTruncate { handle_id, new_len } => Some(
+                self.exec_storage_truncate(proc_id, *handle_id, *new_len)
+                    .map(|_| ServiceResponseRef::Ack)
+                    .map_err(DispatchIntoErr::Errno),
+            ),
+            _ => None,
+        };
+        if let Some(outcome) = scalar {
+            return match outcome {
+                Ok(resp) => {
+                    let n = encode_response_ref_into(req_id, kind, op, &Ok(resp), out)?;
+                    self.requests_handled = self.requests_handled.saturating_add(1);
+                    Ok(n)
+                }
+                Err(DispatchIntoErr::Ipc(err)) => Err(err),
+                Err(DispatchIntoErr::Errno(e)) => self.encode_dispatch_err(req_id, kind, op, e, out),
+            };
+        }
+
+        // Remaining domain: TlsHttpRequest.
+        let ServiceRequestRef::TlsHttpRequest {
+            method,
+            host,
+            port,
+            path,
+            headers,
+            body,
+        } = req
+        else {
+            unreachable!();
+        };
+        let outcome = self.exec_tls_http_flex(
+            proc_id, *method, host, *port, path, None, *headers, body, provider, out_len,
+        );
+        match outcome {
+            Ok(resp) => {
+                let n = encode_response_into(req_id, kind, op, &Ok(resp), out)?;
+                self.requests_handled = self.requests_handled.saturating_add(1);
+                Ok(n)
+            }
+            Err(DispatchIntoErr::Ipc(err)) => Err(err),
+            Err(DispatchIntoErr::Errno(e)) => self.encode_dispatch_err(req_id, kind, op, e, out),
+        }
     }
 
     fn find_prefs_grant(&self, proc_id: u64, namespace: &str) -> Result<(usize, usize, bool), i64> {
@@ -2107,22 +3474,70 @@ impl ServiceBroker {
         Err(EACCES)
     }
 
+    fn lookup_prefs_val(
+        &self,
+        proc_id: u64,
+        namespace: &str,
+        key: &str,
+    ) -> Result<Option<&str>, i64> {
+        let _ = self.find_prefs_grant(proc_id, namespace)?;
+        if !is_valid_pref_key(key) {
+            return Err(EINVAL);
+        }
+        Ok(self
+            .prefs_store
+            .get(namespace)
+            .and_then(|ns| ns.entries.get(key))
+            .map(String::as_str))
+    }
+
+    fn write_prefs_keys_into(
+        &self,
+        proc_id: u64,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        namespace: &str,
+        out: &mut [u8],
+    ) -> Result<usize, DispatchIntoErr> {
+        self.find_prefs_grant(proc_id, namespace)
+            .map_err(DispatchIntoErr::Errno)?;
+        let mut sink = SliceSink { buf: out, pos: 0 };
+        let header = ServiceIpcHeader {
+            magic: CRANOS_ABI_IPC_MAGIC,
+            version: CRANOS_ABI_IPC_VERSION,
+            kind,
+            op,
+            flags: SERVICE_IPC_FLAG_RESPONSE,
+            reserved: 0,
+            req_id,
+            status: 0,
+            payload_len: 0,
+        };
+        encode_frame_into_sink(&mut sink, header, |s| match self.prefs_store.get(namespace) {
+            Some(ns) => {
+                if ns.entries.len() > MAX_PREFS_NAMESPACE_KEYS {
+                    return Err(IpcCodecError::PayloadTooLarge(ns.entries.len()));
+                }
+                s.write_u32(ns.entries.len() as u32)?;
+                for key in ns.entries.keys() {
+                    s.write_len16_str(key)?;
+                }
+                Ok(())
+            }
+            None => s.write_u32(0),
+        })
+        .map_err(DispatchIntoErr::Ipc)
+    }
+
     fn exec_prefs_get(
         &self,
         proc_id: u64,
         namespace: &str,
         key: &str,
     ) -> Result<ServiceResponse, i64> {
-        let _ = self.find_prefs_grant(proc_id, namespace)?;
-        if !is_valid_pref_key(key) {
-            return Err(EINVAL);
-        }
-        let val = self
-            .prefs_store
-            .get(namespace)
-            .and_then(|ns| ns.entries.get(key))
-            .cloned();
-        Ok(ServiceResponse::PreferencesValue(val))
+        let val = self.lookup_prefs_val(proc_id, namespace, key)?;
+        Ok(ServiceResponse::PreferencesValue(val.map(String::from)))
     }
 
     fn exec_prefs_set(
@@ -2160,13 +3575,21 @@ impl ServiceBroker {
         if next_bytes > max_bytes {
             return Err(ENOSPC);
         }
-        let ns_store = self
-            .prefs_store
-            .entry(String::from(namespace))
-            .or_default();
-        ns_store
-            .entries
-            .insert(String::from(key), String::from(value));
+        let ns_store = if let Some(ns) = self.prefs_store.get_mut(namespace) {
+            ns
+        } else {
+            self.prefs_store
+                .entry(String::from(namespace))
+                .or_default()
+        };
+        if let Some(existing) = ns_store.entries.get_mut(key) {
+            existing.clear();
+            existing.push_str(value);
+        } else {
+            ns_store
+                .entries
+                .insert(String::from(key), String::from(value));
+        }
         ns_store.total_bytes = next_bytes;
         Ok(ServiceResponse::Ack)
     }
@@ -2211,8 +3634,22 @@ impl ServiceBroker {
         sample_rate_hz: u32,
         channels: u8,
     ) -> Result<ServiceResponse, i64> {
+        match self.exec_audio_open_checked(proc_id, sample_rate_hz, channels, usize::MAX) {
+            Ok(resp) => Ok(resp.to_owned()),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
+        }
+    }
+
+    fn exec_audio_open_checked(
+        &mut self,
+        proc_id: u64,
+        sample_rate_hz: u32,
+        channels: u8,
+        out_len: usize,
+    ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         if !matches!(channels, 1 | 2) || !(8_000..=192_000).contains(&sample_rate_hz) {
-            return Err(EINVAL);
+            return Err(DispatchIntoErr::Errno(EINVAL));
         }
         let mut format_matched = false;
         let mut chosen: Option<(u64, usize)> = None;
@@ -2244,15 +3681,22 @@ impl ServiceBroker {
             }
         }
         if !format_matched {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         }
         let Some((grant_id, max_chunk_bytes)) = chosen else {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         };
         if self.audio_streams.len() >= MAX_TOTAL_AUDIO_STREAMS {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         }
-        let lease_id = self.alloc_id()?;
+        const OPEN_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 12;
+        if out_len < OPEN_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: OPEN_REPLY_LEN,
+                available: out_len,
+            }));
+        }
+        let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
         self.audio_streams.insert(
             lease_id,
             AudioStreamState {
@@ -2263,10 +3707,51 @@ impl ServiceBroker {
                 max_chunk_bytes,
             },
         );
-        Ok(ServiceResponse::StreamOpened {
+        Ok(ServiceResponseRef::StreamOpened {
             lease_id,
             max_chunk_bytes: max_chunk_bytes as u32,
         })
+    }
+
+    fn exec_audio_write_checked(
+        &mut self,
+        proc_id: u64,
+        lease_id: u64,
+        pcm: &[u8],
+        provider: &mut dyn ServiceProvider,
+        out_len: usize,
+    ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
+        let Some(stream) = self.audio_streams.get(&lease_id) else {
+            return Err(DispatchIntoErr::Errno(EACCES));
+        };
+        if stream.proc_id != proc_id {
+            return Err(DispatchIntoErr::Errno(EACCES));
+        }
+        let frame_bytes = usize::from(stream.channels) * 2;
+        if pcm.is_empty() || !pcm.len().is_multiple_of(frame_bytes) {
+            return Err(DispatchIntoErr::Errno(EINVAL));
+        }
+        if pcm.len() > stream.max_chunk_bytes {
+            return Err(DispatchIntoErr::Errno(ENOSPC));
+        }
+        const XFER_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 4;
+        if out_len < XFER_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: XFER_REPLY_LEN,
+                available: out_len,
+            }));
+        }
+        provider
+            .on_audio_write(
+                proc_id,
+                lease_id,
+                stream.sample_rate_hz,
+                stream.channels,
+                pcm,
+            )
+            .map_err(DispatchIntoErr::Errno)?;
+        self.audio_bytes_written = self.audio_bytes_written.saturating_add(pcm.len() as u64);
+        Ok(ServiceResponseRef::BytesTransferred(pcm.len() as u32))
     }
 
     fn exec_audio_write(
@@ -2276,28 +3761,11 @@ impl ServiceBroker {
         pcm: &[u8],
         provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
-        let Some(stream) = self.audio_streams.get(&lease_id) else {
-            return Err(EACCES);
-        };
-        if stream.proc_id != proc_id {
-            return Err(EACCES);
+        match self.exec_audio_write_checked(proc_id, lease_id, pcm, provider, usize::MAX) {
+            Ok(resp) => Ok(resp.to_owned()),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
         }
-        let frame_bytes = usize::from(stream.channels) * 2;
-        if pcm.is_empty() || !pcm.len().is_multiple_of(frame_bytes) {
-            return Err(EINVAL);
-        }
-        if pcm.len() > stream.max_chunk_bytes {
-            return Err(ENOSPC);
-        }
-        provider.on_audio_write(
-            proc_id,
-            lease_id,
-            stream.sample_rate_hz,
-            stream.channels,
-            pcm,
-        )?;
-        self.audio_bytes_written = self.audio_bytes_written.saturating_add(pcm.len() as u64);
-        Ok(ServiceResponse::BytesTransferred(pcm.len() as u32))
     }
 
     fn exec_audio_close(
@@ -2318,6 +3786,18 @@ impl ServiceBroker {
     }
 
     fn exec_mic_open(&mut self, proc_id: u64) -> Result<ServiceResponse, i64> {
+        match self.exec_mic_open_checked(proc_id, usize::MAX) {
+            Ok(resp) => Ok(resp.to_owned()),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
+        }
+    }
+
+    fn exec_mic_open_checked(
+        &mut self,
+        proc_id: u64,
+        out_len: usize,
+    ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         let mut any_grant = false;
         let mut chosen: Option<(u64, usize, usize)> = None;
         for gid in self.proc_grant_ids(proc_id) {
@@ -2345,15 +3825,22 @@ impl ServiceBroker {
             }
         }
         if !any_grant {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         }
         let Some((grant_id, max_chunk_bytes, buffer_capacity_bytes)) = chosen else {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         };
         if self.mic_streams.len() >= MAX_TOTAL_MIC_STREAMS {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         }
-        let lease_id = self.alloc_id()?;
+        const OPEN_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 12;
+        if out_len < OPEN_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: OPEN_REPLY_LEN,
+                available: out_len,
+            }));
+        }
+        let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
         self.mic_streams.insert(
             lease_id,
             MicStreamState {
@@ -2364,10 +3851,97 @@ impl ServiceBroker {
                 buffer: MicBuffer::new(),
             },
         );
-        Ok(ServiceResponse::StreamOpened {
+        Ok(ServiceResponseRef::StreamOpened {
             lease_id,
             max_chunk_bytes: max_chunk_bytes as u32,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_mic_read_into(
+        &mut self,
+        proc_id: u64,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        lease_id: u64,
+        max_bytes: u32,
+        provider: &mut dyn ServiceProvider,
+        out: &mut [u8],
+    ) -> Result<usize, DispatchIntoErr> {
+        let avail = self.prepare_mic_read(proc_id, lease_id, max_bytes, provider, out.len())?;
+        const MIN_DATA_CHUNK_LEN: usize = SERVICE_IPC_HEADER_LEN + 4;
+        let needed = MIN_DATA_CHUNK_LEN + avail;
+        if needed > SERVICE_IPC_MAX_FRAME {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::PayloadTooLarge(
+                needed - SERVICE_IPC_HEADER_LEN,
+            )));
+        }
+        if out.len() < needed {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed,
+                available: out.len(),
+            }));
+        }
+        let stream = self
+            .mic_streams
+            .get_mut(&lease_id)
+            .ok_or(DispatchIntoErr::Errno(EACCES))?;
+        let n = stream
+            .buffer
+            .read_pcm(&mut out[MIN_DATA_CHUNK_LEN..MIN_DATA_CHUNK_LEN + avail]);
+        let frame_len = MIN_DATA_CHUNK_LEN + n;
+        let header = ServiceIpcHeader {
+            magic: CRANOS_ABI_IPC_MAGIC,
+            version: CRANOS_ABI_IPC_VERSION,
+            kind,
+            op,
+            flags: SERVICE_IPC_FLAG_RESPONSE,
+            reserved: 0,
+            req_id,
+            status: 0,
+            payload_len: (4 + n) as u32,
+        };
+        out[..SERVICE_IPC_HEADER_LEN].copy_from_slice(&header.encode());
+        out[SERVICE_IPC_HEADER_LEN..MIN_DATA_CHUNK_LEN]
+            .copy_from_slice(&(n as u32).to_le_bytes());
+        self.mic_bytes_read = self.mic_bytes_read.saturating_add(n as u64);
+        Ok(frame_len)
+    }
+
+    fn prepare_mic_read(
+        &mut self,
+        proc_id: u64,
+        lease_id: u64,
+        max_bytes: u32,
+        provider: &mut dyn ServiceProvider,
+        out_len: usize,
+    ) -> Result<usize, DispatchIntoErr> {
+        let Some(stream) = self.mic_streams.get_mut(&lease_id) else {
+            return Err(DispatchIntoErr::Errno(EACCES));
+        };
+        if stream.proc_id != proc_id {
+            return Err(DispatchIntoErr::Errno(EACCES));
+        }
+        let req_len = max_bytes as usize;
+        if req_len == 0 || !req_len.is_multiple_of(2) {
+            return Err(DispatchIntoErr::Errno(EINVAL));
+        }
+        if req_len > stream.max_chunk_bytes {
+            return Err(DispatchIntoErr::Errno(ENOSPC));
+        }
+        const MIN_DATA_CHUNK_LEN: usize = SERVICE_IPC_HEADER_LEN + 4;
+        if out_len < MIN_DATA_CHUNK_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: MIN_DATA_CHUNK_LEN,
+                available: out_len,
+            }));
+        }
+        provider
+            .on_mic_fill(proc_id, lease_id, &mut stream.buffer)
+            .map_err(DispatchIntoErr::Errno)?;
+        trim_mic_to_capacity(&mut stream.buffer, stream.buffer_capacity_bytes);
+        Ok(req_len.min(stream.buffer.buffered_bytes()) & !1)
     }
 
     fn exec_mic_read(
@@ -2377,22 +3951,13 @@ impl ServiceBroker {
         max_bytes: u32,
         provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
-        let Some(stream) = self.mic_streams.get_mut(&lease_id) else {
-            return Err(EACCES);
+        let avail = match self.prepare_mic_read(proc_id, lease_id, max_bytes, provider, usize::MAX)
+        {
+            Ok(a) => a,
+            Err(DispatchIntoErr::Errno(e)) => return Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => return Err(ipc.as_errno()),
         };
-        if stream.proc_id != proc_id {
-            return Err(EACCES);
-        }
-        let req_len = max_bytes as usize;
-        if req_len == 0 || !req_len.is_multiple_of(2) {
-            return Err(EINVAL);
-        }
-        if req_len > stream.max_chunk_bytes {
-            return Err(ENOSPC);
-        }
-        provider.on_mic_fill(proc_id, lease_id, &mut stream.buffer)?;
-        trim_mic_to_capacity(&mut stream.buffer, stream.buffer_capacity_bytes);
-        let avail = req_len.min(stream.buffer.buffered_bytes()) & !1;
+        let stream = self.mic_streams.get_mut(&lease_id).ok_or(EACCES)?;
         let mut out = vec![0u8; avail];
         let n = stream.buffer.read_pcm(&mut out);
         out.truncate(n);
@@ -2418,6 +3983,19 @@ impl ServiceBroker {
         proc_id: u64,
         device_id: u32,
     ) -> Result<ServiceResponse, i64> {
+        match self.exec_camera_acquire_lease_checked(proc_id, device_id, usize::MAX) {
+            Ok(resp) => Ok(resp.to_owned()),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
+        }
+    }
+
+    fn exec_camera_acquire_lease_checked(
+        &mut self,
+        proc_id: u64,
+        device_id: u32,
+        out_len: usize,
+    ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
         let mut device_granted = false;
         let mut chosen: Option<(u64, usize, usize)> = None;
         for gid in self.proc_grant_ids(proc_id) {
@@ -2448,15 +4026,22 @@ impl ServiceBroker {
             }
         }
         if !device_granted {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         }
         let Some((grant_id, max_frame_bytes, max_inflight_frames)) = chosen else {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         };
         if self.camera_leases.len() >= MAX_TOTAL_CAMERA_LEASES {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         }
-        let lease_id = self.alloc_id()?;
+        const LEASE_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 12;
+        if out_len < LEASE_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: LEASE_REPLY_LEN,
+                available: out_len,
+            }));
+        }
+        let lease_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
         self.camera_leases.insert(
             lease_id,
             CameraLeaseState {
@@ -2469,10 +4054,39 @@ impl ServiceBroker {
                 next_seq: 1,
             },
         );
-        Ok(ServiceResponse::CameraLeaseAcquired {
+        Ok(ServiceResponseRef::CameraLeaseAcquired {
             lease_id,
             max_frame_bytes: max_frame_bytes as u32,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_camera_acquire_frame_into(
+        &mut self,
+        proc_id: u64,
+        req_id: u64,
+        kind: ServiceKind,
+        op: u16,
+        lease_id: u64,
+        provider: &mut dyn ServiceProvider,
+        out: &mut [u8],
+    ) -> Result<usize, DispatchIntoErr> {
+        let (frame_id, seq, frame) =
+            self.exec_camera_acquire_frame_checked(proc_id, lease_id, provider, out.len())?;
+        encode_response_ref_into(
+            req_id,
+            kind,
+            op,
+            &Ok(ServiceResponseRef::CameraFrameAcquired {
+                frame_id,
+                seq,
+                width: frame.width,
+                height: frame.height,
+                bytes: &frame.bytes,
+            }),
+            out,
+        )
+        .map_err(DispatchIntoErr::Ipc)
     }
 
     fn exec_camera_acquire_frame(
@@ -2481,47 +4095,92 @@ impl ServiceBroker {
         lease_id: u64,
         provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
+        match self.exec_camera_acquire_frame_checked(proc_id, lease_id, provider, usize::MAX) {
+            Ok((frame_id, seq, frame)) => Ok(ServiceResponse::CameraFrameAcquired {
+                frame_id,
+                seq,
+                width: frame.width,
+                height: frame.height,
+                bytes: frame.bytes,
+            }),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
+        }
+    }
+
+    fn exec_camera_acquire_frame_checked(
+        &mut self,
+        proc_id: u64,
+        lease_id: u64,
+        provider: &mut dyn ServiceProvider,
+        out_len: usize,
+    ) -> Result<(u64, u64, CameraFrame), DispatchIntoErr> {
         let Some(lease) = self.camera_leases.get(&lease_id) else {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         };
         if lease.proc_id != proc_id {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         }
         if lease.inflight_frames.len() >= lease.max_inflight_frames {
-            return Err(EAGAIN);
+            return Err(DispatchIntoErr::Errno(EAGAIN));
         }
         let device_id = lease.device_id;
         let max_frame_bytes = lease.max_frame_bytes;
 
-        let frame = match provider.on_camera_next_frame(proc_id, device_id, max_frame_bytes)? {
+        let provider_frame = provider
+            .on_camera_next_frame(proc_id, device_id, max_frame_bytes)
+            .map_err(DispatchIntoErr::Errno)?;
+        let (frame_bytes_len, from_feed) = if let Some(ref f) = provider_frame {
+            (f.bytes.len(), false)
+        } else {
+            let Some(peeked) = self.camera_feeds.get(&device_id).and_then(VecDeque::front) else {
+                return Err(DispatchIntoErr::Errno(EAGAIN));
+            };
+            (peeked.bytes.len(), true)
+        };
+        if frame_bytes_len > max_frame_bytes {
+            if from_feed {
+                let _ = self
+                    .camera_feeds
+                    .get_mut(&device_id)
+                    .and_then(VecDeque::pop_front);
+            }
+            return Err(DispatchIntoErr::Errno(ENOSPC));
+        }
+        if out_len != usize::MAX {
+            let needed = SERVICE_IPC_HEADER_LEN + 28 + frame_bytes_len;
+            if needed > SERVICE_IPC_MAX_FRAME {
+                return Err(DispatchIntoErr::Ipc(IpcCodecError::PayloadTooLarge(
+                    needed - SERVICE_IPC_HEADER_LEN,
+                )));
+            }
+            if out_len < needed {
+                return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                    needed,
+                    available: out_len,
+                }));
+            }
+        }
+
+        let frame = match provider_frame {
             Some(f) => f,
             None => self
                 .camera_feeds
                 .get_mut(&device_id)
                 .and_then(VecDeque::pop_front)
-                .ok_or(EAGAIN)?,
+                .ok_or(DispatchIntoErr::Errno(EAGAIN))?,
         };
-        if frame.bytes.len() > max_frame_bytes {
-            return Err(ENOSPC);
-        }
-
-        let frame_id = self.alloc_id()?;
+        let frame_id = self.alloc_id().map_err(DispatchIntoErr::Errno)?;
         let lease = self
             .camera_leases
             .get_mut(&lease_id)
-            .ok_or(EACCES)?;
+            .ok_or(DispatchIntoErr::Errno(EACCES))?;
         let seq = lease.next_seq;
         lease.next_seq = lease.next_seq.saturating_add(1);
         lease.inflight_frames.insert(frame_id);
         self.camera_frames_leased = self.camera_frames_leased.saturating_add(1);
 
-        Ok(ServiceResponse::CameraFrameAcquired {
-            frame_id,
-            seq,
-            width: frame.width,
-            height: frame.height,
-            bytes: frame.bytes,
-        })
+        Ok((frame_id, seq, frame))
     }
 
     fn exec_camera_release_frame(
@@ -2565,27 +4224,56 @@ impl ServiceBroker {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn exec_tls_http(
+    fn exec_tls_http_flex(
         &self,
         proc_id: u64,
         method: HttpMethod,
         host: &str,
         port: u16,
         path: &str,
-        headers: &[(String, String)],
+        owned_headers: Option<&[(String, String)]>,
+        wire_headers: HttpHeadersRef<'_>,
         body: &[u8],
         provider: &mut dyn ServiceProvider,
-    ) -> Result<ServiceResponse, i64> {
-        if port == 0
-            || !is_valid_http_path(path)
-            || headers.len() > MAX_HTTP_HEADERS
-            || headers
-                .iter()
-                .any(|(k, v)| !is_valid_http_header_name(k) || !is_valid_http_header_value(v))
-        {
-            return Err(EINVAL);
+        out_len: usize,
+    ) -> Result<ServiceResponse, DispatchIntoErr> {
+        if port == 0 || !is_valid_http_path(path) {
+            return Err(DispatchIntoErr::Errno(EINVAL));
         }
-        let norm_host = normalize_and_validate_host(host).ok_or(EINVAL)?;
+        let hdr_len = if let Some(h) = owned_headers {
+            h.len()
+        } else {
+            wire_headers.len()
+        };
+        if hdr_len > MAX_HTTP_HEADERS {
+            return Err(DispatchIntoErr::Errno(EINVAL));
+        }
+        let mut hdr_bytes = 0usize;
+        if let Some(h) = owned_headers {
+            for (k, v) in h {
+                if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
+                    return Err(DispatchIntoErr::Errno(EINVAL));
+                }
+                hdr_bytes = hdr_bytes
+                    .checked_add(k.len())
+                    .and_then(|n| n.checked_add(v.len()))
+                    .ok_or(DispatchIntoErr::Errno(ENOSPC))?;
+            }
+        } else {
+            for (k, v) in wire_headers.iter() {
+                if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
+                    return Err(DispatchIntoErr::Errno(EINVAL));
+                }
+                hdr_bytes = hdr_bytes
+                    .checked_add(k.len())
+                    .and_then(|n| n.checked_add(v.len()))
+                    .ok_or(DispatchIntoErr::Errno(ENOSPC))?;
+            }
+        }
+
+        let mut host_buf = [0u8; MAX_HTTP_HOST_LEN];
+        let norm_host = normalize_host_into_buf(host, &mut host_buf)
+            .ok_or(DispatchIntoErr::Errno(EINVAL))?;
 
         let mut host_matched = false;
         let mut selected: Option<(usize, usize)> = None;
@@ -2603,7 +4291,7 @@ impl ServiceBroker {
             else {
                 continue;
             };
-            if allowed_hosts.iter().any(|h| h == &norm_host) {
+            if allowed_hosts.iter().any(|h| h == norm_host) {
                 host_matched = true;
                 if !method.is_mutating() || *allow_write_methods {
                     selected = Some((*max_request_bytes, *max_response_bytes));
@@ -2612,27 +4300,46 @@ impl ServiceBroker {
             }
         }
         if !host_matched || selected.is_none() {
-            return Err(EACCES);
+            return Err(DispatchIntoErr::Errno(EACCES));
         }
         let (max_req_bytes, max_resp_bytes) = selected.expect("checked Some");
-        let req_bytes = total_http_bytes(path.len(), headers, body.len())?;
+        let req_bytes = path
+            .len()
+            .checked_add(hdr_bytes)
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(DispatchIntoErr::Errno(ENOSPC))?;
         if req_bytes > max_req_bytes {
-            return Err(ENOSPC);
+            return Err(DispatchIntoErr::Errno(ENOSPC));
+        }
+        const MIN_HTTP_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 8;
+        if out_len < MIN_HTTP_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: MIN_HTTP_REPLY_LEN,
+                available: out_len,
+            }));
         }
 
-        let reply =
-            provider.on_tls_http(proc_id, method, &norm_host, port, path, headers, body)?;
+        let reply = if let Some(h) = owned_headers {
+            provider.on_tls_http(proc_id, method, norm_host, port, path, h, body)
+        } else if wire_headers.is_empty() {
+            provider.on_tls_http(proc_id, method, norm_host, port, path, &[], body)
+        } else {
+            let materialized = wire_headers.to_vec();
+            provider.on_tls_http(proc_id, method, norm_host, port, path, &materialized, body)
+        }
+        .map_err(DispatchIntoErr::Errno)?;
         if reply.headers.len() > MAX_HTTP_HEADERS
             || reply
                 .headers
                 .iter()
                 .any(|(k, v)| !is_valid_http_header_name(k) || !is_valid_http_header_value(v))
         {
-            return Err(EIO);
+            return Err(DispatchIntoErr::Errno(EIO));
         }
-        let resp_bytes = total_http_bytes(0, &reply.headers, reply.body.len())?;
+        let resp_bytes =
+            total_http_bytes(0, &reply.headers, reply.body.len()).map_err(DispatchIntoErr::Errno)?;
         if resp_bytes > max_resp_bytes {
-            return Err(ENOSPC);
+            return Err(DispatchIntoErr::Errno(ENOSPC));
         }
         Ok(ServiceResponse::TlsHttpResponse {
             status_code: reply.status_code,
@@ -2642,26 +4349,34 @@ impl ServiceBroker {
     }
 
     fn exec_storage_stat(&self, proc_id: u64, handle_id: u64) -> Result<ServiceResponse, i64> {
+        Ok(self.exec_storage_stat_ref(proc_id, handle_id)?.to_owned())
+    }
+
+    fn exec_storage_stat_ref(
+        &self,
+        proc_id: u64,
+        handle_id: u64,
+    ) -> Result<ServiceResponseRef<'static>, i64> {
         let Some(obj) = self.storage_objects.get(&handle_id) else {
             return Err(EACCES);
         };
         if obj.proc_id != proc_id {
             return Err(EACCES);
         }
-        Ok(ServiceResponse::StorageInfo {
+        Ok(ServiceResponseRef::StorageInfo {
             size: obj.data.len() as u64,
             capacity: obj.capacity_bytes as u64,
             writable: obj.allow_write,
         })
     }
 
-    fn exec_storage_read(
+    fn lookup_storage_slice(
         &self,
         proc_id: u64,
         handle_id: u64,
         offset: u32,
         len: u32,
-    ) -> Result<ServiceResponse, i64> {
+    ) -> Result<&[u8], i64> {
         let Some(obj) = self.storage_objects.get(&handle_id) else {
             return Err(EACCES);
         };
@@ -2673,12 +4388,57 @@ impl ServiceBroker {
         if end > obj.capacity_bytes {
             return Err(ENOSPC);
         }
-        let slice = if start >= obj.data.len() {
-            Vec::new()
+        Ok(if start >= obj.data.len() {
+            &[]
         } else {
-            obj.data[start..end.min(obj.data.len())].to_vec()
+            &obj.data[start..end.min(obj.data.len())]
+        })
+    }
+
+    fn exec_storage_read(
+        &self,
+        proc_id: u64,
+        handle_id: u64,
+        offset: u32,
+        len: u32,
+    ) -> Result<ServiceResponse, i64> {
+        let slice = self.lookup_storage_slice(proc_id, handle_id, offset, len)?;
+        Ok(ServiceResponse::DataChunk(slice.to_vec()))
+    }
+
+    fn exec_storage_write_checked(
+        &mut self,
+        proc_id: u64,
+        handle_id: u64,
+        offset: u32,
+        data: &[u8],
+        out_len: usize,
+    ) -> Result<ServiceResponseRef<'static>, DispatchIntoErr> {
+        let Some(obj) = self.storage_objects.get_mut(&handle_id) else {
+            return Err(DispatchIntoErr::Errno(EACCES));
         };
-        Ok(ServiceResponse::DataChunk(slice))
+        if obj.proc_id != proc_id || !obj.allow_write {
+            return Err(DispatchIntoErr::Errno(EACCES));
+        }
+        let start = offset as usize;
+        let end = start
+            .checked_add(data.len())
+            .ok_or(DispatchIntoErr::Errno(EINVAL))?;
+        if end > obj.capacity_bytes {
+            return Err(DispatchIntoErr::Errno(ENOSPC));
+        }
+        const XFER_REPLY_LEN: usize = SERVICE_IPC_HEADER_LEN + 4;
+        if out_len < XFER_REPLY_LEN {
+            return Err(DispatchIntoErr::Ipc(IpcCodecError::OutputBufferTooSmall {
+                needed: XFER_REPLY_LEN,
+                available: out_len,
+            }));
+        }
+        if end > obj.data.len() {
+            obj.data.resize(end, 0);
+        }
+        obj.data[start..end].copy_from_slice(data);
+        Ok(ServiceResponseRef::BytesTransferred(data.len() as u32))
     }
 
     fn exec_storage_write(
@@ -2688,22 +4448,11 @@ impl ServiceBroker {
         offset: u32,
         data: &[u8],
     ) -> Result<ServiceResponse, i64> {
-        let Some(obj) = self.storage_objects.get_mut(&handle_id) else {
-            return Err(EACCES);
-        };
-        if obj.proc_id != proc_id || !obj.allow_write {
-            return Err(EACCES);
+        match self.exec_storage_write_checked(proc_id, handle_id, offset, data, usize::MAX) {
+            Ok(resp) => Ok(resp.to_owned()),
+            Err(DispatchIntoErr::Errno(e)) => Err(e),
+            Err(DispatchIntoErr::Ipc(ipc)) => Err(ipc.as_errno()),
         }
-        let start = offset as usize;
-        let end = start.checked_add(data.len()).ok_or(EINVAL)?;
-        if end > obj.capacity_bytes {
-            return Err(ENOSPC);
-        }
-        if end > obj.data.len() {
-            obj.data.resize(end, 0);
-        }
-        obj.data[start..end].copy_from_slice(data);
-        Ok(ServiceResponse::BytesTransferred(data.len() as u32))
     }
 
     fn exec_storage_truncate(
@@ -2734,12 +4483,29 @@ fn push_bounded_mic(buf: &mut MicBuffer, capacity_bytes: usize, pcm: &[u8]) {
 }
 
 fn trim_mic_to_capacity(buf: &mut MicBuffer, capacity_bytes: usize) {
-    let excess = buf.buffered_bytes().saturating_sub(capacity_bytes);
+    let mut excess = buf.buffered_bytes().saturating_sub(capacity_bytes);
     if excess > 0 {
-        let drop_len = excess.next_multiple_of(2);
-        let mut scratch = vec![0u8; drop_len.min(buf.buffered_bytes())];
-        let _ = buf.read_pcm(&mut scratch);
+        let mut scratch = [0u8; 512];
+        let mut drop_len = excess.next_multiple_of(2).min(buf.buffered_bytes());
+        while drop_len > 0 {
+            let chunk = drop_len.min(scratch.len()) & !1;
+            if chunk == 0 {
+                break;
+            }
+            let n = buf.read_pcm(&mut scratch[..chunk]);
+            if n == 0 {
+                break;
+            }
+            drop_len = drop_len.saturating_sub(n);
+            excess = excess.saturating_sub(n);
+        }
+        let _ = excess;
     }
+}
+
+enum DispatchIntoErr {
+    Ipc(IpcCodecError),
+    Errno(i64),
 }
 
 fn total_http_bytes(path_len: usize, headers: &[(String, String)], body_len: usize) -> Result<usize, i64> {
@@ -2775,7 +4541,10 @@ fn is_valid_pref_value(val: &str) -> bool {
     val.len() <= MAX_PREFS_VALUE_LEN && !val.as_bytes().contains(&0)
 }
 
-fn normalize_and_validate_host(host: &str) -> Option<String> {
+fn normalize_host_into_buf<'a>(
+    host: &str,
+    out: &'a mut [u8; MAX_HTTP_HOST_LEN],
+) -> Option<&'a str> {
     if host.is_empty()
         || host.len() > MAX_HTTP_HOST_LEN
         || host.starts_with('.')
@@ -2784,7 +4553,7 @@ fn normalize_and_validate_host(host: &str) -> Option<String> {
     {
         return None;
     }
-    let mut norm = String::with_capacity(host.len());
+    let mut pos = 0usize;
     for label in host.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -2796,14 +4565,22 @@ fn normalize_and_validate_host(host: &str) -> Option<String> {
         {
             return None;
         }
-        if !norm.is_empty() {
-            norm.push('.');
+        if pos > 0 {
+            out[pos] = b'.';
+            pos += 1;
         }
         for b in label.bytes() {
-            norm.push(b.to_ascii_lowercase() as char);
+            out[pos] = b.to_ascii_lowercase();
+            pos += 1;
         }
     }
-    Some(norm)
+    core::str::from_utf8(&out[..pos]).ok()
+}
+
+fn normalize_and_validate_host(host: &str) -> Option<String> {
+    let mut buf = [0u8; MAX_HTTP_HOST_LEN];
+    let norm = normalize_host_into_buf(host, &mut buf)?;
+    Some(String::from(norm))
 }
 
 fn is_valid_http_path(path: &str) -> bool {

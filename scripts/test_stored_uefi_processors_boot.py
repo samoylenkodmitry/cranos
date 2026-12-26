@@ -39,6 +39,8 @@ LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_wo
 IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN"),
           "waits": (b"", b"WAIT")}
 ANSWER_S = 4
+# The first of the blocks that the guest reads one by one.
+FAR = 400_000
 BESIDE = re.compile(r"SECOND beside=(\d+) read=(\d+) gap=(\d+) clocks=(\d+)(?=[\r\n])")
 
 
@@ -238,6 +240,10 @@ def main() -> None:
             with open(images[name], "r+b") as file:
                 file.seek((BLOCK + 1) * 512)
                 file.write(b"".join(word.ljust(8, b"\0") for word in words))
+                for step in range(1, RESET_AT + 1) if name == "waits" else ():
+                    # A block with zeros is a hole in the file. CranOS reads no disk for it.
+                    file.seek((FAR + step * 1000) * 512)
+                    file.write(b"\1" * 4096)
             if words[1] == b"TWO" and not args.few:
                 control(tmp, images[name], name)
                 print(f"PASS the guest that {name} is right on two processors of QEMU", flush=True)

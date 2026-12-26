@@ -82,6 +82,7 @@ pub mod gpu_queue_arbiter;
 pub mod gpu_service;
 pub mod gpu_startup_policy;
 pub mod gpu_vas;
+pub mod hda_xhci_hotpath;
 pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;

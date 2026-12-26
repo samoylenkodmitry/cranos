@@ -1,6 +1,6 @@
 # CranOS Architecture
 
-CranOS owns x86_64 bare metal from UEFI onward for the post-ASI era: native applications execute directly on the hardware with full CPU/GPU acceleration, while legacy Linux and Windows programs run inside isolated Zygote containers governed by [the container model](#the-container-model).
+CranOS owns the x86_64 hardware from UEFI onward. The goal for the post-ASI era is to let each person write native software that uses the hardware directly. Legacy Linux and Windows apps fill gaps until a native app exists. The [container model](#the-container-model) applies to every legacy app. The [shared GPU](#shared-gpu) serves the offline model and accelerated windows.
 
 ## 1. System Layer Overview
 
@@ -56,109 +56,150 @@ CranOS separates interactive desktop readiness (`193 ms` UEFI to first frame on 
   - Both Linux and Windows containers execute as preemptive time slices inside `vcpu_pool` across available physical AP cores, never pinning idle physical cores (`1.50 s` aged Windows first frame vs `2.44 s` dedicated-core baseline, `-38.78%`).
   - Idle vCPUs park cleanly; one core holds the next-timer alarm while others sleep on core affinity to keep L1/L2 caches warm.
   - Hybrid GPU+CPU LLM turns reclaim only *idle* AP workers non-blockingly (`LlmComputePoolClaim`) and yield cores immediately when live container demand rises (`#715`).
-- **Idle Memory Diagnostics (`memory_check.rs`, `bad_memory.rs`)**:
-  - Ten seconds after boot, idle cores test free 2 MiB frames with cache-bypassing patterns (pausing immediately on guest, disk, audio, VR, or battery activity). Faulty pages are excluded for the session and logged by SMBIOS DIMM identity in `CRANMEM.DAT` (up to 64 ranges / 4,096 pages) so `cranos-boot` withholds them before handoff on subsequent boots.
+### Memory with a fault
+
+The [memory check](../crates/cranos-kernel/src/memory_check.rs) starts ten seconds after boot. An idle core tests free memory in blocks of up to 2 MiB. The check yields to guest work, disk access, audio and VR. It pauses on battery power. The [test logic](../crates/cranos-runtime/src/memory_check.rs) requires a mismatch on two passes before it marks a page bad. The guest allocator excludes the whole affected frame for this boot.
+
+The [fault list](../crates/cranos-boot-info/src/bad_memory.rs) in `CRANMEM.DAT` identifies the memory modules and holds up to 64 ranges and 4,096 pages. The loader tries to reserve the listed pages before loading the kernel. It ignores a damaged list or a different set of modules. Diagnostics and `GET /health` report faults and any listed pages still in use. The [emulator test](../scripts/test_bad_memory_boot.py) changes a bit from outside the guest.
+
+**Limits.** The check misses pages already in use by the firmware, loader, kernel or an app. An intermittent fault can pass. The firmware may refuse a reservation. A full list cannot record an additional range or pages beyond its capacity. CranOS excludes those extra bad pages only until the next power-on.
 
 ## 2. Shared GPU Arbiter & Concurrent Acceleration
 
 ### Shared GPU
 
-CranOS must run bare-metal local LLM inference simultaneously beside accelerated Venus/Vulkan Linux containers, Windows containers, CranVR streaming, and native desktop composition without rebooting or memorizing a "last GPU user" preference (`gpu_startup_policy.rs`, `gsp_autostart.rs`).
+One driver must serve the offline model and accelerated windows on the same card. CranOS keeps the model engine on the host. The user can launch either client first without a reboot. The [startup policy](../crates/cranos-runtime/src/gpu_startup_policy.rs) uses current capabilities and the user's explicit setting. It must never choose an owner from the last use of the card.
 
 ```mermaid
 flowchart LR
-    UI["Cranpose Desktop — DMA Dirty-Rect / Aurora"] --> ARB
-    VENUS["Container Venus Clients — Per-App Vulkan Contexts"] --> ARB
-    VR["CranVR Host — Hardware NVENC Streams"] --> ARB
-    LLM["Native Local LLM — Qwen4-35B + DFlash2 / Bf16_V21 · Non-Blocking Fence Poll"] --> ARB
-
-    ARB["GPU Mode and Queue Arbiter (gpu_startup_policy · gpu_queue_arbiter · shared_gpu_service / native_gsp · Thermal Hold 88C)"]
-
-    ARB -->|"Shared AMD-Vi gpu-service (KMS + Venus + NVENC + cranos_compute_worker)"| GPU["Physical GPU — RTX 2070 sm_75 · HAL sm_86/sm_89 Ready"]
-    ARB -->|"Native-Only / Recovery: Bare-Metal GSP-RM 570.144"| GPU
+    Desktop["Desktop and display"] --> Driver["One driver and one VRAM budget"]
+    Apps["Container graphics contexts"] --> Driver
+    Video["CranVR video encoder"] --> Driver
+    Model["CranOS offline model"] --> Compute["Private compute and copy queues"]
+    Compute --> Driver
+    Driver --> GPU["Physical GPU"]
 ```
 
-- **Capability-Driven Ownership (`gpu_startup_policy.rs`, `gsp_autostart.rs`)**:
-  - On hosts with `>= 16 GiB` RAM, AMD-Vi IVRS, and verified `gpu-service` assets, CranOS brings up `gpu-service` asynchronously off Core 0 (`0 ms` desktop frame block). `gpu-service` owns KMS display scanout, Venus Vulkan contexts for containers, and hardware NVENC for CranVR, while [`cranos_compute_worker.c`](../scripts/gpu_service/cranos_compute_worker.c) grants CranOS an isolated compute+copy channel over AMD-Vi-mapped model weights (`nvgpu_card.rs`).
-  - On hosts lacking `gpu-service` or AMD-Vi (or configured `NativeOnly`), bare-metal `nvgpu` boots GSP-RM `570.144` directly (`GSP.TRY` crash guard) and runs `sm_75` compute and 2D-pitch DMA copy into GOP VRAM.
-  - Launching a Venus app when native GSP holds the card migrates inference transparently to `shared_gpu_service`; neither launch order is privileged.
-- **Non-Blocking Dense Inference & Frame Deadlines (`llm_session.rs`, `nvgpu_llm.rs`, `nvgpu_qwen4.rs`, `nvgpu_dflash2.rs`)**:
-  - Dense models (`Bf16_V21` `Q8_0`, `ZeroApp-2B` `Q8_0`) and hybrid `Qwen4-35B-A3B` (`40`-layer LFU-LRU expert cache + `DFlash2` drafter + AVX2/AVX-VNNI CPU workers) submit bounded work chains and poll fences asynchronously across desktop passes (`9755465cc` / `#813`).
-  - Result: Core 0 services desktop UI (`12.3 ms` median max frame pause alongside two moving WebGL windows) and guest NVMe reads (`0.10–0.11 ms/read`, `1.64 s` concurrent Windows launch) without stalling on multi-millisecond GPU waits.
-  - Async model unload (`SharedCardLeaveJob`) keeps `MODEL_ARENA` pages locked until both GPU unmap and AMD-Vi `ReadWindow` teardown confirm.
-- **Thermal Protection & Parked GPU Workers (`power.rs`, `gpu_bridge/parking.rs`)**:
-  - EC/GPU thermal polling pauses new model compute submissions at `>= 88 C` and resumes at `<= 85 C` without suspending interactive UI or container Vulkan queues (`inference.gpu_cooling` telemetry).
-  - Closed Venus apps can park their Vulkan worker in `gpu-service` with a single-use host token (never exposed to the guest) so restoring the app reattaches live GPU objects until LRU eviction or service shutdown.
-- **Multi-Arch HAL (`gpu_hal_arch.rs`, `gpu_hal.rs`)**:
-  - Pure-safe `cranos_runtime::gpu_hal_arch` validates and encodes `QMD v03_00` (`sm_86` Ampere `0xC7C0`, `sm_89` Ada `0xC9C0`), `0xC7B5` DMA copy streams, and `0xC56F` GPFIFO packets alongside Turing `sm_75` (`QMD v02_03`, `0xC5C0`), audited via `scripts/audit_sass.py` and `GET /gpu/hal/status`.
+**Scheduling.** The driver must reserve time and memory for the display and active windows. The model can use spare capacity. The host must bound outstanding compute work and release cached experts only after their copy and compute fences complete. A pause must preserve the conversation and let windows keep drawing. The driver must never reset the card to pause the model.
 
-## 3. Zygote Container Model & Session Lifecycle
+### Current GPU support
+
+The automatic policy prefers `shared_gpu_service` on supported hosts with at least 16 GiB of RAM, the service image and IOMMU support for passthrough. The service runs the NVIDIA driver for KMS display, Venus graphics and NVENC. The [compute worker](../scripts/gpu_service/cranos_compute_worker.c) gives the [host](../crates/cranos-kernel/src/nvgpu_card.rs) private queues. The IOMMU grants read access to the model weights. Asynchronous unload keeps those pages reserved until the GPU and IOMMU confirm removal of the mappings.
+
+The native path (`native_gsp`, GSP-RM 570.144) supports local compute and desktop composition on the RTX 2070. The native path also serves machines without the shared service. Venus still requires the service. A change of driver can require a new model upload. CranOS refuses to stop a service that owns the display because a PCI function reset can blank the panel. The [GPU command formats](../crates/cranos-runtime/src/gpu_hal_arch.rs) cover more architectures than the hardware tests below.
+
+The [model session](../crates/cranos-kernel/src/llm_session.rs) submits dense model work and checks completion on later desktop passes. The desktop can serve guest disk reads between checks. Cancellation retains the in-flight graph until the GPU finishes. The native compositor and model have separate completion words. [PR #813](https://github.com/samoylenkodmitry/cranos/pull/813) covers the dense path. Hybrid inference and draft decoding need separate measurements.
+
+A normal pause retains the model cache. A loss of GPU state may require a rebuild from the exact committed token IDs and pending sample. Replay must never send text twice or repeat a tool call. A session that requires the GPU must report an error if it loses acceleration. A session that allows CPU fallback can rebuild on the CPU.
+
+The thermal guard pauses new model batches at 88 °C and clears the hold at 85 °C. A missing reading keeps the previous state. A manual pause stays in effect until the user resumes. The desktop still accepts input and cancellation. The health endpoint reports `inference.gpu_cooling`. An in-flight batch can raise the temperature after a sample.
+
+### GPU state in a stored container
+
+A portable snapshot contains no live GPU addresses. An app must release its GPU objects before a save that has to survive power loss. The [graphics bridge](../crates/cranos-kernel/src/gpu_bridge/parking.rs) can retain a worker and its Vulkan objects in a running service after all fences complete. A single-use host token binds one saved session to that worker. Eviction or a service restart invalidates the token. Neither common guest snapshot may depend on a parked worker.
+
+### Shared GPU verification
+
+The [hardware run at `9755465c`](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745) used one RTX 2070. The shared service ran a 2B model and a moving Linux Venus window in both launch orders. The window recorded 112 and 210 commits during the respective replies. The longest desktop pause was 10.85 ms. A new question succeeded after cancellation. A separate native boot completed 284 tokens during window movement. The [earlier switch test](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088323884) measured peak desktop pauses of 10.888 and 7.191 ms during unload. These times measure desktop responsiveness. Full resource release can take longer.
+
+The following probes start new conversations on a physical CranOS test machine. The tester uses disposable sessions and moving windows. The tester takes model indices from `/models` and surface IDs from `/vm/window`.
+
+```sh
+python3 scripts/capture_shared_gpu.py HOST --surface 9 --surface 11
+python3 scripts/capture_prompt_parity.py HOST 0 --source 1 --interlude 3 --surface 9 --surface 11
+```
+
+- The [streaming probe](../scripts/capture_shared_gpu.py) needs a loaded model. It checks the GPU backend and samples inside the reply. Each V2 window must advance its commit count and the matching client's retired fences. A CPU fallback or a client change invalidates the result. Cooling counters cover adjacent samples during a hold. A run without a hold gives no evidence about cooling.
+- The [prompt comparison](../scripts/capture_prompt_parity.py) starts with no loaded model. The example compares model 0 on CPU and GPU after source model 1 and CPU interlude 3. The probe checks draft decoding on and off. It fails on a reply mismatch or a desktop pause of at least 150 ms. Each read of `/desktop/pause` resets the maximum. Only this probe should read the counter during the test. The optional `--trace PATH` writes private replies and diagnostics. The tester must choose a path outside the repository.
+- The reload test keeps the window open after a failed request. One run replaces the failed session directly. Another unloads it first. Both must recover on the original window without a restart. An unavailable GPU must produce an error when the request requires acceleration.
+- The full comparison measures each client alone and both together at matched temperatures. It checks memory pressure, cancellation and recovery of throughput after graphics work stops. The [open measurements](https://github.com/samoylenkodmitry/cranos/issues/415) include points 117 and 127.
+
+## 3. Containers and app sessions
 
 ### The container model
 
-CranOS adapts Android's Zygote model to x86_64 virtualization: **an empty container is a valid starting point**, booted and checkpointed once on NVMe so every legacy app click skips guest OS boot.
+CranOS adapts Android's Zygote approach to whole guest systems. The system prepares an empty guest before any app needs it. One booted Linux (`base:@linux`) serves all Linux containers. One signed-in Windows (`base:@windows`) serves all Windows containers. Both survive a cold power-off on NVMe. RAM is an optional cache.
 
 ```mermaid
 flowchart TD
-    PREP["Cold Boot Once per Guest Update — base:@linux (CRANSNP1) · base:@windows (AES-256 sealed.rs)"]
-    STORE["Persistent NVMe Store — vol0:/cranos/snapshots.img (CRANDSK3 + A/B CRANIDX1)"]
-    REQ["App Launch Request (app_catalog_policy)"]
-    FORK["CoW VM Fork (8–28 us SVM / 103 us VT-x) — Attach RO App Image + Scoped Home"]
-    GROUP["Compatible Running Group (NamedGroup or Shared Pool)"]
-    WINS["Separate Native Desktop Window per App — Unified Chrome · VFS2 / Clipboard / DND / URL"]
-    HIB["Close Window (14–23 ms) — Hibernate App + Container (CRANDSK3 LZ4)"]
-    QUIT["Quit App — End Process · Preserve Persistent Home"]
-
-    PREP --> STORE
-    STORE -->|"Fork new instance"| FORK
-    STORE -->|"Resume kept session"| WINS
-    FORK --> WINS
-    REQ -->|"DedicatedIsolated / No Match"| FORK
-    REQ -->|"Reuse Compatible Group"| GROUP
-    GROUP -->|"Spawn app with own WindowSlot"| WINS
-    WINS -->|"Close one sibling"| GROUP
-    WINS -->|"Close last normal window"| HIB
-    HIB --> STORE
-    WINS -->|"Quit"| QUIT
+    Prep["Background preparation without an app"] --> Base["One stored system per OS on NVMe"]
+    Request["Launch or restore"] --> Route{"Compatible state?"}
+    Route -->|"Running group"| Group["Reuse group"]
+    Route -->|"Saved session or prepared app"| Restore["Validate and resume"]
+    Route -->|"Ready base"| Fork["Fork with private writes"]
+    Base --> Fork
+    Route -->|"Missing or invalid base"| Wait["Report the cause and wait for preparation"]
+    Wait -->|"Base ready"| Route
+    Fork --> Attach["Attach app image, home and grants"]
+    Attach --> Start["Start app"]
+    Group --> Start
+    Start --> Window["CranOS window for this app"]
+    Restore --> Window
+    Window -->|"Close one app"| Siblings["Keep siblings running"]
+    Window -->|"Keep last session"| Save["Save app and container together"]
+    Window -->|"Quit"| Quit["Discard app memory and keep persistent home"]
 ```
 
-| State | Lifetime & Scope | Key Code |
-| :--- | :--- | :--- |
-| Container | Dedicated per app or shared user group; binds runtime, image, home, and explicit grants (zero app-name special cases). | [`app_catalog_policy.rs`](../crates/cranos-runtime/src/app_catalog_policy.rs), [`app_model.rs`](../crates/cranos-runtime/src/app_model.rs) |
-| Common Base Snapshot | Single booted Linux (`base:@linux`) and encrypted Windows (`base:@windows`) stored on NVMe; zero app images attached. | [`linux_base.rs`](../crates/cranos-kernel/src/svm/linux_base.rs), [`windows_base.rs`](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) |
-| Background Prepared App | Headless pre-launch to first painted pixel during idle intervals; silent (no window, audio, mic, or network). | [`prepare.rs`](../crates/cranos-kernel/src/prepare.rs) |
-| Kept App Session | Hibernated app + container state packed into `CRANDSK3` (`LZ4` + SHA-256) for `60–97 ms` warm resume across reboots. | [`vm_snapshot_host.rs`](../crates/cranos-kernel/src/vm_snapshot_host.rs), [`vm_snapshot_store.rs`](../crates/cranos-kernel/src/vm_snapshot_store.rs) |
+These rules define the target. The [gap table](#implementation-gaps) records exceptions in current builds.
 
-**Non-Negotiable Architecture Rules:**
-
-1. **Native first**: CranOS native apps (`cranos-user`, `rust_app`, Cranpose UI) execute directly on hardware; containers exist purely for legacy Linux and Windows compatibility.
-2. **Every legacy app runs in a container**: Linux apps, AUR/Arch packages, Steam/Wine prefixes, and Windows apps each execute inside a Zygote-forked VM (`DedicatedIsolated`, `NamedGroup`, `AnyRunningCompatible`, or `EphemeralDisposable`).
-3. **Every launch starts from a ready state**: Launches reuse a compatible running group, fork `base:@linux` / `base:@windows`, or resume a kept session — never cold-booting a guest OS on user click when a valid base exists.
-4. **Background preparation precedes the click**: Common bases rebuild once per guest kernel/tools update; individual installed apps pre-prepare silently while the user is idle (`>= 10 s` idle, sufficient free RAM).
-5. **Independent per-app lifecycle and windows**: Closing an editor in a shared container leaves sibling viewers active; closing the last window hibernates (`Continues later`) in `14–23 ms` while `Quit` discards RAM snapshots (`Keep memory off` wipes freed blocks). Homes survive both unless temporary.
-6. **Zero host-Linux runtime dependency (`own_system`)**: CranOS must never mount an installed host Linux distribution (e.g., Arch Linux) as container root or enter it with `chroot`. Installed Linux partitions may only store CranOS files under `cranos/`, plus a one-time `/etc/localtime` and keyboard-layout hint at initial setup.
-7. **Windows storage and prewarmed base alignment**: An installed Windows volume may supply storage and read-only base backing for `base:@windows` (CoW writes kept in a separate ephemeral/encrypted layer), subject to hibernation/Fast Startup read-only safety checks.
-8. **Symmetric Linux & Windows lifecycle**: Both container OS families honor unified window controls, `vcpu_pool` slicing, and stored-template validation rules.
-9. **Strictly app-agnostic controls**: Window chrome, tiling, resize, clipboard policy, file intents, and container grouping derive strictly from declared capabilities (`ContainerIsolationSpec`, `AppDescriptor`) — never from binary names, package names, or window titles.
+1. **Native apps come first.** CranOS runs its own software directly on the hardware. Legacy programs fill gaps until a native app exists.
+2. **Every legacy app runs in a container.** A person can choose a dedicated container or share a compatible group. A Windows executable can run in a Windows container or through Wine in a Linux container. Separate containers have private writes to memory and disk. Apps in one container share its guest and grants. Only separate containers provide isolation between apps.
+3. **No launch may boot a guest system.** The first click after a cold power-on follows the same path even for a new app. CranOS reuses a compatible running group or forks the stored system. The instance receives its app image, home and file grants. The app starts or resumes. A compatible saved session can restore both the app and its container in one step. A failed restore must report the cause to the caller. The launcher must never start another kernel to hide a failure.
+4. **The stored system belongs to the guest OS.** It contains no app image state, user home or live GPU objects. Adding or updating an app must leave the common base valid on both systems. A change to guest boot files or the device layout can invalidate it. CranOS records the cause and prepares a replacement in the background. An early click waits for a ready copy. A cancelled request must leave the last usable saved session intact.
+5. **Each app has its own lifecycle.** Closing one app leaves its siblings responsive. Closing the last normal window can keep the app and container together. Quit discards saved app memory. A persistent home survives both actions. Restore must never reopen a discarded window. The target is one memory setting per container. It defaults to keeping sessions and encrypts every saved session.
+6. **CranOS must work without an installed Linux system.** A Linux partition can hold CranOS files under `cranos/`. CranOS must never mount the installed Arch Linux root for an app or enter it with `chroot`. The [guest script](../scripts/linux_app/launch.sh) can change root inside the guest to its own managed image. A one-time setup hint for time zone or keyboard layout gives no runtime access.
+7. **Installed Windows can supply the prewarmed guest and storage.** The guest reads the original system image and writes to a separate layer. A file grant on that volume still requires a container to run a Windows program. CranOS refuses a hibernated or unclean system disk as a guest source.
+8. **Both guest systems have the same launch requirements.** A new container type must support a stored form before the launcher offers it. A firmware boot or a sign-in screen proves no app is ready.
+9. **CranOS owns window controls.** A button, shortcut or menu item for the same action must have the same effect across native and legacy windows. The desktop uses declared capabilities and container settings. It must never choose behavior by app name, executable name or window title.
 
 ### Application routing
 
-The desktop treats container and native windows uniformly via [`applications.rs`](../crates/cranos-kernel/src/applications.rs), [`zygote_bridge.rs`](../crates/cranos-kernel/src/zygote_bridge.rs), and [`win_agent_host.rs`](../crates/cranos-kernel/src/win_agent_host.rs):
+The [catalog](../crates/cranos-runtime/src/app_catalog_policy.rs) selects a compatible group from the [app and container profiles](../crates/cranos-runtime/src/app_model.rs). The [application interface](../crates/cranos-kernel/src/applications.rs) tracks each run by handle. The desktop routes input to the focused window and preserves the app identity in the dock. The [Linux bridge](../crates/cranos-kernel/src/zygote_bridge.rs) tracks each launch in a running group. The [Windows adapter](../crates/cranos-kernel/src/win_agent_host.rs) waits for the matching guest desktop before dispatch.
 
-- Each running app receives a distinct `WindowSlotId` and input/presentation stream even when sharing a `ContainerInstanceId`.
-- Focus, minimize, close, quit, clipboard gate, and drag-and-drop grants bind to immutable launch/window IDs rather than mutable titles.
-- Background preparation (`prepare.rs`) intercepts clicks mid-prepare cleanly if settings match, or tears down and launches cleanly under updated grants.
+#### Cold power-on test
+
+Each guest system needs its own results on bare metal. The test starts with the machine off and no guest in RAM. It records background prefetch separately. The clock starts at the launch request. The test records guest readiness, the first visible app picture and the first window that accepts input. A fork time or launch ID alone cannot establish any of these milestones.
+
+| Case | Required result |
+| --- | --- |
+| First launch after power-on | A new app with no prepared or kept session uses the existing empty base. No guest kernel boots. A missing base makes the request wait or report the cause. |
+| Restore after power-off | The app resumes its saved draft. A cancelled restore leaves the draft available for a retry. A discarded window stays closed. |
+| Two dedicated containers from one base | Writes to private memory and disk in one instance leave the other instance and the base unchanged. |
+| Two apps in a shared container | The second app reuses the running group. Closing the first leaves the second responsive. |
+| A live GPU context prevents a portable save | The desktop preserves unsaved work and offers the user a chance to save or cancel the close. |
+
+The [Linux power-cycle test](../scripts/test_linux_base_boot.py) adds an app after the first shutdown and checks the saved generation. The [template test](../scripts/test_base_template_boot.py) exercises separate groups. The [Windows test](../scripts/test_windows_start_boot.py) checks `started_from="copy"` and a decoded window. These emulator tests cover parts of the table. Hardware results must identify the build and guest system.
 
 #### How CranOS shares Linux
 
-[`base:@linux`](../crates/cranos-kernel/src/svm/linux_base.rs) boots the embedded guest kernel + [`cranos_snap_wait.c`](../scripts/linux_app/cranos_snap_wait.c) once and freezes prior to mounting any app disk or host home. Each fork maps read-only 2 MiB leaves (copying only written pages), reseeds guest entropy via CPU/firmware/event timing (`entropy.rs`), attaches the app's read-only ext4 image + scoped workspace/home, and launches `/mnt/apps/<program>.sh` inside a fresh container namespace. Changing the guest kernel or tools invalidates and rebuilds `base:@linux`; adding or updating user apps leaves it intact.
+The [Linux base](../crates/cranos-kernel/src/svm/linux_base.rs) boots the embedded guest kernel during preparation. The [first guest process](../scripts/linux_app/cranos_snap_wait.c) stops before it sees an app disk or a writable home. CranOS stores the used pages and virtual CPU and device state in `/cranos/snapshots.img`. The [identity check](../crates/cranos-runtime/src/linux_base.rs) covers the kernel, initial RAM disk and guest tools. An unused base can leave RAM after a successful save.
 
-### How container memory persists (`CRANSNP1` / `CRANDSK3` / `CRANIDX1`)
+The fork maps 2 MiB pages read-only. A write gives that container a private page. The clone reseeds Linux before it probes its own devices. CranOS supplies a read-only app image and a private workspace. A compatible running group can accept another program without a new fork.
+
+#### How CranOS shares Windows
+
+The [Windows base](../crates/cranos-kernel/src/svm_uefi/windows_base.rs) waits for sign-in and a ready agent. The [disk store](../crates/cranos-kernel/src/svm_uefi/stored/disk.rs) saves a quiet copy. CranOS checks the backing disk and virtual hardware before reuse after power-on. Each clone gets private writes. Windows currently runs one virtual processor in the shared pool. The [Windows guide](windows.md#the-stored-windows) covers early copies and invalidation.
+
+The [hardware tests for point 102](https://github.com/samoylenkodmitry/cranos/issues/415) measured a median of 1.50 s to the first picture across 12 starts from a copy aged five to seven hours. Four starts during GPU generation took 1.64 to 2.05 s across the [comparison build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088323884) and the [merged build](https://github.com/samoylenkodmitry/cranos/issues/415#issuecomment-8088752745). These results cover the first picture. Windows GPU rendering and overnight restore time require separate tests.
+
+#### How CranOS prepares a program
+
+The [Linux preparation worker](../crates/cranos-kernel/src/prepare.rs) can also start an app from the common base before a click. A prepared app contains no work by the user. A kept session can contain unsaved work. The [store](../crates/cranos-kernel/src/vm_snapshot_store.rs) must never evict a kept session to make room for a prepared app.
+
+- **Eligibility.** The [policy](../crates/cranos-runtime/src/prepare.rs) considers only apps installed through CranOS or opened by a person. Discovery alone never starts an app. The most recently used app goes first. Preparation requires memory retention. It skips folder grants, headset use, direct GPU access and a temporary default that would touch a persistent home. Shared GPU preparation needs a running service with two free places.
+- **Timing.** One app can start after ten seconds without input with at least 4 GiB free and two guest slots. Preparation pauses during a launch, install, build, file operation, full-screen session or VR use. It also pauses at a CPU reading of 80 °C or more. The worker can discard its guest when a foreground request needs its resources.
+- **Visibility.** The guest has no visible window, notifications, sound, microphone or network traffic. The worker waits for a quiet picture. A continuously drawing app has a 15-second limit after its first picture. A network request shortens that limit to five seconds.
+- **A click during preparation.** Matching settings bring the existing guest to the foreground. Different settings end preparation first. A shared home has one prepared guest. A sibling can reuse that guest and start its own program.
+- **Reuse.** A prepared copy can occupy free space or replace another prepared copy. A kept session takes priority. A changed home, app image or container setting invalidates the affected preparation. An app without a home can reuse its copy. The [index](../crates/cranos-runtime/src/program_note.rs) remembers a failed attempt for that image version and OS build. The [preparation test](../scripts/test_prepare_boot.py) includes a power-off before the click.
+
+### How container memory persists
+
+This sequence covers a kept Linux app on AMD SVM. The [Chrome measurements](../README.md#system-boot-containers--snapshots) time the first picture of a saved session. Input readiness and the first launch of a new app require separate measurements.
 
 ```mermaid
 sequenceDiagram
     participant U as User / Cranpose
-    participant H as Hypervisor Host (svm_smp / vtx)
+    participant H as AMD SVM host (svm_smp)
     participant S as Store (vol0:/cranos/snapshots.img)
     participant G as Guest (cranos_snap_wait + wl_headless/x11)
 
@@ -170,31 +211,37 @@ sequenceDiagram
     H->>H: Quiesce vCPUs (preserve VMCB_EVENTINJ), take ownership of 2 MiB chunks
     H-->>S: Multi-core LZ4 pack (8 x 256 KiB) + SHA-256 -> NVMe write -> A/B CRANIDX1 flip
 
-    Note over U,G: Instant Resume (60.8 ms warm / 64.7 ms post-reboot)
+    Note over U,G: Chrome first picture (60.8 ms warm / 64.7 ms after reboot)
     U->>H: Launch app
     H->>H: Verify image fingerprint, vCPU count, and home_mark digest
     H->>H: Fork RO leaves (8–28 us), re-inject VMCB_EXITINTINFO on CoW faults
     G->>U: SIGHUP -> HC_PRESENT_XRGB cached frame -> SIGCONT app
 ```
 
-- **Formats & Integrity**:
-  - `CRANSNP1` v4/v5 manifests bind exact ext4 image UUID/superblock SHA-256, memory size, vCPU count, shared-group app table, and `home_mark` fingerprint (forcing a safe cold launch if an external OS touched a home folder).
-  - `CRANDSK3` packs 2 MiB frames as eight `256 KiB` LZ4 sub-chunks (eliding zero sub-chunks) authenticated per chunk by SHA-256 inside alternating atomic `CRANIDX1` A/B directory banks on `vol0:/cranos/snapshots.img`.
-  - When a CranOS lock-screen password is set, `CRANDSK3` and stored Windows (`sealed.rs` AES-256) encrypt payloads on disk and scrub unencrypted old free blocks (`wipe.rs`).
-- **Architectural Hypervisor Correctness Invariants**:
-  - **`VMCB_EXITINTINFO` re-injection**: Any CoW write `VMEXIT_NPF` occurring while hardware event delivery hits a read-only guest stack re-injects `VMCB_EXITINTINFO` (`0x088`) into `VMCB_EVENTINJ`.
-  - **Pre-DMA/hypercall privatization**: Host-to-guest copies (`HC_NET_RECV`, `HC_VFS_RO`, `HC_CLIPBOARD_GET`, `HC_ZYGOTE_RECV`) privatize target CoW chunks before writing.
+The [snapshot manifest](../crates/cranos-runtime/src/vm_snapshot.rs) records the image identity and guest layout. A saved app also depends on its group and the home write history. The [host](../crates/cranos-kernel/src/vm_snapshot_host.rs) must refuse stale app state after an external change to the home. That change leaves the common system independent of the app.
+
+The store packs 2 MiB frames into `CRANDSK3` as eight 256 KiB LZ4 pieces and skips zero pieces. SHA-256 checks detect damaged chunks. Alternating `CRANIDX1` index banks publish completed saves. The [saved memory guide](private-files.md#saved-memory-with-a-password) explains password changes and the limits of encryption.
+
+Two invariants protect a copy-on-write fork. An AMD nested page fault during event delivery to a read-only stack requires reinjection of `VMCB_EXITINTINFO` into `VMCB_EVENTINJ`. The host must also give a guest a private page before any host or device write to shared memory. This includes network receive, file reads, clipboard delivery and messages to a running group.
 
 ## Implementation gaps
 
-Tracked on [Issue #415](https://github.com/samoylenkodmitry/cranos/issues/415) (`own_system` left entries track remaining host fallbacks):
+[Issue 415](https://github.com/samoylenkodmitry/cranos/issues/415) tracks each point below. The rule numbers refer to [the container model](#the-container-model). A remaining cold guest boot is a defect.
 
-- **GPU-service guest kernel & asset independence**: `gpu-service` and direct-GPU passthrough guests still fall back to `/boot/vmlinuz-linux-lts` when embedded service assets or firmware files (`cranos-kernel/src/{svm.rs, ring0.rs, wifi/firmware.rs, hwids.rs, wgpu_custom.rs}`) are not self-contained.
-- **Cold-read latency & auto-grow limits**: Automatic `snapshots.img` creation caps initial creation at 8 GiB (`snapshot_store_init.rs`, extended cooperatively via `grow.rs`); cold template loading from disk targets `< 200 ms`.
-- **Windows multi-session parity**: Only one Windows container runs concurrently today (`base:@windows`), container delta layers discard on close unless persisted, and Windows prepares again after clean restart or firmware-key transitions without a password.
-- **Apps with arbitrary mounts or unparkable GPUs**: Containers using arbitrary granted host folders, unsupported Btrfs/XFS/F2FS persistent `home_mark` restarts, or apps keeping active unparkable GPU handles fall back to fresh cold launch instead of full snapshot hibernate.
-- **Hardware TPM binding**: Without a CranOS user password, the stored Windows AES key resides in a UEFI firmware variable (`board_key.rs`); TPM PCR sealing is the remaining hardware hardening step (`measured_boot_policy.rs`).
-- **Title-less close & metadata hygiene**: Client-drawn in-app close buttons bypass desktop hibernate prompts (`Continues later`) and behave as immediate exits; legacy `build.py` host-scraping helpers remain for developer convenience while `arch_pkg.py` and in-OS `App Installer` build clean standalone packages.
+| Current limit | Rule | Point |
+| --- | --- | --- |
+| Direct GPU passthrough, a single virtual CPU or missing managed boot files can bypass the [common Linux path](../crates/cranos-kernel/src/svm.rs). Accelerated games need their own power-cycle tests. | 3, 8 | 101, 112 |
+| An early click can wait for a disk read or base preparation. A hot CPU can prevent app preparation. The app still needs time to draw after a fork. | 3, 4 | 106, 112 |
+| A changed Windows disk or incompatible guest devices require a new copy. Only one Windows container runs at once. Its changed blocks disappear when it ends. The overnight test and additional virtual processors remain open. | 2, 3, 5, 8 | 102, 133 |
+| [Automatic growth](../crates/cranos-kernel/src/vm_snapshot_store/grow.rs) can expand an older store in 128 MiB steps up to 8 GiB. A full store can still lose the Windows base to a kept app. A RAM-only copy cannot survive power loss. | 3, 4 | 103, 112 |
+| The graphics service and direct GPU guests still depend on an installed Linux kernel in some configurations. [Managed app guests](guest-kernel.md) use the kernel in the EFI. | 6 | 104 |
+| The development scripts `build.py` and `arch_pkg.py` can copy packages from an installed Arch system. The CranOS App Installer can build images from packages without that installation. | 6 | 105 |
+| A granted folder can prevent a saved session. Some folder homes on Btrfs, XFS or F2FS lack the change tracking needed for restore after power-off. | 3, 5 | 87 |
+| An app can end itself through its own close button before CranOS keeps the session. | 5, 9 | 108 |
+| Some older images still depend on program names for file associations or display labels. | 9 | 109 |
+| A machine without a password saves ordinary app memory without encryption. The [first password](private-files.md#saved-memory-with-a-password) starts migration and a wipe of free store space. Older data can remain readable until this finishes. The protection excludes app names, images and homes. | 5 | 110 |
+| The stored Windows copy uses a [firmware key](../crates/cranos-boot-info/src/board_key.rs) without a password. Another OS on the same machine can read it. A password requires unlock before restore. CranOS preserves saved work pending key recovery. | 4, 5, 7 | 110 |
+| A [parked GPU worker](#gpu-state-in-a-stored-container) cannot survive power loss. A program with live graphics objects can still need a prompt to save its work before shutdown. | 4, 5, 9 | 111 |
 
 ## 4. Dual-Vendor Hypervisor (AMD SVM + Intel VT-x) & Interrupt Networking
 

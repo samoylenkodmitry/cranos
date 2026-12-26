@@ -1,6 +1,6 @@
 # Windows applications under CranOS
 
-The [container model](architecture.md#the-container-model) holds for Windows programs too. CranOS prepares Windows 11 again after each power-on. A Windows program that Wine starts from its own file still starts cold. The model lists these gaps.
+The [container model](architecture.md#the-container-model) applies to Windows programs. CranOS restores [one signed-in Windows](#the-stored-windows) from NVMe after power-on. The system prepares a replacement in the background if the copy is missing or no longer fits. An early launch waits for a ready copy. A program that uses Wine runs in a Linux container under the same [launch rules](architecture.md#the-container-model).
 
 The [Linux launcher](linux-window.md) starts an AMD SVM guest, the container of the program. Wine runs inside that guest as UID 1000. The Wine configuration tool and the Steam client use the same X11 and input path as Chrome. The guest mounts a writable overlay on a read-only Wine prefix. A temporary launch discards its files on close. A [saved launch](linux-homes.md#a-prepared-folder-from-the-image) keeps the upper layer on the application's private volume or in its home folder. Each boot creates a clean overlay work directory. The base Wine example uses Mesa software rendering. A [Venus guest](venus-guest.md) can use the host GPU through the CranOS GPU service.
 

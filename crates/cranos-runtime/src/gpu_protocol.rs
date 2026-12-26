@@ -20,7 +20,7 @@
 
 pub mod displays;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -190,6 +190,33 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
+    /// Constructs a zero-flag request header validating `payload_len <= MAX_PAYLOAD`.
+    pub fn new_request(
+        opcode: Opcode,
+        client_generation: u32,
+        seq: u64,
+        payload_len: usize,
+    ) -> Result<Self, String> {
+        if payload_len > MAX_PAYLOAD {
+            return Err(format!(
+                "request payload {payload_len} exceeds limit {MAX_PAYLOAD}"
+            ));
+        }
+        Ok(Self {
+            opcode,
+            status_or_flags: 0,
+            payload_len: payload_len as u32,
+            client_generation,
+            seq,
+        })
+    }
+
+    /// Sets status or flag bits on this frame header.
+    pub const fn with_flags(mut self, status_or_flags: u32) -> Self {
+        self.status_or_flags = status_or_flags;
+        self
+    }
+
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut out = [0u8; HEADER_BYTES];
         out[0..4].copy_from_slice(&WIRE_MAGIC.to_le_bytes());
@@ -201,6 +228,11 @@ impl FrameHeader {
         out[20..24].copy_from_slice(&0u32.to_le_bytes());
         out[24..32].copy_from_slice(&self.seq.to_le_bytes());
         out
+    }
+
+    /// Appends this 32-byte wire header straight into `dst` without heap allocation.
+    pub fn encode_into(self, dst: &mut VecDeque<u8>) {
+        dst.extend(self.encode());
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -286,6 +318,212 @@ pub struct CreateBlobReq {
     pub size: u64,
 }
 
+/// Borrowed zero-allocation view of a complete decoded wire frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRef<'a> {
+    pub header: FrameHeader,
+    pub payload: &'a [u8],
+}
+
+fn prepare_frame_header(
+    opcode: Opcode,
+    status_or_flags: u32,
+    client_generation: u32,
+    seq: u64,
+    chunks: &[&[u8]],
+) -> Result<(FrameHeader, usize), String> {
+    let mut payload_len = 0usize;
+    for chunk in chunks {
+        payload_len = payload_len
+            .checked_add(chunk.len())
+            .ok_or_else(|| String::from("request payload length overflow"))?;
+    }
+    let header = FrameHeader::new_request(opcode, client_generation, seq, payload_len)?
+        .with_flags(status_or_flags);
+    Ok((header, payload_len))
+}
+
+/// Encodes a wire frame directly from borrowed payload slices into `dst` without allocating an
+/// intermediate frame buffer.
+pub fn write_frame_chunks(
+    dst: &mut VecDeque<u8>,
+    opcode: Opcode,
+    status_or_flags: u32,
+    client_generation: u32,
+    seq: u64,
+    chunks: &[&[u8]],
+) -> Result<(), String> {
+    let (header, payload_len) =
+        prepare_frame_header(opcode, status_or_flags, client_generation, seq, chunks)?;
+    dst.reserve(HEADER_BYTES + payload_len);
+    header.encode_into(dst);
+    for chunk in chunks {
+        dst.extend(*chunk);
+    }
+    Ok(())
+}
+
+/// Encodes a zero-flag request frame directly from borrowed payload slices into `dst`.
+pub fn write_request_chunks(
+    dst: &mut VecDeque<u8>,
+    opcode: Opcode,
+    client_generation: u32,
+    seq: u64,
+    chunks: &[&[u8]],
+) -> Result<(), String> {
+    write_frame_chunks(dst, opcode, 0, client_generation, seq, chunks)
+}
+
+pub(crate) fn write_frame_chunks_vec(
+    dst: &mut Vec<u8>,
+    opcode: Opcode,
+    status_or_flags: u32,
+    client_generation: u32,
+    seq: u64,
+    chunks: &[&[u8]],
+) -> Result<(), String> {
+    let (header, payload_len) =
+        prepare_frame_header(opcode, status_or_flags, client_generation, seq, chunks)?;
+    dst.reserve(HEADER_BYTES + payload_len);
+    dst.extend_from_slice(&header.encode());
+    for chunk in chunks {
+        dst.extend_from_slice(chunk);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_user_client_gen(client_generation: u32) -> Result<(), String> {
+    if client_generation == 0 || is_host_nvenc_generation(client_generation) {
+        return Err(String::from(
+            "client_generation must be non-zero and below reserved host range",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn pack_pair_u32(first: u32, second: u32) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&first.to_le_bytes());
+    out[4..8].copy_from_slice(&second.to_le_bytes());
+    out
+}
+
+pub(crate) fn pack_ctx_create_hdr(
+    ctx_id: u32,
+    ctx_flags: u32,
+    name: &str,
+) -> Result<[u8; 16], String> {
+    if name.len() > MAX_CTX_NAME_BYTES {
+        return Err(format!(
+            "context name length {} exceeds limit {MAX_CTX_NAME_BYTES}",
+            name.len()
+        ));
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&ctx_id.to_le_bytes());
+    out[4..8].copy_from_slice(&ctx_flags.to_le_bytes());
+    out[8..12].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    Ok(out)
+}
+
+pub(crate) fn pack_submit_cmd_hdr(ctx_id: u32, cmd_bytes: &[u8]) -> Result<[u8; 8], String> {
+    if !cmd_bytes.len().is_multiple_of(4) {
+        return Err(format!(
+            "Venus command stream length {} must be 4-byte aligned",
+            cmd_bytes.len()
+        ));
+    }
+    if cmd_bytes.len() > MAX_PAYLOAD - 8 {
+        return Err(format!(
+            "Venus command stream length {} exceeds wire limit {}",
+            cmd_bytes.len(),
+            MAX_PAYLOAD - 8
+        ));
+    }
+    let ndw = (cmd_bytes.len() / 4) as u32;
+    Ok(pack_pair_u32(ctx_id, ndw))
+}
+
+pub(crate) fn pack_create_blob(req: CreateBlobReq) -> Result<[u8; 32], String> {
+    if req.size == 0 || !req.size.is_multiple_of(PAGE_4K) {
+        return Err(format!(
+            "blob size {:#x} must be non-zero and 4 KiB aligned",
+            req.size
+        ));
+    }
+    let mut out = [0u8; 32];
+    out[0..4].copy_from_slice(&req.res_handle.to_le_bytes());
+    out[4..8].copy_from_slice(&req.ctx_id.to_le_bytes());
+    out[8..12].copy_from_slice(&req.blob_mem.to_le_bytes());
+    out[12..16].copy_from_slice(&req.blob_flags.to_le_bytes());
+    out[16..24].copy_from_slice(&req.blob_id.to_le_bytes());
+    out[24..32].copy_from_slice(&req.size.to_le_bytes());
+    Ok(out)
+}
+
+pub(crate) fn pack_display_copy(
+    res_handle: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    create_seq: u64,
+) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(&res_handle.to_le_bytes());
+    out[4..8].copy_from_slice(&width.to_le_bytes());
+    out[8..12].copy_from_slice(&height.to_le_bytes());
+    out[12..16].copy_from_slice(&pitch.to_le_bytes());
+    out[16..24].copy_from_slice(&create_seq.to_le_bytes());
+    out
+}
+
+pub(crate) fn pack_map_blob(res_handle: u32, pin_id: u64) -> Result<[u8; 16], String> {
+    if pin_id == 0 {
+        return Err(String::from("map_blob pin_id must be non-zero"));
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&res_handle.to_le_bytes());
+    out[8..16].copy_from_slice(&pin_id.to_le_bytes());
+    Ok(out)
+}
+
+pub(crate) fn pack_confirm_revocation(pin_id: u64) -> Result<[u8; 8], String> {
+    if pin_id == 0 {
+        return Err(String::from("confirm_revocation pin_id must be non-zero"));
+    }
+    Ok(pin_id.to_le_bytes())
+}
+
+pub(crate) fn pack_fence_prefix(
+    ctx_id: u32,
+    flags: u32,
+    ring_idx: u32,
+    fence_id: u64,
+) -> [u8; 24] {
+    let mut out = [0u8; 24];
+    out[0..4].copy_from_slice(&ctx_id.to_le_bytes());
+    out[4..8].copy_from_slice(&flags.to_le_bytes());
+    out[8..12].copy_from_slice(&ring_idx.to_le_bytes());
+    out[16..24].copy_from_slice(&fence_id.to_le_bytes());
+    out
+}
+
+pub(crate) fn validate_submit_fenced(
+    ctx_id: u32,
+    fence_id: u64,
+    command: &[u8],
+) -> Result<(), String> {
+    if ctx_id == 0
+        || fence_id == 0
+        || command.is_empty()
+        || !command.len().is_multiple_of(4)
+        || command.len() > MAX_FENCED_COMMAND
+    {
+        return Err(String::from("invalid fenced Venus submission"));
+    }
+    Ok(())
+}
+
 /// Complete decoded wire frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
@@ -300,22 +538,8 @@ impl Frame {
         seq: u64,
         payload: Vec<u8>,
     ) -> Result<Self, String> {
-        if payload.len() > MAX_PAYLOAD {
-            return Err(format!(
-                "request payload {} exceeds limit {MAX_PAYLOAD}",
-                payload.len()
-            ));
-        }
-        Ok(Self {
-            header: FrameHeader {
-                opcode,
-                status_or_flags: 0,
-                payload_len: payload.len() as u32,
-                client_generation,
-                seq,
-            },
-            payload,
-        })
+        let header = FrameHeader::new_request(opcode, client_generation, seq, payload.len())?;
+        Ok(Self { header, payload })
     }
 
     pub fn hello(seq: u64) -> Self {
@@ -339,11 +563,7 @@ impl Frame {
     }
 
     pub fn client_open(client_generation: u32, seq: u64) -> Result<Self, String> {
-        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "client_generation must be non-zero and below reserved host range",
-            ));
-        }
+        validate_user_client_gen(client_generation)?;
         let mut frame = Self::new_request(Opcode::ClientOpen, client_generation, seq, Vec::new())?;
         frame.header.status_or_flags =
             CLIENT_FLAG_FENCE_READY | CLIENT_FLAG_SUBMIT_FENCED | CLIENT_FLAG_EVENT_FIRST;
@@ -351,11 +571,7 @@ impl Frame {
     }
 
     pub fn client_close(client_generation: u32, seq: u64) -> Result<Self, String> {
-        if client_generation == 0 || is_host_nvenc_generation(client_generation) {
-            return Err(String::from(
-                "client_generation must be non-zero and below reserved host range",
-            ));
-        }
+        validate_user_client_gen(client_generation)?;
         Self::new_request(Opcode::ClientClose, client_generation, seq, Vec::new())
     }
 
@@ -365,10 +581,12 @@ impl Frame {
         capset_id: u32,
         capset_version: u32,
     ) -> Result<Self, String> {
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&capset_id.to_le_bytes());
-        payload.extend_from_slice(&capset_version.to_le_bytes());
-        Self::new_request(Opcode::GetCapset, client_generation, seq, payload)
+        Self::new_request(
+            Opcode::GetCapset,
+            client_generation,
+            seq,
+            pack_pair_u32(capset_id, capset_version).to_vec(),
+        )
     }
 
     pub fn ctx_create(
@@ -378,17 +596,9 @@ impl Frame {
         ctx_flags: u32,
         name: &str,
     ) -> Result<Self, String> {
-        if name.len() > MAX_CTX_NAME_BYTES {
-            return Err(format!(
-                "context name length {} exceeds limit {MAX_CTX_NAME_BYTES}",
-                name.len()
-            ));
-        }
+        let hdr = pack_ctx_create_hdr(ctx_id, ctx_flags, name)?;
         let mut payload = Vec::with_capacity(16 + name.len());
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&ctx_flags.to_le_bytes());
-        payload.extend_from_slice(&(name.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&hdr);
         payload.extend_from_slice(name.as_bytes());
         Self::new_request(Opcode::CtxCreate, client_generation, seq, payload)
     }
@@ -408,10 +618,12 @@ impl Frame {
         ctx_id: u32,
         res_handle: u32,
     ) -> Result<Self, String> {
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&res_handle.to_le_bytes());
-        Self::new_request(Opcode::CtxAttachResource, client_generation, seq, payload)
+        Self::new_request(
+            Opcode::CtxAttachResource,
+            client_generation,
+            seq,
+            pack_pair_u32(ctx_id, res_handle).to_vec(),
+        )
     }
 
     pub fn ctx_detach_resource(
@@ -420,10 +632,12 @@ impl Frame {
         ctx_id: u32,
         res_handle: u32,
     ) -> Result<Self, String> {
-        let mut payload = Vec::with_capacity(8);
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&res_handle.to_le_bytes());
-        Self::new_request(Opcode::CtxDetachResource, client_generation, seq, payload)
+        Self::new_request(
+            Opcode::CtxDetachResource,
+            client_generation,
+            seq,
+            pack_pair_u32(ctx_id, res_handle).to_vec(),
+        )
     }
 
     pub fn submit_cmd(
@@ -432,23 +646,9 @@ impl Frame {
         ctx_id: u32,
         cmd_bytes: &[u8],
     ) -> Result<Self, String> {
-        if !cmd_bytes.len().is_multiple_of(4) {
-            return Err(format!(
-                "Venus command stream length {} must be 4-byte aligned",
-                cmd_bytes.len()
-            ));
-        }
-        if cmd_bytes.len() > MAX_PAYLOAD - 8 {
-            return Err(format!(
-                "Venus command stream length {} exceeds wire limit {}",
-                cmd_bytes.len(),
-                MAX_PAYLOAD - 8
-            ));
-        }
-        let ndw = (cmd_bytes.len() / 4) as u32;
+        let hdr = pack_submit_cmd_hdr(ctx_id, cmd_bytes)?;
         let mut payload = Vec::with_capacity(8 + cmd_bytes.len());
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&ndw.to_le_bytes());
+        payload.extend_from_slice(&hdr);
         payload.extend_from_slice(cmd_bytes);
         Self::new_request(Opcode::SubmitCmd, client_generation, seq, payload)
     }
@@ -458,19 +658,7 @@ impl Frame {
         seq: u64,
         req: CreateBlobReq,
     ) -> Result<Self, String> {
-        if req.size == 0 || !req.size.is_multiple_of(PAGE_4K) {
-            return Err(format!(
-                "blob size {:#x} must be non-zero and 4 KiB aligned",
-                req.size
-            ));
-        }
-        let mut payload = Vec::with_capacity(32);
-        payload.extend_from_slice(&req.res_handle.to_le_bytes());
-        payload.extend_from_slice(&req.ctx_id.to_le_bytes());
-        payload.extend_from_slice(&req.blob_mem.to_le_bytes());
-        payload.extend_from_slice(&req.blob_flags.to_le_bytes());
-        payload.extend_from_slice(&req.blob_id.to_le_bytes());
-        payload.extend_from_slice(&req.size.to_le_bytes());
+        let payload = pack_create_blob(req)?.to_vec();
         Self::new_request(Opcode::CreateBlob, client_generation, seq, payload)
     }
 
@@ -484,12 +672,12 @@ impl Frame {
         pitch: u32,
         create_seq: u64,
     ) -> Result<Self, String> {
-        let mut payload = Vec::with_capacity(24);
-        for value in [res_handle, width, height, pitch] {
-            payload.extend_from_slice(&value.to_le_bytes());
-        }
-        payload.extend_from_slice(&create_seq.to_le_bytes());
-        Self::new_request(Opcode::DisplayCopy, client_generation, seq, payload)
+        Self::new_request(
+            Opcode::DisplayCopy,
+            client_generation,
+            seq,
+            pack_display_copy(res_handle, width, height, pitch, create_seq).to_vec(),
+        )
     }
 
     pub fn map_blob(
@@ -498,14 +686,12 @@ impl Frame {
         res_handle: u32,
         pin_id: u64,
     ) -> Result<Self, String> {
-        if pin_id == 0 {
-            return Err(String::from("map_blob pin_id must be non-zero"));
-        }
-        let mut payload = Vec::with_capacity(16);
-        payload.extend_from_slice(&res_handle.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&pin_id.to_le_bytes());
-        Self::new_request(Opcode::MapBlob, client_generation, seq, payload)
+        Self::new_request(
+            Opcode::MapBlob,
+            client_generation,
+            seq,
+            pack_map_blob(res_handle, pin_id)?.to_vec(),
+        )
     }
 
     pub fn confirm_revocation(
@@ -513,14 +699,11 @@ impl Frame {
         seq: u64,
         pin_id: u64,
     ) -> Result<Self, String> {
-        if pin_id == 0 {
-            return Err(String::from("confirm_revocation pin_id must be non-zero"));
-        }
         Self::new_request(
             Opcode::ConfirmRevocation,
             client_generation,
             seq,
-            pin_id.to_le_bytes().to_vec(),
+            pack_confirm_revocation(pin_id)?.to_vec(),
         )
     }
 
@@ -572,22 +755,15 @@ impl Frame {
         fence_id: u64,
         command: &[u8],
     ) -> Result<Self, String> {
-        if ctx_id == 0 || fence_id == 0 || command.is_empty()
-            || !command.len().is_multiple_of(4) || command.len() > MAX_FENCED_COMMAND
-        {
-            return Err(String::from("invalid fenced Venus submission"));
-        }
+        validate_submit_fenced(ctx_id, fence_id, command)?;
         let payload = Self::fence_payload(ctx_id, 0, ring_idx, fence_id, command);
         Self::new_request(Opcode::SubmitFenced, client_generation, seq, payload)
     }
 
     fn fence_payload(ctx_id: u32, flags: u32, ring_idx: u32, fence_id: u64, command: &[u8]) -> Vec<u8> {
-        let mut payload = Vec::with_capacity(24 + command.len());
-        payload.extend_from_slice(&ctx_id.to_le_bytes());
-        payload.extend_from_slice(&flags.to_le_bytes());
-        payload.extend_from_slice(&ring_idx.to_le_bytes());
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        payload.extend_from_slice(&fence_id.to_le_bytes());
+        let prefix = pack_fence_prefix(ctx_id, flags, ring_idx, fence_id);
+        let mut payload = Vec::with_capacity(prefix.len() + command.len());
+        payload.extend_from_slice(&prefix);
         payload.extend_from_slice(command);
         payload
     }
@@ -835,6 +1011,19 @@ impl Frame {
         out.extend_from_slice(&self.payload);
         Ok(out)
     }
+
+    /// Writes this frame directly into `dst` without allocating an intermediate `Vec`.
+    pub fn encode_into(&self, dst: &mut VecDeque<u8>) -> Result<(), String> {
+        if self.payload.len() != self.header.payload_len as usize
+            || self.payload.len() > MAX_PAYLOAD
+        {
+            return Err(String::from("frame header payload_len mismatch"));
+        }
+        dst.reserve(HEADER_BYTES + self.payload.len());
+        self.header.encode_into(dst);
+        dst.extend(&self.payload);
+        Ok(())
+    }
 }
 
 /// Incremental bounded byte-stream decoder for `virtio-console` / socket streams.
@@ -887,8 +1076,12 @@ impl FrameDecoder {
         Ok(())
     }
 
-    /// Decodes the next complete frame if buffered, returning `Ok(None)` when more bytes are needed.
-    pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+    /// Decodes the next complete frame as a zero-allocation borrowed [`FrameRef`], passing it to
+    /// `f` before advancing the stream cursor. Returns `Ok(None)` when more bytes are needed.
+    pub fn try_next_frame<R>(
+        &mut self,
+        f: impl FnOnce(FrameRef<'_>) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
         let unread = &self.buf[self.head..];
         if unread.len() < HEADER_BYTES {
             return Ok(None);
@@ -904,12 +1097,27 @@ impl FrameDecoder {
         if unread.len() < total {
             return Ok(None);
         }
-        let payload = unread[HEADER_BYTES..total].to_vec();
-        self.head += total;
+        let payload_start = self.head + HEADER_BYTES;
+        let payload_end = self.head + total;
+        let res = f(FrameRef {
+            header,
+            payload: &self.buf[payload_start..payload_end],
+        });
+        self.head = payload_end;
         if self.head == self.buf.len() {
             self.reset();
         }
-        Ok(Some(Frame { header, payload }))
+        res.map(Some)
+    }
+
+    /// Decodes the next complete frame if buffered, returning `Ok(None)` when more bytes are needed.
+    pub fn next_frame(&mut self) -> Result<Option<Frame>, String> {
+        self.try_next_frame(|f| {
+            Ok(Frame {
+                header: f.header,
+                payload: f.payload.to_vec(),
+            })
+        })
     }
 }
 
@@ -1355,7 +1563,7 @@ pub struct FenceEvent {
 }
 
 impl FenceEvent {
-    pub fn decode_list(payload: &[u8]) -> Result<Vec<Self>, String> {
+    pub(crate) fn validate_chunks(payload: &[u8]) -> Result<&[[u8; 16]], String> {
         let (chunks, rem) = payload.as_chunks::<16>();
         if !rem.is_empty() {
             return Err(format!(
@@ -1363,13 +1571,34 @@ impl FenceEvent {
                 payload.len()
             ));
         }
+        Ok(chunks)
+    }
+
+    pub(crate) fn from_chunk(chunk: &[u8; 16]) -> Self {
+        Self {
+            ctx_id: read_u32(chunk, 0),
+            ring_idx: read_u32(chunk, 4),
+            fence_id: read_u64(chunk, 8),
+        }
+    }
+
+    /// Validates a packed list of 16-byte fence events and invokes `on_event` per entry without
+    /// heap allocation.
+    pub fn decode_each(
+        payload: &[u8],
+        mut on_event: impl FnMut(Self),
+    ) -> Result<(), String> {
+        for chunk in Self::validate_chunks(payload)? {
+            on_event(Self::from_chunk(chunk));
+        }
+        Ok(())
+    }
+
+    pub fn decode_list(payload: &[u8]) -> Result<Vec<Self>, String> {
+        let chunks = Self::validate_chunks(payload)?;
         let mut out = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            out.push(Self {
-                ctx_id: read_u32(chunk, 0),
-                ring_idx: read_u32(chunk, 4),
-                fence_id: read_u64(chunk, 8),
-            });
+            out.push(Self::from_chunk(chunk));
         }
         Ok(out)
     }
@@ -1955,13 +2184,18 @@ struct InflightFence {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CompletedFence {
-    grant: ClientGrant,
     ctx_id: u32,
     ctx_generation: u64,
     ring_idx: u32,
     guest_fence_id: u64,
     resource_id: u32,
     mapping_generation: u64,
+}
+
+#[derive(Clone, Debug)]
+struct ClientCompletedQueue {
+    grant: ClientGrant,
+    entries: VecDeque<CompletedFence>,
 }
 
 /// Per-queue submission ledger binding each exact `(grant, ctx_id, ctx_generation, ring_idx,
@@ -1985,7 +2219,7 @@ pub struct FenceSubmissionLedger {
     contexts: Vec<ContextSlot>,
     watermarks: Vec<QueueWatermark>,
     inflight: Vec<InflightFence>,
-    completed: Vec<CompletedFence>,
+    completed: Vec<ClientCompletedQueue>,
 }
 
 impl FenceSubmissionLedger {
@@ -2137,37 +2371,42 @@ impl FenceSubmissionLedger {
         }
 
         let mut retired = 0usize;
-        let mut remaining = Vec::with_capacity(self.inflight.len());
-        for item in self.inflight.drain(..) {
+        let mut idx = 0usize;
+        while idx < self.inflight.len() {
+            let item = self.inflight[idx];
             if item.grant == grant
                 && item.ctx_id == ctx_id
                 && item.ctx_generation == ctx_generation
                 && item.ring_idx == ring_idx
                 && item.service_fence_id <= completed_service_fence_id
             {
+                self.inflight.remove(idx);
                 retired += 1;
-                let client_completed =
-                    self.completed.iter().filter(|c| c.grant == item.grant).count();
-                if client_completed >= MAX_COMPLETED_FENCES_PER_CLIENT
-                    && let Some(oldest) =
-                        self.completed.iter().position(|c| c.grant == item.grant)
-                {
-                    self.completed.remove(oldest);
-                }
-                self.completed.push(CompletedFence {
-                    grant: item.grant,
+                let entry = CompletedFence {
                     ctx_id: item.ctx_id,
                     ctx_generation: item.ctx_generation,
                     ring_idx: item.ring_idx,
                     guest_fence_id: item.guest_fence_id,
                     resource_id: item.resource_id,
                     mapping_generation: item.mapping_generation,
-                });
+                };
+                if let Some(q) = self.completed.iter_mut().find(|q| q.grant == item.grant) {
+                    if q.entries.len() >= MAX_COMPLETED_FENCES_PER_CLIENT {
+                        q.entries.pop_front();
+                    }
+                    q.entries.push_back(entry);
+                } else {
+                    let mut entries = VecDeque::with_capacity(16);
+                    entries.push_back(entry);
+                    self.completed.push(ClientCompletedQueue {
+                        grant: item.grant,
+                        entries,
+                    });
+                }
             } else {
-                remaining.push(item);
+                idx += 1;
             }
         }
-        self.inflight = remaining;
         retired
     }
 
@@ -2190,15 +2429,20 @@ impl FenceSubmissionLedger {
         let Some(ctx_generation) = self.active_ctx_generation(grant, ctx_id) else {
             return Err(format!("context {ctx_id} is not active"));
         };
-        let matched = self.completed.iter().any(|c| {
-            c.grant == grant
-                && c.ctx_id == ctx_id
-                && c.ctx_generation == ctx_generation
-                && c.ring_idx == ring_idx
-                && c.resource_id == resource_id
-                && c.mapping_generation == current_mapping_generation
-                && c.guest_fence_id == guest_fence_id
-        });
+        let matched = self
+            .completed
+            .iter()
+            .find(|q| q.grant == grant)
+            .is_some_and(|q| {
+                q.entries.iter().any(|c| {
+                    c.ctx_id == ctx_id
+                        && c.ctx_generation == ctx_generation
+                        && c.ring_idx == ring_idx
+                        && c.resource_id == resource_id
+                        && c.mapping_generation == current_mapping_generation
+                        && c.guest_fence_id == guest_fence_id
+                })
+            });
         if matched {
             Ok(())
         } else {
@@ -2221,11 +2465,10 @@ impl FenceSubmissionLedger {
                 && f.resource_id == resource_id
                 && f.mapping_generation == mapping_generation)
         });
-        self.completed.retain(|c| {
-            !(c.grant == grant
-                && c.resource_id == resource_id
-                && c.mapping_generation == mapping_generation)
-        });
+        if let Some(q) = self.completed.iter_mut().find(|q| q.grant == grant) {
+            q.entries
+                .retain(|c| !(c.resource_id == resource_id && c.mapping_generation == mapping_generation));
+        }
     }
 
     /// Destroys `(grant, ctx_id)`, purging its queues, in-flight fences, and completed identities;
@@ -2238,8 +2481,9 @@ impl FenceSubmissionLedger {
             .retain(|w| !(w.grant == grant && w.ctx_id == ctx_id));
         self.inflight
             .retain(|f| !(f.grant == grant && f.ctx_id == ctx_id));
-        self.completed
-            .retain(|c| !(c.grant == grant && c.ctx_id == ctx_id));
+        if let Some(q) = self.completed.iter_mut().find(|q| q.grant == grant) {
+            q.entries.retain(|c| c.ctx_id != ctx_id);
+        }
     }
 
     /// Removes every context, queue watermark, in-flight fence, and completed identity for a
@@ -2248,7 +2492,7 @@ impl FenceSubmissionLedger {
         self.contexts.retain(|c| c.grant != grant);
         self.watermarks.retain(|w| w.grant != grant);
         self.inflight.retain(|f| f.grant != grant);
-        self.completed.retain(|c| c.grant != grant);
+        self.completed.retain(|q| q.grant != grant);
     }
 
     pub fn inflight_count(&self, grant: ClientGrant) -> usize {

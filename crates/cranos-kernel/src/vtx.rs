@@ -74,10 +74,10 @@ use cranos_runtime::vtx_fs_pool::{
 use cranos_runtime::vtx_gpu_snap::{
     VIRTIO_GPU_CAPSET_VENUS, VIRTIO_GPU_CAPSET_VIRGL2, VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM,
     VIRTIO_GPU_RESP_OK_NODATA, VTX_GPU_MMIO_GPA, VTX_GPU_QUEUE_CONTROL, VTX_GPU_QUEUE_CURSOR,
-    VTX_GS_BASE_BANNER, VTX_GS_BASE_SENTINEL, VTX_GS_FB_VA, VTX_GS_RELOAD_BANNER,
-    VTX_GS_RELOAD_TAG, VTX_GS_RW_BASE_VA, VTX_GS_VMCALL_CHECKPOINT, VTX_GS_VMCALL_DONE,
-    VTX_GS_VMCALL_GPU_FRAME, VtxGpuBackingEntry, VtxGpuRect, VtxGpuSnapProbeSummary,
-    VtxPersistedZygote, VtxVirtioGpu, VtxVirtioGpuSnapshot, build_vtx_gpu_snap_initramfs,
+    VTX_GS_BASE_BANNER, VTX_GS_BASE_SENTINEL, VTX_GS_RELOAD_TAG, VTX_GS_RW_BASE_VA,
+    VTX_GS_VMCALL_CHECKPOINT, VTX_GS_VMCALL_DONE, VTX_GS_VMCALL_GPU_FRAME, VtxGpuBackingEntry,
+    VtxGpuRect, VtxGpuSnapProbeSummary, VtxPersistedZygote, VtxVirtioGpu, VtxVirtioGpuSnapshot,
+    build_vtx_gpu_snap_initramfs,
 };
 use cranos_runtime::vtx_input::{
     VTX_CTR_CLONE_ID, VTX_CTR_POST_FORK_EVENT, VTX_CTR_PRE_FORK_EVENTS, VTX_CTR_READY_BANNER,
@@ -101,6 +101,11 @@ use cranos_runtime::vtx_smp::{
     VTX_SMP_BSP_MAILBOX_VAL, VTX_SMP_MAILBOX_GPA, VTX_SMP_RAM_BYTES, VTX_SMP_VMCALL_REPORT,
     VtxSmpCoordinator, VtxSmpSnapshot, VtxVcpuRunState, build_vtx_linux_probe_initramfs,
     populate_vtx_smp_probe_ram, smp_probe_bsp_state,
+};
+use cranos_runtime::vtx_smp_huge::{
+    EPT_4K_PER_2M, VTX_LAPIC_MMIO_BASE, VTX_SH_EXPECTED_ATOMIC_TOTAL, VTX_SH_IPI_ROUNDS,
+    VTX_SH_MAILBOX_GPA, VTX_SH_RAM_BYTES, VTX_SH_VMCALL_DONE, VtxEptHugepageStats, VtxSmpGuest,
+    VtxSmpHugeProbeSummary, VtxVirtualLapic, populate_vtx_smp_huge_ram, smp_huge_bsp_guest_state,
 };
 use cranos_runtime::vtx_snd_mp::{
     VIRTIO_SND_PCM_FMT_S16, VIRTIO_SND_PCM_RATE_48000, VIRTIO_SND_S_BAD_MSG, VIRTIO_SND_S_OK,
@@ -651,6 +656,7 @@ pub struct EptTable {
     ad_supported: bool,
     invept_single_context: bool,
     invept_all_context: bool,
+    lazy_splits_2m_to_4k: usize,
 }
 
 #[allow(dead_code)]
@@ -675,6 +681,7 @@ impl EptTable {
             ad_supported: caps.ept_ad_flags,
             invept_single_context: caps.invept_single_context,
             invept_all_context: caps.invept_all_context,
+            lazy_splits_2m_to_4k: 0,
         })
     }
 
@@ -882,6 +889,53 @@ impl EptTable {
         1 + self.pages.len()
     }
 
+    /// Walks the active 4-level EPT hierarchy and returns exact 2 MiB hugepage, split-PT, and
+    /// 4 KiB leaf statistics for `ram_bytes` guest RAM with `cow_4k_pages` private CoW copies.
+    pub fn hugepage_stats(&self, ram_bytes: u64, cow_4k_pages: usize) -> VtxEptHugepageStats {
+        let mut huge_2m_leaves = 0usize;
+        let mut split_pt_pages = 0usize;
+        for pml4_idx in 0..512usize {
+            let pml4e = self.pml4.0[pml4_idx];
+            if (pml4e & EPT_PRESENT_MASK) == 0 {
+                continue;
+            }
+            let pdpt_pa = pml4e & EPT_ADDR_MASK_4K;
+            let Some(pdpt) = self.pages.get(&pdpt_pa) else {
+                continue;
+            };
+            for pdpt_idx in 0..512usize {
+                let pdpte = pdpt.0[pdpt_idx];
+                if (pdpte & EPT_PRESENT_MASK) == 0 {
+                    continue;
+                }
+                let pd_pa = pdpte & EPT_ADDR_MASK_4K;
+                let Some(pd) = self.pages.get(&pd_pa) else {
+                    continue;
+                };
+                for pd_idx in 0..512usize {
+                    let pde = pd.0[pd_idx];
+                    if (pde & EPT_PRESENT_MASK) == 0 {
+                        continue;
+                    }
+                    if (pde & EPT_PS_2M_BIT) != 0 {
+                        huge_2m_leaves += 1;
+                    } else {
+                        split_pt_pages += 1;
+                    }
+                }
+            }
+        }
+        VtxEptHugepageStats {
+            ram_bytes,
+            huge_2m_leaves,
+            leaf_4k_entries: split_pt_pages.saturating_mul(EPT_4K_PER_2M),
+            table_pages_4k: self.table_page_count(),
+            split_pt_pages,
+            cow_4k_pages,
+            lazy_splits_2m_to_4k: self.lazy_splits_2m_to_4k,
+        }
+    }
+
     /// Installs every leaf entry described by `span` into this 4-level EPT hierarchy.
     pub fn map_span(&mut self, span: EptSpan) -> Result<(), String> {
         if span.page_count == 0 {
@@ -1044,6 +1098,7 @@ impl EptTable {
         let pd_entry = encode_ept_table_entry(pt_pa)
             .map_err(|err| format!("invalid split EPT PT PA {pt_pa:#x}: {err:?}"))?;
         self.write_entry(pd_pa, pd_idx, pd_entry);
+        self.lazy_splits_2m_to_4k = self.lazy_splits_2m_to_4k.saturating_add(1);
         Ok(pt_pa)
     }
 
@@ -11735,6 +11790,1159 @@ fn format_gpu_snap_probe_err(supported: bool, error: String) -> String {
         "gpu_snapshot_crc_ok": false,
         "reload_sentinel_preserved": false,
         "arena_bytes_mid": 0,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Simultaneous Multi-Core AP SMP + 2 MiB EPT Hugepage Lazy CoW Proof (`POST /vm/vtx_smp_huge_probe`)
+// ============================================================================
+
+struct ParallelSmpCoreVcpu {
+    caps: VmxCapabilities,
+    root: VmxRootGuard,
+    vmcs_region: VmxRegion,
+    shared_eptp: u64,
+    shared_ram_hpa: u64,
+    shared_ram_bytes: usize,
+    vpid: u16,
+    regs: VtxGuestRegs,
+    base_proc_based: u32,
+    cur_proc_based: u32,
+    preempt_ticks: u64,
+    vmcs_loaded: bool,
+    launched: bool,
+}
+
+impl ParallelSmpCoreVcpu {
+    fn enter_root(
+        caps: VmxCapabilities,
+        shared_eptp: u64,
+        shared_ram_hpa: u64,
+        shared_ram_bytes: usize,
+    ) -> Result<Self, String> {
+        let root = VmxRootGuard::enter(caps)?;
+        let vmcs_region = VmxRegion::new(caps.vmcs_revision_id)?;
+        let vpid = if caps.can_use_vpid() {
+            allocate_vpid().unwrap_or(0)
+        } else {
+            0
+        };
+        Ok(Self {
+            caps,
+            root,
+            vmcs_region,
+            shared_eptp,
+            shared_ram_hpa,
+            shared_ram_bytes,
+            vpid,
+            regs: VtxGuestRegs::default(),
+            base_proc_based: 0,
+            cur_proc_based: 0,
+            preempt_ticks: 0,
+            vmcs_loaded: false,
+            launched: false,
+        })
+    }
+
+    fn load_guest(&mut self, guest: VmcsGuestState) -> Result<(), String> {
+        let host = capture_host_state(
+            self.root.vmx_cr0,
+            self.root.vmx_cr4,
+            &self.root.saved_gdtr,
+            &self.root.saved_idtr,
+        )?;
+        let run_cfg = VmcsRunConfig::build(
+            &self.caps,
+            VmcsPlanParams {
+                guest_mode: guest.mode,
+                ept_pointer: self.shared_eptp,
+                requested_vpid: self.vpid,
+                use_io_bitmaps: false,
+                use_msr_bitmaps: false,
+                host_cr0: host.cr0,
+                host_cr4: host.cr4,
+                guest_cr0: guest.cr0,
+                guest_cr4: guest.cr4,
+            },
+            host,
+            guest,
+        )
+        .map_err(|err| format!("parallel SMP VMCS build failed: {err:?}"))?;
+
+        let writes = run_cfg.field_writes();
+        let eff_vpid = run_cfg.controls.vpid;
+        if eff_vpid == 0 && self.vpid != 0 {
+            release_vpid_after_invvpid(self.vpid);
+            self.vpid = 0;
+        }
+        unsafe { vmclear(self.vmcs_region.phys_addr()) }
+            .map_err(|err| format!("parallel SMP VMCLEAR failed: {err:?}"))?;
+        unsafe { vmptrld(self.vmcs_region.phys_addr()) }
+            .map_err(|err| format!("parallel SMP VMPTRLD failed: {err:?}"))?;
+        self.vmcs_loaded = true;
+        self.launched = false;
+
+        for (field, value) in writes {
+            unsafe { vmwrite(field, value) }
+                .map_err(|err| format!("parallel SMP VMWRITE({field:?}) failed: {err:?}"))?;
+        }
+
+        self.base_proc_based = run_cfg.controls.proc_based
+            & !(PROC_INTERRUPT_WINDOW_EXITING | PROC_NMI_WINDOW_EXITING);
+        self.cur_proc_based = run_cfg.controls.proc_based;
+
+        // Enable a short ~50 us VMX preemption timer so cross-core IPIs inject promptly even if
+        // this vCPU is running a tight `lock xadd` or `pause` loop on its physical core.
+        if self.caps.pinbased.allows_one(PIN_VMX_PREEMPTION_TIMER) {
+            let misc = idt::safe_rdmsr_local(MSR_IA32_VMX_MISC).unwrap_or(5);
+            let rate = (misc & 0x1F) as u32;
+            let tsc_per_50us = (cpu::tsc_hz() / 20_000).max(50_000);
+            let ticks = (tsc_per_50us >> rate).clamp(512, 0x0FFF_FFFF);
+            let pin = unsafe { vmread(VmcsField::PinBasedVmExecControls) }
+                .map_err(|err| format!("parallel SMP VMREAD(PinBased) failed: {err:?}"))?;
+            let new_pin = pin | u64::from(PIN_VMX_PREEMPTION_TIMER);
+            unsafe {
+                vmwrite(VmcsField::PinBasedVmExecControls, new_pin)
+                    .map_err(|err| format!("parallel SMP VMWRITE(PinBased) failed: {err:?}"))?;
+                vmwrite(VmcsField::VmxPreemptionTimerValue, ticks)
+                    .map_err(|err| format!("parallel SMP VMWRITE(PreemptTimer) failed: {err:?}"))?;
+            }
+            self.preempt_ticks = ticks;
+            if self.caps.procbased.allows_zero(PROC_PAUSE_EXITING) {
+                self.base_proc_based &= !PROC_PAUSE_EXITING;
+                self.set_window_bits(0)?;
+            }
+        }
+
+        if self.caps.invept_single_context {
+            unsafe { invept(InveptKind::SingleContext, self.shared_eptp) }
+                .map_err(|err| format!("parallel SMP INVEPT(single) failed: {err:?}"))?;
+        } else if self.caps.invept_all_context {
+            unsafe { invept(InveptKind::AllContext, 0) }
+                .map_err(|err| format!("parallel SMP INVEPT(all) failed: {err:?}"))?;
+        }
+        if self.vpid != 0 {
+            if self.caps.invvpid_single_context {
+                unsafe { invvpid(InvvpidKind::SingleContext, self.vpid, 0) }
+                    .map_err(|err| format!("parallel SMP INVVPID(single) failed: {err:?}"))?;
+            } else if self.caps.invvpid_all_context {
+                unsafe { invvpid(InvvpidKind::AllContext, 0, 0) }
+                    .map_err(|err| format!("parallel SMP INVVPID(all) failed: {err:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_window_bits(&mut self, bits: u32) -> Result<(), String> {
+        let allowed_bits = bits & self.caps.procbased.allowed_1;
+        let desired = self.base_proc_based | allowed_bits;
+        if desired != self.cur_proc_based {
+            unsafe { vmwrite(VmcsField::ProcBasedVmExecControls, u64::from(desired)) }
+                .map_err(|err| format!("parallel SMP VMWRITE(ProcBased) failed: {err:?}"))?;
+            self.cur_proc_based = desired;
+        }
+        Ok(())
+    }
+
+    fn read_shared_ram_insn(&self, rip: u64, dst: &mut [u8; 15]) -> usize {
+        if rip >= self.shared_ram_bytes as u64 {
+            return 0;
+        }
+        let avail = (self.shared_ram_bytes - rip as usize).min(dst.len());
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (self.shared_ram_hpa + rip) as *const u8,
+                dst.as_mut_ptr(),
+                avail,
+            );
+        }
+        avail
+    }
+
+    fn run_until_done(
+        &mut self,
+        apic_id: u8,
+        smp: &SpinMutex<VtxSmpGuest>,
+        abort: &AtomicBool,
+    ) -> Result<(u32, VmcallArgs), String> {
+        let irq_guard = IrqDisableGuard::acquire();
+        let start_ns = cpu::now_nanos();
+        let mut exits = 0u32;
+        let mut intr_exits = 0u32;
+        let mut pending_vec: Option<u8> = None;
+
+        while exits < 20_000 {
+            if abort.load(Ordering::Acquire) {
+                return Err(format!("vCPU {apic_id} aborted by sibling failure"));
+            }
+            if cpu::now_nanos().saturating_sub(start_ns) > 5_000_000_000 {
+                let rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                return Err(format!(
+                    "vCPU {apic_id} timed out after {exits} exits at rip={rip:#x}"
+                ));
+            }
+
+            if pending_vec.is_none() {
+                pending_vec = smp.lock().pop_pending_irq(apic_id);
+            }
+            if let Some(vec) = pending_vec {
+                let rflags = unsafe { vmread(VmcsField::GuestRflags) }.unwrap_or(0);
+                let intr_state =
+                    unsafe { vmread(VmcsField::GuestInterruptibilityState) }.unwrap_or(0) as u32;
+                let blocked = (intr_state & (INTR_BLOCK_STI | INTR_BLOCK_MOV_SS)) != 0;
+                if (rflags & RFLAGS_IF_BIT) != 0 && !blocked {
+                    let info = VmEntryIntrInfo::external_irq(vec)
+                        .map_err(|err| format!("vCPU {apic_id} invalid IRQ vec {vec:#x}: {err:?}"))?
+                        .encode();
+                    unsafe { vmwrite(VmcsField::VmEntryIntrInfo, u64::from(info)) }.map_err(
+                        |err| format!("vCPU {apic_id} VMWRITE(IntrInfo) failed: {err:?}"),
+                    )?;
+                    self.set_window_bits(0)?;
+                    pending_vec = None;
+                } else {
+                    self.set_window_bits(PROC_INTERRUPT_WINDOW_EXITING)?;
+                }
+            } else {
+                self.set_window_bits(0)?;
+            }
+
+            let status = unsafe {
+                vtx_enter_guest(
+                    &mut self.regs as *mut VtxGuestRegs,
+                    u64::from(self.launched),
+                )
+            };
+            if status != 0 {
+                let vm_err = if status == 2 {
+                    unsafe { vmread(VmcsField::VmInstructionError) }.ok()
+                } else {
+                    None
+                };
+                return Err(format!(
+                    "vCPU {apic_id} VMLAUNCH/VMRESUME failed (status={status}, vm_err={vm_err:?})"
+                ));
+            }
+            self.launched = true;
+
+            let raw_vec = unsafe { vmread(VmcsField::IdtVectoringInfo) }.unwrap_or(0) as u32;
+            if let Some(aborted) = VmEntryIntrInfo::decode(raw_vec) {
+                if pending_vec.is_none() {
+                    pending_vec = Some(aborted.vector);
+                } else {
+                    smp.lock().requeue_aborted_irq(apic_id, aborted.vector);
+                }
+            }
+
+            let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }
+                .map_err(|err| format!("vCPU {apic_id} VMREAD(VmExitReason): {err:?}"))?
+                as u32;
+            let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+            let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+            let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            let decoded = VmxExitReason::decode_raw(raw_reason);
+
+            if decoded.vm_entry_failure {
+                return Err(format!(
+                    "vCPU {apic_id} VM-entry failure {:?} qual={qual:#x}",
+                    decoded.reason
+                ));
+            }
+            if decoded.reason == VmxExitReason::ExternalInterrupt {
+                intr_exits += 1;
+                irq_guard.service_pending_interrupt();
+                if intr_exits >= 100_000 {
+                    return Err(format!("vCPU {apic_id} excessive ExternalInterrupt exits"));
+                }
+                continue;
+            }
+
+            exits += 1;
+            match decoded.reason {
+                VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => continue,
+                VmxExitReason::VmxPreemptionTimerExpired => {
+                    if self.preempt_ticks != 0 {
+                        let _ = unsafe {
+                            vmwrite(VmcsField::VmxPreemptionTimerValue, self.preempt_ticks)
+                        };
+                    }
+                    continue;
+                }
+                VmxExitReason::Pause => {}
+                VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                    let Some(msr_info) = MsrExitInfo::decode(
+                        decoded.reason,
+                        self.regs.rcx,
+                        self.regs.rax,
+                        self.regs.rdx,
+                    ) else {
+                        return Err(format!("vCPU {apic_id} invalid MSR exit"));
+                    };
+                    match msr_info.kind {
+                        MsrAccessKind::Rdmsr => {
+                            let val = match msr_info.msr {
+                                MSR_IA32_EFER => {
+                                    unsafe { vmread(VmcsField::GuestIa32Efer) }.unwrap_or(0)
+                                }
+                                MSR_IA32_PAT => {
+                                    unsafe { vmread(VmcsField::GuestIa32Pat) }.unwrap_or(0)
+                                }
+                                MSR_IA32_APIC_BASE => {
+                                    VTX_LAPIC_MMIO_BASE
+                                        | 0x800
+                                        | if apic_id == 0 { 0x100 } else { 0 }
+                                }
+                                _ => 0,
+                            };
+                            let (lo, hi) = MsrExitInfo::split_msr_value(val);
+                            self.regs.rax = lo;
+                            self.regs.rdx = hi;
+                        }
+                        MsrAccessKind::Wrmsr => {
+                            let val = msr_info.write_value.unwrap_or(0);
+                            if msr_info.msr == MSR_IA32_EFER {
+                                let _ = unsafe { vmwrite(VmcsField::GuestIa32Efer, val) };
+                            } else if msr_info.msr == MSR_IA32_PAT {
+                                let _ = unsafe { vmwrite(VmcsField::GuestIa32Pat, val) };
+                            }
+                        }
+                    }
+                }
+                VmxExitReason::EptViolation => {
+                    let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                    if !VtxVirtualLapic::contains_gpa(gpa) {
+                        return Err(format!(
+                            "vCPU {apic_id} unexpected EPT violation gpa={gpa:#x} rip={guest_rip:#x}"
+                        ));
+                    }
+                    let mut insn_buf = [0u8; 15];
+                    let n = self.read_shared_ram_insn(guest_rip, &mut insn_buf);
+                    let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
+                        format!(
+                            "vCPU {apic_id} LAPIC MMIO decode failed rip={guest_rip:#x} gpa={gpa:#x}: {err:?}"
+                        )
+                    })?;
+                    let off = gpa - VTX_LAPIC_MMIO_BASE;
+                    if access.is_write {
+                        let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+                        let written = extract_mmio_store(reg_val, &access) as u32;
+                        let _ = smp.lock().mmio_write(apic_id, off, written);
+                    } else {
+                        let val = u64::from(smp.lock().mmio_read(apic_id, off));
+                        if let Some(reg) = access.reg {
+                            let old = self.regs.read_mmio_reg(reg);
+                            self.regs
+                                .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                        }
+                    }
+                    let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32)
+                        .ok_or_else(|| format!("vCPU {apic_id} invalid MMIO insn_len"))?;
+                    unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                        .map_err(|err| format!("vCPU {apic_id} VMWRITE(GuestRip): {err:?}"))?;
+                    continue;
+                }
+                VmxExitReason::Hlt => {
+                    let rflags = unsafe { vmread(VmcsField::GuestRflags) }.unwrap_or(0);
+                    if (rflags & RFLAGS_IF_BIT) == 0 {
+                        return Err(format!(
+                            "vCPU {apic_id} halted with IF=0 before DONE VMCALL at rip={guest_rip:#x}"
+                        ));
+                    }
+                    let next_rip = advance_guest_rip(guest_rip, inst_len)
+                        .ok_or_else(|| format!("vCPU {apic_id} invalid HLT inst_len={inst_len}"))?;
+                    unsafe {
+                        vmwrite(VmcsField::GuestRip, next_rip)
+                            .map_err(|err| format!("vCPU {apic_id} VMWRITE(GuestRip): {err:?}"))?;
+                        // HLT retires any preceding STI shadow so the wake vector injects cleanly.
+                        let is = vmread(VmcsField::GuestInterruptibilityState).unwrap_or(0);
+                        let _ = vmwrite(
+                            VmcsField::GuestInterruptibilityState,
+                            is & !u64::from(INTR_BLOCK_STI),
+                        );
+                    }
+                    if pending_vec.is_some() {
+                        continue;
+                    }
+                    smp.lock().mark_halted(apic_id);
+                    let wait_t0 = cpu::now_nanos();
+                    loop {
+                        if let Some(vec) = smp.lock().pop_pending_irq(apic_id) {
+                            pending_vec = Some(vec);
+                            break;
+                        }
+                        if abort.load(Ordering::Acquire) {
+                            return Err(format!("vCPU {apic_id} aborted during HLT wait"));
+                        }
+                        if cpu::now_nanos().saturating_sub(wait_t0) > 3_000_000_000 {
+                            return Err(format!(
+                                "vCPU {apic_id} timed out waiting in HLT for cross-vCPU IPI"
+                            ));
+                        }
+                        core::hint::spin_loop();
+                    }
+                    continue;
+                }
+                VmxExitReason::Vmcall => {
+                    let args = VmcallArgs::from_regs(
+                        self.regs.rax,
+                        self.regs.rdi,
+                        self.regs.rsi,
+                        self.regs.rdx,
+                    );
+                    if args.nr == VTX_SH_VMCALL_DONE {
+                        return Ok((exits, args));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "vCPU {apic_id} unexpected VM-exit {other:?} rip={guest_rip:#x} qual={qual:#x}"
+                    ));
+                }
+            }
+
+            let next_rip = advance_guest_rip(guest_rip, inst_len)
+                .ok_or_else(|| format!("vCPU {apic_id} invalid exit inst_len={inst_len}"))?;
+            unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                .map_err(|err| format!("vCPU {apic_id} VMWRITE(GuestRip): {err:?}"))?;
+        }
+        Err(format!("vCPU {apic_id} exceeded 20,000 exits without DONE"))
+    }
+}
+
+impl Drop for ParallelSmpCoreVcpu {
+    fn drop(&mut self) {
+        if self.vmcs_loaded {
+            if self.vpid != 0 {
+                if self.caps.invvpid_single_context {
+                    let _ = unsafe { invvpid(InvvpidKind::SingleContext, self.vpid, 0) };
+                } else if self.caps.invvpid_all_context {
+                    let _ = unsafe { invvpid(InvvpidKind::AllContext, 0, 0) };
+                }
+            }
+            let _ = unsafe { vmclear(self.vmcs_region.phys_addr()) };
+            self.vmcs_loaded = false;
+        }
+        release_vpid_after_invvpid(self.vpid);
+        self.vpid = 0;
+    }
+}
+
+struct ParallelSmpWorkerOutcome {
+    host_apic_id: u32,
+    vpid: u16,
+    exits: u32,
+    done_args: Option<VmcallArgs>,
+    error: Option<String>,
+}
+
+/// Runs the live Phase 14 Intel VT-x simultaneous multi-core AP SMP + 2 MiB EPT hugepage lazy CoW
+/// proof (`POST /vm/vtx_smp_huge_probe`):
+/// - **Part 1 (Simultaneous Dual-Core Shared-EPT SMP)**: maps 2 MiB shared guest RAM via ONE 2 MiB
+///   EPT hugepage and executes vCPU 0 (BSP) and vCPU 1 (AP) simultaneously on two distinct physical
+///   Intel cores (`vcpu0_host_apic != vcpu1_host_apic`) sharing the same `EPTP`:
+///   - Real-mode `INIT -> SIPI(0x08) -> SIPI(0x08)` AP bring-up (proving real-mode trampoline +
+///     duplicate-SIPI ignore once Running),
+///   - Concurrent hardware `lock xadd` atomics across physical cores (`1000 + 1000 = 2000`),
+///   - 4-round bidirectional Fixed IPI ping-pong (`0x60 <-> 0x61`) via `VtxVirtualLapic` +
+///     `VM_ENTRY_INTR_INFO_FIELD` + EOI, plus `CRNVTXH1` snapshot CRC verification.
+/// - **Part 2 (2 MiB EPT Hugepages + Lazy 2 MiB -> 4 KiB CoW Split on Real Linux 6.18.65)**:
+///   - Cold-boots Linux 6.18.65 on `64` × 2 MiB EPT hugepages (`table_pages_4k == 3`, 512× fewer
+///     leaves than 4 KiB-only), checkpoints Ring-3, forks Clone A and Clone B with read-only 2 MiB
+///     EPT hugepages (`huge_2m_pages_before_cow == 64`), and verifies lazy 2 MiB -> 4 KiB splitting
+///     (`lazy_splits > 0`, `cow_4k_pages > lazy_splits`, `untouched_huge_2m > 0`), strict clone
+///     isolation, and **`arena_bytes_after == 0`**.
+///
+/// Fails closed with HTTP `501 Not Implemented` on AMD or non-VMX hosts without `#GP`.
+pub fn run_vtx_smp_huge_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_smp_huge_probe_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_smp_huge_probe_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    if EMBEDDED_LINUX_KERNEL.is_empty() {
+        return (
+            "422 Unprocessable Entity",
+            format_smp_huge_probe_err(true, String::from(guest_kernel::MISSING)),
+        );
+    }
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_smp_huge_probe_err(
+                true,
+                format!(
+                    "need >= 2 unreserved physical cores for simultaneous SMP VT-x (have {})",
+                    worker_snap.unreserved_cores
+                ),
+            ),
+        );
+    };
+
+    // ========================================================================
+    // Part 1: Simultaneous 2-vCPU Shared-EPT SMP on Two Distinct Physical Cores
+    // ========================================================================
+    let mut smp_arena = match VmArenaGuard::acquire(VTX_SH_RAM_BYTES) {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                "503 Service Unavailable",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = populate_vtx_smp_huge_ram(smp_arena.as_mut_slice()) {
+        drop(smp_arena);
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, format!("populate SMP RAM failed: {err:?}")),
+        );
+    }
+    let smp_ram_hpa = smp_arena.phys_addr();
+    let smp_ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: smp_ram_hpa,
+            size: VTX_SH_RAM_BYTES as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(smp_arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, format!("build shared SMP EPT plan: {err:?}")),
+            );
+        }
+    };
+    let smp_ept = match EptTable::from_plan(&caps, &smp_ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(smp_arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    let shared_eptp = smp_ept.eptp();
+    let bsp_guest_state = match smp_huge_bsp_guest_state(&caps) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(smp_ept);
+            drop(smp_arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, format!("invalid SMP BSP VMCS state: {err:?}")),
+            );
+        }
+    };
+    let smp_guest = match VtxSmpGuest::new(2) {
+        Ok(g) => SpinMutex::new(g),
+        Err(err) => {
+            drop(smp_ept);
+            drop(smp_arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, format!("VtxSmpGuest init failed: {err:?}")),
+            );
+        }
+    };
+
+    let in_vmx_barrier = AtomicU32::new(0);
+    let both_in_vmx = AtomicBool::new(false);
+    let abort_smp = AtomicBool::new(false);
+    let smp_outcomes: [SpinMutex<Option<ParallelSmpWorkerOutcome>>; 2] =
+        [SpinMutex::new(None), SpinMutex::new(None)];
+
+    let smp_t0 = cpu::now_nanos();
+    crate::smp::parallel_run(mp_plan.parallel_workers, &|worker_id, _total| {
+        let vcpu_idx = if worker_id == mp_plan.worker_a {
+            0usize
+        } else if worker_id == mp_plan.worker_b {
+            1usize
+        } else {
+            return;
+        };
+        let host_apic_id = current_lapic_id();
+        let fail = |msg: String| {
+            abort_smp.store(true, Ordering::Release);
+            *smp_outcomes[vcpu_idx].lock() = Some(ParallelSmpWorkerOutcome {
+                host_apic_id,
+                vpid: 0,
+                exits: 0,
+                done_args: None,
+                error: Some(msg),
+            });
+        };
+
+        if let Err(err) = ensure_current_core_tss_for_vmx() {
+            fail(err);
+            return;
+        }
+        if let Err(err) = ensure_ap_vmx_feature_control() {
+            fail(err);
+            return;
+        }
+
+        let mut core_vcpu =
+            match ParallelSmpCoreVcpu::enter_root(caps, shared_eptp, smp_ram_hpa, VTX_SH_RAM_BYTES)
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    fail(format!("vCPU {vcpu_idx} VMXON failed: {err}"));
+                    return;
+                }
+            };
+
+        // Atomic rendezvous: BOTH physical Intel cores are inside VMX root sharing ONE EPT!
+        in_vmx_barrier.fetch_add(1, Ordering::SeqCst);
+        let b_t0 = cpu::now_nanos();
+        while in_vmx_barrier.load(Ordering::Acquire) < 2 {
+            if abort_smp.load(Ordering::Acquire)
+                || cpu::now_nanos().saturating_sub(b_t0) > 3_000_000_000
+            {
+                drop(core_vcpu);
+                fail(format!("vCPU {vcpu_idx} VMX rendezvous timed out"));
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        both_in_vmx.store(true, Ordering::Release);
+
+        if vcpu_idx == 0 {
+            if let Err(err) = core_vcpu.load_guest(bsp_guest_state.clone()) {
+                drop(core_vcpu);
+                fail(err);
+                return;
+            }
+        } else {
+            // Wait for vCPU 0 to deliver INIT + SIPI(0x08) via VtxVirtualLapic ICR!
+            let sipi_t0 = cpu::now_nanos();
+            let sipi_vec = loop {
+                if let Some(vec) = smp_guest.lock().take_sipi_startup(1) {
+                    break vec;
+                }
+                if abort_smp.load(Ordering::Acquire)
+                    || cpu::now_nanos().saturating_sub(sipi_t0) > 3_000_000_000
+                {
+                    drop(core_vcpu);
+                    fail(String::from("vCPU 1 timed out waiting for INIT+SIPI"));
+                    return;
+                }
+                core::hint::spin_loop();
+            };
+            let ap_state = match VtxSmpCoordinator::ap_startup_guest_state(&caps, sipi_vec) {
+                Ok(s) => s,
+                Err(err) => {
+                    drop(core_vcpu);
+                    fail(format!("AP SIPI guest state failed: {err:?}"));
+                    return;
+                }
+            };
+            if let Err(err) = core_vcpu.load_guest(ap_state) {
+                drop(core_vcpu);
+                fail(err);
+                return;
+            }
+        }
+
+        let vpid = core_vcpu.vpid;
+        let res = core_vcpu.run_until_done(vcpu_idx as u8, &smp_guest, &abort_smp);
+        drop(core_vcpu);
+        match res {
+            Ok((exits, args)) => {
+                *smp_outcomes[vcpu_idx].lock() = Some(ParallelSmpWorkerOutcome {
+                    host_apic_id,
+                    vpid,
+                    exits,
+                    done_args: Some(args),
+                    error: None,
+                });
+            }
+            Err(err) => fail(err),
+        }
+    });
+    let smp_wall_us = cpu::now_nanos().saturating_sub(smp_t0) / 1_000;
+
+    let shared_atomic_counter = read_arena_u64(&smp_arena, VTX_SH_MAILBOX_GPA).unwrap_or(0);
+    let vcpu0_ipi_rx = read_arena_u64(&smp_arena, VTX_SH_MAILBOX_GPA + 0x10).unwrap_or(0);
+    let vcpu1_ipi_rx = read_arena_u64(&smp_arena, VTX_SH_MAILBOX_GPA + 0x18).unwrap_or(0);
+    let ap_realmode_magic =
+        read_arena_u64(&smp_arena, VTX_SH_MAILBOX_GPA + 0x30).unwrap_or(0) as u32;
+    let smp_ept_stats = smp_ept.hugepage_stats(VTX_SH_RAM_BYTES as u64, 0);
+    drop(smp_ept);
+    drop(smp_arena);
+
+    let (
+        smp_snapshot_bytes,
+        smp_snapshot_crc_ok,
+        init_sipi_booted,
+        sipi_ignored_count,
+        eoi_0,
+        eoi_1,
+    ) = {
+        let g = smp_guest.lock();
+        let blob = g.encode_snapshot();
+        let crc_ok = VtxSmpGuest::decode_snapshot(&blob).is_ok_and(|dec| dec == *g);
+        let ap = g.vcpu(1);
+        let bsp = g.vcpu(0);
+        (
+            blob.len(),
+            crc_ok,
+            ap.is_some_and(|v| v.init_count >= 1 && v.sipi_accepted_count == 1),
+            ap.map_or(0, |v| v.sipi_ignored_count),
+            bsp.map_or(0, |v| v.lapic.eoi_count()),
+            ap.map_or(0, |v| v.lapic.eoi_count()),
+        )
+    };
+
+    let Some(res0) = smp_outcomes[0].lock().take() else {
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, String::from("SMP vCPU 0 produced no outcome")),
+        );
+    };
+    let Some(res1) = smp_outcomes[1].lock().take() else {
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, String::from("SMP vCPU 1 produced no outcome")),
+        );
+    };
+    if let Some(err) = res0.error {
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, err),
+        );
+    }
+    if let Some(err) = res1.error {
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, err),
+        );
+    }
+
+    // ========================================================================
+    // Part 2: 2 MiB EPT Hugepage Linux 6.18.65 + Lazy 2 MiB -> 4 KiB CoW Fork
+    // ========================================================================
+    let initrd = build_vtx_zygote_initramfs();
+    let cmdline_text =
+        match guest_kernel::command_line(guest_kernel::OWN, DEFAULT_VTX_LINUX_CMDLINE) {
+            Ok(line) => line,
+            Err(err) => {
+                return (
+                    "422 Unprocessable Entity",
+                    format_smp_huge_probe_err(true, err),
+                );
+            }
+        };
+    let requested_bytes = (128usize * 1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let plan = match VtxLinuxBootPlan::plan(
+        EMBEDDED_LINUX_KERNEL,
+        initrd.len(),
+        &cmdline_text,
+        requested_bytes,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                "422 Unprocessable Entity",
+                format_smp_huge_probe_err(true, format!("invalid Linux boot plan: {err:?}")),
+            );
+        }
+    };
+    let mut arena = match VmArenaGuard::acquire(plan.ram_bytes) {
+        Ok(a) => a,
+        Err(err) => {
+            return (
+                "503 Service Unavailable",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    if let Err(err) = plan.write_into_guest_ram(
+        arena.as_mut_slice(),
+        EMBEDDED_LINUX_KERNEL,
+        &initrd,
+        &cmdline_text,
+    ) {
+        drop(arena);
+        return (
+            "422 Unprocessable Entity",
+            format_smp_huge_probe_err(true, format!("populate Linux RAM failed: {err:?}")),
+        );
+    }
+    let base_ram_hpa = arena.phys_addr();
+    let base_ram_bytes = plan.ram_bytes;
+    let base_ept_plan = match EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: base_ram_hpa,
+            size: base_ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, format!("base 2M EPT plan failed: {err:?}")),
+            );
+        }
+    };
+    let base_ept = match EptTable::from_plan(&caps, &base_ept_plan) {
+        Ok(t) => t,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    let base_huge_stats = base_ept.hugepage_stats(base_ram_bytes as u64, 0);
+
+    let boot_t0 = cpu::now_nanos();
+    let mut base_vcpu = match VtxVcpu::new_linux_with_backing(
+        caps,
+        base_ept,
+        GuestRamBacking::ExternalBorrowed,
+        &plan,
+    ) {
+        Ok(v) => v,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    let mut base_bus = VtxDeviceBus::new_with_apic_id(0, cpu::tsc_hz());
+    let mut base_blk = VtxVirtioBlk::new(
+        VTX_LINUX_VIRTIO_MMIO_GPA,
+        VTX_VIRTIO_GSI,
+        build_vtx_virtio_probe_disk(),
+    );
+    let mut base_syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    let mut base_shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+
+    let boot_stage = base_vcpu.run_linux_zygote_stage(
+        &mut base_bus,
+        &mut base_blk,
+        &mut base_syscall_msrs,
+        &mut base_shadow_msrs,
+        VTX_ZYGOTE_VMCALL_READY,
+        false,
+        200_000,
+    );
+    let boot_us = cpu::now_nanos().saturating_sub(boot_t0) / 1_000;
+    if let Some(err) = boot_stage.error {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, format!("Linux hugepage base boot failed: {err}")),
+        );
+    }
+    let Some(ready_args) = boot_stage.vmcall_args else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, String::from("Linux base missed READY VMCALL")),
+        );
+    };
+    let buf_va = ready_args.arg0;
+    let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+    let Some(buf_gpa) = base_vcpu.translate_guest_gva_to_gpa(guest_cr3, buf_va) else {
+        drop(base_vcpu);
+        drop(arena);
+        return (
+            "500 Internal Server Error",
+            format_smp_huge_probe_err(true, format!("translate VA {buf_va:#x} failed")),
+        );
+    };
+    let base_vpid = base_vcpu.vpid();
+    let base_vcpu_snap = match base_vcpu.capture_snapshot(base_ram_bytes as u64) {
+        Ok(s) => s,
+        Err(err) => {
+            drop(base_vcpu);
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    drop(base_vcpu);
+
+    let zygote_snap = VtxZygoteSnapshot {
+        vcpu_snapshot_blob: base_vcpu_snap.encode(),
+        device_bus_blob: base_bus.capture_snapshot().encode(),
+        pic_uart_ext: base_bus.pic_uart_extended_state(),
+        virtio_blk_blob: base_blk.capture_snapshot().encode(),
+        syscall_msrs: base_syscall_msrs.export_guest(),
+        shadow_msrs: base_shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+        checkpoint_buf_va: buf_va,
+        checkpoint_buf_gpa: buf_gpa,
+        checkpoint_sentinel: VTX_ZYGOTE_SENTINEL,
+        checkpoint_cpl: boot_stage.vmcall_cpl,
+    };
+    let decoded_parts = match zygote_snap.validate_sub_blobs() {
+        Ok(p) => p,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, format!("zygote validate failed: {err:?}")),
+            );
+        }
+    };
+    let base_sentinel_initial = read_arena_u64(&arena, buf_gpa).unwrap_or(0);
+
+    // Helper closure running one 2 MiB EPT hugepage lazy-CoW Linux Ring-3 clone.
+    let run_huge_cow_clone = |clone_id: u32| -> Result<
+        (
+            u64,
+            VtxEptHugepageStats,
+            VtxEptHugepageStats,
+            VtxZygoteCloneOutcome,
+        ),
+        String,
+    > {
+        let t0 = cpu::now_nanos();
+        let mut vcpu =
+            VtxVcpu::from_snapshot_cow(caps, &decoded_parts.vcpu, base_ram_hpa, base_ram_bytes)?;
+        vcpu.enable_linux_preemption_timer()?;
+        let stats_before = vcpu.ept.hugepage_stats(base_ram_bytes as u64, 0);
+        vcpu.regs.rax = u64::from(clone_id);
+
+        let mut bus = VtxDeviceBus::new_with_apic_id(0, cpu::tsc_hz());
+        bus.restore_snapshot(&decoded_parts.device_bus)
+            .map_err(|err| format!("clone bus restore: {err:?}"))?;
+        bus.restore_pic_uart_extended_state(zygote_snap.pic_uart_ext);
+        let mut blk = VtxVirtioBlk::new(
+            VTX_LINUX_VIRTIO_MMIO_GPA,
+            VTX_VIRTIO_GSI,
+            build_vtx_virtio_probe_disk(),
+        );
+        blk.restore_snapshot(&decoded_parts.virtio_blk)
+            .map_err(|err| format!("clone blk restore: {err:?}"))?;
+        let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+        syscall_msrs.import_guest(zygote_snap.syscall_msrs);
+        let mut shadow_msrs: BTreeMap<u32, u64> = zygote_snap.shadow_msrs.iter().copied().collect();
+
+        let stage = vcpu.run_linux_zygote_stage(
+            &mut bus,
+            &mut blk,
+            &mut syscall_msrs,
+            &mut shadow_msrs,
+            VTX_ZYGOTE_VMCALL_DONE,
+            true,
+            50_000,
+        );
+        let elapsed_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+        let stats_after = vcpu
+            .ept
+            .hugepage_stats(base_ram_bytes as u64, vcpu.cow_pages.len());
+        let vpid = vcpu.vpid();
+        drop(vcpu);
+        if let Some(err) = stage.error {
+            return Err(format!("clone {clone_id:#x} failed: {err}"));
+        }
+        let args = stage
+            .vmcall_args
+            .ok_or_else(|| format!("clone {clone_id:#x} missed DONE VMCALL"))?;
+        let outcome = VtxZygoteCloneOutcome {
+            clone_id,
+            vpid,
+            resume_us: elapsed_us,
+            exits: stage.exits,
+            cow_pages: stats_after.cow_4k_pages,
+            reported_clone_id: args.arg0,
+            reported_mutated: args.arg1,
+            observed_before: args.arg2,
+            done_cpl: stage.vmcall_cpl,
+            serial_out: String::from_utf8_lossy(bus.serial_bytes()).into_owned(),
+        };
+        Ok((elapsed_us, stats_before, stats_after, outcome))
+    };
+
+    let (clone_a_us, a_before, a_after, out_a) = match run_huge_cow_clone(VTX_ZYGOTE_CLONE_A_ID) {
+        Ok(r) => r,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+    let base_sentinel_after_a = read_arena_u64(&arena, buf_gpa).unwrap_or(0);
+    let (clone_b_us, _b_before, b_after, out_b) = match run_huge_cow_clone(VTX_ZYGOTE_CLONE_B_ID) {
+        Ok(r) => r,
+        Err(err) => {
+            drop(arena);
+            return (
+                "500 Internal Server Error",
+                format_smp_huge_probe_err(true, err),
+            );
+        }
+    };
+
+    let base_sentinel_after_b = read_arena_u64(&arena, buf_gpa).unwrap_or(0);
+    let isolation = VtxZygoteIsolationVerdict::evaluate(
+        VTX_ZYGOTE_SENTINEL,
+        base_vpid,
+        base_sentinel_after_a,
+        base_sentinel_after_b,
+        &out_a,
+        &out_b,
+    );
+    drop(arena);
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+
+    let summary = VtxSmpHugeProbeSummary {
+        vcpu0_host_apic: res0.host_apic_id,
+        vcpu1_host_apic: res1.host_apic_id,
+        both_in_vmx_simultaneously: both_in_vmx.load(Ordering::Acquire),
+        init_sipi_booted,
+        sipi_ignored_count,
+        ap_realmode_magic,
+        shared_atomic_counter,
+        ipi_0_to_1: vcpu1_ipi_rx,
+        ipi_1_to_0: vcpu0_ipi_rx,
+        smp_snapshot_crc_ok,
+        huge_2m_pages_base: base_huge_stats.huge_2m_leaves,
+        huge_2m_pages_before_cow: a_before.huge_2m_leaves,
+        clone_a_lazy_splits_2m_to_4k: a_after.lazy_splits_2m_to_4k,
+        clone_a_cow_4k_pages: a_after.cow_4k_pages,
+        clone_a_huge_2m_preserved: a_after.huge_2m_leaves,
+        clone_b_lazy_splits_2m_to_4k: b_after.lazy_splits_2m_to_4k,
+        clone_b_cow_4k_pages: b_after.cow_4k_pages,
+        clone_b_huge_2m_preserved: b_after.huge_2m_leaves,
+        clones_isolated: base_sentinel_initial == VTX_ZYGOTE_SENTINEL && isolation.all_passed,
+        arena_bytes_after,
+    };
+
+    let ok = summary.all_passed()
+        && smp_ept_stats.huge_2m_leaves == 1
+        && a_before.lazy_splits_2m_to_4k == 0
+        && res0.done_args.is_some_and(|a| {
+            a.arg0 == 0 && a.arg1 == VTX_SH_IPI_ROUNDS && a.arg2 == VTX_SH_EXPECTED_ATOMIC_TOTAL
+        })
+        && res1
+            .done_args
+            .is_some_and(|a| a.arg0 == 1 && a.arg1 == VTX_SH_IPI_ROUNDS);
+    let error = if ok {
+        None
+    } else {
+        Some(format!(
+            "SMP+Hugepage probe assertion failed: summary={summary:?} smp_ept={smp_ept_stats:?} isolation={isolation:?}"
+        ))
+    };
+
+    let mut payload = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "dual_ap_mode": mp_plan.dual_ap_mode,
+        "smp_wall_us": smp_wall_us,
+        "smp_ept_huge_2m_leaves": smp_ept_stats.huge_2m_leaves,
+        "vcpu0_host_apic": res0.host_apic_id,
+        "vcpu1_host_apic": res1.host_apic_id,
+        "vcpu0_vpid": res0.vpid,
+        "vcpu1_vpid": res1.vpid,
+        "vcpu0_exits": res0.exits,
+        "vcpu1_exits": res1.exits,
+        "both_in_vmx_simultaneously": summary.both_in_vmx_simultaneously,
+        "init_sipi_booted": init_sipi_booted,
+        "sipi_ignored_count": sipi_ignored_count,
+        "ap_realmode_magic": ap_realmode_magic,
+        "shared_atomic_counter": shared_atomic_counter,
+        "ipi_0_to_1": summary.ipi_0_to_1,
+        "ipi_1_to_0": summary.ipi_1_to_0,
+        "eoi_vcpu0": eoi_0,
+        "eoi_vcpu1": eoi_1,
+        "smp_snapshot_bytes": smp_snapshot_bytes,
+        "smp_snapshot_crc_ok": smp_snapshot_crc_ok,
+    });
+    let extra = serde_json::json!({
+        "linux_boot_us": boot_us,
+        "huge_2m_pages_base": base_huge_stats.huge_2m_leaves,
+        "ept_table_pages_base": base_huge_stats.table_pages_4k,
+        "leaf_reduction_factor": base_huge_stats.leaf_reduction_factor(),
+        "huge_2m_pages_before_cow": a_before.huge_2m_leaves,
+        "clone_a_resume_us": clone_a_us,
+        "clone_a_lazy_splits_2m_to_4k": a_after.lazy_splits_2m_to_4k,
+        "clone_a_cow_4k_pages": a_after.cow_4k_pages,
+        "clone_a_huge_2m_preserved": a_after.huge_2m_leaves,
+        "clone_a_table_pages_4k": a_after.table_pages_4k,
+        "clone_b_resume_us": clone_b_us,
+        "clone_b_lazy_splits_2m_to_4k": b_after.lazy_splits_2m_to_4k,
+        "clone_b_cow_4k_pages": b_after.cow_4k_pages,
+        "clone_b_huge_2m_preserved": b_after.huge_2m_leaves,
+        "clone_b_table_pages_4k": b_after.table_pages_4k,
+        "clones_isolated": summary.clones_isolated,
+        "arena_bytes_after": arena_bytes_after,
+        "error": error,
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = payload.to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_smp_huge_probe_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "both_in_vmx_simultaneously": false,
+        "init_sipi_booted": false,
+        "smp_snapshot_crc_ok": false,
+        "clones_isolated": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

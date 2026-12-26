@@ -686,6 +686,70 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_smp_huge_probe (simultaneous dual-core shared-EPT SMP + 2 MiB EPT hugepage lazy CoW).
+            sh_code, raw_sh = client.post_json("/vm/vtx_smp_huge_probe", {})
+            sh_resp = json.loads(raw_sh)
+            print(
+                f"POST /vm/vtx_smp_huge_probe -> HTTP {sh_code}: {json.dumps(sh_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert sh_resp["supported"] is True, sh_resp
+                assert sh_code in (200, 422), (sh_code, sh_resp)
+                if sh_code == 200:
+                    assert sh_resp["ok"] is True, sh_resp
+                    assert sh_resp["vcpu0_host_apic"] != sh_resp["vcpu1_host_apic"], sh_resp
+                    assert sh_resp["both_in_vmx_simultaneously"] is True, sh_resp
+                    assert sh_resp["init_sipi_booted"] is True, sh_resp
+                    assert sh_resp["sipi_ignored_count"] >= 1, sh_resp
+                    assert sh_resp["ap_realmode_magic"] == 0x534D5031, sh_resp
+                    assert sh_resp["shared_atomic_counter"] == 2000, sh_resp
+                    assert sh_resp["ipi_0_to_1"] == 4 and sh_resp["ipi_1_to_0"] == 4, sh_resp
+                    assert sh_resp["smp_snapshot_crc_ok"] is True, sh_resp
+                    assert sh_resp["huge_2m_pages_base"] == 64, sh_resp
+                    assert sh_resp["ept_table_pages_base"] == 3, sh_resp
+                    assert sh_resp["leaf_reduction_factor"] == 512, sh_resp
+                    assert sh_resp["huge_2m_pages_before_cow"] == 64, sh_resp
+                    assert sh_resp["clone_a_lazy_splits_2m_to_4k"] > 0, sh_resp
+                    assert (
+                        sh_resp["clone_a_cow_4k_pages"]
+                        > sh_resp["clone_a_lazy_splits_2m_to_4k"]
+                    ), sh_resp
+                    assert sh_resp["clone_a_huge_2m_preserved"] > 0, sh_resp
+                    assert (
+                        sh_resp["clone_a_huge_2m_preserved"]
+                        + sh_resp["clone_a_lazy_splits_2m_to_4k"]
+                        == 64
+                    ), sh_resp
+                    assert sh_resp["clone_b_lazy_splits_2m_to_4k"] > 0, sh_resp
+                    assert sh_resp["clone_b_huge_2m_preserved"] > 0, sh_resp
+                    assert sh_resp["clones_isolated"] is True, sh_resp
+                    assert sh_resp["arena_bytes_after"] == 0, sh_resp
+                    print(
+                        f"PASS Intel VT-x live simultaneous dual-AP SMP + 2 MiB EPT hugepage lazy CoW: "
+                        f"cores=(apic {sh_resp['vcpu0_host_apic']} || apic {sh_resp['vcpu1_host_apic']}) "
+                        f"smp_us={sh_resp['smp_wall_us']} lock_xadd={sh_resp['shared_atomic_counter']} "
+                        f"ipis=(0->1:{sh_resp['ipi_0_to_1']},1->0:{sh_resp['ipi_1_to_0']}) "
+                        f"sipi_ignored={sh_resp['sipi_ignored_count']} "
+                        f"huge2m=(base:{sh_resp['huge_2m_pages_base']},tables:{sh_resp['ept_table_pages_base']},512x) "
+                        f"clone_a=(splits:{sh_resp['clone_a_lazy_splits_2m_to_4k']},cow4k:{sh_resp['clone_a_cow_4k_pages']},kept2m:{sh_resp['clone_a_huge_2m_preserved']},us:{sh_resp['clone_a_resume_us']}) "
+                        f"clone_b=(splits:{sh_resp['clone_b_lazy_splits_2m_to_4k']},cow4k:{sh_resp['clone_b_cow_4k_pages']},kept2m:{sh_resp['clone_b_huge_2m_preserved']},us:{sh_resp['clone_b_resume_us']}) "
+                        f"arena_after={sh_resp['arena_bytes_after']}",
+                        flush=True,
+                    )
+            else:
+                assert sh_code == 501, (sh_code, sh_resp)
+                assert sh_resp["supported"] is False, sh_resp
+                assert sh_resp["ok"] is False, sh_resp
+                assert isinstance(sh_resp["error"], str) and sh_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), sh_resp
+                print(
+                    f"PASS Intel VT-x SMP+Hugepage probe non-VMX graceful fallback (HTTP 501): "
+                    f"{sh_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

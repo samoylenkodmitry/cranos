@@ -20,11 +20,12 @@
 //!   immediately reclaim sandbox slots on breach with zero leaks.
 
 use alloc::collections::BTreeMap;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Stable ABI identifier for the proc-macro sandbox status surface.
 pub const PROC_MACRO_SANDBOX_ABI_VERSION: u64 = 0x504D_5853_0001_0001;
@@ -435,36 +436,71 @@ pub fn is_allowed_env_var(key: &str) -> bool {
     false
 }
 
-/// Filter `raw_env` down to the deterministic build allowlist, pinning `SOURCE_DATE_EPOCH`,
-/// stripping all ambient host/secret variables (`HOME`, `USER`, `GH_TOKEN`, `SSH_AUTH_SOCK`,
-/// `PATH`, etc.), and computing an order-independent canonical SHA-256 `DeterministicEnvDigest`.
-pub fn scrub_build_env(
+fn format_u64_stack(dst: &mut [u8; 20], mut val: u64) -> &str {
+    let mut len = 0usize;
+    if val == 0 {
+        dst[19] = b'0';
+        return "0";
+    }
+    while val > 0 {
+        len += 1;
+        dst[20 - len] = b'0' + (val % 10) as u8;
+        val /= 10;
+    }
+    core::str::from_utf8(&dst[20 - len..]).unwrap_or("0")
+}
+
+/// Computes only the canonical SHA-256 [`DeterministicEnvDigest`] and stripped-variable count
+/// without heap allocations (`<= 64` allowlisted variables).
+pub fn scrub_build_env_digest(
     raw_env: &[(&str, &str)],
     strict_env_scrubbing: bool,
     default_source_date_epoch: u64,
-) -> ScrubbedBuildEnv {
-    let mut vars = BTreeMap::new();
+) -> (DeterministicEnvDigest, usize) {
+    const STACK_ENV_MAX: usize = 64;
+    let mut items = [("", "", 0usize); STACK_ENV_MAX];
+    let mut count = 0usize;
     let mut stripped_count = 0usize;
+    let mut has_epoch = false;
 
-    for &(key, val) in raw_env {
+    for (ord, &(key, val)) in raw_env.iter().enumerate() {
         let safe_val = !val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n');
         if is_allowed_env_var(key) && safe_val {
-            vars.insert(key.to_string(), val.to_string());
+            if key == "SOURCE_DATE_EPOCH" {
+                has_epoch = true;
+            }
+            if count < STACK_ENV_MAX {
+                items[count] = (key, val, ord);
+                count += 1;
+            } else {
+                let res = scrub_build_env(raw_env, strict_env_scrubbing, default_source_date_epoch);
+                return (res.digest, res.stripped_count);
+            }
         } else {
             stripped_count += 1;
         }
     }
 
-    if strict_env_scrubbing || !vars.contains_key("SOURCE_DATE_EPOCH") {
-        vars.insert(
-            String::from("SOURCE_DATE_EPOCH"),
-            default_source_date_epoch.to_string(),
-        );
+    let mut epoch_buf = [0u8; 20];
+    if strict_env_scrubbing || !has_epoch {
+        if count >= STACK_ENV_MAX {
+            let res = scrub_build_env(raw_env, strict_env_scrubbing, default_source_date_epoch);
+            return (res.digest, res.stripped_count);
+        }
+        let epoch_str = format_u64_stack(&mut epoch_buf, default_source_date_epoch);
+        items[count] = ("SOURCE_DATE_EPOCH", epoch_str, raw_env.len());
+        count += 1;
     }
+
+    items[..count].sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
 
     let mut hasher = Sha256::new();
     hasher.update(b"CRNENV01\0");
-    for (k, v) in &vars {
+    for idx in 0..count {
+        let (k, v, _) = items[idx];
+        if idx + 1 < count && items[idx + 1].0 == k {
+            continue;
+        }
         hasher.update((k.len() as u32).to_le_bytes());
         hasher.update(k.as_bytes());
         hasher.update((v.len() as u32).to_le_bytes());
@@ -473,12 +509,69 @@ pub fn scrub_build_env(
     let out = hasher.finalize();
     let mut digest_bytes = [0u8; 32];
     digest_bytes.copy_from_slice(&out);
+    (DeterministicEnvDigest(digest_bytes), stripped_count)
+}
 
-    ScrubbedBuildEnv {
-        vars,
-        digest: DeterministicEnvDigest(digest_bytes),
-        stripped_count,
+/// Reuses `out.vars` storage cleanly while filtering `raw_env` down to the deterministic build
+/// allowlist and updating `out.digest` and `out.stripped_count`.
+pub fn scrub_build_env_into(
+    raw_env: &[(&str, &str)],
+    strict_env_scrubbing: bool,
+    default_source_date_epoch: u64,
+    out: &mut ScrubbedBuildEnv,
+) {
+    out.vars.clear();
+    let mut stripped_count = 0usize;
+
+    for &(key, val) in raw_env {
+        let safe_val = !val.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n');
+        if is_allowed_env_var(key) && safe_val {
+            out.vars.insert(String::from(key), String::from(val));
+        } else {
+            stripped_count += 1;
+        }
     }
+
+    if strict_env_scrubbing || !out.vars.contains_key("SOURCE_DATE_EPOCH") {
+        let mut epoch_buf = [0u8; 20];
+        let epoch_str = format_u64_stack(&mut epoch_buf, default_source_date_epoch);
+        out.vars
+            .insert(String::from("SOURCE_DATE_EPOCH"), String::from(epoch_str));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"CRNENV01\0");
+    for (k, v) in &out.vars {
+        hasher.update((k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u32).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    let digest_out = hasher.finalize();
+    out.digest.0.copy_from_slice(&digest_out);
+    out.stripped_count = stripped_count;
+}
+
+/// Filter `raw_env` down to the deterministic build allowlist, pinning `SOURCE_DATE_EPOCH`,
+/// stripping all ambient host/secret variables (`HOME`, `USER`, `GH_TOKEN`, `SSH_AUTH_SOCK`,
+/// `PATH`, etc.), and computing an order-independent canonical SHA-256 `DeterministicEnvDigest`.
+pub fn scrub_build_env(
+    raw_env: &[(&str, &str)],
+    strict_env_scrubbing: bool,
+    default_source_date_epoch: u64,
+) -> ScrubbedBuildEnv {
+    let mut res = ScrubbedBuildEnv {
+        vars: BTreeMap::new(),
+        digest: DeterministicEnvDigest([0u8; 32]),
+        stripped_count: 0,
+    };
+    scrub_build_env_into(
+        raw_env,
+        strict_env_scrubbing,
+        default_source_date_epoch,
+        &mut res,
+    );
+    res
 }
 
 /// Content-addressed key for caching deterministic proc-macro token expansions.
@@ -509,10 +602,46 @@ struct CacheSlot {
     last_used_tick: u64,
 }
 
+#[inline]
+const fn cache_key_tag(key: &ExpansionCacheKey) -> u64 {
+    let a = u64::from_le_bytes([
+        key.macro_elf_sha256[0],
+        key.macro_elf_sha256[1],
+        key.macro_elf_sha256[2],
+        key.macro_elf_sha256[3],
+        key.macro_elf_sha256[4],
+        key.macro_elf_sha256[5],
+        key.macro_elf_sha256[6],
+        key.macro_elf_sha256[7],
+    ]);
+    let b = u64::from_le_bytes([
+        key.input_tokens_sha256[0],
+        key.input_tokens_sha256[1],
+        key.input_tokens_sha256[2],
+        key.input_tokens_sha256[3],
+        key.input_tokens_sha256[4],
+        key.input_tokens_sha256[5],
+        key.input_tokens_sha256[6],
+        key.input_tokens_sha256[7],
+    ]);
+    let c = u64::from_le_bytes([
+        key.env_digest.0[0],
+        key.env_digest.0[1],
+        key.env_digest.0[2],
+        key.env_digest.0[3],
+        key.env_digest.0[4],
+        key.env_digest.0[5],
+        key.env_digest.0[6],
+        key.env_digest.0[7],
+    ]);
+    (a ^ b.rotate_left(21) ^ c.rotate_left(43)) | 1
+}
+
 /// Fixed-capacity inline content-addressed macro expansion cache (zero heap allocations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacroExpansionCache {
     slots: [Option<CacheSlot>; MAX_EXPANSION_CACHE_ENTRIES],
+    tags: [u64; MAX_EXPANSION_CACHE_ENTRIES],
     len: usize,
     hits: u64,
     misses: u64,
@@ -530,6 +659,7 @@ impl MacroExpansionCache {
     pub const fn new() -> Self {
         Self {
             slots: [None; MAX_EXPANSION_CACHE_ENTRIES],
+            tags: [0; MAX_EXPANSION_CACHE_ENTRIES],
             len: 0,
             hits: 0,
             misses: 0,
@@ -565,8 +695,12 @@ impl MacroExpansionCache {
     /// Look up an expansion by `(macro_elf_sha256, input_tokens_sha256, env_digest)` with
     /// **zero heap allocations**.
     pub fn lookup(&mut self, key: &ExpansionCacheKey, tick: u64) -> Option<ExpansionCacheHit> {
-        for slot in self.slots.iter_mut().flatten() {
-            if slot.key == *key {
+        let tag = cache_key_tag(key);
+        for idx in 0..MAX_EXPANSION_CACHE_ENTRIES {
+            if self.tags[idx] == tag
+                && let Some(slot) = self.slots[idx].as_mut()
+                && slot.key == *key
+            {
                 slot.last_used_tick = tick;
                 self.hits = self.hits.saturating_add(1);
                 return Some(ExpansionCacheHit {
@@ -598,23 +732,26 @@ impl MacroExpansionCache {
             return Err(SandboxError::OutputExceedsQuota);
         }
 
+        let tag = cache_key_tag(&key);
         let mut empty_idx = None;
         let mut lru: Option<(usize, u64)> = None;
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            match slot {
-                Some(existing) if existing.key == key => {
+        for idx in 0..MAX_EXPANSION_CACHE_ENTRIES {
+            if self.tags[idx] == 0 {
+                if empty_idx.is_none() {
+                    empty_idx = Some(idx);
+                }
+                continue;
+            }
+            if let Some(existing) = self.slots[idx].as_mut() {
+                if self.tags[idx] == tag && existing.key == key {
                     existing.output_tokens_sha256 = output_tokens_sha256;
                     existing.output_bytes = output_bytes;
                     existing.last_used_tick = tick;
                     return Ok(());
                 }
-                Some(existing) => {
-                    if lru.is_none_or(|(_, ts)| existing.last_used_tick < ts) {
-                        lru = Some((idx, existing.last_used_tick));
-                    }
+                if lru.is_none_or(|(_, ts)| existing.last_used_tick < ts) {
+                    lru = Some((idx, existing.last_used_tick));
                 }
-                None if empty_idx.is_none() => empty_idx = Some(idx),
-                None => {}
             }
         }
 
@@ -625,6 +762,7 @@ impl MacroExpansionCache {
             self.evictions = self.evictions.saturating_add(1);
             lru.map_or(0, |(idx, _)| idx)
         };
+        self.tags[target] = tag;
         self.slots[target] = Some(CacheSlot {
             key,
             output_tokens_sha256,
@@ -672,6 +810,7 @@ pub struct ProcMacroSandbox {
     allowed_tools: [Option<AllowedToolchainBinary>; MAX_ALLOWED_TOOLS],
     allowed_tools_len: usize,
     invocations: [Option<ActiveInvocation>; MAX_ACTIVE_INVOCATIONS],
+    active_mask: u16,
     next_invocation_id: u64,
     cache: MacroExpansionCache,
     stats: SandboxStats,
@@ -695,6 +834,7 @@ impl ProcMacroSandbox {
             allowed_tools: [None; MAX_ALLOWED_TOOLS],
             allowed_tools_len: 0,
             invocations: [None; MAX_ACTIVE_INVOCATIONS],
+            active_mask: 0,
             next_invocation_id: 1,
             cache: MacroExpansionCache::new(),
             stats: SandboxStats {
@@ -777,14 +917,15 @@ impl ProcMacroSandbox {
             dep_include_roots[idx] = Some(validate_root_dir(root)?);
         }
 
-        let slot_idx = self
-            .invocations
-            .iter()
-            .position(|slot| slot.is_none())
-            .ok_or(SandboxError::InvocationTableFull)?;
+        let free = (!self.active_mask).trailing_zeros() as usize;
+        if free >= MAX_ACTIVE_INVOCATIONS {
+            return Err(SandboxError::InvocationTableFull);
+        }
+        let slot_idx = free;
 
         let id = InvocationId(self.next_invocation_id.max(1));
         self.next_invocation_id = id.0.wrapping_add(1).max(1);
+        self.active_mask |= 1u16 << slot_idx;
         self.invocations[slot_idx] = Some(ActiveInvocation {
             id,
             kind: spec.kind,
@@ -803,11 +944,15 @@ impl ProcMacroSandbox {
 
     /// Cleanly finish an invocation and reclaim its slot.
     pub fn finish_invocation(&mut self, id: InvocationId) -> bool {
-        for slot in &mut self.invocations {
-            if let Some(inv) = *slot
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(inv) = self.invocations[idx]
                 && inv.id == id
             {
-                *slot = None;
+                self.invocations[idx] = None;
+                self.active_mask &= !(1u16 << idx);
                 self.stats.active_invocations = self.stats.active_invocations.saturating_sub(1);
                 return true;
             }
@@ -815,14 +960,24 @@ impl ProcMacroSandbox {
         false
     }
 
-    /// Return the measured SHA-256 ELF digest of an active invocation, if still live.
-    pub fn invocation_binary_sha256(&self, id: InvocationId) -> Option<[u8; 32]> {
-        for inv in self.invocations.iter().flatten() {
-            if inv.id == id {
-                return Some(inv.binary_sha256);
+    fn find_invocation_slot(&self, id: InvocationId) -> Option<usize> {
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(inv) = self.invocations[idx]
+                && inv.id == id
+            {
+                return Some(idx);
             }
         }
         None
+    }
+
+    /// Return the measured SHA-256 ELF digest of an active invocation, if still live.
+    pub fn invocation_binary_sha256(&self, id: InvocationId) -> Option<[u8; 32]> {
+        let idx = self.find_invocation_slot(id)?;
+        self.invocations[idx].map(|inv| inv.binary_sha256)
     }
 
     /// Authorize a sandboxed I/O, syscall, subprocess, env read, or `cargo:` directive on the
@@ -832,11 +987,7 @@ impl ProcMacroSandbox {
         id: InvocationId,
         op: SandboxIoOp<'_>,
     ) -> SandboxDecision {
-        let Some(slot_idx) = self
-            .invocations
-            .iter()
-            .position(|slot| slot.is_some_and(|inv| inv.id == id))
-        else {
+        let Some(slot_idx) = self.find_invocation_slot(id) else {
             self.stats.io_denials = self.stats.io_denials.saturating_add(1);
             return SandboxDecision::Deny(SandboxDeny::UnknownInvocation);
         };
@@ -907,11 +1058,7 @@ impl ProcMacroSandbox {
         id: InvocationId,
         usage: ResourceUsageSample,
     ) -> SandboxDecision {
-        let Some(slot_idx) = self
-            .invocations
-            .iter()
-            .position(|slot| slot.is_some_and(|inv| inv.id == id))
-        else {
+        let Some(slot_idx) = self.find_invocation_slot(id) else {
             return SandboxDecision::Deny(SandboxDeny::UnknownInvocation);
         };
 
@@ -927,6 +1074,7 @@ impl ProcMacroSandbox {
 
         if let Some(reason) = deny {
             self.invocations[slot_idx] = None;
+            self.active_mask &= !(1u16 << slot_idx);
             self.stats.active_invocations = self.stats.active_invocations.saturating_sub(1);
             self.stats.quota_terminations = self.stats.quota_terminations.saturating_add(1);
             self.stats.io_denials = self.stats.io_denials.saturating_add(1);
@@ -1150,6 +1298,9 @@ fn strip_single_trailing_slash(raw: &str) -> &str {
 }
 
 fn has_forbidden_chars(s: &str) -> bool {
+    if s.is_ascii() {
+        return s.bytes().any(|b| b < 0x20 || b == 0x7F);
+    }
     for ch in s.chars() {
         let code = ch as u32;
         if code < 0x20
@@ -1166,14 +1317,32 @@ fn has_forbidden_chars(s: &str) -> bool {
 }
 
 fn is_structurally_safe_abs_path(path: &str) -> bool {
-    if path.is_empty() || path.len() > MAX_PATH_BYTES || !path.starts_with('/') {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_PATH_BYTES || bytes[0] != b'/' {
         return false;
+    }
+    if bytes.len() == 1 {
+        return true;
+    }
+    if path.is_ascii() {
+        let mut seg_start = 1usize;
+        for (idx, &b) in bytes.iter().enumerate().skip(1) {
+            if b < 0x20 || b == 0x7F || b == b'\\' {
+                return false;
+            }
+            if b == b'/' {
+                let seg = &bytes[seg_start..idx];
+                if seg.is_empty() || seg == b"." || seg == b".." {
+                    return false;
+                }
+                seg_start = idx + 1;
+            }
+        }
+        let tail = &bytes[seg_start..];
+        return !tail.is_empty() && tail != b"." && tail != b"..";
     }
     if path.contains('\\') || has_forbidden_chars(path) {
         return false;
-    }
-    if path == "/" {
-        return true;
     }
     for segment in path[1..].split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
@@ -1235,12 +1404,19 @@ pub enum SandboxCodecError {
 
 const ENCODED_POLICY_LEN: usize = 8 + 2 + 1 + 8 + 4 + 4 + 4 + 8 + 4;
 
-/// Encode `ProcMacroSandboxConfig` into deterministic CRC32-authenticated `CRNPMX01` bytes.
-pub fn encode_policy(config: &ProcMacroSandboxConfig) -> Result<Vec<u8>, SandboxCodecError> {
+/// Appends `CRNPMX01` binary policy encoding directly into caller-owned `out` without
+/// allocations when capacity suffices.
+pub fn encode_policy_into(
+    config: &ProcMacroSandboxConfig,
+    out: &mut Vec<u8>,
+) -> Result<(), SandboxCodecError> {
     if config.validate().is_err() {
         return Err(SandboxCodecError::InvalidConfig);
     }
-    let mut out = Vec::with_capacity(ENCODED_POLICY_LEN);
+    out.clear();
+    if out.capacity() < ENCODED_POLICY_LEN {
+        out.reserve(ENCODED_POLICY_LEN - out.capacity());
+    }
     out.extend_from_slice(&PROC_MACRO_SANDBOX_MAGIC);
     out.extend_from_slice(&PROC_MACRO_SANDBOX_VERSION.to_le_bytes());
 
@@ -1259,8 +1435,15 @@ pub fn encode_policy(config: &ProcMacroSandboxConfig) -> Result<Vec<u8>, Sandbox
     out.extend_from_slice(&config.max_cargo_directives.to_le_bytes());
     out.extend_from_slice(&config.source_date_epoch.to_le_bytes());
 
-    let crc = crc32_ieee(&out);
+    let crc = crc32_ieee(out);
     out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// Encode `ProcMacroSandboxConfig` into deterministic CRC32-authenticated `CRNPMX01` bytes.
+pub fn encode_policy(config: &ProcMacroSandboxConfig) -> Result<Vec<u8>, SandboxCodecError> {
+    let mut out = Vec::with_capacity(ENCODED_POLICY_LEN);
+    encode_policy_into(config, &mut out)?;
     Ok(out)
 }
 
@@ -1320,6 +1503,82 @@ pub fn decode_policy_or_default(bytes: &[u8]) -> (ProcMacroSandboxConfig, bool) 
     match decode_policy(bytes) {
         Ok(cfg) => (cfg, false),
         Err(_) => (ProcMacroSandboxConfig::default(), true),
+    }
+}
+
+impl ProcMacroSandboxSelftestReport {
+    /// Formats JSON selftest telemetry into caller-owned `out` with zero allocations once sized.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"fs_and_ring_jail_verified\":");
+        out.push_str(if self.fs_and_ring_jail_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"env_scrub_determinism_verified\":");
+        out.push_str(if self.env_scrub_determinism_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"bomb_and_quota_reclaim_verified\":");
+        out.push_str(if self.bomb_and_quota_reclaim_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"expansion_cache_verified\":");
+        out.push_str(if self.expansion_cache_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"adversarial_probes_tested\":");
+        push_u64_dec(out, u64::from(self.adversarial_probes_tested));
+        out.push_str(",\"adversarial_probes_denied\":");
+        push_u64_dec(out, u64::from(self.adversarial_probes_denied));
+        out.push_str(",\"unauthorized_escapes\":");
+        push_u64_dec(out, u64::from(self.unauthorized_escapes));
+        out.push_str(",\"leaked_invocation_slots\":");
+        push_u64_dec(out, self.leaked_invocation_slots as u64);
+        out.push_str(",\"codec_roundtrip_verified\":");
+        out.push_str(if self.codec_roundtrip_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push('}');
+    }
+}
+
+impl ProcMacroSandbox {
+    /// Formats sandbox operational telemetry as JSON into `out` with zero allocations once sized.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"active_invocations\":");
+        push_u64_dec(out, self.stats.active_invocations as u64);
+        out.push_str(",\"invocations_started\":");
+        push_u64_dec(out, self.stats.invocations_started);
+        out.push_str(",\"quota_terminations\":");
+        push_u64_dec(out, self.stats.quota_terminations);
+        out.push_str(",\"io_allows\":");
+        push_u64_dec(out, self.stats.io_allows);
+        out.push_str(",\"io_denials\":");
+        push_u64_dec(out, self.stats.io_denials);
+        out.push_str(",\"network_denials\":");
+        push_u64_dec(out, self.stats.network_denials);
+        out.push_str(",\"cache_entries\":");
+        push_u64_dec(out, self.cache.len() as u64);
+        out.push_str(",\"cache_hits\":");
+        push_u64_dec(out, self.cache.hits());
+        out.push_str(",\"cache_misses\":");
+        push_u64_dec(out, self.cache.misses());
+        out.push_str(",\"cache_evictions\":");
+        push_u64_dec(out, self.cache.evictions());
+        out.push('}');
     }
 }
 

@@ -35,7 +35,11 @@ const PLACE_ZERO: i32 = 1 << 20;
 /// The window can lie partly outside, so its place can be negative.
 pub fn place_event((x, y): (i32, i32), (work_w, work_h): (u32, u32)) -> (u32, u32, u64) {
     let coordinate = |v: i32| (v.clamp(-PLACE_ZERO, PLACE_ZERO) + PLACE_ZERO) as u32;
-    (coordinate(x), coordinate(y), u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16)
+    (
+        coordinate(x),
+        coordinate(y),
+        u64::from(work_w.min(0xffff)) | u64::from(work_h.min(0xffff)) << 16,
+    )
 }
 /// The display program asks each program if it still answers. See [`crate::silence`]. One window stands
 /// for the whole guest.
@@ -241,9 +245,11 @@ impl WindowMetaV2 {
         out
     }
 
-    /// A program fixes its size with the same smallest and largest size.
+    // A program fixes its size with the same smallest and largest size.
     fn resizable(&self) -> bool {
-        let fixed = self.min_w != 0 && self.min_h != 0 && (self.min_w, self.min_h) == (self.max_w, self.max_h);
+        let fixed = self.min_w != 0
+            && self.min_h != 0
+            && (self.min_w, self.min_h) == (self.max_w, self.max_h);
         self.flags & META_FLAG_RESIZABLE != 0 && !fixed
     }
 
@@ -647,30 +653,30 @@ impl LogicalRect {
     }
 }
 
-/// Sizes that the desktop asked for, and the size that the program chose itself.
-///
-/// A late picture can have the size of an older request, also after the window went back to its
-/// first size. A picture thus counts as the choice of the program only when no request is open.
+// Sizes that the desktop asked for, and the size that the program chose itself.
+//
+// A late picture can have the size of an older request, also after the window went back to its
+// first size. A picture thus counts as the choice of the program only when no request is open.
 #[derive(Clone, Debug)]
 struct WindowSizes {
     picture: (u32, u32),
     chosen: Option<(u32, u32)>,
-    /// Last size that went to the guest. The guest names it again at each change of the focus.
+    // Last size that went to the guest. The guest names it again at each change of the focus.
     sent: (u32, u32),
     flags: u64,
-    /// Numbers and sizes of the requests without an answer, the oldest first.
+    // Numbers and sizes of the requests without an answer, the oldest first.
     open: VecDeque<(u32, (u32, u32))>,
-    /// The guest names the request that a picture answers.
+    // The guest names the request that a picture answers.
     numbered: bool,
-    /// Pictures since the last request that did not change the size.
+    // Pictures since the last request that did not change the size.
     still: u32,
 }
 
 impl WindowSizes {
-    /// Enough for a long drag. A program that never answers must not fill the memory.
+    // Enough for a long drag. A program that never answers must not fill the memory.
     const MAX_OPEN: usize = 256;
-    /// An older Linux image sends no numbers. A program that draws so many pictures without a
-    /// new size there does not work at a request any more.
+    // An older Linux image sends no numbers. A program that draws so many pictures without a
+    // new size there does not work at a request any more.
     const STILL_PICTURES: u32 = 30;
 
     fn new() -> Self {
@@ -685,7 +691,7 @@ impl WindowSizes {
         }
     }
 
-    /// Takes a request with its number.
+    // Takes a request with its number.
     fn ask(&mut self, size: (u32, u32), flags: u64, number: u32) {
         (self.sent, self.flags, self.chosen, self.still) = (size, flags, None, 0);
         if !self.open.is_empty() || size != self.picture {
@@ -696,27 +702,34 @@ impl WindowSizes {
         }
     }
 
-    /// Sets whether the guest tags frames with resize request numbers and retires any open
-    /// requests from a previous connection.
+    // Sets whether the guest tags frames with resize request numbers and retires any open
+    // requests from a previous connection.
     fn set_numbered(&mut self, numbered: bool) {
         self.numbered = numbered;
         self.still = 0;
         self.open.clear();
     }
 
-    /// Takes a picture that answers the request with this number and all requests before it.
+    // Takes a picture that answers the request with this number and all requests before it.
     fn show(&mut self, size: (u32, u32), number: u32) {
         if number != 0 {
             self.numbered = true;
         }
         let changed = core::mem::replace(&mut self.picture, size) != size;
-        self.still = if changed { 0 } else { self.still.saturating_add(1) };
+        self.still = if changed {
+            0
+        } else {
+            self.still.saturating_add(1)
+        };
         let answered = if self.numbered {
             self.open.iter().position(|open| open.0 == number)
         } else if changed {
             self.open.iter().position(|open| open.1 == size)
         } else {
-            self.open.len().checked_sub(1).filter(|_| self.still >= Self::STILL_PICTURES)
+            self.open
+                .len()
+                .checked_sub(1)
+                .filter(|_| self.still >= Self::STILL_PICTURES)
         };
         if let Some(last) = answered {
             self.open.drain(..=last);
@@ -725,8 +738,8 @@ impl WindowSizes {
         }
     }
 
-    /// Size that the guest must hear before a change of the focus. It would name the size of the
-    /// last request again, and the program would go back to it.
+    // Size that the guest must hear before a change of the focus. It would name the size of the
+    // last request again, and the program would go back to it.
     fn correct(&mut self) -> Option<(u32, u32)> {
         let size = self.chosen?;
         let asked = self.sent != (0, 0) && self.flags & (STATE_MAXIMIZED | STATE_FULLSCREEN) == 0;
@@ -734,7 +747,7 @@ impl WindowSizes {
     }
 }
 
-/// Some programs show a placeholder of a few points before their first real picture. No side is longer.
+// Some programs show a placeholder of a few points before their first real picture. No side is longer.
 const PLACEHOLDER: u32 = 64;
 /// A window with such a small picture opens after this time, because it can be a very small program.
 pub const PLACEHOLDER_NS: u64 = 5_000_000_000;
@@ -752,7 +765,11 @@ pub fn is_placeholder((w, h): (u32, u32)) -> bool {
 pub fn opening_size(picture: (u32, u32), least: (u32, u32), usual: (u32, u32)) -> (u32, u32) {
     let (w, h) = picture;
     let is_strip = h < 160 && w >= 3 * h;
-    if is_strip && w <= least.0 && h <= least.1 { usual } else { picture }
+    if is_strip && w <= least.0 && h <= least.1 {
+        usual
+    } else {
+        picture
+    }
 }
 
 /// What a window showed before it opened.
@@ -788,18 +805,27 @@ pub struct MappedSurfaceV2 {
     pub placeholder: Option<Placeholder>,
     seen_ns: Option<u64>,
     is_open: bool,
+    has_queued_resize: bool,
+    has_queued_place: bool,
     sizes: WindowSizes,
 }
 
 impl MappedSurfaceV2 {
-    /// Returns false while the program shows only a placeholder. A window that is open stays open.
+    // Returns false while the program shows only a placeholder. A window that is open stays open.
     fn opens(&mut self, now_ns: u64) -> bool {
         if !self.is_open {
-            let wait_ns = match self.front.as_ref().map(|frame| (frame.geom_w, frame.geom_h)) {
+            let wait_ns = match self
+                .front
+                .as_ref()
+                .map(|frame| (frame.geom_w, frame.geom_h))
+            {
                 _ if matches!(self.kind, WindowKind::Popup | WindowKind::Tooltip) => 0,
                 None => PICTURE_NS,
                 Some(size) if is_placeholder(size) => {
-                    self.placeholder.get_or_insert(Placeholder { size, since_ns: now_ns });
+                    self.placeholder.get_or_insert(Placeholder {
+                        size,
+                        since_ns: now_ns,
+                    });
                     PLACEHOLDER_NS
                 }
                 Some(_) => 0,
@@ -823,7 +849,10 @@ impl MappedSurfaceV2 {
 /// Outcome of submitting a `PRESENT_V2_GVA` frame to [`WindowSurfaceTableV2`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentResultV2 {
-    Accepted { host_id: HostWindowId, commit_seq: u64 },
+    Accepted {
+        host_id: HostWindowId,
+        commit_seq: u64,
+    },
     DroppedOutOfOrder,
     RejectedStaleToken,
     RejectedBudgetExceeded,
@@ -864,13 +893,15 @@ impl MetaResultV2 {
     /// The window that a program wants in the dock, large or on the whole screen.
     pub fn window(&self) -> Option<HostWindowId> {
         match *self {
-            Self::Minimize(host_id) | Self::SetMaximized { host_id, .. } | Self::SetFullscreen { host_id, .. } => {
-                Some(host_id)
-            }
+            Self::Minimize(host_id)
+            | Self::SetMaximized { host_id, .. }
+            | Self::SetFullscreen { host_id, .. } => Some(host_id),
             _ => None,
         }
     }
 }
+
+const MAX_RECYCLED_PIXEL_BUFFERS: usize = 4;
 
 /// Per-session Wire ABI v2 window manager backing multiple independent guest windows
 /// (e.g. Chrome CSD + KeePassXC bordered + popups/dialogs) inside one container session.
@@ -881,10 +912,12 @@ pub struct WindowSurfaceTableV2 {
     windows: Vec<MappedSurfaceV2>,
     last_host_idx: usize,
     poll_queue: VecDeque<PollEventV2>,
-    /// Number of the last size request. All windows share the numbers, so a picture cannot answer
-    /// the request of another window.
+    recycled_frames: Vec<Arc<FrameV2>>,
+    recycled_shells: Vec<Arc<FrameV2>>,
+    // Number of the last size request. All windows share the numbers, so a picture cannot answer
+    // the request of another window.
     size_request: u32,
-    /// See [`Self::comes_first`].
+    // See [`Self::comes_first`].
     first: Option<u32>,
     pub dropped_events: u64,
     pub rejected_presents: u64,
@@ -899,12 +932,66 @@ impl WindowSurfaceTableV2 {
             windows: Vec::new(),
             last_host_idx: 0,
             poll_queue: VecDeque::new(),
+            recycled_frames: Vec::new(),
+            recycled_shells: Vec::new(),
             // The numbers wrap around during the first long drag, so each test passes this place.
             size_request: u32::MAX - 8,
             first: None,
             dropped_events: 0,
             rejected_presents: 0,
         }
+    }
+
+    fn recycle_frame(&mut self, mut arc: Arc<FrameV2>) {
+        let Some(frame) = Arc::get_mut(&mut arc) else {
+            return;
+        };
+        if frame.pixels.capacity() > 0 {
+            if self.recycled_frames.len() < MAX_RECYCLED_PIXEL_BUFFERS {
+                self.recycled_frames.push(arc);
+            }
+        } else if self.recycled_shells.len() < MAX_RECYCLED_PIXEL_BUFFERS {
+            self.recycled_shells.push(arc);
+        }
+    }
+
+    fn take_recycled_frame(&mut self, desired_bytes: usize) -> Option<Arc<FrameV2>> {
+        if let Some(pos) = self
+            .recycled_frames
+            .iter()
+            .position(|arc| arc.pixels.capacity() >= desired_bytes)
+        {
+            return Some(self.recycled_frames.swap_remove(pos));
+        }
+        self.recycled_frames
+            .pop()
+            .or_else(|| self.recycled_shells.pop())
+    }
+
+    /// Borrows or allocates a `Vec<u8>` sized to `exact_bytes`, preferentially reusing previously
+    /// latched frame pixel storage with zero OS page faults or allocator churn at 60 Hz.
+    pub fn take_pixel_buffer(&mut self, exact_bytes: usize) -> Vec<u8> {
+        let picked = if let Some(pos) = self
+            .recycled_frames
+            .iter()
+            .position(|arc| arc.pixels.capacity() >= exact_bytes)
+        {
+            Some(self.recycled_frames.swap_remove(pos))
+        } else {
+            self.recycled_frames.pop()
+        };
+        if let Some(mut arc) = picked
+            && let Some(frame) = Arc::get_mut(&mut arc)
+        {
+            let mut buf = core::mem::take(&mut frame.pixels);
+            if self.recycled_shells.len() < MAX_RECYCLED_PIXEL_BUFFERS {
+                self.recycled_shells.push(arc);
+            }
+            buf.clear();
+            buf.resize(exact_bytes, 0);
+            return buf;
+        }
+        alloc::vec![0u8; exact_bytes]
     }
 
     /// The guest continues from its memory, because the person opened the program of this launch. The guest
@@ -984,7 +1071,10 @@ impl WindowSurfaceTableV2 {
         match op {
             MetaOpV2::Map => {
                 if self.windows.len() >= MAX_WINDOWS_PER_SESSION
-                    || self.windows.iter().any(|w| w.local_win_id == meta.local_win_id)
+                    || self
+                        .windows
+                        .iter()
+                        .any(|w| w.local_win_id == meta.local_win_id)
                 {
                     return MetaResultV2::Rejected;
                 }
@@ -1035,10 +1125,15 @@ impl WindowSurfaceTableV2 {
                     placeholder: None,
                     seen_ns: None,
                     is_open: false,
+                    has_queued_resize: false,
+                    has_queued_place: false,
                     sizes: WindowSizes::new(),
                 });
                 self.last_host_idx = self.windows.len() - 1;
-                MetaResultV2::Mapped { host_id, host_token }
+                MetaResultV2::Mapped {
+                    host_id,
+                    host_token,
+                }
             }
             MetaOpV2::Update => {
                 let Some(target_idx) =
@@ -1110,7 +1205,7 @@ impl WindowSurfaceTableV2 {
                 else {
                     return MetaResultV2::Rejected;
                 };
-                let removed = self.windows.remove(pos);
+                let mut removed = self.windows.remove(pos);
                 self.last_host_idx = 0;
                 for child in &mut self.windows {
                     if child.parent_host_id == Some(removed.host_id) {
@@ -1120,31 +1215,28 @@ impl WindowSurfaceTableV2 {
                         child.modal_scope = ModalScope::None;
                     }
                 }
-                self.release_window_bytes(&removed);
-                self.poll_queue
-                    .retain(|ev| !(ev.local_win_id() == removed.local_win_id && ev.r8 == removed.host_token));
+                self.release_window_bytes(&mut removed);
+                self.poll_queue.retain(|ev| {
+                    !(ev.local_win_id() == removed.local_win_id && ev.r8 == removed.host_token)
+                });
                 MetaResultV2::Unmapped(removed.host_id)
             }
             MetaOpV2::StartMove => {
-                let Some(win) = self
-                    .windows
-                    .iter()
-                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                let Some(idx) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
-                MetaResultV2::StartMove(win.host_id)
+                MetaResultV2::StartMove(self.windows[idx].host_id)
             }
             MetaOpV2::StartResize => {
-                let Some(win) = self
-                    .windows
-                    .iter()
-                    .find(|w| w.local_win_id == meta.local_win_id && w.host_token == meta.host_token)
+                let Some(idx) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
                 else {
                     return MetaResultV2::Rejected;
                 };
                 MetaResultV2::StartResize {
-                    host_id: win.host_id,
+                    host_id: self.windows[idx].host_id,
                     edges: meta.configure_serial,
                 }
             }
@@ -1167,13 +1259,15 @@ impl WindowSurfaceTableV2 {
                     MetaOpV2::Minimize => is_v2_focus_eligible(kind),
                     _ => kind == WindowKind::Normal,
                 };
-                let Some(win) = self.windows.iter().find(|w| {
-                    w.local_win_id == meta.local_win_id
-                        && w.host_token == meta.host_token
-                        && fits(w.kind)
-                }) else {
+                let Some(idx) =
+                    self.window_index_by_local_token(meta.local_win_id, meta.host_token)
+                else {
                     return MetaResultV2::Rejected;
                 };
+                let win = &self.windows[idx];
+                if !fits(win.kind) {
+                    return MetaResultV2::Rejected;
+                }
                 match op {
                     MetaOpV2::Minimize => MetaResultV2::Minimize(win.host_id),
                     MetaOpV2::SetMaximized => MetaResultV2::SetMaximized {
@@ -1199,8 +1293,12 @@ impl WindowSurfaceTableV2 {
         let win = &mut self.windows[idx];
         let (local_id, token) = (win.local_win_id, win.host_token);
         win.sizes.set_numbered(numbered);
-        self.poll_queue
-            .retain(|ev| !(ev.kind() == RESIZE && ev.local_win_id() == local_id && ev.r8 == token));
+        if win.has_queued_resize {
+            win.has_queued_resize = false;
+            self.poll_queue.retain(|ev| {
+                !(ev.kind() == RESIZE && ev.local_win_id() == local_id && ev.r8 == token)
+            });
+        }
         true
     }
 
@@ -1219,50 +1317,85 @@ impl WindowSurfaceTableV2 {
         win.sizes.open.len() != before
     }
 
-    /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` under the hard
-    /// per-session byte budget. Drops out-of-order `commit_seq` against the newest accepted seq
-    /// across both `front` and `pending`.
-    pub fn present(&mut self, desc: &PresentV2, pixels: Vec<u8>) -> PresentResultV2 {
+    fn validate_present_target(
+        &mut self,
+        desc: &PresentV2,
+        pixel_len: usize,
+    ) -> Result<(PixelFormatV2, usize, usize), PresentResultV2> {
         if !desc.validate() {
             self.rejected_presents = self.rejected_presents.saturating_add(1);
-            return PresentResultV2::RejectedInvalid;
+            return Err(PresentResultV2::RejectedInvalid);
         }
         let Some(fmt) = PixelFormatV2::from_u32(desc.pixel_format) else {
             self.rejected_presents = self.rejected_presents.saturating_add(1);
-            return PresentResultV2::RejectedInvalid;
+            return Err(PresentResultV2::RejectedInvalid);
         };
         if fmt != PixelFormatV2::VenusResId {
             let Some(expected) = desc.tight_pixel_bytes() else {
                 self.rejected_presents = self.rejected_presents.saturating_add(1);
-                return PresentResultV2::RejectedInvalid;
+                return Err(PresentResultV2::RejectedInvalid);
             };
-            if pixels.len() != expected {
+            if pixel_len != expected {
                 self.rejected_presents = self.rejected_presents.saturating_add(1);
-                return PresentResultV2::RejectedInvalid;
+                return Err(PresentResultV2::RejectedInvalid);
             }
         }
         let Some(idx) = self.window_index_by_local_token(desc.local_win_id, desc.host_token) else {
             self.rejected_presents = self.rejected_presents.saturating_add(1);
-            return PresentResultV2::RejectedStaleToken;
+            return Err(PresentResultV2::RejectedStaleToken);
         };
 
         let win = &self.windows[idx];
         if desc.commit_seq <= win.newest_accepted_seq {
-            return PresentResultV2::DroppedOutOfOrder;
+            return Err(PresentResultV2::DroppedOutOfOrder);
         }
 
         let old_pending_bytes = win.pending.as_ref().map_or(0, |f| f.retained_bytes());
-        let new_bytes = pixels.len();
         let projected = self
             .retained_bytes
             .saturating_sub(old_pending_bytes)
-            .saturating_add(new_bytes);
+            .saturating_add(pixel_len);
         if projected > self.byte_budget {
             self.rejected_presents = self.rejected_presents.saturating_add(1);
-            return PresentResultV2::RejectedBudgetExceeded;
+            return Err(PresentResultV2::RejectedBudgetExceeded);
         }
+        Ok((fmt, idx, projected))
+    }
 
-        let frame = Arc::new(FrameV2 {
+    /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` by copying `src_pixels`
+    /// into a recycled frame/buffer from the internal pool (zero allocations / zero page faults in
+    /// steady state at 60 Hz).
+    pub fn present_copy(&mut self, desc: &PresentV2, src_pixels: &[u8]) -> PresentResultV2 {
+        let (fmt, idx, projected) = match self.validate_present_target(desc, src_pixels.len()) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+        let frame = if let Some(mut arc) = self.take_recycled_frame(src_pixels.len())
+            && let Some(slot) = Arc::get_mut(&mut arc)
+        {
+            slot.commit_seq = desc.commit_seq;
+            slot.pixel_format = fmt;
+            slot.raster_w = desc.raster_w;
+            slot.raster_h = desc.raster_h;
+            slot.logical_buffer_w = desc.logical_buffer_w;
+            slot.logical_buffer_h = desc.logical_buffer_h;
+            slot.geom_x = desc.geom_x as u32;
+            slot.geom_y = desc.geom_y as u32;
+            slot.geom_w = desc.geom_w;
+            slot.geom_h = desc.geom_h;
+            slot.opaque_flags = desc.opaque_flags;
+            slot.pixels.clear();
+            slot.pixels.extend_from_slice(src_pixels);
+            arc
+        } else {
+            Arc::new(Self::build_frame_value(desc, fmt, src_pixels.to_vec()))
+        };
+        self.commit_validated_arc(desc, idx, projected, frame)
+    }
+
+    #[inline]
+    fn build_frame_value(desc: &PresentV2, fmt: PixelFormatV2, pixels: Vec<u8>) -> FrameV2 {
+        FrameV2 {
             commit_seq: desc.commit_seq,
             pixel_format: fmt,
             raster_w: desc.raster_w,
@@ -1275,32 +1408,82 @@ impl WindowSurfaceTableV2 {
             geom_h: desc.geom_h,
             opaque_flags: desc.opaque_flags,
             pixels,
-        });
+        }
+    }
 
+    fn commit_validated_arc(
+        &mut self,
+        desc: &PresentV2,
+        idx: usize,
+        projected: usize,
+        frame: Arc<FrameV2>,
+    ) -> PresentResultV2 {
         let win = &mut self.windows[idx];
         win.newest_accepted_seq = desc.commit_seq;
         win.sizes.show((desc.geom_w, desc.geom_h), desc.request);
-        win.pending = Some(frame);
+        let old_pending = win.pending.replace(frame);
+        let host_id = win.host_id;
+        if let Some(prev) = old_pending {
+            self.recycle_frame(prev);
+        }
         self.retained_bytes = projected;
         PresentResultV2::Accepted {
-            host_id: win.host_id,
+            host_id,
             commit_seq: desc.commit_seq,
         }
+    }
+
+    /// Commits a presented frame for `(desc.local_win_id, desc.host_token)` under the hard
+    /// per-session byte budget. Drops out-of-order `commit_seq` against the newest accepted seq
+    /// across both `front` and `pending`.
+    pub fn present(&mut self, desc: &PresentV2, pixels: Vec<u8>) -> PresentResultV2 {
+        let (fmt, idx, projected) = match self.validate_present_target(desc, pixels.len()) {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+        let frame = if let Some(mut arc) = self
+            .recycled_shells
+            .pop()
+            .or_else(|| self.recycled_frames.pop())
+            && let Some(slot) = Arc::get_mut(&mut arc)
+        {
+            *slot = Self::build_frame_value(desc, fmt, pixels);
+            arc
+        } else {
+            Arc::new(Self::build_frame_value(desc, fmt, pixels))
+        };
+        self.commit_validated_arc(desc, idx, projected, frame)
+    }
+
+    fn latch_front_inner(&mut self, host_id: HostWindowId) -> Option<usize> {
+        let idx = self.window_index_by_host(host_id)?;
+        let prev_front = {
+            let win = &mut self.windows[idx];
+            win.pending
+                .take()
+                .and_then(|next_frame| win.front.replace(next_frame))
+        };
+        if let Some(prev_front) = prev_front {
+            self.retained_bytes = self
+                .retained_bytes
+                .saturating_sub(prev_front.retained_bytes());
+            self.recycle_frame(prev_front);
+        }
+        Some(idx)
+    }
+
+    /// Promotes any `pending` frame of `host_id` to `front` and borrows it without incrementing
+    /// `Arc` refcounts or keeping retired buffers alive.
+    pub fn latch_front_ref(&mut self, host_id: HostWindowId) -> Option<&FrameV2> {
+        let idx = self.latch_front_inner(host_id)?;
+        self.windows[idx].front.as_deref()
     }
 
     /// Promotes any `pending` frame of `host_id` to `front` and returns an immutable `Arc`
     /// snapshot safe to pass to compositing or capture without locking across presents.
     pub fn latch_front(&mut self, host_id: HostWindowId) -> Option<Arc<FrameV2>> {
-        let idx = self.window_index_by_host(host_id)?;
-        let win = &mut self.windows[idx];
-        if let Some(next_frame) = win.pending.take()
-            && let Some(prev_front) = win.front.replace(next_frame)
-        {
-            self.retained_bytes = self
-                .retained_bytes
-                .saturating_sub(prev_front.retained_bytes());
-        }
-        win.front.clone()
+        let idx = self.latch_front_inner(host_id)?;
+        self.windows[idx].front.clone()
     }
 
     /// Returns true when the desktop should show this window.
@@ -1326,12 +1509,17 @@ impl WindowSurfaceTableV2 {
         };
         let win = &mut self.windows[idx];
         let (id, token) = (win.local_win_id, win.host_token);
-        let encode = |kind, (a, b), flags| PollEventV2::encode(kind, a, b, id, token, scale_milli, flags);
+        let encode =
+            |kind, (a, b), flags| PollEventV2::encode(kind, a, b, id, token, scale_milli, flags);
         let Some(mut ev) = encode(kind, (a, b), state_flags) else {
             return false;
         };
-        let correction = if kind == FOCUS { win.sizes.correct() } else { None }
-            .and_then(|size| encode(RESIZE, size, win.sizes.flags));
+        let correction = if kind == FOCUS {
+            win.sizes.correct()
+        } else {
+            None
+        }
+        .and_then(|size| encode(RESIZE, size, win.sizes.flags));
         let same = |old: &PollEventV2, kind| {
             old.kind() == kind && old.local_win_id() == ev.local_win_id() && old.r8 == ev.r8
         };
@@ -1343,13 +1531,21 @@ impl WindowSurfaceTableV2 {
             return true;
         }
         if kind == PLACE {
-            self.poll_queue.retain(|old| !same(old, PLACE));
-        } else if (kind == RESIZE || correction.is_some())
-            && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
-            && let Some(old) = self.poll_queue.remove(old)
-        {
-            // The guest never sees this request, so no answer comes.
-            win.sizes.open.retain(|open| u64::from(open.0) != old.r10 >> REQUEST_SHIFT);
+            if win.has_queued_place {
+                self.poll_queue.retain(|old| !same(old, PLACE));
+            }
+            win.has_queued_place = true;
+        } else if kind == RESIZE || correction.is_some() {
+            if win.has_queued_resize
+                && let Some(old) = self.poll_queue.iter().position(|old| same(old, RESIZE))
+                && let Some(old) = self.poll_queue.remove(old)
+            {
+                // The guest never sees this request, so no answer comes.
+                win.sizes
+                    .open
+                    .retain(|open| u64::from(open.0) != old.r10 >> REQUEST_SHIFT);
+            }
+            win.has_queued_resize = true;
         }
         if kind == RESIZE {
             self.size_request = self.size_request.wrapping_add(1).max(1);
@@ -1362,13 +1558,35 @@ impl WindowSurfaceTableV2 {
         true
     }
 
+    fn clear_queued_flag(&mut self, ev: &PollEventV2) {
+        let kind = ev.kind();
+        if kind != RESIZE && kind != PLACE {
+            return;
+        }
+        if let Some(w) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.local_win_id == ev.local_win_id() && w.host_token == ev.r8)
+        {
+            if kind == RESIZE {
+                w.has_queued_resize = false;
+            } else {
+                w.has_queued_place = false;
+            }
+        }
+    }
+
     fn queue_event(&mut self, ev: PollEventV2) {
         if self.poll_queue.len() >= MAX_POLL_V2_QUEUE {
             self.dropped_events = self.dropped_events.saturating_add(1);
             // The guest must hear each size and place. The queue has at most one of them for each window.
-            let oldest = |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
-            if let Some(pos) = oldest(|kind| kind == MOTION).or_else(|| oldest(|kind| !matches!(kind, RESIZE | PLACE))) {
-                self.poll_queue.remove(pos);
+            let oldest =
+                |lose: fn(u16) -> bool| self.poll_queue.iter().position(|e| lose(e.kind()));
+            if let Some(pos) = oldest(|kind| kind == MOTION)
+                .or_else(|| oldest(|kind| !matches!(kind, RESIZE | PLACE)))
+                && let Some(ev) = self.poll_queue.remove(pos)
+            {
+                self.clear_queued_flag(&ev);
             }
         }
         self.poll_queue.push_back(ev);
@@ -1379,25 +1597,41 @@ impl WindowSurfaceTableV2 {
         if !self.windows.is_empty() {
             self.first = None;
         }
-        self.poll_queue.pop_front().unwrap_or(PollEventV2::EMPTY)
+        let Some(ev) = self.poll_queue.pop_front() else {
+            return PollEventV2::EMPTY;
+        };
+        self.clear_queued_flag(&ev);
+        ev
     }
 
     /// Returns whether `kind` is a valid v1/v2 wire event kind.
     pub const fn is_known_event_kind(kind: u16) -> bool {
         matches!(
             kind,
-            MOTION | BUTTON | KEY | WHEEL | RESIZE | FOCUS | TICK | CTL | CLOSE_REQUEST | POINTER_LEAVE | KEYBOARD
+            MOTION
+                | BUTTON
+                | KEY
+                | WHEEL
+                | RESIZE
+                | FOCUS
+                | TICK
+                | CTL
+                | CLOSE_REQUEST
+                | POINTER_LEAVE
+                | KEYBOARD
                 | PLACE
                 | PING
         )
     }
 
-    fn release_window_bytes(&mut self, win: &MappedSurfaceV2) {
-        if let Some(ref f) = win.front {
+    fn release_window_bytes(&mut self, win: &mut MappedSurfaceV2) {
+        if let Some(f) = win.front.take() {
             self.retained_bytes = self.retained_bytes.saturating_sub(f.retained_bytes());
+            self.recycle_frame(f);
         }
-        if let Some(ref f) = win.pending {
+        if let Some(f) = win.pending.take() {
             self.retained_bytes = self.retained_bytes.saturating_sub(f.retained_bytes());
+            self.recycle_frame(f);
         }
     }
 }

@@ -7,6 +7,11 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use cranos_boot_info::BootInfo;
+use cranos_runtime::fs_hotpath::{
+    IsoRecordStep, decode_iso9660_joliet_name, find_ventoy_region,
+    iso9660_ascii_name_eq_ignore_ascii_case, iso9660_joliet_name_eq_ignore_ascii_case,
+    iso9660_parse_rr_su_chunk, iso9660_rr_name_eq_ignore_ascii_case, parse_iso9660_dir_record,
+};
 
 use crate::block;
 use crate::exfat::{self, ExfatFile};
@@ -61,10 +66,7 @@ impl IsoBacking {
                 }
                 let mut pos = 0usize;
                 while pos < dst.len() {
-                    let (img_s, disk_s, rlen) = regions
-                        .iter()
-                        .copied()
-                        .find(|&(s, _, l)| offset >= s && offset < s.saturating_add(l))
+                    let (img_s, disk_s, rlen) = find_ventoy_region(regions, offset)
                         .ok_or("Ventoy ISO offset unmapped")?;
                     let delta = offset - img_s;
                     let take = (rlen - delta).min((dst.len() - pos) as u64) as usize;
@@ -83,7 +85,6 @@ pub struct IsoEntry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
-    pub extents: Vec<(u64, u64)>,
 }
 
 #[derive(Clone)]
@@ -130,56 +131,136 @@ fn le64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
+struct IsoRawEntry {
+    is_dir: bool,
+    size: u64,
+    extents: Vec<(u64, u64)>,
+}
+
 fn decode_utf16be(raw: &[u8]) -> String {
-    let mut units = Vec::with_capacity(raw.len() / 2);
-    for pair in raw.chunks_exact(2) {
-        units.push(u16::from_be_bytes([pair[0], pair[1]]));
-    }
-    let s = String::from_utf16_lossy(&units);
-    String::from(s.split(';').next().unwrap_or(&s).trim_end_matches('.'))
+    decode_iso9660_joliet_name(raw)
 }
 
 impl IsoVolume {
-    fn parse_rock_ridge_name(&self, initial: &[u8]) -> Option<String> {
-        let mut owned = Vec::new();
-        let mut use_owned = false;
-        let mut name_bytes = Vec::new();
+    fn parse_rock_ridge_name_into(&self, initial: &[u8], name_buf: &mut [u8; 256]) -> usize {
+        let mut stack_ce = [0u8; 2048];
+        let mut heap_ce = Vec::new();
+        let mut ce_source: u8 = 0; // 0 = initial, 1 = stack_ce, 2 = heap_ce
+        let mut ce_len = 0usize;
+        let mut name_len = 0usize;
         for _ in 0..8 {
-            let slice = if use_owned { owned.as_slice() } else { initial };
-            let mut pos = 0usize;
-            let mut next_ce: Option<(u64, usize)> = None;
-            while pos + 4 <= slice.len() {
-                let sig = [slice[pos], slice[pos + 1]];
-                let slen = slice[pos + 2] as usize;
-                if slen < 4 || pos + slen > slice.len() {
-                    break;
-                }
-                if &sig == b"NM" && slen >= 5 && (slice[pos + 4] & 0x06) == 0 {
-                    name_bytes.extend_from_slice(&slice[pos + 5..pos + slen]);
-                } else if &sig == b"CE" && slen >= 28 {
-                    let blk = le32(slice, pos + 4) as u64;
-                    let off = le32(slice, pos + 12) as u64;
-                    let clen = (le32(slice, pos + 20) as usize).min(4096);
-                    next_ce = Some((blk * self.block_size + off, clen));
-                } else if &sig == b"ST" {
-                    break;
-                }
-                pos += slen;
-            }
-            let Some((ce_off, ce_len)) = next_ce else {
+            let slice = match ce_source {
+                0 => initial,
+                1 => &stack_ce[..ce_len],
+                _ => &heap_ce[..ce_len],
+            };
+            let Some((ce_off, next_len)) =
+                iso9660_parse_rr_su_chunk(slice, self.block_size, name_buf, &mut name_len)
+            else {
                 break;
             };
-            owned.resize(ce_len, 0);
-            if self.backing.read_exact_at(ce_off, &mut owned).is_err() {
-                break;
+            if next_len <= stack_ce.len() {
+                if self
+                    .backing
+                    .read_exact_at(ce_off, &mut stack_ce[..next_len])
+                    .is_err()
+                {
+                    break;
+                }
+                ce_source = 1;
+            } else {
+                heap_ce.resize(next_len, 0);
+                if self.backing.read_exact_at(ce_off, &mut heap_ce).is_err() {
+                    break;
+                }
+                ce_source = 2;
             }
-            use_owned = true;
+            ce_len = next_len;
         }
-        if name_bytes.is_empty() {
+        name_len
+    }
+
+    fn parse_rock_ridge_name(&self, initial: &[u8]) -> Option<String> {
+        let mut name_buf = [0u8; 256];
+        let len = self.parse_rock_ridge_name_into(initial, &mut name_buf);
+        if len == 0 {
             None
         } else {
-            Some(String::from_utf8_lossy(&name_bytes).into_owned())
+            Some(String::from_utf8_lossy(&name_buf[..len]).into_owned())
         }
+    }
+
+    fn find_entry_in_dir(
+        &self,
+        dir_offset: u64,
+        dir_len: u64,
+        target: &str,
+    ) -> Result<Option<IsoRawEntry>, &'static str> {
+        let total = (dir_len as usize).min(MAX_DIR_BYTES);
+        let bs = (self.block_size as usize).min(2048);
+        if bs == 0 {
+            return Ok(None);
+        }
+        let mut sec = [0u8; 2048];
+        let mut rr_buf = [0u8; 256];
+        let mut first_ext: Option<(u64, u64)> = None;
+        let mut extra_extents: Vec<(u64, u64)> = Vec::new();
+        let mut pending_size = 0u64;
+        let mut sec_off = 0usize;
+
+        while sec_off < total {
+            let chunk_len = (total - sec_off).min(bs);
+            self.backing
+                .read_exact_at(dir_offset + sec_off as u64, &mut sec[..chunk_len])?;
+            let mut pos = 0usize;
+            while pos < chunk_len {
+                match parse_iso9660_dir_record(&sec[..chunk_len], pos, bs) {
+                    IsoRecordStep::End => break,
+                    IsoRecordStep::Skip(next) => pos = next,
+                    IsoRecordStep::Record(rec, next) => {
+                        pos = next;
+                        if first_ext.is_none() {
+                            first_ext = Some((rec.ext_off, rec.ext_len));
+                        } else {
+                            extra_extents.push((rec.ext_off, rec.ext_len));
+                        }
+                        pending_size = pending_size.saturating_add(rec.ext_len);
+                        if rec.more_extents {
+                            continue;
+                        }
+                        let matched = if self.use_joliet {
+                            iso9660_joliet_name_eq_ignore_ascii_case(rec.id, target)
+                        } else {
+                            let rr_len =
+                                self.parse_rock_ridge_name_into(rec.system_use, &mut rr_buf);
+                            if rr_len > 0 {
+                                iso9660_rr_name_eq_ignore_ascii_case(&rr_buf[..rr_len], target)
+                            } else {
+                                iso9660_ascii_name_eq_ignore_ascii_case(rec.id, target)
+                            }
+                        };
+                        let ext0 = first_ext.take();
+                        let size = pending_size;
+                        pending_size = 0;
+                        if matched {
+                            let mut extents = Vec::with_capacity(1 + extra_extents.len());
+                            if let Some(e0) = ext0 {
+                                extents.push(e0);
+                            }
+                            extents.extend_from_slice(&extra_extents);
+                            return Ok(Some(IsoRawEntry {
+                                is_dir: rec.is_dir,
+                                size,
+                                extents,
+                            }));
+                        }
+                        extra_extents.clear();
+                    }
+                }
+            }
+            sec_off += chunk_len;
+        }
+        Ok(None)
     }
 
     fn read_dir(&self, dir_offset: u64, dir_len: u64) -> Result<Vec<IsoEntry>, &'static str> {
@@ -188,79 +269,55 @@ impl IsoVolume {
         self.backing.read_exact_at(dir_offset, &mut buf)?;
         let bs = self.block_size as usize;
         let mut out = Vec::new();
-        let mut pending_extents: Vec<(u64, u64)> = Vec::new();
         let mut pending_size = 0u64;
         let mut pos = 0usize;
         while pos < buf.len() {
-            let rlen = buf[pos] as usize;
-            if rlen == 0 {
-                pos = ((pos / bs) + 1) * bs;
-                continue;
-            }
-            if rlen < 34 || pos + rlen > buf.len() {
-                break;
-            }
-            let rec = &buf[pos..pos + rlen];
-            pos += rlen;
-            let id_len = rec[32] as usize;
-            if 33 + id_len > rlen {
-                continue;
-            }
-            let id = &rec[33..33 + id_len];
-            if id_len == 1 && (id[0] == 0 || id[0] == 1) {
-                continue;
-            }
-            let ext_off = (le32(rec, 2) as u64).saturating_mul(self.block_size);
-            let ext_len = le32(rec, 10) as u64;
-            let flags = rec[25];
-            let is_dir = (flags & 0x02) != 0;
-            let more_extents = (flags & 0x80) != 0;
-            pending_extents.push((ext_off, ext_len));
-            pending_size = pending_size.saturating_add(ext_len);
-            if more_extents {
-                continue;
-            }
-            let su_start = 33 + id_len + usize::from(id_len.is_multiple_of(2));
-            let name = if !self.use_joliet {
-                self.parse_rock_ridge_name(&rec[su_start.min(rlen)..rlen])
-                    .unwrap_or_else(|| {
-                        let raw = String::from_utf8_lossy(id);
-                        let base = raw.split(';').next().unwrap_or(&raw);
-                        String::from(base.trim_end_matches('.'))
-                    })
-            } else {
-                decode_utf16be(id)
-            };
-            let extents = core::mem::take(&mut pending_extents);
-            let size = pending_size;
-            pending_size = 0;
-            if !name.is_empty() {
-                out.push(IsoEntry {
-                    name,
-                    is_dir,
-                    size,
-                    extents,
-                });
+            match parse_iso9660_dir_record(&buf, pos, bs) {
+                IsoRecordStep::End => break,
+                IsoRecordStep::Skip(next) => pos = next,
+                IsoRecordStep::Record(rec, next) => {
+                    pos = next;
+                    pending_size = pending_size.saturating_add(rec.ext_len);
+                    if rec.more_extents {
+                        continue;
+                    }
+                    let name = if !self.use_joliet {
+                        self.parse_rock_ridge_name(rec.system_use).unwrap_or_else(|| {
+                            let raw = String::from_utf8_lossy(rec.id);
+                            let base = raw.split(';').next().unwrap_or(&raw);
+                            String::from(base.trim_end_matches('.'))
+                        })
+                    } else {
+                        decode_utf16be(rec.id)
+                    };
+                    let size = pending_size;
+                    pending_size = 0;
+                    if !name.is_empty() {
+                        out.push(IsoEntry {
+                            name,
+                            is_dir: rec.is_dir,
+                            size,
+                        });
+                    }
+                }
             }
         }
         out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
         Ok(out)
     }
 
-    fn resolve(&self, rel: &str) -> Result<Option<IsoEntry>, &'static str> {
-        let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-        if parts.is_empty() {
+    fn resolve(&self, rel: &str) -> Result<Option<IsoRawEntry>, &'static str> {
+        let mut parts = rel.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
+        if parts.peek().is_none() {
             return Ok(None);
         }
         let mut cur_off = self.root_offset;
         let mut cur_len = self.root_len;
-        for (idx, seg) in parts.iter().enumerate() {
-            let entries = self.read_dir(cur_off, cur_len)?;
-            let found = entries
-                .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(seg))
+        while let Some(seg) = parts.next() {
+            let found = self
+                .find_entry_in_dir(cur_off, cur_len, seg)?
                 .ok_or("ISO path not found")?;
-            if idx + 1 == parts.len() {
+            if parts.peek().is_none() {
                 return Ok(Some(found));
             }
             if !found.is_dir {
@@ -392,6 +449,7 @@ fn try_mount_ventoy(boot_info: &BootInfo) -> (Option<IsoVolume>, Option<String>)
                     let disk_s = le64(loc, off + 8);
                     regions.push((img_s * img_ss, disk_s * disk_ss, cnt * img_ss));
                 }
+                regions.sort_unstable_by_key(|&(s, _, _)| s);
                 let src = format!("ventoy:disk{}:{} ({} extent(s))", disk_idx, img_path, regions.len());
                 if let Some(vol) = mount_backing(src.clone(), IsoBacking::VentoyRegions { disk_idx, img_size, regions }) {
                     unsafe { VENTOY_INFO = src };
@@ -484,11 +542,10 @@ pub fn list_dir(raw_path: &str) -> Result<Vec<IsoEntry>, &'static str> {
         return Ok(vols
             .iter()
             .enumerate()
-            .map(|(i, v)| IsoEntry {
+            .map(|(i, _)| IsoEntry {
                 name: format!("iso{i}"),
                 is_dir: true,
                 size: 0,
-                extents: vec![(v.root_offset, v.root_len)],
             })
             .collect());
     }

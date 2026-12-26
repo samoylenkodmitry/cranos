@@ -1,15 +1,18 @@
+#![forbid(unsafe_code)]
+
 //! What the disk knows about the stored Windows beside its memory. The list of an encrypted copy holds it, see
 //! [`crate::sealed`].
 
 use alloc::vec::Vec;
 
-use super::{BinReader, BinWriter, MAX_WIN_MANIFEST_BYTES, WinSnapshotManifest, decode_manifest, encode_manifest};
+use super::{BinReader, MAX_WIN_MANIFEST_BYTES, WinSnapshotManifest, decode_manifest, encode_manifest};
 use crate::guest_tcp::LocalTcpServer;
 use crate::virtual_nvme::CowRun;
 
 const VERSION: u32 = 1;
 const MAX_DISKS: usize = 4;
 const MAX_RUNS: usize = 1 << 20;
+const COW_RUN_WIRE_BYTES: usize = 13;
 /// 16 GiB.
 const MAX_PAGES: usize = 1 << 22;
 
@@ -26,25 +29,37 @@ pub struct StoredWindows {
 }
 
 impl StoredWindows {
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        let mut out = BinWriter::new();
-        out.put_u32(VERSION);
-        out.put_raw(&self.processor);
-        out.put_bytes(&encode_manifest(&self.manifest).map_err(|_| "the state of Windows is too large")?);
-        out.put_bool(self.network_card);
-        out.put_bytes(&self.agent.as_ref().map(LocalTcpServer::encode_end).unwrap_or_default());
-        out.put_u32(self.disks.len() as u32);
-        for runs in &self.disks {
-            out.put_u32(runs.len() as u32);
-            for run in runs {
-                out.put_u64(run.first);
-                out.put_u32(run.pages);
-                out.put_bool(run.dropped);
-            }
+    /// Encodes `self` into `out`, reusing `out`'s existing heap capacity with a single upfront
+    /// reserve and validating all limits and CoW run invariants without re-decoding the manifest.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let manifest_bytes =
+            encode_manifest(&self.manifest).map_err(|_| "the state of Windows is too large")?;
+        if manifest_bytes.len() > MAX_WIN_MANIFEST_BYTES {
+            return Err("the state of Windows is damaged");
         }
-        let out = out.into_vec();
-        // A copy that the next start refuses must not take the place of another one.
-        Self::decode(&out).map(|_| out)
+        let agent_bytes = if let Some(ref tcp) = self.agent {
+            let end = tcp.encode_end();
+            if end.len() > 64 {
+                return Err("Windows snapshot field exceeds maximum length");
+            }
+            let _ = LocalTcpServer::decode_end(&end)?;
+            end
+        } else {
+            Vec::new()
+        };
+        let disks_bytes = validate_disks(&self.disks)?;
+        let exact_len = 4 + 32 + 4 + manifest_bytes.len() + 1 + 4 + agent_bytes.len() + disks_bytes;
+
+        out.clear();
+        out.reserve(exact_len);
+        encode_body(out, &self.processor, &manifest_bytes, self.network_card, &agent_bytes, &self.disks);
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
@@ -71,20 +86,101 @@ impl StoredWindows {
     }
 }
 
+fn encode_body(
+    out: &mut Vec<u8>,
+    processor: &[u8; 32],
+    manifest_bytes: &[u8],
+    network_card: bool,
+    agent_bytes: &[u8],
+    disks: &[Vec<CowRun>],
+) {
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(processor);
+    out.extend_from_slice(&(manifest_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(manifest_bytes);
+    out.push(u8::from(network_card));
+    out.extend_from_slice(&(agent_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(agent_bytes);
+    out.extend_from_slice(&(disks.len() as u32).to_le_bytes());
+    for runs in disks {
+        out.extend_from_slice(&(runs.len() as u32).to_le_bytes());
+        for run in runs {
+            out.extend_from_slice(&run.first.to_le_bytes());
+            out.extend_from_slice(&run.pages.to_le_bytes());
+            out.push(u8::from(run.dropped));
+        }
+    }
+}
+
+fn validate_disks(disks: &[Vec<CowRun>]) -> Result<usize, &'static str> {
+    if disks.len() > MAX_DISKS {
+        return Err("too many disks");
+    }
+    let mut total_bytes = 4usize;
+    for runs in disks {
+        if runs.len() > MAX_RUNS {
+            return Err("too many ranges of changed pages");
+        }
+        let (mut end, mut pages) = (0u64, 0usize);
+        for run in runs {
+            pages = pages.saturating_add(run.pages as usize);
+            if run.first < end || run.pages == 0 || pages > MAX_PAGES {
+                return Err("the changed pages have a wrong order");
+            }
+            end = run.first.checked_add(run.pages.into()).ok_or("the changed pages have a wrong order")?;
+        }
+        total_bytes = total_bytes
+            .checked_add(4 + runs.len().saturating_mul(COW_RUN_WIRE_BYTES))
+            .ok_or("too many ranges of changed pages")?;
+    }
+    Ok(total_bytes)
+}
+
+fn step_run(
+    first: u64,
+    run_pages: u32,
+    dropped_byte: u8,
+    end: &mut u64,
+    pages: &mut usize,
+) -> Result<CowRun, &'static str> {
+    let dropped = match dropped_byte {
+        0 => false,
+        1 => true,
+        _ => return Err("invalid boolean in Windows snapshot blob"),
+    };
+    let run = CowRun { first, pages: run_pages, dropped };
+    *pages = pages.saturating_add(run.pages as usize);
+    if run.first < *end || run.pages == 0 || *pages > MAX_PAGES {
+        return Err("the changed pages have a wrong order");
+    }
+    *end = run.first.checked_add(run.pages.into()).ok_or("the changed pages have a wrong order")?;
+    Ok(run)
+}
+
 fn read_runs(reader: &mut BinReader<'_>) -> Result<Vec<CowRun>, &'static str> {
     let count = reader.take_u32()? as usize;
     if count > MAX_RUNS {
         return Err("too many ranges of changed pages");
     }
-    let (mut runs, mut end, mut pages) = (Vec::with_capacity(count), 0u64, 0usize);
-    for _ in 0..count {
-        let run = CowRun { first: reader.take_u64()?, pages: reader.take_u32()?, dropped: reader.take_bool()? };
-        pages = pages.saturating_add(run.pages as usize);
-        if run.first < end || run.pages == 0 || pages > MAX_PAGES {
-            return Err("the changed pages have a wrong order");
+    // Guard against forged counts causing multi-MiB preallocations on truncated payloads.
+    if count.saturating_mul(COW_RUN_WIRE_BYTES) > reader.remaining() {
+        let (mut end, mut pages) = (0u64, 0usize);
+        for _ in 0..count {
+            let first = reader.take_u64()?;
+            let run_pages = reader.take_u32()?;
+            let dropped = reader.take_bool()?;
+            let _ = step_run(first, run_pages, u8::from(dropped), &mut end, &mut pages)?;
         }
-        end = run.first.checked_add(run.pages.into()).ok_or("the changed pages have a wrong order")?;
-        runs.push(run);
+        return Err("truncated Windows snapshot blob");
+    }
+    let raw = reader.take_slice(count * COW_RUN_WIRE_BYTES)?;
+    let (mut runs, mut end, mut pages) = (Vec::with_capacity(count), 0u64, 0usize);
+    for chunk in raw.as_chunks::<COW_RUN_WIRE_BYTES>().0 {
+        let first = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let run_pages = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        runs.push(step_run(first, run_pages, chunk[12], &mut end, &mut pages)?);
     }
     Ok(runs)
 }

@@ -7,6 +7,8 @@ pub mod gguf;
 pub mod inkling2;
 pub mod math;
 pub mod model;
+#[forbid(unsafe_code)]
+pub mod moe_dispatch;
 pub mod quant;
 pub mod qwen4exp;
 pub mod routecrack;
@@ -21,6 +23,10 @@ pub use inkling2::{
 pub use model::{
     CANCELLED_ERR, DenseQ8LayerView, DenseQ8View, InferenceState, KvCache, Model, ModelConfig,
     ParallelRunner, Sampler, SerialRunner,
+};
+pub use moe_dispatch::{
+    EXP_DESC_BYTES, MOE_MAX_BATCH, MOE_MAX_EXPERTS, MOE_MAX_UNIQ, MOE_TOP_K, MoeDispatchPlan,
+    MoeDispatchScratch,
 };
 pub use quant::SimdCaps;
 pub use qwen4exp::{

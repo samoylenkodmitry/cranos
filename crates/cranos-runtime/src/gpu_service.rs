@@ -20,6 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::vulkan::FlatHandleMap;
+
 /// 4 KiB page granularity for VirtIO-GPU host-visible blob mappings.
 pub const BLOB_PAGE_SIZE: u64 = 4096;
 /// Maximum simultaneous Venus contexts permitted per isolated app guest.
@@ -214,14 +216,290 @@ struct ActiveBlob {
     mapped_after_fence: u64,
 }
 
+const NO_NODE: u32 = u32::MAX;
+const MAX_AVL_DEPTH: usize = 36;
+
+#[derive(Clone, Copy, Debug)]
+struct IntervalNode {
+    start: u64,
+    end: u64,
+    left: u32,
+    right: u32,
+    height: u8,
+}
+
+#[derive(Clone, Debug)]
+struct IntervalSet {
+    nodes: Vec<IntervalNode>,
+    root: u32,
+    free_head: u32,
+}
+
+impl Default for IntervalSet {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntervalSet {
+    const fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            root: NO_NODE,
+            free_head: NO_NODE,
+        }
+    }
+
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        self.root == NO_NODE
+    }
+
+    #[inline]
+    fn overlaps(&self, start: u64, end: u64) -> bool {
+        let mut cur = self.root;
+        while cur != NO_NODE {
+            let node = &self.nodes[cur as usize];
+            if end <= node.start {
+                cur = node.left;
+            } else if start >= node.end {
+                cur = node.right;
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn height(&self, idx: u32) -> i8 {
+        if idx == NO_NODE {
+            0
+        } else {
+            self.nodes[idx as usize].height as i8
+        }
+    }
+
+    #[inline]
+    fn update_height(&mut self, idx: u32) {
+        let left = self.nodes[idx as usize].left;
+        let right = self.nodes[idx as usize].right;
+        let hl = self.height(left);
+        let hr = self.height(right);
+        self.nodes[idx as usize].height = 1 + (hl.max(hr) as u8);
+    }
+
+    #[inline]
+    fn balance_factor(&self, idx: u32) -> i8 {
+        let left = self.nodes[idx as usize].left;
+        let right = self.nodes[idx as usize].right;
+        self.height(left) - self.height(right)
+    }
+
+    fn rotate_right(&mut self, y: u32) -> u32 {
+        let x = self.nodes[y as usize].left;
+        let t2 = self.nodes[x as usize].right;
+        self.nodes[x as usize].right = y;
+        self.nodes[y as usize].left = t2;
+        self.update_height(y);
+        self.update_height(x);
+        x
+    }
+
+    fn rotate_left(&mut self, x: u32) -> u32 {
+        let y = self.nodes[x as usize].right;
+        let t2 = self.nodes[y as usize].left;
+        self.nodes[y as usize].left = x;
+        self.nodes[x as usize].right = t2;
+        self.update_height(x);
+        self.update_height(y);
+        y
+    }
+
+    #[inline]
+    fn rebalance(&mut self, idx: u32) -> (u32, bool) {
+        let old_h = self.nodes[idx as usize].height;
+        let left = self.nodes[idx as usize].left;
+        let right = self.nodes[idx as usize].right;
+        let hl = self.height(left);
+        let hr = self.height(right);
+        let bf = hl - hr;
+        if bf > 1 {
+            if self.balance_factor(left) < 0 {
+                let rotated = self.rotate_left(left);
+                self.nodes[idx as usize].left = rotated;
+            }
+            let new_root = self.rotate_right(idx);
+            let same_h = self.nodes[new_root as usize].height == old_h;
+            return (new_root, same_h);
+        }
+        if bf < -1 {
+            if self.balance_factor(right) > 0 {
+                let rotated = self.rotate_right(right);
+                self.nodes[idx as usize].right = rotated;
+            }
+            let new_root = self.rotate_left(idx);
+            let same_h = self.nodes[new_root as usize].height == old_h;
+            return (new_root, same_h);
+        }
+        let new_h = 1 + (hl.max(hr) as u8);
+        self.nodes[idx as usize].height = new_h;
+        (idx, new_h == old_h)
+    }
+
+    #[inline]
+    fn alloc_node(&mut self, start: u64, end: u64) -> u32 {
+        if self.free_head != NO_NODE {
+            let idx = self.free_head;
+            self.free_head = self.nodes[idx as usize].left;
+            self.nodes[idx as usize] = IntervalNode {
+                start,
+                end,
+                left: NO_NODE,
+                right: NO_NODE,
+                height: 1,
+            };
+            return idx;
+        }
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(IntervalNode {
+            start,
+            end,
+            left: NO_NODE,
+            right: NO_NODE,
+            height: 1,
+        });
+        idx
+    }
+
+    #[inline]
+    fn free_node(&mut self, idx: u32) {
+        self.nodes[idx as usize].left = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn insert(&mut self, start: u64, end: u64) {
+        let new_idx = self.alloc_node(start, end);
+        if self.root == NO_NODE {
+            self.root = new_idx;
+            return;
+        }
+        let mut path = [0u32; MAX_AVL_DEPTH];
+        let mut depth = 0usize;
+        let mut cur = self.root;
+        loop {
+            let go_right = start >= self.nodes[cur as usize].start;
+            path[depth] = (cur << 1) | u32::from(go_right);
+            depth += 1;
+            let next = if go_right {
+                self.nodes[cur as usize].right
+            } else {
+                self.nodes[cur as usize].left
+            };
+            if next == NO_NODE {
+                if go_right {
+                    self.nodes[cur as usize].right = new_idx;
+                } else {
+                    self.nodes[cur as usize].left = new_idx;
+                }
+                break;
+            }
+            cur = next;
+        }
+        self.rebalance_path(&path, depth);
+    }
+
+    fn remove(&mut self, start: u64) -> bool {
+        let mut path = [0u32; MAX_AVL_DEPTH];
+        let mut depth = 0usize;
+        let mut cur = self.root;
+        while cur != NO_NODE {
+            let node_start = self.nodes[cur as usize].start;
+            if start == node_start {
+                break;
+            }
+            let go_right = start > node_start;
+            path[depth] = (cur << 1) | u32::from(go_right);
+            depth += 1;
+            cur = if go_right {
+                self.nodes[cur as usize].right
+            } else {
+                self.nodes[cur as usize].left
+            };
+        }
+        if cur == NO_NODE {
+            return false;
+        }
+
+        let target = cur;
+        let left = self.nodes[target as usize].left;
+        let right = self.nodes[target as usize].right;
+        if left == NO_NODE || right == NO_NODE {
+            let child = if left != NO_NODE { left } else { right };
+            self.replace_child(&path, depth, child);
+            self.free_node(target);
+        } else {
+            path[depth] = (target << 1) | 1;
+            depth += 1;
+            let mut succ = right;
+            while self.nodes[succ as usize].left != NO_NODE {
+                path[depth] = succ << 1;
+                depth += 1;
+                succ = self.nodes[succ as usize].left;
+            }
+            let succ_start = self.nodes[succ as usize].start;
+            let succ_end = self.nodes[succ as usize].end;
+            let succ_right = self.nodes[succ as usize].right;
+            self.nodes[target as usize].start = succ_start;
+            self.nodes[target as usize].end = succ_end;
+            self.replace_child(&path, depth, succ_right);
+            self.free_node(succ);
+        }
+        self.rebalance_path(&path, depth);
+        true
+    }
+
+    #[inline]
+    fn replace_child(&mut self, path: &[u32; MAX_AVL_DEPTH], depth: usize, child: u32) {
+        if depth == 0 {
+            self.root = child;
+        } else {
+            let packed = path[depth - 1];
+            let parent = packed >> 1;
+            if (packed & 1) != 0 {
+                self.nodes[parent as usize].right = child;
+            } else {
+                self.nodes[parent as usize].left = child;
+            }
+        }
+    }
+
+    fn rebalance_path(&mut self, path: &[u32; MAX_AVL_DEPTH], depth: usize) {
+        for d in (0..depth).rev() {
+            let p = path[d] >> 1;
+            let (new_p, height_unchanged) = self.rebalance(p);
+            if new_p != p {
+                self.replace_child(path, d, new_p);
+            }
+            if height_unchanged {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ClientSession {
     grant: ClientGrant,
     shm: ShmWindow,
     quota_bytes: u64,
     used_bytes: u64,
-    contexts: Vec<u32>,
+    contexts: FlatHandleMap<u64, u32>,
     blobs: Vec<ActiveBlob>,
+    blob_index: FlatHandleMap<u64, usize>,
+    guest_active: IntervalSet,
+    guest_pending: IntervalSet,
+    guest_quarantined: IntervalSet,
     last_fence: u64,
 }
 
@@ -251,7 +529,10 @@ pub struct GpuServiceBroker {
     next_client_generation: u64,
     next_revocation_id: u64,
     clients: Vec<ClientSession>,
+    client_index: FlatHandleMap<u64, usize>,
     pending_flushes: Vec<PendingFlush>,
+    pending_index: FlatHandleMap<u64, usize>,
+    service_reserved: IntervalSet,
     quarantined_slabs: Vec<QuarantinedSlab>,
 }
 
@@ -274,7 +555,10 @@ impl GpuServiceBroker {
             next_client_generation: 1,
             next_revocation_id: 1,
             clients: Vec::new(),
+            client_index: FlatHandleMap::new(),
             pending_flushes: Vec::new(),
+            pending_index: FlatHandleMap::new(),
+            service_reserved: IntervalSet::new(),
             quarantined_slabs: Vec::new(),
         })
     }
@@ -335,15 +619,21 @@ impl GpuServiceBroker {
             service_generation: self.service_generation,
             client_generation,
         };
+        let idx = self.clients.len();
         self.clients.push(ClientSession {
             grant,
             shm,
             quota_bytes,
             used_bytes: 0,
-            contexts: Vec::new(),
+            contexts: FlatHandleMap::new(),
             blobs: Vec::new(),
+            blob_index: FlatHandleMap::new(),
+            guest_active: IntervalSet::new(),
+            guest_pending: IntervalSet::new(),
+            guest_quarantined: IntervalSet::new(),
             last_fence: 0,
         });
+        self.client_index.insert(client_generation, idx);
         Ok(grant)
     }
 
@@ -355,7 +645,9 @@ impl GpuServiceBroker {
         capset_id: u32,
     ) -> Result<(), String> {
         if capset_id != VIRTIO_GPU_CAPSET_VENUS {
-            return Err(format!("unsupported virtio-gpu capset {capset_id} (expected Venus=4)"));
+            return Err(format!(
+                "unsupported virtio-gpu capset {capset_id} (expected Venus=4)"
+            ));
         }
         if context_id == 0 {
             return Err(String::from("context_id 0 is reserved"));
@@ -366,10 +658,11 @@ impl GpuServiceBroker {
                 "Venus context limit ({MAX_CONTEXTS_PER_CLIENT}) reached for client"
             ));
         }
-        if client.contexts.contains(&context_id) {
+        let key = u64::from(context_id);
+        if client.contexts.contains_key(&key) {
             return Err(format!("duplicate Venus context {context_id}"));
         }
-        client.contexts.push(context_id);
+        client.contexts.insert(key, 0);
         Ok(())
     }
 
@@ -380,17 +673,17 @@ impl GpuServiceBroker {
         context_id: u32,
     ) -> Result<(), String> {
         let client = self.client_mut(grant)?;
-        if client.blobs.iter().any(|b| b.context_id == context_id) {
+        let key = u64::from(context_id);
+        let &bound = client
+            .contexts
+            .get(&key)
+            .ok_or_else(|| format!("unknown Venus context {context_id}"))?;
+        if bound > 0 {
             return Err(format!(
                 "cannot destroy context {context_id} while blobs remain mapped"
             ));
         }
-        let pos = client
-            .contexts
-            .iter()
-            .position(|&c| c == context_id)
-            .ok_or_else(|| format!("unknown Venus context {context_id}"))?;
-        client.contexts.swap_remove(pos);
+        client.contexts.remove(&key);
         Ok(())
     }
 
@@ -428,35 +721,40 @@ impl GpuServiceBroker {
                 spec.service_offset, service_end, self.slab_bytes
             ));
         }
-        let guest_range = spec.guest_offset..guest_end;
-        let service_range = spec.service_offset..service_end;
 
-        // Validate against all clients' active blobs, pending flushes, and quarantined slabs first.
-        if self.service_range_is_unavailable(&service_range) {
+        if self
+            .service_reserved
+            .overlaps(spec.service_offset, service_end)
+        {
             return Err(format!(
                 "service slab range {:#x}..{:#x} overlaps an active, pending-flush, or quarantined region",
-                service_range.start, service_range.end
-            ));
-        }
-        if self.pending_flushes.iter().any(|p| {
-            p.grant == grant && ranges_overlap(&guest_range, &p.guest_range)
-        }) {
-            return Err(format!(
-                "guest SHM range {:#x}..{:#x} awaits NPT TLB flush confirmation",
-                guest_range.start, guest_range.end
-            ));
-        }
-        if self.quarantined_slabs.iter().any(|q| {
-            q.grant == grant && ranges_overlap(&guest_range, &(q.guest_offset..q.guest_offset + q.size))
-        }) {
-            return Err(format!(
-                "guest SHM range {:#x}..{:#x} is permanently quarantined for this client",
-                guest_range.start, guest_range.end
+                spec.service_offset, service_end
             ));
         }
 
-        let client = self.client_mut(grant)?;
-        if !client.contexts.contains(&spec.context_id) {
+        let client_idx = self.client_idx(grant)?;
+        let client = &mut self.clients[client_idx];
+        if !client.guest_pending.is_empty()
+            && client.guest_pending.overlaps(spec.guest_offset, guest_end)
+        {
+            return Err(format!(
+                "guest SHM range {:#x}..{:#x} awaits NPT TLB flush confirmation",
+                spec.guest_offset, guest_end
+            ));
+        }
+        if !client.guest_quarantined.is_empty()
+            && client
+                .guest_quarantined
+                .overlaps(spec.guest_offset, guest_end)
+        {
+            return Err(format!(
+                "guest SHM range {:#x}..{:#x} is permanently quarantined for this client",
+                spec.guest_offset, guest_end
+            ));
+        }
+
+        let ctx_key = u64::from(spec.context_id);
+        if !client.contexts.contains_key(&ctx_key) {
             return Err(format!("unknown Venus context {}", spec.context_id));
         }
         if client.blobs.len() >= MAX_BLOBS_PER_CLIENT {
@@ -467,7 +765,7 @@ impl GpuServiceBroker {
         if guest_end > client.shm.len {
             return Err(format!(
                 "guest SHM range {:#x}..{:#x} exceeds SHM window {:#x}",
-                guest_range.start, guest_range.end, client.shm.len
+                spec.guest_offset, guest_end, client.shm.len
             ));
         }
         let new_used = client
@@ -480,17 +778,14 @@ impl GpuServiceBroker {
                 client.quota_bytes
             ));
         }
-        if client.blobs.iter().any(|b| b.resource_id == spec.resource_id) {
+        let res_key = u64::from(spec.resource_id);
+        if client.blob_index.contains_key(&res_key) {
             return Err(format!("duplicate blob resource {}", spec.resource_id));
         }
-        if client
-            .blobs
-            .iter()
-            .any(|b| ranges_overlap(&guest_range, &(b.guest_offset..b.guest_offset + b.size)))
-        {
+        if client.guest_active.overlaps(spec.guest_offset, guest_end) {
             return Err(format!(
                 "guest SHM range {:#x}..{:#x} overlaps an existing client mapping",
-                guest_range.start, guest_range.end
+                spec.guest_offset, guest_end
             ));
         }
 
@@ -501,6 +796,7 @@ impl GpuServiceBroker {
             .ok_or_else(|| String::from("guest GPA wraps u64"))?;
 
         let mapped_after_fence = client.last_fence;
+        let blob_idx = client.blobs.len();
         client.used_bytes = new_used;
         client.blobs.push(ActiveBlob {
             resource_id: spec.resource_id,
@@ -510,6 +806,13 @@ impl GpuServiceBroker {
             size: spec.size,
             mapped_after_fence,
         });
+        client.blob_index.insert(res_key, blob_idx);
+        if let Some(bound) = client.contexts.get_mut(&ctx_key) {
+            *bound += 1;
+        }
+        client.guest_active.insert(spec.guest_offset, guest_end);
+        self.service_reserved
+            .insert(spec.service_offset, service_end);
 
         Ok(BlobMapping {
             grant,
@@ -529,23 +832,36 @@ impl GpuServiceBroker {
         resource_id: u32,
     ) -> Result<BlobUnmap, String> {
         self.check_revocation_headroom(1)?;
-        let client = self.client_mut(grant)?;
+        let client_idx = self.client_idx(grant)?;
+        let res_key = u64::from(resource_id);
+        let client = &mut self.clients[client_idx];
         let pos = client
-            .blobs
-            .iter()
-            .position(|b| b.resource_id == resource_id)
+            .blob_index
+            .remove(&res_key)
             .ok_or_else(|| format!("unknown blob resource {resource_id}"))?;
         let blob = client.blobs.swap_remove(pos);
+        if pos < client.blobs.len() {
+            let moved_id = u64::from(client.blobs[pos].resource_id);
+            client.blob_index.insert(moved_id, pos);
+        }
         client.used_bytes -= blob.size;
+        if let Some(bound) = client.contexts.get_mut(&u64::from(blob.context_id)) {
+            *bound -= 1;
+        }
+        let guest_end = blob.guest_offset + blob.size;
+        client.guest_active.remove(blob.guest_offset);
+        client.guest_pending.insert(blob.guest_offset, guest_end);
         let guest_gpa = client.shm.guest_base + blob.guest_offset;
         let rev_id = self.alloc_revocation_id()?;
 
+        let p_idx = self.pending_flushes.len();
         self.pending_flushes.push(PendingFlush {
             revocation_id: rev_id,
             grant,
-            guest_range: blob.guest_offset..(blob.guest_offset + blob.size),
+            guest_range: blob.guest_offset..guest_end,
             service_range: blob.service_offset..(blob.service_offset + blob.size),
         });
+        self.pending_index.insert(rev_id.0, p_idx);
         Ok(BlobUnmap {
             revocation_id: rev_id,
             grant,
@@ -586,7 +902,9 @@ impl GpuServiceBroker {
             .checked_mul(4)
             .ok_or_else(|| String::from("present surface width overflows RGBA8 stride"))?;
         if stride < min_stride {
-            return Err(format!("stride {stride} smaller than RGBA8 row {min_stride}"));
+            return Err(format!(
+                "stride {stride} smaller than RGBA8 row {min_stride}"
+            ));
         }
         let frame_bytes = (stride as u64)
             .checked_mul(height as u64)
@@ -599,11 +917,11 @@ impl GpuServiceBroker {
                 client.last_fence
             ));
         }
-        let blob = client
-            .blobs
-            .iter()
-            .find(|b| b.resource_id == resource_id)
+        let &pos = client
+            .blob_index
+            .get(&u64::from(resource_id))
             .ok_or_else(|| format!("present resource {resource_id} is not mapped for client"))?;
+        let blob = &client.blobs[pos];
         if fence_id <= blob.mapped_after_fence {
             return Err(format!(
                 "present fence {fence_id} predates resource {resource_id} mapping generation (mapped_after={})",
@@ -631,19 +949,47 @@ impl GpuServiceBroker {
     /// Detaches an app guest (clean exit or isolated renderer worker crash), revoking all of its
     /// mapped blobs into `PendingFlush` while leaving all sibling app guests unaffected.
     pub fn revoke_client(&mut self, grant: ClientGrant) -> Result<Vec<BlobUnmap>, String> {
-        let pos = self
-            .clients
-            .iter()
-            .position(|c| c.grant == grant)
+        let mut out = Vec::new();
+        self.revoke_client_into(grant, &mut out)?;
+        Ok(out)
+    }
+
+    /// Detaches an app guest and writes its [`BlobUnmap`] deltas into `out`, reusing `out`'s
+    /// capacity for zero-allocation steady-state teardown.
+    pub fn revoke_client_into(
+        &mut self,
+        grant: ClientGrant,
+        out: &mut Vec<BlobUnmap>,
+    ) -> Result<(), String> {
+        out.clear();
+        if grant.service_generation != self.service_generation {
+            return Err(String::from("stale or unknown GPU client grant"));
+        }
+        let &pos = self
+            .client_index
+            .get(&grant.client_generation)
             .ok_or_else(|| String::from("stale or unknown GPU client grant"))?;
         self.check_revocation_headroom(self.clients[pos].blobs.len())?;
+        self.client_index.remove(&grant.client_generation);
         let client = self.clients.swap_remove(pos);
-        self.retire_session_blobs(client)
+        if pos < self.clients.len() {
+            let moved_gen = self.clients[pos].grant.client_generation;
+            self.client_index.insert(moved_gen, pos);
+        }
+        self.retire_session_blobs_into(client.grant, client.shm.guest_base, &client.blobs, out)
     }
 
     /// Restarts the GPU-service VM: bumps `service_generation`, revokes every active client into
     /// `PendingFlush`, and preserves all permanently quarantined slab ranges.
     pub fn restart_service(&mut self) -> Result<Vec<BlobUnmap>, String> {
+        let mut out = Vec::new();
+        self.restart_service_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Restarts the GPU-service VM and writes all revoked [`BlobUnmap`] deltas into `out`.
+    pub fn restart_service_into(&mut self, out: &mut Vec<BlobUnmap>) -> Result<(), String> {
+        out.clear();
         let next_gen = self
             .service_generation
             .checked_add(1)
@@ -651,24 +997,44 @@ impl GpuServiceBroker {
         let total_blobs: usize = self.clients.iter().map(|c| c.blobs.len()).sum();
         self.check_revocation_headroom(total_blobs)?;
         self.service_generation = next_gen;
+        self.client_index.clear();
+        out.reserve(total_blobs);
 
-        let drained: Vec<ClientSession> = core::mem::take(&mut self.clients);
-        let mut unmaps = Vec::new();
+        let drained = core::mem::take(&mut self.clients);
         for session in drained {
-            unmaps.extend(self.retire_session_blobs(session)?);
+            self.retire_session_blobs_into(
+                session.grant,
+                session.shm.guest_base,
+                &session.blobs,
+                out,
+            )?;
         }
-        Ok(unmaps)
+        Ok(())
     }
 
     /// Confirms that NPT entries for `revocation_id` were removed and TLBs flushed, releasing the
     /// backing service-slab pages for recycling.
-    pub fn confirm_revocation_flushed(&mut self, revocation_id: RevocationId) -> Result<(), String> {
+    pub fn confirm_revocation_flushed(
+        &mut self,
+        revocation_id: RevocationId,
+    ) -> Result<(), String> {
         let pos = self
-            .pending_flushes
-            .iter()
-            .position(|p| p.revocation_id == revocation_id)
+            .pending_index
+            .remove(&revocation_id.0)
             .ok_or_else(|| format!("unknown or already retired revocation {:?}", revocation_id))?;
-        self.pending_flushes.swap_remove(pos);
+        let pending = self.pending_flushes.swap_remove(pos);
+        if pos < self.pending_flushes.len() {
+            let moved_id = self.pending_flushes[pos].revocation_id.0;
+            self.pending_index.insert(moved_id, pos);
+        }
+        self.service_reserved.remove(pending.service_range.start);
+        if pending.grant.service_generation == self.service_generation
+            && let Some(&client_idx) = self.client_index.get(&pending.grant.client_generation)
+        {
+            self.clients[client_idx]
+                .guest_pending
+                .remove(pending.guest_range.start);
+        }
         Ok(())
     }
 
@@ -680,11 +1046,23 @@ impl GpuServiceBroker {
         reason: BlobQuarantineReason,
     ) -> Result<QuarantinedSlab, String> {
         let pos = self
-            .pending_flushes
-            .iter()
-            .position(|p| p.revocation_id == revocation_id)
+            .pending_index
+            .remove(&revocation_id.0)
             .ok_or_else(|| format!("unknown or already retired revocation {:?}", revocation_id))?;
         let pending = self.pending_flushes.swap_remove(pos);
+        if pos < self.pending_flushes.len() {
+            let moved_id = self.pending_flushes[pos].revocation_id.0;
+            self.pending_index.insert(moved_id, pos);
+        }
+        if pending.grant.service_generation == self.service_generation
+            && let Some(&client_idx) = self.client_index.get(&pending.grant.client_generation)
+        {
+            let client = &mut self.clients[client_idx];
+            client.guest_pending.remove(pending.guest_range.start);
+            client
+                .guest_quarantined
+                .insert(pending.guest_range.start, pending.guest_range.end);
+        }
         let slab = QuarantinedSlab {
             grant: pending.grant,
             guest_offset: pending.guest_range.start,
@@ -711,69 +1089,57 @@ impl GpuServiceBroker {
         Ok(RevocationId(id))
     }
 
-    fn retire_session_blobs(&mut self, session: ClientSession) -> Result<Vec<BlobUnmap>, String> {
-        let mut out = Vec::with_capacity(session.blobs.len());
-        for blob in session.blobs {
+    fn retire_session_blobs_into(
+        &mut self,
+        grant: ClientGrant,
+        guest_base: u64,
+        blobs: &[ActiveBlob],
+        out: &mut Vec<BlobUnmap>,
+    ) -> Result<(), String> {
+        out.reserve(blobs.len());
+        self.pending_flushes.reserve(blobs.len());
+        for blob in blobs {
             let rev_id = self.alloc_revocation_id()?;
+            let p_idx = self.pending_flushes.len();
             self.pending_flushes.push(PendingFlush {
                 revocation_id: rev_id,
-                grant: session.grant,
+                grant,
                 guest_range: blob.guest_offset..(blob.guest_offset + blob.size),
                 service_range: blob.service_offset..(blob.service_offset + blob.size),
             });
+            self.pending_index.insert(rev_id.0, p_idx);
             out.push(BlobUnmap {
                 revocation_id: rev_id,
-                grant: session.grant,
+                grant,
                 resource_id: blob.resource_id,
-                guest_gpa: session.shm.guest_base + blob.guest_offset,
+                guest_gpa: guest_base + blob.guest_offset,
                 service_offset: blob.service_offset,
                 size: blob.size,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
+    #[inline]
+    fn client_idx(&self, grant: ClientGrant) -> Result<usize, String> {
+        if grant.service_generation != self.service_generation {
+            return Err(String::from("stale GPU service generation grant"));
+        }
+        self.client_index
+            .get(&grant.client_generation)
+            .copied()
+            .ok_or_else(|| String::from("stale or unknown GPU client grant"))
+    }
+
+    #[inline]
     fn client(&self, grant: ClientGrant) -> Result<&ClientSession, String> {
-        if grant.service_generation != self.service_generation {
-            return Err(String::from("stale GPU service generation grant"));
-        }
-        self.clients
-            .iter()
-            .find(|c| c.grant == grant)
-            .ok_or_else(|| String::from("stale or unknown GPU client grant"))
+        let idx = self.client_idx(grant)?;
+        Ok(&self.clients[idx])
     }
 
+    #[inline]
     fn client_mut(&mut self, grant: ClientGrant) -> Result<&mut ClientSession, String> {
-        if grant.service_generation != self.service_generation {
-            return Err(String::from("stale GPU service generation grant"));
-        }
-        self.clients
-            .iter_mut()
-            .find(|c| c.grant == grant)
-            .ok_or_else(|| String::from("stale or unknown GPU client grant"))
+        let idx = self.client_idx(grant)?;
+        Ok(&mut self.clients[idx])
     }
-
-    fn service_range_is_unavailable(&self, candidate: &Range<u64>) -> bool {
-        if self.clients.iter().any(|c| {
-            c.blobs
-                .iter()
-                .any(|b| ranges_overlap(candidate, &(b.service_offset..b.service_offset + b.size)))
-        }) {
-            return true;
-        }
-        if self
-            .pending_flushes
-            .iter()
-            .any(|p| ranges_overlap(candidate, &p.service_range))
-        {
-            return true;
-        }
-        self.quarantined_slabs
-            .iter()
-            .any(|q| ranges_overlap(candidate, &(q.service_offset..q.service_offset + q.size)))
-    }
-}
-
-fn ranges_overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
-    a.start < b.end && b.start < a.end
 }

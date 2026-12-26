@@ -1299,6 +1299,41 @@ extern "C" fn isr_lapic_eoi() {
 
 /// Dedicated EOI-only host IDT vector used for AP-core SVM preemption timer and wakeup IPIs.
 pub const AP_SVM_WAKE_VECTOR: u8 = 0x42;
+/// Dedicated host IDT vector for wired NIC (RTL8168 / Intel E1000e) RX MSI wakeups (`#415` p.139).
+pub const NET_RX_IRQ_VECTOR: u8 = 0x43;
+
+#[unsafe(no_mangle)]
+static NET_RX_IRQ_PENDING: AtomicU32 = AtomicU32::new(0);
+#[unsafe(no_mangle)]
+static NET_RX_IRQ_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` if a wired NIC RX MSI interrupt has fired since the last wake drain.
+pub fn has_net_rx_irq_pending() -> bool {
+    NET_RX_IRQ_PENDING.load(Ordering::Acquire) != 0
+}
+
+/// Atomically drains the wired NIC RX IRQ pending latch, returning `true` if an IRQ fired.
+pub fn take_net_rx_irq_pending() -> bool {
+    NET_RX_IRQ_PENDING.swap(0, Ordering::AcqRel) != 0
+}
+
+/// Returns the cumulative count of hardware wired NIC RX MSI interrupts delivered to Core 0.
+pub fn net_rx_irq_total() -> u64 {
+    NET_RX_IRQ_TOTAL.load(Ordering::Acquire)
+}
+
+#[unsafe(naked)]
+extern "C" fn isr_net_rx_irq() {
+    naked_asm!(
+        "lock or dword ptr [rip + {pending}], 1",
+        "lock inc qword ptr [rip + {total}]",
+        "jmp {eoi_stub}",
+        pending = sym NET_RX_IRQ_PENDING,
+        total = sym NET_RX_IRQ_TOTAL,
+        eoi_stub = sym isr_lapic_eoi,
+    );
+}
+
 /// First host IDT vector reserved for passthrough GPU physical MSI/MSI-X delivery.
 pub const GPU_MSI_VECTOR_BASE: u8 = 0x50;
 /// Number of contiguous host IDT vectors (`0x50..=0x5F`) reserved for GPU passthrough interrupts.
@@ -1507,6 +1542,9 @@ pub fn init() {
         }
         // Preemptive 250 Hz LAPIC timer tick (DPL=0; used for idle HLT wakeup + Ring-3 timeouts)
         IDT[0x40] = IdtEntry::interrupt_gate(isr_lapic_timer as *const () as u64, 0);
+        // Wired NIC RX MSI wakeup gate (0x43; wakes BSP immediately out of idle HLT / CC6)
+        IDT[NET_RX_IRQ_VECTOR as usize] =
+            IdtEntry::interrupt_gate(isr_net_rx_irq as *const () as u64, 0);
         // Passthrough GPU physical MSI/MSI-X delivery slots (0x50..=0x5F)
         for (slot, handler) in GPU_MSI_HANDLERS.iter().enumerate() {
             let vec = GPU_MSI_VECTOR_BASE as usize + slot;

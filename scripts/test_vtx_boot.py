@@ -632,6 +632,60 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_gpu_snap_probe (VirtIO-GPU 2D/Capset + CRNVTXP1 cold-reload).
+            gs_code, raw_gs = client.post_json("/vm/vtx_gpu_snap_probe", {})
+            gs_resp = json.loads(raw_gs)
+            print(
+                f"POST /vm/vtx_gpu_snap_probe -> HTTP {gs_code}: {json.dumps(gs_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert gs_resp["supported"] is True, gs_resp
+                assert gs_code in (200, 422), (gs_code, gs_resp)
+                if gs_code == 200:
+                    assert gs_resp["ok"] is True, gs_resp
+                    assert gs_resp["checkpoint_cpl"] == 3, gs_resp
+                    assert gs_resp["reload_cpl"] == 3, gs_resp
+                    assert gs_resp["base_banner_seen"] is True, gs_resp
+                    assert gs_resp["virtio_gpu_mmio_probed"] is True, gs_resp
+                    assert gs_resp["capsets_verified"] is True, gs_resp
+                    assert gs_resp["crc_base"] != 0, gs_resp
+                    assert gs_resp["crc_reloaded"] != 0, gs_resp
+                    assert gs_resp["crc_reloaded"] != gs_resp["crc_base"], gs_resp
+                    assert gs_resp["gpu_flush_count"] >= 2, gs_resp
+                    assert gs_resp["gpu_snapshot_crc_ok"] is True, gs_resp
+                    assert gs_resp["persisted_bytes"] > 0, gs_resp
+                    assert gs_resp["zero_pages_elided"] > 0, gs_resp
+                    assert gs_resp["lz4_pages"] > 0, gs_resp
+                    assert gs_resp["arena_bytes_mid"] == 0, gs_resp
+                    assert gs_resp["reload_cow_pages"] >= 3, gs_resp
+                    assert "CRANOS_VTX_GPU_RELOAD_OK" in gs_resp["reload_serial"], gs_resp
+                    assert gs_resp["reload_sentinel_preserved"] is True, gs_resp
+                    assert gs_resp["arena_bytes_after"] == 0, gs_resp
+                    print(
+                        f"PASS Intel VT-x live VirtIO-GPU + CRNVTXP1 cold-reload Zygote: "
+                        f"boot_us={gs_resp['boot_to_checkpoint_us']} persist_us={gs_resp['persist_us']} "
+                        f"reload_ram_us={gs_resp['cold_reload_ram_us']} fork_us={gs_resp['reload_fork_us']} "
+                        f"exec_us={gs_resp['reload_exec_us']} persisted={gs_resp['persisted_bytes']}B "
+                        f"zero_elided={gs_resp['zero_pages_elided']}/{gs_resp['total_pages']} "
+                        f"lz4_pages={gs_resp['lz4_pages']} drm_init={gs_resp['linux_drm_initialized']} "
+                        f"crc=(base:0x{gs_resp['crc_base']:08x},reload:0x{gs_resp['crc_reloaded']:08x}) "
+                        f"arena_mid={gs_resp['arena_bytes_mid']} arena_after={gs_resp['arena_bytes_after']}",
+                        flush=True,
+                    )
+            else:
+                assert gs_code == 501, (gs_code, gs_resp)
+                assert gs_resp["supported"] is False, gs_resp
+                assert gs_resp["ok"] is False, gs_resp
+                assert isinstance(gs_resp["error"], str) and gs_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), gs_resp
+                print(
+                    f"PASS Intel VT-x GPU cold-reload probe non-VMX graceful fallback (HTTP 501): "
+                    f"{gs_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

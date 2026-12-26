@@ -142,8 +142,120 @@ pub(crate) fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
 /// Clears PCI Bus Master Enable (`bit 2`) and sets Interrupt Disable (`bit 10`)
 /// without writing `1` to upper-16 W1C PCI Status bits.
 pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
-    let cmd = pci_read32(bus, dev, func, 0x04) & 0x0000_FFFF;
-    pci_write32(bus, dev, func, 0x04, (cmd & !0x0004) | 0x0400);
+    let cmd = pci_read16(bus, dev, func, 0x04);
+    pci_write16(bus, dev, func, 0x04, (cmd & !0x0004) | 0x0400);
+}
+
+/// Walks the PCI Capabilities List for `(bus, dev, func)` and returns the configuration space
+/// byte offset of the first capability matching `cap_id`, if present.
+pub(crate) fn find_capability(bus: u8, dev: u8, func: u8, cap_id: u8) -> Option<u8> {
+    let status = pci_read16(bus, dev, func, 0x06);
+    if (status & (1 << 4)) == 0 {
+        return None;
+    }
+    let mut cap = pci_read8(bus, dev, func, 0x34) & 0xFC;
+    for _ in 0..48 {
+        if cap < 0x40 {
+            break;
+        }
+        let id = pci_read8(bus, dev, func, cap);
+        if id == cap_id {
+            return Some(cap);
+        }
+        let next = pci_read8(bus, dev, func, cap + 1) & 0xFC;
+        if next == cap {
+            break;
+        }
+        cap = next;
+    }
+    None
+}
+
+/// Programs single-vector physical-destination PCI MSI on `(bus, dev, func)` targeting
+/// `dest_apic_id` and IDT `vector`, clearing MSI-X Enable if present and setting PCI INTx Disable.
+/// Returns `None` when the device has no MSI capability or parameters fail validation.
+pub(crate) fn enable_msi(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    vector: u8,
+    dest_apic_id: u32,
+) -> Option<cranos_runtime::net_irq::PciMsiInfo> {
+    use cranos_runtime::net_irq::{
+        MsiAddrData, PCI_CAP_ID_MSI, PCI_CAP_ID_MSIX, PciMsiInfo, PciMsiLayout,
+    };
+
+    let addr_data = MsiAddrData::for_bsp_physical(vector, dest_apic_id)?;
+    let cap_offset = find_capability(bus, dev, func, PCI_CAP_ID_MSI)?;
+    let raw_ctrl = pci_read16(bus, dev, func, cap_offset + 2);
+    let layout = PciMsiLayout::decode(cap_offset, raw_ctrl)?;
+
+    // Ensure MSI-X is disabled before enabling MSI on dual-capability NICs (e.g. Intel 82574L).
+    if let Some(msix_cap) = find_capability(bus, dev, func, PCI_CAP_ID_MSIX) {
+        let msix_ctrl = pci_read16(bus, dev, func, msix_cap + 2);
+        if (msix_ctrl & (1 << 15)) != 0 {
+            pci_write16(
+                bus,
+                dev,
+                func,
+                msix_cap + 2,
+                PciMsiLayout::disable_msix_ctrl(msix_ctrl),
+            );
+        }
+    }
+
+    // Disable MSI while reprogramming message address, data, and per-vector mask.
+    pci_write16(
+        bus,
+        dev,
+        func,
+        layout.ctrl_offset(),
+        PciMsiLayout::disable_ctrl(raw_ctrl),
+    );
+    pci_write32(bus, dev, func, layout.addr_lo_offset(), addr_data.addr_lo);
+    if let Some(hi_off) = layout.addr_hi_offset() {
+        pci_write32(bus, dev, func, hi_off, addr_data.addr_hi);
+    }
+    pci_write16(bus, dev, func, layout.data_offset(), addr_data.data);
+    if let Some(mask_off) = layout.mask_offset() {
+        pci_write32(bus, dev, func, mask_off, 0);
+    }
+
+    // Ensure Memory Space + Bus Master + INTx Disable are set without touching PCI Status.
+    let cmd = pci_read16(bus, dev, func, 0x04);
+    pci_write16(bus, dev, func, 0x04, PciMsiLayout::pci_cmd_for_msi(cmd));
+
+    pci_write16(
+        bus,
+        dev,
+        func,
+        layout.ctrl_offset(),
+        PciMsiLayout::enable_single_vector_ctrl(raw_ctrl),
+    );
+
+    Some(PciMsiInfo {
+        cap_offset: layout.cap_offset,
+        is_64bit: layout.is_64bit,
+        per_vector_masking: layout.per_vector_masking,
+        vector,
+        dest_apic_id,
+    })
+}
+
+/// Disables PCI MSI delivery on `(bus, dev, func)` if an MSI capability is present.
+pub(crate) fn disable_msi(bus: u8, dev: u8, func: u8) {
+    use cranos_runtime::net_irq::{PCI_CAP_ID_MSI, PciMsiLayout};
+
+    if let Some(cap_offset) = find_capability(bus, dev, func, PCI_CAP_ID_MSI) {
+        let raw_ctrl = pci_read16(bus, dev, func, cap_offset + 2);
+        pci_write16(
+            bus,
+            dev,
+            func,
+            cap_offset + 2,
+            PciMsiLayout::disable_ctrl(raw_ctrl),
+        );
+    }
 }
 
 /// The inventory lives for the entire boot. Keep the lock only for publication

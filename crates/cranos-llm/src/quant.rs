@@ -2871,6 +2871,91 @@ mod simd_x86 {
             i += 1;
         }
     }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn convert_f32_to_bf16_le_avx2(src: *const f32, dst: *mut u8, len: usize) {
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFFu32 as i32);
+        let inf_bits = _mm256_set1_epi32(0x7F80_0000u32 as i32);
+        let c_7fff = _mm256_set1_epi32(0x0000_7FFF);
+        let c_one = _mm256_set1_epi32(1);
+        let c_qnan = _mm256_set1_epi32(0x0040);
+        let shuf = _mm256_setr_epi8(
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13,
+            -1, -1, -1, -1, -1, -1, -1, -1,
+        );
+        let mut i = 0usize;
+        while i + 8 <= len {
+            let v = _mm256_loadu_si256(src.add(i) as *const __m256i);
+            let abs = _mm256_and_si256(v, abs_mask);
+            let is_nan = _mm256_cmpgt_epi32(abs, inf_bits);
+            let hi = _mm256_srli_epi32::<16>(v);
+            let lsb = _mm256_and_si256(hi, c_one);
+            let rounded = _mm256_srli_epi32::<16>(_mm256_add_epi32(_mm256_add_epi32(v, c_7fff), lsb));
+            let nan_val = _mm256_or_si256(hi, c_qnan);
+            let res32 = _mm256_blendv_epi8(rounded, nan_val, is_nan);
+            let packed = _mm256_shuffle_epi8(res32, shuf);
+            let lo64 = _mm256_castsi256_si128(packed);
+            let hi64 = _mm256_extracti128_si256::<1>(packed);
+            _mm_storeu_si128(dst.add(i * 2) as *mut __m128i, _mm_unpacklo_epi64(lo64, hi64));
+            i += 8;
+        }
+        while i < len {
+            let h = super::f32_to_bf16_rne(*src.add(i)).to_le_bytes();
+            *dst.add(i * 2) = h[0];
+            *dst.add(i * 2 + 1) = h[1];
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn quantize_f32_row_to_raw_q8_0_avx2(src: *const f32, dst: *mut u8, nb: usize) {
+        let sign_bit = _mm256_set1_ps(-0.0);
+        let half = _mm256_set1_ps(0.5);
+        let c_min = _mm256_set1_epi32(-127);
+        let c_max = _mm256_set1_epi32(127);
+        for b in 0..nb {
+            let s = src.add(b * 32);
+            let v0 = _mm256_loadu_ps(s);
+            let v1 = _mm256_loadu_ps(s.add(8));
+            let v2 = _mm256_loadu_ps(s.add(16));
+            let v3 = _mm256_loadu_ps(s.add(24));
+
+            let mut m = _mm256_setzero_ps();
+            m = _mm256_max_ps(_mm256_andnot_ps(sign_bit, v0), m);
+            m = _mm256_max_ps(_mm256_andnot_ps(sign_bit, v1), m);
+            m = _mm256_max_ps(_mm256_andnot_ps(sign_bit, v2), m);
+            m = _mm256_max_ps(_mm256_andnot_ps(sign_bit, v3), m);
+            let m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps::<1>(m));
+            let m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            let amax = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps::<1>(m2, m2)));
+
+            let d = amax / 127.0;
+            let d_h = _mm_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm_set_ss(d));
+            let d_u16 = (_mm_extract_epi16::<0>(d_h) as u16).to_le_bytes();
+            let out = dst.add(b * 34);
+            *out = d_u16[0];
+            *out.add(1) = d_u16[1];
+
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let vinv = _mm256_set1_ps(inv);
+
+            let quant8 = |v: __m256| -> __m256i {
+                let sc = _mm256_mul_ps(v, vinv);
+                let sh = _mm256_or_ps(half, _mm256_and_ps(sc, sign_bit));
+                let r = _mm256_cvttps_epi32(_mm256_add_ps(sc, sh));
+                _mm256_max_epi32(c_min, _mm256_min_epi32(c_max, r))
+            };
+            let q0 = quant8(v0);
+            let q1 = quant8(v1);
+            let q2 = quant8(v2);
+            let q3 = quant8(v3);
+
+            let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(q0, q1));
+            let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(q2, q3));
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
+            _mm256_storeu_si256(out.add(2) as *mut __m256i, packed);
+        }
+    }
 }
 
 /// Computes `out[r - row_start] = dot(W[r], x)` for rows `row_start..row_end`.
@@ -3583,6 +3668,107 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16], caps: SimdCaps) {
     let _ = caps;
     for i in 0..src.len() {
         dst[i] = crate::math::f32_to_f16(src[i]);
+    }
+}
+
+/// Converts a single `f32` to IEEE-754 `bf16` using round-to-nearest-even with quiet-NaN preservation.
+#[inline]
+pub fn f32_to_bf16_rne(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let is_nan = (bits & 0x7FFF_FFFF) > 0x7F80_0000;
+    let hi = (bits >> 16) as u16;
+    let lsb = (bits >> 16) & 1;
+    let rounded = (bits.wrapping_add(0x7FFF + lsb) >> 16) as u16;
+    if is_nan { hi | 0x0040 } else { rounded }
+}
+
+/// Converts `src` floats into little-endian `bf16` bytes (`dst.len() >= src.len() * 2`),
+/// bit-exact with [`f32_to_bf16_rne`] (AVX2-accelerated on x86-64).
+pub fn f32_slice_to_bf16_le(src: &[f32], dst: &mut [u8], caps: SimdCaps) {
+    let len = src.len().min(dst.len() / 2);
+    if len == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 {
+        unsafe { simd_x86::convert_f32_to_bf16_le_avx2(src.as_ptr(), dst.as_mut_ptr(), len) };
+        return;
+    }
+    let _ = caps;
+    let (s_chunks, s_rem) = src[..len].as_chunks::<4>();
+    let (d_chunks, d_rem) = dst[..len * 2].as_chunks_mut::<8>();
+    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+        let h0 = f32_to_bf16_rne(sc[0]).to_le_bytes();
+        let h1 = f32_to_bf16_rne(sc[1]).to_le_bytes();
+        let h2 = f32_to_bf16_rne(sc[2]).to_le_bytes();
+        let h3 = f32_to_bf16_rne(sc[3]).to_le_bytes();
+        dc[0] = h0[0];
+        dc[1] = h0[1];
+        dc[2] = h1[0];
+        dc[3] = h1[1];
+        dc[4] = h2[0];
+        dc[5] = h2[1];
+        dc[6] = h3[0];
+        dc[7] = h3[1];
+    }
+    for (j, &v) in s_rem.iter().enumerate() {
+        let h = f32_to_bf16_rne(v).to_le_bytes();
+        d_rem[j * 2] = h[0];
+        d_rem[j * 2 + 1] = h[1];
+    }
+}
+
+#[inline]
+fn round_f32_to_i8_q8(v: f32) -> i8 {
+    let bias = f32::from_bits(0x3F00_0000 | (v.to_bits() & 0x8000_0000));
+    ((v + bias) as i32).clamp(-127, 127) as i8
+}
+
+/// Quantizes `src` (`nb * 32` floats) into raw GGML `Q8_0` blocks (`nb * 34` bytes: 2-byte F16
+/// scale + 32 `i8` weights) using caller-owned scratch slices with zero heap allocations.
+pub fn quantize_f32_row_to_raw_q8_0(
+    src: &[f32],
+    dst_q8: &mut [u8],
+    d_vals: &mut [f32],
+    d_f16: &mut [u16],
+    caps: SimdCaps,
+) {
+    let nb = (src.len() / 32).min(dst_q8.len() / 34);
+    if nb == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma && caps.f16c {
+        unsafe { simd_x86::quantize_f32_row_to_raw_q8_0_avx2(src.as_ptr(), dst_q8.as_mut_ptr(), nb) };
+        return;
+    }
+    let nb = nb.min(d_vals.len()).min(d_f16.len());
+    let (s_blks, _) = src[..nb * 32].as_chunks::<32>();
+    for (blk, dv) in s_blks.iter().zip(&mut d_vals[..nb]) {
+        let mut amax = 0.0f32;
+        for &v in blk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        *dv = amax / 127.0;
+    }
+    f32_to_f16_slice(&d_vals[..nb], &mut d_f16[..nb], caps);
+    let (d_blks, _) = dst_q8[..nb * 34].as_chunks_mut::<34>();
+    for (((blk, dst), &dv), &df) in s_blks
+        .iter()
+        .zip(d_blks.iter_mut())
+        .zip(&d_vals[..nb])
+        .zip(&d_f16[..nb])
+    {
+        let fb = df.to_le_bytes();
+        dst[0] = fb[0];
+        dst[1] = fb[1];
+        let inv = if dv > 0.0 { 1.0 / dv } else { 0.0 };
+        for (dst_q, &v) in dst[2..34].iter_mut().zip(blk) {
+            *dst_q = round_f32_to_i8_q8(v * inv) as u8;
+        }
     }
 }
 

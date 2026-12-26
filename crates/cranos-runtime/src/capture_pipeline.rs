@@ -12,7 +12,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
@@ -659,6 +659,31 @@ pub struct EncodedMediaChunk<'a> {
     pub redaction_applied: bool,
 }
 
+/// Compact zero-allocation counters returned when a chunk is recorded cleanly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedChunkStats {
+    /// Cumulative video frames encoded so far.
+    pub frames_encoded: u64,
+    /// Cumulative encoded media + container header bytes written so far.
+    pub bytes_written: u64,
+    /// Number of redaction masks active during this chunk (`<= redaction_masks_out.len()`).
+    pub redacted_regions: usize,
+}
+
+/// Zero-allocation outcome returned by [`CapturePipeline::push_encoded_chunk_into`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingChunkStatus {
+    /// Chunk was accepted cleanly; active redaction masks were written into caller's scratch slice.
+    Recorded(RecordedChunkStats),
+    /// Free disk headroom fell below reserve; pipeline flushed trailer and closed cleanly.
+    AutoFinalized {
+        /// Completed capture receipt with `LowDiskSpaceFinalized`.
+        receipt: CaptureReceipt,
+        /// Reason for automatic graceful termination.
+        stop_reason: StopReason,
+    },
+}
+
 /// Outcome returned by [`CapturePipeline::push_encoded_chunk`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordingChunkOutcome {
@@ -1020,6 +1045,49 @@ impl CapturePipeline {
         free_bytes_remaining: u64,
         surfaces: &[VisibleSurfaceDescriptor],
     ) -> Result<RecordingChunkOutcome, CapturePipelineError> {
+        let mut redaction_masks = Vec::new();
+        let status = self.push_encoded_chunk_inner(
+            chunk,
+            free_bytes_remaining,
+            surfaces,
+            &mut redaction_masks,
+        )?;
+        Ok(match status {
+            RecordingChunkStatus::Recorded(stats) => RecordingChunkOutcome::Recorded {
+                frames_encoded: stats.frames_encoded,
+                bytes_written: stats.bytes_written,
+                redaction_masks,
+            },
+            RecordingChunkStatus::AutoFinalized {
+                receipt,
+                stop_reason,
+            } => RecordingChunkOutcome::AutoFinalized {
+                receipt,
+                redaction_masks,
+                stop_reason,
+            },
+        })
+    }
+
+    /// Zero-allocation steady-state variant of [`Self::push_encoded_chunk`] that clears and reuses
+    /// caller-owned `redaction_masks_out` across frames.
+    pub fn push_encoded_chunk_into(
+        &mut self,
+        chunk: EncodedMediaChunk<'_>,
+        free_bytes_remaining: u64,
+        surfaces: &[VisibleSurfaceDescriptor],
+        redaction_masks_out: &mut Vec<RedactionMask>,
+    ) -> Result<RecordingChunkStatus, CapturePipelineError> {
+        self.push_encoded_chunk_inner(chunk, free_bytes_remaining, surfaces, redaction_masks_out)
+    }
+
+    fn push_encoded_chunk_inner(
+        &mut self,
+        chunk: EncodedMediaChunk<'_>,
+        free_bytes_remaining: u64,
+        surfaces: &[VisibleSurfaceDescriptor],
+        redaction_masks: &mut Vec<RedactionMask>,
+    ) -> Result<RecordingChunkStatus, CapturePipelineError> {
         let Some(rt) = self.active_recording.as_ref() else {
             return Err(CapturePipelineError::NoMatchingRecording);
         };
@@ -1050,7 +1118,12 @@ impl CapturePipeline {
             ));
         }
 
-        let redaction_masks = collect_redaction_masks(rt.summary.source, rt.capture_rect, surfaces);
+        collect_redaction_masks_into(
+            rt.summary.source,
+            rt.capture_rect,
+            surfaces,
+            redaction_masks,
+        );
         if matches!(chunk.kind, MediaChunkKind::VideoFrame)
             && !redaction_masks.is_empty()
             && !chunk.redaction_applied
@@ -1069,9 +1142,8 @@ impl CapturePipeline {
             let stop_reason = StopReason::LowDiskSpaceFinalized;
             let end_ms = chunk.timestamp_ms.max(rt.last_frame_ms);
             let receipt = self.finalize_active_session(end_ms, MP4_TRAILER_BYTES, stop_reason)?;
-            return Ok(RecordingChunkOutcome::AutoFinalized {
+            return Ok(RecordingChunkStatus::AutoFinalized {
                 receipt,
-                redaction_masks,
                 stop_reason,
             });
         }
@@ -1097,13 +1169,20 @@ impl CapturePipeline {
         }
         let frames_encoded = rt.summary.frames_encoded;
         let bytes_written = rt.summary.bytes_written;
-        self.state = PipelineState::Recording(rt.summary.clone());
+        if let PipelineState::Recording(state_summary) = &mut self.state {
+            state_summary.frames_encoded = frames_encoded;
+            state_summary.audio_chunks = rt.summary.audio_chunks;
+            state_summary.bytes_written = bytes_written;
+            state_summary.redacted_regions = rt.summary.redacted_regions;
+        } else {
+            self.state = PipelineState::Recording(rt.summary.clone());
+        }
 
-        Ok(RecordingChunkOutcome::Recorded {
+        Ok(RecordingChunkStatus::Recorded(RecordedChunkStats {
             frames_encoded,
             bytes_written,
-            redaction_masks,
-        })
+            redacted_regions: redaction_masks.len(),
+        }))
     }
 
     /// Gracefully finalizes the active recording by flushing `trailer_bytes` and issuing a receipt.
@@ -1213,16 +1292,31 @@ impl CapturePipeline {
         source: CaptureSource,
         unix_secs: u64,
     ) -> Result<String, CapturePipelineError> {
-        let stamp = format_utc_stamp(unix_secs)?;
-        let dir = format!("{}/{}", self.policy.capture_root, kind.subdir());
-        let base = format!("{}-{stamp}", source.filename_prefix());
+        let dt = parse_utc_date_time(unix_secs)?;
+        let mut candidate = String::with_capacity(self.policy.capture_root.len() + 64);
+        let _ = write!(
+            candidate,
+            "{}/{}/{}-{:04}{:02}{:02}-{:02}{:02}{:02}",
+            self.policy.capture_root,
+            kind.subdir(),
+            source.filename_prefix(),
+            dt.year,
+            dt.month,
+            dt.day,
+            dt.hour,
+            dt.minute,
+            dt.second
+        );
+        let stem_len = candidate.len();
         let ext = kind.extension();
-        let primary = format!("{dir}/{base}.{ext}");
-        if !self.ledger.iter().any(|r| r.canonical_path == primary) {
-            return Ok(primary);
+        candidate.push('.');
+        candidate.push_str(ext);
+        if !self.ledger.iter().any(|r| r.canonical_path == candidate) {
+            return Ok(candidate);
         }
         for seq in 1u32..=999 {
-            let candidate = format!("{dir}/{base}-{seq:02}.{ext}");
+            candidate.truncate(stem_len);
+            let _ = write!(candidate, "-{seq:02}.{ext}");
             if !self.ledger.iter().any(|r| r.canonical_path == candidate) {
                 return Ok(candidate);
             }
@@ -1234,21 +1328,28 @@ impl CapturePipeline {
 
     /// Encodes the gallery ledger into a CRC32-protected `CRNCAP01` persistence document.
     pub fn encode_ledger(&self) -> String {
-        let receipts: Vec<CaptureReceipt> = self.ledger.iter().cloned().collect();
-        encode_ledger_snapshot(&CaptureLedgerSnapshot {
-            next_receipt_id: self.next_receipt_id,
-            receipts,
-        })
+        let mut body = String::with_capacity(32 + self.ledger.len() * 160);
+        let mut out = String::with_capacity(body.capacity() + 32);
+        self.encode_ledger_into(&mut body, &mut out);
+        out
+    }
+
+    /// Zero-allocation steady-state encoder that streams the gallery ledger into caller-owned
+    /// `body_scratch` and `out` buffers (`0` allocations once buffers have grown).
+    pub fn encode_ledger_into(&self, body_scratch: &mut String, out: &mut String) {
+        write_ledger_body(self.next_receipt_id, self.ledger.iter(), body_scratch);
+        finalize_ledger_envelope(body_scratch, out);
     }
 }
 
-/// Evaluates visible protected/lock-screen surfaces intersecting `capture_rect` for `source`.
-pub fn collect_redaction_masks(
+/// Zero-allocation variant of [`collect_redaction_masks`] clearing and reusing caller's `out` vector.
+pub fn collect_redaction_masks_into(
     source: CaptureSource,
     capture_rect: CaptureRect,
     surfaces: &[VisibleSurfaceDescriptor],
-) -> Vec<RedactionMask> {
-    let mut masks = Vec::new();
+    out: &mut Vec<RedactionMask>,
+) {
+    out.clear();
     for surf in surfaces {
         let reason = if surf.lock_screen_active {
             RedactionReason::LockScreenActive
@@ -1273,15 +1374,24 @@ pub fn collect_redaction_masks(
             continue;
         }
 
-        let candidate_bounds = surf.bounds;
-        if let Some(clipped) = capture_rect.intersect(candidate_bounds) {
-            masks.push(RedactionMask {
+        if let Some(clipped) = capture_rect.intersect(surf.bounds) {
+            out.push(RedactionMask {
                 surface_id: surf.surface_id,
                 rect: clipped,
                 reason,
             });
         }
     }
+}
+
+/// Evaluates visible protected/lock-screen surfaces intersecting `capture_rect` for `source`.
+pub fn collect_redaction_masks(
+    source: CaptureSource,
+    capture_rect: CaptureRect,
+    surfaces: &[VisibleSurfaceDescriptor],
+) -> Vec<RedactionMask> {
+    let mut masks = Vec::new();
+    collect_redaction_masks_into(source, capture_rect, surfaces, &mut masks);
     masks
 }
 
@@ -1329,18 +1439,42 @@ pub fn apply_redaction_masks_rgba(
     Ok(())
 }
 
+/// Encodes a [`CaptureLedgerSnapshot`] into caller-owned `body_scratch` and `out` buffers with
+/// zero steady-state allocations.
+pub fn encode_ledger_snapshot_into(
+    snap: &CaptureLedgerSnapshot,
+    body_scratch: &mut String,
+    out: &mut String,
+) {
+    write_ledger_body(snap.next_receipt_id, snap.receipts.iter(), body_scratch);
+    finalize_ledger_envelope(body_scratch, out);
+}
+
 /// Encodes a [`CaptureLedgerSnapshot`] into the CRC32-protected `CRNCAP01` text schema.
 pub fn encode_ledger_snapshot(snap: &CaptureLedgerSnapshot) -> String {
-    let mut body = format!("NEXT_ID {}\n", snap.next_receipt_id.max(1));
-    for r in &snap.receipts {
+    let mut body = String::with_capacity(32 + snap.receipts.len() * 160);
+    let mut out = String::with_capacity(body.capacity() + 32);
+    encode_ledger_snapshot_into(snap, &mut body, &mut out);
+    out
+}
+
+fn write_ledger_body<'a>(
+    next_receipt_id: u64,
+    receipts: impl Iterator<Item = &'a CaptureReceipt>,
+    body: &mut String,
+) {
+    body.clear();
+    let _ = writeln!(body, "NEXT_ID {}", next_receipt_id.max(1));
+    for r in receipts {
         let audio = r.audio_mix.map_or("none", |m| m.as_str());
         let stop = r.stop_reason.map_or("none", |s| s.as_str());
-        body.push_str(&format!(
-            "RECEIPT {} {} {} {} {} {} {} {} {} {} {} {}\n",
-            r.id,
-            r.kind.as_str(),
-            percent_encode(&r.source_summary),
-            percent_encode(&r.canonical_path),
+        let _ = write!(body, "RECEIPT {} {} ", r.id, r.kind.as_str());
+        write_percent_encoded(body, &r.source_summary);
+        body.push(' ');
+        write_percent_encoded(body, &r.canonical_path);
+        let _ = writeln!(
+            body,
+            " {} {} {} {} {} {} {} {}",
             r.width,
             r.height,
             r.duration_ms,
@@ -1348,11 +1482,17 @@ pub fn encode_ledger_snapshot(snap: &CaptureLedgerSnapshot) -> String {
             r.sha256_hex,
             r.redacted_regions,
             audio,
-            stop,
-        ));
+            stop
+        );
     }
+}
+
+fn finalize_ledger_envelope(body: &str, out: &mut String) {
     let crc = crc32_ieee(body.as_bytes());
-    format!("{LEDGER_MAGIC}\ncrc32={crc:08x}\n{body}")
+    out.clear();
+    out.reserve(LEDGER_MAGIC.len() + 18 + body.len());
+    let _ = write!(out, "{LEDGER_MAGIC}\ncrc32={crc:08x}\n");
+    out.push_str(body);
 }
 
 /// Parses and validates a CRC32-protected `CRNCAP01` ledger payload.
@@ -1728,16 +1868,13 @@ fn resolve_capture_rect(
     Ok(rect)
 }
 
-fn format_utc_stamp(unix_secs: u64) -> Result<String, CapturePipelineError> {
+fn parse_utc_date_time(unix_secs: u64) -> Result<DateTime, CapturePipelineError> {
     let unix_i64 = i64::try_from(unix_secs).map_err(|_| CapturePipelineError::InvalidTimestamp)?;
     let dt = DateTime::from_unix(unix_i64);
     if !(1970..=9999).contains(&dt.year) {
         return Err(CapturePipelineError::InvalidTimestamp);
     }
-    Ok(format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
-        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-    ))
+    Ok(dt)
 }
 
 fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipelineError> {
@@ -1777,13 +1914,36 @@ fn decode_receipt_line(
     line: &str,
     next_receipt_id: u64,
 ) -> Result<CaptureReceipt, CapturePipelineError> {
-    let fields: Vec<&str> = line.split(' ').collect();
-    if fields.len() != 13 || fields[0] != "RECEIPT" {
+    let mut fields = line.split(' ');
+    let mut next_field = || {
+        fields.next().ok_or(CapturePipelineError::CorruptLedger(
+            "invalid RECEIPT record",
+        ))
+    };
+    if next_field()? != "RECEIPT" {
         return Err(CapturePipelineError::CorruptLedger(
             "invalid RECEIPT record",
         ));
     }
-    let id = fields[1]
+    let f1 = next_field()?;
+    let f2 = next_field()?;
+    let f3 = next_field()?;
+    let f4 = next_field()?;
+    let f5 = next_field()?;
+    let f6 = next_field()?;
+    let f7 = next_field()?;
+    let f8 = next_field()?;
+    let f9 = next_field()?;
+    let f10 = next_field()?;
+    let f11 = next_field()?;
+    let f12 = next_field()?;
+    if fields.next().is_some() {
+        return Err(CapturePipelineError::CorruptLedger(
+            "invalid RECEIPT record",
+        ));
+    }
+
+    let id = f1
         .parse::<u64>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid receipt id"))?;
     if id == 0 || id >= next_receipt_id {
@@ -1791,19 +1951,19 @@ fn decode_receipt_line(
             "receipt id out of range",
         ));
     }
-    let kind = CaptureArtifactKind::parse(fields[2])
+    let kind = CaptureArtifactKind::parse(f2)
         .ok_or(CapturePipelineError::CorruptLedger("unknown artifact kind"))?;
-    let source_summary = percent_decode(fields[3])?;
-    let canonical_path = canonicalize_strict_capture_path(&percent_decode(fields[4])?)?;
+    let source_summary = percent_decode(f3)?;
+    let canonical_path = canonicalize_strict_capture_path(&percent_decode(f4)?)?;
     if canonical_path == "/" {
         return Err(CapturePipelineError::CorruptLedger(
             "receipt path cannot be '/'",
         ));
     }
-    let width = fields[5]
+    let width = f5
         .parse::<u32>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid width"))?;
-    let height = fields[6]
+    let height = f6
         .parse::<u32>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid height"))?;
     if width == 0 || height == 0 || width > MAX_CAPTURE_WIDTH || height > MAX_CAPTURE_HEIGHT {
@@ -1811,10 +1971,10 @@ fn decode_receipt_line(
             "receipt dimensions out of bounds",
         ));
     }
-    let duration_ms = fields[7]
+    let duration_ms = f7
         .parse::<u64>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid duration_ms"))?;
-    let bytes = fields[8]
+    let bytes = f8
         .parse::<u64>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid byte length"))?;
     if bytes == 0 || bytes > MAX_ARTIFACT_BYTES {
@@ -1822,30 +1982,26 @@ fn decode_receipt_line(
             "receipt byte length out of bounds",
         ));
     }
-    if fields[9].len() != 64
-        || !fields[9]
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if f9.len() != 64 || !f9.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(CapturePipelineError::CorruptLedger("invalid sha256 hex"));
     }
-    let sha256_hex = String::from(fields[9]);
-    let redacted_regions = fields[10]
+    let sha256_hex = String::from(f9);
+    let redacted_regions = f10
         .parse::<usize>()
         .map_err(|_| CapturePipelineError::CorruptLedger("invalid redacted_regions"))?;
-    let audio_mix = if fields[11] == "none" {
+    let audio_mix = if f11 == "none" {
         None
     } else {
         Some(
-            AudioCaptureMix::parse(fields[11])
+            AudioCaptureMix::parse(f11)
                 .ok_or(CapturePipelineError::CorruptLedger("unknown audio_mix"))?,
         )
     };
-    let stop_reason = if fields[12] == "none" {
+    let stop_reason = if f12 == "none" {
         None
     } else {
         Some(
-            StopReason::parse(fields[12])
+            StopReason::parse(f12)
                 .ok_or(CapturePipelineError::CorruptLedger("unknown stop_reason"))?,
         )
     };
@@ -1881,9 +2037,8 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn percent_encode(raw: &str) -> String {
+fn write_percent_encoded(out: &mut String, raw: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':') {
             out.push(b as char);
@@ -1893,11 +2048,13 @@ fn percent_encode(raw: &str) -> String {
             out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
-    out
 }
 
 fn percent_decode(raw: &str) -> Result<String, CapturePipelineError> {
     let bytes = raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Ok(String::from(raw));
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {

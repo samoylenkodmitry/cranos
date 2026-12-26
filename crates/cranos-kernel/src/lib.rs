@@ -634,7 +634,10 @@ fn hold_live_canvas_until_input(hw_fb: &mut fb::Framebuffer) {
             break;
         }
         power::tick(false);
-        smp::idle_wait_tick();
+        if net::arm_rx_irq_for_idle() {
+            smp::idle_wait_tick();
+            net::on_idle_wake();
+        }
     }
 }
 
@@ -7302,7 +7305,10 @@ fn kernel_main(
                 memory_check::turn();
                 memory_check::tell(&shared);
             }
-            smp::idle_wait_tick();
+            if net::arm_rx_irq_for_idle() {
+                smp::idle_wait_tick();
+                net::on_idle_wake();
+            }
         }
     }
 }

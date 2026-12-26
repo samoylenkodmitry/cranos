@@ -359,7 +359,7 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     use cranos_boot_info::{
         BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, PixelFormat,
         board_key::BoardKey,
-        slots::{BootInfoV2, BootUpdate, FirmwareRandom, HibernateLocation, LoaderTiming},
+        slots::{BootInfoV2, BootUpdate, FirmwareRandom, HibernateLocation, LoaderTiming, FirmwareExit},
     };
 
     // Zero (legacy loaders), unknown tags, and out-of-range payloads all decode to 0.
@@ -433,6 +433,7 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
         firmware_random: FirmwareRandom::new([5; 64]),
         board_key: BoardKey::NONE,
         loader_timing: LoaderTiming::NONE,
+        firmware_exit: FirmwareExit::NONE,
     };
     let ptr = page.0.as_mut_ptr() as *mut BootInfoV2;
     unsafe { ptr.write(old_v2) };
@@ -449,6 +450,7 @@ fn tagged_trial_watchdog_word_preserves_boot_info_v2_abi_with_poisoned_tail() {
     assert!(read_back.firmware_random.bytes().is_none());
     assert!(read_back.board_key.take().is_none());
     assert!(read_back.loader_timing.get().is_none());
+    assert!(read_back.firmware_exit.get().is_none());
     assert_eq!(FirmwareRandom::new([5; 64]).bytes(), Some(&[5; 64]));
     assert!(LoaderTiming::new(10, 20, 30, 40, 50, 60).get().is_some());
     assert!(LoaderTiming::new(10, 20, 15, 40, 50, 60).get().is_none());

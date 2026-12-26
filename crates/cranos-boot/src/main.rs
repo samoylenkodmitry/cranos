@@ -2,6 +2,7 @@
 #![no_main]
 
 mod board_key;
+mod drivers;
 mod elf;
 mod paging;
 mod pci;
@@ -17,7 +18,7 @@ use cranos_boot_info::bad_memory::{self, BadPages};
 use cranos_boot_info::board_key::{BoardKey, RETIRE_FILE, Retired};
 use cranos_boot_info::{
     BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, KERNEL_STACK_TOP, MemoryKind, MemoryRegion,
-    PixelFormat, UefiBootEntry, slots::{FirmwareRandom, HibernateLocation, LoaderTiming},
+    PixelFormat, UefiBootEntry, slots::{FirmwareExit, FirmwareRandom, HibernateLocation, LoaderTiming},
 };
 
 use uefi::{
@@ -330,6 +331,8 @@ struct EspConfig {
     /// The keys of the board that a person retired. Each drive can name one.
     retired_keys: [Retired; 4],
     retired_count: usize,
+    /// See [`drivers`].
+    exit_test: bool,
 }
 
 fn parse_ipv4_ascii(s: &str) -> Option<[u8; 4]> {
@@ -457,6 +460,7 @@ fn load_esp_config_and_model(
         static_dns: [0; 4],
         retired_keys: [[0; 24]; 4],
         retired_count: 0,
+        exit_test: false,
     };
     let mut model: Option<LoadedModel> = None;
 
@@ -491,6 +495,7 @@ fn load_esp_config_and_model(
         }
 
         hold_bad_pages(bs, st, root, modules, held);
+        cfg.exit_test |= drivers::test_wanted(root);
         let cranos_dir = open_file_ro(root, "\\EFI\\cranos");
 
         if let Some(dir) = cranos_dir
@@ -1055,6 +1060,12 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         }
     }
 
+    let mut firmware_exit = FirmwareExit::begin();
+    if esp_cfg.exit_test {
+        print_ascii(st, "[cranos-boot] The test of the power-on stops the drivers of the firmware\n");
+        drivers::stop(bs, &mut firmware_exit);
+    }
+
     // Final GetMemoryMap + ExitBootServices retry loop (no allocations inside!).
     let mut region_count: usize;
     loop {
@@ -1107,7 +1118,9 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             region_count += 1;
         }
 
+        let before = cranos_boot_info::timing::stamp();
         let exit_st = (bs.exit_boot_services)(image_handle, map_key);
+        firmware_exit.call(cranos_boot_info::timing::stamp() - before);
         if exit_st == EFI_SUCCESS {
             break;
         }
@@ -1180,6 +1193,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
                 paging_tsc,
                 exit,
             ),
+            firmware_exit,
         });
         board_key.move_to(&mut (*boot_info).board_key);
     }

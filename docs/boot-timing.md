@@ -87,6 +87,43 @@ emulation belong in separate reports. Physical cold starts and warm
 restarts each need a separate set of samples. The desktop must also work
 when a configured service is unavailable.
 
+## The start of the disks
+
+The kernel stops each NVMe disk and starts it again with its own queues. All disks do this at the same time. The start
+waits for the slowest one. The log has a line for each disk:
+
+```
+[nvme] 00:03.0 stopped after 12 us, ready after 60 us, gave its data after 300 us
+```
+
+## The end of the firmware
+
+`ExitBootServices` runs code of the firmware. On the test laptop the loader needs 25 ms before this call. The memory map
+and the call then need about 113 ms. CranOS writes the time of each call into its log. This line comes from the emulator:
+
+```
+[firmware-exit] calls=1 us=95264
+```
+
+A test for one power-on shows which driver of the firmware needs this time. Write the file `EXITTEST` into the folder
+`EFI/cranos` of the boot partition and start the computer again. The loader deletes the file first. It then stops the
+drivers of the firmware for the USB, NVMe, SATA and network controllers and measures each kind. The line then has the
+number of the controllers and the time in microseconds:
+
+```
+[firmware-exit] calls=1 us=12332 USB=1:327 NVMe=1:6461 SATA=1:2711 network=1:82806
+```
+
+In the emulator the network card needed most of the time. The sum did not get smaller, so an earlier stop alone saves
+nothing. The test finds the driver, and a setting of the firmware can then leave it out.
+
+The loader does no test when the file cannot leave the disk. A firmware that hangs in the test needs a new power-on.
+CranOS then starts as always, because the file is gone.
+
+```sh
+python3 scripts/test_firmware_exit_boot.py --efi dist/cranos.efi
+```
+
 ## Processor startup
 
 The bootstrap processor sends INIT to each selected processor. It waits

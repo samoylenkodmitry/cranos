@@ -42,6 +42,7 @@ desktop() {
 }
 
 devices() {
+  boot firmware_exit "${efi[@]}"
   boot bad_memory "${efi[@]}" --capture "$tmp/bad-memory"
   timed network "${efi[@]}"
   timed nonblocking_fetch "${efi[@]}"

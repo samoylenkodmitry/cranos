@@ -244,7 +244,7 @@ pub struct BootServices {
         extern "efiapi" fn(timeout: usize, watchdog_code: u64, data_size: usize, watchdog_data: *const u16) -> Status,
     // DriverSupport Services (2)
     pub connect_controller: *const c_void,
-    pub disconnect_controller: *const c_void,
+    pub disconnect_controller: extern "efiapi" fn(controller: Handle, driver: Handle, child: Handle) -> Status,
     // Open and Close Protocol Services (3)
     pub open_protocol: *const c_void,
     pub close_protocol: *const c_void,
@@ -319,7 +319,8 @@ pub struct FileProtocol {
         attributes: u64,
     ) -> Status,
     pub close: extern "efiapi" fn(*mut Self) -> Status,
-    pub delete: *const c_void,
+    /// It closes the file too. A warning means that the file stays.
+    pub delete: extern "efiapi" fn(*mut Self) -> Status,
     pub read: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *mut c_void) -> Status,
     pub write: extern "efiapi" fn(*mut Self, buffer_size: *mut usize, buffer: *const c_void) -> Status,
     pub get_position: *const c_void,

@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::SpinMutex;
 use crate::{cpu, kprintln};
-use cranos_boot_info::slots::LoaderTiming;
+use cranos_boot_info::slots::{FirmwareExit, LoaderTiming};
 use cranos_boot_info::timing::{Handoff, elapsed_us, stamp};
 use cranos_runtime::boot_profile::{ColdBootTrace, RawBootTrace};
 
@@ -140,6 +140,8 @@ pub fn trace_json() -> String {
 
 pub struct Trace {
     handoff: Option<Handoff>,
+    /// The kernel after an update without a restart has no firmware before it.
+    pub firmware_exit: Option<FirmwareExit>,
     entry: u64,
     marks: [(&'static str, u64); 32],
     len: usize,
@@ -159,6 +161,7 @@ impl Trace {
         PHASE_SNAPSHOT.lock().len = 0;
         Self {
             handoff,
+            firmware_exit: None,
             entry,
             marks: [("", 0); 32],
             len: 0,
@@ -225,6 +228,11 @@ impl Trace {
             field(name, base, end);
         }
         kprintln!("{} pci_buses={}", line, pci_buses);
+        if let Some(exit) = self.firmware_exit {
+            let mut line = String::from("[firmware-exit] ");
+            let _ = exit.write(&mut line, hz);
+            kprintln!("{line}");
+        }
         self.len = 0;
     }
 

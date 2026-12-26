@@ -685,25 +685,8 @@ pub fn is_ephemeral_session(entry: &Entry, temporary: bool) -> bool {
 }
 
 #[inline]
-fn contains_ascii_ignore_case(haystack: &str, lower_needle: &[u8]) -> bool {
-    let hb = haystack.as_bytes();
-    if lower_needle.is_empty() {
-        return true;
-    }
-    let Some(first) = lower_needle.first().copied() else {
-        return true;
-    };
-    let n = lower_needle.len();
-    if hb.len() < n {
-        return false;
-    }
-    let limit = hb.len() - n;
-    for i in 0..=limit {
-        if hb[i].to_ascii_lowercase() == first && hb[i..i + n].eq_ignore_ascii_case(lower_needle) {
-            return true;
-        }
-    }
-    false
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    crate::desktop_services_hotpath::find_ascii_ci_pos(haystack.as_bytes(), needle).is_some()
 }
 
 #[inline]
@@ -938,6 +921,31 @@ pub fn synthesize_from_linux_entries(entries: &[Entry]) -> (Vec<ContainerProfile
     synthesize_linux_catalog(entries, &mut LinuxIds::new(&saved))
 }
 
+fn format_profile_label(entry: &Entry) -> String {
+    if entry.vrbus {
+        let img = entry.image();
+        let mut s = String::with_capacity(15 + img.len());
+        s.push_str("VR Container (");
+        s.push_str(img);
+        s.push(')');
+        s
+    } else if let Some(ref grp) = entry.share_group {
+        let img = entry.image();
+        let mut s = String::with_capacity(11 + grp.len() + img.len());
+        s.push_str("Shared: ");
+        s.push_str(grp);
+        s.push_str(" (");
+        s.push_str(img);
+        s.push(')');
+        s
+    } else {
+        let mut s = String::with_capacity(entry.label.len() + 10);
+        s.push_str(&entry.label);
+        s.push_str(" Container");
+        s
+    }
+}
+
 pub fn synthesize_linux_catalog(
     entries: &[Entry],
     ids: &mut LinuxIds<'_>,
@@ -945,20 +953,25 @@ pub fn synthesize_linux_catalog(
     let cap = entries.len();
     let mut profiles: Vec<ContainerProfile> = Vec::with_capacity(cap.min(MAX_CONTAINER_PROFILES));
     let mut apps: Vec<AppRecord> = Vec::with_capacity(cap.min(MAX_APP_RECORDS));
+    let mut prof_slots = [HashSlot::EMPTY; 64];
+    let mut app_slots = [HashSlot::EMPTY; 256];
+    let prof_mask = prof_slots.len() - 1;
+    let app_mask = app_slots.len() - 1;
 
     for entry in entries {
         if !is_catalog_user_entry(entry) {
             continue;
         }
         let prof_id = ids.profile_id(entry);
-        if !profiles.iter().any(|p| p.id == prof_id) && profiles.len() < MAX_CONTAINER_PROFILES {
-            let prof_label = if entry.vrbus {
-                format!("VR Container ({})", entry.image())
-            } else if let Some(ref grp) = entry.share_group {
-                format!("Shared: {grp} ({})", entry.image())
-            } else {
-                format!("{} Container", entry.label)
-            };
+        let prof_hash = fnv1a_32(&[prof_id.as_bytes()]);
+        if profiles.len() < MAX_CONTAINER_PROFILES
+            && find_slot(&prof_slots, prof_mask, prof_hash, |i| {
+                profiles[i].id == prof_id
+            })
+            .is_none()
+        {
+            let new_idx = profiles.len();
+            let prof_label = format_profile_label(entry);
             profiles.push(ContainerProfile {
                 id: prof_id.clone(),
                 label: prof_label,
@@ -986,9 +999,14 @@ pub fn synthesize_linux_catalog(
                 vcpus: entry.vcpus,
                 keep_memory: entry.keep_memory,
             });
+            insert_first_slot(&mut prof_slots, prof_mask, prof_hash, new_idx, |_| false);
         }
         let app_id = ids.app_id(entry.image(), entry.program());
-        if !apps.iter().any(|a| a.id == app_id) && apps.len() < MAX_APP_RECORDS {
+        let app_hash = fnv1a_32(&[app_id.as_bytes()]);
+        if apps.len() < MAX_APP_RECORDS
+            && find_slot(&app_slots, app_mask, app_hash, |i| apps[i].id == app_id).is_none()
+        {
+            let new_idx = apps.len();
             let backend = if entry.program() == "steam" || entry.program().contains("wine") {
                 AppBackend::LinuxWine
             } else {
@@ -1005,6 +1023,7 @@ pub fn synthesize_linux_catalog(
                 steam_app_id: None,
                 library_root: None,
             });
+            insert_first_slot(&mut app_slots, app_mask, app_hash, new_idx, |_| false);
         }
     }
     (profiles, apps)
@@ -1021,6 +1040,28 @@ fn sanitize_single_line(s: &str) -> Result<&str, &'static str> {
     Ok(s)
 }
 
+#[inline]
+fn push_profile_kv(out: &mut String, id: &str, field: &str, value: &str) {
+    out.push_str("profile.");
+    out.push_str(id);
+    out.push('.');
+    out.push_str(field);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+}
+
+#[inline]
+fn push_app_kv(out: &mut String, id: &str, field: &str, value: &str) {
+    out.push_str("app.");
+    out.push_str(id);
+    out.push('.');
+    out.push_str(field);
+    out.push('=');
+    out.push_str(value);
+    out.push('\n');
+}
+
 pub fn encode_profiles(
     profiles: &[ContainerProfile],
     out: &mut String,
@@ -1029,60 +1070,60 @@ pub fn encode_profiles(
         return Err("too many container profiles");
     }
     out.reserve(profiles.len() * 192);
+    let use_hash = profiles.len() > 8;
+    let mut dup_slots = [HashSlot::EMPTY; 64];
+    let dup_mask = dup_slots.len() - 1;
+
     for (i, p) in profiles.iter().enumerate() {
         if !valid_id(&p.id) || !valid_id(&p.image) {
             return Err("invalid container profile id or image");
         }
-        if profiles[..i].iter().any(|prev| prev.id == p.id) {
+        if use_hash {
+            let h = fnv1a_32(&[p.id.as_bytes()]);
+            if find_slot(&dup_slots, dup_mask, h, |prev| profiles[prev].id == p.id).is_some() {
+                return Err("duplicate container profile id");
+            }
+            insert_first_slot(&mut dup_slots, dup_mask, h, i, |_| false);
+        } else if profiles[..i].iter().any(|prev| prev.id == p.id) {
             return Err("duplicate container profile id");
         }
         let label = sanitize_single_line(&p.label)?;
-        let _ = writeln!(out, "profile.{}.label={}", p.id, label);
-        let _ = writeln!(out, "profile.{}.image={}", p.id, p.image);
-        let _ = writeln!(
-            out,
-            "profile.{}.shared={}",
-            p.id,
-            if p.shared { "on" } else { "off" }
-        );
+        push_profile_kv(out, &p.id, "label", label);
+        push_profile_kv(out, &p.id, "image", &p.image);
+        push_profile_kv(out, &p.id, "shared", if p.shared { "on" } else { "off" });
         if let Some(ref sg) = p.share_group {
-            let _ = writeln!(
-                out,
-                "profile.{}.share_group={}",
-                p.id,
-                sanitize_single_line(sg)?
-            );
+            push_profile_kv(out, &p.id, "share_group", sanitize_single_line(sg)?);
         }
-        let _ = writeln!(
-            out,
-            "profile.{}.persistence={}",
-            p.id,
-            p.persistence.as_str()
-        );
+        push_profile_kv(out, &p.id, "persistence", p.persistence.as_str());
         if let Some(ref hd) = p.home_dir {
-            let _ = writeln!(
-                out,
-                "profile.{}.home_dir={}",
-                p.id,
-                sanitize_single_line(hd)?
-            );
+            push_profile_kv(out, &p.id, "home_dir", sanitize_single_line(hd)?);
         }
         if let Some(id) = p.home {
-            let _ = write!(out, "profile.{}.home=", p.id);
+            out.push_str("profile.");
+            out.push_str(&p.id);
+            out.push_str(".home=");
             crate::linux_app::write_block_volume_hex(id, out);
             out.push('\n');
         }
         if !p.mounts.is_empty() {
-            let _ = write!(out, "profile.{}.mounts=", p.id);
+            out.push_str("profile.");
+            out.push_str(&p.id);
+            out.push_str(".mounts=");
             for (idx, m) in p.mounts.iter().enumerate() {
                 if idx > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{}={}:{}", m.alias, m.host_path, m.mode.as_str());
+                out.push_str(&m.alias);
+                out.push('=');
+                out.push_str(&m.host_path);
+                out.push(':');
+                out.push_str(m.mode.as_str());
             }
             out.push('\n');
         }
-        let _ = write!(out, "profile.{}.caps=", p.id);
+        out.push_str("profile.");
+        out.push_str(&p.id);
+        out.push_str(".caps=");
         let mut first_cap = true;
         for (enabled, tok) in [
             (p.web, "web"),
@@ -1109,23 +1150,31 @@ pub fn encode_profiles(
                 Backend::Hardware => "hardware",
                 Backend::Reference => "reference",
             };
-            let _ = writeln!(out, "profile.{}.render={rs}", p.id);
+            push_profile_kv(out, &p.id, "render", rs);
         }
         if let Some(ovr) = p.openvr {
             let os = match ovr {
                 OpenVrRuntime::OpenComposite => "opencomposite",
                 OpenVrRuntime::SteamVr => "steamvr",
             };
-            let _ = writeln!(out, "profile.{}.openvr={os}", p.id);
+            push_profile_kv(out, &p.id, "openvr", os);
         }
         if p.memory_mib > 0 {
-            let _ = writeln!(out, "profile.{}.ram={}", p.id, p.memory_mib);
+            out.push_str("profile.");
+            out.push_str(&p.id);
+            out.push_str(".ram=");
+            crate::openai_sse::push_u64_dec(out, p.memory_mib as u64);
+            out.push('\n');
         }
         if p.vcpus > 0 {
-            let _ = writeln!(out, "profile.{}.vcpus={}", p.id, p.vcpus);
+            out.push_str("profile.");
+            out.push_str(&p.id);
+            out.push_str(".vcpus=");
+            crate::openai_sse::push_u64_dec(out, p.vcpus as u64);
+            out.push('\n');
         }
         if !p.keep_memory {
-            let _ = writeln!(out, "profile.{}.keep_memory=off", p.id);
+            push_profile_kv(out, &p.id, "keep_memory", "off");
         }
     }
     Ok(())
@@ -1275,40 +1324,37 @@ pub fn encode_apps(apps: &[AppRecord], out: &mut String) -> Result<(), &'static 
         return Err("too many app records");
     }
     out.reserve(apps.len() * 160);
+    let use_hash = apps.len() > 8;
+    let mut dup_slots = [HashSlot::EMPTY; 256];
+    let dup_mask = dup_slots.len() - 1;
+
     for (i, a) in apps.iter().enumerate() {
         if !valid_id(&a.id) {
             return Err("invalid app id");
         }
-        if apps[..i].iter().any(|prev| prev.id == a.id) {
+        if use_hash {
+            let h = fnv1a_32(&[a.id.as_bytes()]);
+            if find_slot(&dup_slots, dup_mask, h, |prev| apps[prev].id == a.id).is_some() {
+                return Err("duplicate app id");
+            }
+            insert_first_slot(&mut dup_slots, dup_mask, h, i, |_| false);
+        } else if apps[..i].iter().any(|prev| prev.id == a.id) {
             return Err("duplicate app id");
         }
-        let _ = writeln!(
-            out,
-            "app.{}.label={}",
-            a.id,
-            sanitize_single_line(&a.label)?
-        );
-        let _ = writeln!(out, "app.{}.source={}", a.id, a.source.as_str());
-        let _ = writeln!(out, "app.{}.backend={}", a.id, a.backend.as_str());
-        let _ = write!(out, "app.{}.target=", a.id);
+        push_app_kv(out, &a.id, "label", sanitize_single_line(&a.label)?);
+        push_app_kv(out, &a.id, "source", a.source.as_str());
+        push_app_kv(out, &a.id, "backend", a.backend.as_str());
+        out.push_str("app.");
+        out.push_str(&a.id);
+        out.push_str(".target=");
         a.container_target.write_encoded(out)?;
         out.push('\n');
-        let _ = writeln!(
-            out,
-            "app.{}.cmd={}",
-            a.id,
-            sanitize_single_line(&a.command)?
-        );
+        push_app_kv(out, &a.id, "cmd", sanitize_single_line(&a.command)?);
         if let Some(ref sid) = a.steam_app_id {
-            let _ = writeln!(
-                out,
-                "app.{}.steam_appid={}",
-                a.id,
-                sanitize_single_line(sid)?
-            );
+            push_app_kv(out, &a.id, "steam_appid", sanitize_single_line(sid)?);
         }
         if let Some(ref root) = a.library_root {
-            let _ = writeln!(out, "app.{}.lib_root={}", a.id, sanitize_single_line(root)?);
+            push_app_kv(out, &a.id, "lib_root", sanitize_single_line(root)?);
         }
     }
     Ok(())
@@ -1372,13 +1418,53 @@ pub struct ResolvedWindowsPlacement {
     pub temporary: bool,
 }
 
-fn normalize_windows_image_path(raw: &str) -> String {
+/// Formats the managed Windows 11 image path for `raw` into `out` with zero heap
+/// allocations when `out` has capacity.
+pub fn normalize_windows_image_path_into(raw: &str, out: &mut String) {
+    out.clear();
     let trimmed = raw.trim();
     if trimmed.contains(":/") {
-        String::from(trimmed)
+        out.push_str(trimmed);
     } else {
-        format!("vol0:/cranos/{trimmed}")
+        out.push_str("vol0:/cranos/");
+        out.push_str(trimmed);
     }
+}
+
+/// Formats the Windows 11 overlay identifier for `(profile_id, temporary)` into `out` with zero
+/// heap allocations when `out` has capacity.
+pub fn write_windows_overlay_id_into(profile_id: &str, temporary: bool, out: &mut String) {
+    out.clear();
+    if temporary {
+        out.push_str("ephemeral:");
+        out.push_str(profile_id);
+    } else {
+        out.push_str(profile_id);
+        out.push_str(".overlay");
+    }
+}
+
+fn normalize_windows_image_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cap = if trimmed.contains(":/") {
+        trimmed.len()
+    } else {
+        13 + trimmed.len()
+    };
+    let mut out = String::with_capacity(cap);
+    normalize_windows_image_path_into(raw, &mut out);
+    out
+}
+
+fn alloc_overlay_id(profile_id: &str, temporary: bool) -> String {
+    let cap = if temporary {
+        10 + profile_id.len()
+    } else {
+        profile_id.len() + 8
+    };
+    let mut out = String::with_capacity(cap);
+    write_windows_overlay_id_into(profile_id, temporary, &mut out);
+    out
 }
 
 /// Returns `true` strictly when `profile` represents a managed Windows VM disk image
@@ -1462,11 +1548,7 @@ pub fn resolve_windows_placement(
                 ));
             }
             let temporary = prof.persistence == LaunchPersistence::Temporary;
-            let overlay_id = if temporary {
-                format!("ephemeral:{}", prof.id)
-            } else {
-                format!("{}.overlay", prof.id)
-            };
+            let overlay_id = alloc_overlay_id(&prof.id, temporary);
             Ok(ResolvedWindowsPlacement {
                 exe_path,
                 profile_id: prof.id.clone(),
@@ -1482,11 +1564,7 @@ pub fn resolve_windows_placement(
                 .find(|p| p.shared && is_windows_vm_profile(p))
             {
                 let temporary = prof.persistence == LaunchPersistence::Temporary;
-                let overlay_id = if temporary {
-                    format!("ephemeral:{}", prof.id)
-                } else {
-                    format!("{}.overlay", prof.id)
-                };
+                let overlay_id = alloc_overlay_id(&prof.id, temporary);
                 Ok(ResolvedWindowsPlacement {
                     exe_path,
                     profile_id: prof.id.clone(),
@@ -1507,8 +1585,10 @@ pub fn resolve_windows_placement(
             }
         }
         ContainerTarget::Dedicated => {
-            let pid = format!("win11_ded_{}", app.id);
-            let overlay_id = format!("{pid}.overlay");
+            let mut pid = String::with_capacity(10 + app.id.len());
+            pid.push_str("win11_ded_");
+            pid.push_str(&app.id);
+            let overlay_id = alloc_overlay_id(&pid, false);
             Ok(ResolvedWindowsPlacement {
                 exe_path,
                 profile_id: pid,
@@ -2394,13 +2474,8 @@ impl CatalogIndex {
     ) {
         out.clear();
         let trimmed = query.trim();
-        let mut lower_query = [0u8; 64];
-        let qlen = trimmed.len().min(lower_query.len());
-        let qbytes = trimmed.as_bytes();
-        for i in 0..qlen {
-            lower_query[i] = qbytes[i].to_ascii_lowercase();
-        }
-        let needle = &lower_query[..qlen];
+        let qlen = trimmed.len().min(64);
+        let needle = &trimmed.as_bytes()[..qlen];
         for (idx, app) in apps.iter().enumerate() {
             if let Some(b) = backend
                 && app.backend != b
@@ -2522,6 +2597,71 @@ impl CatalogIndex {
             }
         }
         Ok(None)
+    }
+
+    /// Resolves full Windows 11 VM placement directly into `out`, reusing all four internal
+    /// `String` capacities for zero heap allocations in steady state.
+    pub fn resolve_windows_placement_into(
+        &self,
+        app: &AppRecord,
+        profiles: &[ContainerProfile],
+        out: &mut ResolvedWindowsPlacement,
+    ) -> Result<(), String> {
+        let target = self.resolve_windows_target_ref(app, profiles)?;
+        assign_str(&mut out.exe_path, target.exe_path);
+        out.shared = target.shared;
+        out.temporary = target.temporary;
+        match target.profile {
+            Some(prof) => {
+                assign_str(&mut out.profile_id, &prof.id);
+                normalize_windows_image_path_into(&prof.image, &mut out.image_path);
+                write_windows_overlay_id_into(&prof.id, target.temporary, &mut out.overlay_id);
+            }
+            None if matches!(app.container_target, ContainerTarget::AnyShared) => {
+                assign_str(&mut out.profile_id, "win11_shared");
+                assign_str(&mut out.image_path, DEFAULT_WIN11_IMAGE_PATH);
+                assign_str(&mut out.overlay_id, "win11_shared.overlay");
+            }
+            None => {
+                out.profile_id.clear();
+                out.profile_id.push_str("win11_ded_");
+                out.profile_id.push_str(&app.id);
+                assign_str(&mut out.image_path, DEFAULT_WIN11_IMAGE_PATH);
+                out.overlay_id.clear();
+                out.overlay_id.push_str(&out.profile_id);
+                out.overlay_id.push_str(".overlay");
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when another Linux app shares `entry`'s persistent folder home in O(apps)
+    /// time with zero heap allocations.
+    pub fn shares_home(
+        &self,
+        entry: &Entry,
+        profiles: &[ContainerProfile],
+        apps: &[AppRecord],
+    ) -> bool {
+        if entry.share_group.is_none()
+            || entry.home_dir.is_none()
+            || entry.vrbus
+            || matches!(
+                entry.program(),
+                "wine" | "steam" | "beatsaber" | "shared" | "pkgbuilder"
+            )
+        {
+            return false;
+        }
+        apps.iter().any(|a| {
+            a.backend == AppBackend::LinuxContainer
+                && a.command != entry.program()
+                && matches!(&a.container_target, ContainerTarget::Assigned(id) if self.find_profile(profiles, id).is_some_and(|p| {
+                    p.image == entry.image()
+                        && p.share_group == entry.share_group
+                        && p.home_dir == entry.home_dir
+                }))
+        })
     }
 
     /// Resolves a borrowed Windows 11 VM placement target in O(1) time with zero heap allocations.

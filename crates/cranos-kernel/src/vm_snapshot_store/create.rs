@@ -7,7 +7,6 @@
 //! leave no torn store behind.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -16,6 +15,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::kernel_policy_endpoints_hotpath::write_snapshot_unmounted_status_json_into;
 use cranos_runtime::snapshot_store_init::{
     CreateActivity, CreatePacer, CreateStep, GuestSample, LINUX_O_TRUNC, RENAME_NOREPLACE,
     STORE_DIR, STORE_PATH, STORE_REL_PATH, STORE_TMP_PATH, STORE_VOL, StoreInitError,
@@ -152,43 +152,34 @@ pub(super) fn note_unavailable(message: String, notify_user: bool) {
         StoreInitPhase::Unavailable { message: prev } => prev != &message,
         _ => true,
     };
-    set_phase(StoreInitPhase::Unavailable { message: message.clone() });
+    if changed {
+        crate::kprintln!("[vm-snapshot-store] {message}");
+    }
+    let post_toast = notify_user && (changed || !NOTIFIED.swap(true, Ordering::AcqRel));
+    let toast_msg = post_toast.then(|| message.clone());
+    set_phase(StoreInitPhase::Unavailable { message });
     *ACTIVITY.lock() = CreateActivity::IdleOrEnding;
     ATTEMPTED.store(true, Ordering::Release);
     if let Some((generation, _)) = crate::storage_bridge::active_service_vol(STORE_VOL) {
         ATTEMPTED_GEN.store(generation, Ordering::Release);
     }
-    if changed {
-        crate::kprintln!("[vm-snapshot-store] {message}");
-    }
-    if notify_user && (changed || !NOTIFIED.swap(true, Ordering::AcqRel)) {
+    if let Some(toast) = toast_msg {
         NOTIFIED.store(true, Ordering::Release);
-        crate::zygote_bridge::set_notice(message);
+        crate::zygote_bridge::set_notice(toast);
     }
 }
 
 /// Formats JSON telemetry for `/vm/snapshots` when the store is not mounted yet.
 pub(super) fn unmounted_status_json() -> String {
-    match &*PHASE.lock() {
-        StoreInitPhase::Idle => {
-            String::from("{\"mounted\":false,\"state\":\"idle\",\"slots\":[]}")
-        }
-        StoreInitPhase::Creating { done_bytes, total_bytes, paused } => {
-            let activity = ACTIVITY.lock().as_str();
-            format!(
-                "{{\"mounted\":false,\"state\":\"creating\",\"done_mib\":{},\"total_mib\":{},\"paused\":{paused},\"activity\":\"{activity}\",\"slots\":[]}}",
-                done_bytes >> 20,
-                total_bytes >> 20,
-            )
-        }
-        StoreInitPhase::Ready { capacity_bytes } => format!(
-            "{{\"mounted\":false,\"state\":\"opening\",\"capacity_mib\":{},\"slots\":[]}}",
-            capacity_bytes >> 20,
-        ),
-        StoreInitPhase::Unavailable { message } => format!(
-            "{{\"mounted\":false,\"state\":\"unavailable\",\"message\":{message:?},\"slots\":[]}}",
-        ),
-    }
+    let phase = PHASE.lock();
+    let activity = if matches!(&*phase, StoreInitPhase::Creating { .. }) {
+        *ACTIVITY.lock()
+    } else {
+        CreateActivity::IdleOrEnding
+    };
+    let mut out = String::with_capacity(128);
+    write_snapshot_unmounted_status_json_into(&mut out, &phase, activity);
+    out
 }
 
 /// Returns true when `vol0` is actively mounted read-write by `storage-service`, so live VFS
@@ -363,7 +354,9 @@ pub(super) fn map_write_status(status: i16) -> StoreInitError {
 
 /// The free space for programs and the size of the volume.
 pub(super) async fn disk_space() -> Result<(u64, u64), StoreInitError> {
-    let vol_root = format!("/{STORE_VOL}");
+    let mut vol_root = Vec::with_capacity(1 + STORE_VOL.len());
+    vol_root.push(b'/');
+    vol_root.extend_from_slice(STORE_VOL.as_bytes());
     let statfs_rep = crate::storage_bridge::execute_vfs2_rpc_async(
         STORE_VOL,
         false,
@@ -372,7 +365,7 @@ pub(super) async fn disk_space() -> Result<(u64, u64), StoreInitError> {
         0,
         0,
         0,
-        vol_root.as_bytes().to_vec(),
+        vol_root,
     )
     .await
     .map_err(|status| StoreInitError::IoFailed { status })?;

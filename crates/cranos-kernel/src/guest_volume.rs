@@ -1,10 +1,10 @@
 //! Writable block grant for one provisioned NVMe namespace, verified GPT partition,
 //! or verified non-sparse extent-mapped `CRANVOL1` file under `volN:/cranos/homes/*.img`.
 //! This path never formats media and never mutates host ext4 filesystem metadata.
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::blk_channel::Request;
 use crate::ext4;
@@ -16,10 +16,16 @@ use cranos_runtime::block_volume::{
     ExtentMap, HEADER, Id, Reservations, VolumeBacking, discover_all_volumes,
     discover_unique_volume, parse_header,
 };
+use cranos_runtime::kernel_session_docs_hotpath::{
+    HomeLocationView, format_home_dir_into, format_home_display_location_into,
+    format_home_file_path_into, format_home_short_name_into, format_space_joined_into,
+    mark_duplicate_home_ids_in, visit_volume_backing_ranges,
+};
 
 static WRITERS: SpinMutex<Reservations> = SpinMutex::new(Reservations::new());
 /// The closed volumes with a write that still needs a flush.
 static CLOSING: SpinMutex<Vec<Closing>> = SpinMutex::new(Vec::new());
+static HAS_CLOSING: AtomicBool = AtomicBool::new(false);
 /// A new guest waits this long for the last flush of the old one.
 const CLOSE_WAIT: u64 = 12_000_000_000;
 
@@ -60,26 +66,24 @@ impl HomeSource {
         }
     }
 
-    pub fn display_location(&self) -> String {
+    fn location_view(&self) -> HomeLocationView<'_> {
         match self {
-            Self::Raw { disk } => format!("nvme{disk} (raw)"),
-            Self::Gpt { disk, part } => format!("nvme{disk}p{part} (GPT)"),
-            Self::File { path, .. } => format!("{path} (file)"),
+            Self::Raw { disk } => HomeLocationView::Raw { disk: *disk },
+            Self::Gpt { disk, part } => HomeLocationView::Gpt { disk: *disk, part: *part },
+            Self::File { path, .. } => HomeLocationView::File { path: path.as_str() },
         }
     }
 
+    pub fn display_location(&self) -> String {
+        let mut out = String::new();
+        format_home_display_location_into(self.location_view(), &mut out);
+        out
+    }
+
     pub fn short_name(&self) -> String {
-        match self {
-            Self::Raw { disk } => format!("nvme{disk}"),
-            Self::Gpt { disk, part } => format!("nvme{disk}p{part}"),
-            Self::File { path, .. } => path
-                .rsplit('/')
-                .next()
-                .unwrap_or(path.as_str())
-                .strip_suffix(".img")
-                .unwrap_or(path.as_str())
-                .into(),
-        }
+        let mut out = String::new();
+        format_home_short_name_into(self.location_view(), &mut out);
+        out
     }
 }
 
@@ -98,13 +102,15 @@ type FileHome = (Id, VolumeBacking, HomeSource);
 fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
     let mut found = Vec::new();
     let mut failed = None;
+    let mut dir = String::new();
+    let mut full_path = String::new();
     let mut skip = |error| {
         if !matches!(error, "path not found" | "not a directory" | "not a regular file") {
             failed = Some(error);
         }
     };
     for vol_idx in ext4::nvme_vol_indices() {
-        let dir = format!("vol{vol_idx}:/cranos/homes");
+        format_home_dir_into(vol_idx, &mut dir);
         let entries = match ext4::list_dir(&dir) {
             Ok(entries) => entries,
             Err(error) => {
@@ -116,7 +122,7 @@ fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
             if entry.is_dir || !entry.name.ends_with(".img") {
                 continue;
             }
-            let full_path = format!("{dir}/{}", entry.name);
+            format_home_file_path_into(&dir, &entry.name, &mut full_path);
             let mut file = match ext4::OpenFile::open(&full_path) {
                 Ok(file) => file,
                 Err(error) => {
@@ -156,7 +162,7 @@ fn scan_file_backed_homes() -> (Vec<FileHome>, Option<&'static str>) {
                 VolumeBacking::Extents(map),
                 HomeSource::File {
                     disk: nvme_disk,
-                    path: full_path,
+                    path: full_path.clone(),
                 },
             ));
         }
@@ -202,14 +208,7 @@ pub fn discover_all_homes() -> Vec<DiscoveredHome> {
         });
     }
 
-    for i in 0..out.len() {
-        for j in (i + 1)..out.len() {
-            if out[i].id == out[j].id {
-                out[i].duplicate = true;
-                out[j].duplicate = true;
-            }
-        }
-    }
+    mark_duplicate_home_ids_in(&mut out, |home| home.id, |home| home.duplicate = true);
     out
 }
 
@@ -288,14 +287,28 @@ impl Closing {
 
 /// Advances the last flush of each closed volume. The desktop core calls this in its loop.
 pub fn poll_closing() {
-    let mut closing = core::mem::take(&mut *CLOSING.lock());
+    if !HAS_CLOSING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut closing = {
+        let mut guard = CLOSING.lock();
+        if guard.is_empty() {
+            HAS_CLOSING.store(false, Ordering::Release);
+            return;
+        }
+        core::mem::take(&mut *guard)
+    };
     closing.retain_mut(|volume| !volume.poll());
-    CLOSING.lock().append(&mut closing);
+    let mut guard = CLOSING.lock();
+    if !closing.is_empty() {
+        guard.append(&mut closing);
+    }
+    HAS_CLOSING.store(!guard.is_empty(), Ordering::Release);
 }
 
 /// Returns true while a closed volume still saves its last changes.
 pub fn is_closing() -> bool {
-    !CLOSING.lock().is_empty()
+    HAS_CLOSING.load(Ordering::Acquire) && !CLOSING.lock().is_empty()
 }
 
 /// Waits for the last flush of a program that used this volume before.
@@ -323,7 +336,11 @@ pub async fn ready(id: Id) -> Result<Volume, String> {
         };
         if error == file_claim::NEEDS_SERVICE {
             let started = crate::storage_bridge::ensure_service_ready().await;
-            started.map_err(|reason| format!("{error} {reason}"))?;
+            started.map_err(|reason| {
+                let mut msg = String::new();
+                format_space_joined_into(error, &reason, &mut msg);
+                msg
+            })?;
         }
         let next = crate::cpu::now_nanos() + PAUSE;
         if next > limit {
@@ -383,9 +400,14 @@ impl Volume {
             return Err(error);
         }
         for (file_id, backing, source) in files {
-            let path = source.file_path().map(String::from);
-            if file_id == id && selected.replace((backing, path)).is_some() {
-                return Err("duplicate Linux home volume");
+            if file_id == id {
+                let path = match source {
+                    HomeSource::File { path, .. } => Some(path),
+                    _ => None,
+                };
+                if selected.replace((backing, path)).is_some() {
+                    return Err("duplicate Linux home volume");
+                }
             }
         }
         match selected.ok_or("Linux home volume unavailable")? {
@@ -422,26 +444,35 @@ impl Volume {
     }
 
     pub fn read(&mut self, offset: u64, mut dst: &mut [u8]) -> bool {
-        let Some(ranges) = self.ranges(offset, dst.len()) else {
+        let Some(grant) = self.grant.as_ref() else {
             return false;
         };
-        ranges.into_iter().all(|(at, len)| {
+        let disk = &mut self.disk;
+        visit_volume_backing_ranges(&grant.backing, offset, dst.len(), |at, len| {
             let (part, rest) = core::mem::take(&mut dst).split_at_mut(len);
             dst = rest;
-            self.disk.read(at, part).is_ok()
+            disk.read(at, part).is_ok()
         })
+        .unwrap_or(false)
     }
 
     // Writes go to the NVMe write cache without per-sector flushes; durability is enforced on
     // explicit `VIRTIO_BLK_T_FLUSH` barriers (`flush()`) and after the close (`Closing`).
     pub fn write(&mut self, offset: u64, mut src: &[u8]) -> bool {
-        let Some(ranges) = self.ranges(offset, src.len()) else {
+        let Some(grant) = self.grant.as_ref() else {
             return false;
         };
-        for (at, len) in ranges {
+        let disk = &mut self.disk;
+        let failed = &mut self.failed;
+        if visit_volume_backing_ranges(&grant.backing, offset, src.len(), |at, len| {
             let (part, rest) = src.split_at(len);
             src = rest;
-            self.failed = self.failed || self.disk.write(at, part).is_err();
+            *failed = *failed || disk.write(at, part).is_err();
+            true
+        })
+        .is_none()
+        {
+            return false;
         }
         !self.failed
     }
@@ -528,6 +559,7 @@ impl Drop for Volume {
         {
             let flush = nvme::Job::flush(self.disk);
             CLOSING.lock().push(Closing { grant, flush });
+            HAS_CLOSING.store(true, Ordering::Release);
         }
     }
 }

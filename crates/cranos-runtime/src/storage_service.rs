@@ -8,7 +8,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write;
 
 use crate::block_volume::PhysicalExtent;
 use crate::disk_look::{DiskPartition, Look};
@@ -217,17 +216,23 @@ impl PartitionDesc {
             (true, true) => "rc",
         };
         let fs = self.fs_kind.linux_mount_type().unwrap_or("auto");
-        let slot_digits = decimal_len(slot);
-        let full_len = 1 + slot_digits + 1 + self.vol_name.len() + 1 + fs.len() + 1 + 2;
+        let mut slot_buf = [0u8; 20];
+        let slot_str = format_decimal_usize(slot, &mut slot_buf);
+        let full_len = 1 + slot_str.len() + 1 + self.vol_name.len() + 1 + fs.len() + 1 + 2;
         out.clear();
         if full_len <= VIRTIO_BLK_ID_BYTES {
             out.reserve(full_len);
-            let _ = write!(out, "p{slot}:{}:{fs}:{mode}", self.vol_name);
+            out.push('p');
+            out.push_str(slot_str);
+            out.push(':');
+            out.push_str(&self.vol_name);
+            out.push(':');
+            out.push_str(fs);
+            out.push(':');
+            out.push_str(mode);
             return;
         }
         // Preserve slot, vol_name, and mode within 20 bytes if a future label is long.
-        let mut slot_buf = [0u8; 20];
-        let slot_str = format_decimal_usize(slot, &mut slot_buf);
         let short_len = 1 + slot_str.len() + 1 + self.vol_name.len() + 1 + 2;
         out.reserve(short_len.min(VIRTIO_BLK_ID_BYTES));
         let mut rem = VIRTIO_BLK_ID_BYTES;
@@ -547,6 +552,40 @@ impl StorageLeaseTable {
         Self::windows_close_reason(&self.windows, desc)
     }
 
+    /// Populates `out` with the volumes that Windows did not close, reusing `out`.
+    pub fn looked_at_into(
+        &mut self,
+        disk: usize,
+        memory: Option<OnDisk>,
+        windows: &[(u64, WindowsDisk)],
+        out: &mut Vec<(String, WindowsDisk)>,
+    ) {
+        out.clear();
+        if self.memory.len() <= disk {
+            self.memory.resize(disk + 1, None);
+        }
+        // A look without an answer keeps the look before.
+        self.memory[disk] = memory.or(self.memory[disk]);
+        for &(start, state) in windows {
+            let Some(entry) = self
+                .entries
+                .iter()
+                .find(|e| e.desc.disk_idx == disk && e.desc.byte_start == start)
+            else {
+                continue;
+            };
+            let vol = &entry.desc.vol_name;
+            let known = self.windows.iter().position(|(name, _)| name == vol);
+            if known.map(|at| self.windows[at].1) != Some(state) && state != WindowsDisk::Closed {
+                out.push((vol.clone(), state));
+            }
+            match known {
+                Some(at) => self.windows[at].1 = state,
+                None => self.windows.push((vol.clone(), state)),
+            }
+        }
+    }
+
     /// Keeps what a look at a disk found: the memory of a sleeping Linux and the state of each NTFS volume by
     /// its first byte. Returns the volumes that Windows did not close.
     pub fn looked_at(
@@ -555,27 +594,8 @@ impl StorageLeaseTable {
         memory: Option<OnDisk>,
         windows: &[(u64, WindowsDisk)],
     ) -> Vec<(String, WindowsDisk)> {
-        if self.memory.len() <= disk {
-            self.memory.resize(disk + 1, None);
-        }
-        // A look without an answer keeps the look before.
-        self.memory[disk] = memory.or(self.memory[disk]);
         let mut open = Vec::new();
-        for &(start, state) in windows {
-            let Some(entry) = self.entries.iter().find(|e| e.desc.disk_idx == disk && e.desc.byte_start == start)
-            else {
-                continue;
-            };
-            let vol = &entry.desc.vol_name;
-            let known = self.windows.iter().position(|(name, _)| name == vol);
-            if known.map(|at| self.windows[at].1) != Some(state) && state != WindowsDisk::Closed {
-                open.push((vol.clone(), state));
-            }
-            match known {
-                Some(at) => self.windows[at].1 = state,
-                None => self.windows.push((vol.clone(), state)),
-            }
-        }
+        self.looked_at_into(disk, memory, windows, &mut open);
         open
     }
 
@@ -662,12 +682,29 @@ impl StorageLeaseTable {
         Some((entry.desc.vol_name.clone(), entry.desc.virtio_serial(slot, *rw, claimed)))
     }
 
+    /// Writes all service slot indices mounted by `generation` into `out` without allocating.
+    pub fn mounted_slots_into(&self, generation: u64, out: &mut Vec<usize>) {
+        out.clear();
+        for entry in &self.entries {
+            if matches!(
+                entry.owner,
+                PartitionOwner::StorageService {
+                    generation: owner,
+                    mounted: true,
+                    ..
+                } if owner == generation
+            ) && let Some(slot) = entry.service_slot
+            {
+                out.push(slot);
+            }
+        }
+    }
+
     /// The place of each volume that this start of the service mounted.
     pub fn mounted_slots(&self, generation: u64) -> Vec<usize> {
-        let mounted = |entry: &&PartitionEntry| {
-            matches!(entry.owner, PartitionOwner::StorageService { generation: owner, mounted: true, .. } if owner == generation)
-        };
-        self.entries.iter().filter(mounted).filter_map(|entry| entry.service_slot).collect()
+        let mut out = Vec::new();
+        self.mounted_slots_into(generation, &mut out);
+        out
     }
 
     /// A new look at a disk found these partitions: their numbers and their file systems. Returns true when no look
@@ -694,8 +731,9 @@ impl StorageLeaseTable {
             && self.entries.iter().any(|entry| took_name(&entry.desc))
     }
 
-    /// The first name that no volume of this file system has.
-    pub fn free_name(&self, kind: FsKind) -> String {
+    /// Writes the first unused volume name for `kind` into `out` without allocating a `String`.
+    pub fn free_name_into(&self, kind: FsKind, out: &mut String) {
+        out.clear();
         let prefix = kind.vol_prefix();
         let mut stack = [0u8; 32];
         let p_len = prefix.len().min(stack.len());
@@ -707,13 +745,23 @@ impl StorageLeaseTable {
             if total <= stack.len() {
                 stack[p_len..total].copy_from_slice(digits.as_bytes());
                 if let Ok(candidate) = core::str::from_utf8(&stack[..total])
-                    && self.entries.iter().all(|entry| entry.desc.vol_name != candidate)
+                    && self
+                        .entries
+                        .iter()
+                        .all(|entry| entry.desc.vol_name != candidate)
                 {
-                    return String::from(candidate);
+                    out.push_str(candidate);
+                    return;
                 }
             }
         }
-        String::new()
+    }
+
+    /// The first name that no volume of this file system has.
+    pub fn free_name(&self, kind: FsKind) -> String {
+        let mut out = String::new();
+        self.free_name_into(kind, &mut out);
+        out
     }
 
     /// Registers a discovered physical partition (ignores duplicates or invalid ranges).
@@ -755,29 +803,43 @@ impl StorageLeaseTable {
         true
     }
 
-    fn entry_file_map(entry: &PartitionEntry) -> (PartitionDesc, FileMap) {
-        let map = match entry.owner {
+    #[inline]
+    fn entry_file_map_kind(entry: &PartitionEntry) -> FileMap {
+        match entry.owner {
             PartitionOwner::HostReadOnly | PartitionOwner::LegacyCranvol => FileMap::Host,
-            PartitionOwner::StorageService { mounted: true, rw: true, generation } => FileMap::Service(generation),
+            PartitionOwner::StorageService { mounted: true, rw: true, generation } => {
+                FileMap::Service(generation)
+            }
             PartitionOwner::StorageService { mounted: true, rw: false, .. } => FileMap::ReadOnly,
             _ => FileMap::Later,
-        };
-        (entry.desc.clone(), map)
+        }
     }
 
-    /// Returns the partition that starts at this byte and who can tell the blocks of its files.
-    pub fn file_map(&self, disk_idx: usize, byte_start: u64) -> Option<(PartitionDesc, FileMap)> {
+    /// Borrowed zero-allocation lookup equivalent to [`Self::file_map`].
+    pub fn file_map_ref(&self, disk_idx: usize, byte_start: u64) -> Option<(&PartitionDesc, FileMap)> {
         let entry = self
             .entries
             .iter()
             .find(|e| e.desc.disk_idx == disk_idx && e.desc.byte_start == byte_start)?;
-        Some(Self::entry_file_map(entry))
+        Some((&entry.desc, Self::entry_file_map_kind(entry)))
+    }
+
+    /// Borrowed zero-allocation lookup equivalent to [`Self::file_map_by_vol`].
+    pub fn file_map_by_vol_ref(&self, vol_name: &str) -> Option<(&PartitionDesc, FileMap)> {
+        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol_name)?;
+        Some((&entry.desc, Self::entry_file_map_kind(entry)))
+    }
+
+    /// Returns the partition that starts at this byte and who can tell the blocks of its files.
+    pub fn file_map(&self, disk_idx: usize, byte_start: u64) -> Option<(PartitionDesc, FileMap)> {
+        let (desc, map) = self.file_map_ref(disk_idx, byte_start)?;
+        Some((desc.clone(), map))
     }
 
     /// Returns the partition named `vol_name` (such as `"vol0"`) and who can tell the blocks of its files.
     pub fn file_map_by_vol(&self, vol_name: &str) -> Option<(PartitionDesc, FileMap)> {
-        let entry = self.entries.iter().find(|e| e.desc.vol_name == vol_name)?;
-        Some(Self::entry_file_map(entry))
+        let (desc, map) = self.file_map_by_vol_ref(vol_name)?;
+        Some((desc.clone(), map))
     }
 
     /// Notes that CranOS writes these blocks of a file past its file system, like Linux writes a swap
@@ -789,15 +851,28 @@ impl StorageLeaseTable {
         path: &str,
         extents: Vec<PhysicalExtent>,
     ) -> Result<u64, &'static str> {
-        let mut spans: Vec<_> = extents.iter().map(|e| (e.phys_start, e.phys_start + e.len)).collect();
-        spans.sort_unstable();
+        let mut spans = Vec::with_capacity(extents.len());
+        let mut sorted = true;
+        let mut prev_end = 0u64;
+        for e in &extents {
+            let start = e.phys_start;
+            let end = start + e.len;
+            if !spans.is_empty() && start < prev_end {
+                sorted = false;
+            }
+            prev_end = end;
+            spans.push((start, end));
+        }
+        if !sorted {
+            spans.sort_unstable();
+        }
         let in_use = |&(start, end): &(u64, u64)| {
             self.files.iter().any(|file| file.overlaps(disk_idx, start, end))
                 || self.legacy_ranges.iter().any(|r| {
                     r.disk_idx == disk_idx && ranges_overlap(r.byte_start, r.byte_end, start, end)
                 })
         };
-        if spans.is_empty() || spans.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        if spans.is_empty() || (!sorted && spans.windows(2).any(|pair| pair[0].1 > pair[1].0)) {
             return Err("the file has no clear place on the disk");
         }
         if self.has_file(path) || spans.iter().any(in_use) {
@@ -829,16 +904,30 @@ impl StorageLeaseTable {
         self.files.iter().any(|file| file.path == path)
     }
 
+    /// Populates `out` with claimed files belonging to `generation`, reusing `out` capacity.
+    pub fn files_of_service_into(&self, generation: u64, out: &mut Vec<(String, u64, Vec<u8>)>) {
+        out.clear();
+        for entry in self
+            .entries
+            .iter()
+            .filter(|e| e.owner.generation() == Some(generation))
+        {
+            for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
+                let bytes = file.extents.iter().map(|e| e.len).sum();
+                out.push((
+                    file.path.clone(),
+                    bytes,
+                    parts_to_bytes(&entry.desc, &file.extents),
+                ));
+            }
+        }
+    }
+
     /// Returns the path, the size and the parts of each claimed file on the volumes of this start of
     /// the service.
     pub fn files_of_service(&self, generation: u64) -> Vec<(String, u64, Vec<u8>)> {
         let mut found = Vec::new();
-        for entry in self.entries.iter().filter(|e| e.owner.generation() == Some(generation)) {
-            for file in self.files.iter().filter(|file| entry.desc.holds(file)) {
-                let bytes = file.extents.iter().map(|e| e.len).sum();
-                found.push((file.path.clone(), bytes, parts_to_bytes(&entry.desc, &file.extents)));
-            }
-        }
+        self.files_of_service_into(generation, &mut found);
         found
     }
 
@@ -1202,23 +1291,21 @@ impl StorageLeaseTable {
         Ok((entry.desc.disk_idx, phys_off))
     }
 
+    /// Snapshot of all registered partitions and their current ownership written into `out`.
+    pub fn snapshot_into(&self, out: &mut Vec<(PartitionDesc, PartitionOwner)>) {
+        out.clear();
+        out.reserve(self.entries.len());
+        for e in &self.entries {
+            out.push((e.desc.clone(), e.owner));
+        }
+    }
+
     /// Snapshot of all registered partitions and their current ownership for telemetry/UI.
     pub fn snapshot(&self) -> Vec<(PartitionDesc, PartitionOwner)> {
-        self.entries
-            .iter()
-            .map(|e| (e.desc.clone(), e.owner))
-            .collect()
+        let mut out = Vec::with_capacity(self.entries.len());
+        self.snapshot_into(&mut out);
+        out
     }
-}
-
-#[inline]
-const fn decimal_len(mut n: usize) -> usize {
-    let mut digits = 1usize;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
 }
 
 #[inline]

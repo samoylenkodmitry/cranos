@@ -361,7 +361,7 @@ pub struct VtxLapicSavedState {
 }
 
 impl VtxLapicSavedState {
-    fn encode_into(&self, w: &mut BinWriter) {
+    pub(crate) fn encode_into(&self, w: &mut BinWriter) {
         w.put_u8(self.apic_id);
         w.put_u64(self.apic_base);
         for &word in &self.irr {
@@ -386,7 +386,7 @@ impl VtxLapicSavedState {
         }
     }
 
-    fn decode_from(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
+    pub(crate) fn decode_from(r: &mut BinReader<'_>) -> Result<Self, &'static str> {
         let apic_id = r.take_u8()?;
         let apic_base = r.take_u64()?;
         let mut irr = [0u64; 4];

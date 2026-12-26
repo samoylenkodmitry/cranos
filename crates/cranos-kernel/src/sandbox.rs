@@ -17,11 +17,16 @@
 //! write, or jump to kernel RAM or MMIO, cannot execute Ring-0 instructions (`cli`/`hlt`/`rdmsr`/
 //! `in`/`out`), and is preempted cleanly by the 250 Hz LAPIC timer if it enters an infinite loop.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use cranos_runtime::kernel_session_docs_hotpath::{
+    self as rt_sandbox, SandboxFaultView, SandboxResultView, SandboxRunView, clean_asm_source_into,
+    decode_sandbox_pf_error_into, format_bytes_hex_spaced_into, format_sandbox_result_json_into,
+    format_sandbox_summary_into, sandbox_patch_hint,
+};
 
 use crate::cpu;
 use crate::idt::{self, FaultInfo};
@@ -49,6 +54,16 @@ pub const SANDBOX_DATA_SIZE: usize = SANDBOX_DATA_PAGES * PAGE_SIZE;
 pub const SANDBOX_STACK_PAGES: usize = 8; // 32 KiB
 pub const SANDBOX_STACK_SIZE: usize = SANDBOX_STACK_PAGES * PAGE_SIZE;
 pub const SANDBOX_STACK_TOP_VA: u64 = SANDBOX_BASE_VA + 0x2B000;
+
+const _: () = {
+    assert!(SANDBOX_BASE_VA == rt_sandbox::SANDBOX_BASE_VA);
+    assert!(SANDBOX_EXIT_STUB_VA == rt_sandbox::SANDBOX_EXIT_STUB_VA);
+    assert!(SANDBOX_CODE_SIZE == rt_sandbox::SANDBOX_CODE_SIZE);
+    assert!(SANDBOX_DATA_VA == rt_sandbox::SANDBOX_DATA_VA);
+    assert!(SANDBOX_DATA_SIZE == rt_sandbox::SANDBOX_DATA_SIZE);
+    assert!(SANDBOX_STACK_SIZE == rt_sandbox::SANDBOX_STACK_SIZE);
+    assert!(SANDBOX_STACK_TOP_VA == rt_sandbox::SANDBOX_STACK_TOP_VA);
+};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 100;
 pub const MAX_TIMEOUT_MS: u64 = 2000;
@@ -134,12 +149,9 @@ pub enum SandboxError {
 
 /// Strips `;` comment text from multi-line assembly and joins non-empty statements with `; `.
 pub fn clean_asm_source(src: &str) -> String {
-    let cleaned: Vec<&str> = src
-        .lines()
-        .map(|l| l.split(';').next().unwrap_or("").trim())
-        .filter(|l| !l.is_empty())
-        .collect();
-    cleaned.join("; ")
+    let mut out = String::new();
+    clean_asm_source_into(src, &mut out);
+    out
 }
 
 /// Validates and assembles Ring-3 x86_64 source without touching executable sandbox memory.
@@ -163,87 +175,31 @@ pub fn is_ready() -> bool {
 }
 
 pub fn summary_line() -> String {
-    if !is_ready() {
-        return String::from("unavailable");
-    }
-    format!(
-        "Ring-3 W^X+NX={} guard=4x4K preempt={} runs={} faults={}",
+    let mut out = String::new();
+    format_sandbox_summary_into(
+        is_ready(),
         SANDBOX_NX_ENABLED.load(Ordering::Relaxed),
         smp::lapic_timer_ready(),
         SANDBOX_RUNS.load(Ordering::Relaxed),
         SANDBOX_FAULTS.load(Ordering::Relaxed),
-    )
+        &mut out,
+    );
+    out
 }
 
 fn decode_pf_error(err: u64, cr2: u64) -> String {
-    let mut parts: Vec<&'static str> = Vec::new();
-    parts.push(if (err & 1) != 0 { "PROTECTION" } else { "NOT_PRESENT" });
-    if (err & (1 << 1)) != 0 {
-        parts.push("WRITE");
-    } else if (err & (1 << 4)) != 0 {
-        parts.push("IFETCH");
-    } else {
-        parts.push("READ");
-    }
-    if (err & (1 << 2)) != 0 {
-        parts.push("USER");
-    }
-    if (err & (1 << 3)) != 0 {
-        parts.push("RSVD");
-    }
-    let region = if cr2 >= SANDBOX_EXIT_STUB_VA && cr2 < SANDBOX_EXIT_STUB_VA + SANDBOX_CODE_SIZE as u64 {
-        "CODE_RX_WX"
-    } else if cr2 >= SANDBOX_DATA_VA && cr2 < SANDBOX_DATA_VA + SANDBOX_DATA_SIZE as u64 {
-        "DATA_RW_NX"
-    } else if cr2 >= SANDBOX_STACK_TOP_VA - SANDBOX_STACK_SIZE as u64 && cr2 < SANDBOX_STACK_TOP_VA {
-        "STACK_RW_NX"
-    } else if cr2 == SANDBOX_BASE_VA
-        || cr2 == SANDBOX_EXIT_STUB_VA + SANDBOX_CODE_SIZE as u64
-        || cr2 == SANDBOX_DATA_VA + SANDBOX_DATA_SIZE as u64
-        || cr2 == SANDBOX_STACK_TOP_VA
-    {
-        "GUARD_PAGE"
-    } else if cr2 < 0x0000_0080_0000_0000 || cr2 >= 0xFFFF_8000_0000_0000 {
-        "KERNEL_SUPERVISOR"
-    } else {
-        "UNMAPPED"
-    };
-    format!("{} @ {}", parts.join("|"), region)
+    let mut out = String::new();
+    decode_sandbox_pf_error_into(err, cr2, &mut out);
+    out
 }
 
 fn build_patch_hint(fault: &FaultInfo, pf_reason: &str) -> String {
-    match fault.vector {
-        0 => String::from("Division by zero or quotient overflow: guard divisor != 0 before div/idiv."),
-        6 => String::from("Invalid opcode (#UD): replace unsupported instruction or verify byte encoding."),
-        13 => String::from("Privileged instruction or invalid segment/int (#GP): Ring-3 code cannot run cli/sti/hlt/rdmsr/wrmsr/in/out; use scratch RAM at r8."),
-        14 => {
-            if pf_reason.contains("CODE_RX_WX") && (fault.error_code & 2) != 0 {
-                String::from("Hardware W^X violation: code pages are read-only; write mutable data to scratch buffer [r8] instead.")
-            } else if (pf_reason.contains("DATA_RW_NX") || pf_reason.contains("STACK_RW_NX"))
-                && (fault.error_code & (1 << 4)) != 0
-            {
-                String::from("Hardware NX violation: data and stack pages are non-executable; jump only within assembled code.")
-            } else if pf_reason.contains("GUARD_PAGE") {
-                String::from("Guard page hit: stack overflow/underflow or out-of-bounds scratch access.")
-            } else if pf_reason.contains("KERNEL_SUPERVISOR") {
-                String::from("Supervisor memory isolation (#PF): Ring-3 sandbox cannot access kernel/physical addresses; operate within [r8..r8+r9] and stack.")
-            } else {
-                String::from("Unmapped page access (#PF): dereference only valid pointers in [r8..r8+65536] or the Ring-3 stack.")
-            }
-        }
-        0x40 => String::from("Preemptive time-slice timeout: add a loop termination condition or raise timeout_ms (max 2000 ms)."),
-        _ => String::from("Inspect faulting RIP/offset and registers, patch offending instruction, and re-run."),
-    }
+    String::from(sandbox_patch_hint(fault.vector, fault.error_code, pf_reason))
 }
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for (i, &b) in bytes.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push_str(&format!("{:02x}", b));
-    }
+    let mut out = String::new();
+    format_bytes_hex_spaced_into(bytes, &mut out);
     out
 }
 
@@ -706,61 +662,40 @@ pub fn exec_x86_ring3(
 /// Formats a `SandboxResult` as structured JSON suitable for `POST /sandbox` and self-healing
 /// agent fault-to-patch loops.
 pub fn format_result_json(res: &Result<SandboxRun, SandboxError>) -> String {
-    match res {
-        Ok(r) => {
-            let mut scratch = String::from("[");
-            for (i, &(off, val)) in r.scratch_nonzero_qwords.iter().enumerate() {
-                if i > 0 {
-                    scratch.push(',');
-                }
-                scratch.push_str(&format!("{{\"offset\":{},\"value\":{},\"hex\":\"{:#018x}\"}}", off, val, val));
-            }
-            scratch.push(']');
-            format!(
-                "{{\"ok\":true,\"ring\":3,\"wx\":true,\"nx\":{},\"rax\":{},\"rax_hex\":\"{:#018x}\",\"elapsed_ns\":{},\"code_bytes\":{},\"code_va\":\"{:#018x}\",\"scratch_va\":\"{:#018x}\",\"scratch\":{}}}\n",
-                SANDBOX_NX_ENABLED.load(Ordering::Relaxed),
-                r.rax,
-                r.rax,
-                r.elapsed_ns,
-                r.code_bytes,
-                r.code_va,
-                r.scratch_va,
-                scratch
-            )
-        }
-        Err(SandboxError::NotReady(msg)) => {
-            format!("{{\"ok\":false,\"stage\":\"init\",\"error\":\"{}\"}}\n", crate::tools::json_escape(msg))
-        }
-        Err(SandboxError::Assemble(msg)) => {
-            format!("{{\"ok\":false,\"stage\":\"assemble\",\"error\":\"{}\"}}\n", crate::tools::json_escape(msg))
-        }
-        Err(SandboxError::Fault(f)) => {
-            let off_json = match f.code_offset {
-                Some(o) => format!("{}", o),
-                None => String::from("null"),
-            };
-            format!(
-                "{{\"ok\":false,\"stage\":\"runtime\",\"ring\":3,\"fault\":{{\"vector\":{},\"name\":\"{}\",\"error_code\":{},\"error_hex\":\"{:#x}\",\"pf_reason\":\"{}\",\"rip\":\"{:#018x}\",\"code_offset\":{},\"faulting_bytes\":\"{}\",\"cr2\":\"{:#018x}\",\"rsp\":\"{:#018x}\",\"rax\":\"{:#018x}\",\"rbx\":\"{:#018x}\",\"rcx\":\"{:#018x}\",\"rdx\":\"{:#018x}\",\"rsi\":\"{:#018x}\",\"rdi\":\"{:#018x}\"}},\"elapsed_ns\":{},\"code_bytes\":{},\"patch_hint\":\"{}\"}}\n",
-                f.fault.vector,
-                crate::tools::json_escape(f.fault.vector_name()),
-                f.fault.error_code,
-                f.fault.error_code,
-                crate::tools::json_escape(&f.pf_reason),
-                f.fault.rip,
-                off_json,
-                crate::tools::json_escape(&f.faulting_bytes_hex),
-                f.fault.cr2,
-                f.fault.rsp,
-                f.fault.rax,
-                f.fault.rbx,
-                f.fault.rcx,
-                f.fault.rdx,
-                f.fault.rsi,
-                f.fault.rdi,
-                f.elapsed_ns,
-                f.code_bytes,
-                crate::tools::json_escape(&f.patch_hint),
-            )
-        }
-    }
+    let view = match res {
+        Ok(r) => SandboxResultView::Ok(SandboxRunView {
+            nx_enabled: SANDBOX_NX_ENABLED.load(Ordering::Relaxed),
+            rax: r.rax,
+            elapsed_ns: r.elapsed_ns,
+            code_bytes: r.code_bytes,
+            code_va: r.code_va,
+            scratch_va: r.scratch_va,
+            scratch_nonzero_qwords: &r.scratch_nonzero_qwords,
+        }),
+        Err(SandboxError::NotReady(msg)) => SandboxResultView::NotReady(msg),
+        Err(SandboxError::Assemble(msg)) => SandboxResultView::Assemble(msg),
+        Err(SandboxError::Fault(f)) => SandboxResultView::Fault(SandboxFaultView {
+            vector: f.fault.vector,
+            vector_name: f.fault.vector_name(),
+            error_code: f.fault.error_code,
+            pf_reason: &f.pf_reason,
+            rip: f.fault.rip,
+            code_offset: f.code_offset,
+            faulting_bytes_hex: &f.faulting_bytes_hex,
+            cr2: f.fault.cr2,
+            rsp: f.fault.rsp,
+            rax: f.fault.rax,
+            rbx: f.fault.rbx,
+            rcx: f.fault.rcx,
+            rdx: f.fault.rdx,
+            rsi: f.fault.rsi,
+            rdi: f.fault.rdi,
+            elapsed_ns: f.elapsed_ns,
+            code_bytes: f.code_bytes,
+            patch_hint: &f.patch_hint,
+        }),
+    };
+    let mut out = String::new();
+    format_sandbox_result_json_into(&view, &mut out);
+    out
 }

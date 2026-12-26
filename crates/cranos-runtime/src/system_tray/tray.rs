@@ -251,11 +251,36 @@ impl Display for TrayError {
     }
 }
 
+struct SeenMenuIds<'a> {
+    items: [&'a str; MAX_TRAY_MENU_ENTRIES],
+    len: usize,
+}
+
+impl<'a> SeenMenuIds<'a> {
+    const fn new() -> Self {
+        Self {
+            items: [""; MAX_TRAY_MENU_ENTRIES],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.items[..self.len].contains(&id)
+    }
+
+    fn insert(&mut self, id: &'a str) {
+        if self.len < MAX_TRAY_MENU_ENTRIES {
+            self.items[self.len] = id;
+            self.len += 1;
+        }
+    }
+}
+
 fn validate_menu_tree<'a>(
     entries: &'a [TrayMenuEntry],
     depth: usize,
     total_count: &mut usize,
-    seen_ids: &mut Vec<&'a str>,
+    seen_ids: &mut SeenMenuIds<'a>,
 ) -> Result<(), TrayError> {
     if depth > MAX_TRAY_SUBMENU_DEPTH {
         return Err(TrayError::SubmenuDepthExceeded);
@@ -283,10 +308,10 @@ fn validate_menu_tree<'a>(
                 {
                     return Err(TrayError::InvalidText("invalid tray shortcut hint"));
                 }
-                if seen_ids.contains(&action_id.as_str()) {
+                if seen_ids.contains(action_id.as_str()) {
                     return Err(TrayError::DuplicateActionId(action_id.clone()));
                 }
-                seen_ids.push(action_id.as_str());
+                seen_ids.insert(action_id.as_str());
             }
             TrayMenuEntry::Toggle {
                 action_id, label, ..
@@ -299,10 +324,10 @@ fn validate_menu_tree<'a>(
                 if !valid_display_text(label, MAX_TRAY_LABEL_BYTES) {
                     return Err(TrayError::InvalidText("invalid tray toggle label"));
                 }
-                if seen_ids.contains(&action_id.as_str()) {
+                if seen_ids.contains(action_id.as_str()) {
                     return Err(TrayError::DuplicateActionId(action_id.clone()));
                 }
-                seen_ids.push(action_id.as_str());
+                seen_ids.insert(action_id.as_str());
             }
             TrayMenuEntry::Separator => {}
             TrayMenuEntry::Submenu { label, entries, .. } => {
@@ -335,8 +360,78 @@ impl TrayItemSpec {
             return Err(TrayError::InvalidIdentifier("invalid primary_action_id"));
         }
         let mut total = 0usize;
-        let mut seen = Vec::new();
+        let mut seen = SeenMenuIds::new();
         validate_menu_tree(&self.menu, 0, &mut total, &mut seen)
+    }
+}
+
+fn collect_menu_action_ids<'a>(entries: &'a [TrayMenuEntry], out: &mut SeenMenuIds<'a>) {
+    for entry in entries {
+        match entry {
+            TrayMenuEntry::Action { action_id, .. } | TrayMenuEntry::Toggle { action_id, .. } => {
+                if !out.contains(action_id.as_str()) {
+                    out.insert(action_id.as_str());
+                }
+            }
+            TrayMenuEntry::Separator => {}
+            TrayMenuEntry::Submenu { entries, .. } => collect_menu_action_ids(entries, out),
+        }
+    }
+}
+
+fn count_menu_entries(entries: &[TrayMenuEntry]) -> usize {
+    let mut n = 0usize;
+    for entry in entries {
+        n += 1;
+        if let TrayMenuEntry::Submenu { entries, .. } = entry {
+            n += count_menu_entries(entries);
+        }
+    }
+    n
+}
+
+fn visit_menu_entries(
+    entries: &[TrayMenuEntry],
+    depth: usize,
+    visitor: &mut impl FnMut(usize, &TrayMenuEntry),
+) {
+    for entry in entries {
+        visitor(depth, entry);
+        if let TrayMenuEntry::Submenu { entries, .. } = entry {
+            visit_menu_entries(entries, depth + 1, visitor);
+        }
+    }
+}
+
+impl TrayItem {
+    /// Returns the total count of entries across root and nested submenus with zero allocations.
+    pub fn menu_entry_count(&self) -> usize {
+        count_menu_entries(&self.menu)
+    }
+
+    /// Visits every menu entry in deterministic pre-order `(depth, entry)` with zero allocations.
+    pub fn visit_menu(&self, mut visitor: impl FnMut(usize, &TrayMenuEntry)) {
+        visit_menu_entries(&self.menu, 0, &mut visitor);
+    }
+
+    /// Diffs action/toggle IDs against `other`, calling `on_change(action_id, true)` for IDs
+    /// added in `self` and `on_change(action_id, false)` for IDs removed from `other`, using
+    /// stack buffers with zero heap allocations.
+    pub fn diff_action_ids(&self, other: &Self, mut on_change: impl FnMut(&str, bool)) {
+        let mut mine = SeenMenuIds::new();
+        let mut theirs = SeenMenuIds::new();
+        collect_menu_action_ids(&self.menu, &mut mine);
+        collect_menu_action_ids(&other.menu, &mut theirs);
+        for &id in &mine.items[..mine.len] {
+            if !theirs.contains(id) {
+                on_change(id, true);
+            }
+        }
+        for &id in &theirs.items[..theirs.len] {
+            if !mine.contains(id) {
+                on_change(id, false);
+            }
+        }
     }
 }
 
@@ -449,12 +544,39 @@ impl SystemTrayRegistry {
         self.items.iter().find(|item| item.id == id)
     }
 
-    /// Returns all active tray items owned by `owner`.
-    pub fn items_for_owner(&self, owner: &TrayOwner) -> Vec<&TrayItem> {
+    /// Looks up an active tray item by `(owner, item_key)` with zero heap allocations.
+    pub fn find_by_owner_key(&self, owner: &TrayOwner, item_key: &str) -> Option<&TrayItem> {
         self.items
             .iter()
-            .filter(|item| &item.owner == owner)
-            .collect()
+            .find(|item| &item.owner == owner && item.item_key == item_key)
+    }
+
+    /// Populates `out` with all active tray items owned by `owner` without allocating when reused.
+    pub fn items_for_owner_into<'a>(&'a self, owner: &TrayOwner, out: &mut Vec<&'a TrayItem>) {
+        out.clear();
+        for item in &self.items {
+            if &item.owner == owner {
+                out.push(item);
+            }
+        }
+    }
+
+    /// Populates `out` with active tray items updated since `min_revision` (exclusive) without
+    /// allocating when reused.
+    pub fn diff_items_since<'a>(&'a self, min_revision: u64, out: &mut Vec<&'a TrayItem>) {
+        out.clear();
+        for item in &self.items {
+            if item.revision > min_revision {
+                out.push(item);
+            }
+        }
+    }
+
+    /// Returns all active tray items owned by `owner`.
+    pub fn items_for_owner(&self, owner: &TrayOwner) -> Vec<&TrayItem> {
+        let mut out = Vec::new();
+        self.items_for_owner_into(owner, &mut out);
+        out
     }
 
     /// Recent validated invocations retained for diagnostics and replay assertions.
@@ -467,12 +589,47 @@ impl SystemTrayRegistry {
         self.revision
     }
 
-    fn record_invocation(&mut self, inv: TrayInvocation) -> TrayInvocation {
+    fn record_invocation_borrowed(
+        &mut self,
+        tray_id: TrayId,
+        pos: usize,
+        action_id: &str,
+        is_primary: bool,
+        toggled_to: Option<bool>,
+    ) -> &TrayInvocation {
         if self.recent_invocations.len() >= MAX_RECENT_INVOCATIONS {
-            self.recent_invocations.pop_front();
+            let mut slot = self
+                .recent_invocations
+                .pop_front()
+                .expect("non-empty invocation ring");
+            let item = &self.items[pos];
+            slot.tray_id = tray_id;
+            slot.owner.assign_from(&item.owner);
+            slot.item_key.clear();
+            slot.item_key.push_str(&item.item_key);
+            slot.action_id.clear();
+            slot.action_id.push_str(action_id);
+            slot.is_primary = is_primary;
+            slot.toggled_to = toggled_to;
+            self.recent_invocations.push_back(slot);
+        } else {
+            if self.recent_invocations.capacity() == 0 {
+                self.recent_invocations
+                    .reserve_exact(MAX_RECENT_INVOCATIONS);
+            }
+            let item = &self.items[pos];
+            self.recent_invocations.push_back(TrayInvocation {
+                tray_id,
+                owner: item.owner.clone(),
+                item_key: item.item_key.clone(),
+                action_id: String::from(action_id),
+                is_primary,
+                toggled_to,
+            });
         }
-        self.recent_invocations.push_back(inv.clone());
-        inv
+        self.recent_invocations
+            .back()
+            .expect("pushed invocation must exist")
     }
 
     /// Registers a new tray item for `owner`, or updates the matching `(owner, item_key)` entry.
@@ -604,7 +761,8 @@ impl SystemTrayRegistry {
         let item = &mut self.items[pos];
         item.revision = rev;
         item.status = status;
-        item.badge = String::from(badge);
+        item.badge.clear();
+        item.badge.push_str(badge);
         Ok(())
     }
 
@@ -621,12 +779,13 @@ impl SystemTrayRegistry {
         Ok(())
     }
 
-    /// Validates and routes `action_id` within `tray_id` back to the item's authoritative owner.
-    pub fn invoke_menu_action(
+    /// Validates and routes `action_id` within `tray_id`, returning a borrowed reference into
+    /// recent-invocation storage with zero heap allocations once the invocation ring is warm.
+    pub fn invoke_menu_action_ref(
         &mut self,
         tray_id: TrayId,
         action_id: &str,
-    ) -> Result<TrayInvocation, TrayError> {
+    ) -> Result<&TrayInvocation, TrayError> {
         if !valid_ident(action_id, MAX_TRAY_ID_BYTES) {
             return Err(TrayError::InvalidIdentifier("invalid tray action_id"));
         }
@@ -648,15 +807,16 @@ impl SystemTrayRegistry {
                 Some(state)
             }
         };
-        let inv = TrayInvocation {
-            tray_id,
-            owner: self.items[pos].owner.clone(),
-            item_key: self.items[pos].item_key.clone(),
-            action_id: String::from(action_id),
-            is_primary: false,
-            toggled_to,
-        };
-        Ok(self.record_invocation(inv))
+        Ok(self.record_invocation_borrowed(tray_id, pos, action_id, false, toggled_to))
+    }
+
+    /// Validates and routes `action_id` within `tray_id` back to the item's authoritative owner.
+    pub fn invoke_menu_action(
+        &mut self,
+        tray_id: TrayId,
+        action_id: &str,
+    ) -> Result<TrayInvocation, TrayError> {
+        self.invoke_menu_action_ref(tray_id, action_id).cloned()
     }
 
     /// Same as [`Self::invoke_menu_action`], additionally asserting ownership matches `expected_owner`.
@@ -675,32 +835,57 @@ impl SystemTrayRegistry {
         self.invoke_menu_action(tray_id, action_id)
     }
 
-    /// Invokes the configured `primary_action_id` on `tray_id`.
-    pub fn invoke_primary_action(&mut self, tray_id: TrayId) -> Result<TrayInvocation, TrayError> {
+    /// Invokes the configured `primary_action_id` on `tray_id` without allocating in steady state.
+    pub fn invoke_primary_action_ref(
+        &mut self,
+        tray_id: TrayId,
+    ) -> Result<&TrayInvocation, TrayError> {
         let Some(pos) = self.items.iter().position(|i| i.id == tray_id) else {
             return Err(TrayError::TrayNotFound(tray_id));
         };
-        let Some(action_id) = self.items[pos].primary_action_id.clone() else {
+        let Some(primary_len) = self.items[pos].primary_action_id.as_deref().map(str::len) else {
             return Err(TrayError::ActionNotFound(String::from("primary")));
         };
-        let toggled_to = match invoke_in_menu(&mut self.items[pos].menu, &action_id, true) {
-            MenuLookupOutcome::Disabled => return Err(TrayError::ActionDisabled(action_id)),
-            MenuLookupOutcome::NotFound | MenuLookupOutcome::InvokedAction => None,
-            MenuLookupOutcome::Toggled(state) => {
-                let rev = self.bump_revision();
-                self.items[pos].revision = rev;
-                Some(state)
+        if primary_len <= MAX_TRAY_ID_BYTES {
+            let mut action_buf = [0u8; MAX_TRAY_ID_BYTES];
+            if let Some(src) = self.items[pos].primary_action_id.as_deref() {
+                action_buf[..primary_len].copy_from_slice(src.as_bytes());
             }
-        };
-        let inv = TrayInvocation {
-            tray_id,
-            owner: self.items[pos].owner.clone(),
-            item_key: self.items[pos].item_key.clone(),
-            action_id,
-            is_primary: true,
-            toggled_to,
-        };
-        Ok(self.record_invocation(inv))
+            let action_id = core::str::from_utf8(&action_buf[..primary_len])
+                .map_err(|_| TrayError::InvalidIdentifier("invalid primary_action_id"))?;
+            let toggled_to = match invoke_in_menu(&mut self.items[pos].menu, action_id, true) {
+                MenuLookupOutcome::Disabled => {
+                    return Err(TrayError::ActionDisabled(String::from(action_id)));
+                }
+                MenuLookupOutcome::NotFound | MenuLookupOutcome::InvokedAction => None,
+                MenuLookupOutcome::Toggled(state) => {
+                    let rev = self.bump_revision();
+                    self.items[pos].revision = rev;
+                    Some(state)
+                }
+            };
+            Ok(self.record_invocation_borrowed(tray_id, pos, action_id, true, toggled_to))
+        } else {
+            let action_id = self.items[pos]
+                .primary_action_id
+                .clone()
+                .unwrap_or_default();
+            let toggled_to = match invoke_in_menu(&mut self.items[pos].menu, &action_id, true) {
+                MenuLookupOutcome::Disabled => return Err(TrayError::ActionDisabled(action_id)),
+                MenuLookupOutcome::NotFound | MenuLookupOutcome::InvokedAction => None,
+                MenuLookupOutcome::Toggled(state) => {
+                    let rev = self.bump_revision();
+                    self.items[pos].revision = rev;
+                    Some(state)
+                }
+            };
+            Ok(self.record_invocation_borrowed(tray_id, pos, &action_id, true, toggled_to))
+        }
+    }
+
+    /// Invokes the configured `primary_action_id` on `tray_id`.
+    pub fn invoke_primary_action(&mut self, tray_id: TrayId) -> Result<TrayInvocation, TrayError> {
+        self.invoke_primary_action_ref(tray_id).cloned()
     }
 
     /// Removes every tray item belonging to `owner` on client exit. Returns removed count.

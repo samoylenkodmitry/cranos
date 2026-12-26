@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use cranos_runtime::guest_request::AnswerGate;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::old_memory::{Act, Answer, Kept, Next, OldMemory, Question, Start};
-use cranos_runtime::system_config::container_key;
+use cranos_runtime::system_config::{container_key, container_key_eq};
 use cranos_runtime::user_message::{MEMORY_NO_KEY, app_launch_failure};
 use cranos_shell::controls::{ButtonKind, PushButton};
 use cranos_shell::icons::{Symbol, SymbolView};
@@ -99,7 +99,7 @@ fn show(shared: &Shared, question: Question) {
 /// Starts a program that waited for the answer.
 fn start(shared: &Shared, program: &str) {
     let catalog = live_window::catalog();
-    let Some(app) = catalog.iter().position(|entry| container_key(entry) == program) else { return };
+    let Some(app) = catalog.iter().position(|entry| container_key_eq(entry, program)) else { return };
     let answer = tools::start_guest(Some(app), false);
     if let Some(reason) = answer.strip_prefix("error:") {
         let mut s = shared.borrow_mut();
@@ -140,7 +140,10 @@ fn height(line: &str, size: f32) -> f32 {
 #[composable(no_skip)]
 pub fn QuestionPanel(shared: &Shared, shown: &Shown, screen: Size) {
     let Shown { question, gate } = shown;
-    let (title, about) = (question.title(), question.text());
+    let mut title = String::with_capacity(64);
+    question.write_title_into(&mut title);
+    let mut about = String::with_capacity(128);
+    question.write_text_into(&mut about);
     let height = 132.0 + height(&title, size::BODY) + height(&about, size::CAPTION);
     let place = Rect {
         x: libm::roundf((screen.width - WIDTH) * 0.5),

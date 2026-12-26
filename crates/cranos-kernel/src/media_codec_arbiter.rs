@@ -1,11 +1,12 @@
 use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::media_codec_arbiter::{
-    EngineDirection, MEDIA_CODEC_VERSION, MediaArbiterSelftestReport, MediaCodecPolicy,
-    MediaSiliconProfile, VideoCodec, run_selftest,
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    MediaCodecStatusView, write_media_codec_selftest_json_into, write_media_codec_status_json_into,
 };
-use serde_json::{Value, json};
+use cranos_runtime::media_codec_arbiter::{
+    MediaArbiterSelftestReport, MediaCodecPolicy, MediaSiliconProfile, run_selftest,
+};
 
 use crate::nvgpu;
 use crate::power;
@@ -36,16 +37,6 @@ impl KernelMediaCodecState {
 static MEDIA_CODEC_STATE: SpinMutex<KernelMediaCodecState> =
     SpinMutex::new(KernelMediaCodecState::new());
 
-fn report_json(r: MediaArbiterSelftestReport) -> Value {
-    json!({
-        "turing_av1_fallback_verified": r.turing_av1_fallback_verified,
-        "vr_120hz_admission_verified": r.vr_120hz_admission_verified,
-        "container_quota_verified": r.container_quota_verified,
-        "conservation_verified": r.conservation_verified,
-        "codec_verified": r.codec_verified,
-    })
-}
-
 pub(crate) fn status_json() -> String {
     let (policy, runs, last) = {
         let guard = MEDIA_CODEC_STATE.lock();
@@ -58,39 +49,17 @@ pub(crate) fn status_json() -> String {
         MediaSiliconProfile::software_only()
     };
     let pwr = power::snapshot();
-    let preferred_vr = profile
-        .preferred_vr_hardware_codec(policy.prefer_hevc_over_h264)
-        .map(VideoCodec::as_str);
-
-    let body = json!({
-        "ok": true,
-        "version": MEDIA_CODEC_VERSION,
-        "silicon": {
-            "arch": profile.arch.as_str(),
-            "has_supported_gpu": has_gpu,
-            "gpu_temp_c": pwr.gpu_temp_c,
-            "max_nvenc_sessions": profile.max_nvenc_sessions,
-            "max_nvdec_sessions": profile.max_nvdec_sessions,
-            "max_enc_mpps": profile.max_enc_mpps,
-            "max_dec_mpps": profile.max_dec_mpps,
-            "supports_av1_encode": profile.supports(VideoCodec::Av1, EngineDirection::Encode),
-            "supports_av1_decode": profile.supports(VideoCodec::Av1, EngineDirection::Decode),
-            "preferred_vr_codec": preferred_vr,
-        },
-        "policy": {
-            "vr_reserved_mpps": policy.vr_reserved_mpps,
-            "max_sessions_per_container": policy.max_sessions_per_container,
-            "prefer_hevc_over_h264": policy.prefer_hevc_over_h264,
-            "allow_software_fallback": policy.allow_software_fallback,
-            "thermal_throttle_c": policy.thermal_throttle_c,
-        },
-        "selftest": {
-            "runs": runs,
-            "last": last.map(report_json),
-        },
-    })
-    .to_string();
-    format!("{body}\n")
+    let view = MediaCodecStatusView {
+        profile,
+        has_supported_gpu: has_gpu,
+        gpu_temp_c: pwr.gpu_temp_c,
+        policy,
+        selftest_runs: runs,
+        last_report: last,
+    };
+    let mut out = String::with_capacity(768);
+    write_media_codec_status_json_into(&mut out, &view);
+    out
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
@@ -101,12 +70,7 @@ pub(crate) fn selftest_json() -> Result<String, String> {
         guard.last_report = Some(report);
         guard.selftest_runs
     };
-    let body = json!({
-        "ok": true,
-        "version": MEDIA_CODEC_VERSION,
-        "selftest_runs": runs,
-        "report": report_json(report),
-    })
-    .to_string();
-    Ok(format!("{body}\n"))
+    let mut out = String::with_capacity(320);
+    write_media_codec_selftest_json_into(&mut out, runs, &report);
+    Ok(out)
 }

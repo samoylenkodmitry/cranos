@@ -11,9 +11,13 @@ use cranos_runtime::boot_driver_guard::{
     OwnerAuthorization, PciBdf, PciDeviceDescriptor, PlatformDeviceRole, TestReceiptPayload,
     VerifiedTestReceipt, run_selftest,
 };
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    BootGuardHardwareView, parse_hex_32, write_boot_driver_guard_eval_json_into,
+    write_boot_driver_guard_selftest_json_into, write_boot_driver_guard_status_json_into,
+};
 
 use crate::sync::SpinMutex;
-use crate::tools::{extract_json_bool, extract_json_str, extract_json_u64, json_escape};
+use crate::tools::{extract_json_bool, extract_json_str, extract_json_u64};
 
 const DEFAULT_OWNER_SESSION_SECRET: [u8; 32] = [0x63; 32];
 const DEFAULT_VERIFIER_SECRET: [u8; 32] = [0x36; 32];
@@ -52,28 +56,6 @@ impl BootDriverGuardState {
 
 static STATE: SpinMutex<BootDriverGuardState> = SpinMutex::new(BootDriverGuardState::new());
 
-fn hex_32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-fn parse_hex_32(text: &str) -> Option<[u8; 32]> {
-    let trimmed = text.trim().strip_prefix("0x").unwrap_or(text.trim());
-    if trimmed.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
-}
-
 fn parse_operation(name: &str) -> Option<AdmissionOperation> {
     match name {
         "driver.trial" => Some(AdmissionOperation::DriverTrial),
@@ -106,34 +88,19 @@ fn parse_generation(name: &str) -> KernelBootGeneration {
     }
 }
 
-fn format_selftest_report(report: &BootGuardSelftestReport) -> String {
-    format!(
-        "{{\"passed\":{},\"classifications_verified\":{},\"adversarial_probes_tested\":{},\"adversarial_probes_denied\":{},\"unauthorized_admissions\":{},\"policy_corruptions\":{},\"ledger_roundtrip_verified\":{},\"audit_chain_verified\":{},\"audit_receipts_recorded\":{}}}",
-        report.passed,
-        report.classifications_verified,
-        report.adversarial_probes_tested,
-        report.adversarial_probes_denied,
-        report.unauthorized_admissions,
-        report.policy_corruptions,
-        report.ledger_roundtrip_verified,
-        report.audit_chain_verified,
-        report.audit_receipts_recorded,
-    )
-}
-
 /// JSON telemetry payload for `GET /drivers/policy/status`.
 pub fn status_json() -> String {
     let wd = crate::hw_watchdog::status();
-    let wd_present = wd.bdf.is_some();
-    let wd_bdf_json = match wd.bdf {
-        Some((bus, dev, func)) => format!("\"{bus:02x}:{dev:02x}.{func}\""),
-        None => String::from("null"),
+    let hw = BootGuardHardwareView {
+        iommu_hw_present: crate::iommu::hw_present(),
+        iommu_pci_isolatable: crate::iommu::pci_isolatable(),
+        iommu_quarantined: crate::iommu::is_quarantined(),
+        watchdog_kind: wd.kind,
+        watchdog_bdf: wd.bdf,
+        watchdog_armed: wd.armed,
+        boot_slots_mounted: crate::boot_slots::mounted(),
+        active_slot: crate::boot_slots::active_slot_label(),
     };
-    let iommu_hw_present = crate::iommu::hw_present();
-    let iommu_pci_isolatable = crate::iommu::pci_isolatable();
-    let iommu_quarantined = crate::iommu::is_quarantined();
-    let boot_slots_mounted = crate::boot_slots::mounted();
-    let active_slot = crate::boot_slots::active_slot_label();
 
     let (policy, stats, head_hash, selftest_runs, last_selftest) = {
         let mut st = STATE.lock();
@@ -148,37 +115,18 @@ pub fn status_json() -> String {
             last,
         )
     };
-    let ledger_crc32 = policy.ledger_crc32().unwrap_or(0);
-    let head_hex = hex_32(&head_hash);
-    let last_json = match last_selftest {
-        Some(ref report) => format_selftest_report(report),
-        None => String::from("null"),
-    };
 
-    format!(
-        "{{\"ok\":true,\"abi_version\":\"{BOOT_DRIVER_GUARD_ABI_VERSION:#018x}\",\"policy\":{{\"version\":{},\"ledger_magic\":\"CRNPOL01\",\"ledger_crc32\":\"{ledger_crc32:#010x}\",\"peripheral_mode\":\"{}\",\"managed_device_mode\":\"{}\",\"boot_critical_mode\":\"{}\",\"max_concurrent_trials\":{},\"min_adversarial_probes\":{},\"min_fault_recovery_cycles\":{},\"receipt_max_age_secs\":{},\"require_iommu_for_dma\":{},\"require_hw_watchdog_when_present\":{},\"block_immutable_recovery_writes\":{}}},\"hardware\":{{\"iommu_hw_present\":{iommu_hw_present},\"iommu_pci_isolatable\":{iommu_pci_isolatable},\"iommu_quarantined\":{iommu_quarantined},\"watchdog_kind\":\"{}\",\"watchdog_present\":{wd_present},\"watchdog_armed\":{},\"watchdog_bdf\":{wd_bdf_json},\"boot_slots_mounted\":{boot_slots_mounted},\"active_slot\":\"{}\"}},\"stats\":{{\"admitted_count\":{},\"denied_count\":{},\"policy_updates_applied\":{},\"policy_updates_denied\":{},\"recovery_writes_blocked\":{},\"active_trials\":{},\"total_audit_receipts\":{},\"audit_head_hash\":\"{head_hex}\"}},\"selftest_runs\":{selftest_runs},\"last_selftest\":{last_json}}}\n",
-        policy.policy_version,
-        policy.peripheral_mode.as_str(),
-        policy.managed_device_mode.as_str(),
-        policy.boot_critical_mode.as_str(),
-        policy.max_concurrent_trials,
-        policy.min_adversarial_probes,
-        policy.min_fault_recovery_cycles,
-        policy.receipt_max_age_secs,
-        policy.require_iommu_for_dma,
-        policy.require_hw_watchdog_when_present,
-        policy.block_immutable_recovery_writes,
-        json_escape(wd.kind),
-        wd.armed,
-        json_escape(active_slot),
-        stats.admitted_count,
-        stats.denied_count,
-        stats.policy_updates_applied,
-        stats.policy_updates_denied,
-        stats.recovery_writes_blocked,
-        stats.active_trials,
-        stats.total_audit_receipts,
-    )
+    let mut out = String::with_capacity(1152);
+    write_boot_driver_guard_status_json_into(
+        &mut out,
+        &policy,
+        &hw,
+        &stats,
+        &head_hash,
+        selftest_runs,
+        last_selftest.as_ref(),
+    );
+    out
 }
 
 /// Evaluate a JSON admission request against the live boot-driver safety envelope for
@@ -314,32 +262,16 @@ pub fn evaluate_json(body: &str) -> Result<String, String> {
         let seq = guard.stats().total_audit_receipts;
         (classification, outcome, head, seq)
     };
-    let chain_hash_hex = hex_32(&head_hash);
-
-    match outcome {
-        Ok(audit) => Ok(format!(
-            "{{\"ok\":true,\"admitted\":true,\"operation\":\"{}\",\"criticality\":\"{}\",\"device_kind\":\"{}\",\"allows_ring3_dynamic_driver\":{},\"requires_iommu\":{},\"requires_kernel_3gen_pipeline\":{},\"owner_authorized\":{},\"audit_seq\":{},\"audit_chain_hash\":\"{}\"}}\n",
-            operation.as_str(),
-            classification.criticality.as_str(),
-            classification.kind.as_str(),
-            classification.allows_ring3_dynamic_driver,
-            classification.requires_iommu,
-            classification.requires_kernel_3gen_pipeline,
-            audit.owner_authorized,
-            audit.seq,
-            hex_32(&audit.chain_hash),
-        )),
-        Err(denial) => Ok(format!(
-            "{{\"ok\":true,\"admitted\":false,\"operation\":\"{}\",\"criticality\":\"{}\",\"device_kind\":\"{}\",\"allows_ring3_dynamic_driver\":{},\"requires_iommu\":{},\"requires_kernel_3gen_pipeline\":{},\"denial\":\"{}\",\"audit_seq\":{audit_seq},\"audit_chain_hash\":\"{chain_hash_hex}\"}}\n",
-            operation.as_str(),
-            classification.criticality.as_str(),
-            classification.kind.as_str(),
-            classification.allows_ring3_dynamic_driver,
-            classification.requires_iommu,
-            classification.requires_kernel_3gen_pipeline,
-            denial.as_str(),
-        )),
-    }
+    let mut out = String::with_capacity(384);
+    write_boot_driver_guard_eval_json_into(
+        &mut out,
+        operation,
+        &classification,
+        outcome.as_ref().map_err(|&d| d),
+        audit_seq,
+        &head_hash,
+    );
+    Ok(out)
 }
 
 /// Run the deterministic boot-critical safety envelope and autonomous policy gate self-test for
@@ -353,14 +285,17 @@ pub fn selftest_json() -> String {
         st.selftest_runs
     };
     let wd = crate::hw_watchdog::status();
-    let iommu_hw_present = crate::iommu::hw_present();
-    let iommu_pci_isolatable = crate::iommu::pci_isolatable();
-    let report_json = format_selftest_report(&report);
-
-    format!(
-        "{{\"ok\":{},\"selftest_runs\":{selftest_runs},\"iommu_hw_present\":{iommu_hw_present},\"iommu_pci_isolatable\":{iommu_pci_isolatable},\"watchdog_present\":{},\"watchdog_armed\":{},\"report\":{report_json}}}\n",
-        report.passed,
-        wd.bdf.is_some(),
-        wd.armed,
-    )
+    let hw = BootGuardHardwareView {
+        iommu_hw_present: crate::iommu::hw_present(),
+        iommu_pci_isolatable: crate::iommu::pci_isolatable(),
+        iommu_quarantined: false,
+        watchdog_kind: wd.kind,
+        watchdog_bdf: wd.bdf,
+        watchdog_armed: wd.armed,
+        boot_slots_mounted: false,
+        active_slot: "",
+    };
+    let mut out = String::with_capacity(512);
+    write_boot_driver_guard_selftest_json_into(&mut out, &report, selftest_runs, &hw);
+    out
 }

@@ -10,8 +10,12 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::kernel_core_loop_hotpath::{
+    LocalTimeStatusSnapshot, write_local_time_status_json_into, write_menu_clock_text_into,
+    write_utc_datetime_into, write_zone_label_into,
+};
 use cranos_runtime::sntp::{self, Judge, NetworkClock, SntpSample};
-use cranos_runtime::time_zone::{self, DateTime, Zone, offset_text};
+use cranos_runtime::time_zone::{self, DateTime, Zone};
 use cranos_runtime::unix_clock::UnixClock;
 use cranos_runtime::vfs_bridge::{OP_READDIR, OP_READLINK, STATUS_OK, unpack_readdir_page};
 use cranos_runtime::zone_search::{self, Disks, LINK};
@@ -260,10 +264,14 @@ pub fn set_no_servers() {
 
 /// Date and time in UTC, as in `2026-12-23 14:05:09 UTC`.
 pub fn utc_text() -> String {
-    unix_now().map(DateTime::from_unix).map_or_else(
-        || String::from("unknown"),
-        |t| format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", t.year, t.month, t.day, t.hour, t.minute, t.second),
-    )
+    match unix_now().map(DateTime::from_unix) {
+        Some(t) => {
+            let mut out = String::with_capacity(24);
+            write_utc_datetime_into(&mut out, t);
+            out
+        }
+        None => String::from("unknown"),
+    }
 }
 
 /// Checks the answers of time servers against the present time and the build of this CranOS.
@@ -294,61 +302,51 @@ pub fn record_sntp_rejection() {
 /// Read-only JSON snapshot for `GET /time`.
 pub fn status_json() -> String {
     let unix = unix_now();
-    let (synced, syncs, stratum, delay_ms, server) = {
-        let guard = NETWORK_CLOCK.lock();
-        let sample = guard.sample();
-        (
-            sample.is_some(),
-            guard.sync_count(),
-            sample.map(|s| s.stratum),
-            sample.map(|s| s.delay_ns / 1_000_000),
-            guard.server().map(String::from),
-        )
-    };
+    let rtc_unix = hardware_clock::read();
     let rejected = SNTP_REJECTED.load(Ordering::Relaxed);
     let z = zone();
-    serde_json::json!({
-        "ok": true,
-        "unix": unix,
-        "rtc_unix": hardware_clock::read(),
-        "built": BUILT,
-        "synced": synced,
-        "syncs": syncs,
-        "rejected": rejected,
-        "stratum": stratum,
-        "delay_ms": delay_ms,
-        "server": server,
-        "clock": format_clock_text(unix, z),
-        "zone": z.name(),
-    })
-    .to_string()
+    let clock_style = system_config::time().clock;
+    let mut out = String::with_capacity(288);
+    let guard = NETWORK_CLOCK.lock();
+    let sample = guard.sample();
+    let snap = LocalTimeStatusSnapshot {
+        unix,
+        rtc_unix,
+        built: BUILT,
+        synced: sample.is_some(),
+        syncs: guard.sync_count(),
+        rejected,
+        stratum: sample.map(|s| s.stratum),
+        delay_ms: sample.map(|s| s.delay_ns / 1_000_000),
+        server: guard.server(),
+        zone: z,
+        clock_style,
+    };
+    write_local_time_status_json_into(&mut out, &snap);
+    out
 }
 
 pub fn now() -> Option<DateTime> {
     unix_now().map(|now| DateTime::local(now, zone()))
 }
 
-fn format_clock_text(unix: Option<i64>, z: Zone) -> String {
-    let Some(now) = unix.map(|u| DateTime::local(u, z)) else {
-        return String::from("--:--");
-    };
-    let utc = if z == Zone::UTC { " UTC" } else { "" };
-    format!("{}   {}{utc}", now.short_date(), system_config::time().clock.time(&now))
+pub fn write_clock_text_into(out: &mut String) {
+    write_menu_clock_text_into(out, unix_now(), zone(), system_config::time().clock);
 }
 
 /// Date and time of the menu bar, as in `Wed Dec 23   14:05`. The word UTC tells a person that no
 /// zone is known.
 pub fn clock_text() -> String {
-    format_clock_text(unix_now(), zone())
+    let mut out = String::with_capacity(32);
+    write_clock_text_into(&mut out);
+    out
 }
 
 /// City and offset, as in `Tokyo, UTC+9`.
 pub fn zone_text() -> String {
-    let zone = zone();
-    match offset_text(zone.offset(unix_now().unwrap_or(0))) {
-        _ if zone == Zone::UTC => String::from("UTC"),
-        offset => format!("{}, {offset}", zone.city()),
-    }
+    let mut out = String::with_capacity(32);
+    write_zone_label_into(&mut out, zone(), unix_now().unwrap_or(0));
+    out
 }
 
 /// Date of a file for a list, as in `Today, 14:05`. The argument is a Unix time.

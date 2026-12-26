@@ -1,7 +1,6 @@
 //! Kernel host coordinator for opt-in Shared Container Hosts (`+share=<group>`) backed by
 //! the Android-Zygote-style warm Linux runtime (`cranos_zygote`).
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,13 +10,16 @@ use cranos_runtime::app_config_bridge_hotpath::{
     write_zygote_status_json, write_zygote_waiting_notice_into,
 };
 use cranos_runtime::guest_room::Need;
+use cranos_runtime::ld_userdrv_zygote_hotpath::{
+    ZygoteGroupErrKind, compute_zygote_spawn_flags, copy_utf8_prefix_into,
+    write_zygote_error_notice_into, write_zygote_group_err_into,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
-    MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup,
-    ZygoteAppRecord, ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
+    MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SavedGroup, ZygoteAppRecord, ZygoteEvent,
+    ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
 use crate::sync::SpinMutex;
@@ -102,12 +104,20 @@ impl GroupSlot {
     }
 }
 
+fn group_err(kind: ZygoteGroupErrKind, group: &str) -> String {
+    let mut out = String::with_capacity(group.len() + 64);
+    write_zygote_group_err_into(&mut out, kind, group);
+    out
+}
+
 /// Finds the group of an API call that names no image.
 fn by_name<'a>(slots: &'a mut [GroupSlot], group: &str) -> Result<&'a mut GroupSlot, String> {
     let mut found = slots.iter_mut().filter(|g| g.table.group == group);
-    let slot = found.next().ok_or_else(|| format!("unknown zygote group '{group}'"))?;
+    let slot = found
+        .next()
+        .ok_or_else(|| group_err(ZygoteGroupErrKind::Unknown, group))?;
     if found.next().is_some() {
-        return Err(format!("more than one zygote group has the name '{group}'"));
+        return Err(group_err(ZygoteGroupErrKind::Ambiguous, group));
     }
     Ok(slot)
 }
@@ -126,7 +136,7 @@ pub(crate) fn register_group_vm(
 ) -> Result<ZygoteHostGuard, String> {
     let mut guard = GROUPS.lock();
     if guard.iter().any(|g| (hidden || !g.hidden) && g.is_host(group, image, host_caps.home_dir.as_deref())) {
-        return Err(format!("zygote group '{group}' is already active"));
+        return Err(group_err(ZygoteGroupErrKind::AlreadyActive, group));
     }
     if guard.len() >= MAX_ZYGOTE_GROUPS {
         return Err(String::from("maximum active zygote groups reached"));
@@ -218,8 +228,10 @@ pub(crate) fn handle_hello(binding: Binding, caps: u32) -> u64 {
         return u64::MAX;
     };
     slot.table.mark_ready(caps);
-    let grp = slot.table.group.clone();
-    let img = slot.table.image.clone();
+    let mut grp_buf = [0u8; 64];
+    let mut img_buf = [0u8; 64];
+    let grp = copy_utf8_prefix_into(&slot.table.group, &mut grp_buf);
+    let img = copy_utf8_prefix_into(&slot.table.image, &mut img_buf);
     drop(guard);
     crate::boot_trace::record_zygote_ready();
     crate::kprintln!(
@@ -259,11 +271,14 @@ pub(crate) fn handle_event(binding: Binding, frame: &[u8]) -> u64 {
     let Some(slot) = guard.iter_mut().find(|g| g.binding == binding) else {
         return u64::MAX;
     };
-    let grp = slot.table.group.clone();
+    let mut grp_buf = [0u8; 64];
+    let grp = copy_utf8_prefix_into(&slot.table.group, &mut grp_buf);
     if let ZygoteEvent::Error { app_id, message, .. } = &event
         && let Some(label) = slot.table.app_label(*app_id)
     {
-        *NOTICE.lock() = Some(format!("{label} did not start: {message}"));
+        let mut notice = String::with_capacity(label.len() + message.len() + 20);
+        write_zygote_error_notice_into(&mut notice, label, message);
+        *NOTICE.lock() = Some(notice);
     }
     let _ = slot.table.apply_event(&event);
     crate::guest_room::set_programs(binding.instance, slot.table.active_app_count());
@@ -451,21 +466,13 @@ pub fn enqueue_spawn_entry_on_binding(
     open_file: Option<&str>,
 ) -> Result<(Binding, u32), String> {
     crate::session_end::may_start()?;
-    let mut flags = 0u32;
-    if entry.render == Some(Backend::Venus) {
-        flags |= SPAWN_FLAG_WAYLAND | SPAWN_FLAG_VENUS;
-    } else if entry.render.is_none() {
-        flags |= SPAWN_FLAG_X11;
-    }
-    if entry.web {
-        flags |= SPAWN_FLAG_WEB;
-    }
-    if entry.audio {
-        flags |= SPAWN_FLAG_AUDIO;
-    }
-    if entry.home_dir.is_some() {
-        flags |= SPAWN_FLAG_DIR_HOME;
-    }
+    let flags = compute_zygote_spawn_flags(
+        entry.render == Some(Backend::Venus),
+        entry.render.is_none(),
+        entry.web,
+        entry.audio,
+        entry.home_dir.is_some(),
+    );
     let mut mounts_csv = String::new();
     write_mounts_csv_into(&entry.mounts, &mut mounts_csv);
     let (wine_exe, wine_workdir, wine_args) = match entry.wine_launch.as_ref() {
@@ -484,9 +491,9 @@ pub fn enqueue_spawn_entry_on_binding(
         return Err(String::from("The shared container has stopped. Try again."));
     };
     if !cranos_runtime::app_model::can_dispatch_to_warm_zygote(entry, false, &slot.table.host_caps) {
-        return Err(format!(
-            "The shared container '{}' runs with other settings. Close it first.",
-            slot.table.group
+        return Err(group_err(
+            ZygoteGroupErrKind::SettingsMismatch,
+            &slot.table.group,
         ));
     }
     // The first program came with the guest, and a running one only opens a file.
@@ -569,7 +576,7 @@ pub fn enqueue_spawn_raw_with_wine(
     let mut guard = GROUPS.lock();
     let slot = by_name(&mut guard, group)?;
     if !slot.table.ready {
-        return Err(format!("zygote group '{group}' is not warm"));
+        return Err(group_err(ZygoteGroupErrKind::NotWarm, group));
     }
     let binding = slot.binding;
     let pooled = slot.pooled_slot;

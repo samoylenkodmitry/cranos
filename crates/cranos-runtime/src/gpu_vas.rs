@@ -16,7 +16,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write};
+use core::fmt;
 
 /// Turing `MMU VER2` supports 49-bit virtual addresses (`[0 .. 1 << 49)`).
 pub const TURING_VA_BITS: u32 = 49;
@@ -1299,25 +1299,20 @@ impl ClientVas {
                 map_pos -= 1;
             }
         }
-        let mut q_idx = self
-            .quarantined_va
-            .partition_point(|&(_, qs, qsz)| qs.saturating_add(qsz).saturating_add(guard_gap) <= start_from);
+        let mut q_idx = self.quarantined_va.partition_point(|&(_, qs, qsz)| {
+            qs.saturating_add(qsz).saturating_add(guard_gap) <= start_from
+        });
         let res_start = GPU_VA_RESERVED_PDES;
         let res_end = GPU_VA_RESERVED_PDES + GPU_VA_RESERVED_SIZE;
         let res_in_window = res_start < va_limit && res_end > va_base;
-        let mut res_pending =
-            res_in_window && res_end.saturating_add(guard_gap) > start_from;
+        let mut res_pending = res_in_window && res_end.saturating_add(guard_gap) > start_from;
 
         let mut cand = align_up_checked(start_from, align).ok_or(GpuVasError::AddressOverflow)?;
         let mut floor_4k = start_from;
         let mut no_4k_gap = true;
 
         loop {
-            let map_start = self
-                .sorted_vas
-                .get(map_pos)
-                .copied()
-                .unwrap_or(u64::MAX);
+            let map_start = self.sorted_vas.get(map_pos).copied().unwrap_or(u64::MAX);
             let q_start = self
                 .quarantined_va
                 .get(q_idx)
@@ -1410,7 +1405,9 @@ impl ClientVas {
         {
             best_end = best_end.max(map_slots[prev as usize].mapping.gpu_va_end());
         }
-        let q_pos = self.quarantined_va.partition_point(|&(_, qs, _)| qs < gpu_va);
+        let q_pos = self
+            .quarantined_va
+            .partition_point(|&(_, qs, _)| qs < gpu_va);
         if q_pos > 0 {
             let &(_, qs, qsz) = &self.quarantined_va[q_pos - 1];
             best_end = best_end.max(qs + qsz);
@@ -2133,7 +2130,9 @@ impl GpuVasManager {
             let vas = &mut self.vas_slots[vas_slot];
             vas.mapped_va_bytes = vas.mapped_va_bytes.saturating_sub(mapping.phys.size);
             vas.mapped_phys_bytes = vas.mapped_phys_bytes.saturating_sub(mapping.phys.size);
-            let q_pos = vas.quarantined_va.partition_point(|&(_, qs, _)| qs < gpu_va);
+            let q_pos = vas
+                .quarantined_va
+                .partition_point(|&(_, qs, _)| qs < gpu_va);
             vas.quarantined_va
                 .insert(q_pos, (ticket, gpu_va, mapping.phys.size));
         }
@@ -2145,8 +2144,9 @@ impl GpuVasManager {
         lease.ticket_next = NONE_U32;
         self.active_lease_count = self.active_lease_count.saturating_sub(1);
         self.quarantined_lease_count += 1;
-        self.quarantined_phys_bytes_total =
-            self.quarantined_phys_bytes_total.saturating_add(mapping.phys.size);
+        self.quarantined_phys_bytes_total = self
+            .quarantined_phys_bytes_total
+            .saturating_add(mapping.phys.size);
 
         let op_slot = self.insert_pending_op(PendingTlbSlot {
             active: true,
@@ -2261,8 +2261,9 @@ impl GpuVasManager {
                 if let Some(vs) = self.vas_slot_of(op.vas_id) {
                     self.unlink_pending_from_vas(vs, &op);
                     let vas = &mut self.vas_slots[vs];
-                    if let Ok(q_pos) =
-                        vas.quarantined_va.binary_search_by_key(&gpu_va, |&(_, qs, _)| qs)
+                    if let Ok(q_pos) = vas
+                        .quarantined_va
+                        .binary_search_by_key(&gpu_va, |&(_, qs, _)| qs)
                     {
                         vas.quarantined_va.remove(q_pos);
                     }
@@ -2384,9 +2385,7 @@ impl GpuVasManager {
             ticket_cur = next;
         }
 
-        if pdb_from_pool
-            && let Some(pool) = self.pdb_pool.as_mut()
-        {
+        if pdb_from_pool && let Some(pool) = self.pdb_pool.as_mut() {
             pool.free(pdb_phys);
         }
         self.total_vases_destroyed = self.total_vases_destroyed.saturating_add(1);
@@ -2420,8 +2419,13 @@ impl GpuVasManager {
             return Err(GpuVasError::UnknownVas(vas_id));
         };
 
-        let result =
-            Self::validate_in_vas(&self.vas_slots[vas_slot], &self.map_slots, gpu_va, len, access);
+        let result = Self::validate_in_vas(
+            &self.vas_slots[vas_slot],
+            &self.map_slots,
+            gpu_va,
+            len,
+            access,
+        );
         let vas = &mut self.vas_slots[vas_slot];
         match result {
             Ok(valid) => {
@@ -2437,13 +2441,13 @@ impl GpuVasManager {
         }
     }
 
-    fn validate_in_vas(
+    fn validate_in_vas_meta<'a>(
         vas: &ClientVas,
-        map_slots: &[MappingNode],
+        map_slots: &'a [MappingNode],
         gpu_va: u64,
         len: u64,
         access: GpuAccessKind,
-    ) -> Result<ValidatedGpuAccess, GpuVasError> {
+    ) -> Result<&'a GpuVaMapping, GpuVasError> {
         if len == 0 {
             return Err(GpuVasError::ZeroLengthAccess);
         }
@@ -2490,7 +2494,17 @@ impl GpuVasManager {
                 gpu_va,
             });
         }
+        Ok(mapping)
+    }
 
+    fn validate_in_vas(
+        vas: &ClientVas,
+        map_slots: &[MappingNode],
+        gpu_va: u64,
+        len: u64,
+        access: GpuAccessKind,
+    ) -> Result<ValidatedGpuAccess, GpuVasError> {
+        let mapping = Self::validate_in_vas_meta(vas, map_slots, gpu_va, len, access)?;
         let offset = gpu_va - mapping.gpu_va;
         let phys_addr = mapping.phys.phys_base + offset;
         let pte_raw = mapping.pte_at_offset(offset)?.encode()?;
@@ -2561,10 +2575,42 @@ impl GpuVasManager {
             self.total_validations_denied = self.total_validations_denied.saturating_add(1);
             return Err(GpuVasError::EmptySubmission);
         }
-        let mut pdb = 0u64;
+        let Some(vas_slot) = self.vas_slot_of(vas_id) else {
+            self.total_validations_denied = self.total_validations_denied.saturating_add(1);
+            return Err(GpuVasError::UnknownVas(vas_id));
+        };
+        let vas = &mut self.vas_slots[vas_slot];
+        let pdb = vas.pdb_phys;
+        let mut ok_count = 0u64;
+        let mut fail: Option<GpuVasError> = None;
         for &(gpu_va, len, kind) in accesses {
-            let valid = self.validate_va_access(vas_id, gpu_va, len, kind)?;
-            pdb = valid.pdb_phys;
+            match Self::validate_in_vas_meta(vas, &self.map_slots, gpu_va, len, kind) {
+                Ok(mapping) => {
+                    let aligned_off = (gpu_va - mapping.gpu_va) & !mapping.page_size.mask();
+                    if aligned_off >= mapping.phys.size {
+                        fail = Some(GpuVasError::OutOfBounds {
+                            gpu_va,
+                            len: 1,
+                            mapping_end: mapping.gpu_va_end(),
+                        });
+                        break;
+                    }
+                    ok_count = ok_count.saturating_add(1);
+                }
+                Err(err) => {
+                    fail = Some(err);
+                    break;
+                }
+            }
+        }
+        if ok_count > 0 {
+            vas.validations_ok = vas.validations_ok.saturating_add(ok_count);
+            self.total_validations_ok = self.total_validations_ok.saturating_add(ok_count);
+        }
+        if let Some(err) = fail {
+            vas.validations_denied = vas.validations_denied.saturating_add(1);
+            self.total_validations_denied = self.total_validations_denied.saturating_add(1);
+            return Err(err);
         }
         Ok(pdb)
     }
@@ -2621,58 +2667,107 @@ impl GpuVasManager {
         self.quarantined_lease_count
     }
 
-    /// Returns a deterministic read-only diagnostic snapshot of all isolated client VASes.
-    pub fn summary(&self) -> GpuVasSummary {
+    /// Populates `out` with a deterministic read-only diagnostic snapshot of all isolated
+    /// client VASes, reusing `out.clients` and label string capacities with zero steady-state
+    /// allocations.
+    pub fn summary_into(&self, out: &mut GpuVasSummary) {
         let mut total_active_mappings = 0usize;
         let mut total_mapped_va_bytes = 0u64;
         let mut total_mapped_phys_bytes = 0u64;
-        let mut clients = Vec::with_capacity(self.vas_lookup.len());
+        let count = self.vas_lookup.len();
+        out.clients.truncate(count);
+        if out.clients.capacity() < count {
+            out.clients.reserve(count - out.clients.len());
+        }
 
-        for &(_, vas_slot) in &self.vas_lookup {
+        for (idx, &(_, vas_slot)) in self.vas_lookup.iter().enumerate() {
             let vas = &self.vas_slots[vas_slot];
             let active_mappings = vas.sorted_vas.len();
             total_active_mappings += active_mappings;
             total_mapped_va_bytes = total_mapped_va_bytes.saturating_add(vas.mapped_va_bytes);
             total_mapped_phys_bytes = total_mapped_phys_bytes.saturating_add(vas.mapped_phys_bytes);
-            clients.push(ClientVasSummary {
-                vas_id: vas.id,
-                client_id: vas.client_id,
-                label: vas.label.clone(),
-                pdb_phys: vas.pdb_phys,
-                active_mappings,
-                mapped_va_bytes: vas.mapped_va_bytes,
-                mapped_phys_bytes: vas.mapped_phys_bytes,
-                quarantined_va_ranges: vas.quarantined_va.len(),
-                validations_ok: vas.validations_ok,
-                validations_denied: vas.validations_denied,
-            });
+            if let Some(dst) = out.clients.get_mut(idx) {
+                dst.vas_id = vas.id;
+                dst.client_id = vas.client_id;
+                dst.label.clone_from(&vas.label);
+                dst.pdb_phys = vas.pdb_phys;
+                dst.active_mappings = active_mappings;
+                dst.mapped_va_bytes = vas.mapped_va_bytes;
+                dst.mapped_phys_bytes = vas.mapped_phys_bytes;
+                dst.quarantined_va_ranges = vas.quarantined_va.len();
+                dst.validations_ok = vas.validations_ok;
+                dst.validations_denied = vas.validations_denied;
+            } else {
+                out.clients.push(ClientVasSummary {
+                    vas_id: vas.id,
+                    client_id: vas.client_id,
+                    label: vas.label.clone(),
+                    pdb_phys: vas.pdb_phys,
+                    active_mappings,
+                    mapped_va_bytes: vas.mapped_va_bytes,
+                    mapped_phys_bytes: vas.mapped_phys_bytes,
+                    quarantined_va_ranges: vas.quarantined_va.len(),
+                    validations_ok: vas.validations_ok,
+                    validations_denied: vas.validations_denied,
+                });
+            }
         }
 
-        GpuVasSummary {
-            active_vases: self.vas_lookup.len(),
+        out.active_vases = count;
+        out.max_vases = self.config.max_vases;
+        out.va_base = self.config.va_base;
+        out.va_limit = self.config.va_limit;
+        out.guard_gap = self.config.guard_gap;
+        out.total_active_mappings = total_active_mappings;
+        out.total_active_phys_leases = self.active_lease_count;
+        out.total_quarantined_phys_leases = self.quarantined_lease_count;
+        out.total_mapped_va_bytes = total_mapped_va_bytes;
+        out.total_mapped_phys_bytes = total_mapped_phys_bytes;
+        out.quarantined_phys_bytes = self.quarantined_phys_bytes_total;
+        out.pending_tlb_tickets = self.pending_count;
+        out.total_vases_created = self.total_vases_created;
+        out.total_vases_destroyed = self.total_vases_destroyed;
+        out.total_validations_ok = self.total_validations_ok;
+        out.total_validations_denied = self.total_validations_denied;
+        out.total_alias_conflicts = self.total_alias_conflicts;
+        out.total_quarantine_rejections = self.total_quarantine_rejections;
+    }
+
+    /// Returns a deterministic read-only diagnostic snapshot of all isolated client VASes.
+    pub fn summary(&self) -> GpuVasSummary {
+        let mut out = GpuVasSummary {
+            active_vases: 0,
             max_vases: self.config.max_vases,
             va_base: self.config.va_base,
             va_limit: self.config.va_limit,
             guard_gap: self.config.guard_gap,
-            total_active_mappings,
-            total_active_phys_leases: self.active_lease_count,
-            total_quarantined_phys_leases: self.quarantined_lease_count,
-            total_mapped_va_bytes,
-            total_mapped_phys_bytes,
-            quarantined_phys_bytes: self.quarantined_phys_bytes_total,
-            pending_tlb_tickets: self.pending_count,
-            total_vases_created: self.total_vases_created,
-            total_vases_destroyed: self.total_vases_destroyed,
-            total_validations_ok: self.total_validations_ok,
-            total_validations_denied: self.total_validations_denied,
-            total_alias_conflicts: self.total_alias_conflicts,
-            total_quarantine_rejections: self.total_quarantine_rejections,
-            clients,
-        }
+            total_active_mappings: 0,
+            total_active_phys_leases: 0,
+            total_quarantined_phys_leases: 0,
+            total_mapped_va_bytes: 0,
+            total_mapped_phys_bytes: 0,
+            quarantined_phys_bytes: 0,
+            pending_tlb_tickets: 0,
+            total_vases_created: 0,
+            total_vases_destroyed: 0,
+            total_validations_ok: 0,
+            total_validations_denied: 0,
+            total_alias_conflicts: 0,
+            total_quarantine_rejections: 0,
+            clients: Vec::with_capacity(self.vas_lookup.len()),
+        };
+        self.summary_into(&mut out);
+        out
     }
 
-    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
-    pub fn status_json(&self, native_compute_active: bool, shared_card_active: bool) -> String {
+    /// Renders a structured read-only JSON status document into caller-owned `out` without
+    /// heap allocations when `out` has sufficient capacity.
+    pub fn status_json_into(
+        &self,
+        native_compute_active: bool,
+        shared_card_active: bool,
+        out: &mut String,
+    ) {
         let mut total_active_mappings = 0usize;
         let mut total_mapped_va_bytes = 0u64;
         let mut total_mapped_phys_bytes = 0u64;
@@ -2682,57 +2777,133 @@ impl GpuVasManager {
             total_mapped_va_bytes = total_mapped_va_bytes.saturating_add(vas.mapped_va_bytes);
             total_mapped_phys_bytes = total_mapped_phys_bytes.saturating_add(vas.mapped_phys_bytes);
         }
-        let mut out = String::with_capacity(512 + self.vas_lookup.len() * 200);
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"native_compute_active\":{},\"shared_card_active\":{},\"turing_va_bits\":{},\"va_base\":\"{:#x}\",\"va_limit\":\"{:#x}\",\"guard_gap_bytes\":{},\"active_vases\":{},\"max_vases\":{},\"total_active_mappings\":{},\"total_active_phys_leases\":{},\"total_quarantined_phys_leases\":{},\"total_mapped_va_bytes\":{},\"total_mapped_phys_bytes\":{},\"quarantined_phys_bytes\":{},\"pending_tlb_tickets\":{},\"total_vases_created\":{},\"total_vases_destroyed\":{},\"total_validations_ok\":{},\"total_validations_denied\":{},\"total_alias_conflicts\":{},\"total_quarantine_rejections\":{},\"vases\":[",
-            native_compute_active,
-            shared_card_active,
-            TURING_VA_BITS,
-            self.config.va_base,
-            self.config.va_limit,
-            self.config.guard_gap,
-            self.vas_lookup.len(),
-            self.config.max_vases,
-            total_active_mappings,
-            self.active_lease_count,
-            self.quarantined_lease_count,
-            total_mapped_va_bytes,
-            total_mapped_phys_bytes,
-            self.quarantined_phys_bytes_total,
-            self.pending_count,
-            self.total_vases_created,
-            self.total_vases_destroyed,
-            self.total_validations_ok,
-            self.total_validations_denied,
-            self.total_alias_conflicts,
-            self.total_quarantine_rejections,
-        );
+        out.clear();
+        let needed = 512 + self.vas_lookup.len() * 200;
+        if out.capacity() < needed {
+            out.reserve(needed);
+        }
+        out.push_str("{\"ok\":true,\"native_compute_active\":");
+        push_bool_str(out, native_compute_active);
+        out.push_str(",\"shared_card_active\":");
+        push_bool_str(out, shared_card_active);
+        out.push_str(",\"turing_va_bits\":");
+        push_u64_dec(out, u64::from(TURING_VA_BITS));
+        out.push_str(",\"va_base\":\"");
+        push_u64_hex_prefixed(out, self.config.va_base);
+        out.push_str("\",\"va_limit\":\"");
+        push_u64_hex_prefixed(out, self.config.va_limit);
+        out.push_str("\",\"guard_gap_bytes\":");
+        push_u64_dec(out, self.config.guard_gap);
+        out.push_str(",\"active_vases\":");
+        push_u64_dec(out, self.vas_lookup.len() as u64);
+        out.push_str(",\"max_vases\":");
+        push_u64_dec(out, self.config.max_vases as u64);
+        out.push_str(",\"total_active_mappings\":");
+        push_u64_dec(out, total_active_mappings as u64);
+        out.push_str(",\"total_active_phys_leases\":");
+        push_u64_dec(out, self.active_lease_count as u64);
+        out.push_str(",\"total_quarantined_phys_leases\":");
+        push_u64_dec(out, self.quarantined_lease_count as u64);
+        out.push_str(",\"total_mapped_va_bytes\":");
+        push_u64_dec(out, total_mapped_va_bytes);
+        out.push_str(",\"total_mapped_phys_bytes\":");
+        push_u64_dec(out, total_mapped_phys_bytes);
+        out.push_str(",\"quarantined_phys_bytes\":");
+        push_u64_dec(out, self.quarantined_phys_bytes_total);
+        out.push_str(",\"pending_tlb_tickets\":");
+        push_u64_dec(out, self.pending_count as u64);
+        out.push_str(",\"total_vases_created\":");
+        push_u64_dec(out, self.total_vases_created);
+        out.push_str(",\"total_vases_destroyed\":");
+        push_u64_dec(out, self.total_vases_destroyed);
+        out.push_str(",\"total_validations_ok\":");
+        push_u64_dec(out, self.total_validations_ok);
+        out.push_str(",\"total_validations_denied\":");
+        push_u64_dec(out, self.total_validations_denied);
+        out.push_str(",\"total_alias_conflicts\":");
+        push_u64_dec(out, self.total_alias_conflicts);
+        out.push_str(",\"total_quarantine_rejections\":");
+        push_u64_dec(out, self.total_quarantine_rejections);
+        out.push_str(",\"vases\":[");
         for (idx, &(_, vas_slot)) in self.vas_lookup.iter().enumerate() {
             let vas = &self.vas_slots[vas_slot];
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"vas_id\":{},\"client_id\":{},\"label\":\"",
-                vas.id.0, vas.client_id.0
-            );
-            push_json_escaped(&mut out, &vas.label);
-            let _ = write!(
-                out,
-                "\",\"pdb_phys\":\"{:#x}\",\"active_mappings\":{},\"mapped_va_bytes\":{},\"mapped_phys_bytes\":{},\"quarantined_va_ranges\":{},\"validations_ok\":{},\"validations_denied\":{}}}",
-                vas.pdb_phys,
-                vas.sorted_vas.len(),
-                vas.mapped_va_bytes,
-                vas.mapped_phys_bytes,
-                vas.quarantined_va.len(),
-                vas.validations_ok,
-                vas.validations_denied,
-            );
+            out.push_str("{\"vas_id\":");
+            push_u64_dec(out, vas.id.0);
+            out.push_str(",\"client_id\":");
+            push_u64_dec(out, vas.client_id.0);
+            out.push_str(",\"label\":\"");
+            push_json_escaped(out, &vas.label);
+            out.push_str("\",\"pdb_phys\":\"");
+            push_u64_hex_prefixed(out, vas.pdb_phys);
+            out.push_str("\",\"active_mappings\":");
+            push_u64_dec(out, vas.sorted_vas.len() as u64);
+            out.push_str(",\"mapped_va_bytes\":");
+            push_u64_dec(out, vas.mapped_va_bytes);
+            out.push_str(",\"mapped_phys_bytes\":");
+            push_u64_dec(out, vas.mapped_phys_bytes);
+            out.push_str(",\"quarantined_va_ranges\":");
+            push_u64_dec(out, vas.quarantined_va.len() as u64);
+            out.push_str(",\"validations_ok\":");
+            push_u64_dec(out, vas.validations_ok);
+            out.push_str(",\"validations_denied\":");
+            push_u64_dec(out, vas.validations_denied);
+            out.push('}');
         }
         out.push_str("]}\n");
+    }
+
+    /// Renders a structured read-only JSON status document for kernel diagnostics endpoints.
+    pub fn status_json(&self, native_compute_active: bool, shared_card_active: bool) -> String {
+        let mut out = String::with_capacity(512 + self.vas_lookup.len() * 200);
+        self.status_json_into(native_compute_active, shared_card_active, &mut out);
         out
+    }
+}
+
+#[inline]
+fn push_bool_str(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+#[inline]
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_u64_hex_prefixed(out: &mut String, mut n: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 18];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = HEX[(n & 0xF) as usize];
+        n >>= 4;
+        if n == 0 {
+            break;
+        }
+    }
+    pos -= 1;
+    buf[pos] = b'x';
+    pos -= 1;
+    buf[pos] = b'0';
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
     }
 }
 

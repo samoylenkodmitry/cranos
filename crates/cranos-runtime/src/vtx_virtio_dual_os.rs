@@ -128,8 +128,8 @@ pub const VIRTIO_MSI_NO_VECTOR: u16 = 0xFFFF;
 pub const VTX_VMOD_QUEUE_MAX: u16 = 64;
 /// Maximum descriptor chain length per request (`16`, DoS/cycle guard).
 pub const VTX_VMOD_MAX_CHAIN: usize = 16;
-/// Maximum queues per VirtIO-PCI Modern device (`2`).
-pub const VTX_VMOD_MAX_QUEUES: usize = 2;
+/// Maximum queues per VirtIO-PCI Modern device (`4`).
+pub const VTX_VMOD_MAX_QUEUES: usize = 4;
 
 /// Maximum dirty sectors held inline in [`VtxCowSectorOverlay`] (`16` = 8 KiB).
 pub const VTX_VMOD_BLK_OVERLAY_CAP: usize = 16;
@@ -329,7 +329,7 @@ impl VtxMsixTable {
         })
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         w.put_u8(u8::from(self.enabled));
         w.put_u8(u8::from(self.function_mask));
         w.put_u64(self.pba);
@@ -434,7 +434,7 @@ impl VtxVirtioPciQueue {
         }
     }
 
-    fn is_valid_ready(&self, guest_ram_bytes: u64) -> bool {
+    pub(crate) fn is_valid_ready(&self, guest_ram_bytes: u64) -> bool {
         if !self.enable || self.size == 0 || self.size > VTX_VMOD_QUEUE_MAX {
             return false;
         }
@@ -450,7 +450,7 @@ impl VtxVirtioPciQueue {
             && gpa_range_valid(self.device_addr, used_bytes, guest_ram_bytes)
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         w.put_u16(self.size);
         w.put_u16(self.msix_vector);
         w.put_u8(u8::from(self.enable));
@@ -498,7 +498,7 @@ impl VtxVirtioPciQueue {
 }
 
 #[inline]
-const fn gpa_range_valid(gpa: u64, len: u64, ram_bytes: u64) -> bool {
+pub(crate) const fn gpa_range_valid(gpa: u64, len: u64, ram_bytes: u64) -> bool {
     if len == 0 {
         return true;
     }
@@ -509,7 +509,11 @@ const fn gpa_range_valid(gpa: u64, len: u64, ram_bytes: u64) -> bool {
 }
 
 #[inline]
-fn read_avail_idx<R>(q: &VtxVirtioPciQueue, ram_bytes: u64, read_gpa: &mut R) -> Option<u16>
+pub(crate) fn read_avail_idx<R>(
+    q: &VtxVirtioPciQueue,
+    ram_bytes: u64,
+    read_gpa: &mut R,
+) -> Option<u16>
 where
     R: FnMut(u64, &mut [u8]) -> bool,
 {
@@ -525,7 +529,7 @@ where
 }
 
 #[inline]
-fn read_avail_ring_head<R>(
+pub(crate) fn read_avail_ring_head<R>(
     q: &VtxVirtioPciQueue,
     avail_idx: u16,
     ram_bytes: u64,
@@ -547,7 +551,7 @@ where
     if head >= q.size { None } else { Some(head) }
 }
 
-fn collect_desc_chain<R>(
+pub(crate) fn collect_desc_chain<R>(
     q: &VtxVirtioPciQueue,
     head: u16,
     ram_bytes: u64,
@@ -596,7 +600,7 @@ where
 }
 
 #[inline]
-fn push_used_entry<R, W>(
+pub(crate) fn push_used_entry<R, W>(
     q: &VtxVirtioPciQueue,
     head: u16,
     written_bytes: u32,
@@ -994,7 +998,7 @@ impl VtxVirtioPciTransport {
         None
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         w.put_u16(self.device_id);
         w.put_u16(self.subsystem_id);
         w.put_u16(self.num_queues);
@@ -1017,7 +1021,7 @@ impl VtxVirtioPciTransport {
         self.msix.encode(w);
     }
 
-    fn decode(
+    pub(crate) fn decode(
         r: &mut BinReader<'_>,
         expected_dev_id: u16,
         expected_sub_id: u16,
@@ -1484,7 +1488,7 @@ impl VtxVirtioPciBlk {
         }
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         self.transport.encode(w);
         w.put_u8(u8::from(self.read_only));
         w.put_u64(self.capacity_sectors);
@@ -1892,7 +1896,7 @@ impl VtxVirtioPciNet {
         self.transport.raise_queue_irq(0)
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         self.transport.encode(w);
         w.put_raw(&self.mac);
         w.put_u64(self.tx_frames_ok);
@@ -2460,7 +2464,7 @@ impl VtxVirtioPciGpu {
         }
     }
 
-    fn encode(&self, w: &mut BinWriter) {
+    pub(crate) fn encode(&self, w: &mut BinWriter) {
         self.transport.encode(w);
         w.put_u32(self.scanout0_resource_id);
         w.put_u32(self.scanout0_crc32);

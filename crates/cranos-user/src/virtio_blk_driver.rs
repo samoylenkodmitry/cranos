@@ -9,6 +9,10 @@ use core::arch::asm;
 
 use cranos_runtime::driver_sdk::{DRV_OP_IRQ_POLL, GrantInfoEntry, hex_decode_into, hex_encode_into};
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
+use cranos_runtime::ld_userdrv_zygote_hotpath::{
+    VblkInfoView, write_drv_rc_err_into, write_vblk_flush_ok_into, write_vblk_info_into,
+    write_vblk_write_ok_into,
+};
 
 use crate::virtio_pci::{
     VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
@@ -329,6 +333,7 @@ pub(crate) fn run_service_vblk(
     };
 
     let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut reply_buf = String::with_capacity(192);
     loop {
         let (req_id, payload_len) = match svc_poll_into(&mut buf) {
             Ok(v) => v,
@@ -346,18 +351,18 @@ pub(crate) fn run_service_vblk(
             continue;
         };
         if cmd == "info" {
-            let reply = format!(
-                "VBLK_INFO devid={:#06x} cap_sectors={} iova={:#x} mapped={} reads={} writes={} flushes={} irqs={}",
-                blk.queue.info.bdf_devid,
-                blk.capacity_sectors,
-                blk.queue.info.iova_base,
-                blk.queue.info.mapped_bytes,
-                blk.reads,
-                blk.writes,
-                blk.flushes,
-                blk.queue.total_irqs
-            );
-            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+            let view = VblkInfoView {
+                bdf_devid: blk.queue.info.bdf_devid,
+                capacity_sectors: blk.capacity_sectors,
+                iova_base: blk.queue.info.iova_base,
+                mapped_bytes: blk.queue.info.mapped_bytes,
+                reads: blk.reads,
+                writes: blk.writes,
+                flushes: blk.flushes,
+                total_irqs: blk.queue.total_irqs,
+            };
+            write_vblk_info_into(&mut reply_buf, &view);
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                 blk.shutdown();
                 return rc;
             }
@@ -377,15 +382,15 @@ pub(crate) fn run_service_vblk(
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
-                    let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
+                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
                         blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
-                    let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
+                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
                     blk.shutdown();
                     return rc;
                 }
@@ -422,22 +427,22 @@ pub(crate) fn run_service_vblk(
             }
             match blk.write_sector(lba, &sector) {
                 Ok(irqs) => {
-                    let msg = format!("VBLK_WRITE_OK lba={lba} bytes={SECTOR_BYTES} irqs={irqs}");
-                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
+                    write_vblk_write_ok_into(&mut reply_buf, lba, SECTOR_BYTES, irqs);
+                    if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                         blk.shutdown();
                         return rc;
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
-                    let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
+                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
                         blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
-                    let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
+                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
                     blk.shutdown();
                     return rc;
                 }
@@ -445,22 +450,22 @@ pub(crate) fn run_service_vblk(
         } else if cmd == "flush" {
             match blk.flush() {
                 Ok(irqs) => {
-                    let msg = format!("VBLK_FLUSH_OK irqs={irqs}");
-                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
+                    write_vblk_flush_ok_into(&mut reply_buf, irqs);
+                    if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                         blk.shutdown();
                         return rc;
                     }
                 }
                 Err(BlkError::Recoverable(rc)) => {
-                    let msg = format!("VBLK_IO_ERR rc={rc}");
-                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_IO_ERR", rc);
+                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
                         blk.shutdown();
                         return r;
                     }
                 }
                 Err(BlkError::Fatal(rc)) => {
-                    let msg = format!("VBLK_FATAL_ERR rc={rc}");
-                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    write_drv_rc_err_into(&mut reply_buf, "VBLK_FATAL_ERR", rc);
+                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
                     blk.shutdown();
                     return rc;
                 }

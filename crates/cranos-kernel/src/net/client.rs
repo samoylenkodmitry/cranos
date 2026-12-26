@@ -4,19 +4,21 @@
 //! `NetStack::handle_background_frame`, so desktop input, rendering, and Linux guest
 //! disk servicing never block while waiting for remote servers.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_core_loop_hotpath::{
+    encode_dns_a_query_into, write_tcp_endpoint_error_into,
+};
 use cranos_runtime::net_iface::{EgressRoute, IfaceId};
 use cranos_runtime::net_tasks::parse_dns_a_record;
 use cranos_runtime::sntp::{self, SntpSample};
 
 use super::{
     NET_STATE, NetStack, TCP_ACK, TCP_FIN, TCP_MSS, TCP_PSH, TCP_RST, TCP_SYN, TcpTuple, cpu,
-    format_ip, is_airgap, is_ready, parse_ipv4, poll,
+    is_airgap, is_ready, parse_ipv4, poll,
 };
 
 const MAX_CLIENT_DNS: usize = 16;
@@ -476,21 +478,9 @@ pub async fn dns_resolve_async(host: &str) -> Result<[u8; 4], &'static str> {
         .await
         .map_err(|_| "ARP resolve for DNS failed")?;
 
-    let mut q = Vec::with_capacity(64);
-    q.extend_from_slice(&[0u8; 2]); // TXID filled below
-    q.extend_from_slice(&0x0100u16.to_be_bytes()); // standard recursive query
-    q.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    q.extend_from_slice(&[0; 6]);
-    for label in host.trim().split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err("invalid hostname");
-        }
-        q.push(label.len() as u8);
-        q.extend_from_slice(label.as_bytes());
-    }
-    q.push(0);
-    q.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
-    q.extend_from_slice(&1u16.to_be_bytes()); // QCLASS=IN
+    let mut q_buf = [0u8; 300];
+    let q_len = encode_dns_a_query_into(host, 0, &mut q_buf)?;
+    let q = &mut q_buf[..q_len];
 
     let (slot_id, sport) = {
         let mut guard = NET_STATE.lock();
@@ -687,7 +677,11 @@ impl AsyncTcpStream {
         }
         let (route, dst_mac) = resolve_route_and_mac_async(None, dst_ip, 1200)
             .await
-            .map_err(|_| format!("ARP resolve failed for {}", format_ip(dst_ip)))?;
+            .map_err(|_| {
+                let mut msg = String::with_capacity(48);
+                write_tcp_endpoint_error_into(&mut msg, "ARP resolve failed for ", dst_ip, None);
+                msg
+            })?;
 
         let syn_opts = [2u8, 4, 0x05, 0xB4]; // MSS = 1460
         let (id, tuple, isn) = {
@@ -759,11 +753,14 @@ impl AsyncTcpStream {
                 match slot.state {
                     ClientTcpState::Established => return Ok(stream),
                     ClientTcpState::Refused => {
-                        return Err(format!(
-                            "TCP connection refused by {}:{}",
-                            format_ip(dst_ip),
-                            dport
-                        ));
+                        let mut msg = String::with_capacity(56);
+                        write_tcp_endpoint_error_into(
+                            &mut msg,
+                            "TCP connection refused by ",
+                            dst_ip,
+                            Some(dport),
+                        );
+                        return Err(msg);
                     }
                     ClientTcpState::Connecting => {}
                 }
@@ -773,11 +770,14 @@ impl AsyncTcpStream {
                 }
             }
             if now >= dl {
-                return Err(format!(
-                    "TCP connect timeout to {}:{}",
-                    format_ip(dst_ip),
-                    dport
-                ));
+                let mut msg = String::with_capacity(56);
+                write_tcp_endpoint_error_into(
+                    &mut msg,
+                    "TCP connect timeout to ",
+                    dst_ip,
+                    Some(dport),
+                );
+                return Err(msg);
             }
         }
     }

@@ -939,17 +939,45 @@ impl WakePolicy {
             .collect()
     }
 
+    /// Static diagnostic reason for a disabled wake source or missing wake status bit.
+    pub const fn spurious_wake_reason(source: Option<WakeSource>) -> &'static str {
+        match source {
+            None => "spurious wake: no wake status bit asserted",
+            Some(WakeSource::PowerButton) => {
+                "spurious wake: power_button is disabled by WakePolicy"
+            }
+            Some(WakeSource::LidOpen) => "spurious wake: lid_open is disabled by WakePolicy",
+            Some(WakeSource::Ps2Keyboard) => {
+                "spurious wake: ps2_keyboard is disabled by WakePolicy"
+            }
+            Some(WakeSource::UsbKeyboard) => {
+                "spurious wake: usb_keyboard is disabled by WakePolicy"
+            }
+            Some(WakeSource::UsbMouse) => "spurious wake: usb_mouse is disabled by WakePolicy",
+            Some(WakeSource::WakeOnLan) => "spurious wake: wake_on_lan is disabled by WakePolicy",
+            Some(WakeSource::RtcAlarm) => "spurious wake: rtc_alarm is disabled by WakePolicy",
+            Some(WakeSource::PciePme) => "spurious wake: pcie_pme is disabled by WakePolicy",
+        }
+    }
+
+    /// Classifies an observed wake event with strictly zero heap allocations.
+    pub const fn classify_wake_event_str(
+        self,
+        source: Option<WakeSource>,
+    ) -> Result<WakeSource, &'static str> {
+        match source {
+            Some(src) if self.is_enabled(src) => Ok(src),
+            _ => Err(Self::spurious_wake_reason(source)),
+        }
+    }
+
     /// Classifies an observed wake event (`None` when hardware reported no wake status bits).
     pub fn classify_wake_event(self, source: Option<WakeSource>) -> WakeClassification {
-        match source {
-            None => WakeClassification::Spurious {
-                source: None,
-                reason: String::from("spurious wake: no wake status bit asserted"),
-            },
-            Some(src) if self.is_enabled(src) => WakeClassification::Authorized { source: src },
-            Some(src) => WakeClassification::Spurious {
-                source: Some(src),
-                reason: format!("spurious wake: {} is disabled by WakePolicy", src.as_str()),
+        match self.classify_wake_event_str(source) {
+            Ok(src) => WakeClassification::Authorized { source: src },
+            Err(reason) => WakeClassification::Spurious {
+                source,
+                reason: String::from(reason),
             },
         }
     }
@@ -1188,32 +1216,48 @@ pub struct S3WakeSecurity {
 }
 
 impl S3WakeSecurity {
-    /// Evaluates wake-lock security invariants fail-closed, returning violation explanations if any.
-    pub fn check(self) -> Result<(), Vec<String>> {
+    /// Returns `true` when all wake-lock security invariants hold, without allocating.
+    pub const fn is_all_ok(self) -> bool {
+        !self.locked_before_sleep
+            || (self.shadow_blanked_before_sleep
+                && self.cover_painted_before_input_unmask
+                && self.i8042_xlate_restored)
+    }
+
+    fn collect_issues_into(self, issues: &mut Vec<String>) -> bool {
         if !self.locked_before_sleep {
-            return Ok(());
+            return true;
         }
-        let mut issues = Vec::new();
+        let mut ok = true;
         if !self.shadow_blanked_before_sleep {
+            ok = false;
             issues.push(String::from(
                 "wake-lock violation: locked S3 entered without blanking shadow framebuffer",
             ));
         }
         if !self.cover_painted_before_input_unmask {
+            ok = false;
             issues.push(String::from(
                 "wake-lock violation: input unmasked on locked S3 resume before lock cover painted",
             ));
         }
         if !self.i8042_xlate_restored {
+            ok = false;
             issues.push(String::from(
                 "wake-lock violation: i8042 CTR_XLATE scancode translation missing after locked resume",
             ));
         }
-        if issues.is_empty() {
-            Ok(())
-        } else {
-            Err(issues)
+        ok
+    }
+
+    /// Evaluates wake-lock security invariants fail-closed, returning violation explanations if any.
+    pub fn check(self) -> Result<(), Vec<String>> {
+        if self.is_all_ok() {
+            return Ok(());
         }
+        let mut issues = Vec::new();
+        let _ = self.collect_issues_into(&mut issues);
+        Err(issues)
     }
 }
 
@@ -1317,31 +1361,27 @@ pub struct S3ResumeVerdict {
 }
 
 /// Evaluates an S3 resume cycle against `target` and optional `wake_policy`.
-pub fn evaluate_s3_resume(
+/// Stack-allocated zero-allocation S3 resume evaluation summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3ResumeSummary {
+    pub target: S3TargetProfile,
+    pub passed: bool,
+    pub security_ok: bool,
+    pub total_us: u64,
+    pub total_budget_us: u64,
+    pub total_within_budget: bool,
+    pub stages: [S3StageVerdict; 6],
+    pub failed_mask: u8,
+    pub wake_authorized: Option<bool>,
+}
+
+/// Evaluates an S3 resume cycle against `target` and optional `wake_policy` with zero heap
+/// allocations even when wake-lock invariants or stage budgets fail.
+pub fn evaluate_s3_resume_summary(
     trace: &S3ResumeTrace,
     target: S3TargetProfile,
     wake_policy: Option<WakePolicy>,
-) -> S3ResumeVerdict {
-    let budget = target.budget();
-    let total_us = trace.total_us();
-    let total_budget_us = budget.total_resume_us;
-    let total_within_budget = match target {
-        // Strict < 1,000 ms gate on BareMetalTarget, calibrated ceiling on QEMU CI.
-        S3TargetProfile::BareMetalTarget => total_us < total_budget_us,
-        S3TargetProfile::QemuKvmTarget => total_us <= total_budget_us,
-    };
-
-    let mut violations = Vec::new();
-    let security_ok = match trace.security.check() {
-        Ok(()) => true,
-        Err(sec_issues) => {
-            violations.extend(sec_issues);
-            false
-        }
-    };
-
-    let mut failed_stages = Vec::new();
-    let mut stage_idx = 0usize;
+) -> S3ResumeSummary {
     let mut stages = [S3StageVerdict {
         stage: S3ResumeStage::FirmwareWake,
         actual_us: 0,
@@ -1350,49 +1390,9 @@ pub fn evaluate_s3_resume(
         overrun_us: 0,
         passed: false,
     }; 6];
-
-    while stage_idx < 6 {
-        let st = S3ResumeStage::ALL[stage_idx];
-        let actual_us = trace.stage_us(st);
-        let budget_us = budget.for_stage(st);
-        let diff = budget_us as i128 - actual_us as i128;
-        let headroom_us = diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
-        let overrun_us = actual_us.saturating_sub(budget_us);
-        let passed = overrun_us == 0;
-        if !passed {
-            failed_stages.push(st);
-            violations.push(format!(
-                "{} exceeded S3 stage budget: actual={}us budget={}us overrun={}us",
-                st.as_str(),
-                actual_us,
-                budget_us,
-                overrun_us
-            ));
-        }
-        stages[stage_idx] = S3StageVerdict {
-            stage: st,
-            actual_us,
-            budget_us,
-            headroom_us,
-            overrun_us,
-            passed,
-        };
-        stage_idx += 1;
-    }
-
-    if !total_within_budget {
-        violations.push(format!(
-            "total S3 resume exceeded target {}: total={}us budget={}us",
-            target.as_str(),
-            total_us,
-            total_budget_us
-        ));
-    }
-
-    let wake_classification = wake_policy.map(|p| p.classify_wake_event(trace.wake_source));
-    let passed = security_ok && total_within_budget && failed_stages.is_empty();
-
-    S3ResumeVerdict {
+    let (security_ok, total_us, total_budget_us, total_within_budget, failed_mask, passed) =
+        evaluate_s3_resume_core(trace, target, &mut stages, None, None);
+    S3ResumeSummary {
         target,
         passed,
         security_ok,
@@ -1400,10 +1400,142 @@ pub fn evaluate_s3_resume(
         total_budget_us,
         total_within_budget,
         stages,
-        failed_stages,
-        wake_classification,
-        violations,
+        failed_mask,
+        wake_authorized: wake_policy.map(|p| p.classify_wake_event_str(trace.wake_source).is_ok()),
     }
+}
+
+/// Evaluates an S3 resume cycle directly into caller-owned `out`, reusing all vector capacities.
+pub fn evaluate_s3_resume_into(
+    trace: &S3ResumeTrace,
+    target: S3TargetProfile,
+    wake_policy: Option<WakePolicy>,
+    out: &mut S3ResumeVerdict,
+) {
+    out.target = target;
+    out.failed_stages.clear();
+    out.violations.clear();
+    let (security_ok, total_us, total_budget_us, total_within_budget, _, passed) =
+        evaluate_s3_resume_core(
+            trace,
+            target,
+            &mut out.stages,
+            Some(&mut out.failed_stages),
+            Some(&mut out.violations),
+        );
+    out.security_ok = security_ok;
+    out.total_us = total_us;
+    out.total_budget_us = total_budget_us;
+    out.total_within_budget = total_within_budget;
+    out.wake_classification = wake_policy.map(|p| p.classify_wake_event(trace.wake_source));
+    out.passed = passed;
+}
+
+/// Evaluates an S3 resume cycle against `target` and optional `wake_policy`.
+pub fn evaluate_s3_resume(
+    trace: &S3ResumeTrace,
+    target: S3TargetProfile,
+    wake_policy: Option<WakePolicy>,
+) -> S3ResumeVerdict {
+    let mut verdict = S3ResumeVerdict {
+        target,
+        passed: false,
+        security_ok: false,
+        total_us: 0,
+        total_budget_us: 0,
+        total_within_budget: false,
+        stages: [S3StageVerdict {
+            stage: S3ResumeStage::FirmwareWake,
+            actual_us: 0,
+            budget_us: 0,
+            headroom_us: 0,
+            overrun_us: 0,
+            passed: false,
+        }; 6],
+        failed_stages: Vec::new(),
+        wake_classification: None,
+        violations: Vec::new(),
+    };
+    evaluate_s3_resume_into(trace, target, wake_policy, &mut verdict);
+    verdict
+}
+
+fn evaluate_s3_resume_core(
+    trace: &S3ResumeTrace,
+    target: S3TargetProfile,
+    stages: &mut [S3StageVerdict; 6],
+    mut failed_stages: Option<&mut Vec<S3ResumeStage>>,
+    mut violations: Option<&mut Vec<String>>,
+) -> (bool, u64, u64, bool, u8, bool) {
+    let budget = target.budget();
+    let total_us = trace.total_us();
+    let total_budget_us = budget.total_resume_us;
+    let total_within_budget = match target {
+        S3TargetProfile::BareMetalTarget => total_us < total_budget_us,
+        S3TargetProfile::QemuKvmTarget => total_us <= total_budget_us,
+    };
+
+    let security_ok = match violations.as_deref_mut() {
+        Some(viols) => trace.security.collect_issues_into(viols),
+        None => trace.security.is_all_ok(),
+    };
+
+    let mut failed_mask = 0u8;
+    for (stage_idx, (st, slot)) in S3ResumeStage::ALL
+        .iter()
+        .copied()
+        .zip(stages.iter_mut())
+        .enumerate()
+    {
+        let actual_us = trace.stage_us(st);
+        let budget_us = budget.for_stage(st);
+        let diff = budget_us as i128 - actual_us as i128;
+        let headroom_us = diff.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
+        let overrun_us = actual_us.saturating_sub(budget_us);
+        let passed = overrun_us == 0;
+        if !passed {
+            failed_mask |= 1u8 << stage_idx;
+            if let Some(ref mut f) = failed_stages {
+                f.push(st);
+            }
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "{} exceeded S3 stage budget: actual={}us budget={}us overrun={}us",
+                    st.as_str(),
+                    actual_us,
+                    budget_us,
+                    overrun_us
+                ));
+            }
+        }
+        *slot = S3StageVerdict {
+            stage: st,
+            actual_us,
+            budget_us,
+            headroom_us,
+            overrun_us,
+            passed,
+        };
+    }
+
+    if !total_within_budget && let Some(ref mut viols) = violations {
+        viols.push(format!(
+            "total S3 resume exceeded target {}: total={}us budget={}us",
+            target.as_str(),
+            total_us,
+            total_budget_us
+        ));
+    }
+
+    let passed = security_ok && total_within_budget && failed_mask == 0;
+    (
+        security_ok,
+        total_us,
+        total_budget_us,
+        total_within_budget,
+        failed_mask,
+        passed,
+    )
 }
 
 /// Configurable regression tolerances for [`compare_s3_traces`].
@@ -1485,23 +1617,26 @@ pub struct S3RegressionDiff {
     pub violations: Vec<String>,
 }
 
-/// Compares baseline vs candidate S3 resume cycles stage-by-stage against `thresholds`.
-pub fn compare_s3_traces(
+/// Stack-allocated zero-allocation S3 trace regression summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3RegressionSummary {
+    pub thresholds: S3RegressionThresholds,
+    pub passed: bool,
+    pub candidate_security_ok: bool,
+    pub baseline_total_us: u64,
+    pub candidate_total_us: u64,
+    pub total_delta_us: i64,
+    pub worst_offending_stage: Option<S3ResumeStage>,
+    pub stages: [S3StageDelta; 6],
+    pub regressed_mask: u8,
+}
+
+/// Compares baseline vs candidate S3 resume traces with zero heap allocations even on violations.
+pub fn compare_s3_traces_summary(
     baseline: &S3ResumeTrace,
     candidate: &S3ResumeTrace,
     thresholds: S3RegressionThresholds,
-) -> S3RegressionDiff {
-    let mut violations = Vec::new();
-    let candidate_security_ok = match candidate.security.check() {
-        Ok(()) => true,
-        Err(sec_issues) => {
-            violations.extend(sec_issues);
-            false
-        }
-    };
-
-    let mut regressed_stages = Vec::new();
-    let mut worst: Option<(u64, u64, S3ResumeStage)> = None;
+) -> S3RegressionSummary {
     let mut stages = [S3StageDelta {
         stage: S3ResumeStage::FirmwareWake,
         baseline_us: 0,
@@ -1511,6 +1646,107 @@ pub fn compare_s3_traces(
         allowed_delta_us: 0,
         regressed: false,
     }; 6];
+    let (
+        candidate_security_ok,
+        baseline_total_us,
+        candidate_total_us,
+        total_delta_us,
+        worst_offending_stage,
+        regressed_mask,
+        passed,
+    ) = compare_s3_traces_core(baseline, candidate, thresholds, &mut stages, None, None);
+    S3RegressionSummary {
+        thresholds,
+        passed,
+        candidate_security_ok,
+        baseline_total_us,
+        candidate_total_us,
+        total_delta_us,
+        worst_offending_stage,
+        stages,
+        regressed_mask,
+    }
+}
+
+/// Compares baseline vs candidate S3 resume cycles directly into `out`, reusing vector capacity.
+pub fn compare_s3_traces_into(
+    baseline: &S3ResumeTrace,
+    candidate: &S3ResumeTrace,
+    thresholds: S3RegressionThresholds,
+    out: &mut S3RegressionDiff,
+) {
+    out.thresholds = thresholds;
+    out.regressed_stages.clear();
+    out.violations.clear();
+    let (
+        candidate_security_ok,
+        baseline_total_us,
+        candidate_total_us,
+        total_delta_us,
+        worst_offending_stage,
+        _,
+        passed,
+    ) = compare_s3_traces_core(
+        baseline,
+        candidate,
+        thresholds,
+        &mut out.stages,
+        Some(&mut out.regressed_stages),
+        Some(&mut out.violations),
+    );
+    out.passed = passed;
+    out.candidate_security_ok = candidate_security_ok;
+    out.baseline_total_us = baseline_total_us;
+    out.candidate_total_us = candidate_total_us;
+    out.total_delta_us = total_delta_us;
+    out.worst_offending_stage = worst_offending_stage;
+}
+
+/// Compares baseline vs candidate S3 resume cycles stage-by-stage against `thresholds`.
+pub fn compare_s3_traces(
+    baseline: &S3ResumeTrace,
+    candidate: &S3ResumeTrace,
+    thresholds: S3RegressionThresholds,
+) -> S3RegressionDiff {
+    let mut diff = S3RegressionDiff {
+        thresholds,
+        passed: false,
+        candidate_security_ok: false,
+        baseline_total_us: 0,
+        candidate_total_us: 0,
+        total_delta_us: 0,
+        worst_offending_stage: None,
+        stages: [S3StageDelta {
+            stage: S3ResumeStage::FirmwareWake,
+            baseline_us: 0,
+            candidate_us: 0,
+            delta_us: 0,
+            delta_bps: None,
+            allowed_delta_us: 0,
+            regressed: false,
+        }; 6],
+        regressed_stages: Vec::new(),
+        violations: Vec::new(),
+    };
+    compare_s3_traces_into(baseline, candidate, thresholds, &mut diff);
+    diff
+}
+
+fn compare_s3_traces_core(
+    baseline: &S3ResumeTrace,
+    candidate: &S3ResumeTrace,
+    thresholds: S3RegressionThresholds,
+    stages: &mut [S3StageDelta; 6],
+    mut regressed_stages: Option<&mut Vec<S3ResumeStage>>,
+    mut violations: Option<&mut Vec<String>>,
+) -> (bool, u64, u64, i64, Option<S3ResumeStage>, u8, bool) {
+    let candidate_security_ok = match violations.as_deref_mut() {
+        Some(viols) => candidate.security.collect_issues_into(viols),
+        None => candidate.security.is_all_ok(),
+    };
+
+    let mut regressed_mask = 0u8;
+    let mut worst: Option<(u64, u64, S3ResumeStage)> = None;
 
     for (idx, st) in S3ResumeStage::ALL.iter().copied().enumerate() {
         let base = baseline.stage_us(st);
@@ -1530,15 +1766,20 @@ pub fn compare_s3_traces(
         };
         let regressed = excess > 0;
         if regressed {
-            regressed_stages.push(st);
-            violations.push(format!(
-                "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
-                st.as_str(),
-                base,
-                cand,
-                cand - base,
-                allowed
-            ));
+            regressed_mask |= 1u8 << idx;
+            if let Some(ref mut r) = regressed_stages {
+                r.push(st);
+            }
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
+                    st.as_str(),
+                    base,
+                    cand,
+                    cand - base,
+                    allowed
+                ));
+            }
             let key = (excess, cand - base, st);
             if worst.is_none_or(|w| (key.0, key.1) > (w.0, w.1)) {
                 worst = Some(key);
@@ -1562,8 +1803,8 @@ pub fn compare_s3_traces(
     let total_allowed = thresholds.allowed_delta_us(baseline_total_us);
     let total_regressed = candidate_total_us > baseline_total_us
         && (candidate_total_us - baseline_total_us) > total_allowed;
-    if total_regressed {
-        violations.push(format!(
+    if total_regressed && let Some(ref mut viols) = violations {
+        viols.push(format!(
             "total S3 resume regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
             baseline_total_us,
             candidate_total_us,
@@ -1572,21 +1813,18 @@ pub fn compare_s3_traces(
         ));
     }
 
-    let passed = candidate_security_ok && regressed_stages.is_empty() && !total_regressed;
+    let passed = candidate_security_ok && regressed_mask == 0 && !total_regressed;
     let worst_offending_stage = if passed { None } else { worst.map(|w| w.2) };
 
-    S3RegressionDiff {
-        thresholds,
-        passed,
+    (
         candidate_security_ok,
         baseline_total_us,
         candidate_total_us,
         total_delta_us,
         worst_offending_stage,
-        stages,
-        regressed_stages,
-        violations,
-    }
+        regressed_mask,
+        passed,
+    )
 }
 
 /// Summary of one S3 suspend/resume cycle stored inside [`S3HistoryRing`] (`CRNS3H01`).
@@ -1871,9 +2109,19 @@ impl S3HistoryRing {
         }
     }
 
-    /// Appends rolling `p50`/`p95`/`max` summary JSON into `out` without intermediate allocations.
+    /// Appends rolling `p50`/`p95`/`max` summary JSON into `out` in a single pass over retained
+    /// entries with zero intermediate allocations.
     pub fn write_json_into(&self, out: &mut String) {
-        let tot = self.total_stats();
+        let count = self.entries.len().min(S3_HISTORY_CAPACITY);
+        let mut tot_samples = [0u64; S3_HISTORY_CAPACITY];
+        let mut stage_samples = [[0u64; S3_HISTORY_CAPACITY]; 6];
+        for (i, entry) in self.entries.iter().take(count).enumerate() {
+            tot_samples[i] = entry.total_us;
+            for s in 0..6 {
+                stage_samples[s][i] = entry.stages_us[s];
+            }
+        }
+        let tot = stats_from_slice(&mut tot_samples[..count]);
         out.push_str("{\"magic\":\"CRNS3H01\",\"capacity\":");
         push_u64(out, S3_HISTORY_CAPACITY as u64);
         out.push_str(",\"count\":");
@@ -1893,7 +2141,7 @@ impl S3HistoryRing {
             if idx > 0 {
                 out.push(',');
             }
-            let s = self.stage_stats(st);
+            let s = stats_from_slice(&mut stage_samples[idx][..count]);
             out.push_str("{\"stage\":\"");
             out.push_str(st.as_str());
             out.push_str("\",\"sample_count\":");
@@ -2129,15 +2377,8 @@ pub fn run_selftest() -> S3SelftestReport {
     }
 }
 
-fn compute_stats(iter: impl Iterator<Item = u64>) -> S3RollingStats {
-    let mut samples = [0u64; S3_HISTORY_CAPACITY];
-    let mut count = 0usize;
-    for val in iter {
-        if count < S3_HISTORY_CAPACITY {
-            samples[count] = val;
-            count += 1;
-        }
-    }
+fn stats_from_slice(slice: &mut [u64]) -> S3RollingStats {
+    let count = slice.len();
     if count == 0 {
         return S3RollingStats {
             sample_count: 0,
@@ -2146,7 +2387,6 @@ fn compute_stats(iter: impl Iterator<Item = u64>) -> S3RollingStats {
             max_us: None,
         };
     }
-    let slice = &mut samples[..count];
     slice.sort_unstable();
     let p50_idx = (count * 50).div_ceil(100).saturating_sub(1);
     let p95_idx = (count * 95).div_ceil(100).saturating_sub(1);
@@ -2156,6 +2396,18 @@ fn compute_stats(iter: impl Iterator<Item = u64>) -> S3RollingStats {
         p95_us: Some(slice[p95_idx]),
         max_us: Some(slice[count - 1]),
     }
+}
+
+fn compute_stats(iter: impl Iterator<Item = u64>) -> S3RollingStats {
+    let mut samples = [0u64; S3_HISTORY_CAPACITY];
+    let mut count = 0usize;
+    for val in iter {
+        if count < S3_HISTORY_CAPACITY {
+            samples[count] = val;
+            count += 1;
+        }
+    }
+    stats_from_slice(&mut samples[..count])
 }
 
 fn le_u32(bytes: &[u8]) -> u32 {

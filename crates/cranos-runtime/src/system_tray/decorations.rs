@@ -285,6 +285,9 @@ impl DecorationRegistry {
 
     /// Replaces the OS decoration policy and re-evaluates every live window.
     pub fn set_policy(&mut self, policy: DecorationPolicy) {
+        if self.policy == policy {
+            return;
+        }
         self.policy = policy;
         for entry in &mut self.entries {
             entry.negotiated = negotiate_decoration(entry.capabilities, self.policy);
@@ -296,9 +299,69 @@ impl DecorationRegistry {
         &self.entries
     }
 
+    /// Collects borrowed decoration entries owned by `owner` into `out` with zero heap
+    /// allocations when `out` has sufficient capacity.
+    pub fn entries_for_owner_into<'a>(
+        &'a self,
+        owner: &DesktopOwner,
+        out: &mut Vec<&'a DecorationEntry>,
+    ) {
+        out.clear();
+        for entry in &self.entries {
+            if &entry.owner == owner {
+                out.push(entry);
+            }
+        }
+    }
+
     /// Looks up the negotiated decoration state for `window_id`.
     pub fn get(&self, window_id: HostWindowId) -> Option<&DecorationEntry> {
         self.entries.iter().find(|e| e.window_id == window_id)
+    }
+
+    /// Registers or updates decoration state for `window_id` from borrowed references, reusing
+    /// existing `owner` and `title` heap buffers with zero allocations when updating an already
+    /// registered window.
+    pub fn negotiate_window_borrowed(
+        &mut self,
+        window_id: HostWindowId,
+        owner: &DesktopOwner,
+        title: &str,
+        capabilities: DecorationCapabilities,
+    ) -> Result<NegotiatedDecoration, &'static str> {
+        if window_id.0 == 0 {
+            return Err("window_id must be non-zero");
+        }
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.window_id == window_id) {
+            if &existing.owner != owner {
+                owner.validate()?;
+                existing.owner.assign_from(owner);
+            }
+            if existing.title != title {
+                existing.title.clear();
+                existing.title.push_str(title);
+            }
+            let negotiated = if existing.capabilities == capabilities {
+                existing.negotiated
+            } else {
+                let n = negotiate_decoration(capabilities, self.policy);
+                existing.capabilities = capabilities;
+                existing.negotiated = n;
+                n
+            };
+            Ok(negotiated)
+        } else {
+            owner.validate()?;
+            let negotiated = negotiate_decoration(capabilities, self.policy);
+            self.entries.push(DecorationEntry {
+                window_id,
+                owner: owner.clone(),
+                title: String::from(title),
+                capabilities,
+                negotiated,
+            });
+            Ok(negotiated)
+        }
     }
 
     /// Registers or updates decoration state for `window_id` and returns the negotiated contract.

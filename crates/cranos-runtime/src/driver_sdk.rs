@@ -8,12 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{
-    collections::BTreeMap,
-    format,
-    string::String,
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
 use crate::block_volume::crc32_ieee;
 use crate::worker::{EACCES, EINVAL, ENOENT, ENOSPC};
@@ -150,9 +145,9 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     String::from(&s[..end])
 }
 
-/// Returns a strict FAT32 8.3 filename (`<8HEX>.DRV`) derived from `elf_sha256`.
-/// Callers always verify the full 256-bit digest after reading the file back.
-pub fn driver_elf_filename(elf_sha256: &[u8; 32]) -> String {
+/// Returns a strict FAT32 8.3 ASCII byte buffer (`<8HEX>.DRV`) derived from `elf_sha256` with
+/// zero heap allocations.
+pub fn driver_elf_filename_buf(elf_sha256: &[u8; 32]) -> [u8; 12] {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut buf = [0u8; 12];
     for (i, &byte) in elf_sha256[..4].iter().enumerate() {
@@ -160,6 +155,13 @@ pub fn driver_elf_filename(elf_sha256: &[u8; 32]) -> String {
         buf[i * 2 + 1] = HEX[usize::from(byte & 0x0F)];
     }
     buf[8..12].copy_from_slice(b".DRV");
+    buf
+}
+
+/// Returns a strict FAT32 8.3 filename (`<8HEX>.DRV`) derived from `elf_sha256`.
+/// Callers always verify the full 256-bit digest after reading the file back.
+pub fn driver_elf_filename(elf_sha256: &[u8; 32]) -> String {
+    let buf = driver_elf_filename_buf(elf_sha256);
     // All bytes are ASCII hex digits plus ".DRV".
     String::from(core::str::from_utf8(&buf).unwrap_or("00000000.DRV"))
 }
@@ -235,8 +237,11 @@ impl GrantInfoEntry {
             } => Self {
                 handle,
                 kind: GRANT_KIND_USB_INTERFACE,
-                flags: (if allow_control { USB_FLAG_ALLOW_CONTROL } else { 0 })
-                    | (if allow_bulk { USB_FLAG_ALLOW_BULK } else { 0 }),
+                flags: (if allow_control {
+                    USB_FLAG_ALLOW_CONTROL
+                } else {
+                    0
+                }) | (if allow_bulk { USB_FLAG_ALLOW_BULK } else { 0 }),
                 param0: vendor_id,
                 param1: product_id,
                 param2: u64::from(interface),
@@ -251,7 +256,11 @@ impl GrantInfoEntry {
             } => Self {
                 handle,
                 kind: GRANT_KIND_PCI_MMIO,
-                flags: if allow_write { PCI_MMIO_FLAG_ALLOW_WRITE } else { 0 },
+                flags: if allow_write {
+                    PCI_MMIO_FLAG_ALLOW_WRITE
+                } else {
+                    0
+                },
                 param0: ((u16::from(bus)) << 8)
                     | (u16::from(dev & 0x1f) << 3)
                     | u16::from(func & 7),
@@ -710,10 +719,12 @@ impl DriverManifest {
     pub fn validate(&self, iommu_available: bool) -> Result<(), DriverPolicyError> {
         self.validate_structural()?;
         let requires_iommu = self.dma_budget_bytes > 0
-            || self
-                .capabilities
-                .iter()
-                .any(|c| matches!(c, DriverCapability::PciDma { .. } | DriverCapability::PciIrq { .. }));
+            || self.capabilities.iter().any(|c| {
+                matches!(
+                    c,
+                    DriverCapability::PciDma { .. } | DriverCapability::PciIrq { .. }
+                )
+            });
         if requires_iommu && !iommu_available {
             return Err(DriverPolicyError::IommuRequiredForDma);
         }
@@ -924,12 +935,7 @@ impl HidReport {
 }
 
 #[inline]
-const fn hid_report_matches(
-    r: &HidReport,
-    vendor_id: u16,
-    product_id: u16,
-    interface: u8,
-) -> bool {
+const fn hid_report_matches(r: &HidReport, vendor_id: u16, product_id: u16, interface: u8) -> bool {
     (vendor_id == 0 || r.vendor_id == vendor_id)
         && (product_id == 0 || r.product_id == product_id)
         && r.interface == interface
@@ -1123,8 +1129,10 @@ impl UsbInterfaceDesc {
         out
     }
 
+    /// Decodes `raw` USB interface descriptor bytes directly into `self`, reusing
+    /// `self.endpoints` capacity with zero heap allocations in steady state.
     #[inline]
-    pub fn decode(raw: &[u8]) -> Option<Self> {
+    pub fn decode_into(&mut self, raw: &[u8]) -> Option<()> {
         if raw.len() < USB_IFACE_DESC_HDR_LEN || raw[11] != 0 {
             return None;
         }
@@ -1136,21 +1144,42 @@ impl UsbInterfaceDesc {
         if raw.len() != expected_len {
             return None;
         }
-        let mut endpoints = Vec::with_capacity(ep_count);
-        for chunk in raw[USB_IFACE_DESC_HDR_LEN..].chunks_exact(USB_EP_DESC_WIRE_LEN) {
-            endpoints.push(UsbEndpointDesc::decode(chunk)?);
+        self.endpoints.clear();
+        if self.endpoints.capacity() < ep_count {
+            self.endpoints.reserve(ep_count - self.endpoints.capacity());
         }
-        Some(Self {
-            vendor_id: u16::from_le_bytes([raw[0], raw[1]]),
-            product_id: u16::from_le_bytes([raw[2], raw[3]]),
-            interface: raw[4],
-            class: raw[5],
-            subclass: raw[6],
-            protocol: raw[7],
-            speed: raw[8],
-            device_interface_count: raw[9],
-            endpoints,
-        })
+        for chunk in raw[USB_IFACE_DESC_HDR_LEN..]
+            .as_chunks::<USB_EP_DESC_WIRE_LEN>()
+            .0
+        {
+            self.endpoints.push(UsbEndpointDesc::decode(chunk)?);
+        }
+        self.vendor_id = u16::from_le_bytes([raw[0], raw[1]]);
+        self.product_id = u16::from_le_bytes([raw[2], raw[3]]);
+        self.interface = raw[4];
+        self.class = raw[5];
+        self.subclass = raw[6];
+        self.protocol = raw[7];
+        self.speed = raw[8];
+        self.device_interface_count = raw[9];
+        Some(())
+    }
+
+    #[inline]
+    pub fn decode(raw: &[u8]) -> Option<Self> {
+        let mut out = Self {
+            vendor_id: 0,
+            product_id: 0,
+            interface: 0,
+            class: 0,
+            subclass: 0,
+            protocol: 0,
+            speed: 0,
+            device_interface_count: 0,
+            endpoints: Vec::new(),
+        };
+        out.decode_into(raw)?;
+        Some(out)
     }
 }
 
@@ -1514,14 +1543,21 @@ impl PciBarTable {
     /// address (`phys_base + offset`) or `Err(EACCES)` on any missing, read-only, misaligned,
     /// or out-of-bounds access.
     #[inline]
-    pub fn validate_mmio(&self, bar_index: u8, req: PciMmioReq, is_write: bool) -> Result<u64, i64> {
+    pub fn validate_mmio(
+        &self,
+        bar_index: u8,
+        req: PciMmioReq,
+        is_write: bool,
+    ) -> Result<u64, i64> {
         let Some(bar) = self.get(bar_index) else {
             return Err(EACCES);
         };
         if (is_write && !bar.allow_write) || !req.valid_bounds(bar.effective_len) {
             return Err(EACCES);
         }
-        bar.phys_base.checked_add(u64::from(req.offset)).ok_or(EACCES)
+        bar.phys_base
+            .checked_add(u64::from(req.offset))
+            .ok_or(EACCES)
     }
 
     /// Returns the number of populated BAR slots.
@@ -1940,9 +1976,10 @@ impl GrantTable {
         Ok(table)
     }
 
-    /// Returns every distinct pinned live USB `(instance_id, interface)` owned by this grant table.
-    pub fn pinned_usb_interfaces(&self) -> Vec<(u64, u8)> {
-        let mut out = Vec::new();
+    /// Appends every distinct pinned live USB `(instance_id, interface)` owned by this grant
+    /// table into `out`, reusing `out`'s buffer capacity.
+    pub fn pinned_usb_interfaces_into(&self, out: &mut Vec<(u64, u8)>) {
+        out.clear();
         let mut mask = self.active_mask;
         while mask != 0 {
             let slot = mask.trailing_zeros() as usize;
@@ -1956,6 +1993,12 @@ impl GrantTable {
                 out.push((id, interface));
             }
         }
+    }
+
+    /// Returns every distinct pinned live USB `(instance_id, interface)` owned by this grant table.
+    pub fn pinned_usb_interfaces(&self) -> Vec<(u64, u8)> {
+        let mut out = Vec::new();
+        self.pinned_usb_interfaces_into(&mut out);
         out
     }
 
@@ -2186,7 +2229,10 @@ impl GrantTable {
     }
 
     #[inline]
-    pub fn check_usb_desc(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+    pub fn check_usb_desc(
+        &mut self,
+        handle: GrantHandle,
+    ) -> Result<(Option<u64>, u16, u16, u8), i64> {
         let entry = self.lookup_entry(handle)?;
         match entry.cap {
             DriverCapability::UsbInterface {
@@ -2224,7 +2270,10 @@ impl GrantTable {
     }
 
     #[inline]
-    pub fn check_usb_bulk(&mut self, handle: GrantHandle) -> Result<(Option<u64>, u16, u16, u8), i64> {
+    pub fn check_usb_bulk(
+        &mut self,
+        handle: GrantHandle,
+    ) -> Result<(Option<u64>, u16, u16, u8), i64> {
         let entry = self.lookup_entry(handle)?;
         match entry.cap {
             DriverCapability::UsbInterface {
@@ -2241,10 +2290,14 @@ impl GrantTable {
         }
     }
 
-    /// Returns the unique PCI `(bus, dev, func)` resource specification declared by this table.
-    pub fn pci_grant_spec(&self) -> Option<PciGrantSpec> {
+    /// Populates `mmio_bars_out` and returns `(bus, dev, func, dma_bytes, irq)` with zero
+    /// allocations once `mmio_bars_out` has capacity.
+    pub fn pci_grant_spec_into(
+        &self,
+        mmio_bars_out: &mut Vec<(u8, usize, bool)>,
+    ) -> Option<(u8, u8, u8, Option<usize>, bool)> {
+        mmio_bars_out.clear();
         let mut bdf: Option<(u8, u8, u8)> = None;
-        let mut mmio_bars = Vec::new();
         let mut dma_bytes = None;
         let mut irq = false;
         let mut mask = self.active_mask;
@@ -2267,7 +2320,7 @@ impl GrantTable {
                     allow_write,
                 } => {
                     bdf = Some((bus, dev, func));
-                    mmio_bars.push((bar_index, max_bytes, allow_write));
+                    mmio_bars_out.push((bar_index, max_bytes, allow_write));
                 }
                 DriverCapability::PciDma {
                     bus,
@@ -2287,6 +2340,13 @@ impl GrantTable {
             }
         }
         let (bus, dev, func) = bdf?;
+        Some((bus, dev, func, dma_bytes, irq))
+    }
+
+    /// Returns the unique PCI `(bus, dev, func)` resource specification declared by this table.
+    pub fn pci_grant_spec(&self) -> Option<PciGrantSpec> {
+        let mut mmio_bars = Vec::new();
+        let (bus, dev, func, dma_bytes, irq) = self.pci_grant_spec_into(&mut mmio_bars)?;
         Some(PciGrantSpec {
             bus,
             dev,
@@ -2477,7 +2537,9 @@ impl GrantTable {
                 max_dma_bytes,
                 iommu_required: true,
             } if active_bdf == Some((bus, dev, func))
-                && offset.checked_add(len).is_some_and(|end| end <= max_dma_bytes) =>
+                && offset
+                    .checked_add(len)
+                    .is_some_and(|end| end <= max_dma_bytes) =>
             {
                 Ok((bus, dev, func))
             }
@@ -2555,8 +2617,7 @@ impl DriverRegistry {
         self.receipts.push(receipt);
         self.receipts_encoded_bytes = self.receipts_encoded_bytes.saturating_add(added_bytes);
         while self.receipts.len() > MAX_DRIVER_RECEIPTS
-            || (self.receipts.len() > 1
-                && self.receipts_encoded_bytes > MAX_RECEIPT_HISTORY_BYTES)
+            || (self.receipts.len() > 1 && self.receipts_encoded_bytes > MAX_RECEIPT_HISTORY_BYTES)
         {
             let removed = self.receipts.remove(0);
             self.receipts_encoded_bytes = self
@@ -2579,8 +2640,12 @@ impl DriverRegistry {
     ) -> Result<(), DriverPolicyError> {
         manifest.validate(iommu_available)?;
         if passed && fault_vector.is_none() {
-            self.trial_passed
-                .insert(manifest.name.clone(), manifest.clone());
+            if let Some(slot) = self.trial_passed.get_mut(&manifest.name) {
+                slot.clone_from(manifest);
+            } else {
+                self.trial_passed
+                    .insert(manifest.name.clone(), manifest.clone());
+            }
         } else {
             self.trial_passed.remove(&manifest.name);
         }
@@ -2643,19 +2708,19 @@ impl DriverRegistry {
                 manifest.name
             ));
         }
-        if let Some(existing) = self.installed.get(&manifest.name)
-            && existing.current.revision == manifest.revision
-            && existing.current.elf_sha256 == manifest.elf_sha256
-        {
-            return Err(format!(
-                "driver '{}' revision {} is already installed",
-                manifest.name, manifest.revision
-            ));
-        }
-        let prev = self
-            .installed
-            .get(&manifest.name)
-            .map(|e| e.current.clone());
+        let installed_already = if let Some(existing) = self.installed.get(&manifest.name) {
+            if existing.current.revision == manifest.revision
+                && existing.current.elf_sha256 == manifest.elf_sha256
+            {
+                return Err(format!(
+                    "driver '{}' revision {} is already installed",
+                    manifest.name, manifest.revision
+                ));
+            }
+            true
+        } else {
+            false
+        };
         let receipt = DriverReceipt {
             action: String::from("install"),
             driver: manifest.name.clone(),
@@ -2666,13 +2731,18 @@ impl DriverRegistry {
             detail: String::from("promoted after verified trial"),
         };
         self.trial_passed.remove(&manifest.name);
-        self.installed.insert(
-            manifest.name.clone(),
-            InstalledDriver {
-                current: manifest,
-                previous: prev,
-            },
-        );
+        if installed_already && let Some(slot) = self.installed.get_mut(&manifest.name) {
+            let old = core::mem::replace(&mut slot.current, manifest);
+            slot.previous = Some(old);
+        } else {
+            self.installed.insert(
+                manifest.name.clone(),
+                InstalledDriver {
+                    current: manifest,
+                    previous: None,
+                },
+            );
+        }
         self.push_receipt(receipt);
         Ok(())
     }
@@ -2721,7 +2791,9 @@ impl DriverRegistry {
     }
 
     /// Iterates every installed driver and its optional rollback revision without allocating.
-    pub fn iter_installed(&self) -> impl Iterator<Item = (&DriverManifest, Option<&DriverManifest>)> {
+    pub fn iter_installed(
+        &self,
+    ) -> impl Iterator<Item = (&DriverManifest, Option<&DriverManifest>)> {
         self.installed
             .values()
             .map(|e| (&e.current, e.previous.as_ref()))
@@ -2781,19 +2853,52 @@ impl DriverRegistry {
         Ok(total_len)
     }
 
+    /// Serializes the registry directly into reusable `out` vector without intermediate
+    /// allocations once `out` has capacity.
+    pub fn encode_vec_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let payload_len = self.encoded_payload_len()?;
+        let total = 12 + payload_len;
+        out.clear();
+        if out.capacity() < total {
+            out.reserve(total - out.capacity());
+        }
+        out.extend_from_slice(DRIVER_STORE_MAGIC);
+        out.extend_from_slice(&[0u8; 4]);
+        let mut sink = VecSink(out);
+        self.write_payload_to(&mut sink)?;
+        let crc = crc32_ieee(&out[12..]);
+        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
     /// Serializes installed drivers (with rollback revision), generation number, and bounded
     /// durable receipts into a versioned CRC32-protected binary blob with a single exact allocation.
     /// Unpromoted trial authorizations are intentionally NOT persisted across reboots.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        let payload_len = self.encoded_payload_len()?;
-        let mut out = Vec::with_capacity(12 + payload_len);
-        out.extend_from_slice(DRIVER_STORE_MAGIC);
-        out.extend_from_slice(&[0u8; 4]);
-        let mut sink = VecSink(&mut out);
-        self.write_payload_to(&mut sink)?;
-        let crc = crc32_ieee(&out[12..]);
-        out[8..12].copy_from_slice(&crc.to_le_bytes());
+        let mut out = Vec::new();
+        self.encode_vec_into(&mut out)?;
         Ok(out)
+    }
+
+    /// Verifies header magic, wire bounds, and whole-payload CRC32 with strictly zero heap
+    /// allocations, returning the persisted store generation number.
+    pub fn verify_store_blob(raw: &[u8]) -> Result<u64, &'static str> {
+        if raw.len() < 20 || raw.len() > MAX_DRIVER_STORE_BYTES {
+            return Err("invalid driver store size");
+        }
+        let m = &raw[0..8];
+        if m != DRIVER_STORE_MAGIC && m != DRIVER_STORE_MAGIC_V2 {
+            return Err("driver store magic mismatch");
+        }
+        let expected_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let payload = &raw[12..];
+        if crc32_ieee(payload) != expected_crc {
+            return Err("driver store CRC32 mismatch");
+        }
+        Ok(u64::from_le_bytes([
+            payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
+            payload[7],
+        ]))
     }
 
     fn write_payload_to<S: StoreSink>(&self, sink: &mut S) -> Result<(), &'static str> {
@@ -2977,14 +3082,13 @@ pub fn restore_registry_from(io: &dyn DriverStoreIo) -> RestoredRegistry {
     }
 }
 
-/// Writes `next` with `generation + 1` exclusively to the inactive bank (`1 - active_bank`),
-/// re-reading the destination bank first so an unreadable bank or a valid generation newer than
-/// `next.generation()` is never clobbered. Missing or verified-corrupt destination banks remain
-/// valid repair targets, and `next.generation()` is restored if persistence fails.
-pub fn persist_registry_to(
+/// Persists `next` into the inactive bank using caller-reusable `scratch` storage with zero
+/// buffer reallocations across consecutive commits once warmed.
+pub fn persist_registry_to_with_scratch(
     io: &mut dyn DriverStoreIo,
     active_bank: Option<usize>,
     next: &mut DriverRegistry,
+    scratch: &mut Vec<u8>,
 ) -> Result<usize, String> {
     let target_bank = match active_bank {
         Some(0) => 1,
@@ -3016,18 +3120,28 @@ pub fn persist_registry_to(
     }
 
     next.set_generation(next_gen);
-    let encoded = match next.encode() {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            next.set_generation(base_gen);
-            return Err(String::from(err));
-        }
-    };
-    if let Err(err) = io.write_bank(target_path, &encoded) {
+    if let Err(err) = next.encode_vec_into(scratch) {
+        next.set_generation(base_gen);
+        return Err(String::from(err));
+    }
+    if let Err(err) = io.write_bank(target_path, scratch) {
         next.set_generation(base_gen);
         return Err(err);
     }
     Ok(target_bank)
+}
+
+/// Writes `next` with `generation + 1` exclusively to the inactive bank (`1 - active_bank`),
+/// re-reading the destination bank first so an unreadable bank or a valid generation newer than
+/// `next.generation()` is never clobbered. Missing or verified-corrupt destination banks remain
+/// valid repair targets, and `next.generation()` is restored if persistence fails.
+pub fn persist_registry_to(
+    io: &mut dyn DriverStoreIo,
+    active_bank: Option<usize>,
+    next: &mut DriverRegistry,
+) -> Result<usize, String> {
+    let mut scratch = Vec::new();
+    persist_registry_to_with_scratch(io, active_bank, next, &mut scratch)
 }
 
 trait StoreSink {
@@ -3181,10 +3295,7 @@ fn read_str(data: &[u8], pos: &mut usize) -> Result<String, &'static str> {
         .map_err(|_| "invalid UTF-8 in driver store")
 }
 
-fn encode_manifest_to<S: StoreSink>(
-    cur: &mut S,
-    m: &DriverManifest,
-) -> Result<(), &'static str> {
+fn encode_manifest_to<S: StoreSink>(cur: &mut S, m: &DriverManifest) -> Result<(), &'static str> {
     cur.write_str(&m.name)?;
     cur.write_u64(m.abi_version)?;
     cur.write_u32(m.revision)?;

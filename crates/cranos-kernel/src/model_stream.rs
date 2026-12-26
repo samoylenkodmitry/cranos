@@ -165,11 +165,14 @@ impl DiskModelStreamer {
                 let mut i = 0usize;
                 while i < tickets.len() {
                     if let Some(res) = tickets[i].ticket.poll() {
-                        let Some(pt) = tickets.remove(i) else {
+                        let Some(pt) = tickets.swap_remove_back(i) else {
                             break;
                         };
                         match res {
                             Ok(answer) => {
+                                if works.is_empty() {
+                                    works.reserve(tickets.len().clamp(1, 8));
+                                }
                                 works.push(make_copy_work(
                                     shared.clone(),
                                     answer,
@@ -210,6 +213,9 @@ impl DiskModelStreamer {
                     };
                     match step {
                         StreamStep::Zero { file_off, len } => {
+                            if zero_works.is_empty() {
+                                zero_works.reserve(4);
+                            }
                             zero_works.push(make_zero_work(shared.clone(), file_off, len));
                             if zero_works.len() >= 4 {
                                 break;
@@ -341,15 +347,17 @@ impl DiskModelStreamer {
         {
             let stream = Stream::new(disk);
             if let Ok(piece) = stream.piece()
-                && let Some(cursor) = ExtentCursor::new(
-                    map.extents.clone(),
+                && piece >= sector
+            {
+                let cursor = ExtentCursor::new(
+                    map.extents,
                     map.total_bytes,
                     disk_bytes,
                     sector,
                     piece,
                     DEFAULT_ZERO_STEP_BYTES,
                 )
-            {
+                .ok_or("invalid model extent map")?;
                 let shared = Arc::new(CopyShared {
                     dst_phys: self.dst_phys,
                     copied_bytes: AtomicU64::new(0),

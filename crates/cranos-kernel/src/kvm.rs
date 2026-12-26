@@ -4,9 +4,14 @@
 //! `fb::encode_rect_rfb`, `fb::encode_screen_bmp`) and injects keyboard/mouse events
 //! straight into `crate::input` with zero external libraries or Linux userspace.
 
-use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use cranos_runtime::fb_kvm_stream_hotpath::{
+    RfbClientMsg, RfbParseStatus, RfbPixelFormat, kvm_json_bool, kvm_json_int, kvm_json_str_cow,
+    kvm_scale_param, parse_rfb_running_msg, write_rfb_fbu_header, write_rfb_raw_rect_header,
+    write_rfb_server_init,
+};
 
 use crate::fb;
 use crate::input::{self, InputEvent, KeyCode};
@@ -23,14 +28,7 @@ enum VncState {
 
 pub struct VncSession {
     state: VncState,
-    bpp: u8,
-    big_endian: bool,
-    r_max: u16,
-    g_max: u16,
-    b_max: u16,
-    r_shift: u8,
-    g_shift: u8,
-    b_shift: u8,
+    fmt: RfbPixelFormat,
     shift_down: bool,
     ctrl_down: bool,
     alt_down: bool,
@@ -38,6 +36,7 @@ pub struct VncSession {
     last_frame_seq: u64,
     pending_fbu: Option<(bool, u16, u16, u16, u16)>,
     tile_hashes: Vec<u64>,
+    dirty_rects: Vec<(u32, u32, u32, u32)>,
     tiles_x: usize,
     tiles_y: usize,
 }
@@ -46,14 +45,7 @@ impl VncSession {
     pub fn new() -> Self {
         Self {
             state: VncState::AwaitVersion,
-            bpp: 32,
-            big_endian: false,
-            r_max: 255,
-            g_max: 255,
-            b_max: 255,
-            r_shift: 16,
-            g_shift: 8,
-            b_shift: 0,
+            fmt: RfbPixelFormat::DEFAULT_BGRX32,
             shift_down: false,
             ctrl_down: false,
             alt_down: false,
@@ -61,6 +53,7 @@ impl VncSession {
             last_frame_seq: 0,
             pending_fbu: None,
             tile_hashes: Vec::new(),
+            dirty_rects: Vec::new(),
             tiles_x: 0,
             tiles_y: 0,
         }
@@ -73,163 +66,105 @@ impl VncSession {
     /// Consumes complete RFB messages from `rx_buf` and appends replies to `tx_buf`.
     /// Returns `false` if the client violated the protocol and should be disconnected.
     pub fn on_rx(&mut self, rx_buf: &mut Vec<u8>, tx_buf: &mut Vec<u8>) -> bool {
+        let mut cursor = 0usize;
+        let mut ok_protocol = true;
         loop {
+            let rem = &rx_buf[cursor..];
             match self.state {
                 VncState::AwaitVersion => {
-                    if rx_buf.len() < 12 {
-                        return true;
+                    if rem.len() < 12 {
+                        break;
                     }
-                    let ok = rx_buf.starts_with(b"RFB ");
-                    rx_buf.drain(..12);
+                    let ok = rem.starts_with(b"RFB ");
+                    cursor += 12;
                     if !ok {
-                        return false;
+                        ok_protocol = false;
+                        break;
                     }
                     // Advertise 1 security type: 1 = None (LAN bare-metal KVM)
                     tx_buf.extend_from_slice(&[1u8, 1u8]);
                     self.state = VncState::AwaitSecSelect;
                 }
                 VncState::AwaitSecSelect => {
-                    if rx_buf.is_empty() {
-                        return true;
+                    if rem.is_empty() {
+                        break;
                     }
-                    let sec = rx_buf.remove(0);
+                    let sec = rem[0];
+                    cursor += 1;
                     if sec != 1 {
                         // SecurityResult = 1 (Failed)
                         tx_buf.extend_from_slice(&1u32.to_be_bytes());
-                        return false;
+                        ok_protocol = false;
+                        break;
                     }
                     // SecurityResult = 0 (OK)
                     tx_buf.extend_from_slice(&0u32.to_be_bytes());
                     self.state = VncState::AwaitClientInit;
                 }
                 VncState::AwaitClientInit => {
-                    if rx_buf.is_empty() {
-                        return true;
+                    if rem.is_empty() {
+                        break;
                     }
-                    let _shared = rx_buf.remove(0);
+                    let _shared = rem[0];
+                    cursor += 1;
                     let (w, h) = fb::screen_dims();
-                    let w16 = w.max(64) as u16;
-                    let h16 = h.max(64) as u16;
-                    let name = b"CranOS Bare-Metal KVM";
-                    tx_buf.extend_from_slice(&w16.to_be_bytes());
-                    tx_buf.extend_from_slice(&h16.to_be_bytes());
-                    // Server PixelFormat: 32bpp, depth 24, LE, true-color, BGRX (R=16,G=8,B=0)
-                    tx_buf.push(32); // bits-per-pixel
-                    tx_buf.push(24); // depth
-                    tx_buf.push(0); // big-endian = false
-                    tx_buf.push(1); // true-color = true
-                    tx_buf.extend_from_slice(&255u16.to_be_bytes()); // red-max
-                    tx_buf.extend_from_slice(&255u16.to_be_bytes()); // green-max
-                    tx_buf.extend_from_slice(&255u16.to_be_bytes()); // blue-max
-                    tx_buf.push(16); // red-shift
-                    tx_buf.push(8); // green-shift
-                    tx_buf.push(0); // blue-shift
-                    tx_buf.extend_from_slice(&[0u8; 3]); // padding
-                    tx_buf.extend_from_slice(&(name.len() as u32).to_be_bytes());
-                    tx_buf.extend_from_slice(name);
+                    write_rfb_server_init(tx_buf, w, h, b"CranOS Bare-Metal KVM");
 
                     self.tiles_x = ((w as usize) + TILE_SIZE as usize - 1) / TILE_SIZE as usize;
                     self.tiles_y = ((h as usize) + TILE_SIZE as usize - 1) / TILE_SIZE as usize;
-                    self.tile_hashes = vec![0u64; self.tiles_x * self.tiles_y];
+                    let tile_count = self.tiles_x * self.tiles_y;
+                    self.tile_hashes = vec![0u64; tile_count];
+                    self.dirty_rects.clear();
+                    self.dirty_rects.reserve(tile_count);
                     self.state = VncState::Running;
                 }
-                VncState::Running => {
-                    if rx_buf.is_empty() {
-                        return true;
+                VncState::Running => match parse_rfb_running_msg(rem) {
+                    RfbParseStatus::NeedMore => break,
+                    RfbParseStatus::ProtocolError => {
+                        ok_protocol = false;
+                        break;
                     }
-                    match rx_buf[0] {
-                        0 => {
-                            // SetPixelFormat (20 bytes)
-                            if rx_buf.len() < 20 {
-                                return true;
-                            }
-                            let bpp = rx_buf[4];
-                            let big_endian = rx_buf[6] != 0;
-                            let true_color = rx_buf[7] != 0;
-                            if true_color && matches!(bpp, 8 | 16 | 32) {
-                                self.bpp = bpp;
-                                self.big_endian = big_endian;
-                                self.r_max = u16::from_be_bytes([rx_buf[8], rx_buf[9]]).max(1);
-                                self.g_max = u16::from_be_bytes([rx_buf[10], rx_buf[11]]).max(1);
-                                self.b_max = u16::from_be_bytes([rx_buf[12], rx_buf[13]]).max(1);
-                                self.r_shift = rx_buf[14];
-                                self.g_shift = rx_buf[15];
-                                self.b_shift = rx_buf[16];
+                    RfbParseStatus::Message { msg, consumed } => {
+                        cursor += consumed;
+                        match msg {
+                            RfbClientMsg::SetPixelFormat(Some(fmt)) => {
+                                self.fmt = fmt;
                                 // Invalidate tile cache so next frame re-encodes in new format
                                 self.tile_hashes.fill(0);
                                 self.last_frame_seq = 0;
                             }
-                            rx_buf.drain(..20);
-                        }
-                        2 => {
-                            // SetEncodings (4 + 4*N bytes)
-                            if rx_buf.len() < 4 {
-                                return true;
+                            RfbClientMsg::SetPixelFormat(None)
+                            | RfbClientMsg::SetEncodings
+                            | RfbClientMsg::ClientCutText => {}
+                            RfbClientMsg::FramebufferUpdateRequest {
+                                incremental,
+                                x,
+                                y,
+                                w,
+                                h,
+                            } => {
+                                self.pending_fbu = Some((incremental, x, y, w, h));
+                                self.maybe_flush_fbu(tx_buf);
                             }
-                            let n = u16::from_be_bytes([rx_buf[2], rx_buf[3]]) as usize;
-                            let need = 4 + n * 4;
-                            if rx_buf.len() < need {
-                                return true;
+                            RfbClientMsg::KeyEvent { down, keysym } => {
+                                self.handle_key_event(down, keysym);
                             }
-                            rx_buf.drain(..need);
-                        }
-                        3 => {
-                            // FramebufferUpdateRequest (10 bytes)
-                            if rx_buf.len() < 10 {
-                                return true;
+                            RfbClientMsg::PointerEvent { mask, x, y } => {
+                                self.handle_pointer_event(mask, x, y);
                             }
-                            let incremental = rx_buf[1] != 0;
-                            let rx = u16::from_be_bytes([rx_buf[2], rx_buf[3]]);
-                            let ry = u16::from_be_bytes([rx_buf[4], rx_buf[5]]);
-                            let rw = u16::from_be_bytes([rx_buf[6], rx_buf[7]]);
-                            let rh = u16::from_be_bytes([rx_buf[8], rx_buf[9]]);
-                            rx_buf.drain(..10);
-                            self.pending_fbu = Some((incremental, rx, ry, rw, rh));
-                            self.maybe_flush_fbu(tx_buf);
-                        }
-                        4 => {
-                            // KeyEvent (8 bytes)
-                            if rx_buf.len() < 8 {
-                                return true;
-                            }
-                            let down = rx_buf[1] != 0;
-                            let keysym = u32::from_be_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]);
-                            rx_buf.drain(..8);
-                            self.handle_key_event(down, keysym);
-                        }
-                        5 => {
-                            // PointerEvent (6 bytes)
-                            if rx_buf.len() < 6 {
-                                return true;
-                            }
-                            let mask = rx_buf[1];
-                            let px = u16::from_be_bytes([rx_buf[2], rx_buf[3]]);
-                            let py = u16::from_be_bytes([rx_buf[4], rx_buf[5]]);
-                            rx_buf.drain(..6);
-                            self.handle_pointer_event(mask, px, py);
-                        }
-                        6 => {
-                            // ClientCutText (8 + len bytes)
-                            if rx_buf.len() < 8 {
-                                return true;
-                            }
-                            let len = u32::from_be_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]]) as usize;
-                            if len > 65536 {
-                                return false;
-                            }
-                            let need = 8 + len;
-                            if rx_buf.len() < need {
-                                return true;
-                            }
-                            rx_buf.drain(..need);
-                        }
-                        _ => {
-                            return false;
                         }
                     }
-                }
+                },
             }
         }
+        if cursor > 0 {
+            if cursor >= rx_buf.len() {
+                rx_buf.clear();
+            } else {
+                rx_buf.drain(..cursor);
+            }
+        }
+        ok_protocol
     }
 
     /// Flushes a deferred incremental `FramebufferUpdate` once the shadow framebuffer changes.
@@ -268,7 +203,7 @@ impl VncSession {
         let tx1 = (((x1 - 1) / TILE_SIZE) as usize + 1).min(self.tiles_x);
         let ty1 = (((y1 - 1) / TILE_SIZE) as usize + 1).min(self.tiles_y);
 
-        let mut dirty: Vec<(u32, u32, u32, u32)> = Vec::new();
+        self.dirty_rects.clear();
         for ty in ty0..ty1 {
             let py = (ty as u32) * TILE_SIZE;
             let ph = TILE_SIZE.min(fh - py);
@@ -281,68 +216,66 @@ impl VncSession {
                     if idx < self.tile_hashes.len() {
                         self.tile_hashes[idx] = h;
                     }
-                    dirty.push((px, py, pw, ph));
+                    self.dirty_rects.push((px, py, pw, ph));
                 }
             }
         }
 
         self.last_frame_seq = cur_seq;
-        if dirty.is_empty() && incremental {
+        if self.dirty_rects.is_empty() && incremental {
             return;
         }
 
         self.pending_fbu = None;
-        if !incremental && dirty.len() == (tx1 - tx0) * (ty1 - ty0) {
+        let fmt = self.fmt;
+        if !incremental && self.dirty_rects.len() == (tx1 - tx0) * (ty1 - ty0) {
             // Single full rectangle for initial non-incremental frame (minimal RFB framing)
             let w = x1 - x0;
             let h = y1 - y0;
-            tx_buf.extend_from_slice(&[0u8, 0u8, 0u8, 1u8]); // FramebufferUpdate, 1 rect
-            tx_buf.extend_from_slice(&(x0 as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(y0 as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(w as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(h as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&0i32.to_be_bytes()); // Raw encoding
+            tx_buf.reserve(16 + (w as usize) * (h as usize) * fmt.bytes_per_pixel());
+            write_rfb_fbu_header(tx_buf, 1);
+            write_rfb_raw_rect_header(tx_buf, x0 as u16, y0 as u16, w as u16, h as u16);
             fb::encode_rect_rfb(
                 x0,
                 y0,
                 w,
                 h,
-                self.bpp,
-                self.r_max,
-                self.g_max,
-                self.b_max,
-                self.r_shift,
-                self.g_shift,
-                self.b_shift,
-                self.big_endian,
+                fmt.bpp,
+                fmt.r_max,
+                fmt.g_max,
+                fmt.b_max,
+                fmt.r_shift,
+                fmt.g_shift,
+                fmt.b_shift,
+                fmt.big_endian,
                 tx_buf,
             );
             return;
         }
 
-        let rect_count = dirty.len().min(u16::MAX as usize);
-        tx_buf.push(0); // FramebufferUpdate
-        tx_buf.push(0); // padding
-        tx_buf.extend_from_slice(&(rect_count as u16).to_be_bytes());
-        for &(px, py, pw, ph) in dirty.iter().take(rect_count) {
-            tx_buf.extend_from_slice(&(px as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(py as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(pw as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&(ph as u16).to_be_bytes());
-            tx_buf.extend_from_slice(&0i32.to_be_bytes()); // Raw encoding
+        let rect_count = self.dirty_rects.len().min(u16::MAX as usize);
+        let bpp_bytes = fmt.bytes_per_pixel();
+        let total_px_bytes: usize = self.dirty_rects[..rect_count]
+            .iter()
+            .map(|&(_, _, pw, ph)| (pw as usize) * (ph as usize) * bpp_bytes)
+            .sum();
+        tx_buf.reserve(4 + rect_count * 12 + total_px_bytes);
+        write_rfb_fbu_header(tx_buf, rect_count as u16);
+        for &(px, py, pw, ph) in &self.dirty_rects[..rect_count] {
+            write_rfb_raw_rect_header(tx_buf, px as u16, py as u16, pw as u16, ph as u16);
             fb::encode_rect_rfb(
                 px,
                 py,
                 pw,
                 ph,
-                self.bpp,
-                self.r_max,
-                self.g_max,
-                self.b_max,
-                self.r_shift,
-                self.g_shift,
-                self.b_shift,
-                self.big_endian,
+                fmt.bpp,
+                fmt.r_max,
+                fmt.g_max,
+                fmt.b_max,
+                fmt.r_shift,
+                fmt.g_shift,
+                fmt.b_shift,
+                fmt.big_endian,
                 tx_buf,
             );
         }
@@ -451,84 +384,7 @@ impl VncSession {
 // ============================================================================
 
 pub fn parse_scale_param(path: &str) -> u32 {
-    if let Some((_, query)) = path.split_once('?') {
-        for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "scale"
-            {
-                return match v {
-                    "1" => 1,
-                    "4" => 4,
-                    _ => 2,
-                };
-            }
-        }
-    }
-    2
-}
-
-fn json_str(body: &str, key: &str) -> Option<String> {
-    let needle = alloc::format!("\"{}\"", key);
-    let pos = body.find(&needle)?;
-    let tail = &body[pos + needle.len()..];
-    let colon = tail.find(':')?;
-    let rest = tail[colon + 1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut esc = false;
-    for ch in rest[1..].chars() {
-        if esc {
-            out.push(match ch {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                o => o,
-            });
-            esc = false;
-        } else if ch == '\\' {
-            esc = true;
-        } else if ch == '"' {
-            return Some(out);
-        } else {
-            out.push(ch);
-        }
-    }
-    None
-}
-
-fn json_int(body: &str, key: &str) -> Option<i64> {
-    let needle = alloc::format!("\"{}\"", key);
-    let pos = body.find(&needle)?;
-    let tail = &body[pos + needle.len()..];
-    let colon = tail.find(':')?;
-    let rest = tail[colon + 1..].trim_start();
-    let mut end = 0usize;
-    for (i, ch) in rest.char_indices() {
-        if (i == 0 && ch == '-') || ch.is_ascii_digit() {
-            end = i + ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if end == 0 {
-        None
-    } else {
-        rest[..end].parse::<i64>().ok()
-    }
-}
-
-fn json_bool(body: &str, key: &str) -> bool {
-    let needle = alloc::format!("\"{}\"", key);
-    let Some(pos) = body.find(&needle) else {
-        return false;
-    };
-    let tail = &body[pos + needle.len()..];
-    let Some(colon) = tail.find(':') else {
-        return false;
-    };
-    tail[colon + 1..].trim_start().starts_with("true")
+    kvm_scale_param(path)
 }
 
 fn parse_key_code(code: &str) -> Option<KeyCode> {
@@ -575,11 +431,11 @@ fn parse_key_code(code: &str) -> Option<KeyCode> {
 /// Parses a JSON payload from `POST /input` and injects events into `crate::input`.
 /// Returns `Ok(true)` if a deferred clean reboot was requested (so the HTTP `200 OK` flushes first).
 pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
-    let kind = json_str(body, "type").ok_or("missing type")?;
-    if crate::lock_screen::is_shown() && kind != "reboot" {
+    let kind = kvm_json_str_cow(body, "type").ok_or("missing type")?;
+    if crate::lock_screen::is_shown() && kind.as_ref() != "reboot" {
         return Err("The lock screen takes keys and clicks only from this computer.");
     }
-    match kind.as_str() {
+    match kind.as_ref() {
         "reboot" => Ok(true),
         "text" => {
             let text = crate::tools::extract_json_str(body, "text").ok_or("missing text")?;
@@ -597,13 +453,13 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
             Ok(false)
         }
         "key" => {
-            let code = json_str(body, "code").ok_or("missing code")?;
-            let key = parse_key_code(&code).ok_or("unknown key code")?;
-            let ctrl = json_bool(body, "ctrl");
-            let alt = json_bool(body, "alt");
-            let shift = json_bool(body, "shift");
-            let action = json_str(body, "action").unwrap_or_else(|| String::from("tap"));
-            match action.as_str() {
+            let code = kvm_json_str_cow(body, "code").ok_or("missing code")?;
+            let key = parse_key_code(code.as_ref()).ok_or("unknown key code")?;
+            let ctrl = kvm_json_bool(body, "ctrl");
+            let alt = kvm_json_bool(body, "alt");
+            let shift = kvm_json_bool(body, "shift");
+            let action = kvm_json_str_cow(body, "action");
+            match action.as_deref().unwrap_or("tap") {
                 "down" => input::push(InputEvent::KeyDown { key, shift, ctrl, alt }),
                 "up" => input::push(InputEvent::KeyUp { key }),
                 _ => {
@@ -619,7 +475,7 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
         }
         "mouse" => {
             let (fw, fh) = fb::screen_dims();
-            if let (Some(x), Some(y)) = (json_int(body, "x"), json_int(body, "y"))
+            if let (Some(x), Some(y)) = (kvm_json_int(body, "x"), kvm_json_int(body, "y"))
                 && fw > 1
                 && fh > 1
             {
@@ -629,9 +485,9 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
                 let ay = (cy * 32767 / (fh - 1) as u64) as u16;
                 input::push(InputEvent::MouseAbs { x: ax, y: ay });
             }
-            let action = json_str(body, "action").unwrap_or_else(|| String::from("move"));
-            let button = json_int(body, "button").unwrap_or(0).clamp(0, 2) as u8;
-            match action.as_str() {
+            let action = kvm_json_str_cow(body, "action");
+            let button = kvm_json_int(body, "button").unwrap_or(0).clamp(0, 2) as u8;
+            match action.as_deref().unwrap_or("move") {
                 "down" => input::push(InputEvent::MouseButton { button, pressed: true }),
                 "up" => input::push(InputEvent::MouseButton { button, pressed: false }),
                 "click" => {
@@ -639,7 +495,7 @@ pub fn handle_input_json(body: &str) -> Result<bool, &'static str> {
                     input::push(InputEvent::MouseButton { button, pressed: false });
                 }
                 "wheel" => {
-                    let delta = json_int(body, "delta").unwrap_or(0).clamp(-12, 12) as i8;
+                    let delta = kvm_json_int(body, "delta").unwrap_or(0).clamp(-12, 12) as i8;
                     if delta != 0 {
                         input::push(InputEvent::MouseWheel { delta });
                     }

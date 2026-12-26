@@ -4,12 +4,14 @@
 //! blocks and no hole. The storage service can have the volume mounted at the same time. It then tells
 //! the blocks, and it refuses each request that reads, changes or moves a claimed file.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::block_volume::PhysicalExtent;
+use cranos_runtime::fb_kvm_stream_hotpath::{
+    build_claim_payload, claim_path_volume, join_volume_path_into,
+};
 use cranos_runtime::storage_rpc::{RpcTicket, StorageRpcBroker, VfsMessage};
 use cranos_runtime::storage_service::{FileMap, PartitionDesc, parts_from_bytes};
 use cranos_runtime::vfs_bridge::{OP_CLAIM_FILE, STATUS_EBUSY, STATUS_EINVAL, STATUS_EIO, STATUS_EROFS, STATUS_OK};
@@ -59,7 +61,8 @@ impl FileClaim {
     ) -> Result<Self, &'static str> {
         let find = || LEASES.lock().file_map_by_vol(vol_name);
         let (partition, map) = find().ok_or("the partition of the file is unknown")?;
-        let name = format!("/{}{rel_path}", partition.vol_name);
+        let mut name = String::new();
+        join_volume_path_into(&partition.vol_name, rel_path, &mut name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
         }
@@ -86,7 +89,8 @@ impl FileClaim {
         let (disk, start, real) = read_later(|| ext4::locate(path)).await?;
         let find = || LEASES.lock().file_map(disk, start);
         let (partition, map) = find().ok_or("the partition of the file is unknown")?;
-        let name = format!("/{}{real}", partition.vol_name);
+        let mut name = String::new();
+        join_volume_path_into(&partition.vol_name, &real, &mut name);
         if LEASES.lock().has_file(&name) {
             return Err("the file is already in use");
         }
@@ -143,13 +147,12 @@ impl Drop for FileClaim {
 fn release(generation: u64, path: &str) {
     let protects = LEASES.lock().protects_files(generation);
     if protects {
-        storage_bridge::leave_message(generation, OP_CLAIM_FILE, message(path, 0, RELEASE, Vec::new()));
+        storage_bridge::leave_message(generation, OP_CLAIM_FILE, message(path, 0, RELEASE, &[]));
     }
 }
 
-fn message(path: &str, bytes: u64, step: u32, mut parts: Vec<u8>) -> VfsMessage {
-    let mut payload = path.as_bytes().to_vec();
-    payload.append(&mut parts);
+fn message(path: &str, bytes: u64, step: u32, parts: &[u8]) -> VfsMessage {
+    let payload = build_claim_payload(path, parts);
     VfsMessage { status: STATUS_OK, arg0: bytes, arg1: step, aux0: path.len() as u32, aux1: 0, payload }
 }
 
@@ -173,7 +176,7 @@ impl<'a> Question<'a> {
     }
 
     async fn ask(&self, partition: &PartitionDesc, bytes: u64) -> Result<Vec<PhysicalExtent>, &'static str> {
-        let question = message(self.path, bytes, CLAIM, Vec::new());
+        let question = message(self.path, bytes, CLAIM, &[]);
         let (vol, len, name) = (&partition.vol_name, question.aux0, question.payload);
         let reply =
             storage_bridge::execute_vfs2_rpc_async(vol, true, OP_CLAIM_FILE, bytes, CLAIM, len, 0, name).await;
@@ -222,11 +225,19 @@ impl Opening {
         } else {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A disk with a home in a file is read-only for programs.");
         }
-        let mut opening = Self { generation, volumes, claims: Vec::new() };
         let mut files = LEASES.lock().files_of_service(generation);
         // The service changes nothing on a volume for reading, so a claim there has no use.
-        let needs_claim = |path: &str| opening.volumes.iter().any(|(vol, rw)| *rw && path.split('/').nth(1) == Some(vol));
+        let needs_claim = |path: &str| {
+            volumes
+                .iter()
+                .any(|(vol, rw)| *rw && claim_path_volume(path) == Some(vol.as_str()))
+        };
         files.retain(|(path, ..)| needs_claim(path));
+        let mut opening = Self {
+            generation,
+            volumes,
+            claims: Vec::with_capacity(files.len()),
+        };
         // Each request waits for the ones before it.
         let mut deadline = now_ns;
         for (path, bytes, parts) in files {
@@ -235,7 +246,7 @@ impl Opening {
                 opening.close(&path);
                 continue;
             }
-            match broker.enqueue(generation, OP_CLAIM_FILE, message(&path, bytes, CLAIM, parts), deadline) {
+            match broker.enqueue(generation, OP_CLAIM_FILE, message(&path, bytes, CLAIM, &parts), deadline) {
                 Ok(ticket) => opening.claims.push((ticket, path)),
                 Err(_) => opening.fault(&path),
             }
@@ -244,7 +255,7 @@ impl Opening {
     }
 
     fn close(&mut self, path: &str) {
-        let vol = path.split('/').nth(1);
+        let vol = claim_path_volume(path);
         for (_, writable) in self.volumes.iter_mut().filter(|(name, _)| Some(name.as_str()) == vol) {
             *writable = false;
         }
@@ -257,11 +268,18 @@ impl Opening {
 
     /// Returns true after the last answer.
     pub fn poll(&mut self, broker: &mut StorageRpcBroker) -> bool {
-        for (ticket, path) in core::mem::take(&mut self.claims) {
+        let mut i = 0usize;
+        while i < self.claims.len() {
+            let ticket = self.claims[i].0;
             match broker.take_completed(ticket) {
-                None => self.claims.push((ticket, path)),
-                Some(Ok(reply)) if reply.status == STATUS_OK => {}
-                Some(_) => self.fault(&path),
+                None => i += 1,
+                Some(Ok(reply)) if reply.status == STATUS_OK => {
+                    self.claims.swap_remove(i);
+                }
+                Some(_) => {
+                    let (_, path) = self.claims.swap_remove(i);
+                    self.fault(&path);
+                }
             }
         }
         self.claims.is_empty()

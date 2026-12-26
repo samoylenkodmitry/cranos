@@ -65,7 +65,16 @@ The builder applies each `*.patch` of its folder. A patch that does not fit stop
 
 | Patch | Reason |
 | --- | --- |
-| [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A program that follows a file in a granted folder could read zeros at its new end, when another program opened the file at the moment of the write. The file on the disk was right. |
+| [`fuse_old_page.patch`](../scripts/guest_kernel/fuse_old_page.patch) | A second open during a write could leave a reader with zeros at the end of a file. A shared mapping could then overwrite the first change on disk. |
+
+FUSE can replace a cached page while a write waits for a reply from the file server.
+The guest copies only the bytes accepted by the server into the replacement page under its lock.
+The merge preserves edits outside that range on a dirty page. The guest drops clean pages
+without writing them back so a reader can see changes from another guest.
+
+One timing window remains. A writeback of the old data could finish after the server accepts
+the write but before the writer checks the replacement page. The page then looks clean.
+The guest cannot tell whether the server still has the accepted bytes.
 
 ## License
 
@@ -96,8 +105,12 @@ The third test stores a running guest without a disk and wakes copies of it with
 It uses one, two and three processors. A sleep from before the wake must end after it. The guest must
 keep the TSC as its clock, and an idle processor must have less than 50 ticks in a second.
 
-The fourth test holds a write in a file server of its own until a second program has read the old text.
-The first program must then see the write in its open file. The kernel without the patch fails here each time.
+The fourth test holds each write until a second program reads the old text. The reader must see
+the accepted bytes after the reply. The test also changes a separate byte through a shared mapping
+before the reply. It checks the result on disk and after a new open, even when the server accepts
+only part of the write or rejects it. A six-byte write at offset 4094 crosses a page boundary.
+The test edits both pages and checks short writes that stop before or after the boundary
+as well as one that stops exactly there.
 
 The optional Chrome comparison requires the x86-64 Arch packages from the
 [application image build](linux-window.md), including Chrome and Xvfb.

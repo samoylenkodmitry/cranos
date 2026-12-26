@@ -14,15 +14,17 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::borrow::Borrow;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::desktop_services_hotpath::find_ascii_ci_pos;
+use crate::openai_sse::push_u64_dec;
 
 /// Maximum number of discovered apps retained simultaneously in one [`AppCatalog`].
 pub const MAX_CATALOG_APPS: usize = 1024;
@@ -1128,8 +1130,8 @@ impl AppCatalog {
     /// Looks up a catalog entry from a raw ID string (trimming and folding ASCII case on stack with zero heap allocations).
     pub fn find_entry(&self, raw_app_id: &str) -> Option<&CatalogEntry> {
         let trimmed = raw_app_id.trim();
-        validate_raw_app_id(trimmed).ok()?;
-        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        let has_upper = validate_raw_app_id_and_case(trimmed).ok()?;
+        if !has_upper {
             return self.entries.get(trimmed);
         }
         let mut buf = [0u8; MAX_APP_ID_BYTES];
@@ -1138,6 +1140,21 @@ impl AppCatalog {
         }
         let canon = core::str::from_utf8(&buf[..trimmed.len()]).ok()?;
         self.entries.get(canon)
+    }
+
+    /// Looks up a mutable catalog entry from a raw ID string on stack with zero heap allocations.
+    pub fn find_entry_mut(&mut self, raw_app_id: &str) -> Option<&mut CatalogEntry> {
+        let trimmed = raw_app_id.trim();
+        let has_upper = validate_raw_app_id_and_case(trimmed).ok()?;
+        if !has_upper {
+            return self.entries.get_mut(trimmed);
+        }
+        let mut buf = [0u8; MAX_APP_ID_BYTES];
+        for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let canon = core::str::from_utf8(&buf[..trimmed.len()]).ok()?;
+        self.entries.get_mut(canon)
     }
 
     /// Looks up a registered [`ContainerGroup`] by raw group ID slice with zero heap allocations.
@@ -1163,7 +1180,7 @@ impl AppCatalog {
                 out.push(e);
             }
         }
-        out.sort_by(|a, b| {
+        out.sort_unstable_by(|a, b| {
             a.descriptor
                 .title
                 .cmp(&b.descriptor.title)
@@ -1193,7 +1210,7 @@ impl AppCatalog {
                 out.push(e);
             }
         }
-        out.sort_by(|a, b| {
+        out.sort_unstable_by(|a, b| {
             a.descriptor
                 .title
                 .cmp(&b.descriptor.title)
@@ -1615,22 +1632,21 @@ impl AppCatalog {
         body_scratch.clear();
         let want_body = 32 + self.groups.len() * 64 + self.entries.len() * 64;
         if body_scratch.capacity() < want_body {
-            body_scratch.reserve(want_body);
+            body_scratch.reserve(want_body - body_scratch.capacity());
         }
-        let _ = writeln!(
-            body_scratch,
-            "NEXT_AUTOSTART_SEQ {}",
-            self.next_autostart_seq.max(1)
-        );
+        body_scratch.push_str("NEXT_AUTOSTART_SEQ ");
+        push_u64_dec(body_scratch, self.next_autostart_seq.max(1));
+        body_scratch.push('\n');
         for grp in self.groups.values() {
-            let _ = writeln!(
-                body_scratch,
-                "GROUP {} {} {} {}",
-                grp.group_id.as_str(),
-                grp.runtime.as_str(),
-                bool_bit(grp.persist_home),
-                grp.max_concurrent_apps,
-            );
+            body_scratch.push_str("GROUP ");
+            body_scratch.push_str(grp.group_id.as_str());
+            body_scratch.push(' ');
+            body_scratch.push_str(grp.runtime.as_str());
+            body_scratch.push(' ');
+            body_scratch.push_str(bool_bit(grp.persist_home));
+            body_scratch.push(' ');
+            push_u64_dec(body_scratch, grp.max_concurrent_apps as u64);
+            body_scratch.push('\n');
         }
         let default_policy = AppUserPolicy::default();
         for entry in self.entries.values() {
@@ -1644,98 +1660,244 @@ impl AppCatalog {
                 Some(false) => "hide",
                 None => "auto",
             };
-            let _ = write!(
-                body_scratch,
-                "OVERRIDE {} {} {} ",
-                entry.descriptor.app_id.as_str(),
-                entry.descriptor.origin.kind_str(),
-                rt,
-            );
+            body_scratch.push_str("OVERRIDE ");
+            body_scratch.push_str(entry.descriptor.app_id.as_str());
+            body_scratch.push(' ');
+            body_scratch.push_str(entry.descriptor.origin.kind_str());
+            body_scratch.push(' ');
+            body_scratch.push_str(rt);
+            body_scratch.push(' ');
             p.placement.write_encoded(body_scratch);
-            let _ = writeln!(
-                body_scratch,
-                " {} {} {} {}",
-                bool_bit(p.boot_autostart),
-                p.boot_autostart_seq.unwrap_or(0),
-                bool_bit(p.pinned_to_dock),
-                launcher_vis,
-            );
+            body_scratch.push(' ');
+            body_scratch.push_str(bool_bit(p.boot_autostart));
+            body_scratch.push(' ');
+            push_u64_dec(body_scratch, p.boot_autostart_seq.unwrap_or(0));
+            body_scratch.push(' ');
+            body_scratch.push_str(bool_bit(p.pinned_to_dock));
+            body_scratch.push(' ');
+            body_scratch.push_str(launcher_vis);
+            body_scratch.push('\n');
         }
         let crc = crc32_ieee(body_scratch.as_bytes());
         out.clear();
         let want_out = 24 + body_scratch.len();
         if out.capacity() < want_out {
-            out.reserve(want_out);
+            out.reserve(want_out - out.capacity());
         }
-        let _ = write!(out, "{LEDGER_MAGIC}\ncrc32={crc:08x}\n{body_scratch}");
+        out.push_str(LEDGER_MAGIC);
+        out.push_str("\ncrc32=");
+        push_u32_hex8(out, crc);
+        out.push('\n');
+        out.push_str(body_scratch);
     }
 
     /// Encodes all user-defined container groups and app overrides into CRC32-signed `CRNCAT01` format.
     pub fn encode_policy(&self) -> String {
-        let mut body = String::new();
-        let mut out = String::new();
+        let mut body = String::with_capacity(32 + self.groups.len() * 64 + self.entries.len() * 64);
+        let mut out = String::with_capacity(64 + self.groups.len() * 64 + self.entries.len() * 64);
         self.encode_policy_into(&mut body, &mut out);
         out
     }
 
-    /// Decodes a CRC32-verified `CRNCAT01` policy document and applies groups/overrides onto `self`.
+    /// Decodes a CRC32-verified `CRNCAT01` policy document and applies groups/overrides onto `self`
+    /// atomically without temporary tree/set allocations.
     pub fn apply_persisted_policy(&mut self, raw: &str) -> Result<(), CatalogPolicyError> {
-        let parsed = decode_policy_snapshot(raw)?;
-        let mut autostart_seen = BTreeSet::new();
-        for entry in self.entries.values() {
-            if entry.policy.boot_autostart {
-                autostart_seen.insert(entry.descriptor.app_id.clone());
+        let (next_autostart_seq, header_lines) = parse_crncat01_header(raw)?;
+
+        // Pass 1: Read-only validation across all GROUP and OVERRIDE records using stack storage.
+        let mut group_metas: [(&str, RuntimeKind); MAX_CONTAINER_GROUPS] =
+            [("", RuntimeKind::NativeHost); MAX_CONTAINER_GROUPS];
+        let mut group_meta_len = 0usize;
+        let mut new_group_count = 0usize;
+        let mut group_rt_changed = false;
+        let mut autostart_seen = StackAutostartSet::new();
+        let mut overrides_sorted = true;
+        let mut prev_id = [0u8; MAX_APP_ID_BYTES];
+        let mut prev_len = 0usize;
+        let mut entries_iter = self.entries.iter().peekable();
+
+        let mut file_override_count = 0usize;
+        let mut file_autostart_count = 0usize;
+        let mut app_id_buf = [0u8; MAX_APP_ID_BYTES];
+        let mut gid_buf = [0u8; MAX_GROUP_ID_BYTES + 8];
+        for line in header_lines.clone() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split(' ');
+            match parts.next() {
+                Some("GROUP") => {
+                    let (gid, rt, _, _) = parse_group_parts(&mut parts)?;
+                    if group_meta_len >= MAX_CONTAINER_GROUPS {
+                        return Err(CatalogPolicyError::TooManyGroups);
+                    }
+                    if group_metas[..group_meta_len]
+                        .iter()
+                        .any(|(existing, _)| *existing == gid)
+                    {
+                        return Err(CatalogPolicyError::CorruptLedger("duplicate GROUP record"));
+                    }
+                    if let Some(existing) = self.groups.get(gid) {
+                        if existing.runtime != rt {
+                            group_rt_changed = true;
+                        }
+                    } else {
+                        new_group_count += 1;
+                        if self.groups.len() + new_group_count > MAX_CONTAINER_GROUPS {
+                            return Err(CatalogPolicyError::TooManyGroups);
+                        }
+                    }
+                    group_metas[group_meta_len] = (gid, rt);
+                    group_meta_len += 1;
+                }
+                Some("OVERRIDE") => {
+                    file_override_count += 1;
+                    if file_override_count > MAX_CATALOG_APPS {
+                        return Err(CatalogPolicyError::CatalogFull);
+                    }
+                    let rec = parse_override_parts_stack(
+                        &mut parts,
+                        &mut app_id_buf,
+                        &mut gid_buf,
+                        &mut |gid| {
+                            group_metas[..group_meta_len]
+                                .iter()
+                                .find(|(g, _)| *g == gid)
+                                .map(|(_, rt)| *rt)
+                        },
+                    )?;
+                    let id_bytes = rec.app_id.as_bytes();
+                    if overrides_sorted && prev_len > 0 && id_bytes <= &prev_id[..prev_len] {
+                        overrides_sorted = false;
+                        for (eid, e) in entries_iter.by_ref() {
+                            if e.policy.boot_autostart && !autostart_seen.insert(eid.as_str()) {
+                                return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                            }
+                        }
+                    }
+                    let matched_entry = if overrides_sorted {
+                        prev_id[..id_bytes.len()].copy_from_slice(id_bytes);
+                        prev_len = id_bytes.len();
+                        while let Some(&(eid, e)) = entries_iter.peek() {
+                            if eid.as_str() >= rec.app_id {
+                                break;
+                            }
+                            let _ = entries_iter.next();
+                            if e.policy.boot_autostart && !autostart_seen.insert(eid.as_str()) {
+                                return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                            }
+                        }
+                        if entries_iter
+                            .peek()
+                            .is_some_and(|&(eid, _)| eid.as_str() == rec.app_id)
+                        {
+                            entries_iter.next().map(|(_, e)| e)
+                        } else {
+                            None
+                        }
+                    } else {
+                        self.entries.get(rec.app_id)
+                    };
+                    if rec.boot_autostart {
+                        file_autostart_count += 1;
+                        if file_autostart_count > MAX_BOOT_AUTOSTART_APPS
+                            || !autostart_seen.insert(rec.app_id)
+                        {
+                            return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                        }
+                    } else if !overrides_sorted {
+                        autostart_seen.remove(rec.app_id);
+                    }
+                    if let Some(entry) = matched_entry {
+                        if let Some(rt) = rec.runtime_override
+                            && !entry.descriptor.origin.supports_runtime(rt)
+                        {
+                            return Err(CatalogPolicyError::IncompatibleOriginRuntime {
+                                origin_kind: entry.descriptor.origin.kind_str(),
+                                runtime: rt,
+                            });
+                        }
+                        let effective_rt = rec
+                            .runtime_override
+                            .unwrap_or_else(|| entry.descriptor.origin.default_runtime());
+                        if !effective_rt.is_containerized() && rec.placement_tag != "dedicated" {
+                            return Err(CatalogPolicyError::NativeRuntimePlacementRejected);
+                        }
+                        if let Some((_, grp_rt)) = rec.named_group
+                            && grp_rt != effective_rt
+                        {
+                            return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                                app_runtime: effective_rt,
+                                group_runtime: grp_rt,
+                            });
+                        }
+                    }
+                }
+                _ => return Err(CatalogPolicyError::CorruptLedger("unknown CRNCAT01 tag")),
             }
         }
-        for ov in &parsed.overrides {
-            if ov.policy.boot_autostart {
-                autostart_seen.insert(ov.app_id.clone());
-            } else {
-                autostart_seen.remove(&ov.app_id);
+        if overrides_sorted {
+            for (eid, e) in entries_iter {
+                if e.policy.boot_autostart && !autostart_seen.insert(eid.as_str()) {
+                    return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                }
+            }
+        }
+        if group_rt_changed {
+            for entry in self.entries.values() {
+                if let ContainerPlacement::NamedGroup(ref app_gid) = entry.policy.placement
+                    && let Some((_, rt)) = group_metas[..group_meta_len]
+                        .iter()
+                        .find(|(g, _)| *g == app_gid.as_str())
+                    && entry.effective_runtime() != *rt
+                {
+                    return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                        app_runtime: entry.effective_runtime(),
+                        group_runtime: *rt,
+                    });
+                }
             }
         }
         if autostart_seen.len() > MAX_BOOT_AUTOSTART_APPS {
             return Err(CatalogPolicyError::TooManyBootAutostartApps);
         }
 
-        for grp in parsed.groups {
-            self.upsert_group(grp)?;
-        }
-        self.next_autostart_seq = self.next_autostart_seq.max(parsed.next_autostart_seq);
-        for ov in parsed.overrides {
-            let Some(entry) = self.entries.get_mut(&ov.app_id) else {
-                continue;
-            };
-            if let Some(rt) = ov.policy.runtime_override
-                && !entry.descriptor.origin.supports_runtime(rt)
-            {
-                return Err(CatalogPolicyError::IncompatibleOriginRuntime {
-                    origin_kind: entry.descriptor.origin.kind_str(),
-                    runtime: rt,
-                });
-            }
-            let effective_rt = ov
-                .policy
-                .runtime_override
-                .unwrap_or_else(|| entry.descriptor.origin.default_runtime());
-            if !effective_rt.is_containerized()
-                && !matches!(ov.policy.placement, ContainerPlacement::DedicatedIsolated)
-            {
-                return Err(CatalogPolicyError::NativeRuntimePlacementRejected);
-            }
-            if let ContainerPlacement::NamedGroup(ref gid) = ov.policy.placement {
-                let grp = self
-                    .groups
-                    .get(gid)
-                    .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
-                if grp.runtime != effective_rt {
-                    return Err(CatalogPolicyError::GroupRuntimeMismatch {
-                        app_runtime: effective_rt,
-                        group_runtime: grp.runtime,
-                    });
-                }
-            }
-            entry.policy = ov.policy;
+        // Pass 2: Apply validated records in place reusing existing allocations and a sorted cursor when ordered.
+        self.next_autostart_seq = self.next_autostart_seq.max(next_autostart_seq);
+        if overrides_sorted {
+            let mut cursor = self.entries.iter_mut();
+            let mut next_mut = cursor.next();
+            apply_validated_policy_lines(
+                &mut self.groups,
+                header_lines,
+                &mut app_id_buf,
+                &mut gid_buf,
+                &mut |app_id, parts, gid_scratch| {
+                    while next_mut.as_ref().is_some_and(|(k, _)| k.as_str() < app_id) {
+                        next_mut = cursor.next();
+                    }
+                    if next_mut.as_ref().is_some_and(|(k, _)| k.as_str() == app_id)
+                        && let Some((_, entry)) = next_mut.take()
+                    {
+                        apply_override_line_to_entry(entry, parts, gid_scratch)?;
+                        next_mut = cursor.next();
+                    }
+                    Ok(())
+                },
+            )?;
+        } else {
+            apply_validated_policy_lines(
+                &mut self.groups,
+                header_lines,
+                &mut app_id_buf,
+                &mut gid_buf,
+                &mut |app_id, parts, gid_scratch| {
+                    if let Some(entry) = self.entries.get_mut(app_id) {
+                        apply_override_line_to_entry(entry, parts, gid_scratch)?;
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(())
     }
@@ -1787,187 +1949,180 @@ pub struct PersistedAppOverride {
     pub policy: AppUserPolicy,
 }
 
-/// Parses and validates a CRC32-signed `CRNCAT01` persistence payload without mutating a live catalog.
-pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, CatalogPolicyError> {
-    let mut lines = raw.lines();
-    let Some(magic) = lines.next() else {
-        return Err(CatalogPolicyError::CorruptLedger("empty CRNCAT01 ledger"));
-    };
-    if magic != LEDGER_MAGIC {
-        return Err(CatalogPolicyError::CorruptLedger("bad CRNCAT01 magic"));
-    }
-    let Some(crc_line) = lines.next() else {
-        return Err(CatalogPolicyError::CorruptLedger("missing crc32 header"));
-    };
-    let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
-        return Err(CatalogPolicyError::CorruptLedger("malformed crc32 header"));
-    };
-    let expected_crc = u32::from_str_radix(crc_hex, 16)
-        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid crc32 hex"))?;
-    let body_start = raw
-        .find('\n')
-        .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
-        .unwrap_or(raw.len());
-    if crc32_ieee(&raw.as_bytes()[body_start..]) != expected_crc {
-        return Err(CatalogPolicyError::CorruptLedger("CRC32 checksum mismatch"));
-    }
+/// Decodes a CRC32-signed `CRNCAT01` persistence payload into `out`, reusing existing `groups`
+/// and `overrides` buffer capacities for zero steady-state allocations.
+pub fn decode_policy_snapshot_into(
+    raw: &str,
+    out: &mut CatalogPolicySnapshot,
+) -> Result<(), CatalogPolicyError> {
+    let res = (|| -> Result<(usize, usize), CatalogPolicyError> {
+        let (next_autostart_seq, lines) = parse_crncat01_header(raw)?;
+        out.next_autostart_seq = next_autostart_seq;
 
-    let Some(seq_line) = lines.next() else {
-        return Err(CatalogPolicyError::CorruptLedger(
-            "missing NEXT_AUTOSTART_SEQ",
-        ));
-    };
-    let Some(seq_raw) = seq_line.strip_prefix("NEXT_AUTOSTART_SEQ ") else {
-        return Err(CatalogPolicyError::CorruptLedger(
-            "invalid NEXT_AUTOSTART_SEQ record",
-        ));
-    };
-    let next_autostart_seq = seq_raw
-        .parse::<u64>()
-        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid NEXT_AUTOSTART_SEQ integer"))?;
-    if next_autostart_seq == 0 {
-        return Err(CatalogPolicyError::CorruptLedger(
-            "NEXT_AUTOSTART_SEQ must be non-zero",
-        ));
-    }
+        let mut g_count = 0usize;
+        let mut o_count = 0usize;
+        let mut autostart_count = 0usize;
+        let mut app_id_buf = [0u8; MAX_APP_ID_BYTES];
+        let mut gid_buf = [0u8; MAX_GROUP_ID_BYTES + 8];
 
-    let mut groups = Vec::new();
-    let mut group_map: BTreeMap<ContainerGroupId, RuntimeKind> = BTreeMap::new();
-    let mut overrides = Vec::new();
-    let mut autostart_count = 0usize;
-    let mut decode_buf = Vec::new();
-    let mut decode_str = String::new();
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let (fields_arr, field_len) = match split_fields_stack::<11>(line) {
-            Some(pair) => pair,
-            None => match line.split(' ').next() {
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split(' ');
+            match parts.next() {
                 Some("GROUP") => {
-                    return Err(CatalogPolicyError::CorruptLedger("invalid GROUP arity"));
+                    let (gid, rt, persist_home, max_concurrent) = parse_group_parts(&mut parts)?;
+                    if g_count >= MAX_CONTAINER_GROUPS {
+                        return Err(CatalogPolicyError::TooManyGroups);
+                    }
+                    if out.groups[..g_count]
+                        .iter()
+                        .any(|g| g.group_id.as_str() == gid)
+                    {
+                        return Err(CatalogPolicyError::CorruptLedger("duplicate GROUP record"));
+                    }
+                    if g_count < out.groups.len() {
+                        let slot = &mut out.groups[g_count];
+                        slot.group_id.0.clear();
+                        slot.group_id.0.push_str(gid);
+                        slot.runtime = rt;
+                        slot.persist_home = persist_home;
+                        slot.max_concurrent_apps = max_concurrent;
+                    } else {
+                        out.groups.push(ContainerGroup::new(
+                            ContainerGroupId::new(gid)?,
+                            rt,
+                            persist_home,
+                            max_concurrent,
+                        )?);
+                    }
+                    g_count += 1;
                 }
                 Some("OVERRIDE") => {
-                    return Err(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"));
+                    if o_count >= MAX_CATALOG_APPS {
+                        return Err(CatalogPolicyError::CatalogFull);
+                    }
+                    let rec = parse_override_parts_stack(
+                        &mut parts,
+                        &mut app_id_buf,
+                        &mut gid_buf,
+                        &mut |gid| {
+                            out.groups[..g_count]
+                                .iter()
+                                .find(|g| g.group_id.as_str() == gid)
+                                .map(|g| g.runtime)
+                        },
+                    )?;
+                    if rec.boot_autostart {
+                        autostart_count += 1;
+                        if autostart_count > MAX_BOOT_AUTOSTART_APPS {
+                            return Err(CatalogPolicyError::TooManyBootAutostartApps);
+                        }
+                    }
+                    if o_count < out.overrides.len() {
+                        let slot = &mut out.overrides[o_count];
+                        slot.app_id.0.clear();
+                        slot.app_id.0.push_str(rec.app_id);
+                        slot.origin_kind.clear();
+                        slot.origin_kind.push_str(rec.origin_kind);
+                        slot.policy.runtime_override = rec.runtime_override;
+                        slot.policy.boot_autostart = rec.boot_autostart;
+                        slot.policy.boot_autostart_seq = rec.boot_autostart_seq;
+                        slot.policy.pinned_to_dock = rec.pinned_to_dock;
+                        slot.policy.show_in_launcher_override = rec.show_in_launcher_override;
+                        match rec.placement_tag {
+                            "dedicated" => {
+                                slot.policy.placement = ContainerPlacement::DedicatedIsolated;
+                            }
+                            "any_running" => {
+                                slot.policy.placement = ContainerPlacement::AnyRunningCompatible;
+                            }
+                            "ephemeral" => {
+                                slot.policy.placement = ContainerPlacement::EphemeralDisposable;
+                            }
+                            "named_group" => {
+                                let (gid_str, _) = rec
+                                    .named_group
+                                    .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+                                if let ContainerPlacement::NamedGroup(ref mut existing_gid) =
+                                    slot.policy.placement
+                                {
+                                    existing_gid.0.clear();
+                                    existing_gid.0.push_str(gid_str);
+                                } else {
+                                    slot.policy.placement = ContainerPlacement::NamedGroup(
+                                        ContainerGroupId::new(gid_str)?,
+                                    );
+                                }
+                            }
+                            _ => {
+                                return Err(CatalogPolicyError::CorruptLedger(
+                                    "invalid placement record",
+                                ));
+                            }
+                        }
+                    } else {
+                        let placement = match rec.placement_tag {
+                            "dedicated" => ContainerPlacement::DedicatedIsolated,
+                            "any_running" => ContainerPlacement::AnyRunningCompatible,
+                            "ephemeral" => ContainerPlacement::EphemeralDisposable,
+                            "named_group" => ContainerPlacement::NamedGroup(ContainerGroupId::new(
+                                rec.named_group
+                                    .ok_or(CatalogPolicyError::UnknownContainerGroup)?
+                                    .0,
+                            )?),
+                            _ => {
+                                return Err(CatalogPolicyError::CorruptLedger(
+                                    "invalid placement record",
+                                ));
+                            }
+                        };
+                        out.overrides.push(PersistedAppOverride {
+                            app_id: CanonicalAppId::new(rec.app_id)?,
+                            origin_kind: String::from(rec.origin_kind),
+                            policy: AppUserPolicy {
+                                runtime_override: rec.runtime_override,
+                                placement,
+                                boot_autostart: rec.boot_autostart,
+                                boot_autostart_seq: rec.boot_autostart_seq,
+                                pinned_to_dock: rec.pinned_to_dock,
+                                show_in_launcher_override: rec.show_in_launcher_override,
+                            },
+                        });
+                    }
+                    o_count += 1;
                 }
                 _ => return Err(CatalogPolicyError::CorruptLedger("unknown CRNCAT01 tag")),
-            },
-        };
-        let fields = &fields_arr[..field_len];
-        match fields.first().copied() {
-            Some("GROUP") => {
-                if fields.len() != 5 {
-                    return Err(CatalogPolicyError::CorruptLedger("invalid GROUP arity"));
-                }
-                if groups.len() >= MAX_CONTAINER_GROUPS {
-                    return Err(CatalogPolicyError::TooManyGroups);
-                }
-                let gid = ContainerGroupId::new(fields[1])?;
-                if group_map.contains_key(&gid) {
-                    return Err(CatalogPolicyError::CorruptLedger("duplicate GROUP record"));
-                }
-                let rt = RuntimeKind::parse(fields[2])
-                    .ok_or(CatalogPolicyError::CorruptLedger("unknown GROUP runtime"))?;
-                let persist_home = parse_bool_bit(fields[3])?;
-                let max_concurrent = fields[4].parse::<usize>().map_err(|_| {
-                    CatalogPolicyError::CorruptLedger("invalid group max_concurrent_apps")
-                })?;
-                let grp = ContainerGroup::new(gid.clone(), rt, persist_home, max_concurrent)?;
-                group_map.insert(gid, rt);
-                groups.push(grp);
             }
-            Some("OVERRIDE") => {
-                if fields.len() != 10 {
-                    return Err(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"));
-                }
-                if overrides.len() >= MAX_CATALOG_APPS {
-                    return Err(CatalogPolicyError::CatalogFull);
-                }
-                let app_id = CanonicalAppId::new(fields[1])?;
-                let origin_kind = String::from(fields[2]);
-                let runtime_override =
-                    if fields[3] == "auto" {
-                        None
-                    } else {
-                        Some(RuntimeKind::parse(fields[3]).ok_or(
-                            CatalogPolicyError::CorruptLedger("unknown OVERRIDE runtime"),
-                        )?)
-                    };
-                let placement = match fields[4] {
-                    "dedicated" if fields[5] == "-" => ContainerPlacement::DedicatedIsolated,
-                    "any_running" if fields[5] == "-" => ContainerPlacement::AnyRunningCompatible,
-                    "ephemeral" if fields[5] == "-" => ContainerPlacement::EphemeralDisposable,
-                    "named_group" => {
-                        let gid_raw =
-                            percent_decode_borrowed(fields[5], &mut decode_buf, &mut decode_str)?;
-                        let gid = ContainerGroupId::new(gid_raw)?;
-                        let grp_rt = group_map
-                            .get(&gid)
-                            .copied()
-                            .ok_or(CatalogPolicyError::UnknownContainerGroup)?;
-                        if let Some(rt) = runtime_override
-                            && rt != grp_rt
-                        {
-                            return Err(CatalogPolicyError::GroupRuntimeMismatch {
-                                app_runtime: rt,
-                                group_runtime: grp_rt,
-                            });
-                        }
-                        ContainerPlacement::NamedGroup(gid)
-                    }
-                    _ => {
-                        return Err(CatalogPolicyError::CorruptLedger(
-                            "invalid placement record",
-                        ));
-                    }
-                };
-                let boot_autostart = parse_bool_bit(fields[6])?;
-                let seq_raw = fields[7]
-                    .parse::<u64>()
-                    .map_err(|_| CatalogPolicyError::CorruptLedger("invalid boot_autostart_seq"))?;
-                let boot_autostart_seq = if boot_autostart {
-                    autostart_count += 1;
-                    if autostart_count > MAX_BOOT_AUTOSTART_APPS {
-                        return Err(CatalogPolicyError::TooManyBootAutostartApps);
-                    }
-                    Some(seq_raw.max(1))
-                } else {
-                    None
-                };
-                let pinned_to_dock = parse_bool_bit(fields[8])?;
-                let show_in_launcher_override = match fields[9] {
-                    "auto" => None,
-                    "show" => Some(true),
-                    "hide" => Some(false),
-                    _ => {
-                        return Err(CatalogPolicyError::CorruptLedger(
-                            "invalid launcher visibility override",
-                        ));
-                    }
-                };
-                overrides.push(PersistedAppOverride {
-                    app_id,
-                    origin_kind,
-                    policy: AppUserPolicy {
-                        runtime_override,
-                        placement,
-                        boot_autostart,
-                        boot_autostart_seq,
-                        pinned_to_dock,
-                        show_in_launcher_override,
-                    },
-                });
-            }
-            _ => return Err(CatalogPolicyError::CorruptLedger("unknown CRNCAT01 tag")),
+        }
+
+        Ok((g_count, o_count))
+    })();
+
+    match res {
+        Ok((g_count, o_count)) => {
+            out.groups.truncate(g_count);
+            out.overrides.truncate(o_count);
+            Ok(())
+        }
+        Err(err) => {
+            out.groups.clear();
+            out.overrides.clear();
+            Err(err)
         }
     }
+}
 
-    Ok(CatalogPolicySnapshot {
-        next_autostart_seq,
-        groups,
-        overrides,
-    })
+/// Parses and validates a CRC32-signed `CRNCAT01` persistence payload without mutating a live catalog.
+pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, CatalogPolicyError> {
+    let mut out = CatalogPolicySnapshot {
+        next_autostart_seq: 1,
+        groups: Vec::new(),
+        overrides: Vec::new(),
+    };
+    decode_policy_snapshot_into(raw, &mut out)?;
+    Ok(out)
 }
 
 /// Applies persisted `CRNCAT01` state to `catalog` or resets cleanly to defaults if corrupt.
@@ -2147,44 +2302,458 @@ pub fn run_selftest() -> Result<AppCatalogSelftestSummary, CatalogPolicyError> {
     })
 }
 
-fn validate_raw_app_id(raw: &str) -> Result<(), CatalogPolicyError> {
-    let trimmed = raw.trim();
+fn validate_raw_app_id_and_case(trimmed: &str) -> Result<bool, CatalogPolicyError> {
     if trimmed.is_empty()
         || trimmed.len() > MAX_APP_ID_BYTES
         || trimmed.starts_with('.')
         || trimmed.contains("..")
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
     {
         return Err(CatalogPolicyError::InvalidAppId);
+    }
+    let mut has_upper = false;
+    for &b in trimmed.as_bytes() {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')) {
+            return Err(CatalogPolicyError::InvalidAppId);
+        }
+        has_upper |= b.is_ascii_uppercase();
+    }
+    Ok(has_upper)
+}
+
+fn validate_raw_app_id(raw: &str) -> Result<(), CatalogPolicyError> {
+    validate_raw_app_id_and_case(raw.trim()).map(|_| ())
+}
+
+fn canonical_app_id_stack<'buf, 'raw: 'buf>(
+    raw: &'raw str,
+    buf: &'buf mut [u8; MAX_APP_ID_BYTES],
+) -> Result<&'buf str, CatalogPolicyError> {
+    let trimmed = raw.trim();
+    let has_upper = validate_raw_app_id_and_case(trimmed)?;
+    if !has_upper {
+        return Ok(trimmed);
+    }
+    for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    core::str::from_utf8(&buf[..trimmed.len()]).map_err(|_| CatalogPolicyError::InvalidAppId)
+}
+
+fn validate_container_group_id_str(raw: &str) -> Result<(), CatalogPolicyError> {
+    if raw.is_empty()
+        || raw.len() > MAX_GROUP_ID_BYTES
+        || raw.starts_with('.')
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(CatalogPolicyError::InvalidGroupId);
+    }
+    Ok(())
+}
+
+fn push_u32_hex8(out: &mut String, val: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = [
+        HEX[((val >> 28) & 0xf) as usize],
+        HEX[((val >> 24) & 0xf) as usize],
+        HEX[((val >> 20) & 0xf) as usize],
+        HEX[((val >> 16) & 0xf) as usize],
+        HEX[((val >> 12) & 0xf) as usize],
+        HEX[((val >> 8) & 0xf) as usize],
+        HEX[((val >> 4) & 0xf) as usize],
+        HEX[(val & 0xf) as usize],
+    ];
+    if let Ok(s) = core::str::from_utf8(&bytes) {
+        out.push_str(s);
+    }
+}
+
+struct StackAutostartSet {
+    lens: [u8; MAX_BOOT_AUTOSTART_APPS * 2],
+    ids: [[u8; MAX_APP_ID_BYTES]; MAX_BOOT_AUTOSTART_APPS * 2],
+    count: usize,
+}
+
+impl StackAutostartSet {
+    const fn new() -> Self {
+        Self {
+            lens: [0; MAX_BOOT_AUTOSTART_APPS * 2],
+            ids: [[0; MAX_APP_ID_BYTES]; MAX_BOOT_AUTOSTART_APPS * 2],
+            count: 0,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.count
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        let bytes = id.as_bytes();
+        self.ids[..self.count]
+            .iter()
+            .zip(&self.lens[..self.count])
+            .any(|(buf, &len)| &buf[..usize::from(len)] == bytes)
+    }
+
+    fn insert(&mut self, id: &str) -> bool {
+        if self.contains(id) {
+            return true;
+        }
+        if self.count >= MAX_BOOT_AUTOSTART_APPS * 2 || id.len() > MAX_APP_ID_BYTES {
+            return false;
+        }
+        self.ids[self.count][..id.len()].copy_from_slice(id.as_bytes());
+        self.lens[self.count] = id.len() as u8;
+        self.count += 1;
+        true
+    }
+
+    fn remove(&mut self, id: &str) {
+        let bytes = id.as_bytes();
+        if let Some(pos) = self.ids[..self.count]
+            .iter()
+            .zip(&self.lens[..self.count])
+            .position(|(buf, &len)| &buf[..usize::from(len)] == bytes)
+        {
+            self.count -= 1;
+            if pos != self.count {
+                self.ids[pos] = self.ids[self.count];
+                self.lens[pos] = self.lens[self.count];
+            }
+        }
+    }
+}
+
+struct ParsedOverrideRef<'raw, 'buf> {
+    app_id: &'buf str,
+    origin_kind: &'raw str,
+    runtime_override: Option<RuntimeKind>,
+    placement_tag: &'raw str,
+    named_group: Option<(&'buf str, RuntimeKind)>,
+    boot_autostart: bool,
+    boot_autostart_seq: Option<u64>,
+    pinned_to_dock: bool,
+    show_in_launcher_override: Option<bool>,
+}
+
+fn parse_crncat01_header(raw: &str) -> Result<(u64, core::str::Lines<'_>), CatalogPolicyError> {
+    let mut lines = raw.lines();
+    let Some(magic) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger("empty CRNCAT01 ledger"));
+    };
+    if magic != LEDGER_MAGIC {
+        return Err(CatalogPolicyError::CorruptLedger("bad CRNCAT01 magic"));
+    }
+    let Some(crc_line) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger("missing crc32 header"));
+    };
+    let Some(crc_hex) = crc_line.strip_prefix("crc32=") else {
+        return Err(CatalogPolicyError::CorruptLedger("malformed crc32 header"));
+    };
+    let expected_crc = u32::from_str_radix(crc_hex, 16)
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid crc32 hex"))?;
+    let body_start = raw
+        .find('\n')
+        .and_then(|i| raw[i + 1..].find('\n').map(|j| i + 1 + j + 1))
+        .unwrap_or(raw.len());
+    if crc32_ieee(&raw.as_bytes()[body_start..]) != expected_crc {
+        return Err(CatalogPolicyError::CorruptLedger("CRC32 checksum mismatch"));
+    }
+    let Some(seq_line) = lines.next() else {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "missing NEXT_AUTOSTART_SEQ",
+        ));
+    };
+    let Some(seq_raw) = seq_line.strip_prefix("NEXT_AUTOSTART_SEQ ") else {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "invalid NEXT_AUTOSTART_SEQ record",
+        ));
+    };
+    let next_autostart_seq = seq_raw
+        .parse::<u64>()
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid NEXT_AUTOSTART_SEQ integer"))?;
+    if next_autostart_seq == 0 {
+        return Err(CatalogPolicyError::CorruptLedger(
+            "NEXT_AUTOSTART_SEQ must be non-zero",
+        ));
+    }
+    Ok((next_autostart_seq, lines))
+}
+
+fn parse_group_parts<'a>(
+    parts: &mut core::str::Split<'a, char>,
+) -> Result<(&'a str, RuntimeKind, bool, usize), CatalogPolicyError> {
+    let gid = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid GROUP arity"))?;
+    let rt_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid GROUP arity"))?;
+    let persist_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid GROUP arity"))?;
+    let max_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid GROUP arity"))?;
+    if parts.next().is_some() {
+        return Err(CatalogPolicyError::CorruptLedger("invalid GROUP arity"));
+    }
+    validate_container_group_id_str(gid)?;
+    let rt = RuntimeKind::parse(rt_s)
+        .ok_or(CatalogPolicyError::CorruptLedger("unknown GROUP runtime"))?;
+    if !rt.is_containerized() {
+        return Err(CatalogPolicyError::InvalidGroupRuntime);
+    }
+    let persist_home = parse_bool_bit(persist_s)?;
+    let max_concurrent = max_s
+        .parse::<usize>()
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid group max_concurrent_apps"))?;
+    if max_concurrent == 0 || max_concurrent > 64 {
+        return Err(CatalogPolicyError::InvalidGroupConfig(
+            "max_concurrent_apps must be within 1..=64",
+        ));
+    }
+    Ok((gid, rt, persist_home, max_concurrent))
+}
+
+fn parse_override_parts_stack<'raw, 'buf>(
+    parts: &mut core::str::Split<'raw, char>,
+    app_id_buf: &'buf mut [u8; MAX_APP_ID_BYTES],
+    gid_buf: &'buf mut [u8; MAX_GROUP_ID_BYTES + 8],
+    group_lookup: &mut impl FnMut(&str) -> Option<RuntimeKind>,
+) -> Result<ParsedOverrideRef<'raw, 'buf>, CatalogPolicyError>
+where
+    'raw: 'buf,
+{
+    let raw_id = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let origin_kind = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let rt_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let place_tag = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let place_arg = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let boot_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let seq_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let pin_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let vis_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    if parts.next().is_some() {
+        return Err(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"));
+    }
+    let app_id = canonical_app_id_stack(raw_id, app_id_buf)?;
+    let runtime_override = if rt_s == "auto" {
+        None
+    } else {
+        Some(
+            RuntimeKind::parse(rt_s).ok_or(CatalogPolicyError::CorruptLedger(
+                "unknown OVERRIDE runtime",
+            ))?,
+        )
+    };
+    let named_group = match place_tag {
+        "dedicated" | "any_running" | "ephemeral" if place_arg == "-" => None,
+        "named_group" => {
+            let gid_raw = percent_decode_group_id_stack(place_arg, gid_buf)?;
+            validate_container_group_id_str(gid_raw)?;
+            let grp_rt = group_lookup(gid_raw).ok_or(CatalogPolicyError::UnknownContainerGroup)?;
+            if let Some(rt) = runtime_override
+                && rt != grp_rt
+            {
+                return Err(CatalogPolicyError::GroupRuntimeMismatch {
+                    app_runtime: rt,
+                    group_runtime: grp_rt,
+                });
+            }
+            Some((gid_raw, grp_rt))
+        }
+        _ => {
+            return Err(CatalogPolicyError::CorruptLedger(
+                "invalid placement record",
+            ));
+        }
+    };
+    let boot_autostart = parse_bool_bit(boot_s)?;
+    let seq_raw = seq_s
+        .parse::<u64>()
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid boot_autostart_seq"))?;
+    let boot_autostart_seq = if boot_autostart {
+        Some(seq_raw.max(1))
+    } else {
+        None
+    };
+    let pinned_to_dock = parse_bool_bit(pin_s)?;
+    let show_in_launcher_override = match vis_s {
+        "auto" => None,
+        "show" => Some(true),
+        "hide" => Some(false),
+        _ => {
+            return Err(CatalogPolicyError::CorruptLedger(
+                "invalid launcher visibility override",
+            ));
+        }
+    };
+    Ok(ParsedOverrideRef {
+        app_id,
+        origin_kind,
+        runtime_override,
+        placement_tag: place_tag,
+        named_group,
+        boot_autostart,
+        boot_autostart_seq,
+        pinned_to_dock,
+        show_in_launcher_override,
+    })
+}
+
+fn apply_validated_policy_lines(
+    groups: &mut BTreeMap<ContainerGroupId, ContainerGroup>,
+    header_lines: core::str::Lines<'_>,
+    app_id_buf: &mut [u8; MAX_APP_ID_BYTES],
+    gid_buf: &mut [u8; MAX_GROUP_ID_BYTES + 8],
+    apply_override: &mut impl FnMut(
+        &str,
+        &mut core::str::Split<'_, char>,
+        &mut [u8; MAX_GROUP_ID_BYTES + 8],
+    ) -> Result<(), CatalogPolicyError>,
+) -> Result<(), CatalogPolicyError> {
+    for line in header_lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split(' ');
+        match parts.next() {
+            Some("GROUP") => {
+                let (gid, rt, persist_home, max_concurrent) = parse_group_parts(&mut parts)?;
+                if let Some(existing) = groups.get_mut(gid) {
+                    existing.runtime = rt;
+                    existing.persist_home = persist_home;
+                    existing.max_concurrent_apps = max_concurrent;
+                } else {
+                    let group_id = ContainerGroupId::new(gid)?;
+                    groups.insert(
+                        group_id.clone(),
+                        ContainerGroup::new(group_id, rt, persist_home, max_concurrent)?,
+                    );
+                }
+            }
+            Some("OVERRIDE") => {
+                let raw_id = parts
+                    .next()
+                    .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+                let app_id = canonical_app_id_stack(raw_id, app_id_buf)?;
+                apply_override(app_id, &mut parts, gid_buf)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_override_line_to_entry(
+    entry: &mut CatalogEntry,
+    parts: &mut core::str::Split<'_, char>,
+    gid_buf: &mut [u8; MAX_GROUP_ID_BYTES + 8],
+) -> Result<(), CatalogPolicyError> {
+    let _origin_kind = parts.next();
+    let rt_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let runtime_override = if rt_s == "auto" {
+        None
+    } else {
+        Some(
+            RuntimeKind::parse(rt_s).ok_or(CatalogPolicyError::CorruptLedger(
+                "unknown OVERRIDE runtime",
+            ))?,
+        )
+    };
+    let place_tag = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let place_arg = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let boot_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let seq_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let pin_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let vis_s = parts
+        .next()
+        .ok_or(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"))?;
+    let boot_autostart = parse_bool_bit(boot_s)?;
+    let seq_raw = seq_s
+        .parse::<u64>()
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid boot_autostart_seq"))?;
+    let boot_autostart_seq = boot_autostart.then(|| seq_raw.max(1));
+    let pinned_to_dock = parse_bool_bit(pin_s)?;
+    let show_in_launcher_override = match vis_s {
+        "auto" => None,
+        "show" => Some(true),
+        "hide" => Some(false),
+        _ => {
+            return Err(CatalogPolicyError::CorruptLedger(
+                "invalid launcher visibility override",
+            ));
+        }
+    };
+    entry.policy.runtime_override = runtime_override;
+    entry.policy.boot_autostart = boot_autostart;
+    entry.policy.boot_autostart_seq = boot_autostart_seq;
+    entry.policy.pinned_to_dock = pinned_to_dock;
+    entry.policy.show_in_launcher_override = show_in_launcher_override;
+    match place_tag {
+        "dedicated" => {
+            entry.policy.placement = ContainerPlacement::DedicatedIsolated;
+        }
+        "any_running" => {
+            entry.policy.placement = ContainerPlacement::AnyRunningCompatible;
+        }
+        "ephemeral" => {
+            entry.policy.placement = ContainerPlacement::EphemeralDisposable;
+        }
+        "named_group" => {
+            let gid_str = percent_decode_group_id_stack(place_arg, gid_buf)?;
+            if let ContainerPlacement::NamedGroup(ref mut existing_gid) = entry.policy.placement {
+                existing_gid.0.clear();
+                existing_gid.0.push_str(gid_str);
+            } else {
+                entry.policy.placement =
+                    ContainerPlacement::NamedGroup(ContainerGroupId::new(gid_str)?);
+            }
+        }
+        _ => {
+            return Err(CatalogPolicyError::CorruptLedger(
+                "invalid placement record",
+            ));
+        }
     }
     Ok(())
 }
 
 fn contains_ascii_ignore_case(haystack: &str, query_trimmed: &str) -> bool {
-    let nb = query_trimmed.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    let hb = haystack.as_bytes();
-    if nb.len() > hb.len() {
-        return false;
-    }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
-}
-
-fn split_fields_stack<const N: usize>(line: &str) -> Option<([&str; N], usize)> {
-    let mut out = [""; N];
-    let mut len = 0usize;
-    for part in line.split(' ') {
-        if len >= N {
-            return None;
-        }
-        out[len] = part;
-        len += 1;
-    }
-    Some((out, len))
+    find_ascii_ci_pos(haystack.as_bytes(), query_trimmed.as_bytes()).is_some()
 }
 
 fn trim_string_in_place(s: &mut String) {
@@ -2320,20 +2889,18 @@ fn write_percent_encoded(out: &mut String, raw: &str) {
     out.push_str(&raw[clean_start..]);
 }
 
-fn percent_decode_borrowed<'a>(
-    raw: &'a str,
-    buf: &mut Vec<u8>,
-    scratch: &'a mut String,
-) -> Result<&'a str, CatalogPolicyError> {
+fn percent_decode_group_id_stack<'buf, 'raw: 'buf>(
+    raw: &'raw str,
+    buf: &'buf mut [u8; MAX_GROUP_ID_BYTES + 8],
+) -> Result<&'buf str, CatalogPolicyError> {
     let bytes = raw.as_bytes();
     if !bytes.contains(&b'%') {
         return Ok(raw);
     }
-    buf.clear();
-    buf.reserve(bytes.len());
-    let mut i = 0;
+    let mut len = 0usize;
+    let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
+        let byte = if bytes[i] == b'%' {
             if i + 2 >= bytes.len() {
                 return Err(CatalogPolicyError::CorruptLedger(
                     "truncated percent escape",
@@ -2341,18 +2908,21 @@ fn percent_decode_borrowed<'a>(
             }
             let hi = hex_nibble(bytes[i + 1])?;
             let lo = hex_nibble(bytes[i + 2])?;
-            buf.push((hi << 4) | lo);
             i += 3;
+            (hi << 4) | lo
         } else {
-            buf.push(bytes[i]);
+            let b = bytes[i];
             i += 1;
+            b
+        };
+        if len >= buf.len() {
+            return Err(CatalogPolicyError::InvalidGroupId);
         }
+        buf[len] = byte;
+        len += 1;
     }
-    let s = core::str::from_utf8(buf)
-        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid UTF-8 escape"))?;
-    scratch.clear();
-    scratch.push_str(s);
-    Ok(scratch.as_str())
+    core::str::from_utf8(&buf[..len])
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid UTF-8 escape"))
 }
 
 fn hex_nibble(b: u8) -> Result<u8, CatalogPolicyError> {

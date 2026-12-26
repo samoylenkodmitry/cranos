@@ -1,45 +1,82 @@
-fuse: drop a page that took the place of a written one
+fuse: preserve mapped changes when an open replaces the page of a write
 
-Without the write cache Linux copies a write into its folio, unlocks an uptodate
-folio and then sends the request to the server. An open of the file or memory
-reclaim can drop the folio between these two steps. A read then fills a new folio
-with the old data of the server. The write updates the size of the inode after
-the answer, so an open file shows zeros at the end of an append until somebody
-opens the file again.
+A FUSE write without the write cache unlocks an uptodate folio before
+the request. A second open can evict it. A read then fills a new folio
+with the old text or zeros at the end of an append.
 
-Look at the mapping of each folio after the answer. When the folio is gone, drop
-the pages of the written range before the new size is visible.
+A shared mapping can change other bytes in that new folio. Invalidation
+would write back the entire stale page. Merge only the accepted bytes
+under the folio lock before writeback. Keep clean pages clean so that a
+read cannot undo changes from another guest.
 
+The fix narrows the window for data loss. A stale writeback can still
+finish after the server accepts the write but before the writer checks
+the replacement. The folio then looks clean.
+
+---
+diff --git a/fs/fuse/file.c b/fs/fuse/file.c
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
-@@ -1148,7 +1148,7 @@
- 	struct fuse_file *ff = file->private_data;
- 	struct fuse_mount *fm = ff->fm;
- 	unsigned int offset, i;
--	bool short_write;
-+	bool short_write, replaced = false;
- 	int err;
- 
- 	for (i = 0; i < ap->num_folios; i++)
-@@ -1181,11 +1181,21 @@
- 			}
- 			offset = 0;
- 		}
-+		if (folio->mapping != inode->i_mapping)
-+			replaced = true;
+@@ -8,6 +8,7 @@
+
+ #include "fuse_i.h"
+
++#include <linux/highmem.h>
+ #include <linux/pagemap.h>
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
+@@ -1141,2 +1142,36 @@
+
++/*
++ * An open can evict a write's unlocked folio before the server replies.
++ * A reader can then bring back the old data and dirty it through mmap.
++ * Writeback of that folio must include the bytes accepted by the server.
++ */
++static void fuse_update_replacement(struct address_space *mapping, loff_t pos,
++				    struct folio *src, size_t offset, size_t len)
++{
++	pgoff_t index = pos >> PAGE_SHIFT;
++	struct folio *dst = filemap_lock_folio(mapping, index);
++	bool writeback, clean;
++
++	if (IS_ERR(dst))
++		return;
++
++	writeback = folio_test_writeback(dst);
++	if (writeback)
++		folio_wait_writeback(dst);
++	if (folio_test_uptodate(dst)) {
++		/* A clean mapping can become writable as soon as we unlock. */
++		memcpy_folio(dst, offset_in_folio(dst, pos), src, offset, len);
++		flush_dcache_folio(dst);
++		if (writeback)
++			folio_mark_dirty(dst);
++	}
++	clean = !folio_test_dirty(dst);
++	folio_unlock(dst);
++	folio_put(dst);
++
++	/* Refetch clean pages in case another guest changed the file. */
++	if (clean)
++		invalidate_inode_pages2_range(mapping, index, index);
++}
++
+ static ssize_t fuse_send_write_pages(struct fuse_io_args *ia,
+@@ -1184,4 +1219,17 @@
  		if (ia->write.folio_locked && (i == ap->num_folios - 1))
  			folio_unlock(folio);
++	}
++
++	/* Unlock the last folio before locking any replacement. */
++	count = err ? 0 : ia->write.out.size;
++	for (i = 0; i < ap->num_folios; i++) {
++		struct folio *folio = ap->folios[i];
++		size_t len = min_t(size_t, count, ap->descs[i].length);
++
++		if (len && READ_ONCE(folio->mapping) != inode->i_mapping)
++			fuse_update_replacement(inode->i_mapping, pos, folio,
++						ap->descs[i].offset, len);
++		pos += len;
++		count -= len;
  		folio_put(folio);
  	}
- 
-+	/*
-+	 * An open or memory reclaim can drop an unlocked folio before the server
-+	 * has the request. A read can then fill a new folio with the old data.
-+	 */
-+	if (replaced && !err && ia->write.out.size)
-+		invalidate_inode_pages2_range(inode->i_mapping, pos >> PAGE_SHIFT,
-+				(pos + ia->write.out.size - 1) >> PAGE_SHIFT);
-+
- 	return err;
- }
- 

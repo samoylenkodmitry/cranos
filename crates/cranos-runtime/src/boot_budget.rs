@@ -280,18 +280,25 @@ impl BootBudgetVerdict {
         push_bool(out, self.no_pre_desktop_blocking_ok);
     }
 
-    /// Joins [`Self::waterfall_lines`] into a newline-delimited summary.
-    pub fn format_waterfall(&self) -> String {
-        let mut out = String::with_capacity(640 + self.violations.len() * 64);
-        self.push_waterfall_header_into(&mut out);
+    /// Appends [`Self::waterfall_lines`] joined by newlines directly into `out` with zero
+    /// intermediate heap allocations.
+    pub fn format_waterfall_into(&self, out: &mut String) {
+        out.clear();
+        self.push_waterfall_header_into(out);
         for res in &self.stages {
             out.push('\n');
-            push_waterfall_stage_line_into(&mut out, res);
+            push_waterfall_stage_line_into(out, res);
         }
         for v in &self.violations {
             out.push_str("\nviolation: ");
             out.push_str(v);
         }
+    }
+
+    /// Joins [`Self::waterfall_lines`] into a newline-delimited summary.
+    pub fn format_waterfall(&self) -> String {
+        let mut out = String::with_capacity(640 + self.violations.len() * 64);
+        self.format_waterfall_into(&mut out);
         out
     }
 
@@ -838,9 +845,50 @@ impl BootHistoryRing {
         }
     }
 
-    /// Computes rolling `p50` / `p95` / `max` statistics for every [`BootStage`].
+    /// Computes rolling `p50` / `p95` / `max` statistics for every [`BootStage`] in a single pass.
     pub fn all_stage_stats(&self) -> [StageRollingStats; 5] {
-        BootStage::ALL.map(|s| self.stage_stats(s))
+        let mut samples = [[0u64; HISTORY_CAPACITY]; 5];
+        let mut counts = [0usize; 5];
+        for entry in &self.entries {
+            for s_idx in 0..5 {
+                if let Some(us) = entry.stage_us[s_idx] {
+                    samples[s_idx][counts[s_idx]] = us;
+                    counts[s_idx] += 1;
+                }
+            }
+        }
+        let mut out = [StageRollingStats {
+            stage: BootStage::UefiLoader,
+            sample_count: 0,
+            p50_us: None,
+            p95_us: None,
+            max_us: None,
+        }; 5];
+        for (idx, stage) in BootStage::ALL.iter().copied().enumerate() {
+            let count = counts[idx];
+            if count == 0 {
+                out[idx] = StageRollingStats {
+                    stage,
+                    sample_count: 0,
+                    p50_us: None,
+                    p95_us: None,
+                    max_us: None,
+                };
+            } else {
+                let slice = &mut samples[idx][..count];
+                slice.sort_unstable();
+                let p50_idx = (count * 50).div_ceil(100).saturating_sub(1);
+                let p95_idx = (count * 95).div_ceil(100).saturating_sub(1);
+                out[idx] = StageRollingStats {
+                    stage,
+                    sample_count: count,
+                    p50_us: Some(slice[p50_idx]),
+                    p95_us: Some(slice[p95_idx]),
+                    max_us: Some(slice[count - 1]),
+                };
+            }
+        }
+        out
     }
 
     /// Appends the `CRNBTR01` binary ring encoding into reusable `out` without reallocating.
@@ -1108,19 +1156,32 @@ pub fn extract_stage_durations(trace: &ColdBootTrace) -> [Option<u64>; 5] {
     ]
 }
 
-/// Evaluates a [`ColdBootTrace`] fail-closed against `profile`.
-pub fn evaluate_boot_budget(
+/// Stack-allocated zero-allocation cold-boot budget verdict summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootBudgetSummary {
+    /// Profile applied to obtain this summary.
+    pub profile: BootBudgetProfile,
+    /// `true` only when monotonicity, pre-desktop ordering, and all 5 stage budgets pass.
+    pub passed: bool,
+    /// `true` when `tsc_hz > 0`, milestone ordering, phase order, and derived durations are valid.
+    pub monotonic_ok: bool,
+    /// `true` when no deferred background work ran before `first_desktop_frame_us`.
+    pub no_pre_desktop_blocking_ok: bool,
+    /// Ordered evaluation results for [`BootStage::ALL`].
+    pub stages: [StageBudgetResult; 5],
+    /// Bitmask of missing stages indexed by [`BootStage::index`].
+    pub missing_mask: u8,
+    /// Bitmask of over-budget stages indexed by [`BootStage::index`].
+    pub failed_mask: u8,
+}
+
+/// Evaluates a [`ColdBootTrace`] against `profile` with strictly zero heap allocations (even on
+/// budget failures or invariant violations).
+pub fn evaluate_boot_budget_summary(
     trace: &ColdBootTrace,
     profile: BootBudgetProfile,
-) -> BootBudgetVerdict {
-    let inv = check_trace_invariants(trace);
-    let budgets = profile.budgets();
-    let extracted = extract_stage_durations(trace);
-
-    let mut violations = inv.violations;
-    let mut missing_stages = Vec::new();
-    let mut failed_stages = Vec::new();
-    let mut results = [StageBudgetResult {
+) -> BootBudgetSummary {
+    let mut dummy = [StageBudgetResult {
         stage: BootStage::UefiLoader,
         actual_us: None,
         budget_us: 0,
@@ -1129,6 +1190,85 @@ pub fn evaluate_boot_budget(
         utilization_pct: None,
         status: StageStatus::Missing,
     }; 5];
+    let (monotonic_ok, no_pre_desktop_blocking_ok, missing_mask, failed_mask) =
+        evaluate_boot_budget_core(trace, profile, &mut dummy, None, None, None);
+    BootBudgetSummary {
+        profile,
+        passed: monotonic_ok && no_pre_desktop_blocking_ok && missing_mask == 0 && failed_mask == 0,
+        monotonic_ok,
+        no_pre_desktop_blocking_ok,
+        stages: dummy,
+        missing_mask,
+        failed_mask,
+    }
+}
+
+/// Evaluates a [`ColdBootTrace`] directly into caller-owned `out`, reusing all vector capacities.
+pub fn evaluate_boot_budget_into(
+    trace: &ColdBootTrace,
+    profile: BootBudgetProfile,
+    out: &mut BootBudgetVerdict,
+) {
+    out.profile = profile;
+    out.missing_stages.clear();
+    out.failed_stages.clear();
+    out.violations.clear();
+    let (monotonic_ok, no_pre_desktop_blocking_ok, _, _) = evaluate_boot_budget_core(
+        trace,
+        profile,
+        &mut out.stages,
+        Some(&mut out.missing_stages),
+        Some(&mut out.failed_stages),
+        Some(&mut out.violations),
+    );
+    out.monotonic_ok = monotonic_ok;
+    out.no_pre_desktop_blocking_ok = no_pre_desktop_blocking_ok;
+    out.passed = monotonic_ok
+        && no_pre_desktop_blocking_ok
+        && out.missing_stages.is_empty()
+        && out.failed_stages.is_empty();
+}
+
+/// Evaluates a [`ColdBootTrace`] fail-closed against `profile`.
+pub fn evaluate_boot_budget(
+    trace: &ColdBootTrace,
+    profile: BootBudgetProfile,
+) -> BootBudgetVerdict {
+    let mut verdict = BootBudgetVerdict {
+        profile,
+        passed: false,
+        monotonic_ok: false,
+        no_pre_desktop_blocking_ok: false,
+        stages: [StageBudgetResult {
+            stage: BootStage::UefiLoader,
+            actual_us: None,
+            budget_us: 0,
+            headroom_us: None,
+            overrun_us: 0,
+            utilization_pct: None,
+            status: StageStatus::Missing,
+        }; 5],
+        missing_stages: Vec::new(),
+        failed_stages: Vec::new(),
+        violations: Vec::new(),
+    };
+    evaluate_boot_budget_into(trace, profile, &mut verdict);
+    verdict
+}
+
+fn evaluate_boot_budget_core(
+    trace: &ColdBootTrace,
+    profile: BootBudgetProfile,
+    results: &mut [StageBudgetResult; 5],
+    mut missing_stages: Option<&mut Vec<BootStage>>,
+    mut failed_stages: Option<&mut Vec<BootStage>>,
+    mut violations: Option<&mut Vec<String>>,
+) -> (bool, bool, u8, u8) {
+    let inv = check_trace_invariants_into(trace, violations.as_deref_mut());
+    let budgets = profile.budgets();
+    let extracted = extract_stage_durations(trace);
+    let mut missing_mask = 0u8;
+    let mut failed_mask = 0u8;
 
     for (idx, stage) in BootStage::ALL.iter().copied().enumerate() {
         let budget_us = budgets.for_stage(stage);
@@ -1136,8 +1276,13 @@ pub fn evaluate_boot_budget(
         let actual_us = if stage_inverted { None } else { extracted[idx] };
         results[idx] = match actual_us {
             None => {
-                missing_stages.push(stage);
-                violations.push(format!("missing required milestone for {}", stage.as_str()));
+                missing_mask |= 1u8 << idx;
+                if let Some(ref mut v) = missing_stages {
+                    v.push(stage);
+                }
+                if let Some(ref mut viols) = violations {
+                    viols.push(format!("missing required milestone for {}", stage.as_str()));
+                }
                 StageBudgetResult {
                     stage,
                     actual_us: None,
@@ -1160,14 +1305,19 @@ pub fn evaluate_boot_budget(
                 let status = if overrun_us == 0 {
                     StageStatus::Pass
                 } else {
-                    failed_stages.push(stage);
-                    violations.push(format!(
-                        "{} exceeded budget: actual={}us budget={}us overrun={}us",
-                        stage.as_str(),
-                        actual,
-                        budget_us,
-                        overrun_us
-                    ));
+                    failed_mask |= 1u8 << idx;
+                    if let Some(ref mut v) = failed_stages {
+                        v.push(stage);
+                    }
+                    if let Some(ref mut viols) = violations {
+                        viols.push(format!(
+                            "{} exceeded budget: actual={}us budget={}us overrun={}us",
+                            stage.as_str(),
+                            actual,
+                            budget_us,
+                            overrun_us
+                        ));
+                    }
                     StageStatus::OverBudget
                 };
                 StageBudgetResult {
@@ -1183,40 +1333,35 @@ pub fn evaluate_boot_budget(
         };
     }
 
-    let passed = inv.monotonic_ok
-        && inv.no_pre_desktop_blocking_ok
-        && missing_stages.is_empty()
-        && failed_stages.is_empty();
-
-    BootBudgetVerdict {
-        profile,
-        passed,
-        monotonic_ok: inv.monotonic_ok,
-        no_pre_desktop_blocking_ok: inv.no_pre_desktop_blocking_ok,
-        stages: results,
-        missing_stages,
-        failed_stages,
-        violations,
-    }
+    (
+        inv.monotonic_ok,
+        inv.no_pre_desktop_blocking_ok,
+        missing_mask,
+        failed_mask,
+    )
 }
 
-/// Compares `baseline` and `candidate` traces stage-by-stage against `thresholds`.
-pub fn compare_boot_traces(
+/// Stack-allocated zero-allocation regression comparison summary between baseline and candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootTraceComparisonSummary {
+    pub thresholds: RegressionThresholds,
+    pub passed: bool,
+    pub candidate_monotonic_ok: bool,
+    pub candidate_no_pre_desktop_blocking_ok: bool,
+    pub comparable_stages: usize,
+    pub worst_offending_stage: Option<BootStage>,
+    pub stages: [StageComparison; 5],
+    pub regressed_mask: u8,
+    pub missing_mask: u8,
+}
+
+/// Compares `baseline` and `candidate` traces against `thresholds` with zero heap allocations.
+pub fn compare_boot_traces_summary(
     baseline: &ColdBootTrace,
     candidate: &ColdBootTrace,
     thresholds: RegressionThresholds,
-) -> BootTraceComparison {
-    let base_us = extract_stage_durations(baseline);
-    let cand_us = extract_stage_durations(candidate);
-    let inv = check_trace_invariants(candidate);
-
-    let mut violations = inv.violations;
-    let mut regressed_stages = Vec::new();
-    let mut missing_in_candidate = Vec::new();
-    let mut comparable_stages = 0usize;
-    let mut worst: Option<(bool, u64, u64, i64, BootStage)> = None;
-
-    let mut comparisons = [StageComparison {
+) -> BootTraceComparisonSummary {
+    let mut stages = [StageComparison {
         stage: BootStage::UefiLoader,
         baseline_us: None,
         candidate_us: None,
@@ -1226,6 +1371,120 @@ pub fn compare_boot_traces(
         regressed: false,
         status: StageCompareStatus::MissingBoth,
     }; 5];
+    let (
+        monotonic_ok,
+        no_pre_desktop_blocking_ok,
+        comparable_stages,
+        worst_offending_stage,
+        regressed_mask,
+        missing_mask,
+        passed,
+    ) = compare_boot_traces_core(
+        baseline,
+        candidate,
+        thresholds,
+        &mut stages,
+        None,
+        None,
+        None,
+    );
+    BootTraceComparisonSummary {
+        thresholds,
+        passed,
+        candidate_monotonic_ok: monotonic_ok,
+        candidate_no_pre_desktop_blocking_ok: no_pre_desktop_blocking_ok,
+        comparable_stages,
+        worst_offending_stage,
+        stages,
+        regressed_mask,
+        missing_mask,
+    }
+}
+
+/// Compares `baseline` and `candidate` traces stage-by-stage directly into `out`, reusing all
+/// vector capacities.
+pub fn compare_boot_traces_into(
+    baseline: &ColdBootTrace,
+    candidate: &ColdBootTrace,
+    thresholds: RegressionThresholds,
+    out: &mut BootTraceComparison,
+) {
+    out.thresholds = thresholds;
+    out.regressed_stages.clear();
+    out.missing_in_candidate.clear();
+    out.violations.clear();
+    let (
+        monotonic_ok,
+        no_pre_desktop_blocking_ok,
+        comparable_stages,
+        worst_offending_stage,
+        _,
+        _,
+        passed,
+    ) = compare_boot_traces_core(
+        baseline,
+        candidate,
+        thresholds,
+        &mut out.stages,
+        Some(&mut out.regressed_stages),
+        Some(&mut out.missing_in_candidate),
+        Some(&mut out.violations),
+    );
+    out.passed = passed;
+    out.candidate_monotonic_ok = monotonic_ok;
+    out.candidate_no_pre_desktop_blocking_ok = no_pre_desktop_blocking_ok;
+    out.comparable_stages = comparable_stages;
+    out.worst_offending_stage = worst_offending_stage;
+}
+
+/// Compares `baseline` and `candidate` traces stage-by-stage against `thresholds`.
+pub fn compare_boot_traces(
+    baseline: &ColdBootTrace,
+    candidate: &ColdBootTrace,
+    thresholds: RegressionThresholds,
+) -> BootTraceComparison {
+    let mut cmp = BootTraceComparison {
+        thresholds,
+        passed: false,
+        candidate_monotonic_ok: false,
+        candidate_no_pre_desktop_blocking_ok: false,
+        comparable_stages: 0,
+        worst_offending_stage: None,
+        stages: [StageComparison {
+            stage: BootStage::UefiLoader,
+            baseline_us: None,
+            candidate_us: None,
+            delta_us: None,
+            delta_bps: None,
+            allowed_delta_us: None,
+            regressed: false,
+            status: StageCompareStatus::MissingBoth,
+        }; 5],
+        regressed_stages: Vec::new(),
+        missing_in_candidate: Vec::new(),
+        violations: Vec::new(),
+    };
+    compare_boot_traces_into(baseline, candidate, thresholds, &mut cmp);
+    cmp
+}
+
+fn compare_boot_traces_core(
+    baseline: &ColdBootTrace,
+    candidate: &ColdBootTrace,
+    thresholds: RegressionThresholds,
+    comparisons: &mut [StageComparison; 5],
+    mut regressed_stages: Option<&mut Vec<BootStage>>,
+    mut missing_in_candidate: Option<&mut Vec<BootStage>>,
+    mut violations: Option<&mut Vec<String>>,
+) -> (bool, bool, usize, Option<BootStage>, u8, u8, bool) {
+    let base_us = extract_stage_durations(baseline);
+    let cand_us = extract_stage_durations(candidate);
+    let inv = check_trace_invariants_into(candidate, violations.as_deref_mut());
+
+    let mut regressed_mask = 0u8;
+    let mut missing_mask = 0u8;
+    let mut comparable_stages = 0usize;
+    let mut worst: Option<(bool, u64, u64, i64, BootStage)> = None;
 
     for (idx, stage) in BootStage::ALL.iter().copied().enumerate() {
         let b = base_us[idx];
@@ -1255,15 +1514,20 @@ pub fn compare_boot_traces(
                 };
                 let regressed = excess > 0;
                 let status = if regressed {
-                    regressed_stages.push(stage);
-                    violations.push(format!(
-                        "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
-                        stage.as_str(),
-                        base,
-                        cand,
-                        cand - base,
-                        allowed
-                    ));
+                    regressed_mask |= 1u8 << idx;
+                    if let Some(ref mut r) = regressed_stages {
+                        r.push(stage);
+                    }
+                    if let Some(ref mut viols) = violations {
+                        viols.push(format!(
+                            "{} regressed: baseline={}us candidate={}us (+{}us > allowed {}us)",
+                            stage.as_str(),
+                            base,
+                            cand,
+                            cand - base,
+                            allowed
+                        ));
+                    }
                     let cand_key = (true, excess, cand - base, delta_bps.unwrap_or(0), stage);
                     if worst.is_none_or(|w| {
                         (cand_key.0, cand_key.1, cand_key.2, cand_key.3) > (w.0, w.1, w.2, w.3)
@@ -1290,12 +1554,17 @@ pub fn compare_boot_traces(
                 }
             }
             (Some(base), None) => {
-                missing_in_candidate.push(stage);
-                violations.push(format!(
-                    "{} missing or invalid in candidate (baseline={}us)",
-                    stage.as_str(),
-                    base
-                ));
+                missing_mask |= 1u8 << idx;
+                if let Some(ref mut m) = missing_in_candidate {
+                    m.push(stage);
+                }
+                if let Some(ref mut viols) = violations {
+                    viols.push(format!(
+                        "{} missing or invalid in candidate (baseline={}us)",
+                        stage.as_str(),
+                        base
+                    ));
+                }
                 if worst.is_none() {
                     worst = Some((false, base, base, i64::MAX, stage));
                 }
@@ -1333,8 +1602,10 @@ pub fn compare_boot_traces(
         };
     }
 
-    if comparable_stages == 0 {
-        violations.push(String::from(
+    if comparable_stages == 0
+        && let Some(ref mut viols) = violations
+    {
+        viols.push(String::from(
             "no comparable stages present in baseline and candidate",
         ));
     }
@@ -1342,23 +1613,20 @@ pub fn compare_boot_traces(
     let passed = inv.monotonic_ok
         && inv.no_pre_desktop_blocking_ok
         && comparable_stages > 0
-        && regressed_stages.is_empty()
-        && missing_in_candidate.is_empty();
+        && regressed_mask == 0
+        && missing_mask == 0;
 
     let worst_offending_stage = if passed { None } else { worst.map(|w| w.4) };
 
-    BootTraceComparison {
-        thresholds,
-        passed,
-        candidate_monotonic_ok: inv.monotonic_ok,
-        candidate_no_pre_desktop_blocking_ok: inv.no_pre_desktop_blocking_ok,
+    (
+        inv.monotonic_ok,
+        inv.no_pre_desktop_blocking_ok,
         comparable_stages,
         worst_offending_stage,
-        stages: comparisons,
-        regressed_stages,
-        missing_in_candidate,
-        violations,
-    }
+        regressed_mask,
+        missing_mask,
+        passed,
+    )
 }
 
 /// Parses a JSON payload emitted by `GET /boot/trace` (`ColdBootTrace::to_json`) directly into
@@ -1395,20 +1663,23 @@ struct TraceInvariants {
     monotonic_ok: bool,
     no_pre_desktop_blocking_ok: bool,
     inverted_stages: [bool; 5],
-    violations: Vec<String>,
 }
 
-fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
+fn check_trace_invariants_into(
+    trace: &ColdBootTrace,
+    mut violations: Option<&mut Vec<String>>,
+) -> TraceInvariants {
     let mut monotonic_ok = true;
     let mut no_pre_desktop_blocking_ok = true;
     let mut inverted_stages = [false; 5];
-    let mut violations = Vec::new();
     let m = &trace.milestones;
     let d = &trace.stage_durations_us;
 
     if trace.tsc_hz == 0 {
         monotonic_ok = false;
-        violations.push(String::from("non-monotonic trace: tsc_hz is 0"));
+        if let Some(ref mut viols) = violations {
+            viols.push(String::from("non-monotonic trace: tsc_hz is 0"));
+        }
     }
 
     if trace.has_efi_handoff {
@@ -1416,15 +1687,19 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
             Some(0) => {}
             Some(nonzero) => {
                 monotonic_ok = false;
-                violations.push(format!(
-                    "non-monotonic efi_entry_us: expected 0, got {nonzero}us"
-                ));
+                if let Some(ref mut viols) = violations {
+                    viols.push(format!(
+                        "non-monotonic efi_entry_us: expected 0, got {nonzero}us"
+                    ));
+                }
             }
             None => {
                 monotonic_ok = false;
-                violations.push(String::from(
-                    "efi_entry_us is null despite has_efi_handoff=true",
-                ));
+                if let Some(ref mut viols) = violations {
+                    viols.push(String::from(
+                        "efi_entry_us is null despite has_efi_handoff=true",
+                    ));
+                }
             }
         }
         check_chain(
@@ -1441,7 +1716,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
                 ("ready_us", m.ready_us),
             ],
             &mut monotonic_ok,
-            &mut violations,
+            violations.as_deref_mut(),
         );
     } else {
         check_chain(
@@ -1452,7 +1727,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
                 ("ready_us", m.ready_us),
             ],
             &mut monotonic_ok,
-            &mut violations,
+            violations.as_deref_mut(),
         );
     }
 
@@ -1462,7 +1737,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
             ("ipv4_ready_us", m.ipv4_ready_us),
         ],
         &mut monotonic_ok,
-        &mut violations,
+        violations.as_deref_mut(),
     );
     check_chain(
         &[
@@ -1470,7 +1745,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
             ("dhcp_ready_us", m.dhcp_ready_us),
         ],
         &mut monotonic_ok,
-        &mut violations,
+        violations.as_deref_mut(),
     );
     check_chain(
         &[
@@ -1478,7 +1753,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
             ("dns_resolved_us", m.dns_resolved_us),
         ],
         &mut monotonic_ok,
-        &mut violations,
+        violations.as_deref_mut(),
     );
     check_chain(
         &[
@@ -1486,7 +1761,7 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
             ("snapshot_ready_us", m.snapshot_ready_us),
         ],
         &mut monotonic_ok,
-        &mut violations,
+        violations.as_deref_mut(),
     );
 
     if let Some(uefi_exit) = m.uefi_exit_us {
@@ -1495,20 +1770,24 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
         {
             monotonic_ok = false;
             inverted_stages[BootStage::UefiLoader.index()] = true;
-            violations.push(format!(
-                "inconsistent uefi_loader interval: efi_entry={efi_entry}us uefi_exit={uefi_exit}us efi_total_us={:?}",
-                d.efi_total_us
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "inconsistent uefi_loader interval: efi_entry={efi_entry}us uefi_exit={uefi_exit}us efi_total_us={:?}",
+                    d.efi_total_us
+                ));
+            }
         }
         if m.kernel_entry_us < uefi_exit
             || d.uefi_to_kernel_entry_us != Some(m.kernel_entry_us - uefi_exit)
         {
             monotonic_ok = false;
             inverted_stages[BootStage::UefiLoader.index()] = true;
-            violations.push(format!(
-                "inverted uefi_to_kernel_entry interval: uefi_exit={uefi_exit}us kernel_entry={}us dur={:?}",
-                m.kernel_entry_us, d.uefi_to_kernel_entry_us
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "inverted uefi_to_kernel_entry interval: uefi_exit={uefi_exit}us kernel_entry={}us dur={:?}",
+                    m.kernel_entry_us, d.uefi_to_kernel_entry_us
+                ));
+            }
         }
     }
 
@@ -1517,10 +1796,12 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
     {
         monotonic_ok = false;
         inverted_stages[BootStage::KernelEarly.index()] = true;
-        violations.push(format!(
-            "inverted kernel_early interval: kernel_entry={}us smp={smp}us dur={:?}",
-            m.kernel_entry_us, d.kernel_to_smp_us
-        ));
+        if let Some(ref mut viols) = violations {
+            viols.push(format!(
+                "inverted kernel_early interval: kernel_entry={}us smp={smp}us dur={:?}",
+                m.kernel_entry_us, d.kernel_to_smp_us
+            ));
+        }
     }
 
     if let Some(frame) = m.first_desktop_frame_us {
@@ -1532,30 +1813,36 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
         {
             monotonic_ok = false;
             inverted_stages[BootStage::DesktopInteractive.index()] = true;
-            violations.push(format!(
-                "inverted desktop_interactive interval: kernel_entry={}us frame={frame}us",
-                m.kernel_entry_us
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "inverted desktop_interactive interval: kernel_entry={}us frame={frame}us",
+                    m.kernel_entry_us
+                ));
+            }
         }
         if let Some(smp) = m.smp_ready_us
             && (frame < smp || d.smp_to_first_desktop_frame_us != Some(frame - smp))
         {
             monotonic_ok = false;
             inverted_stages[BootStage::DesktopInteractive.index()] = true;
-            violations.push(format!(
-                "inverted smp_to_first_desktop_frame interval: smp={smp}us frame={frame}us dur={:?}",
-                d.smp_to_first_desktop_frame_us
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "inverted smp_to_first_desktop_frame interval: smp={smp}us frame={frame}us dur={:?}",
+                    d.smp_to_first_desktop_frame_us
+                ));
+            }
         }
 
         // Reject unexpected blocking work that ran strictly before `desktop_interactive`.
         for phase in &trace.phases {
             if DEFERRED_POST_FRAME_PHASES.contains(&phase.name.as_str()) && phase.at_us < frame {
                 no_pre_desktop_blocking_ok = false;
-                violations.push(format!(
-                    "blocking work before desktop_interactive: phase '{}' ran at {}us (< frame {}us)",
-                    phase.name, phase.at_us, frame
-                ));
+                if let Some(ref mut viols) = violations {
+                    viols.push(format!(
+                        "blocking work before desktop_interactive: phase '{}' ran at {}us (< frame {}us)",
+                        phase.name, phase.at_us, frame
+                    ));
+                }
             }
         }
         for (name, ts) in [
@@ -1573,9 +1860,11 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
                 && v < frame
             {
                 no_pre_desktop_blocking_ok = false;
-                violations.push(format!(
-                    "blocking work before desktop_interactive: {name} fired at {v}us (< frame {frame}us)"
-                ));
+                if let Some(ref mut viols) = violations {
+                    viols.push(format!(
+                        "blocking work before desktop_interactive: {name} fired at {v}us (< frame {frame}us)"
+                    ));
+                }
             }
         }
     }
@@ -1585,10 +1874,12 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
     {
         monotonic_ok = false;
         inverted_stages[BootStage::NetworkReady.index()] = true;
-        violations.push(format!(
-            "inverted nic_link_to_dhcp interval: nic={nic}us dhcp={dhcp}us dur={:?}",
-            d.nic_link_to_dhcp_us
-        ));
+        if let Some(ref mut viols) = violations {
+            viols.push(format!(
+                "inverted nic_link_to_dhcp interval: nic={nic}us dhcp={dhcp}us dur={:?}",
+                d.nic_link_to_dhcp_us
+            ));
+        }
     }
     if let (Some(nic), Some(net_end)) = (
         m.nic_link_us,
@@ -1597,9 +1888,11 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
     {
         monotonic_ok = false;
         inverted_stages[BootStage::NetworkReady.index()] = true;
-        violations.push(format!(
-            "inverted network_ready interval: nic={nic}us net_end={net_end}us"
-        ));
+        if let Some(ref mut viols) = violations {
+            viols.push(format!(
+                "inverted network_ready interval: nic={nic}us net_end={net_end}us"
+            ));
+        }
     }
 
     if let (Some(efi), Some(pixel)) = (m.efi_entry_us, m.first_app_pixel_us)
@@ -1607,19 +1900,23 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
     {
         monotonic_ok = false;
         inverted_stages[BootStage::FirstGuestPixel.index()] = true;
-        violations.push(format!(
-            "inverted first_guest_pixel interval: efi={efi}us pixel={pixel}us dur={:?}",
-            d.efi_to_first_app_pixel_us
-        ));
+        if let Some(ref mut viols) = violations {
+            viols.push(format!(
+                "inverted first_guest_pixel interval: efi={efi}us pixel={pixel}us dur={:?}",
+                d.efi_to_first_app_pixel_us
+            ));
+        }
     }
 
     for pair in trace.phases.windows(2) {
         if pair[0].at_us > pair[1].at_us {
             monotonic_ok = false;
-            violations.push(format!(
-                "non-monotonic phase timeline: '{}' at {}us precedes '{}' at {}us",
-                pair[0].name, pair[0].at_us, pair[1].name, pair[1].at_us
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "non-monotonic phase timeline: '{}' at {}us precedes '{}' at {}us",
+                    pair[0].name, pair[0].at_us, pair[1].name, pair[1].at_us
+                ));
+            }
         }
     }
 
@@ -1627,14 +1924,13 @@ fn check_trace_invariants(trace: &ColdBootTrace) -> TraceInvariants {
         monotonic_ok,
         no_pre_desktop_blocking_ok,
         inverted_stages,
-        violations,
     }
 }
 
 fn check_chain(
     points: &[(&str, Option<u64>)],
     monotonic_ok: &mut bool,
-    violations: &mut Vec<String>,
+    mut violations: Option<&mut Vec<String>>,
 ) {
     let mut prev: Option<(&str, u64)> = None;
     for &(name, maybe_ts) in points {
@@ -1643,9 +1939,11 @@ fn check_chain(
             && ts < prev_ts
         {
             *monotonic_ok = false;
-            violations.push(format!(
-                "non-monotonic milestone: {prev_name} ({prev_ts}us) > {name} ({ts}us)"
-            ));
+            if let Some(ref mut viols) = violations {
+                viols.push(format!(
+                    "non-monotonic milestone: {prev_name} ({prev_ts}us) > {name} ({ts}us)"
+                ));
+            }
         }
         prev = Some((name, ts));
     }

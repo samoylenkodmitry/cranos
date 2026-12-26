@@ -89,6 +89,7 @@ pub(crate) struct Space {
     pds: Vec<Pages>,
     tables: Vec<Pages>,
     regions: Vec<Region>,
+    region_bytes: usize,
 }
 
 pub(crate) fn current_root() -> u64 {
@@ -118,6 +119,7 @@ impl Space {
             pds: alloc::vec![pd0],
             tables: Vec::new(),
             regions: Vec::new(),
+            region_bytes: 0,
         })
     }
 
@@ -198,12 +200,14 @@ impl Space {
                 *slot = (region.address + offset) as u64 | flags | PRESENT | USER;
             }
         }
+        let region_len = region.len;
         self.regions.push(Region {
             va,
             writable: flags & WRITE != 0,
             dynamic,
             pages: region,
         });
+        self.region_bytes += region_len;
         Ok(self.regions.len() - 1)
     }
 
@@ -247,6 +251,7 @@ impl Space {
             }
         }
         self.regions.swap_remove(pos);
+        self.region_bytes = self.region_bytes.saturating_sub(len);
         Ok(())
     }
 
@@ -297,13 +302,24 @@ impl Space {
     }
 
     pub(crate) fn write_user(&mut self, va: u64, src: &[u8]) -> bool {
-        if !self.user_writable(va, src.len()) {
-            return false;
-        }
         if src.is_empty() {
             return true;
         }
-        let end = va + src.len() as u64;
+        let Some(end) = va.checked_add(src.len() as u64) else {
+            return false;
+        };
+        if let Some(region) = self
+            .regions
+            .iter_mut()
+            .find(|r| r.writable && va >= r.va && end <= r.va.saturating_add(r.pages.len as u64))
+        {
+            let reg_off = (va - region.va) as usize;
+            region.pages.bytes()[reg_off..reg_off + src.len()].copy_from_slice(src);
+            return true;
+        }
+        if !self.user_writable(va, src.len()) {
+            return false;
+        }
         let mut cur = va;
         let mut off = 0usize;
         while cur < end {
@@ -324,8 +340,7 @@ impl Space {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        (self.tables.len() + self.pds.len() + 2) * PAGE
-            + self.regions.iter().map(|r| r.pages.len).sum::<usize>()
+        (self.tables.len() + self.pds.len() + 2) * PAGE + self.region_bytes
     }
 }
 
@@ -358,6 +373,7 @@ pub struct Process {
     pub animate: bool,
     pub stats: Stats,
     work: Option<Work>,
+    spare_context: Option<Box<idt::UserContext>>,
     space: Space,
     entry: u64,
     stack: usize,
@@ -439,6 +455,7 @@ impl Process {
             first: true,
             services: Services::open(file, bytes, data_policy, audio_policy, backup),
             work: None,
+            spare_context: None,
             stats: Stats::default(),
             adaptive: false,
             animate: false,
@@ -504,7 +521,7 @@ impl Process {
         let context = work.context.get_or_insert_with(|| {
             let stack = self.space.region_bytes_mut(self.stack);
             stack[STACK_LEN - 8..].copy_from_slice(&EXIT.to_ne_bytes());
-            Box::new(idt::UserContext::new(
+            let fresh = idt::UserContext::new(
                 self.entry,
                 STACK + STACK_LEN as u64 - 8,
                 [
@@ -515,7 +532,13 @@ impl Process {
                     EXCHANGE,
                     FRAME_CAP as u64,
                 ],
-            ))
+            );
+            if let Some(mut ctx) = self.spare_context.take() {
+                *ctx = fresh;
+                ctx
+            } else {
+                Box::new(fresh)
+            }
         });
         self.first = false;
         let root = current_root();
@@ -551,7 +574,7 @@ impl Process {
             work.budget.yields += 1;
             return Ok(None);
         };
-        work.context = None;
+        self.spare_context = work.context.take();
         let op = reply & !service::LENGTH;
         let buffer = self.space.region_bytes_mut(self.output);
         if matches!(

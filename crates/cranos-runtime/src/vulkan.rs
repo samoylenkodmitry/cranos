@@ -2294,6 +2294,23 @@ where
     Ok(count)
 }
 
+/// Zero-allocation streaming decoder for a Venus wire reply stream, storing [`VenusReplyRef`]
+/// views directly inside `out` with zero heap allocations once `out` has sufficient capacity.
+pub fn decode_venus_replies_ref_into<'a>(
+    bytes: &'a [u8],
+    out: &mut Vec<VenusReplyRef<'a>>,
+) -> Result<usize, &'static str> {
+    out.clear();
+    let count = decode_venus_replies_with(bytes, |rep| {
+        out.push(rep);
+        Ok(())
+    });
+    if count.is_err() {
+        out.clear();
+    }
+    count
+}
+
 /// One decoded Venus reply packet `(cmd_type, VkResult, payload_words)`.
 pub type DecodedVenusReply = (u32, i32, Vec<u32>);
 
@@ -2807,29 +2824,87 @@ pub fn compute_clipped_present_rect(
     })
 }
 
-/// Computes the exact set of disjoint visible sub-rectangles for `(img_w, img_h)` after clipping
-/// against `target`'s window origin, clip box, display bounds, and subtracting every opaque
-/// foreground rectangle in `target.occluders`.
-pub fn compute_clipped_present_rects(
+struct ClipRegionBuf {
+    stack: [(i64, i64, i64, i64); 32],
+    stack_len: usize,
+    heap: Vec<(i64, i64, i64, i64)>,
+    on_heap: bool,
+}
+
+impl ClipRegionBuf {
+    const fn empty() -> Self {
+        Self {
+            stack: [(0, 0, 0, 0); 32],
+            stack_len: 0,
+            heap: Vec::new(),
+            on_heap: false,
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(i64, i64, i64, i64)] {
+        if self.on_heap {
+            self.heap.as_slice()
+        } else {
+            &self.stack[..self.stack_len]
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        if self.on_heap {
+            self.heap.is_empty()
+        } else {
+            self.stack_len == 0
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.stack_len = 0;
+        self.heap.clear();
+        self.on_heap = false;
+    }
+
+    #[inline]
+    fn push(&mut self, rect: (i64, i64, i64, i64)) {
+        if self.on_heap {
+            self.heap.push(rect);
+        } else if self.stack_len < self.stack.len() {
+            self.stack[self.stack_len] = rect;
+            self.stack_len += 1;
+        } else {
+            self.heap.reserve(64);
+            self.heap.extend_from_slice(&self.stack);
+            self.heap.push(rect);
+            self.on_heap = true;
+        }
+    }
+}
+
+fn visit_clipped_present_rects(
     img_w: u32,
     img_h: u32,
     target: &SwapchainSurfaceTarget,
-) -> Vec<ClippedPresentRect> {
+    mut emit: impl FnMut(ClippedPresentRect),
+) {
     let Some(base) = compute_clipped_present_rect(img_w, img_h, target) else {
-        return Vec::new();
+        return;
     };
     if target.occluders.is_empty() {
-        return alloc::vec![base];
+        emit(base);
+        return;
     }
     let dst_origin_x = i64::from(target.dst_x);
     let dst_origin_y = i64::from(target.dst_y);
-    let mut regions: Vec<(i64, i64, i64, i64)> = alloc::vec![(
+    let mut regions = ClipRegionBuf::empty();
+    regions.push((
         i64::from(base.dst_x),
         i64::from(base.dst_y),
         i64::from(base.dst_x) + i64::from(base.width),
         i64::from(base.dst_y) + i64::from(base.height),
-    )];
-    let mut next_regions: Vec<(i64, i64, i64, i64)> = Vec::new();
+    ));
+    let mut next_regions = ClipRegionBuf::empty();
 
     for occ in &target.occluders {
         if occ.width == 0 || occ.height == 0 || regions.is_empty() {
@@ -2840,7 +2915,7 @@ pub fn compute_clipped_present_rects(
         let ox1 = ox0 + i64::from(occ.width);
         let oy1 = oy0 + i64::from(occ.height);
         next_regions.clear();
-        for &(rx0, ry0, rx1, ry1) in &regions {
+        for &(rx0, ry0, rx1, ry1) in regions.as_slice() {
             let ix0 = rx0.max(ox0);
             let iy0 = ry0.max(oy0);
             let ix1 = rx1.min(ox1);
@@ -2865,17 +2940,41 @@ pub fn compute_clipped_present_rects(
         core::mem::swap(&mut regions, &mut next_regions);
     }
 
-    regions
-        .into_iter()
-        .map(|(rx0, ry0, rx1, ry1)| ClippedPresentRect {
+    for &(rx0, ry0, rx1, ry1) in regions.as_slice() {
+        emit(ClippedPresentRect {
             src_x: (rx0 - dst_origin_x) as u32,
             src_y: (ry0 - dst_origin_y) as u32,
             dst_x: rx0 as u32,
             dst_y: ry0 as u32,
             width: (rx1 - rx0) as u32,
             height: (ry1 - ry0) as u32,
-        })
-        .collect()
+        });
+    }
+}
+
+/// Computes the exact set of disjoint visible sub-rectangles for `(img_w, img_h)` into `out`
+/// with zero heap allocations for normal occluder band counts (`<= 32`) once `out` has capacity.
+pub fn compute_clipped_present_rects_into(
+    img_w: u32,
+    img_h: u32,
+    target: &SwapchainSurfaceTarget,
+    out: &mut Vec<ClippedPresentRect>,
+) {
+    out.clear();
+    visit_clipped_present_rects(img_w, img_h, target, |rect| out.push(rect));
+}
+
+/// Computes the exact set of disjoint visible sub-rectangles for `(img_w, img_h)` after clipping
+/// against `target`'s window origin, clip box, display bounds, and subtracting every opaque
+/// foreground rectangle in `target.occluders`.
+pub fn compute_clipped_present_rects(
+    img_w: u32,
+    img_h: u32,
+    target: &SwapchainSurfaceTarget,
+) -> Vec<ClippedPresentRect> {
+    let mut out = Vec::new();
+    compute_clipped_present_rects_into(img_w, img_h, target, &mut out);
+    out
 }
 
 fn validate_32bpp_present_image(desc: ImageDesc) -> Result<u32, VkResult> {
@@ -2962,6 +3061,76 @@ pub fn execute_direct_dma_bands(
     Ok(stats)
 }
 
+fn fill_present_subrects_into(
+    src_va: u64,
+    desc: ImageDesc,
+    target: &SwapchainSurfaceTarget,
+    out: &mut Vec<PresentSubrectCall>,
+) -> Result<(), VkResult> {
+    out.clear();
+    let direct_dma = target.supports_direct_dma();
+    let mut unsupported = false;
+    visit_clipped_present_rects(desc.width, desc.height, target, |r| {
+        if !direct_dma {
+            unsupported = true;
+            return;
+        }
+        out.push(PresentSubrectCall {
+            src_va,
+            src_stride_bytes: desc.pitch_bytes,
+            src_x: r.src_x,
+            src_y: r.src_y,
+            dst_x: r.dst_x,
+            dst_y: r.dst_y,
+            width: r.width,
+            height: r.height,
+        });
+    });
+    if unsupported {
+        out.clear();
+        return Err(VkResult::ErrorFormatNotSupported);
+    }
+    Ok(())
+}
+
+fn fill_composite_rects_into(
+    src_va: u64,
+    src_pitch_px: u32,
+    desc: ImageDesc,
+    target: &SwapchainSurfaceTarget,
+    out: &mut Vec<CompositeRectCall>,
+) {
+    out.clear();
+    visit_clipped_present_rects(desc.width, desc.height, target, |r| {
+        out.push(CompositeRectCall {
+            src_va,
+            src_pitch_px,
+            dst_x: r.dst_x,
+            dst_y: r.dst_y,
+            src_x: r.src_x,
+            src_y: r.src_y,
+            width: r.width,
+            height: r.height,
+            blend: target.blend,
+            swap_rb: target.swap_rb,
+            straight_alpha: target.straight_alpha,
+            opacity: target.opacity,
+        });
+    });
+}
+
+/// Reusable-buffer variant of [`plan_present_subrects`], clearing `out` first with zero heap
+/// allocations when `out` has capacity and occluder count produces `<= 32` visible bands.
+pub fn plan_present_subrects_into(
+    src_va: u64,
+    desc: ImageDesc,
+    target: &SwapchainSurfaceTarget,
+    out: &mut Vec<PresentSubrectCall>,
+) -> Result<(), VkResult> {
+    let _ = validate_32bpp_present_image(desc)?;
+    fill_present_subrects_into(src_va, desc, target, out)
+}
+
 /// Builds the exact `nvgpu_ui::present_vram_subrect` call sequence (row stride in **bytes**)
 /// for all visible, unoccluded sub-rectangles of `desc` on `target`.
 /// Rejects targets that require blending, translucency (`opacity < 255`), or RB swap before any
@@ -2971,27 +3140,21 @@ pub fn plan_present_subrects(
     desc: ImageDesc,
     target: &SwapchainSurfaceTarget,
 ) -> Result<Vec<PresentSubrectCall>, VkResult> {
-    let _ = validate_32bpp_present_image(desc)?;
-    let rects = compute_clipped_present_rects(desc.width, desc.height, target);
-    if rects.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !target.supports_direct_dma() {
-        return Err(VkResult::ErrorFormatNotSupported);
-    }
-    Ok(rects
-        .into_iter()
-        .map(|r| PresentSubrectCall {
-            src_va,
-            src_stride_bytes: desc.pitch_bytes,
-            src_x: r.src_x,
-            src_y: r.src_y,
-            dst_x: r.dst_x,
-            dst_y: r.dst_y,
-            width: r.width,
-            height: r.height,
-        })
-        .collect())
+    let mut out = Vec::new();
+    plan_present_subrects_into(src_va, desc, target, &mut out)?;
+    Ok(out)
+}
+
+/// Reusable-buffer variant of [`plan_composite_rects`].
+pub fn plan_composite_rects_into(
+    src_va: u64,
+    desc: ImageDesc,
+    target: &SwapchainSurfaceTarget,
+    out: &mut Vec<CompositeRectCall>,
+) -> Result<(), VkResult> {
+    let src_pitch_px = validate_32bpp_present_image(desc)?;
+    fill_composite_rects_into(src_va, src_pitch_px, desc, target, out);
+    Ok(())
 }
 
 /// Builds the exact `nvgpu_ui::composite_vram_rect` call sequence (row stride in **pixels**)
@@ -3001,26 +3164,41 @@ pub fn plan_composite_rects(
     desc: ImageDesc,
     target: &SwapchainSurfaceTarget,
 ) -> Result<Vec<CompositeRectCall>, VkResult> {
+    let mut out = Vec::new();
+    plan_composite_rects_into(src_va, desc, target, &mut out)?;
+    Ok(out)
+}
+
+/// Selects the exact GPU present path (`NoOp`, `DirectDma`, or `Composite`) into `plan_out`,
+/// reusing any already-allocated call vector capacity when matching the same plan variant.
+pub fn plan_surface_present_into(
+    src_va: u64,
+    desc: ImageDesc,
+    target: &SwapchainSurfaceTarget,
+    plan_out: &mut SurfacePresentPlan,
+) -> Result<(), VkResult> {
     let src_pitch_px = validate_32bpp_present_image(desc)?;
-    Ok(
-        compute_clipped_present_rects(desc.width, desc.height, target)
-            .into_iter()
-            .map(|r| CompositeRectCall {
-                src_va,
-                src_pitch_px,
-                dst_x: r.dst_x,
-                dst_y: r.dst_y,
-                src_x: r.src_x,
-                src_y: r.src_y,
-                width: r.width,
-                height: r.height,
-                blend: target.blend,
-                swap_rb: target.swap_rb,
-                straight_alpha: target.straight_alpha,
-                opacity: target.opacity,
-            })
-            .collect(),
-    )
+    if target.supports_direct_dma() {
+        let mut calls = match core::mem::replace(plan_out, SurfacePresentPlan::NoOp) {
+            SurfacePresentPlan::DirectDma(v) => v,
+            _ => Vec::new(),
+        };
+        fill_present_subrects_into(src_va, desc, target, &mut calls)?;
+        if !calls.is_empty() {
+            *plan_out = SurfacePresentPlan::DirectDma(calls);
+        }
+        Ok(())
+    } else {
+        let mut calls = match core::mem::replace(plan_out, SurfacePresentPlan::NoOp) {
+            SurfacePresentPlan::Composite(v) => v,
+            _ => Vec::new(),
+        };
+        fill_composite_rects_into(src_va, src_pitch_px, desc, target, &mut calls);
+        if !calls.is_empty() {
+            *plan_out = SurfacePresentPlan::Composite(calls);
+        }
+        Ok(())
+    }
 }
 
 /// Selects the exact GPU present path (`NoOp`, `DirectDma`, or `Composite`) for `desc` on `target`.
@@ -3029,48 +3207,9 @@ pub fn plan_surface_present(
     desc: ImageDesc,
     target: &SwapchainSurfaceTarget,
 ) -> Result<SurfacePresentPlan, VkResult> {
-    let src_pitch_px = validate_32bpp_present_image(desc)?;
-    let rects = compute_clipped_present_rects(desc.width, desc.height, target);
-    if rects.is_empty() {
-        return Ok(SurfacePresentPlan::NoOp);
-    }
-    if target.supports_direct_dma() {
-        Ok(SurfacePresentPlan::DirectDma(
-            rects
-                .into_iter()
-                .map(|r| PresentSubrectCall {
-                    src_va,
-                    src_stride_bytes: desc.pitch_bytes,
-                    src_x: r.src_x,
-                    src_y: r.src_y,
-                    dst_x: r.dst_x,
-                    dst_y: r.dst_y,
-                    width: r.width,
-                    height: r.height,
-                })
-                .collect(),
-        ))
-    } else {
-        Ok(SurfacePresentPlan::Composite(
-            rects
-                .into_iter()
-                .map(|r| CompositeRectCall {
-                    src_va,
-                    src_pitch_px,
-                    dst_x: r.dst_x,
-                    dst_y: r.dst_y,
-                    src_x: r.src_x,
-                    src_y: r.src_y,
-                    width: r.width,
-                    height: r.height,
-                    blend: target.blend,
-                    swap_rb: target.swap_rb,
-                    straight_alpha: target.straight_alpha,
-                    opacity: target.opacity,
-                })
-                .collect(),
-        ))
-    }
+    let mut plan = SurfacePresentPlan::NoOp;
+    plan_surface_present_into(src_va, desc, target, &mut plan)?;
+    Ok(plan)
 }
 
 /// Swapchain resources owned by a persistent [`VenusSession`].

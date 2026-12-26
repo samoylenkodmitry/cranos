@@ -5,13 +5,13 @@
 use alloc::format;
 use alloc::string::String;
 
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    LlmPolicyStatusView, write_llm_policy_selftest_json_into, write_llm_policy_status_json_into,
+};
 use cranos_runtime::llm_runtime_policy::{
-    CoexistenceInput, IDLE_MAX_STEP_BUDGET_US, LLM_POLICY_VERSION, LlmCoexistencePacer,
-    LlmPolicySelftestReport, MAX_DRAFT_DEPTH, MIN_DRAFT_DEPTH, THERMAL_BACKOFF_START_C,
-    THERMAL_HARD_PAUSE_C, THERMAL_RESUME_BELOW_C, VENUS_MAX_STEP_BUDGET_US, VR_MAX_STEP_BUDGET_US,
+    CoexistenceInput, LlmCoexistencePacer, LlmPolicySelftestReport, VENUS_MAX_STEP_BUDGET_US,
     run_selftest,
 };
-use serde_json::{Value, json};
 
 use crate::sync::SpinMutex;
 
@@ -35,19 +35,6 @@ impl LlmRuntimePolicyState {
 }
 
 static LLM_POLICY_STATE: SpinMutex<Option<LlmRuntimePolicyState>> = SpinMutex::new(None);
-
-fn report_json(r: LlmPolicySelftestReport) -> Value {
-    json!({
-        "pacer_checks_passed": r.pacer_checks_passed,
-        "max_graphics_step_budget_us": r.max_graphics_step_budget_us,
-        "thermal_hysteresis_verified": r.thermal_hysteresis_verified,
-        "kv_queries_verified": r.kv_queries_verified,
-        "kv_invalidations_verified": r.kv_invalidations_verified,
-        "speculative_rounds_verified": r.speculative_rounds_verified,
-        "peak_draft_depth_reached": r.peak_draft_depth_reached,
-        "parity_fault_fail_closed_verified": r.parity_fault_fail_closed_verified,
-    })
-}
 
 pub(crate) fn status_json() -> String {
     let pwr = crate::power::snapshot();
@@ -82,47 +69,21 @@ pub(crate) fn status_json() -> String {
         )
     };
 
-    let body = json!({
-        "ok": true,
-        "version": LLM_POLICY_VERSION,
-        "live_sensors": {
-            "gpu_temp_c": pwr.gpu_temp_c,
-            "cpu_temp_c": pwr.temp_c,
-            "active_venus_clients": active_venus_clients,
-            "vr_streaming_active": vr_streaming_active,
-        },
-        "thresholds": {
-            "idle_max_step_budget_us": IDLE_MAX_STEP_BUDGET_US,
-            "venus_max_step_budget_us": VENUS_MAX_STEP_BUDGET_US,
-            "vr_max_step_budget_us": VR_MAX_STEP_BUDGET_US,
-            "thermal_backoff_start_c": THERMAL_BACKOFF_START_C,
-            "thermal_hard_pause_c": THERMAL_HARD_PAUSE_C,
-            "thermal_resume_below_c": THERMAL_RESUME_BELOW_C,
-            "min_draft_depth": MIN_DRAFT_DEPTH,
-            "max_draft_depth": MAX_DRAFT_DEPTH,
-        },
-        "active_budget": {
-            "thermal_zone": budget.thermal_zone.as_str(),
-            "step_budget_us": budget.step_budget_us,
-            "max_prefill_chunk": budget.max_prefill_chunk,
-            "cooling_pause_ms": budget.cooling_pause_ms,
-            "allow_speculative_draft": budget.allow_speculative_draft,
-            "expert_cache_target_mib": budget.expert_cache_target_mib,
-            "preserve_model_weights": budget.preserve_model_weights,
-            "preserve_venus_windows": budget.preserve_venus_windows,
-        },
-        "pacer_stats": {
-            "evaluations": evaluations,
-            "backoff_entries": backoff_entries,
-            "hard_pause_entries": hard_pause_entries,
-        },
-        "selftest": {
-            "runs": runs,
-            "last": last.map(report_json),
-        },
-    })
-    .to_string();
-    format!("{body}\n")
+    let view = LlmPolicyStatusView {
+        gpu_temp_c: pwr.gpu_temp_c,
+        cpu_temp_c: pwr.temp_c,
+        active_venus_clients,
+        vr_streaming_active,
+        budget,
+        evaluations,
+        backoff_entries,
+        hard_pause_entries,
+        selftest_runs: runs,
+        last_report: last,
+    };
+    let mut out = String::with_capacity(1024);
+    write_llm_policy_status_json_into(&mut out, &view);
+    out
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
@@ -142,12 +103,7 @@ pub(crate) fn selftest_json() -> Result<String, String> {
         st.last_report = Some(report);
         st.selftest_runs
     };
-    let body = json!({
-        "ok": true,
-        "version": LLM_POLICY_VERSION,
-        "selftest_runs": runs,
-        "report": report_json(report),
-    })
-    .to_string();
-    Ok(format!("{body}\n"))
+    let mut out = String::with_capacity(384);
+    write_llm_policy_selftest_json_into(&mut out, runs, &report);
+    Ok(out)
 }

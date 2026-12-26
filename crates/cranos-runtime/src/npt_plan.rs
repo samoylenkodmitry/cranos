@@ -113,6 +113,25 @@ impl NptSpan {
         }
         Some((hpa & 0x000F_FFFF_FFFF_F000) | flags)
     }
+    /// Encodes all AMD NPT leaf PTEs/PDEs covered by this span into `out` (appending without
+    /// per-page divisions or repeated bounds checks).
+    pub fn encode_leaves_into(self, out: &mut Vec<u64>) {
+        let count = usize::try_from(self.page_count).unwrap_or(usize::MAX);
+        out.reserve(count);
+        let step = self.page_size.bytes();
+        let mut flags = (1u64 << 0) | (1u64 << 2) | self.memory_type.npt_pat_bits();
+        if self.writable {
+            flags |= 1 << 1;
+        }
+        if matches!(self.page_size, NptPageSize::Page2M) {
+            flags |= 1 << 7;
+        }
+        let mut hpa = self.host_hpa;
+        for _ in 0..self.page_count {
+            out.push((hpa & 0x000F_FFFF_FFFF_F000) | flags);
+            hpa += step;
+        }
+    }
 }
 
 /// Complete, sorted, non-overlapping NPT mapping plan for a guest's MMIO BARs and/or blobs.
@@ -129,7 +148,21 @@ pub struct NptDiff {
     pub map_spans: Vec<NptSpan>,
 }
 
+impl NptDiff {
+    /// Returns `true` when transitioning requires neither unmaps nor new span installations.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.unmap_guest_ranges.is_empty() && self.map_spans.is_empty()
+    }
+}
+
 impl NptPlan {
+    /// Clears spans and trap windows while retaining allocated buffer capacity for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.spans.clear();
+        self.trap_ranges.clear();
+    }
     /// Returns the sorted, non-overlapping NPT leaf spans to install.
     pub fn spans(&self) -> &[NptSpan] {
         &self.spans
@@ -190,7 +223,10 @@ impl NptPlan {
             }
         }
 
-        let needed_spans = bars.len().saturating_mul(3).saturating_add(trap_count.saturating_mul(3));
+        let needed_spans = bars
+            .len()
+            .saturating_mul(3)
+            .saturating_add(trap_count.saturating_mul(3));
         out.spans.clear();
         if out.spans.capacity() < needed_spans {
             out.spans.reserve(needed_spans);
@@ -247,8 +283,12 @@ impl NptPlan {
             }
         }
 
-        out.spans.sort_unstable_by_key(|s| s.guest_gpa);
-        out.trap_ranges.sort_unstable_by_key(|r| r.start);
+        if !out.spans.is_sorted_by_key(|s| s.guest_gpa) {
+            out.spans.sort_unstable_by_key(|s| s.guest_gpa);
+        }
+        if trap_count > 1 && !out.trap_ranges.is_sorted_by_key(|r| r.start) {
+            out.trap_ranges.sort_unstable_by_key(|r| r.start);
+        }
         if let Err(err) = verify_disjoint(&out.spans, &out.trap_ranges) {
             out.spans.clear();
             out.trap_ranges.clear();
@@ -302,10 +342,17 @@ impl NptPlan {
         };
         let mut arr = [placeholder; 3];
         let mut len = 0usize;
-        decompose_range(blob.guest_gpa, host_hpa, blob.size, memory_type, true, |span| {
-            arr[len] = span;
-            len += 1;
-        });
+        decompose_range(
+            blob.guest_gpa,
+            host_hpa,
+            blob.size,
+            memory_type,
+            true,
+            |span| {
+                arr[len] = span;
+                len += 1;
+            },
+        );
         Ok((arr, len))
     }
 
@@ -486,15 +533,25 @@ fn verify_disjoint(spans: &[NptSpan], traps: &[Range<u64>]) -> Result<(), String
             ));
         }
     }
-    for span in spans {
-        let r = span.guest_gpa..span.guest_end();
-        for trap in traps {
-            if ranges_overlap(&r, trap) {
-                return Err(format!(
-                    "NPT span {:#x}..{:#x} overlaps trap {:#x}..{:#x}",
-                    r.start, r.end, trap.start, trap.end
-                ));
-            }
+    if traps.is_empty() || spans.is_empty() {
+        return Ok(());
+    }
+    // Both `spans` and `traps` are sorted ascending; verify disjointness in O(S + T).
+    let mut si = 0usize;
+    let mut ti = 0usize;
+    while si < spans.len() && ti < traps.len() {
+        let s = &spans[si];
+        let s_end = s.guest_end();
+        let trap = &traps[ti];
+        if s_end <= trap.start {
+            si += 1;
+        } else if trap.end <= s.guest_gpa {
+            ti += 1;
+        } else {
+            return Err(format!(
+                "NPT span {:#x}..{:#x} overlaps trap {:#x}..{:#x}",
+                s.guest_gpa, s_end, trap.start, trap.end
+            ));
         }
     }
     Ok(())

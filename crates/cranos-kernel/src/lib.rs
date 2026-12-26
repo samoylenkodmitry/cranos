@@ -142,6 +142,7 @@ mod gpu_compositor;
 mod nvgpu_ui;
 mod nvgpu_ui_kernels;
 mod nvme;
+mod nvme_health_policy;
 mod old_memory;
 mod open_wait;
 mod own_core;

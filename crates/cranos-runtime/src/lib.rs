@@ -172,6 +172,7 @@ pub mod net_tasks;
 pub mod notification_dnd_policy;
 pub mod notices;
 pub mod npt_plan;
+pub mod nvme_health_policy;
 pub mod nvme_recovery;
 pub mod pci_passthrough;
 pub mod perf_profiler_policy;

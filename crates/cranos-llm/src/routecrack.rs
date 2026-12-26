@@ -420,15 +420,36 @@ fn hash_3gram(a: u32, b: u32, c: u32) -> usize {
 }
 
 #[inline]
-fn zobrist_ngram(tokens: &[u32]) -> (usize, u32) {
+fn zobrist_order<const ORDER: usize>(tokens: &[u32]) -> (usize, u32) {
     let mut h = 0x9e3779b97f4a7c15u64;
-    for (i, &tok) in tokens.iter().enumerate() {
+    let slice = &tokens[..ORDER];
+    for (i, &tok) in slice.iter().enumerate() {
         let k = mix64(((tok as u64) << 16) ^ (i as u64).wrapping_mul(0x517cc1b727220a95));
         h = h.rotate_left(13) ^ k;
     }
     let idx = (h as usize) & (TT_SIZE - 1);
     let tag = ((h >> 32) as u32) | 1; // non-zero tag marks occupied
     (idx, tag)
+}
+
+#[inline]
+fn zobrist_ngram(tokens: &[u32]) -> (usize, u32) {
+    match tokens.len() {
+        3 => zobrist_order::<3>(tokens),
+        4 => zobrist_order::<4>(tokens),
+        5 => zobrist_order::<5>(tokens),
+        6 => zobrist_order::<6>(tokens),
+        _ => {
+            let mut h = 0x9e3779b97f4a7c15u64;
+            for (i, &tok) in tokens.iter().enumerate() {
+                let k = mix64(((tok as u64) << 16) ^ (i as u64).wrapping_mul(0x517cc1b727220a95));
+                h = h.rotate_left(13) ^ k;
+            }
+            let idx = (h as usize) & (TT_SIZE - 1);
+            let tag = ((h >> 32) as u32) | 1;
+            (idx, tag)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -467,7 +488,7 @@ pub struct RouteCrackEngine {
     arbiter: Rc2L1ArbiterWeights,
     history: Vec<u32>,
     suffix_table: Vec<SuffixBucket>,
-    tt: [Vec<TtEntry>; 4], // orders 3, 4, 5, 6
+    tt: Vec<TtEntry>, // flat [4 orders (3..=6) * TT_SIZE]
     recent_accept_ema: f32,
     pub stats: RouteCrackStats,
 }
@@ -482,12 +503,7 @@ impl RouteCrackEngine {
             },
             history: Vec::with_capacity(4096),
             suffix_table: vec![SuffixBucket::default(); SUFFIX_BUCKETS],
-            tt: [
-                vec![TtEntry::default(); TT_SIZE],
-                vec![TtEntry::default(); TT_SIZE],
-                vec![TtEntry::default(); TT_SIZE],
-                vec![TtEntry::default(); TT_SIZE],
-            ],
+            tt: vec![TtEntry::default(); 4 * TT_SIZE],
             recent_accept_ema: 0.72,
             stats: RouteCrackStats::default(),
         }
@@ -496,9 +512,7 @@ impl RouteCrackEngine {
     pub fn clear(&mut self) {
         self.history.clear();
         self.suffix_table.fill(SuffixBucket::default());
-        for tbl in &mut self.tt {
-            tbl.fill(TtEntry::default());
-        }
+        self.tt.fill(TtEntry::default());
         self.recent_accept_ema = 0.72;
         self.stats = RouteCrackStats::default();
     }
@@ -508,6 +522,19 @@ impl RouteCrackEngine {
         self.history.reserve(tokens.len());
         for &tok in tokens {
             self.push_token(tok, false);
+        }
+    }
+
+    #[inline]
+    fn write_tt_entry(entry: &mut TtEntry, tag: u32, tok: u32) {
+        if entry.tag == tag && entry.next_tok == tok {
+            entry.wins = entry.wins.saturating_add(1).min(16);
+            entry.history = (entry.history as i32 + 64).min(512) as i16;
+        } else {
+            entry.tag = tag;
+            entry.next_tok = tok;
+            entry.wins = 1;
+            entry.history = 48;
         }
     }
 
@@ -526,20 +553,29 @@ impl RouteCrackEngine {
             if (slot.len as usize) < SUFFIX_SLOTS {
                 slot.len += 1;
             }
-        }
-        if reinforce_tt {
-            for order in 3..=6usize {
-                if n >= order {
-                    let (idx, tag) = zobrist_ngram(&self.history[n - order..n]);
-                    let e = &mut self.tt[order - 3][idx];
-                    if e.tag == tag && e.next_tok == tok {
-                        e.wins = e.wins.saturating_add(1).min(16);
-                        e.history = (e.history as i32 + 64).min(512) as i16;
-                    } else {
-                        e.tag = tag;
-                        e.next_tok = tok;
-                        e.wins = 1;
-                        e.history = 48;
+            if reinforce_tt {
+                if n >= 6 {
+                    let tail = &self.history[n - 6..n];
+                    let (i3, t3) = zobrist_order::<3>(&tail[3..6]);
+                    let (i4, t4) = zobrist_order::<4>(&tail[2..6]);
+                    let (i5, t5) = zobrist_order::<5>(&tail[1..6]);
+                    let (i6, t6) = zobrist_order::<6>(tail);
+                    for (order_idx, (idx, tag)) in
+                        [(0, (i3, t3)), (1, (i4, t4)), (2, (i5, t5)), (3, (i6, t6))]
+                    {
+                        Self::write_tt_entry(&mut self.tt[order_idx * TT_SIZE + idx], tag, tok);
+                    }
+                } else {
+                    let tail = &self.history[..n];
+                    let (i3, t3) = zobrist_order::<3>(&tail[n - 3..n]);
+                    Self::write_tt_entry(&mut self.tt[i3], t3, tok);
+                    if n >= 4 {
+                        let (i4, t4) = zobrist_order::<4>(&tail[n - 4..n]);
+                        Self::write_tt_entry(&mut self.tt[TT_SIZE + i4], t4, tok);
+                    }
+                    if n >= 5 {
+                        let (i5, t5) = zobrist_order::<5>(&tail[n - 5..n]);
+                        Self::write_tt_entry(&mut self.tt[2 * TT_SIZE + i5], t5, tok);
                     }
                 }
             }
@@ -608,25 +644,44 @@ impl RouteCrackEngine {
     // Queries Stockfish Zobrist TT (`tt6` -> `tt5` -> `tt4` -> `tt3`) directly over `tail`.
     fn query_tt_tail(&self, tail: &[u32]) -> Option<(u32, u16, i16, usize)> {
         let tlen = tail.len();
-        for order in (3..=6usize).rev() {
-            if tlen < order {
-                continue;
-            }
-            let (idx, tag) = zobrist_ngram(&tail[tlen - order..tlen]);
-            let e = self.tt[order - 3][idx];
+        if tlen >= 6 {
+            let (idx, tag) = zobrist_order::<6>(&tail[tlen - 6..tlen]);
+            let e = self.tt[3 * TT_SIZE + idx];
             if e.tag == tag && e.wins > 0 {
-                return Some((e.next_tok, e.wins, e.history, order));
+                return Some((e.next_tok, e.wins, e.history, 6));
+            }
+        }
+        if tlen >= 5 {
+            let (idx, tag) = zobrist_order::<5>(&tail[tlen - 5..tlen]);
+            let e = self.tt[2 * TT_SIZE + idx];
+            if e.tag == tag && e.wins > 0 {
+                return Some((e.next_tok, e.wins, e.history, 5));
+            }
+        }
+        if tlen >= 4 {
+            let (idx, tag) = zobrist_order::<4>(&tail[tlen - 4..tlen]);
+            let e = self.tt[TT_SIZE + idx];
+            if e.tag == tag && e.wins > 0 {
+                return Some((e.next_tok, e.wins, e.history, 4));
+            }
+        }
+        if tlen >= 3 {
+            let (idx, tag) = zobrist_order::<3>(&tail[tlen - 3..tlen]);
+            let e = self.tt[idx];
+            if e.tag == tag && e.wins > 0 {
+                return Some((e.next_tok, e.wins, e.history, 3));
             }
         }
         None
     }
 
-    /// Proposes 0..=5 lossless speculative draft tokens gated by the 832 B L1 micro-arbiter.
-    pub fn propose_draft(&self, out_draft: &mut Vec<u32>) {
-        out_draft.clear();
+    /// Proposes 0..=5 lossless speculative draft tokens on the stack with zero heap allocations.
+    pub fn propose_draft_array(&self) -> ([u32; RC2_MAX_DRAFT], usize) {
+        let mut drafted = [0u32; RC2_MAX_DRAFT];
+        let mut drafted_len = 0usize;
         let hlen = self.history.len();
         if hlen < 3 {
-            return;
+            return (drafted, 0);
         }
         // Materialize at most the last 10 history tokens + up to 5 draft tokens on the stack
         // so both suffix matching and Zobrist TT lookup operate on one contiguous slice.
@@ -720,13 +775,33 @@ impl RouteCrackEngine {
 
             let q_d = predict_accept_prob(&feat, &self.arbiter);
             if should_append_token(d, q_d, &mut e_tok, &mut p_surv, &self.arbiter) {
-                out_draft.push(cand_tok);
+                drafted[drafted_len] = cand_tok;
+                drafted_len += 1;
                 tail[tlen] = cand_tok;
                 tlen += 1;
             } else {
                 break;
             }
         }
+        (drafted, drafted_len)
+    }
+
+    /// Writes up to `out_draft.len().min(RC2_MAX_DRAFT)` speculative draft tokens into `out_draft`.
+    pub fn propose_draft_into_slice(&self, out_draft: &mut [u32]) -> usize {
+        if out_draft.is_empty() {
+            return 0;
+        }
+        let (arr, len) = self.propose_draft_array();
+        let copy_len = len.min(out_draft.len());
+        out_draft[..copy_len].copy_from_slice(&arr[..copy_len]);
+        copy_len
+    }
+
+    /// Proposes 0..=5 lossless speculative draft tokens gated by the 832 B L1 micro-arbiter.
+    pub fn propose_draft(&self, out_draft: &mut Vec<u32>) {
+        out_draft.clear();
+        let (arr, len) = self.propose_draft_array();
+        out_draft.extend_from_slice(&arr[..len]);
     }
 
     /// Records the result of a decode step (either direct or speculative).
@@ -760,7 +835,7 @@ impl RouteCrackEngine {
                 }
                 for order in 3..=clen {
                     let (idx, tag) = zobrist_ngram(&ctx[clen - order..clen]);
-                    let e = &mut self.tt[order - 3][idx];
+                    let e = &mut self.tt[(order - 3) * TT_SIZE + idx];
                     if e.tag == tag && e.next_tok == rej_tok {
                         e.wins = e.wins.saturating_sub(1);
                         e.history = (e.history as i32 - 96).max(-512) as i16;

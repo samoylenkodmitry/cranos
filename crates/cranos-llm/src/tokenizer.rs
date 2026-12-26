@@ -37,14 +37,13 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
 }
 
-/// Splits top-level JSON objects inside a `[...]` array without full allocation.
-fn split_json_array_objects(tools_json: &str) -> Vec<&str> {
+// Invokes `f` on each top-level JSON object inside a `[...]` array without heap allocation.
+fn for_each_json_array_object<'a>(tools_json: &'a str, mut f: impl FnMut(&'a str)) {
     let trimmed = tools_json.trim();
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    let mut out = Vec::new();
     let mut depth = 0usize;
     let mut in_str = false;
     let mut esc = false;
@@ -70,16 +69,15 @@ fn split_json_array_objects(tools_json: &str) -> Vec<&str> {
             if depth == 0
                 && let Some(st) = start.take()
             {
-                out.push(&inner[st..=idx]);
+                f(&inner[st..=idx]);
             }
         }
     }
-    out
 }
 
 fn push_qwen4_tools_block(prompt: &mut String, tools_json: &str) {
     prompt.push_str("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-    for obj in split_json_array_objects(tools_json) {
+    for_each_json_array_object(tools_json, |obj| {
         if obj.contains("\"function\":") {
             prompt.push_str(obj);
         } else {
@@ -88,16 +86,16 @@ fn push_qwen4_tools_block(prompt: &mut String, tools_json: &str) {
             prompt.push('}');
         }
         prompt.push('\n');
-    }
+    });
     prompt.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
 }
 
 fn push_chatml_json_tools(prompt: &mut String, tools_json: &str) {
     prompt.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-    for obj in split_json_array_objects(tools_json) {
+    for_each_json_array_object(tools_json, |obj| {
         prompt.push_str(obj);
         prompt.push('\n');
-    }
+    });
     prompt.push_str("</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>");
 }
 
@@ -125,10 +123,18 @@ const BPE_HEAP_THRESHOLD: usize = 32;
 
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    let (chunks8, rem) = bytes.as_chunks::<8>();
+    for c in chunks8 {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
+    }
+    let (chunks4, rem) = rem.as_chunks::<4>();
+    if let Some(c) = chunks4.first() {
+        h = (h.rotate_left(5) ^ (u32::from_le_bytes(*c) as u64)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
@@ -189,8 +195,8 @@ impl TokenLookup {
     }
 
     #[inline]
-    fn get(&self, vocab: &[String], key: &str) -> Option<u32> {
-        let h = hash_bytes(key.as_bytes());
+    fn get_bytes(&self, vocab: &[String], key: &[u8]) -> Option<u32> {
+        let h = hash_bytes(key);
         let h32 = h as u32;
         let mut idx = (h as usize) & self.mask;
         loop {
@@ -198,11 +204,16 @@ impl TokenLookup {
             if slot.id == EMPTY_U32 {
                 return None;
             }
-            if slot.hash32 == h32 && vocab[slot.id as usize].as_str() == key {
+            if slot.hash32 == h32 && vocab[slot.id as usize].as_bytes() == key {
                 return Some(slot.id);
             }
             idx = (idx + 1) & self.mask;
         }
+    }
+
+    #[inline]
+    fn get(&self, vocab: &[String], key: &str) -> Option<u32> {
+        self.get_bytes(vocab, key.as_bytes())
     }
 }
 
@@ -291,6 +302,44 @@ struct BpeScratch {
     heap: BinaryHeap<Reverse<(u32, u32)>>,
 }
 
+/// Reusable scratch buffers for zero-allocation steady-state tokenization and chat prompt encoding.
+#[derive(Default)]
+pub struct EncodeScratch {
+    bpe: BpeScratch,
+    prompt: String,
+    sys_buf: String,
+    ordered_indices: Vec<usize>,
+    call_id_refs: Vec<(usize, usize)>,
+    pending_indices: Vec<(Option<usize>, usize)>,
+}
+
+impl EncodeScratch {
+    /// Creates an empty scratch buffer set that retains heap capacity across calls.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears buffered contents while retaining allocated heap capacity.
+    pub fn clear(&mut self) {
+        self.bpe.mapped.clear();
+        self.bpe.ids.clear();
+        self.bpe.syms.clear();
+        self.bpe.prev.clear();
+        self.bpe.next.clear();
+        self.bpe.heap.clear();
+        self.prompt.clear();
+        self.sys_buf.clear();
+        self.ordered_indices.clear();
+        self.call_id_refs.clear();
+        self.pending_indices.clear();
+    }
+}
+
+enum ChatTurnsSource<'a> {
+    Pairs(&'a [(bool, &'a str)]),
+    OpenAi(&'a [ChatMessage], &'a [usize]),
+}
+
 /// GPT-2 / Qwen / Inkling-2 byte-level BPE tokenizer loaded directly from GGUF metadata.
 pub struct Tokenizer {
     vocab: Vec<String>,
@@ -303,6 +352,7 @@ pub struct Tokenizer {
     special_bucket_indices: Vec<u32>,
     is_special_bits: Vec<u64>,
     byte_to_char: [char; 256],
+    byte_to_utf8: [([u8; 2], u8); 256],
     byte_to_token: [Option<u32>; 256],
     char_to_byte: [u16; CHAR_TO_BYTE_LEN],
     ignore_merges: bool,
@@ -374,29 +424,26 @@ impl Tokenizer {
             token_lookup.insert(&vocab, tok, i as u32);
         }
 
-        let merges = if let Some(GgufValue::StrArray(merges_raw)) =
-            gguf.kv.get("tokenizer.ggml.merges")
-        {
-            let mut table = MergeTable::with_capacity(merges_raw.len());
-            let mut concat_buf = String::with_capacity(64);
-            for (rank, &line) in merges_raw.iter().enumerate() {
-                if let Some((a, b)) = line.split_once(' ')
-                    && let (Some(id_a), Some(id_b)) =
-                        (token_lookup.get(&vocab, a), token_lookup.get(&vocab, b))
-                {
-                    concat_buf.clear();
-                    concat_buf.push_str(a);
-                    concat_buf.push_str(b);
-                    let merged_id = token_lookup
-                        .get(&vocab, &concat_buf)
-                        .unwrap_or(EMPTY_U32);
-                    table.insert(id_a, id_b, rank as u32, merged_id);
+        let merges =
+            if let Some(GgufValue::StrArray(merges_raw)) = gguf.kv.get("tokenizer.ggml.merges") {
+                let mut table = MergeTable::with_capacity(merges_raw.len());
+                let mut concat_buf = String::with_capacity(64);
+                for (rank, &line) in merges_raw.iter().enumerate() {
+                    if let Some((a, b)) = line.split_once(' ')
+                        && let (Some(id_a), Some(id_b)) =
+                            (token_lookup.get(&vocab, a), token_lookup.get(&vocab, b))
+                    {
+                        concat_buf.clear();
+                        concat_buf.push_str(a);
+                        concat_buf.push_str(b);
+                        let merged_id = token_lookup.get(&vocab, &concat_buf).unwrap_or(EMPTY_U32);
+                        table.insert(id_a, id_b, rank as u32, merged_id);
+                    }
                 }
-            }
-            table
-        } else {
-            MergeTable::empty()
-        };
+                table
+            } else {
+                MergeTable::empty()
+            };
 
         // Collect special / control tokens (token_type == 3 in GGUF) plus known Qwen/Llama tags.
         let mut special_tokens = Vec::new();
@@ -458,8 +505,7 @@ impl Tokenizer {
         for b in 0..256usize {
             special_bucket_offsets[b + 1] = special_bucket_offsets[b] + bucket_counts[b];
         }
-        let mut special_bucket_indices =
-            vec![0u32; special_bucket_offsets[256] as usize];
+        let mut special_bucket_indices = vec![0u32; special_bucket_offsets[256] as usize];
         let mut write_pos = [0u32; 256];
         write_pos.copy_from_slice(&special_bucket_offsets[..256]);
         for (idx, (tok, _)) in special_tokens.iter().enumerate() {
@@ -481,13 +527,15 @@ impl Tokenizer {
         let add_bos = if pre == "inkling2" {
             false
         } else {
-            gguf.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(false)
+            gguf.get_bool("tokenizer.ggml.add_bos_token")
+                .unwrap_or(false)
         };
 
         let bos_id = if pre == "inkling2" {
             None
         } else {
-            gguf.get_u64("tokenizer.ggml.bos_token_id").map(|v| v as u32)
+            gguf.get_u64("tokenizer.ggml.bos_token_id")
+                .map(|v| v as u32)
         };
         let lookup = |s: &str| token_lookup.get(&vocab, s);
         let eos_id = gguf
@@ -521,9 +569,14 @@ impl Tokenizer {
 
         let (byte_to_char, char_to_byte) = build_gpt2_byte_tables();
         let mut byte_to_token = [None; 256];
+        let mut byte_to_utf8 = [([0u8; 2], 0u8); 256];
         let mut tmp = [0u8; 4];
         for (b, &ch) in byte_to_char.iter().enumerate() {
             let s = ch.encode_utf8(&mut tmp);
+            let s_bytes = s.as_bytes();
+            let mut u = [0u8; 2];
+            u[..s_bytes.len()].copy_from_slice(s_bytes);
+            byte_to_utf8[b] = (u, s_bytes.len() as u8);
             byte_to_token[b] = token_lookup.get(&vocab, s);
         }
 
@@ -538,6 +591,7 @@ impl Tokenizer {
             special_bucket_indices,
             is_special_bits,
             byte_to_char,
+            byte_to_utf8,
             byte_to_token,
             char_to_byte,
             ignore_merges,
@@ -574,7 +628,8 @@ impl Tokenizer {
     fn is_special_id(&self, id: u32) -> bool {
         let idx = id as usize;
         let word = idx >> 6;
-        word < self.is_special_bits.len() && (self.is_special_bits[word] & (1u64 << (idx & 63))) != 0
+        word < self.is_special_bits.len()
+            && (self.is_special_bits[word] & (1u64 << (idx & 63))) != 0
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -614,24 +669,111 @@ impl Tokenizer {
     }
 
     fn bpe_encode_chunk(&self, text: &str, out: &mut Vec<u32>, scratch: &mut BpeScratch) {
-        if text.is_empty() {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() == 1 {
+            if let Some(id) = self.byte_to_token[bytes[0] as usize] {
+                out.push(id);
+            }
             return;
         }
         // When `ignore_merges` is enabled (Inkling-2 / o200k), emit exact whole-piece
         // vocabulary matches directly before falling back to BPE merges.
         if self.ignore_merges {
-            scratch.mapped.clear();
-            for b in text.bytes() {
-                scratch.mapped.push(self.byte_to_char[b as usize]);
-            }
-            if let Some(id) = self.token_lookup.get(&self.vocab, &scratch.mapped) {
-                out.push(id);
-                return;
+            if (33..=126).contains(&bytes[0]) && bytes[1..].iter().all(|&b| (33..=126).contains(&b))
+            {
+                if let Some(id) = self.token_lookup.get_bytes(&self.vocab, bytes) {
+                    out.push(id);
+                    return;
+                }
+            } else if bytes[0] == b' '
+                && bytes.len() <= 126
+                && bytes[1..].iter().all(|&b| (33..=126).contains(&b))
+            {
+                let mut mapped_buf = [0u8; 128];
+                mapped_buf[0] = 0xC4;
+                mapped_buf[1] = 0xA0;
+                let tail_len = bytes.len() - 1;
+                mapped_buf[2..2 + tail_len].copy_from_slice(&bytes[1..]);
+                if let Some(id) = self
+                    .token_lookup
+                    .get_bytes(&self.vocab, &mapped_buf[..2 + tail_len])
+                {
+                    out.push(id);
+                    return;
+                }
+            } else if bytes.len() <= 64 {
+                let mut mapped_buf = [0u8; 128];
+                let mut mlen = 0usize;
+                for &b in bytes {
+                    let (utf8, ulen) = self.byte_to_utf8[b as usize];
+                    if ulen == 1 {
+                        mapped_buf[mlen] = utf8[0];
+                        mlen += 1;
+                    } else {
+                        mapped_buf[mlen..mlen + 2].copy_from_slice(&utf8);
+                        mlen += 2;
+                    }
+                }
+                if let Some(id) = self
+                    .token_lookup
+                    .get_bytes(&self.vocab, &mapped_buf[..mlen])
+                {
+                    out.push(id);
+                    return;
+                }
+            } else {
+                scratch.mapped.clear();
+                scratch.mapped.reserve(bytes.len() * 2);
+                for &b in bytes {
+                    scratch.mapped.push(self.byte_to_char[b as usize]);
+                }
+                if let Some(id) = self.token_lookup.get(&self.vocab, &scratch.mapped) {
+                    out.push(id);
+                    return;
+                }
             }
         }
+
+        // Fast stack-only path for short words (< 32 symbols): zero heap allocations.
+        if bytes.len() < BPE_HEAP_THRESHOLD {
+            let mut stack_ids = [0u32; BPE_HEAP_THRESHOLD];
+            let mut len = 0usize;
+            for &b in bytes {
+                if let Some(id) = self.byte_to_token[b as usize] {
+                    stack_ids[len] = id;
+                    len += 1;
+                }
+            }
+            while len >= 2 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = usize::MAX;
+                let mut best_merged = EMPTY_U32;
+                for i in 0..(len - 1) {
+                    if let Some((rank, merged_id)) = self.merges.get(stack_ids[i], stack_ids[i + 1])
+                        && rank < best_rank
+                    {
+                        best_rank = rank;
+                        best_idx = i;
+                        best_merged = merged_id;
+                    }
+                }
+                if best_idx == usize::MAX || best_merged == EMPTY_U32 {
+                    break;
+                }
+                stack_ids[best_idx] = best_merged;
+                stack_ids.copy_within(best_idx + 2..len, best_idx + 1);
+                len -= 1;
+            }
+            out.extend_from_slice(&stack_ids[..len]);
+            return;
+        }
+
         // Map raw UTF-8 bytes directly to single-byte token IDs via O(1) LUT.
         scratch.ids.clear();
-        for b in text.bytes() {
+        for &b in bytes {
             if let Some(id) = self.byte_to_token[b as usize] {
                 scratch.ids.push(id);
             }
@@ -642,7 +784,7 @@ impl Tokenizer {
             return;
         }
 
-        // Fast in-place path for short words (< 32 symbols): zero heap/queue overhead.
+        // Fast in-place path when byte deletions shrink symbols under threshold.
         if n < BPE_HEAP_THRESHOLD {
             let ids = &mut scratch.ids;
             loop {
@@ -679,10 +821,14 @@ impl Tokenizer {
         scratch.prev.reserve(n);
         scratch.next.reserve(n);
         for i in 0..n {
-            scratch.prev.push(if i == 0 { EMPTY_U32 } else { (i - 1) as u32 });
             scratch
-                .next
-                .push(if i + 1 == n { EMPTY_U32 } else { (i + 1) as u32 });
+                .prev
+                .push(if i == 0 { EMPTY_U32 } else { (i - 1) as u32 });
+            scratch.next.push(if i + 1 == n {
+                EMPTY_U32
+            } else {
+                (i + 1) as u32
+            });
         }
         scratch.heap.clear();
         for i in 0..(n - 1) {
@@ -718,7 +864,8 @@ impl Tokenizer {
             scratch.next[left] = rr;
             if rr != EMPTY_U32 {
                 scratch.prev[rr as usize] = left_u32;
-                if let Some((next_rank, _)) = self.merges.get(merged_id, scratch.syms[rr as usize]) {
+                if let Some((next_rank, _)) = self.merges.get(merged_id, scratch.syms[rr as usize])
+                {
                     scratch.heap.push(Reverse((next_rank, left_u32)));
                 }
             }
@@ -778,9 +925,13 @@ impl Tokenizer {
                 }
             }
             let (ch, n1) = next_ch(i);
-            if is_letter(ch) || (!is_nl(ch) && !is_digit(ch) && n1 < len && is_letter(next_ch(n1).0))
+            if is_letter(ch)
+                || (!is_nl(ch) && !is_digit(ch) && n1 < len && is_letter(next_ch(n1).0))
             {
                 i = n1;
+                while i < len && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
                 while i < len {
                     let (c, ni) = next_ch(i);
                     if is_letter(c) {
@@ -825,11 +976,15 @@ impl Tokenizer {
                 if last_nl_end > start {
                     i = last_nl_end;
                 } else if j < len && j > n1 {
-                    let prev = text[start..j]
-                        .char_indices()
-                        .last()
-                        .map(|(o, _)| start + o)
-                        .unwrap_or(n1);
+                    let prev = if bytes[j - 1] < 0x80 {
+                        j - 1
+                    } else {
+                        text[start..j]
+                            .char_indices()
+                            .next_back()
+                            .map(|(o, _)| start + o)
+                            .unwrap_or(n1)
+                    };
                     i = prev.max(n1);
                 } else {
                     i = j;
@@ -890,7 +1045,7 @@ impl Tokenizer {
             } else {
                 i += 1;
             }
-            if let Ok(chunk) = core::str::from_utf8(&bytes[start..i]) {
+            if let Some(chunk) = text.get(start..i) {
                 self.bpe_encode_chunk(chunk, out, scratch);
             }
         }
@@ -911,11 +1066,9 @@ impl Tokenizer {
         None
     }
 
-    /// Appends encoded token IDs for `text` into `out`, reusing internal scratch buffers.
-    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
-        let mut scratch = BpeScratch::default();
+    fn encode_core(&self, text: &str, out: &mut Vec<u32>, scratch: &mut BpeScratch) {
         if self.special_tokens.is_empty() {
-            self.pretokenize_and_encode(text, out, &mut scratch);
+            self.pretokenize_and_encode(text, out, scratch);
             return;
         }
         let bytes = text.as_bytes();
@@ -923,20 +1076,17 @@ impl Tokenizer {
         let mut seg_start = 0usize;
         let mut pos = 0usize;
         if let Some(only_first) = self.special_single_first {
-            while pos < len {
-                if bytes[pos] != only_first {
-                    pos += 1;
-                    continue;
-                }
-                if let Some((tok_len, id)) = self.match_special_at(bytes, pos) {
-                    if pos > seg_start {
-                        self.pretokenize_and_encode(&text[seg_start..pos], out, &mut scratch);
+            while let Some(rel) = bytes[pos..].iter().position(|&b| b == only_first) {
+                let p = pos + rel;
+                if let Some((tok_len, id)) = self.match_special_at(bytes, p) {
+                    if p > seg_start {
+                        self.pretokenize_and_encode(&text[seg_start..p], out, scratch);
                     }
                     out.push(id);
-                    pos += tok_len;
+                    pos = p + tok_len;
                     seg_start = pos;
                 } else {
-                    pos += 1;
+                    pos = p + 1;
                 }
             }
         } else {
@@ -948,7 +1098,7 @@ impl Tokenizer {
                 }
                 if let Some((tok_len, id)) = self.match_special_at(bytes, pos) {
                     if pos > seg_start {
-                        self.pretokenize_and_encode(&text[seg_start..pos], out, &mut scratch);
+                        self.pretokenize_and_encode(&text[seg_start..pos], out, scratch);
                     }
                     out.push(id);
                     pos += tok_len;
@@ -959,8 +1109,19 @@ impl Tokenizer {
             }
         }
         if seg_start < len {
-            self.pretokenize_and_encode(&text[seg_start..], out, &mut scratch);
+            self.pretokenize_and_encode(&text[seg_start..], out, scratch);
         }
+    }
+
+    /// Appends encoded token IDs for `text` into `out`, reusing caller-owned `scratch`.
+    pub fn encode_with_scratch(&self, text: &str, out: &mut Vec<u32>, scratch: &mut EncodeScratch) {
+        self.encode_core(text, out, &mut scratch.bpe);
+    }
+
+    /// Appends encoded token IDs for `text` into `out`, reusing internal scratch buffers.
+    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
+        let mut scratch = BpeScratch::default();
+        self.encode_core(text, out, &mut scratch);
     }
 
     /// Encodes `text`, matching special tokens verbatim and BPE-encoding everything else.
@@ -968,6 +1129,196 @@ impl Tokenizer {
         let mut out = Vec::with_capacity(text.len() / 3 + 8);
         self.encode_into(text, &mut out);
         out
+    }
+
+    fn format_chat_turns_prompt(
+        &self,
+        system_prompt: &str,
+        tools_json: Option<&str>,
+        turns: ChatTurnsSource<'_>,
+        enable_thinking: bool,
+        prompt: &mut String,
+    ) {
+        let for_each_turn = |cb: &mut dyn FnMut(bool, &str)| match turns {
+            ChatTurnsSource::Pairs(pairs) => {
+                for &(is_user, text) in pairs {
+                    cb(is_user, text);
+                }
+            }
+            ChatTurnsSource::OpenAi(messages, ordered_indices) => {
+                for &idx in ordered_indices {
+                    let m = &messages[idx];
+                    match m.role {
+                        ChatRole::System | ChatRole::Developer => {}
+                        ChatRole::User | ChatRole::Tool => cb(true, m.content.as_str()),
+                        ChatRole::Assistant => cb(false, m.content.as_str()),
+                    }
+                }
+            }
+        };
+
+        if self.inkling2_user_id.is_some() {
+            let has_tools = tools_json.is_some_and(|s| !s.is_empty());
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+            {
+                prompt.push_str("<|message_system|>tool_declare<|content_xml|>");
+                prompt.push_str(tools);
+                prompt.push_str("<|end_message|>");
+            }
+            if !system_prompt.is_empty() {
+                prompt.push_str("<|message_system|><|content_text|>");
+                prompt.push_str(system_prompt);
+                prompt.push_str("<|end_message|>");
+            }
+            prompt.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+            if enable_thinking {
+                prompt.push_str("0.7");
+            } else {
+                prompt.push('0');
+            }
+            prompt.push_str("<|end_message|>");
+            for_each_turn(&mut |is_user, text| {
+                if is_user {
+                    prompt.push_str("<|message_user|><|content_text|>");
+                    prompt.push_str(text);
+                    prompt.push_str("<|end_message|>");
+                } else {
+                    prompt.push_str("<|message_model|><|content_text|>");
+                    prompt.push_str(text);
+                    prompt.push_str("<|end_message|><|content_model_end_sampling|>");
+                }
+            });
+            if !enable_thinking && !has_tools {
+                prompt.push_str("<|message_model|><|content_text|>");
+            }
+        } else if self.is_qwen4 && self.im_start_id.is_some() {
+            prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
+            prompt.push_str(if enable_thinking { "high" } else { "off" });
+            prompt.push('.');
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+            {
+                prompt.push_str("\n\n");
+                push_qwen4_tools_block(prompt, tools);
+            }
+            prompt.push_str("<|im_end|>\n");
+            if !system_prompt.is_empty() {
+                prompt.push_str("<|im_start|>system\n");
+                prompt.push_str(system_prompt);
+                prompt.push_str("<|im_end|>\n");
+            }
+            for_each_turn(&mut |is_user, text| {
+                if is_user {
+                    prompt.push_str("<|im_start|>user\n");
+                    prompt.push_str(text);
+                } else {
+                    prompt.push_str("<|im_start|>assistant\n<think></think>");
+                    prompt.push_str(text.trim());
+                }
+                prompt.push_str("<|im_end|>\n");
+            });
+            prompt.push_str("<|im_start|>assistant\n<think>");
+            if !enable_thinking {
+                prompt.push_str("</think>");
+            }
+        } else if self.im_start_id.is_some() {
+            prompt.push_str("<|im_start|>system\n");
+            prompt.push_str(system_prompt);
+            if let Some(tools) = tools_json
+                && !tools.is_empty()
+                && self.supports_xml_tools()
+            {
+                prompt.push_str("\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+                // Emit one JSON tool object per line matching MiniCPM5/ZeroApp-2B chat_template.
+                for_each_json_array_object(tools, |obj| {
+                    prompt.push_str(obj);
+                    prompt.push('\n');
+                });
+                prompt.push_str("</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
+            }
+            prompt.push_str("<|im_end|>\n");
+            for_each_turn(&mut |is_user, text| {
+                if is_user {
+                    prompt.push_str("<|im_start|>user\n");
+                    prompt.push_str(text);
+                } else {
+                    prompt.push_str("<|im_start|>assistant\n");
+                    if self.is_minicpm5 && !text.contains("<think>") && !text.contains("</think>") {
+                        prompt.push_str("<think>\n\n</think>\n\n");
+                    }
+                    prompt.push_str(text);
+                }
+                prompt.push_str("<|im_end|>\n");
+            });
+            prompt.push_str("<|im_start|>assistant\n");
+            if !enable_thinking
+                && (self.is_minicpm5
+                    || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            {
+                prompt.push_str("<think>\n\n</think>\n\n");
+            } else if enable_thinking && self.is_minicpm5 {
+                prompt.push_str("<think>\n");
+            }
+        } else {
+            // Generic Llama-3 / plain fallback
+            for_each_turn(&mut |is_user, text| {
+                if is_user {
+                    prompt.push_str("User: ");
+                } else {
+                    prompt.push_str("Assistant: ");
+                }
+                prompt.push_str(text);
+                prompt.push('\n');
+            });
+            prompt.push_str("Assistant:");
+        }
+    }
+
+    /// Formats and encodes a multi-turn conversation into `out_ids`, reusing `scratch`.
+    pub fn encode_chat_turns_into(
+        &self,
+        system_prompt: &str,
+        turns: &[(bool, &str)],
+        enable_thinking: bool,
+        out_ids: &mut Vec<u32>,
+        scratch: &mut EncodeScratch,
+    ) {
+        self.encode_chat_turns_with_tools_into(
+            system_prompt,
+            None,
+            turns,
+            enable_thinking,
+            out_ids,
+            scratch,
+        );
+    }
+
+    /// Formats and encodes a multi-turn conversation with optional tools into `out_ids`, reusing `scratch`.
+    pub fn encode_chat_turns_with_tools_into(
+        &self,
+        system_prompt: &str,
+        tools_json: Option<&str>,
+        turns: &[(bool, &str)],
+        enable_thinking: bool,
+        out_ids: &mut Vec<u32>,
+        scratch: &mut EncodeScratch,
+    ) {
+        scratch.prompt.clear();
+        out_ids.clear();
+        self.format_chat_turns_prompt(
+            system_prompt,
+            tools_json,
+            ChatTurnsSource::Pairs(turns),
+            enable_thinking,
+            &mut scratch.prompt,
+        );
+        if self.add_bos
+            && let Some(bos) = self.bos_id
+        {
+            out_ids.push(bos);
+        }
+        self.encode_core(&scratch.prompt, out_ids, &mut scratch.bpe);
     }
 
     /// Formats a multi-turn conversation in Inkling-2 or Qwen3 ChatML format.
@@ -991,130 +1342,260 @@ impl Tokenizer {
         turns: &[(bool, &str)],
         enable_thinking: bool,
     ) -> Vec<u32> {
-        let mut prompt = String::new();
-        if self.inkling2_user_id.is_some() {
-            let has_tools = tools_json.is_some_and(|s| !s.is_empty());
-            if let Some(tools) = tools_json
-                && !tools.is_empty()
-            {
-                prompt.push_str("<|message_system|>tool_declare<|content_xml|>");
-                prompt.push_str(tools);
-                prompt.push_str("<|end_message|>");
+        let est_chars: usize = system_prompt.len()
+            + tools_json.map_or(0, str::len)
+            + turns.iter().map(|(_, t)| t.len() + 48).sum::<usize>()
+            + 256;
+        let mut scratch = EncodeScratch {
+            prompt: String::with_capacity(est_chars),
+            ..EncodeScratch::default()
+        };
+        let mut ids = Vec::with_capacity(est_chars / 3 + 8);
+        self.encode_chat_turns_with_tools_into(
+            system_prompt,
+            tools_json,
+            turns,
+            enable_thinking,
+            &mut ids,
+            &mut scratch,
+        );
+        ids
+    }
+
+    /// Formats and encodes an OpenAI message list into `out_ids` with zero steady-state allocations.
+    pub fn encode_openai_messages_into(
+        &self,
+        messages: &[ChatMessage],
+        tools_json: Option<&str>,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+        out_ids: &mut Vec<u32>,
+        scratch: &mut EncodeScratch,
+    ) {
+        out_ids.clear();
+        scratch.prompt.clear();
+        scratch.ordered_indices.clear();
+        if messages.iter().any(|m| m.role == ChatRole::Tool) {
+            scratch.call_id_refs.clear();
+            scratch.pending_indices.clear();
+            let mut unresolved = false;
+            fn flush_pending(
+                ordered: &mut Vec<usize>,
+                pending: &mut Vec<(Option<usize>, usize)>,
+                unresolved: &mut bool,
+            ) {
+                if !*unresolved {
+                    pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
+                }
+                for (_, idx) in pending.drain(..) {
+                    ordered.push(idx);
+                }
+                *unresolved = false;
             }
-            if !system_prompt.is_empty() {
-                prompt.push_str("<|message_system|><|content_text|>");
-                prompt.push_str(system_prompt);
-                prompt.push_str("<|end_message|>");
-            }
-            prompt.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-            if enable_thinking {
-                prompt.push_str("0.7");
-            } else {
-                prompt.push('0');
-            }
-            prompt.push_str("<|end_message|>");
-            for &(is_user, text) in turns {
-                if is_user {
-                    prompt.push_str("<|message_user|><|content_text|>");
-                    prompt.push_str(text);
-                    prompt.push_str("<|end_message|>");
+            for (msg_idx, m) in messages.iter().enumerate() {
+                if m.role == ChatRole::Tool {
+                    let pos = m.tool_call_id.as_deref().and_then(|cid| {
+                        scratch
+                            .call_id_refs
+                            .iter()
+                            .position(|&(mi, ti)| messages[mi].tool_calls[ti].id == cid)
+                    });
+                    if pos.is_none() {
+                        unresolved = true;
+                    }
+                    scratch.pending_indices.push((pos, msg_idx));
                 } else {
-                    prompt.push_str("<|message_model|><|content_text|>");
-                    prompt.push_str(text);
-                    prompt.push_str("<|end_message|><|content_model_end_sampling|>");
+                    flush_pending(
+                        &mut scratch.ordered_indices,
+                        &mut scratch.pending_indices,
+                        &mut unresolved,
+                    );
+                    if m.role == ChatRole::Assistant {
+                        scratch.call_id_refs.clear();
+                        for (ti, tc) in m.tool_calls.iter().enumerate() {
+                            if !tc.id.is_empty() {
+                                scratch.call_id_refs.push((msg_idx, ti));
+                            }
+                        }
+                    }
+                    scratch.ordered_indices.push(msg_idx);
                 }
             }
-            if !enable_thinking && !has_tools {
-                prompt.push_str("<|message_model|><|content_text|>");
-            }
-        } else if self.is_qwen4 && self.im_start_id.is_some() {
-            prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
-            prompt.push_str(if enable_thinking { "high" } else { "off" });
-            prompt.push('.');
-            if let Some(tools) = tools_json
-                && !tools.is_empty()
-            {
-                prompt.push_str("\n\n");
-                push_qwen4_tools_block(&mut prompt, tools);
-            }
-            prompt.push_str("<|im_end|>\n");
-            if !system_prompt.is_empty() {
-                prompt.push_str("<|im_start|>system\n");
-                prompt.push_str(system_prompt);
-                prompt.push_str("<|im_end|>\n");
-            }
-            for &(is_user, text) in turns {
-                if is_user {
-                    prompt.push_str("<|im_start|>user\n");
-                    prompt.push_str(text);
+            flush_pending(
+                &mut scratch.ordered_indices,
+                &mut scratch.pending_indices,
+                &mut unresolved,
+            );
+        } else {
+            scratch.ordered_indices.extend(0..messages.len());
+        }
+
+        let effort = match reasoning_effort {
+            Some(e @ ("xhigh" | "high" | "low" | "off")) => e,
+            _ => {
+                if enable_thinking {
+                    "high"
                 } else {
-                    prompt.push_str("<|im_start|>assistant\n<think></think>");
-                    prompt.push_str(text.trim());
+                    "off"
                 }
-                prompt.push_str("<|im_end|>\n");
             }
-            prompt.push_str("<|im_start|>assistant\n<think>");
-            if !enable_thinking {
-                prompt.push_str("</think>");
+        };
+        let has_tools = tools_json.is_some_and(|s| !s.trim().is_empty());
+
+        if self.is_qwen4 && self.im_start_id.is_some() {
+            scratch
+                .prompt
+                .push_str("<|im_start|>system\nReasoning effort is set to ");
+            scratch.prompt.push_str(effort);
+            scratch.prompt.push('.');
+            if let Some(tools) = tools_json
+                && has_tools
+            {
+                scratch.prompt.push_str("\n\n");
+                push_qwen4_tools_block(&mut scratch.prompt, tools);
+            }
+            scratch.prompt.push_str("<|im_end|>\n");
+            for &idx in &scratch.ordered_indices {
+                let m = &messages[idx];
+                match m.role {
+                    ChatRole::System | ChatRole::Developer => {
+                        scratch.prompt.push_str("<|im_start|>system\n");
+                        scratch.prompt.push_str(&m.content);
+                        scratch.prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::User => {
+                        scratch.prompt.push_str("<|im_start|>user\n");
+                        scratch.prompt.push_str(&m.content);
+                        scratch.prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Assistant => {
+                        scratch.prompt.push_str("<|im_start|>assistant\n<think>");
+                        if let Some(r) = m.reasoning.as_deref().map(str::trim)
+                            && !r.is_empty()
+                        {
+                            scratch.prompt.push_str(r);
+                        }
+                        scratch.prompt.push_str("</think>");
+                        scratch.prompt.push_str(&m.content);
+                        if !m.tool_calls.is_empty() {
+                            push_qwen4_tool_calls(&mut scratch.prompt, &m.tool_calls);
+                        }
+                        scratch.prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Tool => {
+                        scratch.prompt.push_str("<|im_start|>tool\n");
+                        scratch.prompt.push_str(&m.content);
+                        scratch.prompt.push_str("\n<|im_end|>\n");
+                    }
+                }
+            }
+            scratch.prompt.push_str("<|im_start|>assistant\n<think>");
+            if effort == "off" {
+                scratch.prompt.push_str("</think>");
             }
         } else if self.im_start_id.is_some() {
-            prompt.push_str("<|im_start|>system\n");
-            prompt.push_str(system_prompt);
-            if let Some(tools) = tools_json
-                && !tools.is_empty()
-                && self.supports_xml_tools()
-            {
-                prompt.push_str("\n\n# Tools\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
-                // Emit one JSON tool object per line matching MiniCPM5/ZeroApp-2B chat_template.
-                for obj in split_json_array_objects(tools) {
-                    prompt.push_str(obj);
-                    prompt.push('\n');
-                }
-                prompt.push_str("</tools>\n\nTool usage guidelines:\n- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.\n- When calling a function, return an XML object within <function ... </function> using:\n<function name=\"function-name\"><param name=\"param-name\">param-value</param></function>\n- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name=\"param-name\"><![CDATA[...multi-line value...]]></param>");
-            }
-            prompt.push_str("<|im_end|>\n");
-            for &(is_user, text) in turns {
-                if is_user {
-                    prompt.push_str("<|im_start|>user\n");
-                    prompt.push_str(text);
-                } else {
-                    prompt.push_str("<|im_start|>assistant\n");
-                    if self.is_minicpm5 && !text.contains("<think>") && !text.contains("</think>") {
-                        prompt.push_str("<think>\n\n</think>\n\n");
+            let mut emitted_tools = false;
+            for (pos, &idx) in scratch.ordered_indices.iter().enumerate() {
+                let m = &messages[idx];
+                match m.role {
+                    ChatRole::System | ChatRole::Developer => {
+                        scratch.prompt.push_str("<|im_start|>system\n");
+                        scratch.prompt.push_str(&m.content);
+                        if !emitted_tools
+                            && pos == 0
+                            && let Some(tools) = tools_json
+                            && has_tools
+                        {
+                            emitted_tools = true;
+                            push_chatml_json_tools(&mut scratch.prompt, tools);
+                        }
+                        scratch.prompt.push_str("<|im_end|>\n");
                     }
-                    prompt.push_str(text);
+                    ChatRole::User => {
+                        if !emitted_tools
+                            && let Some(tools) = tools_json
+                            && has_tools
+                        {
+                            emitted_tools = true;
+                            scratch
+                                .prompt
+                                .push_str("<|im_start|>system\nYou are a helpful assistant.");
+                            push_chatml_json_tools(&mut scratch.prompt, tools);
+                            scratch.prompt.push_str("<|im_end|>\n");
+                        }
+                        scratch.prompt.push_str("<|im_start|>user\n");
+                        scratch.prompt.push_str(&m.content);
+                        scratch.prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Assistant => {
+                        scratch.prompt.push_str("<|im_start|>assistant\n");
+                        if !m.content.is_empty() {
+                            scratch.prompt.push_str(&m.content);
+                        }
+                        for tc in &m.tool_calls {
+                            scratch.prompt.push_str("\n<tool_call>\n{\"name\":\"");
+                            scratch.prompt.push_str(&tc.name);
+                            scratch.prompt.push_str("\",\"arguments\":");
+                            let args = tc.raw_arguments.trim();
+                            scratch
+                                .prompt
+                                .push_str(if args.is_empty() { "{}" } else { args });
+                            scratch.prompt.push_str("}\n</tool_call>");
+                        }
+                        scratch.prompt.push_str("<|im_end|>\n");
+                    }
+                    ChatRole::Tool => {
+                        scratch
+                            .prompt
+                            .push_str("<|im_start|>user\n<tool_response>\n");
+                        scratch.prompt.push_str(&m.content);
+                        scratch.prompt.push_str("\n</tool_response><|im_end|>\n");
+                    }
                 }
-                prompt.push_str("<|im_end|>\n");
             }
-            prompt.push_str("<|im_start|>assistant\n");
-            if !enable_thinking
-                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            if !emitted_tools
+                && let Some(tools) = tools_json
+                && has_tools
             {
-                prompt.push_str("<think>\n\n</think>\n\n");
-            } else if enable_thinking && self.is_minicpm5 {
-                prompt.push_str("<think>\n");
+                scratch
+                    .prompt
+                    .push_str("<|im_start|>system\nYou are a helpful assistant.");
+                push_chatml_json_tools(&mut scratch.prompt, tools);
+                scratch.prompt.push_str("<|im_end|>\n");
+            }
+            scratch.prompt.push_str("<|im_start|>assistant\n");
+            if !enable_thinking
+                && (self.is_minicpm5
+                    || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+            {
+                scratch.prompt.push_str("<think>\n\n</think>\n\n");
             }
         } else {
-            // Generic Llama-3 / plain fallback
-            for &(is_user, text) in turns {
-                if is_user {
-                    prompt.push_str("User: ");
-                } else {
-                    prompt.push_str("Assistant: ");
+            scratch.sys_buf.clear();
+            for &idx in &scratch.ordered_indices {
+                let m = &messages[idx];
+                if matches!(m.role, ChatRole::System | ChatRole::Developer) {
+                    if !scratch.sys_buf.is_empty() {
+                        scratch.sys_buf.push('\n');
+                    }
+                    scratch.sys_buf.push_str(&m.content);
                 }
-                prompt.push_str(text);
-                prompt.push('\n');
             }
-            prompt.push_str("Assistant:");
+            self.format_chat_turns_prompt(
+                &scratch.sys_buf,
+                tools_json,
+                ChatTurnsSource::OpenAi(messages, &scratch.ordered_indices),
+                enable_thinking,
+                &mut scratch.prompt,
+            );
         }
-        let mut ids = Vec::with_capacity(prompt.len() / 3 + 8);
+
         if self.add_bos
             && let Some(bos) = self.bos_id
         {
-            ids.push(bos);
+            out_ids.push(bos);
         }
-        self.encode_into(&prompt, &mut ids);
-        ids
+        self.encode_core(&scratch.prompt, out_ids, &mut scratch.bpe);
     }
 
     /// Encodes a full OpenAI-format message list (`system`, `developer`, `user`, `assistant`, `tool`)
@@ -1126,207 +1607,36 @@ impl Tokenizer {
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
     ) -> Vec<u32> {
-        let mut ordered: Vec<&ChatMessage> = Vec::with_capacity(messages.len());
-        let mut call_ids: Vec<&str> = Vec::new();
-        let mut pending: Vec<(Option<usize>, &ChatMessage)> = Vec::new();
-        let mut unresolved = false;
-        fn flush_pending<'a>(
-            ordered: &mut Vec<&'a ChatMessage>,
-            pending: &mut Vec<(Option<usize>, &'a ChatMessage)>,
-            unresolved: &mut bool,
-        ) {
-            if !*unresolved {
-                pending.sort_by_key(|(pos, _)| pos.unwrap_or(usize::MAX));
-            }
-            for (_, m) in pending.drain(..) {
-                ordered.push(m);
-            }
-            *unresolved = false;
-        }
-        for m in messages {
-            if m.role == ChatRole::Tool {
-                let pos = m.tool_call_id.as_deref().and_then(|cid| {
-                    call_ids.iter().position(|&id| id == cid)
-                });
-                if pos.is_none() {
-                    unresolved = true;
-                }
-                pending.push((pos, m));
-            } else {
-                flush_pending(&mut ordered, &mut pending, &mut unresolved);
-                if m.role == ChatRole::Assistant {
-                    call_ids.clear();
-                    for tc in &m.tool_calls {
-                        if !tc.id.is_empty() {
-                            call_ids.push(tc.id.as_str());
-                        }
-                    }
-                }
-                ordered.push(m);
-            }
-        }
-        flush_pending(&mut ordered, &mut pending, &mut unresolved);
-
-        let effort = match reasoning_effort {
-            Some(e @ ("xhigh" | "high" | "low" | "off")) => e,
-            _ => if enable_thinking { "high" } else { "off" },
+        let est_chars: usize = tools_json.map_or(0, str::len)
+            + messages
+                .iter()
+                .map(|m| m.content.len() + m.reasoning.as_ref().map_or(0, String::len) + 48)
+                .sum::<usize>()
+            + 256;
+        let mut scratch = EncodeScratch {
+            prompt: String::with_capacity(est_chars),
+            ..EncodeScratch::default()
         };
-        let has_tools = tools_json.is_some_and(|s| !s.trim().is_empty());
-        let mut prompt = String::new();
-
-        if self.is_qwen4 && self.im_start_id.is_some() {
-            prompt.push_str("<|im_start|>system\nReasoning effort is set to ");
-            prompt.push_str(effort);
-            prompt.push('.');
-            if let Some(tools) = tools_json
-                && has_tools
-            {
-                prompt.push_str("\n\n");
-                push_qwen4_tools_block(&mut prompt, tools);
-            }
-            prompt.push_str("<|im_end|>\n");
-            for m in ordered {
-                match m.role {
-                    ChatRole::System | ChatRole::Developer => {
-                        prompt.push_str("<|im_start|>system\n");
-                        prompt.push_str(&m.content);
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::User => {
-                        prompt.push_str("<|im_start|>user\n");
-                        prompt.push_str(&m.content);
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::Assistant => {
-                        prompt.push_str("<|im_start|>assistant\n<think>");
-                        if let Some(r) = m.reasoning.as_deref().map(str::trim)
-                            && !r.is_empty()
-                        {
-                            prompt.push_str(r);
-                        }
-                        prompt.push_str("</think>");
-                        prompt.push_str(&m.content);
-                        if !m.tool_calls.is_empty() {
-                            push_qwen4_tool_calls(&mut prompt, &m.tool_calls);
-                        }
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::Tool => {
-                        prompt.push_str("<|im_start|>tool\n");
-                        prompt.push_str(&m.content);
-                        prompt.push_str("\n<|im_end|>\n");
-                    }
-                }
-            }
-            prompt.push_str("<|im_start|>assistant\n<think>");
-            if effort == "off" {
-                prompt.push_str("</think>");
-            }
-        } else if self.im_start_id.is_some() {
-            let mut emitted_tools = false;
-            for (idx, m) in ordered.iter().enumerate() {
-                match m.role {
-                    ChatRole::System | ChatRole::Developer => {
-                        prompt.push_str("<|im_start|>system\n");
-                        prompt.push_str(&m.content);
-                        if !emitted_tools
-                            && idx == 0
-                            && let Some(tools) = tools_json
-                            && has_tools
-                        {
-                            emitted_tools = true;
-                            push_chatml_json_tools(&mut prompt, tools);
-                        }
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::User => {
-                        if !emitted_tools
-                            && let Some(tools) = tools_json
-                            && has_tools
-                        {
-                            emitted_tools = true;
-                            prompt.push_str("<|im_start|>system\nYou are a helpful assistant.");
-                            push_chatml_json_tools(&mut prompt, tools);
-                            prompt.push_str("<|im_end|>\n");
-                        }
-                        prompt.push_str("<|im_start|>user\n");
-                        prompt.push_str(&m.content);
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::Assistant => {
-                        prompt.push_str("<|im_start|>assistant\n");
-                        if !m.content.is_empty() {
-                            prompt.push_str(&m.content);
-                        }
-                        for tc in &m.tool_calls {
-                            prompt.push_str("\n<tool_call>\n{\"name\":\"");
-                            prompt.push_str(&tc.name);
-                            prompt.push_str("\",\"arguments\":");
-                            let args = tc.raw_arguments.trim();
-                            prompt.push_str(if args.is_empty() { "{}" } else { args });
-                            prompt.push_str("}\n</tool_call>");
-                        }
-                        prompt.push_str("<|im_end|>\n");
-                    }
-                    ChatRole::Tool => {
-                        prompt.push_str("<|im_start|>user\n<tool_response>\n");
-                        prompt.push_str(&m.content);
-                        prompt.push_str("\n</tool_response><|im_end|>\n");
-                    }
-                }
-            }
-            if !emitted_tools
-                && let Some(tools) = tools_json
-                && has_tools
-            {
-                prompt.push_str("<|im_start|>system\nYou are a helpful assistant.");
-                push_chatml_json_tools(&mut prompt, tools);
-                prompt.push_str("<|im_end|>\n");
-            }
-            prompt.push_str("<|im_start|>assistant\n");
-            if !enable_thinking
-                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
-            {
-                prompt.push_str("<think>\n\n</think>\n\n");
-            }
-        } else {
-            let mut sys = String::new();
-            let mut turns: Vec<(bool, &str)> = Vec::new();
-            for m in &ordered {
-                match m.role {
-                    ChatRole::System | ChatRole::Developer => {
-                        if !sys.is_empty() {
-                            sys.push('\n');
-                        }
-                        sys.push_str(&m.content);
-                    }
-                    ChatRole::User | ChatRole::Tool => turns.push((true, m.content.as_str())),
-                    ChatRole::Assistant => turns.push((false, m.content.as_str())),
-                }
-            }
-            return self.encode_chat_turns_with_tools(&sys, tools_json, &turns, enable_thinking);
-        }
-
-        let mut ids = Vec::with_capacity(prompt.len() / 3 + 8);
-        if self.add_bos
-            && let Some(bos) = self.bos_id
-        {
-            ids.push(bos);
-        }
-        self.encode_into(&prompt, &mut ids);
+        let mut ids = Vec::with_capacity(est_chars / 3 + 8);
+        self.encode_openai_messages_into(
+            messages,
+            tools_json,
+            enable_thinking,
+            reasoning_effort,
+            &mut ids,
+            &mut scratch,
+        );
         ids
     }
 
-    /// Encodes only the incremental suffix needed to append a new user turn directly onto an
-    /// active KV cache without re-prefilling earlier conversation history.
-    pub fn encode_next_user_turn_delta(
+    fn format_next_user_turn_delta(
         &self,
         last_kv_token: Option<u32>,
         user_text: &str,
         enable_thinking: bool,
         has_tools: bool,
-    ) -> Vec<u32> {
-        let mut s = String::new();
+        s: &mut String,
+    ) {
         if self.inkling2_user_id.is_some() {
             if last_kv_token != self.inkling2_end_sampling_id {
                 if last_kv_token != self.inkling2_end_message_id {
@@ -1358,7 +1668,8 @@ impl Tokenizer {
             s.push_str(user_text);
             s.push_str("<|im_end|>\n<|im_start|>assistant\n");
             if !enable_thinking
-                && (self.is_minicpm5 || (self.think_start_id.is_some() && self.think_end_id.is_some()))
+                && (self.is_minicpm5
+                    || (self.think_start_id.is_some() && self.think_end_id.is_some()))
             {
                 s.push_str("<think>\n\n</think>\n\n");
             } else if enable_thinking && self.is_minicpm5 {
@@ -1369,19 +1680,63 @@ impl Tokenizer {
             s.push_str(user_text);
             s.push_str("\nAssistant:");
         }
-        self.encode(&s)
     }
 
-    /// Encodes an Inkling-2 `<|message_tool|>` or MiniCPM5/ZeroApp `<tool_response>` delta
-    /// to append directly onto the live KV cache right after a model tool invocation.
-    pub fn encode_tool_result_delta(
+    /// Appends the incremental user-turn suffix into `out_ids` with zero steady-state allocations.
+    pub fn encode_next_user_turn_delta_into(
+        &self,
+        last_kv_token: Option<u32>,
+        user_text: &str,
+        enable_thinking: bool,
+        has_tools: bool,
+        out_ids: &mut Vec<u32>,
+        scratch: &mut EncodeScratch,
+    ) {
+        scratch.prompt.clear();
+        out_ids.clear();
+        self.format_next_user_turn_delta(
+            last_kv_token,
+            user_text,
+            enable_thinking,
+            has_tools,
+            &mut scratch.prompt,
+        );
+        self.encode_core(&scratch.prompt, out_ids, &mut scratch.bpe);
+    }
+
+    /// Encodes only the incremental suffix needed to append a new user turn directly onto an
+    /// active KV cache without re-prefilling earlier conversation history.
+    pub fn encode_next_user_turn_delta(
+        &self,
+        last_kv_token: Option<u32>,
+        user_text: &str,
+        enable_thinking: bool,
+        has_tools: bool,
+    ) -> Vec<u32> {
+        let mut scratch = EncodeScratch {
+            prompt: String::with_capacity(user_text.len() + 128),
+            ..EncodeScratch::default()
+        };
+        let mut ids = Vec::with_capacity(user_text.len() / 3 + 32);
+        self.encode_next_user_turn_delta_into(
+            last_kv_token,
+            user_text,
+            enable_thinking,
+            has_tools,
+            &mut ids,
+            &mut scratch,
+        );
+        ids
+    }
+
+    fn format_tool_result_delta(
         &self,
         last_kv_token: Option<u32>,
         tool_name: &str,
         result_text: &str,
         enable_thinking: bool,
-    ) -> Vec<u32> {
-        let mut s = String::new();
+        s: &mut String,
+    ) {
         if self.inkling2_user_id.is_some() {
             if last_kv_token != self.inkling2_end_sampling_id {
                 if last_kv_token != self.inkling2_end_message_id {
@@ -1417,7 +1772,55 @@ impl Tokenizer {
                 s.push_str("<think>\n");
             }
         }
-        self.encode(&s)
+    }
+
+    /// Encodes a tool result delta into `out_ids` with zero steady-state allocations.
+    pub fn encode_tool_result_delta_into(
+        &self,
+        last_kv_token: Option<u32>,
+        tool_name: &str,
+        result_text: &str,
+        enable_thinking: bool,
+        out_ids: &mut Vec<u32>,
+        scratch: &mut EncodeScratch,
+    ) {
+        scratch.prompt.clear();
+        out_ids.clear();
+        self.format_tool_result_delta(
+            last_kv_token,
+            tool_name,
+            result_text,
+            enable_thinking,
+            &mut scratch.prompt,
+        );
+        if !scratch.prompt.is_empty() {
+            self.encode_core(&scratch.prompt, out_ids, &mut scratch.bpe);
+        }
+    }
+
+    /// Encodes an Inkling-2 `<|message_tool|>` or MiniCPM5/ZeroApp `<tool_response>` delta
+    /// to append directly onto the live KV cache right after a model tool invocation.
+    pub fn encode_tool_result_delta(
+        &self,
+        last_kv_token: Option<u32>,
+        tool_name: &str,
+        result_text: &str,
+        enable_thinking: bool,
+    ) -> Vec<u32> {
+        let mut scratch = EncodeScratch {
+            prompt: String::with_capacity(tool_name.len() + result_text.len() + 144),
+            ..EncodeScratch::default()
+        };
+        let mut ids = Vec::new();
+        self.encode_tool_result_delta_into(
+            last_kv_token,
+            tool_name,
+            result_text,
+            enable_thinking,
+            &mut ids,
+            &mut scratch,
+        );
+        ids
     }
 
     /// Appends raw UTF-8 bytes decoded from `id` into `out` without intermediate allocation.
@@ -1426,6 +1829,17 @@ impl Tokenizer {
             return;
         };
         if self.is_special_id(id) {
+            return;
+        }
+        let raw = tok.as_bytes();
+        if tok.is_ascii() {
+            out.extend_from_slice(raw);
+            return;
+        }
+        if raw.starts_with(&[0xC4, 0xA0]) && tok[2..].is_ascii() {
+            out.reserve(raw.len() - 1);
+            out.push(b' ');
+            out.extend_from_slice(&raw[2..]);
             return;
         }
         out.reserve(tok.len());
@@ -1440,6 +1854,37 @@ impl Tokenizer {
         }
     }
 
+    /// Decodes a sequence of token IDs into `out` using caller-owned `byte_scratch` and `decoder`.
+    pub fn decode_tokens_into(
+        &self,
+        ids: &[u32],
+        byte_scratch: &mut Vec<u8>,
+        decoder: &mut Utf8StreamDecoder,
+        out: &mut String,
+    ) {
+        byte_scratch.clear();
+        for &id in ids {
+            let Some(tok) = self.vocab.get(id as usize) else {
+                continue;
+            };
+            if self.is_special_id(id) {
+                continue;
+            }
+            if byte_scratch.capacity() > 0
+                && !byte_scratch.is_empty()
+                && byte_scratch.len() + tok.len() > byte_scratch.capacity()
+            {
+                decoder.push_bytes_into(byte_scratch, out);
+                byte_scratch.clear();
+            }
+            self.decode_token_bytes_into(id, byte_scratch);
+        }
+        if !byte_scratch.is_empty() {
+            decoder.push_bytes_into(byte_scratch, out);
+            byte_scratch.clear();
+        }
+    }
+
     /// Decodes a single token ID to raw UTF-8 bytes.
     pub fn decode_token_bytes(&self, id: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
@@ -1448,7 +1893,10 @@ impl Tokenizer {
     }
 
     pub fn token_str_raw(&self, id: u32) -> &str {
-        self.vocab.get(id as usize).map(|s| s.as_str()).unwrap_or("")
+        self.vocab
+            .get(id as usize)
+            .map(|s| s.as_str())
+            .unwrap_or("")
     }
 }
 
@@ -1459,35 +1907,84 @@ pub struct Utf8StreamDecoder {
 }
 
 impl Utf8StreamDecoder {
-    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
-        self.pending.extend_from_slice(bytes);
-        let mut out = String::new();
-        loop {
-            match core::str::from_utf8(&self.pending) {
+    /// Decodes `bytes` into `out` (appending), buffering any incomplete trailing UTF-8 sequence.
+    pub fn push_bytes_into(&mut self, bytes: &[u8], out: &mut String) {
+        let mut rem = bytes;
+        while !self.pending.is_empty() {
+            if !rem.is_empty() && self.pending.len() < 4 {
+                let need = (4 - self.pending.len()).min(rem.len());
+                self.pending.extend_from_slice(&rem[..need]);
+                rem = &rem[need..];
+            }
+            let mut cur = 0usize;
+            loop {
+                let slice = &self.pending[cur..];
+                if slice.is_empty() {
+                    self.pending.clear();
+                    break;
+                }
+                match core::str::from_utf8(slice) {
+                    Ok(valid) => {
+                        out.push_str(valid);
+                        self.pending.clear();
+                        break;
+                    }
+                    Err(e) => {
+                        let valid_len = e.valid_up_to();
+                        if valid_len > 0 {
+                            if let Ok(s) = core::str::from_utf8(&slice[..valid_len]) {
+                                out.push_str(s);
+                            }
+                            cur += valid_len;
+                        }
+                        if let Some(err_len) = e.error_len() {
+                            out.push('\u{FFFD}');
+                            cur += err_len;
+                        } else {
+                            self.pending.copy_within(cur.., 0);
+                            self.pending.truncate(self.pending.len() - cur);
+                            if rem.is_empty() {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if rem.is_empty() {
+                return;
+            }
+        }
+
+        while !rem.is_empty() {
+            match core::str::from_utf8(rem) {
                 Ok(valid) => {
                     out.push_str(valid);
-                    self.pending.clear();
                     break;
                 }
                 Err(e) => {
                     let valid_len = e.valid_up_to();
                     if valid_len > 0 {
-                        if let Ok(s) = core::str::from_utf8(&self.pending[..valid_len]) {
+                        if let Ok(s) = core::str::from_utf8(&rem[..valid_len]) {
                             out.push_str(s);
                         }
-                        self.pending.drain(..valid_len);
+                        rem = &rem[valid_len..];
                     }
                     if let Some(err_len) = e.error_len() {
-                        // Invalid byte sequence: skip and emit replacement char.
                         out.push('\u{FFFD}');
-                        self.pending.drain(..err_len);
+                        rem = &rem[err_len..];
                     } else {
-                        // Incomplete multi-byte char at end: wait for next token.
+                        self.pending.extend_from_slice(rem);
                         break;
                     }
                 }
             }
         }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        let mut out = String::new();
+        self.push_bytes_into(bytes, &mut out);
         out
     }
 

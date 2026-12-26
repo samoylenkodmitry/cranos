@@ -450,54 +450,61 @@ impl<'a> Cursor<'a> {
                     5 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
                         let raw = self.take(byte_len)?;
-                        let mut v = Vec::with_capacity(count);
-                        for c in raw.as_chunks::<4>().0 {
-                            v.push(i32::from_le_bytes(*c));
-                        }
+                        let v: Vec<i32> = raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| i32::from_le_bytes(*c))
+                            .collect();
                         Ok(GgufValue::I32Array(v))
                     }
                     4 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
                         let raw = self.take(byte_len)?;
-                        let mut v = Vec::with_capacity(count);
-                        for c in raw.as_chunks::<4>().0 {
-                            v.push(u32::from_le_bytes(*c));
-                        }
+                        let v: Vec<u32> = raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| u32::from_le_bytes(*c))
+                            .collect();
                         Ok(GgufValue::U32Array(v))
                     }
                     6 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
                         let raw = self.take(byte_len)?;
-                        let mut v = Vec::with_capacity(count);
-                        for c in raw.as_chunks::<4>().0 {
-                            v.push(f32::from_le_bytes(*c));
-                        }
+                        let v: Vec<f32> = raw
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|c| f32::from_le_bytes(*c))
+                            .collect();
                         Ok(GgufValue::F32Array(v))
                     }
                     7 if keep => {
                         let raw = self.take(count)?;
-                        let mut v = Vec::with_capacity(count);
-                        for &b in raw {
-                            v.push(b != 0);
-                        }
+                        let v: Vec<bool> = raw.iter().map(|&b| b != 0).collect();
                         Ok(GgufValue::BoolArray(v))
                     }
                     10 if keep => {
                         let byte_len = count.checked_mul(8).ok_or("gguf array overflow")?;
                         let raw = self.take(byte_len)?;
-                        let mut v = Vec::with_capacity(count);
-                        for c in raw.as_chunks::<8>().0 {
-                            v.push(u64::from_le_bytes(*c));
-                        }
+                        let v: Vec<u64> = raw
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| u64::from_le_bytes(*c))
+                            .collect();
                         Ok(GgufValue::U64Array(v))
                     }
                     11 if keep => {
                         let byte_len = count.checked_mul(8).ok_or("gguf array overflow")?;
                         let raw = self.take(byte_len)?;
-                        let mut v = Vec::with_capacity(count);
-                        for c in raw.as_chunks::<8>().0 {
-                            v.push(i64::from_le_bytes(*c));
-                        }
+                        let v: Vec<i64> = raw
+                            .as_chunks::<8>()
+                            .0
+                            .iter()
+                            .map(|c| i64::from_le_bytes(*c))
+                            .collect();
                         Ok(GgufValue::I64Array(v))
                     }
                     _ => {
@@ -655,8 +662,14 @@ impl<'a> GgufFile<'a> {
     #[inline]
     pub fn tensor_bytes(&self, name: &str) -> Option<(&TensorInfo, &'a [u8])> {
         let info = self.tensors.get(name)?;
-        let slice = &self.data[info.data_offset..info.data_offset + info.byte_len];
+        let end = info.data_offset.checked_add(info.byte_len)?;
+        let slice = self.data.get(info.data_offset..end)?;
         Some((info, slice))
+    }
+
+    #[inline]
+    pub fn get_u32(&self, key: &str) -> Option<u32> {
+        self.get_u64(key).and_then(|v| u32::try_from(v).ok())
     }
 
     pub fn get_u64(&self, key: &str) -> Option<u64> {
@@ -675,30 +688,150 @@ impl<'a> GgufFile<'a> {
         self.kv.get(key).and_then(|v| v.as_bool())
     }
 
-    pub fn get_u32_or_array(&self, key: &str, len: usize) -> Option<Vec<u32>> {
+    #[inline]
+    pub fn get_u32_slice(&self, key: &str) -> Option<&[u32]> {
         match self.kv.get(key)? {
-            GgufValue::U32Array(v) => Some(v.clone()),
-            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x as u32).collect()),
-            other => other.as_u64().map(|x| vec![x as u32; len]),
+            GgufValue::U32Array(v) => Some(v.as_slice()),
+            _ => None,
         }
+    }
+
+    #[inline]
+    pub fn get_i32_slice(&self, key: &str) -> Option<&[i32]> {
+        match self.kv.get(key)? {
+            GgufValue::I32Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_u64_slice(&self, key: &str) -> Option<&[u64]> {
+        match self.kv.get(key)? {
+            GgufValue::U64Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_i64_slice(&self, key: &str) -> Option<&[i64]> {
+        match self.kv.get(key)? {
+            GgufValue::I64Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_f32_slice(&self, key: &str) -> Option<&[f32]> {
+        match self.kv.get(key)? {
+            GgufValue::F32Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_bool_slice(&self, key: &str) -> Option<&[bool]> {
+        match self.kv.get(key)? {
+            GgufValue::BoolArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_str_slice(&self, key: &str) -> Option<&[&'a str]> {
+        match self.kv.get(key)? {
+            GgufValue::StrArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Writes a `u32` array (or replicated scalar of length `len`) into `out`, reusing capacity.
+    pub fn read_u32_or_array_into(&self, key: &str, len: usize, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        let Some(val) = self.kv.get(key) else {
+            return false;
+        };
+        match val {
+            GgufValue::U32Array(v) => {
+                out.extend_from_slice(v);
+                true
+            }
+            GgufValue::I32Array(v) => {
+                out.extend(v.iter().map(|&x| x as u32));
+                true
+            }
+            other => match other.as_u64() {
+                Some(x) => {
+                    out.resize(len, x as u32);
+                    true
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Writes a `u64` array from integer array metadata into `out`, reusing capacity.
+    pub fn read_u64_array_into(&self, key: &str, out: &mut Vec<u64>) -> bool {
+        out.clear();
+        let Some(val) = self.kv.get(key) else {
+            return false;
+        };
+        match val {
+            GgufValue::U64Array(v) => {
+                out.extend_from_slice(v);
+                true
+            }
+            GgufValue::I64Array(v) => {
+                out.extend(v.iter().map(|&x| x as u64));
+                true
+            }
+            GgufValue::U32Array(v) => {
+                out.extend(v.iter().map(|&x| x as u64));
+                true
+            }
+            GgufValue::I32Array(v) => {
+                out.extend(v.iter().map(|&x| x as u64));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes a `bool` array (or non-zero integer array) into `out`, reusing capacity.
+    pub fn read_bool_array_into(&self, key: &str, out: &mut Vec<bool>) -> bool {
+        out.clear();
+        let Some(val) = self.kv.get(key) else {
+            return false;
+        };
+        match val {
+            GgufValue::BoolArray(v) => {
+                out.extend_from_slice(v);
+                true
+            }
+            GgufValue::U32Array(v) => {
+                out.extend(v.iter().map(|&x| x != 0));
+                true
+            }
+            GgufValue::I32Array(v) => {
+                out.extend(v.iter().map(|&x| x != 0));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn get_u32_or_array(&self, key: &str, len: usize) -> Option<Vec<u32>> {
+        let mut out = Vec::new();
+        self.read_u32_or_array_into(key, len, &mut out)
+            .then_some(out)
     }
 
     pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
-        match self.kv.get(key)? {
-            GgufValue::U64Array(v) => Some(v.clone()),
-            GgufValue::I64Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
-            GgufValue::U32Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
-            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x as u64).collect()),
-            _ => None,
-        }
+        let mut out = Vec::new();
+        self.read_u64_array_into(key, &mut out).then_some(out)
     }
 
     pub fn get_bool_array(&self, key: &str) -> Option<Vec<bool>> {
-        match self.kv.get(key)? {
-            GgufValue::BoolArray(v) => Some(v.clone()),
-            GgufValue::U32Array(v) => Some(v.iter().map(|&x| x != 0).collect()),
-            GgufValue::I32Array(v) => Some(v.iter().map(|&x| x != 0).collect()),
-            _ => None,
-        }
+        let mut out = Vec::new();
+        self.read_bool_array_into(key, &mut out).then_some(out)
     }
 }

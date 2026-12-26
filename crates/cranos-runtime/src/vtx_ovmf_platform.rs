@@ -846,11 +846,16 @@ impl VtxUefiBootDisk {
     /// Builds the deterministic 34.2 MiB GPT + FAT32 disk with valid GPT CRC32s, valid FAT32
     /// BPB/FSInfo/FAT1/FAT2 (`>= 65525` clusters), `/EFI/BOOT/BOOTX64.EFI`, and backup GPT.
     pub fn build() -> Self {
+        Self::build_with_bootx64(build_vtx_bootx64_efi())
+    }
+
+    /// Builds the deterministic 34.2 MiB GPT + FAT32 disk populated with a caller-provided
+    /// [`VTX_UEFI_BOOTX64_BYTES`]-byte PE32+ `\EFI\BOOT\BOOTX64.EFI` binary.
+    pub fn build_with_bootx64(bootx64: Vec<u8>) -> Self {
         let total = VTX_UEFI_DISK_TOTAL_SECTORS;
         let esp_start = VTX_UEFI_ESP_START_LBA;
         let esp_end = total - 34;
         let esp_sectors = (esp_end - esp_start + 1) as u32;
-        let bootx64 = build_vtx_bootx64_efi();
         assert_eq!(bootx64.len(), VTX_UEFI_BOOTX64_BYTES);
 
         let mut sectors = BTreeMap::<u64, [u8; 512]>::new();
@@ -1842,6 +1847,63 @@ impl VtxShadowMtrrs {
                 }
             }
         }
+    }
+    /// Serializes all shadow MTRR registers into a fixed 224-byte buffer (zero allocations).
+    pub fn encode_snapshot(&self) -> [u8; 224] {
+        let mut out = [0u8; 224];
+        out[0..8].copy_from_slice(&self.def_type.to_le_bytes());
+        let mut off = 8;
+        for &v in &self.var_base {
+            out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        }
+        for &v in &self.var_mask {
+            out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        }
+        for &v in &self.fixed {
+            out[off..off + 8].copy_from_slice(&v.to_le_bytes());
+            off += 8;
+        }
+        out
+    }
+
+    /// Restores shadow MTRR registers from a 224-byte buffer produced by [`Self::encode_snapshot`].
+    pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() != 224 {
+            return Err("invalid VtxShadowMtrrs snapshot length");
+        }
+        let u64_at = |o: usize| {
+            u64::from_le_bytes([
+                bytes[o],
+                bytes[o + 1],
+                bytes[o + 2],
+                bytes[o + 3],
+                bytes[o + 4],
+                bytes[o + 5],
+                bytes[o + 6],
+                bytes[o + 7],
+            ])
+        };
+        let def_type = u64_at(0);
+        let mut var_base = [0u64; 8];
+        let mut var_mask = [0u64; 8];
+        let mut fixed = [0u64; 11];
+        for (i, slot) in var_base.iter_mut().enumerate() {
+            *slot = u64_at(8 + i * 8);
+        }
+        for (i, slot) in var_mask.iter_mut().enumerate() {
+            *slot = u64_at(72 + i * 8);
+        }
+        for (i, slot) in fixed.iter_mut().enumerate() {
+            *slot = u64_at(136 + i * 8);
+        }
+        Ok(Self {
+            def_type,
+            var_base,
+            var_mask,
+            fixed,
+        })
     }
 }
 

@@ -947,6 +947,71 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_ovmf_zygote_probe (Real 2-vCPU OVMF.4m.fd persistent CRNVTXW2
+            # cold-reload -> destroy to 0 B -> sub-ms dual CoW clones + win_agent_proto round-trip!).
+            z2_code, raw_z2 = client.post_json("/vm/vtx_ovmf_zygote_probe", {})
+            z2_resp = json.loads(raw_z2)
+            print(
+                f"POST /vm/vtx_ovmf_zygote_probe -> HTTP {z2_code}: {json.dumps(z2_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert z2_code == 200, (z2_code, z2_resp)
+                assert z2_resp["supported"] is True, z2_resp
+                assert z2_resp["ok"] is True, z2_resp
+                if ovmf_guest_fw is not None:
+                    assert z2_resp["ovmf_present"] is True, z2_resp
+                    assert z2_resp["ovmf_smp_2vcpu_verified"] is True, z2_resp
+                    assert z2_resp["ap_sipi_wakeups"] >= 1, z2_resp
+                    assert z2_resp["ap_exits"] >= 1, z2_resp
+                    assert z2_resp["vcpu0_host_apic"] != z2_resp["vcpu1_host_apic"], z2_resp
+                    assert z2_resp["both_in_vmx_simultaneously"] is True, z2_resp
+                    assert z2_resp["persisted_vcpus"] >= 2, z2_resp
+                assert z2_resp["agent_handshake_ok"] is True, z2_resp
+                assert z2_resp["persist_bundle_bytes"] > 0, z2_resp
+                assert z2_resp["persist_compression_ratio_x100"] >= 200, z2_resp
+                assert z2_resp["header_verify_noalloc_ok"] is True, z2_resp
+                assert z2_resp["arena_bytes_mid"] == 0, z2_resp
+                assert z2_resp["cow_fork_a_us"] < 1000, z2_resp
+                assert z2_resp["cow_fork_b_us"] < 1000, z2_resp
+                assert z2_resp["clone_a_agent_ok"] is True, z2_resp
+                assert z2_resp["clone_b_agent_ok"] is True, z2_resp
+                assert z2_resp["clone_agent_frames_distinct"] is True, z2_resp
+                assert z2_resp["clone_xhci_coords_distinct"] is True, z2_resp
+                assert z2_resp["clone_e1000_frames_distinct"] is True, z2_resp
+                assert z2_resp["clone_nvme_isolated"] is True, z2_resp
+                assert z2_resp["gop_crc_base"] != z2_resp["gop_crc_a"], z2_resp
+                assert z2_resp["gop_crc_base"] != z2_resp["gop_crc_b"], z2_resp
+                assert z2_resp["gop_crc_a"] != z2_resp["gop_crc_b"], z2_resp
+                assert z2_resp["base_preserved"] is True, z2_resp
+                assert z2_resp["clones_isolated"] is True, z2_resp
+                assert z2_resp["arena_bytes_after"] == 0, z2_resp
+                print(
+                    f"PASS Intel VT-x Phase 18 2-vCPU OVMF.4m.fd persistent CRNVTXW2 + dual CoW clones + win_agent_proto: "
+                    f"cores=(apic {z2_resp['vcpu0_host_apic']} || apic {z2_resp['vcpu1_host_apic']}) "
+                    f"ap=(sipi:{z2_resp['ap_sipi_wakeups']},exits:{z2_resp['ap_exits']}) "
+                    f"boot_us={z2_resp['ovmf_boot_us']} persist=({z2_resp['persist_bundle_bytes']}B,"
+                    f"{z2_resp['persist_compression_ratio_x100']/100:.2f}x) "
+                    f"reload_us={z2_resp['cold_reload_us']} "
+                    f"forks=(A:{z2_resp['cow_fork_a_us']}us,B:{z2_resp['cow_fork_b_us']}us) "
+                    f"pids=({z2_resp['clone_a_pid']},{z2_resp['clone_b_pid']}) "
+                    f"gop=(base:0x{z2_resp['gop_crc_base']:08x},A:0x{z2_resp['gop_crc_a']:08x},B:0x{z2_resp['gop_crc_b']:08x}) "
+                    f"arena=(mid:{z2_resp['arena_bytes_mid']},after:{z2_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert z2_code == 501, (z2_code, z2_resp)
+                assert z2_resp["supported"] is False, z2_resp
+                assert z2_resp["ok"] is False, z2_resp
+                assert isinstance(z2_resp["error"], str) and z2_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), z2_resp
+                print(
+                    f"PASS Intel VT-x Phase 18 OVMF Zygote probe non-VMX graceful fallback (HTTP 501): "
+                    f"{z2_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

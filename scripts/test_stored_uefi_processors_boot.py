@@ -152,7 +152,7 @@ def without_the_second(cranos: Cranos, image: str, what: str, in_time: bool) -> 
     quick(begin, "the stop of the container")
 
 
-def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk) -> None:
+def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk, in_time: bool) -> None:
     cranos.call("/config", {"time_zone": "UTC"})
 
     def started() -> Run:
@@ -188,7 +188,8 @@ def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk) -> None:
     print(f"the stop during a read took {time.monotonic() - begin:.2f} s", flush=True)
     disk.slow.clear()
     gap = max(gap for _, gap, _ in slow)
-    assert gap < 0.1, f"the second processor waited {gap:.2f} s for the read of the first one"
+    # The read holds its core, so another processor on the same core waits.
+    assert gap < (0.1 if in_time else ANSWER_S + 1), f"the second processor waited {gap:.2f} s for the read of the first one"
 
     base = started()
     hold(base)
@@ -270,7 +271,7 @@ def main() -> None:
                 if args.few:
                     with_few_cores(Cranos(port), place, 1 if args.cpus < 3 else 2)
                 elif name == "waits":
-                    beside_a_slow_disk(Cranos(port), place, disk)
+                    beside_a_slow_disk(Cranos(port), place, disk, in_time)
                 elif IMAGES[name][1] == b"TWO":
                     exercise(Cranos(port), place, name == "works", in_time)
                 else:

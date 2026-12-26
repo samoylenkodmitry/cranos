@@ -32,12 +32,14 @@ fn windows_starts_the_service_of_the_current_settings() {
 
 #[test]
 fn windows_gets_one_processor_on_a_computer_with_few_cores() {
-    for cores in 0..4 {
+    for cores in 0..9 {
         assert_eq!(too_few_cores(1, cores), None);
-        assert_eq!(too_few_cores(2, cores).is_some(), cores < 2, "{cores}");
+        assert_eq!(too_few_cores(2, cores).is_some(), cores < 4, "{cores}");
     }
-    let why = "this computer has one core for containers, so Windows gets one processor and not 2";
-    assert_eq!(too_few_cores(2, 1).unwrap(), why);
+    for (cores, few) in [(0, "no core"), (1, "one core"), (3, "3 cores")] {
+        let why = format!("this computer has {few} for containers, so Windows gets one processor and not 2");
+        assert_eq!(too_few_cores(2, cores).unwrap(), why);
+    }
 }
 
 #[test]

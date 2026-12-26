@@ -21,10 +21,13 @@ pub const MOST_PROCESSORS: usize = 2;
 /// The number of processors when nobody chose one.
 pub const DEFAULT_PROCESSORS: usize = 1;
 
+/// A computer with fewer cores for guests gives Windows one processor. In the emulator a second one gave no gain
+/// beside the model when the guests had two cores.
+pub const CORES_FOR_MORE: usize = 4;
+
 /// Why Windows gets one processor and not the `wanted` ones. `cores`: how many cores of this computer can run a guest.
-/// With fewer cores than processors one processor would often wait for a lock of another one that has no core.
 pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
-    (wanted > cores && wanted > 1).then(|| {
+    (wanted > 1 && cores < CORES_FOR_MORE).then(|| {
         let few = match cores {
             0 => String::from("no core"),
             1 => String::from("one core"),

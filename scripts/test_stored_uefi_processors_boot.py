@@ -14,8 +14,8 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
    stops and stores the guest during such a read.
 6. Each processor rests for more than 100 ms without a timer until the other one wakes it. The interrupt comes at
    once, also in a container.
-7. With `--setting` the number comes from the setting of the person. With `--cpus 1` or `--cpus 2` the computer has too
-   few cores for two processors. The guest then gets one, and CranOS says so.
+7. With `--setting` the number comes from the setting of the person. With fewer than five `--cpus` the computer has too few
+   cores for two processors. The guest then gets one, and CranOS says so.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.
@@ -45,11 +45,17 @@ LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_wo
 IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN"),
           "waits": (b"", b"WAIT"), "rests": (b"", b"REST")}
 ANSWER_S = 4
-TOO_FEW = [f"this computer has {cores} for containers, so Windows gets one processor and not 2" for cores in ("no core", "one core")]
+CORES_FOR_TWO = 4
 # The first of the blocks that the guest reads one by one.
 FAR = 400_000
 RESTED = re.compile(r"SECOND rested=(\d+) first=(\d+) second=(\d+)(?=[\r\n])")
 BESIDE = re.compile(r"SECOND beside=(\d+) read=(\d+) gap=(\d+) clocks=(\d+)(?=[\r\n])")
+
+
+def too_few(cores: int) -> str:
+    """What CranOS says about a computer with so many cores beside the core of the desktop."""
+    name = ["no core", "one core"][cores] if cores < 2 else f"{cores} cores"
+    return f"this computer has {name} for containers, so Windows gets one processor and not 2" if cores < CORES_FOR_TWO else ""
 
 
 def check_both(text: str, what: str, steps: int) -> None:
@@ -241,7 +247,7 @@ def with_long_rests(cranos: Cranos, image: str, in_time: bool) -> None:
     cranos.stop()
 
 
-def choose_two(cranos: Cranos, too_few: bool) -> None:
+def choose_two(cranos: Cranos, is_told: bool) -> None:
     """The person chooses the number in System Settings."""
     desktop = Desktop(CranosClient("127.0.0.1", cranos.port), None)
     desktop.post("/desktop", {"action": "open", "app": "triage"})
@@ -256,13 +262,13 @@ def choose_two(cranos: Cranos, too_few: bool) -> None:
     time.sleep(0.5)
     assert "Two" in desktop.control(tag="windows:processors")["label"]
     told = any("too few cores for two processors" in one["label"] for one in desktop.controls())
-    assert told == too_few, "the settings do not say what this computer does"
+    assert told == is_told, "the settings do not say what this computer does"
     desktop.post("/desktop", {"action": "close", "app": "triage"})
 
 
 def with_the_setting(cranos: Cranos, image: str, cores: int) -> None:
     """The person chooses two processors. A computer with too few cores for them gives Windows one of them."""
-    count = min(max(cores, 1), 2)
+    count = 1 if too_few(cores) else 2
     for wrong in (0, 3, "two"):
         try:
             cranos.call("/config", {"windows_processors": wrong})
@@ -271,14 +277,14 @@ def with_the_setting(cranos: Cranos, image: str, cores: int) -> None:
         else:
             raise AssertionError(f"CranOS took {wrong!r} processors")
     cranos.call("/config", {"time_zone": "UTC"})
-    choose_two(cranos, cores < 2)
+    choose_two(cranos, count == 1)
     for setting, expected in ((2, count), (None, 1), (1, 1)):
         cranos.call("/config", {"windows_processors": setting})
         assert cranos.call("/config")["windows"]["processors"] == (setting or 1)
         run = Run(cranos, image=image)
         state = run.until(lambda seen: seen[-1]["n"] >= 9)
         check_steps(run.seen, f"guest with {expected} of {setting or 1} wanted processors")
-        few = "" if expected == (setting or 1) else TOO_FEW[cores]
+        few = too_few(cores) if setting == 2 else ""
         found = {name: state["processors"][name] for name in ("count", "stored", "setting", "next", "too_few_cores")}
         assert found == {"count": expected, "stored": None, "setting": setting or 1, "next": expected, "too_few_cores": few}, found
         cranos.stop()
@@ -352,8 +358,8 @@ def main() -> None:
                     without_the_second(Cranos(port), place, name, in_time)
 
             probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=args.cpus, exercise=work, **options)
-            if args.setting and args.cpus < 3:
-                assert TOO_FEW[args.cpus - 1] in (tmp / "serial.log").read_text(errors="replace"), "the log names no reason"
+            if args.setting and (why := too_few(args.cpus - 1)):
+                assert why in (tmp / "serial.log").read_text(errors="replace"), "the log names no reason"
     print("PASS a stored UEFI guest with two processors")
 
 

@@ -500,9 +500,9 @@ def last_state_of_disk(guest: Guest) -> str:
     return stored(guest)["disk"]
 
 
-def with_another_number(guest: Guest, disk: int, seconds: int, has_room: bool) -> None:
+def with_another_number(guest: Guest, disk: int, seconds: int) -> None:
     """The stored Windows has one processor, and the person chooses two. The old copy opens programs until the new one is
-    complete. A click ends the preparation, and so does another choice. `has_room`: the store has a place for both copies."""
+    complete. A click ends the preparation, and so does another choice."""
     quiet_copy_with_one(guest, disk, seconds)
     assert last_state_of_disk(guest) == "saved", "the copy with one processor is not on the disk"
     before, two = stored(guest, "?hash=1")["hash"], lambda state: prepares(state) and state["processors"]["count"] == 2
@@ -524,42 +524,36 @@ def with_another_number(guest: Guest, disk: int, seconds: int, has_room: bool) -
     copy = stored(guest)
     assert copy["quiet"], copy
     say(f"the copy with two processors is there after {time.monotonic() - begin:.0f} s: {processors(guest)['preparation']!r}")
-    state = last_state_of_disk(guest)
-    assert state == ("saved" if has_room else "older copy"), state
+    assert last_state_of_disk(guest) == "saved", "the new copy is not on the disk"
     say(f"first picture from the copy with two processors after {opens_with(guest, disk, 2):.2f} s")
     rests(guest, 40, "again after a complete copy")
     power_off(guest)
 
 
-def after_another_number(guest: Guest, disk: int, has_room: bool) -> None:
-    count = 2 if has_room else 1
-    say(f"first picture after the power-off {opens_with(guest, disk, count):.2f} s, the copy has {count} processors")
+def after_another_number(guest: Guest, disk: int) -> None:
+    say(f"first picture after the power-off {opens_with(guest, disk, 2):.2f} s, the copy has two processors")
     assert processors(guest)["setting"] == 2, "the choice is lost"
-    if has_room:
-        rests(guest, 60, "again after a power-off")
-    else:
-        # The disk has only the old copy, so CranOS prepares the new one again. Programs open from the old one.
-        wait_second(guest, 120, lambda state: prepares(state) and state["processors"]["count"] == 2)
-        opens_with(guest, disk, 1)
+    rests(guest, 60, "again after a power-off")
 
 
 def without_the_other_number(guest: Guest, disk: int, seconds: int, cpus: int) -> None:
     """The person chooses two processors, and this computer cannot prepare such a Windows. The old copy goes on."""
-    if cpus > 2:
+    has_cores = cpus > 4
+    if has_cores:
         click(guest, disk, seconds)
         close_program(guest)
     else:
         quiet_copy_with_one(guest, disk, seconds)
     guest.call("/config", {"windows_processors": 2})
-    if cpus > 2:
+    if has_cores:
         wait_second(guest, 700, lambda state: "memory" in state["processors"]["preparation"])
     else:
         rests(guest, 60, "for two processors on a computer with too few cores")
         opens_with(guest, disk, 1)
         rests(guest, 40, "for two processors on a computer with too few cores")
     found = processors(guest)
-    assert (found["stored"], found["setting"], found["next"]) == (1, 2, 2 if cpus > 2 else 1), found
-    assert bool(found["too_few_cores"]) == (cpus < 3), found
+    assert (found["stored"], found["setting"], found["next"]) == (1, 2, 2 if has_cores else 1), found
+    assert bool(found["too_few_cores"]) != has_cores, found
     say(f"the preparation ended: {found['preparation']!r}, too few cores: {found['too_few_cores']!r}")
     say(f"the program opened from the old copy after {opens_with(guest, disk, 1):.2f} s")
 
@@ -678,11 +672,11 @@ def exercise(port: int, args: argparse.Namespace, tmp: Path, qmp: Path, again: b
             beside_linux(guest, port, disk, args.seconds)
         elif args.two and args.power_off:
             if again:
-                after_another_number(guest, disk, args.store >= ROOM_FOR_TWO)
+                after_another_number(guest, disk)
             else:
-                with_another_number(guest, disk, args.seconds, args.store >= ROOM_FOR_TWO)
+                with_another_number(guest, disk, args.seconds)
         elif args.two:
-            without_the_other_number(guest, disk, args.seconds, args.cpus or 4)
+            without_the_other_number(guest, disk, args.seconds, args.cpus)
         elif args.power_off:
             if again:
                 after_power_off(guest, disk, args.password and (lambda: before_password(guest, person, disk)))
@@ -753,7 +747,7 @@ def run(args: argparse.Namespace) -> None:
                 qmp = tmp / f"keys-{again}.qmp"
                 # Windows then does the work of the hours that it missed (point 102 of #415).
                 clock = datetime.now(timezone.utc) + timedelta(hours=args.hours_later * again)
-                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus or (8 if args.linux else 4), keep_variables=True,
+                probe(tmp, esp, model_disk=data, memory_mib=args.memory, cpus=args.cpus, keep_variables=True,
                       exercise=lambda port: exercise(port, args, tmp, qmp, again),
                       extra_devices=[*dump_device(tmp / "heads.pcap"), "-qmp", f"unix:{qmp},server=on,wait=off",
                                      "-drive", f"file={args.disk},format=raw,readonly=on,if=none,id=windows",
@@ -763,6 +757,10 @@ def run(args: argparse.Namespace) -> None:
                     # These lines have numbers and no text of the guest.
                     if line.startswith(("[vm-snapshot-store]", "[store-key]")):
                         say(line)
+                if args.two and args.power_off and not again:
+                    case = "stays until the new one is complete" if args.store >= ROOM_FOR_TWO else "left first"
+                    log = (tmp / "serial.log").read_text(errors="replace")
+                    assert f"the older copy of 'base:@windows' {case}" in log, f"the log does not say that the older copy {case}"
         except AssertionError as err:
             say(f"FAIL {err}")
             raise
@@ -785,7 +783,7 @@ def main() -> None:
     args.add_argument("--programs", action="store_true", help="open a program like a person does")
     args.add_argument("--early", action="store_true", help="with --programs: click before Windows is ready, and wait for the better copy")
     args.add_argument("--two", action="store_true", help="choose two processors for a stored Windows with one. With --power-off CranOS "
-                      "prepares the new copy. With --programs it cannot do it, because of --cpus 2 or --memory 9216")
+                      "prepares the new copy. With --programs it cannot do it, because of --cpus 4 or --memory 9216")
     args.add_argument("--linux", type=Path, metavar="KERNEL", help="open a Linux program while CranOS prepares Windows")
     args.add_argument("--power-off", action="store_true", help="open a program, turn the computer off and open it again")
     args.add_argument("--hours-later", type=float, default=0, help="with --power-off: the time between the power-off and the next start")
@@ -796,6 +794,7 @@ def main() -> None:
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()
+    args.cpus = args.cpus or (8 if args.linux or args.two else 4)
     if os.environ.get(MARK):
         return run(args)
     if args.password:

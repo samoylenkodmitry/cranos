@@ -18,9 +18,6 @@ use crate::vm_snapshot_store::save::{self, System};
 use crate::vm_snapshot_store::system::{self, Loaded, Missing};
 
 const PAGES: usize = CHUNK / COW_PAGE_BYTES;
-/// No guest can use the copy on the disk. A new one takes its place first when the store has no room for both.
-static OLD_IS_USELESS: AtomicBool = AtomicBool::new(false);
-
 const FULL: Missing = Missing::NotNow("the memory is full");
 const WRONG: Missing = Missing::Useless("its record does not fit its memory");
 
@@ -92,9 +89,6 @@ pub(in crate::svm_uefi) fn waits_for_key() -> bool {
 
 /// Queues the copy for the disk when it is not there yet.
 pub(in crate::svm_uefi) fn save() {
-    if OLD_IS_USELESS.load(Ordering::Relaxed) && is_saved() {
-        OLD_IS_USELESS.store(false, Ordering::Relaxed);
-    }
     let Some(copy) = current().filter(|copy| copy.quiet) else { return };
     if !may_save() || copy.saved.swap(true, Ordering::Relaxed) {
         return;
@@ -115,7 +109,6 @@ pub(in crate::svm_uefi) fn save() {
             label: "Windows",
             about,
             mem_mib,
-            keeps_old: !OLD_IS_USELESS.load(Ordering::Relaxed),
         }),
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
     }
@@ -170,13 +163,6 @@ impl Drop for Frames {
 /// Loads the copy from the disk when it fits `container`. Its number of processors can differ from the setting. Programs
 /// use it until CranOS has the other copy, see [`windows_base`].
 pub(in crate::svm_uefi) async fn load(container: UefiVmLaunchConfig) -> Result<(), Missing> {
-    let result = load_fitting(container).await;
-    let useless = matches!(result, Err(Missing::Unfit | Missing::Useless(_)));
-    OLD_IS_USELESS.store(useless, Ordering::Relaxed);
-    result
-}
-
-async fn load_fitting(container: UefiVmLaunchConfig) -> Result<(), Missing> {
     // A click can come before the store is open. Without this wait the disk seems to have no copy.
     crate::vm_snapshot_store::opened().await;
     if system::disk_mib(WINDOWS).is_none() {

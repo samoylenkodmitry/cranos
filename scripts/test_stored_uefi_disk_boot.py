@@ -17,7 +17,8 @@ The guest is `scripts/uefi_stored_probe.rs`, see `test_stored_uefi_boot.py`. The
 With `--two` the guest has two processors that work, see `test_stored_uefi_processors_boot.py`:
 
 1. The drive has a copy of the guest with one processor. A person starts the guest with two, and CranOS stores it. The
-   power fails while the new copy goes to the drive. After the next power-on the old copy starts.
+   power fails while the new copy goes to the drive. After the next power-on the old copy starts. With `--store 18` the
+   store has no place for both copies. The old one leaves first, so the guest then starts from the firmware.
 2. CranOS saves the new copy. After a power-off both processors go on.
 3. An older CranOS (`--older-efi`) does not know this copy. It starts the guest from the firmware and saves a copy of its
    own. The CranOS under test starts this copy.
@@ -216,7 +217,7 @@ def exercise(computer: Computer) -> None:
     print("PASS after the removal of the password the firmware has another key, and CranOS makes a new copy", flush=True)
 
 
-def with_two_processors(computer: Computer, older: Path | None) -> None:
+def with_two_processors(computer: Computer, older: Path | None, has_room: bool) -> None:
     def number(cranos: Cranos) -> int:
         return cranos.call("/vm/uefi/stored")["processors"]
 
@@ -236,10 +237,13 @@ def with_two_processors(computer: Computer, older: Path | None) -> None:
             assert disk != "saved" and time.monotonic() < end, f"no power cut in the save: {disk}"
             time.sleep(0.05)
     fault.close()
+    case = "stays until the new one is complete" if has_room else "left first, because the store has no place for both"
+    assert f"the older copy of 'base:@windows' {case}" in computer.log, "the log does not name the case"
     with computer.on() as cranos:
-        goes_on(cranos, one, stored_one)
-        assert number(cranos) == 1
-        print("PASS after a power cut in the save the older copy starts", flush=True)
+        if has_room:
+            goes_on(cranos, one, stored_one)
+            assert number(cranos) == 1
+        print(f"PASS a power cut in the save, the older copy {case}", flush=True)
         two, stored_two = store_and_save(cranos, 8, processors=2)
         check_both(two.text, "guest with two processors", 7)
     with computer.on() as cranos:
@@ -263,6 +267,7 @@ def main() -> None:
     args.add_argument("--ovmf", type=Path, default=Path("/cranos/OVMF.fd"))
     args.add_argument("--probe-efi", type=Path, help="a built uefi_stored_probe.efi")
     args.add_argument("--two", action="store_true", help="only the part with two processors")
+    args.add_argument("--store", type=int, default=STORE_MIB, help="with --two: the size of the store in MiB")
     args.add_argument("--older-efi", type=Path, help="with --two: a CranOS that stores only guests with one processor")
     args.add_argument("--capture", type=Path, help="keep the last serial log of CranOS in this folder")
     args = args.parse_args()
@@ -283,13 +288,13 @@ def main() -> None:
         older = args.older_efi and tmp / "older.img"
         if older:
             build_image(str(args.older_efi), str(older), None)
-        store.write_bytes(b"\1" * (STORE_MIB << 20))
+        store.write_bytes(b"\1" * (args.store << 20))
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf, f"cranos_root{IMAGE}": image,
                                      "cranos_root/cranos/snapshots.img": store})
         store.unlink()
         computer = Computer(tmp, esp, data)
         try:
-            with_two_processors(computer, older) if args.two else exercise(computer)
+            with_two_processors(computer, older, args.store >= STORE_MIB) if args.two else exercise(computer)
         finally:
             if args.capture:
                 args.capture.mkdir(parents=True, exist_ok=True)

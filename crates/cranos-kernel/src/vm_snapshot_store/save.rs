@@ -3,7 +3,7 @@
 //! Every index on the disk stays true, also when the power fails between two writes:
 //! 1. The old entry of a program leaves the index. A free place that holds the unpacked copy needs no more.
 //!    Without such a place all chunks are packed one time for their size, and the entries in the way leave
-//!    too. The older copy of a started system stays as long as it is of use. Flush.
+//!    too. The older copy of a started system leaves only when the store has no place for both. Flush.
 //! 2. The packed chunks go to the free place. Flush. Then the header with their hashes. Flush.
 //! 3. The new entry goes into the index. The older copy of a started system leaves it in the same step. Flush.
 //!
@@ -78,9 +78,6 @@ pub struct System {
     /// What the next start of CranOS must know about this copy. It is encrypted like the memory.
     pub about: Vec<u8>,
     pub mem_mib: u32,
-    /// The older copy on the disk is still of use. It stays until the new one is complete, also when the new one
-    /// then has no place.
-    pub keeps_old: bool,
 }
 
 /// A copy that is not on the disk yet.
@@ -359,7 +356,7 @@ fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u
 enum Rank {
     Person,
     Prepared,
-    System { keeps_old: bool },
+    System,
 }
 
 /// The work of one job.
@@ -394,9 +391,9 @@ impl Source {
     }
 
     fn system(system: System) -> Self {
-        let System { memory, key, about, mem_mib, keeps_old, .. } = system;
+        let System { memory, key, about, mem_mib, .. } = system;
         Self {
-            rank: Rank::System { keeps_old },
+            rank: Rank::System,
             version: 0,
             entry: SnapshotStoreSlot {
                 app_key: key.into(),
@@ -443,12 +440,13 @@ async fn write(source: Source) -> Result<(), String> {
     let find = |index: &mut SnapshotStoreIndex, capacity: u64| {
         // The memory of a person stays when a prepared program has the same version.
         let is_refused = rank == Rank::Prepared && index.has_version(&key, version) && !index.is_prepared(&key);
-        (!is_refused).then(|| index.free_place(capacity, most_bytes, &key, matches!(rank, Rank::System { .. }))).flatten()
+        (!is_refused).then(|| index.free_place(capacity, most_bytes, &key, rank == Rank::System)).flatten()
     };
     let mut place = None;
     if out.store(|store| find(&mut store.index.clone(), store.capacity))?.is_some() {
         place = out.change_index(|store| find(&mut store.index, store.capacity)).await?;
     }
+    let has_older = rank == Rank::System && super::has_slot(&key);
     let mut size_ms = 0;
     // A chunk has 2 MiB. Each pass over it counts as a half.
     let (place, room, mib) = match place {
@@ -467,6 +465,13 @@ async fn write(source: Source) -> Result<(), String> {
             (make_room(&out, rank, &key, version, byte_len).await?, byte_len, 1)
         }
     };
+
+    if has_older {
+        crate::kprintln!("[vm-snapshot-store] {}", match super::has_slot(&key) {
+            true => format!("the older copy of '{key}' stays until the new one is complete"),
+            false => format!("the older copy of '{key}' left first, because the store has no place for both"),
+        });
+    }
 
     let save_key = match &head {
         Head::Sealed(save, _) => Some(save.key().clone()),
@@ -543,9 +548,10 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
             };
             place
         }
-        Rank::System { keeps_old } => {
+        Rank::System => {
             let place = out.change_index(|store| {
-                store.index.make_room_for_system(store.capacity, byte_len, key, keeps_old)
+                let (index, capacity) = (&mut store.index, store.capacity);
+                [true, false].into_iter().find_map(|keeps_old| index.make_room_for_system(capacity, byte_len, key, keeps_old))
             });
             place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
         }

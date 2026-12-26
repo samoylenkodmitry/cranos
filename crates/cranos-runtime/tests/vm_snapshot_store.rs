@@ -2912,12 +2912,8 @@ impl vm_snapshot_store::pack::Memory for System {
 }
 
 fn start_system(fill: u8) {
-    replace_system(fill, false);
-}
-
-fn replace_system(fill: u8, keeps_old: bool) {
-    let (memory, about) = (std::sync::Arc::new(System(fill)), vec![fill; 6000]);
-    save::start_system(save::System { memory, key: SYSTEM, label: "Other", about, mem_mib: 6, keeps_old });
+    let about = vec![fill; 6000];
+    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6 });
 }
 
 fn save_system(fill: u8) -> bool {
@@ -3014,25 +3010,33 @@ fn mine_and_system(has_space: bool) {
     }
 }
 
-/// With a free place the disk has a whole system at any time. A new system in the place of the old one can
-/// leave none, so an old system that is still of use keeps its place.
+/// With a place for both the disk has a whole system at any time, also when a prepared program gives this place. A
+/// new system in the place of the old one can leave none. The next save then brings it.
 #[test]
 fn a_power_cut_leaves_the_old_system_or_the_new_one() {
-    for (has_space, keeps_old, end, wanted) in [
-        (true, false, 2, vec![Some(1), Some(2)]),
-        (true, true, 2, vec![Some(1), Some(2)]),
-        (false, false, 2, vec![None, Some(1), Some(2)]),
-        (false, true, 1, vec![Some(1)]),
-    ] {
+    let beside_a_prepared_program = || {
+        full_store_after(|| {
+            save("mine", 9).unwrap();
+            assert!(save_system(1));
+            start_copy("spare", 5, 4, true);
+            while pass() {}
+            assert!(vm_snapshot_store::is_prepared("spare"));
+        });
+    };
+    let kinds: [(&str, &dyn Fn(), _); 3] = [
+        ("free space", &|| mine_and_system(true), vec![Some(1), Some(2)]),
+        ("the place of a prepared program", &beside_a_prepared_program, vec![Some(1), Some(2)]),
+        ("only the place of the old one", &|| mine_and_system(false), vec![None, Some(1), Some(2)]),
+    ];
+    for (space, fill, wanted) in kinds {
         let mut results = std::collections::BTreeSet::new();
         for passes in 0.. {
             let mut ended = false;
             for order in 0..4 {
                 let _lock = boot();
-                mine_and_system(has_space);
-                replace_system(2, keeps_old);
+                fill();
+                start_system(2);
                 ended = (0..passes).any(|_| !pass());
-                assert!(!ended || save::is_saved(SYSTEM) == (end == 2));
                 power_cut(|i, count| match order {
                     0 => true,
                     1 => i + 1 == count,
@@ -3041,15 +3045,18 @@ fn a_power_cut_leaves_the_old_system_or_the_new_one() {
                 });
                 let loaded = load_system();
                 assert!(matches!(loaded, Ok(1 | 2) | Err(Missing::NoCopy)), "{passes} {order}: {loaded:?}");
-                assert!(!ended || loaded == Ok(end), "{passes} {order}: {loaded:?}");
+                assert!(!ended || loaded == Ok(2), "{passes} {order}: {loaded:?}");
                 assert_eq!(load("mine"), Some(9), "{passes} {order}");
                 results.insert(loaded.ok());
+                if loaded.is_err() {
+                    assert!(save_system(3) && load_system() == Ok(3), "{passes} {order}: no save after a power cut");
+                }
             }
             if ended {
                 break;
             }
         }
-        assert_eq!(results.into_iter().collect::<Vec<_>>(), wanted, "space: {has_space}, keeps the old one: {keeps_old}");
+        assert_eq!(results.into_iter().collect::<Vec<_>>(), wanted, "{space}");
     }
 }
 

@@ -2245,7 +2245,7 @@ impl SnapshotStoreIndex {
     }
 
     /// Like [`Self::make_room`] for a started system that CranOS can make again. It gets free space or the
-    /// place of prepared programs. `keeps_old`: the older copy of the system is still of use, so it stays until
+    /// place of prepared programs. `keeps_old`: the older copy of the system stays until
     /// [`Self::add_copy`]. Without a place the index does not change.
     pub fn make_room_for_system(
         &mut self,

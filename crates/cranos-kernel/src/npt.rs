@@ -191,6 +191,8 @@ pub struct NptTable {
     small: Option<PageCopies>,
     /// The pieces of memory that the copies took.
     copy_frames: u64,
+    /// Brings the other processors out of the guest, see [`Self::with_others`].
+    others_leave: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl NptTable {
@@ -242,6 +244,7 @@ impl NptTable {
             cow_faults: 0,
             small: None,
             copy_frames: 0,
+            others_leave: None,
         };
         let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
@@ -306,6 +309,7 @@ impl NptTable {
             cow_faults: 0,
             small: None,
             copy_frames: 0,
+            others_leave: None,
         };
         let mut pool = Vec::new();
         for gib in 0..ram.low_bytes().div_ceil(1u64 << 30) {
@@ -381,6 +385,7 @@ impl NptTable {
             cow_faults: 0,
             small: None,
             copy_frames: 0,
+            others_leave: None,
         };
         let mut pool = Vec::new();
         // Pre-allocate PD pages for every 1 GiB region overlapping guest RAM so lazy 2 MiB
@@ -446,6 +451,14 @@ impl NptTable {
         new || self.cow_shared.as_ref().is_some_and(|bits| (0..pieces).any(|at| bits.is_chunk_mapped(at)))
     }
 
+    /// The guest can read and write this page. Two processors can meet the same missing page, and the second
+    /// one finds it here.
+    pub fn is_private_ram(&self, gpa: u64) -> bool {
+        self.ram.gpa_to_offset(gpa, 1).is_some_and(|offset| {
+            self.demand.as_ref().is_none_or(|demand| demand.is_chunk_mapped(offset >> 21)) && !self.is_cow_gpa(gpa)
+        })
+    }
+
     /// Returns `true` when the 2 MiB chunk containing `gpa` is currently mapped read-only CoW.
     pub fn is_cow_gpa(&self, gpa: u64) -> bool {
         let Some(off) = self.ram.gpa_to_offset(gpa, 1) else {
@@ -504,6 +517,21 @@ impl NptTable {
         self.ram.total_bytes() as usize
     }
 
+    /// A guest with more than one processor. `leave` returns when no processor is inside the guest. The caller
+    /// of each change holds the lock without which no processor goes in again. So a processor never sees the old
+    /// place of a page after another one wrote to the new place.
+    pub fn with_others(mut self, leave: impl Fn() + Send + Sync + 'static) -> Self {
+        self.others_leave = Some(Box::new(leave));
+        self
+    }
+
+    /// Call it before a change that takes the place of an entry.
+    pub fn others_leave(&self) {
+        if let Some(leave) = &self.others_leave {
+            leave();
+        }
+    }
+
     /// Lets a container copy small groups of pages, see [`cranos_runtime::page_copies`]. Only for a guest with
     /// one processor whose loop owns this table: the copy of a page is not safe beside a running processor. No
     /// caller may take the pieces of such a guest away or store them.
@@ -534,8 +562,13 @@ impl NptTable {
                 flush_tlb();
                 Ok(true)
             }
-            Step::Join => self.copy_piece(piece, gpa, alloc_frame, flush_tlb),
+            // The processors of the guest write into the private pages of this piece.
+            Step::Join => {
+                self.others_leave();
+                self.copy_piece(piece, gpa, alloc_frame, flush_tlb)
+            }
             Step::Copy(pages) => {
+                self.others_leave();
                 self.copy_some(piece, gpa, pages, alloc_frame)?;
                 flush_tlb();
                 Ok(true)
@@ -715,6 +748,7 @@ impl NptTable {
             return Err(format!("CoW private frame {dst_hpa:#x} is not 2 MiB aligned"));
         }
         self.copy_frames += 1;
+        self.others_leave();
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_hpa as *const u8,

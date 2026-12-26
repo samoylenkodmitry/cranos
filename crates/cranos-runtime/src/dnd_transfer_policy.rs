@@ -419,7 +419,7 @@ pub struct DndSelftestSummary {
 pub struct DndBroker {
     policy: DndGlobalPolicy,
     lock_screen_active: bool,
-    container_policies: BTreeMap<u32, DndDirectionPolicy>,
+    container_policies: Vec<(u32, DndDirectionPolicy)>,
     active_drag: Option<DragSession>,
     grants: BTreeMap<u64, DropGrant>,
     next_drag_gen: u64,
@@ -439,7 +439,7 @@ impl DndBroker {
         Ok(Self {
             policy,
             lock_screen_active: false,
-            container_policies: BTreeMap::new(),
+            container_policies: Vec::new(),
             active_drag: None,
             grants: BTreeMap::new(),
             next_drag_gen: 1,
@@ -465,21 +465,33 @@ impl DndBroker {
         container_id: u32,
         mode: DndDirectionPolicy,
     ) -> Result<(), DndError> {
-        if !self.container_policies.contains_key(&container_id)
-            && self.container_policies.len() >= MAX_CONTAINER_DND_POLICIES
+        match self
+            .container_policies
+            .binary_search_by_key(&container_id, |&(cid, _)| cid)
         {
-            return Err(DndError::TooManyContainerPolicies);
+            Ok(pos) => {
+                self.container_policies[pos].1 = mode;
+                Ok(())
+            }
+            Err(pos) => {
+                if self.container_policies.len() >= MAX_CONTAINER_DND_POLICIES {
+                    return Err(DndError::TooManyContainerPolicies);
+                }
+                self.container_policies.insert(pos, (container_id, mode));
+                Ok(())
+            }
         }
-        self.container_policies.insert(container_id, mode);
-        Ok(())
     }
 
     /// Returns the effective [`DndDirectionPolicy`] for `container_id` (`Disabled` by default).
     pub fn container_policy(&self, container_id: u32) -> DndDirectionPolicy {
-        self.container_policies
-            .get(&container_id)
-            .copied()
-            .unwrap_or(DndDirectionPolicy::Disabled)
+        match self
+            .container_policies
+            .binary_search_by_key(&container_id, |&(cid, _)| cid)
+        {
+            Ok(pos) => self.container_policies[pos].1,
+            Err(_) => DndDirectionPolicy::Disabled,
+        }
     }
 
     /// Starts a new pointer-tracked drag session, verifying source outbound direction, quotas,
@@ -796,29 +808,37 @@ impl DndBroker {
     /// Encodes global DND rules and per-container overrides directly into reusable `out` in
     /// CRC32-signed `CRNDRG01` format with zero heap allocations in steady state.
     pub fn encode_policy_into(&self, out: &mut String) {
-        let mut policy_line = [0u8; 128];
-        let policy_len = format_policy_line(&self.policy, &mut policy_line);
-        let mut crc = crc32_ieee_update(0, &policy_line[..policy_len]);
-
-        let mut container_line = [0u8; 64];
-        for (&cid, &mode) in &self.container_policies {
-            let line_len = format_container_line(cid, mode, &mut container_line);
-            crc = crc32_ieee_update(crc, &container_line[..line_len]);
+        let want = 96 + self.container_policies.len().saturating_mul(32);
+        if out.capacity() < out.len().saturating_add(want) {
+            out.reserve(want);
         }
-
         out.push_str(POLICY_MAGIC);
         out.push_str("\ncrc32=");
-        push_hex_u32(out, crc);
-        out.push('\n');
+        let crc_off = out.len();
+        out.push_str("00000000\n");
+        let body_start = out.len();
+
+        let mut policy_line = [0u8; 128];
+        let policy_len = format_policy_line(&self.policy, &mut policy_line);
         if let Ok(s) = core::str::from_utf8(&policy_line[..policy_len]) {
             out.push_str(s);
         }
-        for (&cid, &mode) in &self.container_policies {
+
+        let mut container_line = [0u8; 64];
+        for &(cid, mode) in &self.container_policies {
             let line_len = format_container_line(cid, mode, &mut container_line);
             if let Ok(s) = core::str::from_utf8(&container_line[..line_len]) {
                 out.push_str(s);
             }
         }
+
+        let crc = crc32_ieee_update(0, &out.as_bytes()[body_start..]);
+        let mut raw = core::mem::take(out).into_bytes();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        for i in 0..8 {
+            raw[crc_off + i] = HEX[((crc >> ((7 - i) * 4)) & 0x0F) as usize];
+        }
+        *out = String::from_utf8(raw).expect("ASCII header CRC patch preserves UTF-8");
     }
 
     /// Encodes global DND rules and per-container overrides into CRC32-signed `CRNDRG01` format.
@@ -841,7 +861,7 @@ impl DndBroker {
         self.policy = persisted.global;
         self.container_policies.clear();
         for &(cid, mode) in &persisted.container_policies {
-            self.container_policies.insert(cid, mode);
+            self.set_container_policy(cid, mode)?;
         }
         Ok(())
     }
@@ -889,6 +909,12 @@ impl DndBroker {
     }
 }
 
+#[inline]
+const fn swar_has_zero_ascii_u64(x: u64) -> u64 {
+    // Valid when every byte of `x` < 0x80: carry-free and borrow-free per lane.
+    !((x.wrapping_add(0x7F7F_7F7F_7F7F_7F7F)) | x) & 0x8080_8080_8080_8080
+}
+
 /// Validates a dropped filename without allocating, returning the clean borrowed slice.
 pub fn sanitize_drop_filename_ref(raw: &str) -> Result<&str, DndError> {
     if raw.is_empty() || raw.len() > MAX_FILENAME_BYTES {
@@ -899,35 +925,96 @@ pub fn sanitize_drop_filename_ref(raw: &str) -> Result<&str, DndError> {
             "leading or trailing whitespace rejected",
         ));
     }
-    if raw == "." || raw == ".." || raw.contains("..") {
+    if raw == "." {
         return Err(DndError::UnsafeFilename("path traversal '..' rejected"));
     }
-    if raw.contains('/') || raw.contains('\\') {
-        return Err(DndError::UnsafeFilename("path separator rejected"));
-    }
-    if raw.is_ascii() {
-        if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-            return Err(DndError::UnsafeFilename(
-                "control or bidirectional override character rejected",
-            ));
+    let bytes = raw.as_bytes();
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    let mut prev_dot = false;
+    let mut any_bad = false;
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        // Reject non-ASCII (>=0x80), DEL (0x7F via +0x01 bit 7), ctrl (<0x20 via !(w+0x60) bit 7),
+        // '/' (0x2F), and '\\' (0x5C) in one carry-free 8-byte SWAR pass.
+        let non_ascii = w & 0x8080_8080_8080_8080;
+        if non_ascii != 0 {
+            any_bad = true;
+            break;
         }
+        let ctrl_or_del = (!w.wrapping_add(0x6060_6060_6060_6060)
+            | w.wrapping_add(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080;
+        let seps = swar_has_zero_ascii_u64(w ^ 0x2F2F_2F2F_2F2F_2F2F)
+            | swar_has_zero_ascii_u64(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+        if (ctrl_or_del | seps) != 0 {
+            any_bad = true;
+            break;
+        }
+        let dots = swar_has_zero_ascii_u64(w ^ 0x2E2E_2E2E_2E2E_2E2E);
+        if dots != 0 {
+            if (dots & (dots >> 8)) != 0 || (prev_dot && (dots as u8) != 0) {
+                return Err(DndError::UnsafeFilename("path traversal '..' rejected"));
+            }
+            prev_dot = (dots >> 56) != 0;
+        } else {
+            prev_dot = false;
+        }
+    }
+    if !any_bad {
+        for &b in tail {
+            if b == b'.' && prev_dot {
+                return Err(DndError::UnsafeFilename("path traversal '..' rejected"));
+            }
+            if !(0x20..0x7F).contains(&b) || b == b'/' || b == b'\\' {
+                any_bad = true;
+                break;
+            }
+            prev_dot = b == b'.';
+        }
+    }
+    if !any_bad {
         return Ok(raw);
     }
-    for ch in raw.chars() {
-        if ch.is_control()
-            || matches!(
-                ch,
-                '\u{061C}'
-                    | '\u{200E}'
-                    | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-        {
-            return Err(DndError::UnsafeFilename(
-                "control or bidirectional override character rejected",
-            ));
+
+    // Slow path preserves exact error classification priority when any fault or UTF-8 byte is present.
+    let mut prev = 0u8;
+    let mut has_sep = false;
+    let mut has_ctrl = false;
+    let mut all_ascii = true;
+    for &b in bytes {
+        if b == b'.' && prev == b'.' {
+            return Err(DndError::UnsafeFilename("path traversal '..' rejected"));
+        }
+        has_sep |= b == b'/' || b == b'\\';
+        has_ctrl |= b < 0x20 || b == 0x7F;
+        all_ascii &= b < 0x80;
+        prev = b;
+    }
+    if has_sep {
+        return Err(DndError::UnsafeFilename("path separator rejected"));
+    }
+    if has_ctrl {
+        return Err(DndError::UnsafeFilename(
+            "control or bidirectional override character rejected",
+        ));
+    }
+    if !all_ascii {
+        for ch in raw.chars() {
+            if ch.is_control()
+                || matches!(
+                    ch,
+                    '\u{061C}'
+                        | '\u{200E}'
+                        | '\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+            {
+                return Err(DndError::UnsafeFilename(
+                    "control or bidirectional override character rejected",
+                ));
+            }
         }
     }
     Ok(raw)
@@ -1441,20 +1528,6 @@ fn format_container_line(cid: u32, mode: DndDirectionPolicy, buf: &mut [u8; 64])
     push_bytes(buf, &mut pos, mode.as_str().as_bytes());
     push_bytes(buf, &mut pos, b"\n");
     pos
-}
-
-fn push_hex_u32(out: &mut String, mut v: u32) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut buf = [0u8; 8];
-    let mut i = 8;
-    while i > 0 {
-        i -= 1;
-        buf[i] = HEX[(v & 0x0F) as usize];
-        v >>= 4;
-    }
-    if let Ok(s) = core::str::from_utf8(&buf) {
-        out.push_str(s);
-    }
 }
 
 fn parse_bool_bit(raw: &str) -> Result<bool, DndError> {

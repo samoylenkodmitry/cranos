@@ -14,10 +14,9 @@
 //! - Tracks per-client in-flight submissions in fixed inline slots so the hot submit/completion
 //!   path performs zero heap allocations, and records faults in a fixed-capacity ring ledger.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use crate::gpu_vas::{
     GPU_MAX_CLIENT_VASES, GpuAccessKind, GpuClientId, GpuVasError, GpuVasId, GpuVasManager,
@@ -569,6 +568,29 @@ impl FaultLedger {
         record
     }
 
+    fn get_by_seq(&self, seq: u64) -> Option<FaultRecord> {
+        if self.len == 0 {
+            return None;
+        }
+        let start = if self.len < MAX_FAULT_RECORDS {
+            0
+        } else {
+            self.write_idx
+        };
+        if let Some(first) = self.entries[start]
+            && let Some(delta) = seq.checked_sub(first.seq)
+            && (delta as usize) < self.len
+        {
+            let idx = (start + delta as usize) % MAX_FAULT_RECORDS;
+            if let Some(rec) = self.entries[idx]
+                && rec.seq == seq
+            {
+                return Some(rec);
+            }
+        }
+        self.iter_chronological().find(|r| r.seq == seq).copied()
+    }
+
     fn backfill_reclaim(&mut self, seq: u64, phys_bytes: u64, va_bytes: u64, pdbs: u32) {
         if self.len == 0 {
             return;
@@ -830,9 +852,13 @@ pub struct GpuFaultController {
     next_submission_id: u64,
     device_lost: bool,
     fallback_display_active: bool,
-    channels: BTreeMap<GpuClientId, ActiveChannel>,
-    history: BTreeMap<GpuClientId, ClientFaultHistory>,
-    pending_reclaims: BTreeMap<TlbInvalidateTicket, u64>,
+    channel_index: Vec<(GpuClientId, usize)>,
+    channel_slots: Vec<ActiveChannel>,
+    channel_free: Vec<usize>,
+    history_index: Vec<(GpuClientId, usize)>,
+    history_slots: Vec<ClientFaultHistory>,
+    history_free: Vec<usize>,
+    pending_reclaims: Vec<(TlbInvalidateTicket, u64)>,
     pending_device_tickets: Vec<TlbInvalidateTicket>,
     watchdog_scratch: Vec<(GpuClientId, InflightSubmission)>,
     ledger: FaultLedger,
@@ -863,9 +889,13 @@ impl GpuFaultController {
             next_submission_id: 1,
             device_lost: false,
             fallback_display_active: false,
-            channels: BTreeMap::new(),
-            history: BTreeMap::new(),
-            pending_reclaims: BTreeMap::new(),
+            channel_index: Vec::new(),
+            channel_slots: Vec::new(),
+            channel_free: Vec::new(),
+            history_index: Vec::new(),
+            history_slots: Vec::new(),
+            history_free: Vec::new(),
+            pending_reclaims: Vec::new(),
             pending_device_tickets: Vec::new(),
             watchdog_scratch: Vec::new(),
             ledger: FaultLedger::new(),
@@ -882,6 +912,105 @@ impl GpuFaultController {
         })
     }
 
+    #[inline]
+    fn channel_ref(&self, cid: GpuClientId) -> Option<&ActiveChannel> {
+        self.channel_index
+            .binary_search_by_key(&cid, |&(id, _)| id)
+            .ok()
+            .map(|pos| &self.channel_slots[self.channel_index[pos].1])
+    }
+
+    #[inline]
+    fn channel_mut(&mut self, cid: GpuClientId) -> Option<&mut ActiveChannel> {
+        self.channel_index
+            .binary_search_by_key(&cid, |&(id, _)| id)
+            .ok()
+            .map(|pos| {
+                let slot = self.channel_index[pos].1;
+                &mut self.channel_slots[slot]
+            })
+    }
+
+    fn insert_channel_at(&mut self, pos: usize, cid: GpuClientId, ch: ActiveChannel) {
+        let slot = if let Some(free_slot) = self.channel_free.pop() {
+            self.channel_slots[free_slot] = ch;
+            free_slot
+        } else {
+            let s = self.channel_slots.len();
+            self.channel_slots.push(ch);
+            s
+        };
+        self.channel_index.insert(pos, (cid, slot));
+    }
+
+    fn remove_channel_meta(
+        &mut self,
+        cid: GpuClientId,
+    ) -> Option<(GpuVasId, GpuClientRole, usize)> {
+        let pos = self
+            .channel_index
+            .binary_search_by_key(&cid, |&(id, _)| id)
+            .ok()?;
+        let (_, slot) = self.channel_index.remove(pos);
+        let ch = &mut self.channel_slots[slot];
+        let meta = (ch.vas_id, ch.role, ch.inflight_count);
+        ch.inflight_count = 0;
+        self.channel_free.push(slot);
+        Some(meta)
+    }
+
+    #[inline]
+    fn history_ref(&self, cid: GpuClientId) -> Option<&ClientFaultHistory> {
+        self.history_index
+            .binary_search_by_key(&cid, |&(id, _)| id)
+            .ok()
+            .map(|pos| &self.history_slots[self.history_index[pos].1])
+    }
+
+    fn history_or_insert_mut(&mut self, cid: GpuClientId, now_ns: u64) -> &mut ClientFaultHistory {
+        let slot = match self.history_index.binary_search_by_key(&cid, |&(id, _)| id) {
+            Ok(pos) => self.history_index[pos].1,
+            Err(pos) => {
+                let s = if let Some(free_slot) = self.history_free.pop() {
+                    self.history_slots[free_slot] = ClientFaultHistory::new(now_ns);
+                    free_slot
+                } else {
+                    let s = self.history_slots.len();
+                    self.history_slots.push(ClientFaultHistory::new(now_ns));
+                    s
+                };
+                self.history_index.insert(pos, (cid, s));
+                s
+            }
+        };
+        &mut self.history_slots[slot]
+    }
+
+    fn remove_history(&mut self, cid: GpuClientId) {
+        if let Ok(pos) = self.history_index.binary_search_by_key(&cid, |&(id, _)| id) {
+            let (_, slot) = self.history_index.remove(pos);
+            self.history_free.push(slot);
+        }
+    }
+
+    fn insert_pending_reclaim(&mut self, ticket: TlbInvalidateTicket, seq: u64) {
+        match self
+            .pending_reclaims
+            .binary_search_by_key(&ticket, |&(t, _)| t)
+        {
+            Ok(pos) => self.pending_reclaims[pos].1 = seq,
+            Err(pos) => self.pending_reclaims.insert(pos, (ticket, seq)),
+        }
+    }
+
+    fn remove_pending_reclaim(&mut self, ticket: TlbInvalidateTicket) -> Option<u64> {
+        let pos = self
+            .pending_reclaims
+            .binary_search_by_key(&ticket, |&(t, _)| t)
+            .ok()?;
+        Some(self.pending_reclaims.remove(pos).1)
+    }
+
     /// Returns the active [`FaultRecoveryConfig`].
     pub const fn config(&self) -> FaultRecoveryConfig {
         self.config
@@ -894,31 +1023,28 @@ impl GpuFaultController {
 
     /// Returns `true` if `client_id` currently has an active channel registered.
     pub fn is_client_active(&self, client_id: GpuClientId) -> bool {
-        self.channels.contains_key(&client_id)
+        self.channel_ref(client_id).is_some()
     }
 
     /// Returns the number of currently in-flight submissions on `client_id`, if active.
     pub fn inflight_count(&self, client_id: GpuClientId) -> Option<usize> {
-        self.channels.get(&client_id).map(|c| c.inflight_count)
+        self.channel_ref(client_id).map(|c| c.inflight_count)
     }
 
     /// Returns completed submissions for an active client.
     pub fn client_completed_submissions(&self, client_id: GpuClientId) -> Option<u64> {
-        self.channels
-            .get(&client_id)
-            .map(|c| c.completed_submissions)
+        self.channel_ref(client_id).map(|c| c.completed_submissions)
     }
 
     /// Returns `true` if `client_id` is currently quarantined at `now_ns`.
     pub fn is_quarantined(&self, client_id: GpuClientId, now_ns: u64) -> bool {
-        self.history
-            .get(&client_id)
+        self.history_ref(client_id)
             .is_some_and(|h| h.is_quarantined(now_ns))
     }
 
     /// Explicitly clears quarantine and strike history for `client_id` (e.g., after driver upgrade).
     pub fn clear_quarantine(&mut self, client_id: GpuClientId) {
-        self.history.remove(&client_id);
+        self.remove_history(client_id);
     }
 
     /// Returns a reference to the fixed-capacity fault ring ledger.
@@ -939,7 +1065,7 @@ impl GpuFaultController {
         if self.device_lost {
             return Err(FaultRecoveryError::DeviceLost);
         }
-        if let Some(hist) = self.history.get(&client_id)
+        if let Some(hist) = self.history_ref(client_id)
             && let Some(until) = hist.quarantined_until_ns
             && now_ns < until
         {
@@ -949,23 +1075,25 @@ impl GpuFaultController {
                 strike_count: hist.active_strike_count(now_ns, self.config.fault_window_ns),
             });
         }
-        if self.channels.contains_key(&client_id) {
-            return Err(FaultRecoveryError::ClientAlreadyRegistered(client_id));
-        }
-        if self.channels.len() >= MAX_TRACKED_CLIENTS {
+        let insert_pos = match self
+            .channel_index
+            .binary_search_by_key(&client_id, |&(id, _)| id)
+        {
+            Ok(_) => return Err(FaultRecoveryError::ClientAlreadyRegistered(client_id)),
+            Err(pos) => pos,
+        };
+        if self.channel_index.len() >= MAX_TRACKED_CLIENTS {
             return Err(FaultRecoveryError::MaxClientsReached {
                 limit: MAX_TRACKED_CLIENTS,
             });
         }
-        self.channels
-            .insert(client_id, ActiveChannel::new(vas_id, role));
+        self.insert_channel_at(insert_pos, client_id, ActiveChannel::new(vas_id, role));
         Ok(())
     }
 
     /// Unregisters a client channel during clean non-fault shutdown.
     pub fn unregister_client(&mut self, client_id: GpuClientId) -> Result<(), FaultRecoveryError> {
-        self.channels
-            .remove(&client_id)
+        self.remove_channel_meta(client_id)
             .map(|_| ())
             .ok_or(FaultRecoveryError::UnknownClient(client_id))
     }
@@ -983,7 +1111,7 @@ impl GpuFaultController {
         if self.device_lost {
             return Err(FaultRecoveryError::DeviceLost);
         }
-        if let Some(hist) = self.history.get(&client_id)
+        if let Some(hist) = self.history_ref(client_id)
             && let Some(until) = hist.quarantined_until_ns
             && now_ns < until
         {
@@ -996,8 +1124,7 @@ impl GpuFaultController {
 
         let (vas_id, max_deadline) = {
             let ch = self
-                .channels
-                .get(&client_id)
+                .channel_ref(client_id)
                 .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
             if ch.inflight_count >= self.config.max_inflight_per_client {
                 return Err(FaultRecoveryError::InflightLimitReached {
@@ -1034,15 +1161,12 @@ impl GpuFaultController {
             submitted_at_ns: now_ns,
             deadline_at_ns: now_ns.saturating_add(deadline_ns),
         };
+        let limit = self.config.max_inflight_per_client;
         let ch = self
-            .channels
-            .get_mut(&client_id)
+            .channel_mut(client_id)
             .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
-        if !ch.push_submission(sub, self.config.max_inflight_per_client) {
-            return Err(FaultRecoveryError::InflightLimitReached {
-                client_id,
-                limit: self.config.max_inflight_per_client,
-            });
+        if !ch.push_submission(sub, limit) {
+            return Err(FaultRecoveryError::InflightLimitReached { client_id, limit });
         }
         Ok(id)
     }
@@ -1053,11 +1177,11 @@ impl GpuFaultController {
         client_id: GpuClientId,
         submission_id: SubmissionId,
     ) -> Result<(), FaultRecoveryError> {
+        let limit = self.config.max_inflight_per_client;
         let ch = self
-            .channels
-            .get_mut(&client_id)
+            .channel_mut(client_id)
             .ok_or(FaultRecoveryError::UnknownClient(client_id))?;
-        if !ch.complete_submission(submission_id, self.config.max_inflight_per_client) {
+        if !ch.complete_submission(submission_id, limit) {
             return Err(FaultRecoveryError::UnknownSubmission {
                 client_id,
                 submission_id,
@@ -1077,7 +1201,7 @@ impl GpuFaultController {
     ) -> Result<ContainmentAction, FaultRecoveryError> {
         if fault.is_device_wide() {
             return Ok(ContainmentAction::ResetDeviceAndPreserveFallback {
-                affected_clients: self.channels.len(),
+                affected_clients: self.channel_index.len(),
                 fallback_display_active: true,
             });
         }
@@ -1087,13 +1211,12 @@ impl GpuFaultController {
         let vid = match vas_id {
             Some(v) => v,
             None => {
-                self.channels
-                    .get(&cid)
+                self.channel_ref(cid)
                     .ok_or(FaultRecoveryError::UnknownClient(cid))?
                     .vas_id
             }
         };
-        let existing_strikes = self.history.get(&cid).map_or(0, |h| {
+        let existing_strikes = self.history_ref(cid).map_or(0, |h| {
             h.active_strike_count(now_ns, self.config.fault_window_ns)
         });
         let next_strikes = if fault.counts_as_client_strike() {
@@ -1137,37 +1260,34 @@ impl GpuFaultController {
             "per-client fault requires a client_id",
         ))?;
         let vas_id = self
-            .channels
-            .get(&cid)
+            .channel_ref(cid)
             .ok_or(FaultRecoveryError::UnknownClient(cid))?
             .vas_id;
         // Initiate two-phase VAS teardown before mutating channel or strike state so a failed
         // VAS lookup leaves the controller completely untouched for retry.
         let ticket = vas_mgr.begin_destroy_vas(vas_id)?;
-        let channel = self
-            .channels
-            .remove(&cid)
+        let (ch_vas_id, ch_role, aborted_submissions) = self
+            .remove_channel_meta(cid)
             .ok_or(FaultRecoveryError::UnknownClient(cid))?;
-        let siblings_preserved = self.channels.len();
-        let aborted_submissions = channel.inflight_count;
+        let siblings_preserved = self.channel_index.len();
         self.total_aborted_submissions = self
             .total_aborted_submissions
             .saturating_add(aborted_submissions as u64);
 
         let action = if fault.counts_as_client_strike() {
             self.evict_expired_history_if_full(now_ns);
-            let hist = self
-                .history
-                .entry(cid)
-                .or_insert_with(|| ClientFaultHistory::new(now_ns));
-            let strikes = hist.record_strike(now_ns, self.config.fault_window_ns);
-            if strikes >= self.config.quarantine_strikes {
-                let until = now_ns.saturating_add(self.config.quarantine_cooldown_ns);
+            let window_ns = self.config.fault_window_ns;
+            let q_strikes = self.config.quarantine_strikes;
+            let cooldown_ns = self.config.quarantine_cooldown_ns;
+            let hist = self.history_or_insert_mut(cid, now_ns);
+            let strikes = hist.record_strike(now_ns, window_ns);
+            if strikes >= q_strikes {
+                let until = now_ns.saturating_add(cooldown_ns);
                 hist.quarantined_until_ns = Some(until);
                 self.total_quarantines = self.total_quarantines.saturating_add(1);
                 ContainmentAction::QuarantineClient {
                     client_id: cid,
-                    vas_id: channel.vas_id,
+                    vas_id: ch_vas_id,
                     strike_count: strikes,
                     quarantine_until_ns: until,
                     preserve_siblings: true,
@@ -1175,7 +1295,7 @@ impl GpuFaultController {
             } else {
                 ContainmentAction::KillClientChannel {
                     client_id: cid,
-                    vas_id: channel.vas_id,
+                    vas_id: ch_vas_id,
                     preserve_siblings: true,
                     preserve_scanout: true,
                 }
@@ -1183,7 +1303,7 @@ impl GpuFaultController {
         } else {
             ContainmentAction::KillClientChannel {
                 client_id: cid,
-                vas_id: channel.vas_id,
+                vas_id: ch_vas_id,
                 preserve_siblings: true,
                 preserve_scanout: true,
             }
@@ -1199,8 +1319,8 @@ impl GpuFaultController {
             seq: 0,
             timestamp_ns: now_ns,
             client_id: Some(cid),
-            vas_id: Some(channel.vas_id),
-            role: Some(channel.role),
+            vas_id: Some(ch_vas_id),
+            role: Some(ch_role),
             fault,
             action,
             tlb_ticket: Some(ticket),
@@ -1209,7 +1329,7 @@ impl GpuFaultController {
             reclaimed_pdbs: 0,
             siblings_preserved,
         });
-        self.pending_reclaims.insert(ticket, record.seq);
+        self.insert_pending_reclaim(ticket, record.seq);
 
         Ok(FaultOutcome {
             record,
@@ -1229,18 +1349,20 @@ impl GpuFaultController {
         self.device_lost = true;
         self.fallback_display_active = true;
 
-        let affected_clients = self.channels.len();
+        let affected_clients = self.channel_index.len();
         let mut aborted_submissions = 0usize;
         let mut tickets = Vec::with_capacity(affected_clients);
-        let drained: Vec<ActiveChannel> =
-            core::mem::take(&mut self.channels).into_values().collect();
 
-        for ch in drained {
+        for &(_, slot) in &self.channel_index {
+            let ch = &mut self.channel_slots[slot];
             aborted_submissions += ch.inflight_count;
+            ch.inflight_count = 0;
             if let Ok(ticket) = vas_mgr.begin_destroy_vas(ch.vas_id) {
                 tickets.push(ticket);
             }
+            self.channel_free.push(slot);
         }
+        self.channel_index.clear();
         self.total_aborted_submissions = self
             .total_aborted_submissions
             .saturating_add(aborted_submissions as u64);
@@ -1266,7 +1388,7 @@ impl GpuFaultController {
             siblings_preserved: 0,
         });
         for &t in &tickets {
-            self.pending_reclaims.insert(t, record.seq);
+            self.insert_pending_reclaim(t, record.seq);
             self.pending_device_tickets.push(t);
         }
 
@@ -1295,7 +1417,7 @@ impl GpuFaultController {
             .total_reclaimed_va_bytes
             .saturating_add(reclaim.reclaimed_va_bytes);
         self.total_reclaimed_pdbs = self.total_reclaimed_pdbs.saturating_add(u64::from(pdbs));
-        if let Some(seq) = self.pending_reclaims.remove(&ticket) {
+        if let Some(seq) = self.remove_pending_reclaim(ticket) {
             self.ledger.backfill_reclaim(
                 seq,
                 reclaim.reclaimed_phys_bytes,
@@ -1350,12 +1472,8 @@ impl GpuFaultController {
         if fault.is_device_wide() {
             let _ = self.confirm_device_reset(vas_mgr)?;
             outcome.pending_tlb_tickets.clear();
-            if let Some(updated) = self
-                .ledger
-                .iter_chronological()
-                .find(|r| r.seq == outcome.record.seq)
-            {
-                outcome.record = *updated;
+            if let Some(updated) = self.ledger.get_by_seq(outcome.record.seq) {
+                outcome.record = updated;
             }
             return Ok(outcome);
         }
@@ -1382,7 +1500,8 @@ impl GpuFaultController {
         self.watchdog_scratch.clear();
         let limit = self.config.max_inflight_per_client;
         let mut first_expired: Option<(GpuClientId, InflightSubmission)> = None;
-        for (&cid, ch) in &self.channels {
+        for &(cid, slot) in &self.channel_index {
+            let ch = &self.channel_slots[slot];
             if let Some(sub) = ch.earliest_expired(now_ns, limit) {
                 if first_expired.is_none() {
                     first_expired = Some((cid, sub));
@@ -1451,14 +1570,14 @@ impl GpuFaultController {
     /// Returns a deterministic diagnostic summary at `now_ns`.
     pub fn summary(&self, now_ns: u64) -> FaultControllerSummary {
         let quarantined_clients = self
-            .history
-            .values()
-            .filter(|h| h.is_quarantined(now_ns))
+            .history_index
+            .iter()
+            .filter(|&&(_, slot)| self.history_slots[slot].is_quarantined(now_ns))
             .count();
         FaultControllerSummary {
             device_lost: self.device_lost,
             fallback_display_active: self.fallback_display_active,
-            active_clients: self.channels.len(),
+            active_clients: self.channel_index.len(),
             quarantined_clients,
             pending_tlb_reclaims: self.pending_reclaims.len(),
             total_faults: self.total_faults,
@@ -1483,54 +1602,72 @@ impl GpuFaultController {
         if out.capacity() < want {
             out.reserve(want);
         }
-        let _ = write!(
-            out,
-            "{{\"ok\":true,\"device_lost\":{},\"fallback_display_active\":{},\"active_clients\":{},\"quarantined_clients\":{},\"pending_tlb_reclaims\":{},\"total_faults\":{},\"total_kills\":{},\"total_quarantines\":{},\"total_watchdog_timeouts\":{},\"total_device_resets\":{},\"total_completed_submissions\":{},\"total_aborted_submissions\":{},\"total_reclaimed_phys_bytes\":{},\"total_reclaimed_va_bytes\":{},\"total_reclaimed_pdbs\":{},\"watchdog_budgets_ms\":{{\"desktop_compositor\":{},\"native_shader\":{},\"venus_guest\":{},\"llm_compute\":{}}},\"quarantine_policy\":{{\"strikes\":{},\"window_ms\":{},\"cooldown_ms\":{}}},\"ledger_capacity\":{},\"ledger_len\":{},\"recent_faults\":[",
-            s.device_lost,
-            s.fallback_display_active,
-            s.active_clients,
-            s.quarantined_clients,
-            s.pending_tlb_reclaims,
-            s.total_faults,
-            s.total_kills,
-            s.total_quarantines,
-            s.total_watchdog_timeouts,
-            s.total_device_resets,
-            s.total_completed_submissions,
-            s.total_aborted_submissions,
-            s.total_reclaimed_phys_bytes,
-            s.total_reclaimed_va_bytes,
-            s.total_reclaimed_pdbs,
-            self.config.compositor_deadline_ns / 1_000_000,
-            self.config.shader_deadline_ns / 1_000_000,
-            self.config.venus_deadline_ns / 1_000_000,
-            self.config.llm_compute_deadline_ns / 1_000_000,
-            self.config.quarantine_strikes,
-            self.config.fault_window_ns / 1_000_000,
-            self.config.quarantine_cooldown_ns / 1_000_000,
-            MAX_FAULT_RECORDS,
-            s.ledger_len,
-        );
+        out.push_str("{\"ok\":true,\"device_lost\":");
+        push_bool_str(out, s.device_lost);
+        out.push_str(",\"fallback_display_active\":");
+        push_bool_str(out, s.fallback_display_active);
+        out.push_str(",\"active_clients\":");
+        push_u64_str(out, s.active_clients as u64);
+        out.push_str(",\"quarantined_clients\":");
+        push_u64_str(out, s.quarantined_clients as u64);
+        out.push_str(",\"pending_tlb_reclaims\":");
+        push_u64_str(out, s.pending_tlb_reclaims as u64);
+        out.push_str(",\"total_faults\":");
+        push_u64_str(out, s.total_faults);
+        out.push_str(",\"total_kills\":");
+        push_u64_str(out, s.total_kills);
+        out.push_str(",\"total_quarantines\":");
+        push_u64_str(out, s.total_quarantines);
+        out.push_str(",\"total_watchdog_timeouts\":");
+        push_u64_str(out, s.total_watchdog_timeouts);
+        out.push_str(",\"total_device_resets\":");
+        push_u64_str(out, s.total_device_resets);
+        out.push_str(",\"total_completed_submissions\":");
+        push_u64_str(out, s.total_completed_submissions);
+        out.push_str(",\"total_aborted_submissions\":");
+        push_u64_str(out, s.total_aborted_submissions);
+        out.push_str(",\"total_reclaimed_phys_bytes\":");
+        push_u64_str(out, s.total_reclaimed_phys_bytes);
+        out.push_str(",\"total_reclaimed_va_bytes\":");
+        push_u64_str(out, s.total_reclaimed_va_bytes);
+        out.push_str(",\"total_reclaimed_pdbs\":");
+        push_u64_str(out, s.total_reclaimed_pdbs);
+        out.push_str(",\"watchdog_budgets_ms\":{\"desktop_compositor\":");
+        push_u64_str(out, self.config.compositor_deadline_ns / 1_000_000);
+        out.push_str(",\"native_shader\":");
+        push_u64_str(out, self.config.shader_deadline_ns / 1_000_000);
+        out.push_str(",\"venus_guest\":");
+        push_u64_str(out, self.config.venus_deadline_ns / 1_000_000);
+        out.push_str(",\"llm_compute\":");
+        push_u64_str(out, self.config.llm_compute_deadline_ns / 1_000_000);
+        out.push_str("},\"quarantine_policy\":{\"strikes\":");
+        push_u64_str(out, u64::from(self.config.quarantine_strikes));
+        out.push_str(",\"window_ms\":");
+        push_u64_str(out, self.config.fault_window_ns / 1_000_000);
+        out.push_str(",\"cooldown_ms\":");
+        push_u64_str(out, self.config.quarantine_cooldown_ns / 1_000_000);
+        out.push_str("},\"ledger_capacity\":");
+        push_u64_str(out, MAX_FAULT_RECORDS as u64);
+        out.push_str(",\"ledger_len\":");
+        push_u64_str(out, s.ledger_len as u64);
+        out.push_str(",\"recent_faults\":[");
+
         for (idx, rec) in self.ledger.iter_chronological().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(
-                out,
-                "{{\"seq\":{},\"timestamp_ns\":{},\"client_id\":",
-                rec.seq, rec.timestamp_ns,
-            );
+            out.push_str("{\"seq\":");
+            push_u64_str(out, rec.seq);
+            out.push_str(",\"timestamp_ns\":");
+            push_u64_str(out, rec.timestamp_ns);
+            out.push_str(",\"client_id\":");
             match rec.client_id {
-                Some(c) => {
-                    let _ = write!(out, "{}", c.0);
-                }
+                Some(c) => push_u64_str(out, c.0),
                 None => out.push_str("null"),
             }
             out.push_str(",\"vas_id\":");
             match rec.vas_id {
-                Some(v) => {
-                    let _ = write!(out, "{}", v.0);
-                }
+                Some(v) => push_u64_str(out, v.0),
                 None => out.push_str("null"),
             }
             out.push_str(",\"role\":");
@@ -1544,9 +1681,7 @@ impl GpuFaultController {
             }
             out.push_str(",\"xid\":");
             match rec.fault.xid_code() {
-                Some(code) => {
-                    let _ = write!(out, "{code}");
-                }
+                Some(code) => push_u64_str(out, u64::from(code)),
                 None => out.push_str("null"),
             }
             out.push_str(",\"fault\":\"");
@@ -1554,19 +1689,23 @@ impl GpuFaultController {
             out.push_str("\",\"faulting_va\":");
             match rec.fault.faulting_va() {
                 Some(va) => {
-                    let _ = write!(out, "\"{va:#x}\"");
+                    out.push('"');
+                    push_hex_u64_prefixed(out, va);
+                    out.push('"');
                 }
                 None => out.push_str("null"),
             }
-            let _ = write!(
-                out,
-                ",\"action\":\"{}\",\"reclaimed_phys_bytes\":{},\"reclaimed_va_bytes\":{},\"reclaimed_pdbs\":{},\"siblings_preserved\":{}}}",
-                rec.action.label(),
-                rec.reclaimed_phys_bytes,
-                rec.reclaimed_va_bytes,
-                rec.reclaimed_pdbs,
-                rec.siblings_preserved,
-            );
+            out.push_str(",\"action\":\"");
+            out.push_str(rec.action.label());
+            out.push_str("\",\"reclaimed_phys_bytes\":");
+            push_u64_str(out, rec.reclaimed_phys_bytes);
+            out.push_str(",\"reclaimed_va_bytes\":");
+            push_u64_str(out, rec.reclaimed_va_bytes);
+            out.push_str(",\"reclaimed_pdbs\":");
+            push_u64_str(out, u64::from(rec.reclaimed_pdbs));
+            out.push_str(",\"siblings_preserved\":");
+            push_u64_str(out, rec.siblings_preserved as u64);
+            out.push('}');
         }
         out.push_str("]}\n");
     }
@@ -1579,29 +1718,69 @@ impl GpuFaultController {
     }
 
     fn evict_expired_history_if_full(&mut self, now_ns: u64) {
-        if self.history.len() < MAX_HISTORY_CLIENTS {
+        if self.history_index.len() < MAX_HISTORY_CLIENTS {
             return;
         }
         // Prefer evicting an unquarantined client whose fault window has expired, falling back to
         // the oldest unquarantined client so bounded memory never drops an active quarantine.
         let expired_victim = self
-            .history
+            .history_index
             .iter()
-            .filter(|(_, h)| {
+            .filter(|&&(_, slot)| {
+                let h = &self.history_slots[slot];
                 !h.is_quarantined(now_ns)
                     && h.active_strike_count(now_ns, self.config.fault_window_ns) == 0
             })
-            .min_by_key(|(_, h)| h.last_activity_ns)
-            .map(|(&cid, _)| cid);
+            .min_by_key(|&&(_, slot)| self.history_slots[slot].last_activity_ns)
+            .map(|&(cid, _)| cid);
         let victim = expired_victim.or_else(|| {
-            self.history
+            self.history_index
                 .iter()
-                .filter(|(_, h)| !h.is_quarantined(now_ns))
-                .min_by_key(|(_, h)| h.last_activity_ns)
-                .map(|(&cid, _)| cid)
+                .filter(|&&(_, slot)| !self.history_slots[slot].is_quarantined(now_ns))
+                .min_by_key(|&&(_, slot)| self.history_slots[slot].last_activity_ns)
+                .map(|&(cid, _)| cid)
         });
         if let Some(cid) = victim {
-            self.history.remove(&cid);
+            self.remove_history(cid);
         }
+    }
+}
+
+fn push_bool_str(out: &mut String, v: bool) {
+    out.push_str(if v { "true" } else { "false" });
+}
+
+fn push_u64_str(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_u64_prefixed(out: &mut String, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 18];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = HEX[(v & 0x0F) as usize];
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    buf[i - 1] = b'x';
+    buf[i - 2] = b'0';
+    if let Ok(s) = core::str::from_utf8(&buf[i - 2..]) {
+        out.push_str(s);
     }
 }

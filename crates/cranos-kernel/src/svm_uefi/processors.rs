@@ -392,11 +392,16 @@ impl<'a> PooledRun<'a> {
             let mut run = self.lock();
             let slice = run.go_on(&self.all, id, core, came);
             came = Came::FromGuest(run.starts);
-            let wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes());
+            let mut wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes()).into_iter().flatten().peekable();
+            if wakes.peek() == Some(&0) {
+                // An interrupt of another processor wakes the first one like an event of a device. The first one
+                // looks at this number under the lock.
+                UEFI_WAKES.fetch_add(1, Ordering::AcqRel);
+            }
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted)).then(|| run.guest.disk.take_fetch()).flatten();
             drop(run);
-            for other in wakes.into_iter().flatten() {
+            for other in wakes {
                 svm_smp::wake_processor(UEFI_SLOT, other);
             }
             if let Some(mut fetch) = fetch {

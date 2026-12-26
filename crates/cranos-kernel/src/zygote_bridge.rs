@@ -6,15 +6,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::app_config_bridge_hotpath::{
+    ZygoteGroupStatusView, write_args_joined_into, write_mounts_csv_into,
+    write_zygote_status_json, write_zygote_waiting_notice_into,
+};
 use cranos_runtime::guest_room::Need;
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::render::Backend;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::zygote::{
     MAX_ZYGOTE_GROUPS, MAX_ZYGOTE_MSG_BYTES, SPAWN_FLAG_AUDIO, SPAWN_FLAG_DIR_HOME,
-    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup, ZygoteAppRecord,
-    ZygoteAppState,
-    ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
+    SPAWN_FLAG_VENUS, SPAWN_FLAG_WAYLAND, SPAWN_FLAG_WEB, SPAWN_FLAG_X11, SavedGroup,
+    ZygoteAppRecord, ZygoteEvent, ZygoteGroupTable, ZygoteHostCaps, decode_event, encode_command,
 };
 
 use crate::sync::SpinMutex;
@@ -70,18 +73,15 @@ impl ZygoteHostGuard {
         };
         // No application can join between this message and the end of the group.
         slot.table.begin_shutdown();
-        let waiting: Vec<&str> = slot
+        let mut notice = String::new();
+        let waiting = slot
             .table
             .apps()
             .iter()
             .filter(|a| a.app_id != first)
-            .map(|a| a.label.as_str())
-            .collect();
-        if !waiting.is_empty() {
-            *NOTICE.lock() = Some(format!(
-                "{} did not start. The container image is too old for two applications. Close {label} first.",
-                waiting.join(", ")
-            ));
+            .map(|a| a.label.as_str());
+        if write_zygote_waiting_notice_into(waiting, label, &mut notice) {
+            *NOTICE.lock() = Some(notice);
         }
     }
 }
@@ -466,18 +466,14 @@ pub fn enqueue_spawn_entry_on_binding(
     if entry.home_dir.is_some() {
         flags |= SPAWN_FLAG_DIR_HOME;
     }
-    let mounts_csv: String = entry
-        .mounts
-        .iter()
-        .map(|m| format!("{}:{}", m.alias, m.mode.as_str()))
-        .collect::<Vec<_>>()
-        .join(",");
+    let mut mounts_csv = String::new();
+    write_mounts_csv_into(&entry.mounts, &mut mounts_csv);
     let (wine_exe, wine_workdir, wine_args) = match entry.wine_launch.as_ref() {
-        Some(spec) => (
-            spec.exe.as_str(),
-            spec.workdir.as_deref().unwrap_or(""),
-            spec.args.join(" "),
-        ),
+        Some(spec) => {
+            let mut args = String::new();
+            write_args_joined_into(&spec.args, &mut args);
+            (spec.exe.as_str(), spec.workdir.as_deref().unwrap_or(""), args)
+        }
         None => ("", "", String::new()),
     };
 
@@ -674,45 +670,14 @@ pub fn end_programs(binding: Binding) -> bool {
 /// Formats JSON telemetry for `GET /zygote/status` and `/vm/status`.
 pub fn status_json() -> String {
     let guard = GROUPS.lock();
-    let list: Vec<serde_json::Value> = guard
-        .iter()
-        .map(|g| {
-            let apps: Vec<serde_json::Value> = g
-                .table
-                .apps()
-                .iter()
-                .map(|a| {
-                    let (st, code) = match a.state {
-                        ZygoteAppState::Spawning => ("spawning", None),
-                        ZygoteAppState::Running => ("running", None),
-                        ZygoteAppState::Exited(c) => ("exited", Some(c)),
-                        ZygoteAppState::Failed(e) => ("failed", Some(e)),
-                    };
-                    serde_json::json!({
-                        "app_id": a.app_id,
-                        "surface_id": a.surface_id,
-                        "program": a.program,
-                        "label": a.label,
-                        "pid": a.guest_pid,
-                        "spawn_us": a.spawn_us,
-                        "state": st,
-                        "code": code,
-                    })
-                })
-                .collect();
-            serde_json::json!({
-                "group": g.table.group,
-                "image": g.table.image,
-                "generation": g.table.generation,
-                "surface_id": g.binding.surface,
-                "ready": g.table.ready,
-                "caps": g.table.capabilities,
-                "active_apps": g.table.active_app_count(),
-                "total_spawns": g.table.total_spawns,
-                "last_spawn_us": g.table.last_spawn_us,
-                "apps": apps,
-            })
-        })
-        .collect();
-    serde_json::json!({ "groups": list }).to_string()
+    let app_count: usize = guard.iter().map(|g| g.table.apps().len()).sum();
+    let mut out = String::with_capacity(32 + guard.len() * 192 + app_count * 128);
+    write_zygote_status_json(
+        &mut out,
+        guard.iter().map(|g| ZygoteGroupStatusView {
+            surface_id: g.binding.surface,
+            table: &g.table,
+        }),
+    );
+    out
 }

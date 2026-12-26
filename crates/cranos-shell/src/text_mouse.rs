@@ -123,10 +123,20 @@ pub struct Shown {
     pub on_edit: OnEdit,
 }
 
+enum ShownEntry {
+    Owned(Shown),
+    Shared {
+        text: Rc<str>,
+        edit: Option<TextEdit>,
+        spot: Rc<dyn Fn(Point) -> Spot>,
+        on_edit: OnEdit,
+    },
+}
+
 /// Mouse of one text element. The element remembers it and shows it each new text.
 #[derive(Default)]
 pub struct TextMouse {
-    shown: RefCell<Option<Shown>>,
+    shown: RefCell<Option<ShownEntry>>,
     presses: RefCell<Presses>,
     // Cursor from the last press, until the cursor moves on.
     pressed: Cell<Option<TextEdit>>,
@@ -134,7 +144,19 @@ pub struct TextMouse {
 
 impl TextMouse {
     pub fn show(&self, shown: Shown) {
-        self.shown.replace(Some(shown));
+        self.shown.replace(Some(ShownEntry::Owned(shown)));
+    }
+
+    /// Registers shared text and layout hit-testing without cloning the text string or allocating
+    /// a boxed closure on steady-state frames.
+    pub fn show_shared(
+        &self,
+        text: Rc<str>,
+        edit: Option<TextEdit>,
+        spot: Rc<dyn Fn(Point) -> Spot>,
+        on_edit: OnEdit,
+    ) {
+        self.shown.replace(Some(ShownEntry::Shared { text, edit, spot, on_edit }));
     }
 
     /// Tells if a press put this cursor. The text must not move under the next click. `before` is the
@@ -177,23 +199,30 @@ impl TextMouse {
     fn event(&self, event: &PointerEvent) -> bool {
         let new = {
             let (shown, mut presses) = (self.shown.borrow(), self.presses.borrow_mut());
-            let Some(shown) = shown.as_ref() else {
+            let Some(entry) = shown.as_ref() else {
                 return false;
             };
-            let spot = || (shown.spot)(event.position);
+            let (shown_text, shown_edit, on_edit): (&str, Option<TextEdit>, &OnEdit) = match entry {
+                ShownEntry::Owned(s) => (&s.text, s.edit, &s.on_edit),
+                ShownEntry::Shared { text, edit, on_edit, .. } => (text, *edit, on_edit),
+            };
+            let spot = || match entry {
+                ShownEntry::Owned(s) => (s.spot)(event.position),
+                ShownEntry::Shared { spot, .. } => spot(event.position),
+            };
             let edit = match event.kind {
                 PointerEventKind::Down => {
                     let shift = event.modifiers.is_some_and(|held| held.shift);
-                    let from = shown.edit.filter(|_| shift);
-                    let edit = presses.press(&shown.text, spot(), event.position, event.uptime(), from);
+                    let from = shown_edit.filter(|_| shift);
+                    let edit = presses.press(shown_text, spot(), event.position, event.uptime(), from);
                     self.pressed.set(Some(edit));
                     Some(edit)
                 }
-                PointerEventKind::Move => presses.drag(&shown.text, spot()),
+                PointerEventKind::Move => presses.drag(shown_text, spot()),
                 PointerEventKind::Up | PointerEventKind::Cancel => return presses.release(),
                 _ => None,
             };
-            edit.map(|edit| (edit, shown.on_edit.clone()))
+            edit.map(|edit| (edit, on_edit.clone()))
         };
         // The callback can show a new text at once.
         let Some((edit, on_edit)) = new else {
@@ -218,6 +247,17 @@ fn min_fitting_start(text: &str, end: usize, fits: &impl Fn(&str) -> bool) -> us
     }
     let mut lo = 0usize;
     let mut hi = end;
+    if text[..end].is_ascii() {
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(&text[mid..end]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return lo;
+    }
     while lo < hi {
         let mid = floor_char_boundary(text, lo + (hi - lo) / 2);
         if fits(&text[mid..end]) {

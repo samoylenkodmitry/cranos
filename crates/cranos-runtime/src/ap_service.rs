@@ -35,26 +35,31 @@ impl ApBlkMailbox {
     }
 
     /// Resets the mailbox to `IDLE` before spawning a new dedicated AP session.
+    #[inline]
     pub fn reset(&self) {
         self.state.store(Self::IDLE, Ordering::Release);
     }
 
     /// Aborts any in-flight or future AP block read until [`Self::reset`].
+    #[inline]
     pub fn abort(&self) {
         self.state.store(Self::ABORTED, Ordering::Release);
     }
 
     /// Returns `true` when BSP has a pending read waiting to be serviced.
+    #[inline]
     pub fn has_pending(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::PENDING
     }
 
     /// Returns `true` when the mailbox is in the sticky `ABORTED` state.
+    #[inline]
     pub fn is_aborted(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::ABORTED
     }
 
     /// Returns `true` when [`Self::poll_result`] has a result.
+    #[inline]
     pub fn has_reply(&self) -> bool {
         matches!(
             self.state.load(Ordering::Acquire),
@@ -64,6 +69,7 @@ impl ApBlkMailbox {
 
     /// Called on the AP to transition `IDLE -> PENDING` after publishing request fields.
     /// Returns `false` if already aborted or busy.
+    #[inline]
     pub fn submit(&self) -> bool {
         self.state
             .compare_exchange(
@@ -77,6 +83,7 @@ impl ApBlkMailbox {
 
     /// Called on BSP to transition `PENDING -> DONE_OK | DONE_ERR` after finishing I/O.
     /// Does not overwrite `ABORTED`.
+    #[inline]
     pub fn complete(&self, ok: bool) -> bool {
         let next = if ok { Self::DONE_OK } else { Self::DONE_ERR };
         self.state
@@ -90,6 +97,7 @@ impl ApBlkMailbox {
     /// - `None` while still `PENDING`
     /// - `Some(true)` on `DONE_OK` (atomically transitioning `DONE_OK -> IDLE` only if not aborted)
     /// - `Some(false)` on `DONE_ERR` or sticky `ABORTED` (preserving `ABORTED` if BSP aborted concurrently)
+    #[inline]
     pub fn poll_result(&self) -> Option<bool> {
         match self.state.load(Ordering::Acquire) {
             Self::DONE_OK => {
@@ -140,12 +148,14 @@ impl ReplyWait {
 
     /// A CPU of the guest waits. It takes the reply that the desktop core stored. The other side
     /// leaves the reply to it.
+    #[inline]
     pub fn is_taken(&self) -> bool {
         fence(Ordering::SeqCst);
         self.0.load(Ordering::SeqCst) != 0
     }
 
     /// CPU 0 of the guest also looks for replies. It takes one only when no CPU waits.
+    #[inline]
     pub fn is_free(&self, has_reply: bool) -> bool {
         has_reply && !self.is_taken()
     }
@@ -178,6 +188,7 @@ impl ReplyWait {
 /// Tells whether CPU 0 of a guest looks at its devices now. `other` names the reasons that come without
 /// a hint. The look takes the hint back, also when there is another reason. A hint that stays set keeps a
 /// halted CPU awake. Without `can_inject` the hint waits for the next turn.
+#[inline]
 pub fn look_at_devices(hint: &AtomicBool, can_inject: bool, other: impl FnOnce() -> bool) -> bool {
     can_inject && (hint.swap(false, Ordering::AcqRel) | other())
 }
@@ -202,16 +213,19 @@ impl DedicatedApGate {
 
     /// Returns `true` when the AP is reserved away from `smp::parallel_run`.
     /// Remains `true` through `Releasing` until the AP explicitly acknowledges `Pooled`.
+    #[inline]
     pub fn is_reserved(&self) -> bool {
         self.state.load(Ordering::Acquire) != Self::POOLED
     }
 
     /// Returns `true` when the dedicated AP is currently running or waiting to finish.
+    #[inline]
     pub fn is_active(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::RUNNING
     }
 
     /// Returns `true` once the AP has exited its dedicated function and stopped its timer.
+    #[inline]
     pub fn is_done(&self) -> bool {
         matches!(
             self.state.load(Ordering::Acquire),
@@ -221,6 +235,7 @@ impl DedicatedApGate {
 
     /// Called on BSP to reserve the AP (`POOLED -> RUNNING`).
     /// Rejects reuse until the prior session's AP handback completes (`POOLED`).
+    #[inline]
     pub fn try_claim(&self) -> bool {
         self.state
             .compare_exchange(
@@ -234,6 +249,7 @@ impl DedicatedApGate {
 
     /// Reverts a freshly claimed slot (`RUNNING -> POOLED`) on BSP only when the AP
     /// was never dispatched a function pointer (`fn_ptr == 0`).
+    #[inline]
     pub fn cancel_unstarted(&self) -> bool {
         self.state
             .compare_exchange(
@@ -246,6 +262,7 @@ impl DedicatedApGate {
     }
 
     /// Called on AP after exiting `VMRUN`, restoring `EFER`/`HSAVE`, and stopping its timer.
+    #[inline]
     pub fn mark_ap_done(&self) -> bool {
         self.state
             .compare_exchange(
@@ -258,6 +275,7 @@ impl DedicatedApGate {
     }
 
     /// Called on BSP once [`Self::is_done`] is observed to start handback (`DONE -> RELEASING`).
+    #[inline]
     pub fn begin_release(&self) -> bool {
         self.state
             .compare_exchange(
@@ -270,6 +288,7 @@ impl DedicatedApGate {
     }
 
     /// Polled on AP after [`Self::mark_ap_done`] to learn when BSP initiated release.
+    #[inline]
     pub fn is_releasing(&self) -> bool {
         self.state.load(Ordering::Acquire) == Self::RELEASING
     }
@@ -277,6 +296,7 @@ impl DedicatedApGate {
     /// Called on AP **after** seeing [`Self::is_releasing`] and snapshotting `DISPATCH.epoch`.
     /// Transitions `RELEASING -> POOLED` so BSP may safely include this AP in `parallel_run`
     /// or claim it for a subsequent dedicated session.
+    #[inline]
     pub fn acknowledge_handback(&self) -> bool {
         self.state
             .compare_exchange(
@@ -315,11 +335,30 @@ pub struct SparseDispatchPlan {
     pub slot_ranks: [u8; MAX_SPARSE_SLOTS],
 }
 
+/// Counts unreserved physical AP cores (`1..phys_cores`) in O(1) using `count_ones`.
+#[inline]
+pub const fn count_available_ap_slots(phys_cores: usize, reserved_ap_mask: u64) -> usize {
+    let phys = if phys_cores < 1 {
+        1
+    } else if phys_cores > MAX_SPARSE_SLOTS {
+        MAX_SPARSE_SLOTS
+    } else {
+        phys_cores
+    };
+    let phys_mask = if phys == MAX_SPARSE_SLOTS {
+        u64::MAX
+    } else {
+        (1u64 << phys) - 1
+    };
+    ((!reserved_ap_mask) & phys_mask & !1u64).count_ones() as usize
+}
+
 /// Plans dense worker ranks `0..worker_count` across BSP (`slot 0`) and every unreserved physical
 /// AP core (`1..phys_cores`), skipping arbitrary sparse holes in `reserved_ap_mask`.
 ///
 /// Must be called fresh from live `DedicatedApGate::is_reserved()` state on every `parallel_run`
 /// dispatch so dynamic VM reservations and releases take effect immediately.
+#[inline]
 pub fn plan_sparse_parallel_workers(
     phys_cores: usize,
     max_workers: usize,
@@ -332,16 +371,19 @@ pub fn plan_sparse_parallel_workers(
     let mut worker_count = 1usize;
     let mut ap_slot_mask = 0u64;
 
-    for (slot, rank_dst) in slot_ranks.iter_mut().enumerate().take(phys).skip(1) {
-        if worker_count >= limit {
-            break;
-        }
+    let phys_mask = if phys == MAX_SPARSE_SLOTS {
+        u64::MAX
+    } else {
+        (1u64 << phys) - 1
+    };
+    let mut avail = (!reserved_ap_mask) & phys_mask & !1u64;
+    while worker_count < limit && avail != 0 {
+        let slot = avail.trailing_zeros() as usize;
         let bit = 1u64 << slot;
-        if (reserved_ap_mask & bit) == 0 {
-            *rank_dst = worker_count as u8;
-            ap_slot_mask |= bit;
-            worker_count += 1;
-        }
+        avail &= avail - 1;
+        slot_ranks[slot] = worker_count as u8;
+        ap_slot_mask |= bit;
+        worker_count += 1;
     }
 
     SparseDispatchPlan {

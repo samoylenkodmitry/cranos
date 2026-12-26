@@ -28,11 +28,27 @@ pub struct CpuPoolBudget {
     pub reclaim_needed: usize,
 }
 
+#[inline]
+const fn min_usize(a: usize, b: usize) -> usize {
+    if a < b { a } else { b }
+}
+
+#[inline]
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+#[inline]
+const fn clamp_usize(val: usize, lo: usize, hi: usize) -> usize {
+    min_usize(max_usize(val, lo), hi)
+}
+
 /// Chooses how many free dedicated APs a CPU LLM step may use without taking Linux pool cores.
 ///
 /// When `reserve_audio_ap` is true and at least two APs are free, one AP is left unallocated
 /// so the lowest AP (`SOUND_SLOT`, allocated last by top-down allocation) remains free for audio.
-pub fn choose_cpu_worker_budget(
+#[inline]
+pub const fn choose_cpu_worker_budget(
     desired: usize,
     free_aps: usize,
     reserve_audio_ap: bool,
@@ -45,7 +61,7 @@ pub fn choose_cpu_worker_budget(
     } else {
         free_aps
     };
-    let workers = desired.max(1).min(usable).max(1);
+    let workers = max_usize(min_usize(max_usize(desired, 1), usable), 1);
     CpuWorkerPlan::DedicatedAps { workers }
 }
 
@@ -58,13 +74,14 @@ pub fn choose_cpu_worker_budget(
 ///   for audio (`SOUND_SLOT`).
 /// - When no pooled containers exist and at least 6 APs are free, leaves 1 spare AP so newly
 ///   launched programs or `gpu-service` start immediately without waiting on a streaming turn.
-pub fn choose_cpu_worker_budget_with_pool(
+#[inline]
+pub const fn choose_cpu_worker_budget_with_pool(
     desired: usize,
     free_aps: usize,
     pool_capacity_aps: usize,
     reserve_audio_ap: bool,
 ) -> CpuPoolBudget {
-    let cap = pool_capacity_aps.max(free_aps);
+    let cap = max_usize(pool_capacity_aps, free_aps);
     if cap == 0 {
         return CpuPoolBudget {
             workers: 0,
@@ -73,15 +90,23 @@ pub fn choose_cpu_worker_budget_with_pool(
     }
     let pool_workers = cap.saturating_sub(free_aps);
     if pool_workers == 0 {
-        let audio_keep = usize::from(reserve_audio_ap && free_aps >= 2);
-        let headroom = usize::from(!reserve_audio_ap && free_aps >= 6);
-        let usable = free_aps.saturating_sub(audio_keep + headroom).max(1);
+        let audio_keep = if reserve_audio_ap && free_aps >= 2 {
+            1
+        } else {
+            0
+        };
+        let headroom = if !reserve_audio_ap && free_aps >= 6 {
+            1
+        } else {
+            0
+        };
+        let usable = max_usize(free_aps.saturating_sub(audio_keep + headroom), 1);
         return CpuPoolBudget {
-            workers: desired.max(1).min(usable),
+            workers: min_usize(max_usize(desired, 1), usable),
             reclaim_needed: 0,
         };
     }
-    let pool_keep = (cap / 3).clamp(1, 4).min(pool_workers);
+    let pool_keep = min_usize(clamp_usize(cap / 3, 1, 4), pool_workers);
     let llm_cap = cap.saturating_sub(pool_keep);
     if llm_cap == 0 {
         return CpuPoolBudget {
@@ -89,9 +114,13 @@ pub fn choose_cpu_worker_budget_with_pool(
             reclaim_needed: 0,
         };
     }
-    let audio_keep = usize::from(reserve_audio_ap && llm_cap >= 2);
-    let usable = llm_cap.saturating_sub(audio_keep).max(1);
-    let workers = desired.max(1).min(usable);
+    let audio_keep = if reserve_audio_ap && llm_cap >= 2 {
+        1
+    } else {
+        0
+    };
+    let usable = max_usize(llm_cap.saturating_sub(audio_keep), 1);
+    let workers = min_usize(max_usize(desired, 1), usable);
     let total_free_needed = workers + audio_keep;
     let reclaim_needed = if free_aps >= total_free_needed {
         0
@@ -212,6 +241,7 @@ impl TeamBarrier {
     }
 
     /// Wakes all helpers and instructs them to exit [`Self::helper_loop`].
+    #[inline]
     pub fn finish(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);
@@ -222,6 +252,11 @@ impl Default for TeamBarrier {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[repr(align(64))]
+struct DoneSeq {
+    seq: AtomicU64,
 }
 
 /// Lock-free single-producer/single-leader job handoff mailbox paired with [`TeamBarrier`].
@@ -239,8 +274,19 @@ impl Default for TeamBarrier {
 pub struct TeamMailbox {
     pub barrier: TeamBarrier,
     job_seq: AtomicU64,
-    done_seq: AtomicU64,
     shutdown: AtomicBool,
+    done: DoneSeq,
+}
+
+/// Result of one non-blocking [`TeamMailbox::try_take_job`] poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailboxPoll {
+    /// No new job or shutdown has been published since `last_seq`.
+    Idle,
+    /// A new job with sequence number `seq` is ready for the leader AP.
+    Job(u64),
+    /// Shutdown has been requested; the leader AP should exit.
+    Shutdown,
 }
 
 impl TeamMailbox {
@@ -248,12 +294,15 @@ impl TeamMailbox {
         Self {
             barrier: TeamBarrier::new(),
             job_seq: AtomicU64::new(0),
-            done_seq: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
+            done: DoneSeq {
+                seq: AtomicU64::new(0),
+            },
         }
     }
 
     /// Publishes one prepared job slot to the leader AP and returns its sequence token.
+    #[inline]
     pub fn submit_job(&self) -> u64 {
         self.job_seq.fetch_add(1, Ordering::Release) + 1
     }
@@ -261,33 +310,44 @@ impl TeamMailbox {
     /// Returns `true` once the leader AP has completed `seq` and released payload ownership.
     #[inline]
     pub fn is_job_done(&self, seq: u64) -> bool {
-        self.done_seq.load(Ordering::Acquire) >= seq
+        self.done.seq.load(Ordering::Acquire) >= seq
+    }
+
+    /// Non-blocking poll of the job mailbox for the leader AP.
+    #[inline]
+    pub fn try_take_job(&self, last_seq: &mut u64) -> MailboxPoll {
+        let cur = self.job_seq.load(Ordering::Acquire);
+        if cur == *last_seq {
+            return MailboxPoll::Idle;
+        }
+        *last_seq = cur;
+        if self.shutdown.load(Ordering::Acquire) {
+            MailboxPoll::Shutdown
+        } else {
+            MailboxPoll::Job(cur)
+        }
     }
 
     /// Leader AP wait loop: returns `Some(seq)` when a new job is ready, or `None` on shutdown.
     pub fn leader_wait(&self, last_seq: &mut u64) -> Option<u64> {
-        let seq = loop {
-            let cur = self.job_seq.load(Ordering::Acquire);
-            if cur != *last_seq {
-                break cur;
+        loop {
+            match self.try_take_job(last_seq) {
+                MailboxPoll::Job(seq) => return Some(seq),
+                MailboxPoll::Shutdown => return None,
+                MailboxPoll::Idle => core::hint::spin_loop(),
             }
-            core::hint::spin_loop();
-        };
-        *last_seq = seq;
-        if self.shutdown.load(Ordering::Acquire) {
-            return None;
         }
-        Some(seq)
     }
 
     /// Marks `seq` complete on the leader AP and hands payload ownership back to Core 0.
     #[inline]
     pub fn complete_job(&self, seq: u64) {
-        self.done_seq.store(seq, Ordering::Release);
+        self.done.seq.store(seq, Ordering::Release);
     }
 
     /// Requests cancellation of any in-flight layers and instructs the leader and helpers to exit.
     /// Idempotent across repeated calls.
+    #[inline]
     pub fn request_shutdown(&self) {
         self.barrier.request_cancel();
         if !self.shutdown.swap(true, Ordering::AcqRel) {

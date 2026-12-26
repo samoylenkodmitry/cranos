@@ -22,6 +22,9 @@ use cranos_runtime::close_wait::{Order, SaveOrder};
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
+use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
+    InlineHpaBuf, PageWaitsSnap, SerialChunkBuf, SmpExitStatsSnap,
+};
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
 use cranos_runtime::start_record::{Part, StartRecord, Step};
@@ -252,25 +255,26 @@ pub(crate) fn record_ipi_skipped() {
     SMP_EXIT_STATS.0[ExitStat::IpiSkipped as usize].fetch_add(1, Ordering::Relaxed);
 }
 
-fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> String {
-    format!(
-        "{{\"intr\":{},\"vintr\":{},\"hlt\":{},\"io\":{},\"msr\":{},\"x2apic_msr\":{},\"npf_lapic\":{},\"npf_pci\":{},\"npf_mmio\":{},\"vmmcall\":{},\"cpuid\":{},\"xsetbv\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"halt_wake\":{}}}",
-        stats.load(ExitStat::Intr),
-        stats.load(ExitStat::Vintr),
-        stats.load(ExitStat::Hlt),
-        stats.load(ExitStat::Io),
-        stats.load(ExitStat::Msr),
-        stats.load(ExitStat::X2apicMsr),
-        stats.load(ExitStat::NpfLapic),
-        stats.load(ExitStat::NpfPci),
-        stats.load(ExitStat::NpfMmio),
-        stats.load(ExitStat::Vmmcall),
-        stats.load(ExitStat::Cpuid),
-        stats.load(ExitStat::Xsetbv),
-        stats.load(ExitStat::HaltPollHit),
-        stats.load(ExitStat::IpiSkipped).saturating_add(extra_ipi_skipped),
-        stats.load(ExitStat::HaltWake),
-    )
+fn load_exit_stats_snap(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> SmpExitStatsSnap {
+    SmpExitStatsSnap {
+        intr: stats.load(ExitStat::Intr),
+        vintr: stats.load(ExitStat::Vintr),
+        hlt: stats.load(ExitStat::Hlt),
+        io: stats.load(ExitStat::Io),
+        msr: stats.load(ExitStat::Msr),
+        x2apic_msr: stats.load(ExitStat::X2apicMsr),
+        npf_lapic: stats.load(ExitStat::NpfLapic),
+        npf_pci: stats.load(ExitStat::NpfPci),
+        npf_mmio: stats.load(ExitStat::NpfMmio),
+        vmmcall: stats.load(ExitStat::Vmmcall),
+        cpuid: stats.load(ExitStat::Cpuid),
+        xsetbv: stats.load(ExitStat::Xsetbv),
+        halt_poll_hit: stats.load(ExitStat::HaltPollHit),
+        ipi_skipped: stats
+            .load(ExitStat::IpiSkipped)
+            .saturating_add(extra_ipi_skipped),
+        halt_wake: stats.load(ExitStat::HaltWake),
+    }
 }
 
 /// The waits for the processors inside a guest after a change of its page table. The start of a program begins
@@ -298,19 +302,24 @@ impl PageWaits {
     }
 }
 
-pub(crate) fn page_waits_json() -> String {
-    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed).saturating_mul(1_000_000) / crate::cpu::tsc_hz().max(1);
+pub(crate) fn page_waits_snap() -> PageWaitsSnap {
+    let hz = crate::cpu::tsc_hz().max(1);
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed).saturating_mul(1_000_000) / hz;
     let PageWaits { count, ticks, most } = &PAGE_WAITS;
-    format!("{{\"count\":{},\"us\":{},\"most_us\":{}}}", count.load(Ordering::Relaxed), us(ticks), us(most))
+    PageWaitsSnap {
+        count: count.load(Ordering::Relaxed),
+        us: us(ticks),
+        most_us: us(most),
+    }
 }
 
-pub(crate) fn exit_stats_json() -> String {
-    format_exit_stats_json(&SMP_EXIT_STATS, 0)
+pub(crate) fn exit_stats_snap() -> SmpExitStatsSnap {
+    load_exit_stats_snap(&SMP_EXIT_STATS, 0)
 }
 
-pub(crate) fn smp_service_exit_stats_json() -> Option<String> {
+pub(crate) fn smp_service_exit_stats_snap() -> Option<SmpExitStatsSnap> {
     SMP_SVC_STATS_READY.load(Ordering::Acquire).then(|| {
-        format_exit_stats_json(&SMP_SVC_EXIT_STATS, crate::gpu_bridge::service_ipi_skipped())
+        load_exit_stats_snap(&SMP_SVC_EXIT_STATS, crate::gpu_bridge::service_ipi_skipped())
     })
 }
 
@@ -2653,23 +2662,29 @@ pub(super) unsafe fn run_vcpu_slice(
                         if !is_in && port == 0x3F8 {
                             let is_rep = (exit_info1 & (1 << 3)) != 0;
                             let count = if is_rep { regs.rcx } else { 1 }.min(4096);
-                            let mut pushed = Vec::new();
-                            {
-                                let mut dev = shared.devices.lock();
-                                let d = &mut *dev;
-                                for _ in 0..count {
-                                    if let Some(b) = shared.mem.read_u8(regs.rsi)
-                                        && let Some(tx) =
-                                            d.uart.write_port_tx(port, b, &mut d.serial_out)
-                                        && shared.gpu_service_ctrl
-                                    {
-                                        pushed.push(tx);
+                            let mut remaining = count;
+                            let mut pushed = SerialChunkBuf::new();
+                            while remaining > 0 {
+                                let chunk = remaining.min(256);
+                                pushed.clear();
+                                {
+                                    let mut dev = shared.devices.lock();
+                                    let d = &mut *dev;
+                                    for _ in 0..chunk {
+                                        if let Some(b) = shared.mem.read_u8(regs.rsi)
+                                            && let Some(tx) =
+                                                d.uart.write_port_tx(port, b, &mut d.serial_out)
+                                            && shared.gpu_service_ctrl
+                                        {
+                                            let _ = pushed.push(tx);
+                                        }
+                                        regs.rsi = regs.rsi.wrapping_add(1);
                                     }
-                                    regs.rsi = regs.rsi.wrapping_add(1);
                                 }
-                            }
-                            if !pushed.is_empty() {
-                                crate::gpu_bridge::push_service_serial(&pushed);
+                                if !pushed.is_empty() {
+                                    crate::gpu_bridge::push_service_serial(pushed.as_slice());
+                                }
+                                remaining -= chunk;
                             }
                             if is_rep {
                                 regs.rcx = regs.rcx.saturating_sub(count);
@@ -3084,12 +3099,12 @@ pub(super) unsafe fn run_vcpu_slice(
                                     );
                                 }
                             }
-                            let mut deferred_reclaim: Option<(u64, Vec<u64>)> = None;
+                            let mut deferred_reclaim: Option<(u64, InlineHpaBuf)> = None;
                             if dev.mmio_bus.has_balloon_reclaims() {
                                 let mut npt_guard = shared.npt.lock();
                                 if let Some(npt) = npt_guard.as_mut() {
                                     let mut flushed = false;
-                                    let mut reclaimed_hpas = Vec::new();
+                                    let mut reclaimed_hpas = InlineHpaBuf::new();
                                     for chunk_gpa in dev.mmio_bus.drain_balloon_reclaims() {
                                         if let Some(hpa) =
                                             npt.reclaim_demand_chunk(chunk_gpa, || flushed = true)
@@ -3131,7 +3146,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 pending_device_irq(&dev.mmio_bus, dev.pic_imr, &mut peek).is_some();
                             drop(dev);
                             if let Some((req_gen, hpas)) = deferred_reclaim {
-                                shared.defer_sparse_frees(req_gen, &hpas);
+                                shared.defer_sparse_frees(req_gen, hpas.as_slice());
                             }
                             if dev_irq_pending {
                                 shared.vcpu0_dev_irq_hint.store(true, Ordering::SeqCst);

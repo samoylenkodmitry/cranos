@@ -32,7 +32,6 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_host::{self, LiveVmSnapshot};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -41,6 +40,10 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::checkpoint;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    estimate_snapshot_save_remaining_ns, next_snapshot_chunk_offset, write_prefixed_err_into,
+    write_snapshot_mib_err_into,
+};
 use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::linux_base;
 use cranos_runtime::packed_chunk::CHUNK;
@@ -223,14 +226,16 @@ pub fn busy() -> Vec<Saving> {
 /// Returns the expected time until the copy of `key` is on the disk. `None`: no job has this copy.
 pub fn time_left_ns(key: &str) -> Option<u64> {
     let done = DONE_MIB.load(Ordering::Relaxed);
-    let rate = match done {
-        0..64 => NS_PER_MIB,
-        _ => now_nanos().saturating_sub(BEGAN_NS.load(Ordering::Relaxed)) / done,
-    };
+    let elapsed_ns = now_nanos().saturating_sub(BEGAN_NS.load(Ordering::Relaxed));
     let jobs = JOBS.lock();
     let position = jobs.iter().position(|job| job.key == key)?;
     let total: u64 = jobs.iter().take(position + 1).map(|job| job.total_mib).sum();
-    Some(total.saturating_sub(done) * rate)
+    Some(estimate_snapshot_save_remaining_ns(
+        done,
+        total,
+        elapsed_ns,
+        NS_PER_MIB,
+    ))
 }
 
 /// Returns true when the newest copy of `key` is on the disk.
@@ -286,8 +291,14 @@ pub fn abandon() {
     super::grow::abandon();
 }
 
+fn prefixed_err(prefix: &str, err: &str) -> String {
+    let mut out = String::new();
+    write_prefixed_err_into(&mut out, prefix, err);
+    out
+}
+
 fn failed(error: &'static str) -> String {
-    format!("write CRANDSK3: {error}")
+    prefixed_err("write CRANDSK3: ", error)
 }
 
 /// What the save knows about the memory.
@@ -334,14 +345,13 @@ impl Head {
         }
     }
 
-    fn finish(self, key: &str, blocks: &[Block]) -> Result<Vec<u8>, String> {
+    fn finish(self, key: &str, blocks: &[Block], stored: &[u32]) -> Result<Vec<u8>, String> {
         match self {
             Self::Open(mut manifest) => {
-                let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
                 for (chunk, block) in manifest.chunks.iter_mut().zip(blocks) {
                     chunk.sha256 = block.sha256;
                 }
-                Ok(header(&manifest, &stored)?.0)
+                Ok(header(&manifest, stored)?.0)
             }
             Self::Sealed(save, about) => save.finish(key, &about, blocks).map_err(String::from),
         }
@@ -349,7 +359,7 @@ impl Head {
 }
 
 fn header(manifest: &SnapshotManifest, stored: &[u32]) -> Result<(Vec<u8>, Vec<u64>), String> {
-    encode_packed_header(manifest, stored).map_err(|e| format!("encode CRANDSK3 header: {e}"))
+    encode_packed_header(manifest, stored).map_err(|e| prefixed_err("encode CRANDSK3 header: ", e))
 }
 
 /// The copy may take these places in the store.
@@ -468,10 +478,15 @@ async fn write(source: Source) -> Result<(), String> {
     };
 
     if has_older {
-        crate::kprintln!("[vm-snapshot-store] {}", match super::has_slot(&key) {
-            true => format!("the older copy of '{key}' stays until the new one is complete"),
-            false => format!("the older copy of '{key}' left first, because the store has no place for both"),
-        });
+        if super::has_slot(&key) {
+            crate::kprintln!(
+                "[vm-snapshot-store] the older copy of '{key}' stays until the new one is complete"
+            );
+        } else {
+            crate::kprintln!(
+                "[vm-snapshot-store] the older copy of '{key}' left first, because the store has no place for both"
+            );
+        }
     }
 
     let save_key = match &head {
@@ -494,7 +509,7 @@ async fn write(source: Source) -> Result<(), String> {
             }
             writer.add(out.ranges(place + at, len as usize)?, packed).map_err(failed)?;
             blocks.push(Block { len, sha256 });
-            at += u64::from(len).next_multiple_of(DISK_SNAPSHOT_ALIGN as u64);
+            at = next_snapshot_chunk_offset(at, len, DISK_SNAPSHOT_ALIGN as u64);
             unsafe_bytes += len as usize;
             DONE_MIB.fetch_add(mib, Ordering::Relaxed);
         }
@@ -513,7 +528,7 @@ async fn write(source: Source) -> Result<(), String> {
     }
     let stored: Vec<u32> = blocks.iter().map(|block| block.len).collect();
     let byte_len = head.places(&stored)?.1;
-    for (i, piece) in head.finish(&key, &blocks)?.chunks(PIECE).enumerate() {
+    for (i, piece) in head.finish(&key, &blocks, &stored)?.chunks(PIECE).enumerate() {
         out.write(place + (i * PIECE) as u64, piece).await?;
     }
     out.flush().await?;
@@ -554,7 +569,14 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
                 let (index, capacity) = (&mut store.index, store.capacity);
                 [true, false].into_iter().find_map(|keeps_old| index.make_room_for_system(capacity, byte_len, key, keeps_old))
             });
-            place.await?.ok_or_else(|| format!("no free place for {} MiB", byte_len >> 20))?.0
+            place
+                .await?
+                .ok_or_else(|| {
+                    let mut msg = String::new();
+                    write_snapshot_mib_err_into(&mut msg, "no free place for ", byte_len);
+                    msg
+                })?
+                .0
         }
         Rank::Person => {
             let place = out.change_index(|store| {
@@ -565,8 +587,12 @@ async fn make_room(out: &Output, rank: Rank, key: &str, version: u64, byte_len: 
                 Some((place, removed))
             });
             let place = place.await?;
-            let (place, removed) =
-                place.ok_or_else(|| format!("{STORE_FILE_PATH} is too small for {} MiB", byte_len >> 20))?;
+            let (place, removed) = place.ok_or_else(|| {
+                let prefix = prefixed_err(STORE_FILE_PATH, " is too small for ");
+                let mut msg = String::new();
+                write_snapshot_mib_err_into(&mut msg, &prefix, byte_len);
+                msg
+            })?;
             removed.iter().for_each(|key| vm_snapshot_host::tell_removed(key));
             place
         }
@@ -598,10 +624,10 @@ impl Output {
                     continue;
                 }
                 return Err(super::create::unavailable_reason()
-                    .unwrap_or_else(|| format!("{STORE_FILE_PATH} unavailable")));
+                    .unwrap_or_else(|| prefixed_err(STORE_FILE_PATH, " unavailable")));
             }
             if now_nanos() >= limit {
-                return Err(format!("{STORE_FILE_PATH} unavailable"));
+                return Err(prefixed_err(STORE_FILE_PATH, " unavailable"));
             }
             checkpoint().await;
         }
@@ -610,7 +636,7 @@ impl Output {
     pub(super) fn store<T>(&self, act: impl FnOnce(&mut StoreBacking) -> T) -> Result<T, String> {
         let mut guard = STORE.lock();
         let store = ensure_store_open(&mut guard).filter(|store| store.number == self.number);
-        store.map(act).ok_or_else(|| format!("{STORE_FILE_PATH} opened again"))
+        store.map(act).ok_or_else(|| prefixed_err(STORE_FILE_PATH, " opened again"))
     }
 
     /// Changes the index and waits until the change is on the disk.
@@ -619,7 +645,7 @@ impl Output {
             store.changes += 1;
             change(store)
         })?;
-        write_index(self.number).await.map_err(|error| format!("write CRANIDX1 bank: {error}"))?;
+        write_index(self.number).await.map_err(|error| prefixed_err("write CRANIDX1 bank: ", error))?;
         Ok(value)
     }
 
@@ -633,7 +659,7 @@ impl Output {
         let (disk, result) = run(nvme::Job::read(self.disk, ranges)).await;
         self.disk = disk;
         checkpoint().await;
-        result.map_err(|error| format!("read a copy: {error}"))
+        result.map_err(|error| prefixed_err("read a copy: ", error))
     }
 
     pub(super) async fn write(&mut self, at: u64, data: &[u8]) -> Result<(), String> {

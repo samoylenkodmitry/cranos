@@ -16,7 +16,7 @@ use crate::guest_memory::GuestRamLayout;
 use crate::npt_plan::{PAGE_2M, PAGE_4K};
 use crate::page_copies::PAGES;
 
-/// The entry of a piece whose pages lie in different places. No piece of 2 MiB begins at this address.
+// The entry of a piece whose pages lie in different places. No piece of 2 MiB begins at this address.
 const IN_PAGES: u64 = 1;
 
 type PageList = [AtomicU64; PAGES];
@@ -26,13 +26,18 @@ pub struct GuestMemTable {
     layout: GuestRamLayout,
     linear_base: u64,
     frames: Box<[AtomicU64]>,
-    /// The list of a piece stays until the end of the table, because a reader takes no lock.
+    // The list of a piece stays until the end of the table, because a reader takes no lock.
     lists: Box<[AtomicPtr<PageList>]>,
 }
 
 impl Drop for GuestMemTable {
     fn drop(&mut self) {
-        for list in self.lists.iter_mut().map(|list| *list.get_mut()).filter(|list| !list.is_null()) {
+        for list in self
+            .lists
+            .iter_mut()
+            .map(|list| *list.get_mut())
+            .filter(|list| !list.is_null())
+        {
             drop(unsafe { Box::from_raw(list) });
         }
     }
@@ -61,7 +66,9 @@ impl GuestMemTable {
             layout,
             linear_base: 0,
             frames: vec.into_boxed_slice(),
-            lists: (0..chunks).map(|_| AtomicPtr::new(core::ptr::null_mut())).collect(),
+            lists: (0..chunks)
+                .map(|_| AtomicPtr::new(core::ptr::null_mut()))
+                .collect(),
         }
     }
 
@@ -105,19 +112,24 @@ impl GuestMemTable {
     /// Clears and returns the backing 2 MiB host physical address for `chunk_idx` in sparse mode.
     #[inline]
     pub fn clear_chunk_hpa(&self, chunk_idx: usize) -> u64 {
-        let old = self.frames.get(chunk_idx).map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
+        let old = self
+            .frames
+            .get(chunk_idx)
+            .map_or(0, |slot| slot.swap(0, Ordering::AcqRel));
         if old == IN_PAGES { 0 } else { old }
     }
 
     /// Gives each page of the piece a place of its own. At first these are the places of today.
     pub fn split_chunk(&self, chunk_idx: usize) -> bool {
-        let (Some(base), Some(list)) = (self.chunk_hpa(chunk_idx), self.lists.get(chunk_idx)) else {
+        let (Some(base), Some(list)) = (self.chunk_hpa(chunk_idx), self.lists.get(chunk_idx))
+        else {
             return false;
         };
         let place = |page: usize| base + page as u64 * PAGE_4K;
         let old = list.load(Ordering::Acquire);
         if old.is_null() {
-            let new: Box<PageList> = Box::new(core::array::from_fn(|page| AtomicU64::new(place(page))));
+            let new: Box<PageList> =
+                Box::new(core::array::from_fn(|page| AtomicU64::new(place(page))));
             list.store(Box::into_raw(new), Ordering::Release);
         } else {
             for (page, slot) in unsafe { &*old }.iter().enumerate() {
@@ -136,7 +148,9 @@ impl GuestMemTable {
 
     /// `true` when the pages of the piece can lie in different places.
     pub fn is_split(&self, chunk_idx: usize) -> bool {
-        self.frames.get(chunk_idx).is_some_and(|slot| slot.load(Ordering::Acquire) == IN_PAGES)
+        self.frames
+            .get(chunk_idx)
+            .is_some_and(|slot| slot.load(Ordering::Acquire) == IN_PAGES)
     }
 
     /// Moves one page of a split piece.
@@ -151,7 +165,8 @@ impl GuestMemTable {
         if self.is_split(chunk_idx) {
             return Some(self.list(chunk_idx)?.get(page)?.load(Ordering::Acquire));
         }
-        self.chunk_hpa(chunk_idx)?.checked_add(page as u64 * PAGE_4K)
+        self.chunk_hpa(chunk_idx)?
+            .checked_add(page as u64 * PAGE_4K)
     }
 
     /// Returns the host physical base of 2 MiB chunk `chunk_idx` if backed. A split piece has no such base.
@@ -186,12 +201,111 @@ impl GuestMemTable {
             return None;
         }
         if chunk_hpa == IN_PAGES {
-            let in_page = in_chunk % PAGE_4K as usize;
-            let place = self.list(chunk_idx)?[in_chunk / PAGE_4K as usize].load(Ordering::Acquire);
-            return Some((place + in_page as u64, (PAGE_4K as usize - in_page).min(len)));
+            let in_page = in_chunk & ((PAGE_4K as usize) - 1);
+            let place = self.list(chunk_idx)?[in_chunk >> 12].load(Ordering::Acquire);
+            return Some((
+                place.checked_add(in_page as u64)?,
+                ((PAGE_4K as usize) - in_page).min(len),
+            ));
         }
         let avail = ((PAGE_2M as usize) - in_chunk).min(len);
         Some((chunk_hpa.checked_add(in_chunk as u64)?, avail))
+    }
+
+    /// Visits each contiguous host physical byte span `(host_pa, span_len)` backing
+    /// `[gpa, gpa + len)` in guest order, coalescing contiguous 4 KiB pages within split chunks.
+    ///
+    /// Returns `false` if `[gpa, gpa + len)` is out of bounds, hits an unbacked 2 MiB chunk,
+    /// or `f` returns `false`.
+    pub fn visit_translated(
+        &self,
+        gpa: u64,
+        len: usize,
+        mut f: impl FnMut(u64, usize) -> bool,
+    ) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(mut off) = self.layout.gpa_to_offset(gpa, len) else {
+            return false;
+        };
+        if self.linear_base != 0 {
+            let Some(hpa) = self.linear_base.checked_add(off as u64) else {
+                return false;
+            };
+            return f(hpa, len);
+        }
+        let mut rem = len;
+        while rem > 0 {
+            let chunk_idx = off >> 21;
+            let in_chunk = off & ((PAGE_2M as usize) - 1);
+            let chunk_rem = ((PAGE_2M as usize) - in_chunk).min(rem);
+            let Some(slot) = self.frames.get(chunk_idx) else {
+                return false;
+            };
+            let chunk_hpa = slot.load(Ordering::Acquire);
+            if chunk_hpa == 0 {
+                return false;
+            }
+            if chunk_hpa == IN_PAGES {
+                let Some(list) = self.list(chunk_idx) else {
+                    return false;
+                };
+                let mut pos_in_chunk = in_chunk;
+                let end_in_chunk = in_chunk + chunk_rem;
+                let mut run_hpa = 0u64;
+                let mut run_len = 0usize;
+                while pos_in_chunk < end_in_chunk {
+                    let page_idx = pos_in_chunk >> 12;
+                    let in_page = pos_in_chunk & ((PAGE_4K as usize) - 1);
+                    let take = ((PAGE_4K as usize) - in_page).min(end_in_chunk - pos_in_chunk);
+                    let page_base = list[page_idx].load(Ordering::Acquire);
+                    let Some(page_hpa) = page_base.checked_add(in_page as u64) else {
+                        return false;
+                    };
+                    if run_len == 0 {
+                        run_hpa = page_hpa;
+                        run_len = take;
+                    } else if run_hpa.checked_add(run_len as u64) == Some(page_hpa) {
+                        run_len += take;
+                    } else {
+                        if !f(run_hpa, run_len) {
+                            return false;
+                        }
+                        run_hpa = page_hpa;
+                        run_len = take;
+                    }
+                    pos_in_chunk += take;
+                }
+                if run_len > 0 && !f(run_hpa, run_len) {
+                    return false;
+                }
+            } else {
+                let Some(hpa) = chunk_hpa.checked_add(in_chunk as u64) else {
+                    return false;
+                };
+                if !f(hpa, chunk_rem) {
+                    return false;
+                }
+            }
+            off += chunk_rem;
+            rem -= chunk_rem;
+        }
+        true
+    }
+
+    /// Appends all contiguous host physical byte spans backing `[gpa, gpa + len)` into `out`,
+    /// reusing `out`'s capacity. Clears `out` and returns `false` on any translation error.
+    pub fn translate_all_into(&self, gpa: u64, len: usize, out: &mut Vec<(u64, usize)>) -> bool {
+        out.clear();
+        let ok = self.visit_translated(gpa, len, |hpa, span| {
+            out.push((hpa, span));
+            true
+        });
+        if !ok {
+            out.clear();
+        }
+        ok
     }
 
     /// Returns `true` when every 2 MiB guest RAM chunk overlapping `[gpa, gpa + len)` is backed.
@@ -208,16 +322,10 @@ impl GuestMemTable {
         }
         let first = off >> 21;
         let last = (off + len - 1) >> 21;
-        for chunk in first..=last {
-            if self
-                .frames
-                .get(chunk)
-                .is_none_or(|slot| slot.load(Ordering::Acquire) == 0)
-            {
-                return false;
-            }
-        }
-        true
+        let Some(slice) = self.frames.get(first..=last) else {
+            return false;
+        };
+        slice.iter().all(|slot| slot.load(Ordering::Acquire) != 0)
     }
 
     /// Copies `dst.len()` bytes out of guest physical memory starting at `gpa`, spanning 2 MiB
@@ -225,21 +333,15 @@ impl GuestMemTable {
     ///
     /// # Safety
     /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
-    pub unsafe fn read_bytes(&self, mut gpa: u64, mut dst: &mut [u8]) -> bool {
-        if dst.is_empty() {
-            return true;
-        }
-        while !dst.is_empty() {
-            let Some((hpa, avail)) = self.translate_chunk(gpa, dst.len()) else {
-                return false;
-            };
+    pub unsafe fn read_bytes(&self, gpa: u64, dst: &mut [u8]) -> bool {
+        let mut pos = 0usize;
+        self.visit_translated(gpa, dst.len(), |hpa, avail| {
             unsafe {
-                core::ptr::copy_nonoverlapping(hpa as *const u8, dst.as_mut_ptr(), avail);
+                core::ptr::copy_nonoverlapping(hpa as *const u8, dst.as_mut_ptr().add(pos), avail);
             }
-            gpa += avail as u64;
-            dst = &mut dst[avail..];
-        }
-        true
+            pos += avail;
+            true
+        })
     }
 
     /// Copies `src` into guest physical memory starting at `gpa`, spanning 2 MiB chunk
@@ -247,39 +349,28 @@ impl GuestMemTable {
     ///
     /// # Safety
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
-    pub unsafe fn write_bytes(&self, mut gpa: u64, mut src: &[u8]) -> bool {
-        if src.is_empty() {
-            return true;
-        }
-        while !src.is_empty() {
-            let Some((hpa, avail)) = self.translate_chunk(gpa, src.len()) else {
-                return false;
-            };
+    pub unsafe fn write_bytes(&self, gpa: u64, src: &[u8]) -> bool {
+        let mut pos = 0usize;
+        self.visit_translated(gpa, src.len(), |hpa, avail| {
             unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr(), hpa as *mut u8, avail);
+                core::ptr::copy_nonoverlapping(src.as_ptr().add(pos), hpa as *mut u8, avail);
             }
-            gpa += avail as u64;
-            src = &src[avail..];
-        }
-        true
+            pos += avail;
+            true
+        })
     }
 
     /// Zeroes `len` bytes of guest physical memory starting at `gpa`, spanning 2 MiB boundaries.
     ///
     /// # Safety
     /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
-    pub unsafe fn zero_range(&self, mut gpa: u64, mut len: usize) -> bool {
-        while len > 0 {
-            let Some((hpa, avail)) = self.translate_chunk(gpa, len) else {
-                return false;
-            };
+    pub unsafe fn zero_range(&self, gpa: u64, len: usize) -> bool {
+        self.visit_translated(gpa, len, |hpa, avail| {
             unsafe {
                 core::ptr::write_bytes(hpa as *mut u8, 0, avail);
             }
-            gpa += avail as u64;
-            len -= avail;
-        }
-        true
+            true
+        })
     }
 
     /// Invokes `f` on each contiguous host byte slice backing `[gpa, gpa + len)` in order.
@@ -288,29 +379,27 @@ impl GuestMemTable {
     /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
     pub unsafe fn visit_chunks(
         &self,
-        mut gpa: u64,
-        mut len: usize,
-        mut f: impl FnMut(u64, usize) -> bool,
+        gpa: u64,
+        len: usize,
+        f: impl FnMut(u64, usize) -> bool,
     ) -> bool {
-        while len > 0 {
-            let Some((hpa, avail)) = self.translate_chunk(gpa, len) else {
-                return false;
-            };
-            if !f(hpa, avail) {
-                return false;
-            }
-            gpa += avail as u64;
-            len -= avail;
-        }
-        true
+        self.visit_translated(gpa, len, f)
     }
 
+    /// Reads one volatile byte at `gpa`.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
     #[inline]
     pub unsafe fn read_u8(&self, gpa: u64) -> Option<u8> {
         let (hpa, _) = self.translate_chunk(gpa, 1)?;
         Some(unsafe { core::ptr::read_volatile(hpa as *const u8) })
     }
 
+    /// Reads one little-endian `u16` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
     #[inline]
     pub unsafe fn read_u16(&self, gpa: u64) -> Option<u16> {
         let (hpa, avail) = self.translate_chunk(gpa, 2)?;
@@ -321,6 +410,10 @@ impl GuestMemTable {
         unsafe { self.read_bytes(gpa, &mut buf) }.then(|| u16::from_le_bytes(buf))
     }
 
+    /// Reads one little-endian `u32` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
     #[inline]
     pub unsafe fn read_u32(&self, gpa: u64) -> Option<u32> {
         let (hpa, avail) = self.translate_chunk(gpa, 4)?;
@@ -331,6 +424,10 @@ impl GuestMemTable {
         unsafe { self.read_bytes(gpa, &mut buf) }.then(|| u32::from_le_bytes(buf))
     }
 
+    /// Reads one little-endian `u64` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped RAM.
     #[inline]
     pub unsafe fn read_u64(&self, gpa: u64) -> Option<u64> {
         let (hpa, avail) = self.translate_chunk(gpa, 8)?;
@@ -341,6 +438,10 @@ impl GuestMemTable {
         unsafe { self.read_bytes(gpa, &mut buf) }.then(|| u64::from_le_bytes(buf))
     }
 
+    /// Writes one volatile byte at `gpa`.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u8(&self, gpa: u64, val: u8) -> bool {
         let Some((hpa, _)) = self.translate_chunk(gpa, 1) else {
@@ -350,6 +451,10 @@ impl GuestMemTable {
         true
     }
 
+    /// Writes one little-endian `u16` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u16(&self, gpa: u64, val: u16) -> bool {
         let Some((hpa, avail)) = self.translate_chunk(gpa, 2) else {
@@ -362,6 +467,10 @@ impl GuestMemTable {
         unsafe { self.write_bytes(gpa, &val.to_le_bytes()) }
     }
 
+    /// Writes one little-endian `u32` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u32(&self, gpa: u64, val: u32) -> bool {
         let Some((hpa, avail)) = self.translate_chunk(gpa, 4) else {
@@ -374,6 +483,10 @@ impl GuestMemTable {
         unsafe { self.write_bytes(gpa, &val.to_le_bytes()) }
     }
 
+    /// Writes one little-endian `u64` at `gpa`, spanning chunk boundaries if needed.
+    ///
+    /// # Safety
+    /// All backed host physical addresses in `self` must be valid identity-mapped writable RAM.
     #[inline]
     pub unsafe fn write_u64(&self, gpa: u64, val: u64) -> bool {
         let Some((hpa, avail)) = self.translate_chunk(gpa, 8) else {

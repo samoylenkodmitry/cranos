@@ -34,6 +34,9 @@ use crate::sync::SpinMutex;
 use cranos_runtime::http_wire::{
     TLS13_VERIFY_MSG_MAX, build_tls13_certificate_verify_msg,
 };
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    TlsHostBuf, tls_next_read_take, tls_read_deadline_ns, write_tls_connect_err_into,
+};
 
 const TLS_RX_RECORD_CAP: usize = 32_768;
 const TLS_TX_RECORD_CAP: usize = 8_192;
@@ -257,9 +260,7 @@ fn scheme_to_alg(s: SignatureScheme) -> Result<&'static dyn SignatureVerificatio
 }
 
 struct MozillaWebPkiVerifier {
-    host_buf: [u8; 256],
-    host_len: u16,
-    host_overflow: Option<String>,
+    host: TlsHostBuf,
     leaf_der: Vec<u8>,
     transcript_hash: [u8; 64],
     transcript_hash_len: u8,
@@ -268,9 +269,7 @@ struct MozillaWebPkiVerifier {
 impl MozillaWebPkiVerifier {
     fn new() -> Self {
         Self {
-            host_buf: [0u8; 256],
-            host_len: 0,
-            host_overflow: None,
+            host: TlsHostBuf::new(),
             leaf_der: Vec::new(),
             transcript_hash: [0u8; 64],
             transcript_hash_len: 0,
@@ -278,27 +277,13 @@ impl MozillaWebPkiVerifier {
     }
 
     fn host_str(&self) -> Option<&str> {
-        if let Some(ref s) = self.host_overflow {
-            Some(s.as_str())
-        } else if self.host_len > 0 {
-            core::str::from_utf8(&self.host_buf[..self.host_len as usize]).ok()
-        } else {
-            None
-        }
+        self.host.as_str()
     }
 }
 
 impl<CS: TlsCipherSuite> TlsVerifier<CS> for MozillaWebPkiVerifier {
     fn set_hostname_verification(&mut self, hostname: &str) -> Result<(), TlsError> {
-        let bytes = hostname.as_bytes();
-        if bytes.len() <= self.host_buf.len() {
-            self.host_buf[..bytes.len()].copy_from_slice(bytes);
-            self.host_len = bytes.len() as u16;
-            self.host_overflow = None;
-        } else {
-            self.host_len = 0;
-            self.host_overflow = Some(String::from(hostname));
-        }
+        self.host.set(hostname);
         Ok(())
     }
 
@@ -522,13 +507,13 @@ async fn exchange_with_suite_async<CS: TlsCipherSuite + 'static>(
 
     let mut out = Vec::with_capacity(req.max_bytes.min(8_192));
     let mut chunk = [0u8; 4096];
-    let deadline = cpu::now_nanos() + req.timeout_ms.saturating_mul(2) * 1_000_000;
+    let deadline = tls_read_deadline_ns(cpu::now_nanos(), req.timeout_ms);
     let mut read_err = false;
     while out.len() < req.max_bytes && cpu::now_nanos() < deadline {
         match conn.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
-                let take = n.min(req.max_bytes - out.len());
+                let take = tls_next_read_take(n, out.len(), req.max_bytes);
                 out.extend_from_slice(&chunk[..take]);
                 if take < n || crate::web::http_response_complete(&out) {
                     break;
@@ -572,7 +557,11 @@ pub async fn https_exchange_async(
     let (rx_rec, tx_rec) = scratch.buffers_mut();
     match exchange_with_suite_async::<Aes128GcmSha256>(req, rx_rec, tx_rec).await {
         Ok(data) => Ok(data),
-        Err(TlsError::IoError) => Err(format!("TLS 1.3 TCP connect failed for {}", host)),
+        Err(TlsError::IoError) => {
+            let mut msg = String::new();
+            write_tls_connect_err_into(&mut msg, host);
+            Err(msg)
+        }
         Err(first_err) => {
             rx_rec.fill(0);
             tx_rec.fill(0);

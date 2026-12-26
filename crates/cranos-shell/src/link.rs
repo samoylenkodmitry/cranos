@@ -42,20 +42,39 @@ pub struct LinkAnswers {
 /// Formats the trailing-host summary of `place` into `out` with zero extra allocations.
 pub fn short_place_into(place: &str, out: &mut String) {
     out.clear();
-    if place.len() <= PLACE_COLUMNS || place.chars().count() <= PLACE_COLUMNS {
+    if place.len() <= PLACE_COLUMNS {
         out.push_str(place);
         return;
     }
     if PLACE_COLUMNS == 0 {
         return;
     }
-    out.push('\u{2026}');
-    if PLACE_COLUMNS == 1 {
+    if place.is_ascii() {
+        out.push('\u{2026}');
+        if PLACE_COLUMNS > 1 {
+            out.push_str(&place[place.len() - (PLACE_COLUMNS - 1)..]);
+        }
         return;
     }
-    if let Some((start, _)) = place.char_indices().rev().nth(PLACE_COLUMNS - 2) {
-        out.push_str(&place[start..]);
+    if PLACE_COLUMNS == 1 {
+        out.push('\u{2026}');
+        return;
     }
+    let mut rev = place.char_indices().rev();
+    let Some((start, _)) = rev.nth(PLACE_COLUMNS - 2) else {
+        out.push_str(place);
+        return;
+    };
+    let fits_all = match rev.next() {
+        None => true,
+        Some(_) => rev.next().is_none(),
+    };
+    if fits_all {
+        out.push_str(place);
+        return;
+    }
+    out.push('\u{2026}');
+    out.push_str(&place[start..]);
 }
 
 // The end of a host decides who owns it. A long host loses its start here. The full address below
@@ -74,20 +93,17 @@ pub fn wrap_address_into(address: &str, out: &mut String) {
         out.push_str(address);
         return;
     }
-    let extra = address.len() / COLUMNS + 1;
-    if out.capacity() < address.len() + extra {
-        out.reserve(address.len() + extra - out.capacity());
-    }
+    let needed = address.len() + address.len() / COLUMNS + 1;
+    out.reserve(needed);
     if address.is_ascii() {
-        let mut first = true;
-        for chunk in address.as_bytes().chunks(COLUMNS) {
-            if !first {
+        let mut offset = 0usize;
+        while offset < address.len() {
+            if offset > 0 {
                 out.push('\n');
             }
-            first = false;
-            if let Ok(part) = core::str::from_utf8(chunk) {
-                out.push_str(part);
-            }
+            let end = (offset + COLUMNS).min(address.len());
+            out.push_str(&address[offset..end]);
+            offset = end;
         }
         return;
     }
@@ -97,6 +113,18 @@ pub fn wrap_address_into(address: &str, out: &mut String) {
         }
         out.push(letter);
     }
+}
+
+/// Formats the cross-program link prompt explanation into `out`, reusing `out`'s buffer.
+pub fn link_notice_into(sender: &str, program: &str, out: &mut String) {
+    out.clear();
+    out.reserve(sender.len() * 2 + program.len() + 92);
+    out.push_str(sender);
+    out.push_str(" sends it to ");
+    out.push_str(program);
+    out.push_str(". ");
+    out.push_str(sender);
+    out.push_str(" has no network. The address can carry data from it to this place.");
 }
 
 // Cuts the address into lines. A person must be able to see each part of it.
@@ -118,9 +146,7 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
             let p = palette();
-            let ask = Rc::clone(&ask);
-            let mut place_text = String::with_capacity(PLACE_COLUMNS * 2);
-            short_place_into(&ask.place, &mut place_text);
+            let row_ask = Rc::clone(&ask);
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec::default()
@@ -128,23 +154,19 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                     .horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
                 move || {
                     SymbolView(Symbol::Globe, ICON, p.accent);
-                    let place = place_text.clone();
+                    let place_ask = Rc::clone(&row_ask);
                     Column(Modifier::empty().weight(1.0), ColumnSpec::default(), move || {
+                        let mut place = String::with_capacity(PLACE_COLUMNS * 2);
+                        short_place_into(&place_ask.place, &mut place);
                         Label("Open this address?".into(), text(p.label_secondary, size::CAPTION), Modifier::empty());
-                        Label(place.clone(), code(p.label, PLACE), Modifier::empty().test_tag("link:place"));
+                        Label(place, code(p.label, PLACE), Modifier::empty().test_tag("link:place"));
                     });
                 },
             );
-            let mut notice = String::with_capacity(ask.sender.len() * 2 + ask.program.len() + 92);
-            notice.push_str(&ask.sender);
-            notice.push_str(" sends it to ");
-            notice.push_str(&ask.program);
-            notice.push_str(". ");
-            notice.push_str(&ask.sender);
-            notice.push_str(" has no network. The address can carry data from it to this place.");
+            let mut notice = String::new();
+            link_notice_into(&ask.sender, &ask.program, &mut notice);
             Text(notice, Modifier::empty(), text(p.label, size::BODY));
-            let mut address = String::with_capacity(ask.address.len() + ask.address.len() / COLUMNS + 1);
-            wrap_address_into(&ask.address, &mut address);
+            let addr_ask = Rc::clone(&ask);
             Column(
                 Modifier::empty()
                     .fill_max_width()
@@ -155,7 +177,9 @@ pub fn LinkQuestion(ask: LinkText, answers: LinkAnswers) {
                     .padding(space::S),
                 ColumnSpec::default(),
                 move || {
-                    Text(address.clone(), Modifier::empty().test_tag("link:address"), code(p.label, size::CAPTION));
+                    let mut address = String::new();
+                    wrap_address_into(&addr_ask.address, &mut address);
+                    Text(address, Modifier::empty().test_tag("link:address"), code(p.label, size::CAPTION));
                 },
             );
             let answers = Rc::clone(&answers);

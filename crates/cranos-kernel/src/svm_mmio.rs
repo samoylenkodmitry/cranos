@@ -21,6 +21,11 @@ use cranos_runtime::gpu_service::{ClientGrant, ShmWindow};
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::Access;
 use cranos_runtime::image_lease::ImageLeases;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    MmioInsnKind, decode_le_u32_batch, decode_mmio_insn, extract_valid_img_name,
+    mmio_extract_subword, mmio_shift_subword, write_ext4_image_path_into,
+    write_storage_image_path_into,
+};
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::render;
 use cranos_runtime::storage_service::{
@@ -188,16 +193,11 @@ impl GuestDiskFile {
         if !ext4_confirmed_absent && !no_ext4_volumes {
             return Err(alloc::format!("cannot open container image {path}: {ext4_err}"));
         }
-        let img_name = path
-            .rsplit('/')
-            .next()
-            .and_then(|f| f.strip_suffix(".img"))
-            .unwrap_or("");
-        let valid_img_name =
-            !img_name.is_empty() && !img_name.contains('/') && !img_name.contains("..");
+        let img_name = extract_valid_img_name(path);
         let snap = crate::storage_bridge::snapshot_status();
         let mut storage_uncertain: Option<alloc::string::String> = None;
         let mut probed_any_storage_partition = false;
+        let mut path_buf = alloc::string::String::new();
 
         for p in &snap.partitions {
             if p.esp {
@@ -205,9 +205,9 @@ impl GuestDiskFile {
             }
             match p.owner {
                 "storage_service" => {
-                    if !valid_img_name {
+                    let Some(img_name) = img_name else {
                         continue;
-                    }
+                    };
                     if !crate::storage_bridge::is_service_ready() {
                         if storage_uncertain.is_none() {
                             storage_uncertain = Some(alloc::format!(
@@ -218,7 +218,7 @@ impl GuestDiskFile {
                         continue;
                     }
                     probed_any_storage_partition = true;
-                    let svc_path = alloc::format!("/{}/cranos/images/{img_name}.img", p.vol);
+                    write_storage_image_path_into(&mut path_buf, &p.vol, img_name);
                     match crate::storage_bridge::execute_vfs2_rpc(
                         &p.vol,
                         false,
@@ -227,13 +227,14 @@ impl GuestDiskFile {
                         0,
                         0,
                         0,
-                        svc_path.as_bytes().to_vec(),
+                        path_buf.as_bytes().to_vec(),
                     ) {
                         Ok(rep)
                             if rep.status == cranos_runtime::vfs_bridge::STATUS_OK
                                 && (rep.arg1 & cranos_runtime::vfs_bridge::FLAG_IS_DIR) == 0
                                 && rep.arg0 > 0 =>
                         {
+                            let svc_path = core::mem::take(&mut path_buf);
                             return Ok(Self::Storage {
                                 vol: p.vol.clone(),
                                 image: OpenImage::new(svc_path)?,
@@ -246,14 +247,14 @@ impl GuestDiskFile {
                         Ok(rep) if rep.status == cranos_runtime::vfs_bridge::STATUS_OK => {
                             if storage_uncertain.is_none() {
                                 storage_uncertain = Some(alloc::format!(
-                                    "storage-service path '{svc_path}' is not a regular non-empty image"
+                                    "storage-service path '{path_buf}' is not a regular non-empty image"
                                 ));
                             }
                         }
                         Ok(rep) => {
                             if storage_uncertain.is_none() {
                                 storage_uncertain = Some(alloc::format!(
-                                    "storage-service OP_STAT on '{svc_path}' returned status {}",
+                                    "storage-service OP_STAT on '{path_buf}' returned status {}",
                                     rep.status
                                 ));
                             }
@@ -261,7 +262,7 @@ impl GuestDiskFile {
                         Err(st) => {
                             if storage_uncertain.is_none() {
                                 storage_uncertain = Some(alloc::format!(
-                                    "storage-service OP_STAT on '{svc_path}' failed ({st})"
+                                    "storage-service OP_STAT on '{path_buf}' failed ({st})"
                                 ));
                             }
                         }
@@ -282,14 +283,16 @@ impl GuestDiskFile {
                                 p.vol, p.fs
                             ));
                         }
-                    } else if valid_img_name {
-                        let alt_path = alloc::format!("{}:/cranos/images/{img_name}.img", p.vol);
+                    } else if let Some(img_name) = img_name {
+                        write_storage_image_path_into(&mut path_buf, &p.vol, img_name);
+                        let mut alt_path = alloc::string::String::new();
+                        write_ext4_image_path_into(&mut alt_path, &p.vol, img_name);
+                        alt_path.push_str(".img");
                         match OpenFile::open(&alt_path) {
                             Ok(_) => {
                                 if storage_uncertain.is_none() {
                                     storage_uncertain = Some(alloc::format!(
-                                        "storage-service is unavailable for '/{}/cranos/images/{img_name}.img'",
-                                        p.vol
+                                        "storage-service is unavailable for '{path_buf}'"
                                     ));
                                 }
                             }
@@ -347,6 +350,7 @@ impl GuestDiskFile {
     fn look_itself(path: &str) -> Result<OpenFile, bool> {
         let name = path.rsplit('/').next().unwrap_or(path);
         let mut unread = false;
+        let mut ext4_path = alloc::string::String::new();
         for p in crate::storage_bridge::snapshot_status().partitions {
             if p.esp || p.fs == "unknown" {
                 continue;
@@ -355,7 +359,8 @@ impl GuestDiskFile {
                 unread = true;
                 continue;
             }
-            match OpenFile::open(&alloc::format!("{}:/cranos/images/{name}", p.vol)) {
+            write_ext4_image_path_into(&mut ext4_path, &p.vol, name);
+            match OpenFile::open(&ext4_path) {
                 Ok(file) => return Ok(file),
                 Err(reason) => unread |= !reason.starts_with("path not found"),
             }
@@ -387,7 +392,7 @@ impl GuestDiskFile {
     /// Reads for a guest while the desktop goes on. The data ends at the end of the image.
     pub fn read_later(&self, offset: u64, len: usize) -> Work<Result<Vec<u8>, &'static str>> {
         match self {
-            Self::Ext4(file) => Work::new(read_ext4(file.clone(), offset, len)),
+            Self::Ext4(file) => Work::new(read_ext4(Arc::clone(file), offset, len)),
             Self::Storage { vol, image, .. } => {
                 Work::new(crate::storage_bridge::read_file_later(vol.clone(), image.0.clone(), offset, len))
             }
@@ -1354,16 +1359,11 @@ unsafe fn service_balloon_queue(
                         } {
                             break;
                         }
-                        for (dst, chunk) in pfn_buf[..batch]
-                            .iter_mut()
-                            .zip(byte_buf[..byte_len].chunks_exact(4))
-                        {
-                            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        }
+                        let decoded = decode_le_u32_batch(&byte_buf[..byte_len], &mut pfn_buf[..batch]);
                         if qidx == BALLOON_VQ_INFLATE {
-                            tracker.inflate_pfns(&pfn_buf[..batch], reclaims);
+                            tracker.inflate_pfns(&pfn_buf[..decoded], reclaims);
                         } else {
-                            tracker.deflate_pfns(&pfn_buf[..batch]);
+                            tracker.deflate_pfns(&pfn_buf[..decoded]);
                         }
                         off += batch;
                     }
@@ -1419,29 +1419,6 @@ unsafe fn fetch_guest_insn(mem: &GuestMemTable, cr3: u64, rip: u64) -> Option<[u
         *slot = unsafe { mem.read_u8(gpa)? };
     }
     Some(buf)
-}
-
-fn modrm_len(code: &[u8], pos: usize) -> Option<(u8, usize)> {
-    let m = *code.get(pos)?;
-    let md = m >> 6;
-    let reg = (m >> 3) & 7;
-    let rm = m & 7;
-    let mut len = 1usize;
-    if md != 3 && rm == 4 {
-        let sib = *code.get(pos + 1)?;
-        len += 1;
-        if md == 0 && (sib & 7) == 5 {
-            len += 4;
-        }
-    } else if md == 0 && rm == 5 {
-        len += 4;
-    }
-    len += match md {
-        1 => 1,
-        2 => 4,
-        _ => 0,
-    };
-    (pos + len <= code.len()).then_some((reg, len))
 }
 
 fn read_gpr(idx: u8, rax: u64, r: &GuestRegs) -> u64 {
@@ -1512,118 +1489,52 @@ pub unsafe fn emulate_npf_access(
     mut handler: impl FnMut(MmioOp) -> Option<u32>,
 ) -> Option<u64> {
     let code = unsafe { fetch_guest_insn(mem, cr3, rip)? };
-    let mut pos = 0usize;
-    let mut op16 = false;
-    let mut rex = 0u8;
-    while pos < 4 {
-        match code[pos] {
-            0x66 => {
-                op16 = true;
-                pos += 1;
-            }
-            0x2E | 0x3E | 0x64 | 0x65 => pos += 1,
-            b @ 0x40..=0x4F => {
-                rex = b;
-                pos += 1;
-                break;
-            }
-            _ => break,
+    let insn = decode_mmio_insn(&code)?;
+    match insn.kind {
+        MmioInsnKind::Load {
+            reg,
+            access_width,
+            gpr_width,
+        } => {
+            let v = handler(MmioOp::Read(gpa, access_width))?;
+            write_gpr(reg, gpr_width, u64::from(v), rax, regs);
+        }
+        MmioInsnKind::LoadQword { reg } => {
+            let lo = u64::from(handler(MmioOp::Read(gpa, AccessWidth::Dword))?);
+            let hi = u64::from(handler(MmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))?);
+            write_gpr(reg, 8, (hi << 32) | lo, rax, regs);
+        }
+        MmioInsnKind::StoreReg { reg, width } => {
+            let raw = read_gpr(reg, *rax, regs);
+            let v = match width {
+                AccessWidth::Byte => (raw & 0xFF) as u32,
+                AccessWidth::Word => (raw & 0xFFFF) as u32,
+                AccessWidth::Dword => raw as u32,
+            };
+            handler(MmioOp::Write(gpa, width, v))?;
+        }
+        MmioInsnKind::StoreRegQword { reg } => {
+            let v = read_gpr(reg, *rax, regs);
+            handler(MmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
+            handler(MmioOp::Write(
+                gpa.checked_add(4)?,
+                AccessWidth::Dword,
+                (v >> 32) as u32,
+            ))?;
+        }
+        MmioInsnKind::StoreImm { width, val } => {
+            handler(MmioOp::Write(gpa, width, val))?;
+        }
+        MmioInsnKind::StoreImmQword { val } => {
+            handler(MmioOp::Write(gpa, AccessWidth::Dword, val as u32))?;
+            handler(MmioOp::Write(
+                gpa.checked_add(4)?,
+                AccessWidth::Dword,
+                (val >> 32) as u32,
+            ))?;
         }
     }
-    let rex_r = (rex & 0x04) << 1;
-    let rex_w = (rex & 0x08) != 0;
-    let op = *code.get(pos)?;
-    pos += 1;
-    let len = match op {
-        0x8A => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = handler(MmioOp::Read(gpa, AccessWidth::Byte))?;
-            write_gpr(reg | rex_r, 1, v as u64, rax, regs);
-            pos + ml
-        }
-        0x8B => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            if rex_w {
-                let lo = handler(MmioOp::Read(gpa, AccessWidth::Dword))? as u64;
-                let hi = handler(MmioOp::Read(gpa.checked_add(4)?, AccessWidth::Dword))? as u64;
-                write_gpr(reg | rex_r, 8, (hi << 32) | lo, rax, regs);
-            } else if op16 {
-                let v = handler(MmioOp::Read(gpa, AccessWidth::Word))?;
-                write_gpr(reg | rex_r, 2, v as u64, rax, regs);
-            } else {
-                let v = handler(MmioOp::Read(gpa, AccessWidth::Dword))?;
-                write_gpr(reg | rex_r, 4, v as u64, rax, regs);
-            }
-            pos + ml
-        }
-        0x88 => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = (read_gpr(reg | rex_r, *rax, regs) & 0xFF) as u32;
-            handler(MmioOp::Write(gpa, AccessWidth::Byte, v))?;
-            pos + ml
-        }
-        0x89 => {
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let v = read_gpr(reg | rex_r, *rax, regs);
-            if rex_w {
-                handler(MmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
-                handler(MmioOp::Write(
-                    gpa.checked_add(4)?,
-                    AccessWidth::Dword,
-                    (v >> 32) as u32,
-                ))?;
-            } else if op16 {
-                handler(MmioOp::Write(gpa, AccessWidth::Word, (v & 0xFFFF) as u32))?;
-            } else {
-                handler(MmioOp::Write(gpa, AccessWidth::Dword, v as u32))?;
-            }
-            pos + ml
-        }
-        0xC6 => {
-            let (_, ml) = modrm_len(&code, pos)?;
-            let val = *code.get(pos + ml)? as u32;
-            handler(MmioOp::Write(gpa, AccessWidth::Byte, val))?;
-            pos + ml + 1
-        }
-        0xC7 => {
-            let (_, ml) = modrm_len(&code, pos)?;
-            let imm_sz = if op16 { 2 } else { 4 };
-            let imm_slice = code.get(pos + ml..pos + ml + imm_sz)?;
-            if imm_sz == 2 {
-                let val = u16::from_le_bytes([imm_slice[0], imm_slice[1]]) as u32;
-                handler(MmioOp::Write(gpa, AccessWidth::Word, val))?;
-            } else {
-                let val = u32::from_le_bytes([imm_slice[0], imm_slice[1], imm_slice[2], imm_slice[3]]);
-                if rex_w {
-                    let sign_ext = (val as i32 as i64) as u64;
-                    handler(MmioOp::Write(gpa, AccessWidth::Dword, sign_ext as u32))?;
-                    handler(MmioOp::Write(
-                        gpa.checked_add(4)?,
-                        AccessWidth::Dword,
-                        (sign_ext >> 32) as u32,
-                    ))?;
-                } else {
-                    handler(MmioOp::Write(gpa, AccessWidth::Dword, val))?;
-                }
-            }
-            pos + ml + imm_sz
-        }
-        0x0F => {
-            let op2 = *code.get(pos)?;
-            pos += 1;
-            let (reg, ml) = modrm_len(&code, pos)?;
-            let width = match op2 {
-                0xB6 => AccessWidth::Byte,
-                0xB7 => AccessWidth::Word,
-                _ => return None,
-            };
-            let v = handler(MmioOp::Read(gpa, width))?;
-            write_gpr(reg | rex_r, 4, v as u64, rax, regs);
-            pos + ml
-        }
-        _ => return None,
-    };
-    Some(len as u64)
+    Some(u64::from(insn.len))
 }
 
 /// Emulates a trapped 64-bit guest MMIO instruction, invoking `ensure_ram(gpa, len)` before
@@ -1649,28 +1560,15 @@ pub unsafe fn emulate_npf_with_ram(
                 if !MmioBus::handles(addr) {
                     return None;
                 }
-                let aligned = addr & !3;
-                let shift = ((addr & 3) * 8) as u32;
-                let raw = bus.read32(aligned) >> shift;
-                let masked = match width {
-                    AccessWidth::Byte => raw & 0xFF,
-                    AccessWidth::Word => raw & 0xFFFF,
-                    AccessWidth::Dword => raw,
-                };
-                Some(masked)
+                let raw32 = bus.read32(addr & !3);
+                Some(mmio_extract_subword(raw32, addr, width))
             }
             MmioOp::Write(addr, width, val) => {
                 if !MmioBus::handles(addr) {
                     return None;
                 }
-                let aligned = addr & !3;
-                let shift = ((addr & 3) * 8) as u32;
-                let shifted = match width {
-                    AccessWidth::Byte => (val & 0xFF) << shift,
-                    AccessWidth::Word => (val & 0xFFFF) << shift,
-                    AccessWidth::Dword => val,
-                };
-                bus.write32(aligned, shifted, mem, ensure_ram);
+                let shifted = mmio_shift_subword(val, addr, width);
+                bus.write32(addr & !3, shifted, mem, ensure_ram);
                 Some(0)
             }
         })

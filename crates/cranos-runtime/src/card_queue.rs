@@ -24,29 +24,46 @@ impl SharedMemory {
     /// # Safety
     /// Each range has whole pages that CranOS can read and write. They stay until [`Self::is_free`] returns true.
     pub unsafe fn new(ranges: &[Range<u64>]) -> Option<Self> {
-        let whole = |r: &Range<u64>| r.start < r.end && (r.start | r.end).is_multiple_of(PAGE as u64);
+        let whole =
+            |r: &Range<u64>| r.start < r.end && (r.start | r.end).is_multiple_of(PAGE as u64);
         if ranges.is_empty() || !ranges.iter().all(whole) {
             return None;
         }
-        let pages = ranges.iter().flat_map(|r| r.clone().step_by(PAGE)).collect();
-        Some(Self { pages, ended: AtomicBool::new(false), uses: AtomicU32::new(0) })
+        let mut total_pages = 0usize;
+        for r in ranges {
+            let span = (r.end - r.start) / PAGE as u64;
+            total_pages = total_pages.checked_add(usize::try_from(span).ok()?)?;
+        }
+        let mut pages = Vec::with_capacity(total_pages);
+        for r in ranges {
+            pages.extend(r.clone().step_by(PAGE));
+        }
+        Some(Self {
+            pages,
+            ended: AtomicBool::new(false),
+            uses: AtomicU32::new(0),
+        })
     }
 
+    #[inline]
     pub fn bytes(&self) -> usize {
         self.pages.len() * PAGE
     }
 
     /// `None` after the end. The pages stay as long as the use lives, so it must be short.
+    #[inline]
     pub fn enter(&self) -> Option<SharedUse<'_>> {
         self.uses.fetch_add(1, Ordering::SeqCst);
         let used = SharedUse(self);
         (!self.ended.load(Ordering::SeqCst)).then_some(used)
     }
 
+    #[inline]
     pub fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
     }
 
+    #[inline]
     pub fn is_free(&self) -> bool {
         self.ended.load(Ordering::SeqCst) && self.uses.load(Ordering::SeqCst) == 0
     }
@@ -56,71 +73,120 @@ impl SharedMemory {
 pub struct SharedUse<'a>(&'a SharedMemory);
 
 impl Drop for SharedUse<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.0.uses.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 impl SharedUse<'_> {
-    fn word(&self, at: usize) -> Option<&AtomicU32> {
-        let page = *self.0.pages.get(at / PAGE)? as usize;
-        // SAFETY: the page is there during this use. The place is a whole word inside of it.
-        at.is_multiple_of(4).then(|| unsafe { &*((page + at % PAGE) as *const AtomicU32) })
+    #[inline]
+    unsafe fn word_slice(&self, page_base: usize, page_off: usize, count: usize) -> &[AtomicU32] {
+        // SAFETY: caller guarantees `page_off + count * 4 <= PAGE` and `page_off % 4 == 0`
+        // inside a valid page of `self.0.pages`.
+        unsafe { core::slice::from_raw_parts((page_base + page_off) as *const AtomicU32, count) }
+    }
+
+    #[inline]
+    unsafe fn byte_slice(&self, page_base: usize, page_off: usize, count: usize) -> &[AtomicU8] {
+        // SAFETY: caller guarantees `page_off + count <= PAGE` inside a valid page of `self.0.pages`.
+        unsafe { core::slice::from_raw_parts((page_base + page_off) as *const AtomicU8, count) }
     }
 
     /// `false` when a part of the words lies outside of the memory.
     #[must_use]
     pub fn write(&self, at: usize, words: &[u32]) -> bool {
-        let fits = at.checked_add(words.len() * 4).is_some_and(|end| end <= self.0.bytes()) && at.is_multiple_of(4);
-        if fits {
-            for (i, word) in words.iter().enumerate() {
-                if let Some(place) = self.word(at + i * 4) {
-                    place.store(*word, Ordering::Relaxed);
-                }
-            }
+        let Some(bytes) = words.len().checked_mul(4) else {
+            return false;
+        };
+        if !at.is_multiple_of(4) || at.checked_add(bytes).is_none_or(|end| end > self.0.bytes()) {
+            return false;
         }
-        fits
+        let mut pos = at;
+        let mut rem = words;
+        while !rem.is_empty() {
+            let page_base = self.0.pages[pos >> 12] as usize;
+            let page_off = pos & (PAGE - 1);
+            let take = rem.len().min((PAGE - page_off) >> 2);
+            let dst = unsafe { self.word_slice(page_base, page_off, take) };
+            for (place, &word) in dst.iter().zip(&rem[..take]) {
+                place.store(word, Ordering::Relaxed);
+            }
+            pos += take * 4;
+            rem = &rem[take..];
+        }
+        true
     }
 
     #[must_use]
     pub fn read(&self, at: usize, words: &mut [u32]) -> bool {
-        let fits = at.checked_add(words.len() * 4).is_some_and(|end| end <= self.0.bytes()) && at.is_multiple_of(4);
-        if fits {
-            for (i, word) in words.iter_mut().enumerate() {
-                *word = self.word(at + i * 4).map_or(0, |place| place.load(Ordering::Acquire));
-            }
+        let Some(bytes) = words.len().checked_mul(4) else {
+            return false;
+        };
+        if !at.is_multiple_of(4) || at.checked_add(bytes).is_none_or(|end| end > self.0.bytes()) {
+            return false;
         }
-        fits
-    }
-
-    fn byte(&self, at: usize) -> Option<&AtomicU8> {
-        let page = *self.0.pages.get(at / PAGE)? as usize;
-        // SAFETY: the page is there during this use. The place is a byte inside of it.
-        Some(unsafe { &*((page + at % PAGE) as *const AtomicU8) })
+        let mut pos = at;
+        let mut rem = words;
+        while !rem.is_empty() {
+            let page_base = self.0.pages[pos >> 12] as usize;
+            let page_off = pos & (PAGE - 1);
+            let take = rem.len().min((PAGE - page_off) >> 2);
+            let src = unsafe { self.word_slice(page_base, page_off, take) };
+            for (dst, place) in rem[..take].iter_mut().zip(src) {
+                *dst = place.load(Ordering::Acquire);
+            }
+            pos += take * 4;
+            rem = &mut rem[take..];
+        }
+        true
     }
 
     /// `false` when a part of the bytes lies outside of the memory.
     #[must_use]
     pub fn write_bytes(&self, at: usize, data: &[u8]) -> bool {
-        let fits = at.checked_add(data.len()).is_some_and(|end| end <= self.0.bytes());
-        if !fits {
+        if at
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.0.bytes())
+        {
             return false;
         }
-        let mut i = 0usize;
-        while i < data.len() {
-            let pos = at + i;
-            if pos.is_multiple_of(4) && data.len() - i >= 4 {
-                let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
-                if let Some(place) = self.word(pos) {
-                    place.store(word, Ordering::Relaxed);
+        let mut pos = at;
+        let mut rem = data;
+        while !rem.is_empty() {
+            let page_base = self.0.pages[pos >> 12] as usize;
+            let mut page_off = pos & (PAGE - 1);
+            let take = rem.len().min(PAGE - page_off);
+            let mut chunk = &rem[..take];
+
+            let lead = ((4 - (page_off & 3)) & 3).min(chunk.len());
+            if lead > 0 {
+                let dst = unsafe { self.byte_slice(page_base, page_off, lead) };
+                for (place, &b) in dst.iter().zip(&chunk[..lead]) {
+                    place.store(b, Ordering::Relaxed);
                 }
-                i += 4;
-            } else {
-                if let Some(place) = self.byte(pos) {
-                    place.store(data[i], Ordering::Relaxed);
-                }
-                i += 1;
+                page_off += lead;
+                chunk = &chunk[lead..];
             }
+
+            let (words, tail) = chunk.as_chunks::<4>();
+            if !words.is_empty() {
+                let dst = unsafe { self.word_slice(page_base, page_off, words.len()) };
+                for (place, bytes) in dst.iter().zip(words) {
+                    place.store(u32::from_le_bytes(*bytes), Ordering::Relaxed);
+                }
+                page_off += words.len() * 4;
+            }
+
+            if !tail.is_empty() {
+                let dst = unsafe { self.byte_slice(page_base, page_off, tail.len()) };
+                for (place, &b) in dst.iter().zip(tail) {
+                    place.store(b, Ordering::Relaxed);
+                }
+            }
+
+            pos += take;
+            rem = &rem[take..];
         }
         true
     }
@@ -128,21 +194,49 @@ impl SharedUse<'_> {
     /// `false` when a part of the bytes lies outside of the memory.
     #[must_use]
     pub fn read_bytes(&self, at: usize, out: &mut [u8]) -> bool {
-        let fits = at.checked_add(out.len()).is_some_and(|end| end <= self.0.bytes());
-        if !fits {
+        if at
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.0.bytes())
+        {
             return false;
         }
-        let mut i = 0usize;
-        while i < out.len() {
-            let pos = at + i;
-            if pos.is_multiple_of(4) && out.len() - i >= 4 {
-                let word = self.word(pos).map_or(0, |place| place.load(Ordering::Acquire));
-                out[i..i + 4].copy_from_slice(&word.to_le_bytes());
-                i += 4;
-            } else {
-                out[i] = self.byte(pos).map_or(0, |place| place.load(Ordering::Acquire));
-                i += 1;
+        let mut pos = at;
+        let mut rem = out;
+        while !rem.is_empty() {
+            let page_base = self.0.pages[pos >> 12] as usize;
+            let mut page_off = pos & (PAGE - 1);
+            let take = rem.len().min(PAGE - page_off);
+            let (mut chunk, rest) = rem.split_at_mut(take);
+
+            let lead = ((4 - (page_off & 3)) & 3).min(chunk.len());
+            if lead > 0 {
+                let src = unsafe { self.byte_slice(page_base, page_off, lead) };
+                let (dst_lead, after_lead) = chunk.split_at_mut(lead);
+                for (dst, place) in dst_lead.iter_mut().zip(src) {
+                    *dst = place.load(Ordering::Acquire);
+                }
+                page_off += lead;
+                chunk = after_lead;
             }
+
+            let (words, tail) = chunk.as_chunks_mut::<4>();
+            if !words.is_empty() {
+                let src = unsafe { self.word_slice(page_base, page_off, words.len()) };
+                for (dst, place) in words.iter_mut().zip(src) {
+                    *dst = place.load(Ordering::Acquire).to_le_bytes();
+                }
+                page_off += words.len() * 4;
+            }
+
+            if !tail.is_empty() {
+                let src = unsafe { self.byte_slice(page_base, page_off, tail.len()) };
+                for (dst, place) in tail.iter_mut().zip(src) {
+                    *dst = place.load(Ordering::Acquire);
+                }
+            }
+
+            pos += take;
+            rem = rest;
         }
         true
     }
@@ -150,24 +244,46 @@ impl SharedUse<'_> {
     /// Zeros `len` bytes starting at `at`, returning `false` if out of bounds.
     #[must_use]
     pub fn zero_bytes(&self, at: usize, len: usize) -> bool {
-        let fits = at.checked_add(len).is_some_and(|end| end <= self.0.bytes());
-        if !fits {
+        if at.checked_add(len).is_none_or(|end| end > self.0.bytes()) {
             return false;
         }
-        let mut i = 0usize;
-        while i < len {
-            let pos = at + i;
-            if pos.is_multiple_of(4) && len - i >= 4 {
-                if let Some(place) = self.word(pos) {
+        let mut pos = at;
+        let mut rem = len;
+        while rem > 0 {
+            let page_base = self.0.pages[pos >> 12] as usize;
+            let mut page_off = pos & (PAGE - 1);
+            let take = rem.min(PAGE - page_off);
+            let mut left = take;
+
+            let lead = ((4 - (page_off & 3)) & 3).min(left);
+            if lead > 0 {
+                let dst = unsafe { self.byte_slice(page_base, page_off, lead) };
+                for place in dst {
                     place.store(0, Ordering::Relaxed);
                 }
-                i += 4;
-            } else {
-                if let Some(place) = self.byte(pos) {
-                    place.store(0, Ordering::Relaxed);
-                }
-                i += 1;
+                page_off += lead;
+                left -= lead;
             }
+
+            let word_count = left >> 2;
+            if word_count > 0 {
+                let dst = unsafe { self.word_slice(page_base, page_off, word_count) };
+                for place in dst {
+                    place.store(0, Ordering::Relaxed);
+                }
+                page_off += word_count * 4;
+                left &= 3;
+            }
+
+            if left > 0 {
+                let dst = unsafe { self.byte_slice(page_base, page_off, left) };
+                for place in dst {
+                    place.store(0, Ordering::Relaxed);
+                }
+            }
+
+            pos += take;
+            rem -= take;
         }
         true
     }
@@ -175,9 +291,7 @@ impl SharedUse<'_> {
 
 /// Bytes of one queue.
 pub const QUEUE_BYTES: usize = 0x10000;
-/// The number of the last entry in the ring, as the card reads it. The driver takes the page for its pointers.
 const PUT_AT: usize = 0x8C;
-/// The card writes the number of ended work here.
 const ENDED_AT: usize = 0x2000;
 const RING_AT: usize = 0x4000;
 const RING_ENTRIES: u32 = 1024;
@@ -207,17 +321,29 @@ pub struct CardQueue {
 impl CardQueue {
     /// The queue lies at `at` in the memory, which is zero there. The card sees this place at `address`.
     pub fn new(memory: Arc<SharedMemory>, at: usize, address: u64) -> Option<Self> {
-        let fits = at.checked_add(QUEUE_BYTES).is_some_and(|end| end <= memory.bytes());
-        (fits && (at as u64 | address).is_multiple_of(PAGE as u64) && address < 1 << 40)
-            .then_some(Self { memory, at, address, sent: 0, ended: 0, error: None })
+        let fits = at
+            .checked_add(QUEUE_BYTES)
+            .is_some_and(|end| end <= memory.bytes());
+        (fits && (at as u64 | address).is_multiple_of(PAGE as u64) && address < 1 << 40).then_some(
+            Self {
+                memory,
+                at,
+                address,
+                sent: 0,
+                ended: 0,
+                error: None,
+            },
+        )
     }
 
     /// The work must write [`Self::next_number`] to this address when it ends.
+    #[inline]
     pub fn ended_address(&self) -> u64 {
         self.address + ENDED_AT as u64
     }
 
     /// The number of the next [`Self::submit`]. The numbers go up by one and start again at 0 after the largest one.
+    #[inline]
     pub fn next_number(&self) -> u32 {
         self.sent.wrapping_add(1)
     }
@@ -228,22 +354,36 @@ impl CardQueue {
         Ok(self.sent.wrapping_sub(self.ended))
     }
 
-    /// Work can only end after it was sent, and it stays ended.
+    #[inline]
+    fn look_with(
+        at: usize,
+        sent: u32,
+        ended: &mut u32,
+        error: &mut Option<QueueError>,
+        used: &SharedUse<'_>,
+    ) -> Result<(), QueueError> {
+        let mut seen = [0];
+        let looked = used.read(at + ENDED_AT, &mut seen);
+        let ahead = sent.wrapping_sub(*ended);
+        if !looked {
+            *error = Some(QueueError::Gone);
+        } else if seen[0].wrapping_sub(*ended) > ahead {
+            *error = Some(QueueError::Wrong);
+        } else {
+            *ended = seen[0];
+        }
+        error.map_or(Ok(()), Err)
+    }
+
     fn look(&mut self) -> Result<(), QueueError> {
         if let Some(error) = self.error {
             return Err(error);
         }
-        let mut ended = [0];
-        let looked = self.memory.enter().is_some_and(|used| used.read(self.at + ENDED_AT, &mut ended));
-        let ahead = self.sent.wrapping_sub(self.ended);
-        if !looked {
+        let Some(used) = self.memory.enter() else {
             self.error = Some(QueueError::Gone);
-        } else if ended[0].wrapping_sub(self.ended) > ahead {
-            self.error = Some(QueueError::Wrong);
-        } else {
-            self.ended = ended[0];
-        }
-        self.error.map_or(Ok(()), Err)
+            return Err(QueueError::Gone);
+        };
+        Self::look_with(self.at, self.sent, &mut self.ended, &mut self.error, &used)
     }
 
     /// `number` comes from [`Self::next_number`] after a successful [`Self::submit`].
@@ -256,17 +396,24 @@ impl CardQueue {
     /// Gives the commands of one piece of work to the card. `ring` tells the card about it. `Ok(false)`: the queue
     /// is full, or there are too many words, and nothing changed.
     pub fn submit(&mut self, words: &[u32], ring: impl FnOnce()) -> Result<bool, QueueError> {
-        if self.in_flight()? >= SLOTS || words.is_empty() || words.len() > SLOT_WORDS {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let Some(used) = self.memory.enter() else {
+            self.error = Some(QueueError::Gone);
+            return Err(QueueError::Gone);
+        };
+        Self::look_with(self.at, self.sent, &mut self.ended, &mut self.error, &used)?;
+        if self.sent.wrapping_sub(self.ended) >= SLOTS
+            || words.is_empty()
+            || words.len() > SLOT_WORDS
+        {
             return Ok(false);
         }
         // The card can still read the words of work in flight, so each one has its own place.
         let place = WORDS_AT + (self.sent % SLOTS) as usize * SLOT_WORDS * 4;
         let entry = (self.address + place as u64) | (words.len() as u64) << 42;
         let next = self.next_number();
-        let Some(used) = self.memory.enter() else {
-            self.error = Some(QueueError::Gone);
-            return Err(QueueError::Gone);
-        };
         let written = used.write(self.at + place, words)
             && used.write(
                 self.at + RING_AT + (self.sent % RING_ENTRIES) as usize * 8,
@@ -298,7 +445,11 @@ pub const fn head(channel: u32, method: u32, count: u32) -> u32 {
 /// work before it. Without it chains can run at the same time, so they must not need each other.
 pub const fn launch(first: u64, after_all: bool) -> [u32; 8] {
     // A second refresh of the shader caches does nothing.
-    let (method, value) = if after_all { (0x0110, 0) } else { (0x1698, 0x1011) };
+    let (method, value) = if after_all {
+        (0x0110, 0)
+    } else {
+        (0x1698, 0x1011)
+    };
     [
         head(1, method, 1),
         value,

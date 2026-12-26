@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 
 use cranos_runtime::gpu_service::{ClientGrant, ShmWindow, VENUS_GUEST_FEATURES};
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    VenusRespDescs, venus_chain_sizes_valid, venus_reply_chunk_len, venus_used_ring_bytes,
+};
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::venus_bridge::{
     CTRL_HDR_BYTES, GuestNptAction, MAX_PENDING_PER_CLIENT, VenusBridge, VirtioGpuConfig,
@@ -23,7 +26,7 @@ const MAX_VENUS_REQ_BYTES: usize = 1024 * 1024;
 
 struct PendingResponse {
     head: u16,
-    descs: Vec<(u64, usize)>,
+    descs: VenusRespDescs,
 }
 
 pub(super) struct VenusDevice {
@@ -214,14 +217,15 @@ impl VenusDevice {
             let Some(pos) = self.pending.iter().position(|p| p.head == token) else {
                 continue;
             };
-            let pending = self.pending.remove(pos);
+            let pending = self.pending.swap_remove(pos);
             if !npt_ok && self.reply_scratch.len() >= 4 {
                 // Replace response opcode with VIRTIO_GPU_RESP_ERR_UNSPEC if NPT map failed.
                 self.reply_scratch[0..4].copy_from_slice(
                     &cranos_runtime::venus_bridge::VIRTIO_GPU_RESP_ERR_UNSPEC.to_le_bytes(),
                 );
             }
-            for &(addr, len) in &pending.descs {
+            let desc_slice = pending.descs.as_slice();
+            for &(addr, len) in desc_slice {
                 let _ = npt.ensure_ram_range_writable_with(
                     addr,
                     len,
@@ -230,7 +234,7 @@ impl VenusDevice {
                 );
             }
             if self.dev.queues[0].ready && self.dev.queues[0].num > 0 {
-                let used_bytes = 6usize + usize::from(self.dev.queues[0].num) * 8;
+                let used_bytes = venus_used_ring_bytes(self.dev.queues[0].num);
                 let _ = npt.ensure_ram_range_writable_with(
                     self.dev.queues[0].device,
                     used_bytes,
@@ -238,7 +242,7 @@ impl VenusDevice {
                     &mut flush_tlb,
                 );
             }
-            let written = unsafe { write_reply_descs(&pending.descs, &self.reply_scratch, mem) };
+            let written = unsafe { write_reply_descs(desc_slice, &self.reply_scratch, mem) };
             if unsafe { self.dev.queues[0].push_used(mem, pending.head, written) } {
                 self.dev.irq_status |= 1;
                 progressed = true;
@@ -253,10 +257,10 @@ unsafe fn read_venus_chain(
     head: u16,
     mem: &GuestMemTable,
     req: &mut Vec<u8>,
-) -> Option<(Vec<(u64, usize)>, usize)> {
+) -> Option<(VenusRespDescs, usize)> {
     let layout = mem.layout();
     req.clear();
-    let mut resp_descs = Vec::new();
+    let mut resp_descs = VenusRespDescs::new();
     let mut resp_cap = 0usize;
     let mut seen_write = false;
     let mut idx = head;
@@ -271,7 +275,7 @@ unsafe fn read_venus_chain(
         if is_write {
             seen_write = true;
             resp_cap = resp_cap.checked_add(len_usize)?;
-            resp_descs.push((addr, len_usize));
+            resp_descs.push(addr, len_usize);
         } else {
             if seen_write || req.len().checked_add(len_usize)? > MAX_VENUS_REQ_BYTES {
                 return None;
@@ -287,7 +291,7 @@ unsafe fn read_venus_chain(
         }
         idx = next;
     }
-    if req.len() < CTRL_HDR_BYTES || resp_cap < CTRL_HDR_BYTES {
+    if !venus_chain_sizes_valid(req.len(), resp_cap, CTRL_HDR_BYTES) {
         return None;
     }
     Some((resp_descs, resp_cap))
@@ -299,7 +303,7 @@ unsafe fn write_reply_descs(descs: &[(u64, usize)], reply: &[u8], mem: &GuestMem
         if off >= reply.len() {
             break;
         }
-        let chunk = (reply.len() - off).min(len);
+        let chunk = venus_reply_chunk_len(reply.len(), off, len);
         if unsafe { mem.write_bytes(addr, &reply[off..off + chunk]) } {
             off += chunk;
         } else {

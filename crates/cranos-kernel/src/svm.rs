@@ -30,6 +30,13 @@ use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::guest_room;
 use cranos_runtime::home_mark::Folder;
 use cranos_runtime::guest_user::{self, CopyError, PageFault};
+use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
+    BootLinuxJsonView, SerialChunkBuf, ServiceExitStatsSnap, ServiceExitsSnap,
+    SnapshotCaptureJsonView, SnapshotRestoreJsonView, SvmProbeJsonView, SvmStatusView,
+    bgra_to_rgba_in_place, write_ascii_json_escaped_bytes_into, write_boot_linux_json_into,
+    write_snapshot_capture_json_into, write_snapshot_restore_json_into, write_svm_probe_json_into,
+    write_svm_status_json_into,
+};
 use cranos_runtime::vfs_bridge::{HEADER_BYTES, MAX_VFS_BULK_BUF_BYTES};
 use cranos_runtime::win_platform::VirtualRtc;
 
@@ -489,9 +496,16 @@ pub(crate) unsafe fn handle_storage_svc_hello(
     if len > 4096 {
         return Err(CopyError::Address);
     }
-    let mut buf = alloc::vec![0u8; len];
-    unsafe { guest_user::read(mem, cr3, gva, &mut buf)? };
-    Ok(service.handle_hello(&buf))
+    let mut stack = [0u8; 512];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap
+    };
+    unsafe { guest_user::read(mem, cr3, gva, buf)? };
+    Ok(service.handle_hello(buf))
 }
 
 pub(crate) unsafe fn handle_storage_svc_recv(
@@ -585,9 +599,16 @@ pub(crate) unsafe fn handle_zygote_event(
     {
         return None;
     }
-    let mut buf = alloc::vec![0u8; len];
-    unsafe { read_guest_user_bytes(mem, cr3, gva, &mut buf)? };
-    Some(crate::zygote_bridge::handle_event(binding, &buf))
+    let mut stack = [0u8; 512];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap
+    };
+    unsafe { read_guest_user_bytes(mem, cr3, gva, buf)? };
+    Some(crate::zygote_bridge::handle_event(binding, buf))
 }
 
 pub(crate) unsafe fn handle_open_inbox_poll(
@@ -647,14 +668,21 @@ pub(crate) unsafe fn handle_clipboard_put(
     if len == 0 || len > cranos_runtime::clipboard::MAX_ENTRY_BYTES {
         return None;
     }
-    let mut buf = alloc::vec![0u8; len];
+    let mut stack = [0u8; 512];
+    let mut heap = Vec::new();
+    let buf: &mut [u8] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap
+    };
     unsafe {
-        read_guest_user_bytes(mem, cr3, gva, &mut buf)?;
+        read_guest_user_bytes(mem, cr3, gva, buf)?;
     }
-    if cranos_runtime::guest_request::is_frame(&buf) {
-        return Some(crate::guest_requests::receive(id, &buf));
+    if cranos_runtime::guest_request::is_frame(buf) {
+        return Some(crate::guest_requests::receive(id, buf));
     }
-    crate::clipboard::guest_put_bundle(id, &buf).ok()
+    crate::clipboard::guest_put_bundle(id, buf).ok()
 }
 
 pub(crate) fn handle_window_meta_v2(
@@ -721,9 +749,7 @@ pub(crate) fn handle_window_present_v2(
             PixelFormatV2::Argb8888Premul => {
                 // Convert BGRA premultiplied (Wayland WL_SHM_FORMAT_ARGB8888) -> RGBA premultiplied
                 // while preserving alpha for CSD drop shadows.
-                for px in buf.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                }
+                bgra_to_rgba_in_place(&mut buf);
             }
             PixelFormatV2::VenusResId => {}
         }
@@ -1012,22 +1038,21 @@ impl AtomicServiceExitStats {
 
 static SERVICE_EXIT_STATS: AtomicServiceExitStats = AtomicServiceExitStats::new();
 
-fn service_exit_stats_json() -> String {
-    if let Some(smp_json) = crate::svm_smp::smp_service_exit_stats_json() {
-        return smp_json;
+fn service_exit_stats_snap() -> ServiceExitsSnap {
+    if let Some(smp_snap) = crate::svm_smp::smp_service_exit_stats_snap() {
+        return ServiceExitsSnap::Smp(smp_snap);
     }
-    format!(
-        "{{\"intr\":{},\"hlt\":{},\"halt_poll_hit\":{},\"ipi_skipped\":{},\"io\":{},\"msr\":{},\"npf_pci\":{},\"npf_mmio\":{},\"cpuid\":{}}}",
-        SERVICE_EXIT_STATS.load(ServiceExitStat::Intr),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::Hlt),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::HaltPollHit),
-        crate::gpu_bridge::service_ipi_skipped(),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::Io),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::Msr),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::NpfPci),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::NpfMmio),
-        SERVICE_EXIT_STATS.load(ServiceExitStat::Cpuid),
-    )
+    ServiceExitsSnap::Single(ServiceExitStatsSnap {
+        intr: SERVICE_EXIT_STATS.load(ServiceExitStat::Intr),
+        hlt: SERVICE_EXIT_STATS.load(ServiceExitStat::Hlt),
+        halt_poll_hit: SERVICE_EXIT_STATS.load(ServiceExitStat::HaltPollHit),
+        ipi_skipped: crate::gpu_bridge::service_ipi_skipped(),
+        io: SERVICE_EXIT_STATS.load(ServiceExitStat::Io),
+        msr: SERVICE_EXIT_STATS.load(ServiceExitStat::Msr),
+        npf_pci: SERVICE_EXIT_STATS.load(ServiceExitStat::NpfPci),
+        npf_mmio: SERVICE_EXIT_STATS.load(ServiceExitStat::NpfMmio),
+        cpuid: SERVICE_EXIT_STATS.load(ServiceExitStat::Cpuid),
+    })
 }
 
 /// Returns `true` when the dedicated AP `gpu_service` micro-VM has a pending
@@ -2009,10 +2034,22 @@ pub fn run_vmrun_probe() -> Result<String, String> {
     LAST_GUEST_RAX.store(guest_rax, Ordering::Relaxed);
 
     let ok = exit_code == VMEXIT_VMMCALL && guest_rax == 42;
-    Ok(format!(
-        "{{\"ok\":{},\"arch\":\"amd_svm\",\"npt\":true,\"rev\":{},\"nasid\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rax\":{},\"guest_rip\":\"{:#x}\",\"next_rip\":\"{:#x}\"}}\n",
-        ok, caps.rev, caps.nasid, exit_code, exit_info1, exit_info2, guest_rax, guest_rip, next_rip
-    ))
+    let mut out = String::with_capacity(224);
+    write_svm_probe_json_into(
+        &mut out,
+        &SvmProbeJsonView {
+            ok,
+            rev: caps.rev,
+            nasid: caps.nasid,
+            exit_code,
+            exit_info1,
+            exit_info2,
+            guest_rax,
+            guest_rip,
+            next_rip,
+        },
+    );
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -2637,19 +2674,23 @@ impl VmExecState<'_> {
                     if !is_in && port == 0x3F8 {
                         let is_rep = (self.exit_info1 & (1 << 3)) != 0;
                         let count = if is_rep { self.regs.rcx } else { 1 }.min(4096);
-                        let mut pushed = Vec::new();
+                        let mut pushed = SerialChunkBuf::new();
                         for _ in 0..count {
                             if let Some(b) = unsafe { self.mem.read_u8(self.regs.rsi) }
                                 && let Some(tx) =
                                     self.uart.write_port_tx(port, b, &mut self.serial_out)
                                 && self.gpu_service_ctrl
                             {
-                                pushed.push(tx);
+                                let _ = pushed.push(tx);
+                                if pushed.is_full() {
+                                    crate::gpu_bridge::push_service_serial(pushed.as_slice());
+                                    pushed.clear();
+                                }
                             }
                             self.regs.rsi = self.regs.rsi.wrapping_add(1);
                         }
                         if !pushed.is_empty() {
-                            crate::gpu_bridge::push_service_serial(&pushed);
+                            crate::gpu_bridge::push_service_serial(pushed.as_slice());
                         }
                         if is_rep {
                             self.regs.rcx = self.regs.rcx.saturating_sub(count);
@@ -5312,18 +5353,8 @@ pub fn run_guest_64(
 }
 
 fn json_escape_bytes(bytes: &[u8], limit: usize) -> String {
-    let mut out = String::new();
-    for &b in bytes.iter().take(limit) {
-        match b {
-            b'"' => out.push_str("\\\""),
-            b'\\' => out.push_str("\\\\"),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            0x20..=0x7E => out.push(b as char),
-            _ => {}
-        }
-    }
+    let mut out = String::with_capacity(bytes.len().min(limit));
+    write_ascii_json_escaped_bytes_into(&mut out, bytes, limit);
     out
 }
 
@@ -5496,69 +5527,66 @@ pub fn boot_linux_bzimage_from_ext4(
         )?
     };
     let arena_bytes_after = mem::vm_arena_used_bytes();
-    let preview = json_escape_bytes(&res.serial_out, 2048);
-    let tail_start = res.serial_out.len().saturating_sub(4096);
-    let tail_preview = json_escape_bytes(&res.serial_out[tail_start..], 4096);
     let ok = !res.serial_out.is_empty() && arena_bytes_after == baseline && (initrd.is_empty() || placed_initrd_gpa != 0);
     let (iommu_flr_ok, iommu_cmd_restored, iommu_evt_count, iommu_first_evt) = match res.iommu_summary.as_ref() {
-        Some(s) => (
-            s.flr_ok,
-            s.cmd_restored,
-            s.evt_count,
-            match s.first_evt {
-                Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
-                None => String::from("null"),
-            },
-        ),
-        None => (false, false, 0, String::from("null")),
+        Some(s) => (s.flr_ok, s.cmd_restored, s.evt_count, s.first_evt),
+        None => (false, false, 0, None),
     };
-    Ok(format!(
-        "{{\"ok\":{},\"path\":\"{}\",\"bzimage_bytes\":{},\"initrd_bytes\":{},\"initrd_gpa\":\"{:#x}\",\"blk_bytes\":{},\"blk_reads\":{},\"gpu_passthrough\":{},\"iommu_flr_ok\":{},\"iommu_cmd_restored\":{},\"iommu_evt_count\":{},\"iommu_first_evt\":{},\"payload_bytes\":{},\"setup_sects\":{},\"boot_protocol\":\"{:#x}\",\"mem_mib\":{},\"exit_code\":\"{:#x}\",\"exit_info1\":\"{:#x}\",\"exit_info2\":\"{:#x}\",\"guest_rip\":\"{:#x}\",\"guest_cr2\":\"{:#x}\",\"guest_cr3\":\"{:#x}\",\"guest_cr4\":\"{:#x}\",\"total_exits\":{},\"io_exits\":{},\"msr_exits\":{},\"cpuid_exits\":{},\"pause_exits\":{},\"intr_exits\":{},\"mmio_exits\":{},\"virtio_notifies\":{},\"window_presents\":{},\"window_rejected\":{},\"window_size\":\"{}x{}\",\"window_corner\":[{},{},{},{}],\"window_fnv1a64\":\"{:#018x}\",\"serial_len\":{},\"serial\":\"{}\",\"serial_tail\":\"{}\",\"arena_bytes_after\":{}}}\n",
-        ok,
-        json_escape_bytes(path.as_bytes(), 256),
-        bzimage.len(),
-        initrd.len(),
-        placed_initrd_gpa,
-        blk_bytes,
-        res.virtio_blk_reads,
-        gpu_passthrough,
-        iommu_flr_ok,
-        iommu_cmd_restored,
-        iommu_evt_count,
-        iommu_first_evt,
-        payload.len(),
-        setup_sects,
-        boot_proto,
-        res.arena_bytes_during >> 20,
-        res.exit_code,
-        res.exit_info1,
-        res.exit_info2,
-        res.guest_rip,
-        res.guest_cr2,
-        res.guest_cr3,
-        res.guest_cr4,
-        res.total_exits,
-        res.io_exits,
-        res.msr_exits,
-        res.cpuid_exits,
-        res.pause_exits,
-        res.intr_exits,
-        res.mmio_exits,
-        res.virtio_notifies,
-        res.window_presents,
-        res.window_rejected,
-        res.window_w,
-        res.window_h,
-        res.window_rgba.first().copied().unwrap_or(0),
-        res.window_rgba.get(1).copied().unwrap_or(0),
-        res.window_rgba.get(2).copied().unwrap_or(0),
-        res.window_rgba.get(3).copied().unwrap_or(0),
-        if res.window_rgba.is_empty() { 0u64 } else { crate::nvgpu_3d::fnv1a64(&res.window_rgba) },
-        res.serial_out.len(),
-        preview,
-        tail_preview,
-        arena_bytes_after,
-    ))
+    let mut out = String::with_capacity(1024 + res.serial_out.len().min(6144));
+    write_boot_linux_json_into(
+        &mut out,
+        &BootLinuxJsonView {
+            ok,
+            path,
+            bzimage_bytes: bzimage.len(),
+            initrd_bytes: initrd.len(),
+            initrd_gpa: placed_initrd_gpa,
+            blk_bytes: blk_bytes as usize,
+            blk_reads: u64::from(res.virtio_blk_reads),
+            gpu_passthrough,
+            iommu_flr_ok,
+            iommu_cmd_restored,
+            iommu_evt_count: u64::from(iommu_evt_count),
+            iommu_first_evt,
+            payload_bytes: payload.len(),
+            setup_sects,
+            boot_protocol: boot_proto,
+            mem_mib: res.arena_bytes_during >> 20,
+            exit_code: res.exit_code,
+            exit_info1: res.exit_info1,
+            exit_info2: res.exit_info2,
+            guest_rip: res.guest_rip,
+            guest_cr2: res.guest_cr2,
+            guest_cr3: res.guest_cr3,
+            guest_cr4: res.guest_cr4,
+            total_exits: u64::from(res.total_exits),
+            io_exits: u64::from(res.io_exits),
+            msr_exits: u64::from(res.msr_exits),
+            cpuid_exits: u64::from(res.cpuid_exits),
+            pause_exits: u64::from(res.pause_exits),
+            intr_exits: u64::from(res.intr_exits),
+            mmio_exits: u64::from(res.mmio_exits),
+            virtio_notifies: u64::from(res.virtio_notifies),
+            window_presents: u64::from(res.window_presents),
+            window_rejected: u64::from(res.window_rejected),
+            window_w: res.window_w,
+            window_h: res.window_h,
+            window_corner: [
+                res.window_rgba.first().copied().unwrap_or(0),
+                res.window_rgba.get(1).copied().unwrap_or(0),
+                res.window_rgba.get(2).copied().unwrap_or(0),
+                res.window_rgba.get(3).copied().unwrap_or(0),
+            ],
+            window_fnv1a64: if res.window_rgba.is_empty() {
+                0u64
+            } else {
+                crate::nvgpu_3d::fnv1a64(&res.window_rgba)
+            },
+            serial_out: &res.serial_out,
+            arena_bytes_after,
+        },
+    );
+    Ok(out)
 }
 
 fn pack_crws_disk(files: &[(&str, &[u8])], disk: &mut [u8]) -> Result<(), String> {
@@ -8461,19 +8489,23 @@ pub async fn capture_linux_snapshot_http(
         .ok_or_else(|| format!("guest exited without capturing snapshot '{name}' (exit={:#x}, serial={serial_tail:?})", res.exit_code))?;
     let cookie_gpa = snap.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
     let vcpu_rip = snap.manifest.vcpus.first().map_or(0u64, |v| v.rip);
-    Ok(format!(
-        "{{\"ok\":true,\"name\":{:?},\"total_ms\":{},\"capture_us\":{},\"chunks\":{},\"footprint_mib\":{},\"ram_mib\":{},\"cookie_gpa\":\"{:#x}\",\"vcpu_rip\":\"{:#x}\",\"exits\":{},\"serial\":{:?}}}\n",
-        snap.name,
-        total_ms,
-        res.captured_snapshot_us,
-        snap.chunk_frames.len(),
-        snap.chunk_frames.len() * 2,
-        snap.manifest.mem_mib,
-        cookie_gpa,
-        vcpu_rip,
-        res.total_exits,
-        serial_tail.as_ref(),
-    ))
+    let mut out = String::with_capacity(256 + res.serial_out.len().min(1024));
+    write_snapshot_capture_json_into(
+        &mut out,
+        &SnapshotCaptureJsonView {
+            name: &snap.name,
+            total_ms,
+            capture_us: res.captured_snapshot_us,
+            chunks: snap.chunk_frames.len(),
+            footprint_mib: snap.chunk_frames.len() * 2,
+            ram_mib: snap.manifest.mem_mib as usize,
+            cookie_gpa,
+            vcpu_rip,
+            exits: u64::from(res.total_exits),
+            serial_out: &res.serial_out,
+        },
+    );
+    Ok(out)
 }
 
 /// Restores a real 64-bit Linux `CRANSNP2` snapshot via sub-millisecond hardware 2 MiB AMD NPT
@@ -8571,71 +8603,79 @@ pub async fn restore_linux_snapshot_http(
     }
     let snapshot_intact = orig_snap.manifest_with_hashes().chunks == chunks_before;
 
-    let serial_s = res.serial_out.len().saturating_sub(2048);
-    let serial_tail = alloc::string::String::from_utf8_lossy(&res.serial_out[serial_s..]);
     let ok = res.shutdown == Some(0) && snapshot_intact && !res.timed_out;
-    Ok(format!(
-        "{{\"ok\":{},\"name\":{:?},\"restore_gen\":{},\"fork_us\":{},\"total_us\":{},\"cow_faults\":{},\"demand_faults\":{},\"exits\":{},\"shutdown\":{},\"timed_out\":{},\"disk_roundtrip\":{},\"disk_bytes\":{},\"disk_encode_us\":{},\"disk_decode_us\":{},\"snapshot_intact\":{},\"epoch_secs\":{},\"rng0\":\"{:#018x}\",\"serial\":{:?}}}\n",
-        ok,
-        name,
-        restore_gen,
-        res.fork_us,
-        total_us,
-        res.cow_faults,
-        res.demand_faults,
-        res.total_exits,
-        res.shutdown.map_or(String::from("null"), |v| format!("{v}")),
-        res.timed_out,
-        disk_roundtrip,
-        disk_bytes_len,
-        disk_encode_us,
-        disk_decode_us,
-        snapshot_intact,
-        cookie.epoch_secs,
-        cookie.rng64[0],
-        serial_tail.as_ref(),
-    ))
+    let mut out = String::with_capacity(384 + res.serial_out.len().min(2048));
+    write_snapshot_restore_json_into(
+        &mut out,
+        &SnapshotRestoreJsonView {
+            ok,
+            name,
+            restore_gen,
+            fork_us: res.fork_us,
+            total_us,
+            cow_faults: res.cow_faults,
+            demand_faults: res.demand_faults,
+            exits: u64::from(res.total_exits),
+            shutdown: res.shutdown,
+            timed_out: res.timed_out,
+            disk_roundtrip,
+            disk_bytes: disk_bytes_len,
+            disk_encode_us,
+            disk_decode_us,
+            snapshot_intact,
+            epoch_secs: cookie.epoch_secs,
+            rng0: cookie.rng64[0],
+            serial_out: &res.serial_out,
+        },
+    );
+    Ok(out)
 }
 
 pub fn status_json() -> String {
     let c = probe();
     let vendor = core::str::from_utf8(&c.vendor).unwrap_or("unknown");
-    let smp_exits = crate::svm_smp::exit_stats_json();
-    let service_exits = service_exit_stats_json();
+    let smp_exits = crate::svm_smp::exit_stats_snap();
+    let service_exits = service_exit_stats_snap();
+    let page_waits = crate::svm_smp::page_waits_snap();
     let vcpu_pool = crate::svm_smp::vcpu_pool_stats_json();
     let storage_service = crate::storage_bridge::status_json();
     let zygote = crate::zygote_bridge::status_json();
     let snapshots = crate::vm_snapshot_host::status_json();
-    format!(
-        "{{\"vendor\":\"{}\",\"is_amd\":{},\"svm_supported\":{},\"svmdis\":{},\"svm_lock\":{},\"rev\":{},\"nasid\":{},\"npt\":{},\"lbr_virt\":{},\"nrips\":{},\"vmcb_clean\":{},\"flush_by_asid\":{},\"decode_assists\":{},\"ready_for_vmrun\":{},\"vm_arena_used_bytes\":{},\"sparse_guest_ram_bytes\":{},\"probe_runs\":{},\"last_exit_code\":\"{:#x}\",\"last_guest_rax\":{},\"last_window_w\":{},\"last_window_h\":{},\"last_window_presents\":{},\"smp_exits\":{},\"service_exits\":{},\"page_waits\":{},\"vcpu_pool\":{},\"storage_service\":{},\"zygote\":{},\"vm_snapshots\":{}}}\n",
-        vendor,
-        c.is_amd,
-        c.svm_supported,
-        c.svmdis,
-        c.svm_lock,
-        c.rev,
-        c.nasid,
-        c.npt,
-        c.lbr_virt,
-        c.nrips,
-        c.vmcb_clean,
-        c.flush_by_asid,
-        c.decode_assists,
-        c.svm_supported && !c.svmdis && c.npt && c.nasid >= 2,
-        mem::vm_arena_used_bytes(),
-        mem::sparse_guest_ram_bytes(),
-        PROBE_RUNS.load(Ordering::Relaxed),
-        LAST_EXIT_CODE.load(Ordering::Relaxed),
-        LAST_GUEST_RAX.load(Ordering::Relaxed),
-        LAST_WINDOW_W.load(Ordering::Relaxed),
-        LAST_WINDOW_H.load(Ordering::Relaxed),
-        LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
-        smp_exits,
-        service_exits,
-        crate::svm_smp::page_waits_json(),
-        vcpu_pool,
-        storage_service,
-        zygote,
-        snapshots
-    )
+    let cap = 768 + vcpu_pool.len() + storage_service.len() + zygote.len() + snapshots.len();
+    let mut out = String::with_capacity(cap);
+    write_svm_status_json_into(
+        &mut out,
+        &SvmStatusView {
+            vendor,
+            is_amd: c.is_amd,
+            svm_supported: c.svm_supported,
+            svmdis: c.svmdis,
+            svm_lock: c.svm_lock,
+            rev: c.rev,
+            nasid: c.nasid,
+            npt: c.npt,
+            lbr_virt: c.lbr_virt,
+            nrips: c.nrips,
+            vmcb_clean: c.vmcb_clean,
+            flush_by_asid: c.flush_by_asid,
+            decode_assists: c.decode_assists,
+            ready_for_vmrun: c.svm_supported && !c.svmdis && c.npt && c.nasid >= 2,
+            vm_arena_used_bytes: mem::vm_arena_used_bytes(),
+            sparse_guest_ram_bytes: mem::sparse_guest_ram_bytes(),
+            probe_runs: PROBE_RUNS.load(Ordering::Relaxed),
+            last_exit_code: LAST_EXIT_CODE.load(Ordering::Relaxed),
+            last_guest_rax: LAST_GUEST_RAX.load(Ordering::Relaxed),
+            last_window_w: LAST_WINDOW_W.load(Ordering::Relaxed),
+            last_window_h: LAST_WINDOW_H.load(Ordering::Relaxed),
+            last_window_presents: LAST_WINDOW_PRESENTS.load(Ordering::Relaxed),
+            smp_exits,
+            service_exits,
+            page_waits,
+            vcpu_pool_json: &vcpu_pool,
+            storage_service_json: &storage_service,
+            zygote_json: &zygote,
+            vm_snapshots_json: &snapshots,
+        },
+    );
+    out
 }

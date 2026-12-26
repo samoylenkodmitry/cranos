@@ -1053,6 +1053,14 @@ pub fn is_shared_compute_ready() -> bool {
     }
 }
 
+/// The registers of the card while the GPU service works with it.
+pub(crate) fn shared_bar0() -> Option<u64> {
+    match unsafe { (*core::ptr::addr_of!(COMPUTE)).as_ref() } {
+        Some(ComputeState { backend: ComputeBackend::Shared(card), .. }) if !card.is_lost() => Some(card.bar0()),
+        _ => None,
+    }
+}
+
 /// Returns `true` when a shared compute backend is installed but its worker or service died.
 pub fn is_shared_compute_lost() -> bool {
     unsafe {

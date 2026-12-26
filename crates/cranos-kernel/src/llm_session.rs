@@ -13,6 +13,7 @@ use cranos_runtime::kernel_session_docs_hotpath::{
     push_tool_context_full_notice, token_prefix_lcp,
 };
 use cranos_runtime::model_load::UploadPriority;
+use cranos_runtime::power_policy::{ModelPace, model_share};
 use cranos_runtime::vram_layout::{discard_utf8_stream, push_utf8_stream_into};
 
 use crate::cpu;
@@ -306,6 +307,7 @@ pub struct LlmSession {
     inflight_gpu: Option<InflightGpuKind>,
     cpu_reclaim: Option<CpuApReclaim>,
     compute_pool_claim: Option<crate::svm_smp::LlmComputePoolClaim>,
+    pace: ModelPace,
     cancelling: Option<LlmCpuTeam>,
     bg_gpu_reupload: Option<BgGpuReupload>,
     shared_gpu_faulted: bool,
@@ -469,6 +471,7 @@ impl LlmSession {
             inflight_gpu: None,
             cpu_reclaim: None,
             compute_pool_claim: None,
+            pace: ModelPace::default(),
             cancelling: None,
             bg_gpu_reupload: None,
             shared_gpu_faulted: false,
@@ -2139,6 +2142,13 @@ impl LlmSession {
         // submitting a batch. A pause keeps the channel, weights and KV cache intact.
         if self.is_busy() && self.inference.gpu_paused() {
             self.compute_pool_claim = None;
+            return StepResult::empty();
+        }
+        // The card has no work of the model here. A warm card rests for some milliseconds.
+        if self.is_busy()
+            && self.inference.gpu_attached()
+            && !self.pace.may_begin(cpu::now_nanos(), || model_share(crate::nvgpu::sensor_c()))
+        {
             return StepResult::empty();
         }
         if self.is_busy()

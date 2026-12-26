@@ -495,7 +495,8 @@ fn vga_workspace_addr(bar0: u64, fb_size: u64) -> u64 {
 
 /// The sensor inside the card. The controller of a laptop reports the temperature of the card later than this one.
 pub(crate) fn sensor_c() -> Option<f32> {
-    gpu_bar0().and_then(|bar0| cranos_runtime::power_policy::card_sensor_c(rd32(bar0, NV_THERM_SENSOR)))
+    // The host has the registers of a card in the GPU service for the doorbell. A read changes nothing there.
+    gpu_bar0().or_else(crate::nvgpu_exec::shared_bar0).and_then(|bar0| cranos_runtime::power_policy::card_sensor_c(rd32(bar0, NV_THERM_SENSOR)))
 }
 
 /// Reads an arbitrary slice from VRAM through the 1 MiB BAR0 PRAMIN window (`0x700000`).

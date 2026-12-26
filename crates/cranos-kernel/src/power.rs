@@ -848,21 +848,22 @@ pub fn tick(busy: bool) -> bool {
 
     // A cold card can reach the pause threshold within the normal idle poll interval.
     let prev_gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
-    if has_ec {
+    let sensor = crate::nvgpu::sensor_c();
+    if has_ec || sensor.is_some() {
         let gpu_iv = gpu_poll_interval_ns(prev_gpu_t, busy && crate::nvgpu_llm::is_active());
         let last_gpu = LAST_GPU_POLL_NS.load(Ordering::Relaxed);
         if should_poll_gpu_temp(now, last_gpu, gpu_iv) {
             LAST_GPU_POLL_NS.store(now, Ordering::Relaxed);
             let sample = read_clevo_ec_gpu_temp_c();
-            let cooling = gpu_cooling(is_gpu_cooling(), sample);
+            let cooling = gpu_cooling(is_gpu_cooling(), sample, sensor);
             if let Some(gt) = sample {
                 LAST_GPU_TEMP_C.store(gt, Ordering::Release);
                 let _ = record_smoothed(&GPU_HIST, &GPU_HIST_IDX, &GPU_HIST_LEN, &SMOOTH_GPU_C, gt);
             }
             if GPU_COOLING.swap(cooling, Ordering::AcqRel) != cooling {
-                let gpu_t = LAST_GPU_TEMP_C.load(Ordering::Relaxed);
+                let gpu_t = sensor.unwrap_or_else(|| LAST_GPU_TEMP_C.load(Ordering::Relaxed).into());
                 kprintln!(
-                    "[power] graphics card {gpu_t} C, work of the model {}",
+                    "[power] graphics card {gpu_t:.0} C, work of the model {}",
                     if cooling { "waits" } else { "goes on" }
                 );
             }

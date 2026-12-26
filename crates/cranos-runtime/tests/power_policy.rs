@@ -264,6 +264,7 @@ fn gpu_inference_waits_for_a_real_cool_sample() {
     use cranos_runtime::power_policy::gpu_cooling;
 
     let mut cooling = false;
+    // A laptop with its controller only.
     for (sample, expected) in [
         (None, false),
         (Some(87), false),
@@ -276,9 +277,94 @@ fn gpu_inference_waits_for_a_real_cool_sample() {
         (Some(91), true),
         (Some(82), false),
     ] {
-        cooling = gpu_cooling(cooling, sample);
+        cooling = gpu_cooling(cooling, sample, None);
         assert_eq!(cooling, expected, "sample {sample:?}");
     }
+
+    // The controller repeats an old value. The sensor in the card is newer.
+    cooling = false;
+    for (controller, sensor, expected) in [
+        (Some(88), Some(86.0), false),
+        (Some(80), Some(88.0), true),
+        (Some(80), Some(85.5), true),
+        (Some(88), Some(85.0), false),
+        (Some(90), Some(70.0), true),
+        (Some(89), None, true),
+        (Some(89), Some(84.0), false),
+        (None, Some(88.5), true),
+        (None, None, true),
+        (None, Some(80.0), false),
+    ] {
+        cooling = gpu_cooling(cooling, controller, sensor);
+        assert_eq!(cooling, expected, "controller {controller:?} sensor {sensor:?}");
+    }
+}
+
+/// A card with the numbers of a laptop. Full work makes it 5 C warmer within about a second. The controller gives a
+/// new value each 5 s. Returns the share of work, the stops and the longest time without work in ms.
+fn answer_on_a_warm_card(rest_c: f32, sensor: bool, paced: bool) -> (f32, u32, u64) {
+    use cranos_runtime::power_policy::{ModelPace, gpu_cooling, model_share};
+
+    const PIECE_MS: u64 = 12;
+    let (mut card, mut controller, mut cooling) = (rest_c, rest_c, false);
+    let (mut pace, mut busy_until, mut last_work) = (ModelPace::default(), 0, 1);
+    let (mut work, mut stops, mut gap) = (0, 0, 0);
+    let total = 180_000;
+    for ms in 1..=total {
+        if ms % 5000 == 0 {
+            controller = card;
+        }
+        let own = sensor.then_some(card);
+        if ms % 200 == 0 {
+            let was = cooling;
+            cooling = gpu_cooling(cooling, Some(controller.round() as u8), own);
+            stops += u32::from(cooling && !was);
+        }
+        let share = || if paced { model_share(own) } else { 1.0 };
+        if ms >= busy_until && !cooling && pace.may_begin(ms * 1_000_000, share) {
+            busy_until = ms + PIECE_MS;
+        }
+        let works = ms < busy_until;
+        if works {
+            work += 1;
+            gap = gap.max(ms - last_work);
+            last_work = ms;
+        }
+        card += (rest_c + if works { 5.0 } else { 0.0 } - card) / 700.0;
+    }
+    (work as f32 / total as f32, stops, gap)
+}
+
+#[test]
+fn a_warm_card_gets_short_rests_and_no_stop() {
+    for rest_c in [82.0, 83.0, 84.0, 85.0] {
+        let (work, stops, gap) = answer_on_a_warm_card(rest_c, true, true);
+        assert!(stops == 0 && gap < 100, "rest at {rest_c} C: {stops} stops, {gap} ms without work");
+        let (today, ..) = answer_on_a_warm_card(rest_c, false, false);
+        assert!(work > today - 0.1, "rest at {rest_c} C: works {work} of the time, before {today}");
+    }
+    // The same card stops without the rests.
+    let (_, stops, gap) = answer_on_a_warm_card(84.0, false, true);
+    assert!(stops > 10 && gap > 4000, "{stops} stops, {gap} ms");
+    // A cool card works all the time.
+    assert!(answer_on_a_warm_card(75.0, true, true).0 > 0.999);
+}
+
+#[test]
+fn a_rest_has_the_length_of_its_work_at_half_the_share() {
+    use cranos_runtime::power_policy::{ModelPace, model_share};
+
+    const MS: u64 = 1_000_000;
+    let mut pace = ModelPace::default();
+    assert!(pace.may_begin(5000 * MS, || 0.5), "the first piece has no rest");
+    assert!(!pace.may_begin(5020 * MS, || 0.5));
+    assert!(!pace.may_begin(5039 * MS, || unreachable!("the rest is known")));
+    assert!(pace.may_begin(5041 * MS, || unreachable!()));
+    // The person asks again after a minute.
+    assert!(pace.may_begin(65_000 * MS, || 0.2));
+    assert!(pace.may_begin(65_020 * MS, || 1.0));
+
+    assert_eq!((model_share(None), model_share(Some(60.0)), model_share(Some(120.0))), (1.0, 1.0, 0.2));
 }
 
 #[test]

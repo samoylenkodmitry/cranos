@@ -5,12 +5,12 @@ use crate::clipboard::ClipboardPolicy;
 use crate::guest_memory::MAX_GUEST_RAM_MIB;
 use crate::guest_net::{Ports, VrPeerGrant};
 use crate::guest_request::Link;
+use crate::openai_sse::push_u64_dec;
 use crate::render::Backend;
 use crate::vfs_bridge::{
     ContainerMount, MAX_CONTAINER_MOUNTS, MountMode, parse_host_path, valid_mount_alias,
 };
 use alloc::{format, string::String, vec::Vec};
-use core::fmt::Write as _;
 
 pub const MAX_BYTES: usize = 8192;
 pub const MAX_ENTRIES: usize = 32;
@@ -320,10 +320,24 @@ impl<'a> BorrowedEntry<'a> {
     }
 }
 
+/// Appends the desktop image path (`vol0:/cranos/<image>.img`) into `out` after clearing it.
+pub fn image_disk_into(image: &str, out: &mut String) {
+    out.clear();
+    let need = 17 + image.len();
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    out.push_str("vol0:/cranos/");
+    out.push_str(image);
+    out.push_str(".img");
+}
+
 /// The name of an image for the desktop. An image of the App Installer has this name too, but its
 /// file is in `cranos/images` on a volume. `GuestDiskFile` in the kernel finds both.
 pub fn image_disk(image: &str) -> String {
-    format!("vol0:/cranos/{image}.img")
+    let mut out = String::with_capacity(17 + image.len());
+    image_disk_into(image, &mut out);
+    out
 }
 
 impl Entry {
@@ -424,7 +438,7 @@ impl Entry {
         self
     }
 
-    /// Returns true for two programs of one shared container.
+    // Returns true for two programs of one shared container.
     fn shares_container(&self, other: &Self) -> bool {
         self.share_group.is_some()
             && (&self.image, &self.share_group) == (&other.image, &other.share_group)
@@ -470,14 +484,82 @@ impl Entry {
                 .any(|m| m.mode == crate::vfs_bridge::MountMode::ReadWrite)
     }
 
+    /// Populates `out` with the shared group host entry reusing all string and mount capacities
+    /// with zero heap allocations on steady-state reuse; returns `false` when `self.share_group` is `None`.
+    pub fn group_host_into(&self, out: &mut Self) -> bool {
+        let Some(group) = self.share_group.as_deref() else {
+            return false;
+        };
+        out.image.clear();
+        out.image.push_str(&self.image);
+        out.program.clear();
+        out.program.push_str("zygote");
+        out.label.clear();
+        out.label.push_str("Shared: ");
+        out.label.push_str(group);
+        out.web = self.web;
+        out.audio = self.audio;
+        out.vfs_ro = self.vfs_ro;
+        out.allow_grants = self.allow_grants;
+        out.clipboard_policy = self.clipboard_policy;
+        let common = out.mounts.len().min(self.mounts.len());
+        for (dst, src) in out.mounts[..common].iter_mut().zip(&self.mounts[..common]) {
+            dst.alias.clear();
+            dst.alias.push_str(&src.alias);
+            dst.host_path.clear();
+            dst.host_path.push_str(&src.host_path);
+            dst.mode = src.mode;
+        }
+        out.mounts.truncate(common);
+        for src in &self.mounts[common..] {
+            out.mounts.push(src.clone());
+        }
+        assign_opt_str(&mut out.share_group, Some(group));
+        out.home = self.home;
+        assign_opt_str(&mut out.home_dir, self.home_dir.as_deref());
+        out.render = self.render;
+        out.nvenc = self.nvenc;
+        out.vrbus = self.vrbus;
+        out.openvr = self.openvr;
+        out.extra = self.extra;
+        out.vr_grant = self.vr_grant;
+        out.memory_mib = self.memory_mib;
+        out.vcpus = self.vcpus;
+        out.keep_memory = self.keep_memory;
+        out.wine_launch = None;
+        true
+    }
+
     /// Returns the entry of the guest that runs all applications of this share group.
     pub fn group_host(&self) -> Option<Self> {
         let group = self.share_group.as_deref()?;
-        let mut host = self.clone();
-        host.program = String::from("zygote");
-        host.label = format!("Shared: {group}");
-        host.wine_launch = None;
-        Some(host)
+        let mut label = String::with_capacity(8 + group.len());
+        label.push_str("Shared: ");
+        label.push_str(group);
+        Some(Self {
+            image: self.image.clone(),
+            program: String::from("zygote"),
+            label,
+            web: self.web,
+            audio: self.audio,
+            vfs_ro: self.vfs_ro,
+            allow_grants: self.allow_grants,
+            clipboard_policy: self.clipboard_policy,
+            mounts: self.mounts.clone(),
+            share_group: self.share_group.clone(),
+            home: self.home,
+            home_dir: self.home_dir.clone(),
+            render: self.render,
+            nvenc: self.nvenc,
+            vrbus: self.vrbus,
+            openvr: self.openvr,
+            extra: self.extra,
+            vr_grant: self.vr_grant,
+            memory_mib: self.memory_mib,
+            vcpus: self.vcpus,
+            keep_memory: self.keep_memory,
+            wine_launch: None,
+        })
     }
 
     pub fn image(&self) -> &str {
@@ -486,6 +568,11 @@ impl Entry {
 
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    /// Writes `self.disk()` into `out` after clearing it without allocations when capacity fits.
+    pub fn disk_into(&self, out: &mut String) {
+        image_disk_into(&self.image, out);
     }
 
     pub fn disk(&self) -> String {
@@ -563,14 +650,15 @@ impl Entry {
             out.push_str("export CRANOS_VR_BUS=1\n");
         }
         if let Some(vr) = self.vr_grant {
-            let _ = writeln!(out, "export CRANOS_VR_PORT={}", vr.tcp_port);
+            out.push_str("export CRANOS_VR_PORT=");
+            push_u64_dec(out, u64::from(vr.tcp_port));
+            out.push('\n');
             if let Some(udp) = vr.udp_ports {
-                let _ = writeln!(
-                    out,
-                    "export CRANOS_VR_UDP_PORTS={}-{}",
-                    udp.first(),
-                    udp.last()
-                );
+                out.push_str("export CRANOS_VR_UDP_PORTS=");
+                push_u64_dec(out, u64::from(udp.first()));
+                out.push('-');
+                push_u64_dec(out, u64::from(udp.last()));
+                out.push('\n');
             }
         }
         match self.openvr {
@@ -627,12 +715,15 @@ impl Entry {
 }
 
 fn write_shell_single_quoted_body(s: &str, out: &mut String) {
-    for ch in s.chars() {
-        if ch == '\'' {
+    if !s.as_bytes().contains(&b'\'') {
+        out.push_str(s);
+        return;
+    }
+    for (idx, seg) in s.split('\'').enumerate() {
+        if idx > 0 {
             out.push_str("'\"'\"'");
-        } else {
-            out.push(ch);
         }
+        out.push_str(seg);
     }
 }
 
@@ -697,15 +788,15 @@ pub fn saved_home_conflict(entries: &[Entry], running: usize, candidate: usize) 
             })
 }
 
-/// The row after this line uses the saved home of its share group. A version of CranOS without shared
-/// homes skips the line. It refuses a file with one home in two rows.
+// The row after this line uses the saved home of its share group. A version of CranOS without shared
+// homes skips the line. It refuses a file with one home in two rows.
 const GROUP_HOME_LINE: &str = "#group-home";
 
-/// The container of the row after this line keeps no programs. An option in the row itself would make an
-/// older CranOS refuse the whole file.
+// The container of the row after this line keeps no programs. An option in the row itself would make an
+// older CranOS refuse the whole file.
 const NO_MEMORY_LINE: &str = "#keep-memory=off";
 
-/// Returns the saved home of the share group of `entry`.
+// Returns the saved home of the share group of `entry`.
 fn group_home<'a>(rows: &'a [Entry], entry: &Entry) -> Option<&'a String> {
     rows.iter()
         .filter(|row| entry.shares_container(row))
@@ -723,7 +814,7 @@ pub fn add_entry(entries: &mut Vec<Entry>, entry: Entry) {
     set_keep_memory(entries, index, keeps);
 }
 
-/// Changes the switch "Keep programs after a close" for the container of this row.
+// Changes the switch "Keep programs after a close" for the container of this row.
 fn set_keep_memory(entries: &mut [Entry], index: usize, keeps: bool) {
     let (head, rest) = entries.split_at_mut(index);
     let (pivot, tail) = rest.split_first_mut().expect("valid entry index");
@@ -935,13 +1026,18 @@ fn write_entry_into(entry: &Entry, omit_home_dir: bool, out: &mut String) {
         out.push_str(group);
     }
     if let Some(ports) = entry.extra {
-        let _ = write!(out, "+ports={}-{}", ports.first(), ports.last());
+        out.push_str("+ports=");
+        push_u64_dec(out, u64::from(ports.first()));
+        out.push('-');
+        push_u64_dec(out, u64::from(ports.last()));
     }
     if entry.memory_mib != 0 {
-        let _ = write!(out, "+ram={}", entry.memory_mib);
+        out.push_str("+ram=");
+        push_u64_dec(out, entry.memory_mib as u64);
     }
     if entry.vcpus != 0 {
-        let _ = write!(out, "+vcpus={}", entry.vcpus);
+        out.push_str("+vcpus=");
+        push_u64_dec(out, entry.vcpus as u64);
     }
     if let Some(render) = entry.render {
         out.push_str("+render=");
@@ -974,13 +1070,21 @@ fn write_entry_into(entry: &Entry, omit_home_dir: bool, out: &mut String) {
     }
     if let Some(vr) = entry.vr_grant {
         let ip = vr.peer;
-        let _ = write!(
-            out,
-            "+vr={}.{}.{}.{}:{}",
-            ip[0], ip[1], ip[2], ip[3], vr.tcp_port
-        );
+        out.push_str("+vr=");
+        push_u64_dec(out, u64::from(ip[0]));
+        out.push('.');
+        push_u64_dec(out, u64::from(ip[1]));
+        out.push('.');
+        push_u64_dec(out, u64::from(ip[2]));
+        out.push('.');
+        push_u64_dec(out, u64::from(ip[3]));
+        out.push(':');
+        push_u64_dec(out, u64::from(vr.tcp_port));
         if let Some(udp) = vr.udp_ports {
-            let _ = write!(out, ":{}-{}", udp.first(), udp.last());
+            out.push(':');
+            push_u64_dec(out, u64::from(udp.first()));
+            out.push('-');
+            push_u64_dec(out, u64::from(udp.last()));
         }
     }
     out.push(' ');
@@ -1081,25 +1185,62 @@ pub struct ImageUse {
     pub venus: bool,
 }
 
+/// Zero-allocation capability summary produced by [`plan_install_summary`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageUseSummary {
+    /// Number of unique programs currently using the image.
+    pub program_count: usize,
+    /// Whether any entry requires network access (`+web`).
+    pub web: bool,
+    /// Whether any entry requires audio (`+audio`).
+    pub audio: bool,
+    /// Whether any entry requires the Venus Vulkan GPU backend (`+render=venus`).
+    pub venus: bool,
+}
+
+/// Writes the canonical container image name for `package` into `out` after clearing it, avoiding
+/// heap allocations when `out` has sufficient capacity.
+pub fn package_image_into(package: &str, out: &mut String) {
+    out.clear();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    if package.bytes().all(plain) {
+        let need = 4 + package.len();
+        if out.capacity() < need {
+            out.reserve(need - out.capacity());
+        }
+        out.push_str("pkg_");
+        out.push_str(package);
+        return;
+    }
+    let need = 5 + package.len();
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    out.push_str("pkg2_");
+    let bytes = package.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'_' => "__",
+            b'.' => "_d",
+            b'+' => "_p",
+            b'@' => "_a",
+            _ => continue,
+        };
+        out.push_str(&package[clean_start..i]);
+        out.push_str(esc);
+        clean_start = i + 1;
+    }
+    out.push_str(&package[clean_start..]);
+}
+
 /// Returns the image name of an installed package. Two packages never share a name, also on a
 /// volume that ignores case. A name with another character than `[a-z0-9-]` gets the `pkg2_`
 /// prefix and escapes. Older installs replaced these characters by `_` below `pkg_`, so the
 /// package of such an image is unknown.
 pub fn package_image(package: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
-    if package.chars().all(plain) {
-        return format!("pkg_{package}");
-    }
-    let mut image = String::from("pkg2_");
-    for c in package.chars() {
-        match c {
-            '_' => image.push_str("__"),
-            '.' => image.push_str("_d"),
-            '+' => image.push_str("_p"),
-            '@' => image.push_str("_a"),
-            c => image.push(c),
-        }
-    }
+    let mut image = String::with_capacity(6 + package.len());
+    package_image_into(package, &mut image);
     image
 }
 
@@ -1132,9 +1273,31 @@ pub fn package_app(package: &str, program: &str, label: &str) -> Result<(String,
     Ok((program.into(), cleaned_label))
 }
 
+/// Writes `job-<hex16>` directly into `out` after clearing it with zero heap allocations.
+pub fn install_folder_into(job_id: u64, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.clear();
+    let need = INSTALL_FOLDER.len() + 16;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    out.push_str(INSTALL_FOLDER);
+    let mut buf = [0u8; 16];
+    let mut v = job_id;
+    for slot in buf.iter_mut().rev() {
+        *slot = HEX[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    if let Ok(hex) = core::str::from_utf8(&buf) {
+        out.push_str(hex);
+    }
+}
+
 /// The folder of one install. The builder guest writes only there.
 pub fn install_folder(job_id: u64) -> String {
-    format!("{INSTALL_FOLDER}{job_id:016x}")
+    let mut out = String::with_capacity(INSTALL_FOLDER.len() + 16);
+    install_folder_into(job_id, &mut out);
+    out
 }
 
 /// Returns true for the name of a folder from [`install_folder`].
@@ -1150,24 +1313,29 @@ pub fn is_package_image(image: &str) -> bool {
     image.starts_with("pkg_") || image.starts_with("pkg2_")
 }
 
-/// Returns what a new build of `image` must keep for the existing entries. The installer calls it
-/// before a build replaces the installed file. `added` is the entry of an application that joins an
-/// existing container. An error means that the new image could not serve an entry, or that the
-/// catalog has no room for a new container.
-pub fn plan_install(
+/// Collects the unique program names using `image` into `out` after clearing it (0 allocs when reused).
+pub fn programs_for_image_into<'a>(entries: &'a [Entry], image: &str, out: &mut Vec<&'a str>) {
+    out.clear();
+    for entry in entries.iter().filter(|e| e.image == image) {
+        let prog = entry.program.as_str();
+        if !out.contains(&prog) {
+            out.push(prog);
+        }
+    }
+}
+
+/// Single-pass zero-allocation install plan summary validator (`plan_install` without heap clones).
+pub fn plan_install_summary(
     entries: &[Entry],
     image: &str,
     added: Option<&Entry>,
-) -> Result<ImageUse, String> {
+) -> Result<ImageUseSummary, String> {
     if !identifier(image) {
         return Err(format!("The image name '{image}' is too long"));
     }
-    let mut used = ImageUse::default();
-    for entry in entries.iter().filter(|e| e.image == image) {
-        if !used.programs.contains(&entry.program) {
-            used.programs.push(entry.program.clone());
-        }
-    }
+    let mut progs: [&str; MAX_ENTRIES] = [""; MAX_ENTRIES];
+    let mut prog_count = 0usize;
+    let mut summary = ImageUseSummary::default();
     for entry in entries.iter().filter(|e| e.image == image).chain(added) {
         if entry.nvenc
             || entry.vrbus
@@ -1180,15 +1348,64 @@ pub fn plan_install(
                 entry.label
             ));
         }
-        used.web |= entry.web;
-        used.audio |= entry.audio;
-        used.venus |= entry.render == Some(Backend::Venus);
+        if entry.image == image {
+            let prog = entry.program.as_str();
+            if !progs[..prog_count].contains(&prog) && prog_count < MAX_ENTRIES {
+                progs[prog_count] = prog;
+                prog_count += 1;
+            }
+        }
+        summary.web |= entry.web;
+        summary.audio |= entry.audio;
+        summary.venus |= entry.render == Some(Backend::Venus);
     }
-    // The program of a new package is not known yet. It can have an entry from an earlier install, or
-    // be no application. The installer checks the catalog again before it moves the image.
-    if used.programs.is_empty() && entries.len() >= MAX_ENTRIES {
+    if prog_count == 0 && entries.len() >= MAX_ENTRIES {
         return Err(String::from("LINUX.CFG has no room for another container"));
     }
+    summary.program_count = prog_count;
+    Ok(summary)
+}
+
+/// Populates `out` with the planned image usage in a single pass, reusing vector and string capacities.
+pub fn plan_install_into(
+    entries: &[Entry],
+    image: &str,
+    added: Option<&Entry>,
+    out: &mut ImageUse,
+) -> Result<(), String> {
+    let summary = plan_install_summary(entries, image, added)?;
+    out.web = summary.web;
+    out.audio = summary.audio;
+    out.venus = summary.venus;
+    let mut written = 0usize;
+    for entry in entries.iter().filter(|e| e.image == image) {
+        let prog = entry.program.as_str();
+        if out.programs[..written].iter().any(|p| p == prog) {
+            continue;
+        }
+        if written < out.programs.len() {
+            out.programs[written].clear();
+            out.programs[written].push_str(prog);
+        } else {
+            out.programs.push(String::from(prog));
+        }
+        written += 1;
+    }
+    out.programs.truncate(written);
+    Ok(())
+}
+
+/// Returns what a new build of `image` must keep for the existing entries. The installer calls it
+/// before a build replaces the installed file. `added` is the entry of an application that joins an
+/// existing container. An error means that the new image could not serve an entry, or that the
+/// catalog has no room for a new container.
+pub fn plan_install(
+    entries: &[Entry],
+    image: &str,
+    added: Option<&Entry>,
+) -> Result<ImageUse, String> {
+    let mut used = ImageUse::default();
+    plan_install_into(entries, image, added, &mut used)?;
     Ok(used)
 }
 
@@ -1223,7 +1440,8 @@ pub fn register_install(entries: &mut Vec<Entry>, mut installed: Entry) -> Insta
                 .map_or(base.len(), |(idx, _)| idx);
             candidate.clear();
             candidate.push_str(base[..cut].trim_end());
-            let _ = write!(candidate, " {n}");
+            candidate.push(' ');
+            push_u64_dec(&mut candidate, u64::from(n));
             if !entries.iter().any(|e| e.label == candidate) {
                 installed.label = candidate;
                 break;
@@ -1648,10 +1866,20 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
     let mut out = [0u8; 4];
     for octet in &mut out {
         let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+        if part.is_empty() || part.len() > 3 {
             return None;
         }
-        *octet = part.parse::<u8>().ok()?;
+        let mut val: u16 = 0;
+        for &b in part.as_bytes() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            val = val * 10 + u16::from(b - b'0');
+        }
+        if val > u16::from(u8::MAX) {
+            return None;
+        }
+        *octet = val as u8;
     }
     parts.next().is_none().then_some(out)
 }

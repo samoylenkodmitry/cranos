@@ -853,23 +853,23 @@ impl VenusBridge {
         self.hello.is_some()
     }
 
-    /// Resolve a contiguous slice of a single live Venus mapping in service
-    /// RAM. Reject BAR1, stale pins and holes before the caller reads any byte.
-    /// The caller keeps the bridge locked and the guest stopped through the copy.
-    pub fn mapped_ram(
+    /// Resolves a contiguous slice of a live Venus mapping in service RAM into caller buffer
+    /// `out` with zero steady-state allocations.
+    pub fn mapped_ram_into(
         &self,
         grant: ClientGrant,
         address: u64,
         bytes: usize,
         mut translate: impl FnMut(u64) -> Option<(u64, u64)>,
-    ) -> Option<Vec<Range<u64>>> {
+        out: &mut Vec<Range<u64>>,
+    ) -> Option<()> {
+        out.clear();
         let end = address.checked_add(bytes as u64)?;
         if bytes == 0 || end > 1 << 47 || !self.is_client_ready(grant) {
             return None;
         }
         let ram = &self.backing_regions;
         let ram_end = ram.service_ram_hpa.checked_add(ram.service_ram_bytes)?;
-        let mut regions: Vec<Range<u64>> = Vec::new();
         let mut expected = None;
         let mut va = address;
         while va < end {
@@ -880,21 +880,38 @@ impl VenusBridge {
                 || va % BLOB_PAGE_SIZE != gpa % BLOB_PAGE_SIZE
                 || va % BLOB_PAGE_SIZE != hpa % BLOB_PAGE_SIZE
             {
+                out.clear();
                 return None;
             }
             let pin = self.page_table.live_pin(grant, gpa, hpa, len)?;
             if expected.is_some_and(|next| next != (pin, gpa)) {
+                out.clear();
                 return None;
             }
             expected = Some((pin, gpa.checked_add(len)?));
-            if let Some(last) = regions.last_mut().filter(|r| r.end == hpa) {
+            if let Some(last) = out.last_mut().filter(|r| r.end == hpa) {
                 last.end = host_end;
             } else {
-                regions.push(hpa..host_end);
+                out.push(hpa..host_end);
             }
             va += len;
         }
-        Some(regions)
+        Some(())
+    }
+
+    /// Resolve a contiguous slice of a single live Venus mapping in service
+    /// RAM. Reject BAR1, stale pins and holes before the caller reads any byte.
+    /// The caller keeps the bridge locked and the guest stopped through the copy.
+    pub fn mapped_ram(
+        &self,
+        grant: ClientGrant,
+        address: u64,
+        bytes: usize,
+        translate: impl FnMut(u64) -> Option<(u64, u64)>,
+    ) -> Option<Vec<Range<u64>>> {
+        let mut regions = Vec::new();
+        self.mapped_ram_into(grant, address, bytes, translate, &mut regions)
+            .map(|()| regions)
     }
 
     /// Number of currently registered app-guest clients.
@@ -1090,14 +1107,11 @@ impl VenusBridge {
         if matches!(self.renderer_drain, RendererDrain::Waiting { .. }) {
             self.renderer_drain = RendererDrain::Rejected;
         }
-        let grants: Vec<ClientGrant> = self
-            .clients
-            .iter()
-            .filter(|c| !c.dead)
-            .map(|c| c.grant)
-            .collect();
-        for grant in grants {
-            self.mark_client_dead(grant);
+        for idx in 0..self.clients.len() {
+            if !self.clients[idx].dead {
+                let grant = self.clients[idx].grant;
+                self.mark_client_dead(grant);
+            }
         }
         // No late MAP replies or supervisor pins survive service exit.
         self.inflight_ops.clear();
@@ -1503,19 +1517,32 @@ impl VenusBridge {
                     return Ok(());
                 }
                 self.fences.destroy_context(grant, ctx_id);
-                let mut wf_idx = 0usize;
-                while wf_idx < self.waiting_fences.len() {
-                    if self.waiting_fences[wf_idx].grant == grant
-                        && self.waiting_fences[wf_idx].ctx_id == ctx_id
+                let mut write = 0usize;
+                for read in 0..self.waiting_fences.len() {
+                    if self.waiting_fences[read].grant == grant
+                        && self.waiting_fences[read].ctx_id == ctx_id
                     {
-                        let wf = self.waiting_fences.remove(wf_idx);
+                        let wf = &self.waiting_fences[read];
+                        let token = wf.token;
+                        let hdr = wf.hdr;
+                        let resp_cap = wf.resp_cap;
                         self.clients[client_idx].pending_count =
                             self.clients[client_idx].pending_count.saturating_sub(1);
-                        self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+                        self.push_immediate_reply(
+                            client_idx,
+                            token,
+                            hdr,
+                            VIRTIO_GPU_RESP_ERR_UNSPEC,
+                            resp_cap,
+                        );
                     } else {
-                        wf_idx += 1;
+                        if write != read {
+                            self.waiting_fences.swap(write, read);
+                        }
+                        write += 1;
                     }
                 }
+                self.waiting_fences.truncate(write);
                 let seq = self.alloc_seq();
                 let payload = ctx_id.to_le_bytes();
                 self.enqueue_service_op_chunks(
@@ -2058,12 +2085,16 @@ impl VenusBridge {
         }
     }
 
-    /// Closes an app guest cleanly or after crash, revoking its grant, purging its fences,
-    /// returning all `GuestNptAction::Unmap` actions that must run on its `NptTable`, and
-    /// notifying the GPU-service VM (`OP_CLIENT_CLOSE`).
-    pub fn close_client(&mut self, grant: ClientGrant) -> Result<Vec<GuestNptAction>, String> {
+    /// Appends all `GuestNptAction::Unmap` actions for closing `grant` into caller-owned `out`
+    /// without allocating an intermediate `Vec`.
+    pub fn close_client_into(
+        &mut self,
+        grant: ClientGrant,
+        out: &mut Vec<GuestNptAction>,
+    ) -> Result<(), String> {
+        out.clear();
         let Some(pos) = self.clients.iter().position(|c| c.grant == grant) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let client = self.clients.remove(pos);
         self.fences.revoke_grant(grant);
@@ -2073,22 +2104,30 @@ impl VenusBridge {
             op.grant != grant || matches!(op.kind, PendingKind::MapBlob { .. })
         });
         self.waiting_fences.retain(|wf| wf.grant != grant);
-        let mut unmaps: Vec<_> = self
-            .pending_unmaps
-            .iter()
-            .filter(|note| note.grant == grant)
-            .map(PendingUnmapNotify::action)
-            .collect();
+        for note in &self.pending_unmaps {
+            if note.grant == grant {
+                out.push(note.action());
+            }
+        }
         for res in client.resources {
             self.invalidated_resources.push((grant, res.resource_id));
             if let Some(mapped) = res.mapped {
-                unmaps.push(self.begin_blob_unmap(grant, res.resource_id, mapped, res.size, false));
+                out.push(self.begin_blob_unmap(grant, res.resource_id, mapped, res.size, false));
             }
         }
         let seq = self.alloc_seq();
         let cgen = grant.client_generation as u32;
         validate_user_client_gen(cgen)?;
         self.tx_queue.write_request(Opcode::ClientClose, cgen, seq, &[])?;
+        Ok(())
+    }
+
+    /// Closes an app guest cleanly or after crash, revoking its grant, purging its fences,
+    /// returning all `GuestNptAction::Unmap` actions that must run on its `NptTable`, and
+    /// notifying the GPU-service VM (`OP_CLIENT_CLOSE`).
+    pub fn close_client(&mut self, grant: ClientGrant) -> Result<Vec<GuestNptAction>, String> {
+        let mut unmaps = Vec::new();
+        self.close_client_into(grant, &mut unmaps)?;
         Ok(unmaps)
     }
 
@@ -2782,34 +2821,42 @@ impl VenusBridge {
             return;
         };
         let observed = (self.fence_clock)();
-        let mut idx = 0usize;
-        while idx < self.waiting_fences.len() {
-            let matches = self.waiting_fences[idx].grant == grant
-                && self.waiting_fences[idx].ctx_id == ev.ctx_id
-                && self.waiting_fences[idx].ring_idx == ev.ring_idx
-                && self.waiting_fences[idx].service_fence_id <= ev.fence_id;
+        let mut write = 0usize;
+        for read in 0..self.waiting_fences.len() {
+            let wf = &self.waiting_fences[read];
+            let matches = wf.grant == grant
+                && wf.ctx_id == ev.ctx_id
+                && wf.ring_idx == ev.ring_idx
+                && wf.service_fence_id <= ev.fence_id;
             if matches {
-                let wf = self.waiting_fences.remove(idx);
+                let started_ns = wf.started_ns;
+                let token = wf.token;
+                let hdr = wf.hdr;
+                let resp_cap = wf.resp_cap;
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
                 let stats = &mut self.clients[client_idx].fence_stats;
-                let ns = observed.saturating_sub(wf.started_ns);
+                let ns = observed.saturating_sub(started_ns);
                 stats.retired += 1;
                 stats.retire_ns = stats.retire_ns.saturating_add(ns);
                 stats.max_retire_ns = stats.max_retire_ns.max(ns);
-                let reply = wf.hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], wf.resp_cap);
+                let reply = hdr.into_inline_reply(VIRTIO_GPU_RESP_OK_NODATA, &[], resp_cap);
                 self.clients[client_idx].ready.push_back((
                     ReadyEntry {
-                        token: wf.token,
+                        token,
                         reply,
                         npt_action: None,
                     },
                     Some(observed),
                 ));
             } else {
-                idx += 1;
+                if write != read {
+                    self.waiting_fences.swap(write, read);
+                }
+                write += 1;
             }
         }
+        self.waiting_fences.truncate(write);
     }
 
     fn mark_client_dead(&mut self, grant: ClientGrant) {
@@ -2828,18 +2875,14 @@ impl VenusBridge {
                 self.push_immediate_reply(client_idx, cmd.token, hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, cmd.resp_cap);
             }
         }
-        let mut op_idx = 0usize;
-        while op_idx < self.inflight_ops.len() {
-            if self.inflight_ops[op_idx].grant == grant {
-                let (token, hdr, resp_cap, keep_map) = {
-                    let op = &self.inflight_ops[op_idx];
-                    (
-                        op.token,
-                        op.hdr,
-                        op.resp_cap,
-                        matches!(op.kind, PendingKind::MapBlob { .. }),
-                    )
-                };
+        let mut op_write = 0usize;
+        for op_read in 0..self.inflight_ops.len() {
+            if self.inflight_ops[op_read].grant == grant {
+                let op = &self.inflight_ops[op_read];
+                let token = op.token;
+                let hdr = op.hdr;
+                let resp_cap = op.resp_cap;
+                let keep_map = matches!(op.kind, PendingKind::MapBlob { .. });
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
                 self.push_immediate_reply(
@@ -2849,25 +2892,45 @@ impl VenusBridge {
                     VIRTIO_GPU_RESP_ERR_UNSPEC,
                     resp_cap,
                 );
-                if !keep_map {
-                    self.inflight_ops.remove(op_idx);
-                    continue;
+                if keep_map {
+                    if op_write != op_read {
+                        self.inflight_ops.swap(op_write, op_read);
+                    }
+                    op_write += 1;
                 }
+            } else {
+                if op_write != op_read {
+                    self.inflight_ops.swap(op_write, op_read);
+                }
+                op_write += 1;
             }
-            op_idx += 1;
         }
+        self.inflight_ops.truncate(op_write);
 
-        let mut wf_idx = 0usize;
-        while wf_idx < self.waiting_fences.len() {
-            if self.waiting_fences[wf_idx].grant == grant {
-                let wf = self.waiting_fences.remove(wf_idx);
+        let mut wf_write = 0usize;
+        for wf_read in 0..self.waiting_fences.len() {
+            if self.waiting_fences[wf_read].grant == grant {
+                let wf = &self.waiting_fences[wf_read];
+                let token = wf.token;
+                let hdr = wf.hdr;
+                let resp_cap = wf.resp_cap;
                 self.clients[client_idx].pending_count =
                     self.clients[client_idx].pending_count.saturating_sub(1);
-                self.push_immediate_reply(client_idx, wf.token, wf.hdr, VIRTIO_GPU_RESP_ERR_UNSPEC, wf.resp_cap);
+                self.push_immediate_reply(
+                    client_idx,
+                    token,
+                    hdr,
+                    VIRTIO_GPU_RESP_ERR_UNSPEC,
+                    resp_cap,
+                );
             } else {
-                wf_idx += 1;
+                if wf_write != wf_read {
+                    self.waiting_fences.swap(wf_write, wf_read);
+                }
+                wf_write += 1;
             }
         }
+        self.waiting_fences.truncate(wf_write);
 
         // Emit two-phase NPT unmap actions for all mapped blobs of this crashed client and
         // invalidate all of its live resources for sibling consumers.

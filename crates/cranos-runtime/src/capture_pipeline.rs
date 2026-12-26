@@ -12,7 +12,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use sha2::{Digest, Sha256};
 
@@ -276,16 +276,34 @@ pub enum CaptureSource {
 }
 
 impl CaptureSource {
+    /// Writes the compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`) into
+    /// caller-owned `out` without allocating a new `String`.
+    pub fn write_summary_into(&self, out: &mut String) {
+        out.clear();
+        match self {
+            Self::VrEyeView { eye, .. } => {
+                out.push_str("vr_eye:");
+                out.push_str(eye.as_str());
+            }
+            Self::DesktopDisplay { display_id, crop } => {
+                out.push_str("display:");
+                push_u64(out, u64::from(*display_id));
+                if crop.is_some() {
+                    out.push_str(":crop");
+                }
+            }
+            Self::SingleSurface { surface_id } => {
+                out.push_str("surface:");
+                push_u64(out, *surface_id);
+            }
+        }
+    }
+
     /// Formats a compact canonical summary tag (`vr_eye:...`, `display:...`, `surface:...`).
     pub fn summary(&self) -> String {
-        match self {
-            Self::VrEyeView { eye, .. } => format!("vr_eye:{}", eye.as_str()),
-            Self::DesktopDisplay { display_id, crop } => match crop {
-                Some(_) => format!("display:{display_id}:crop"),
-                None => format!("display:{display_id}"),
-            },
-            Self::SingleSurface { surface_id } => format!("surface:{surface_id}"),
-        }
+        let mut out = String::with_capacity(32);
+        self.write_summary_into(&mut out);
+        out
     }
 
     fn filename_prefix(self) -> &'static str {
@@ -1001,16 +1019,15 @@ impl CapturePipeline {
         let artifact_kind = cfg.codec.artifact_kind();
         let canonical_path = self.allocate_unique_path(artifact_kind, cfg.source, cfg.unix_secs)?;
 
-        let header = format!(
-            "FTYP_CRANOS_NVENC:{}:{}x{}@{}fps:{}",
-            artifact_kind.as_str(),
+        let mut hasher = Sha256::new();
+        let header_bytes = hash_recording_header(
+            &mut hasher,
+            artifact_kind,
             capture_rect.width,
             capture_rect.height,
             cfg.fps,
-            cfg.audio_mix.as_str(),
+            cfg.audio_mix,
         );
-        let mut hasher = Sha256::new();
-        hasher.update(header.as_bytes());
 
         let summary = ActiveRecordingSummary {
             session_id,
@@ -1024,7 +1041,7 @@ impl CapturePipeline {
             canonical_path,
             frames_encoded: 0,
             audio_chunks: 0,
-            bytes_written: header.len() as u64,
+            bytes_written: header_bytes,
             started_ms: cfg.started_ms,
             redacted_regions: initial_masks.len(),
         };
@@ -1294,19 +1311,19 @@ impl CapturePipeline {
     ) -> Result<String, CapturePipelineError> {
         let dt = parse_utc_date_time(unix_secs)?;
         let mut candidate = String::with_capacity(self.policy.capture_root.len() + 64);
-        let _ = write!(
-            candidate,
-            "{}/{}/{}-{:04}{:02}{:02}-{:02}{:02}{:02}",
-            self.policy.capture_root,
-            kind.subdir(),
-            source.filename_prefix(),
-            dt.year,
-            dt.month,
-            dt.day,
-            dt.hour,
-            dt.minute,
-            dt.second
-        );
+        candidate.push_str(&self.policy.capture_root);
+        candidate.push('/');
+        candidate.push_str(kind.subdir());
+        candidate.push('/');
+        candidate.push_str(source.filename_prefix());
+        candidate.push('-');
+        push_padded_u32(&mut candidate, dt.year as u32, 4);
+        push_padded_u32(&mut candidate, u32::from(dt.month), 2);
+        push_padded_u32(&mut candidate, u32::from(dt.day), 2);
+        candidate.push('-');
+        push_padded_u32(&mut candidate, u32::from(dt.hour), 2);
+        push_padded_u32(&mut candidate, u32::from(dt.minute), 2);
+        push_padded_u32(&mut candidate, u32::from(dt.second), 2);
         let stem_len = candidate.len();
         let ext = kind.extension();
         candidate.push('.');
@@ -1316,7 +1333,10 @@ impl CapturePipeline {
         }
         for seq in 1u32..=999 {
             candidate.truncate(stem_len);
-            let _ = write!(candidate, "-{seq:02}.{ext}");
+            candidate.push('-');
+            push_padded_u32(&mut candidate, seq, 2);
+            candidate.push('.');
+            candidate.push_str(ext);
             if !self.ledger.iter().any(|r| r.canonical_path == candidate) {
                 return Ok(candidate);
             }
@@ -1464,26 +1484,37 @@ fn write_ledger_body<'a>(
     body: &mut String,
 ) {
     body.clear();
-    let _ = writeln!(body, "NEXT_ID {}", next_receipt_id.max(1));
+    body.push_str("NEXT_ID ");
+    push_u64(body, next_receipt_id.max(1));
+    body.push('\n');
     for r in receipts {
         let audio = r.audio_mix.map_or("none", |m| m.as_str());
         let stop = r.stop_reason.map_or("none", |s| s.as_str());
-        let _ = write!(body, "RECEIPT {} {} ", r.id, r.kind.as_str());
+        body.push_str("RECEIPT ");
+        push_u64(body, r.id);
+        body.push(' ');
+        body.push_str(r.kind.as_str());
+        body.push(' ');
         write_percent_encoded(body, &r.source_summary);
         body.push(' ');
         write_percent_encoded(body, &r.canonical_path);
-        let _ = writeln!(
-            body,
-            " {} {} {} {} {} {} {} {}",
-            r.width,
-            r.height,
-            r.duration_ms,
-            r.bytes,
-            r.sha256_hex,
-            r.redacted_regions,
-            audio,
-            stop
-        );
+        body.push(' ');
+        push_u64(body, u64::from(r.width));
+        body.push(' ');
+        push_u64(body, u64::from(r.height));
+        body.push(' ');
+        push_u64(body, r.duration_ms);
+        body.push(' ');
+        push_u64(body, r.bytes);
+        body.push(' ');
+        body.push_str(&r.sha256_hex);
+        body.push(' ');
+        push_u64(body, r.redacted_regions as u64);
+        body.push(' ');
+        body.push_str(audio);
+        body.push(' ');
+        body.push_str(stop);
+        body.push('\n');
     }
 }
 
@@ -1491,12 +1522,19 @@ fn finalize_ledger_envelope(body: &str, out: &mut String) {
     let crc = crc32_ieee(body.as_bytes());
     out.clear();
     out.reserve(LEDGER_MAGIC.len() + 18 + body.len());
-    let _ = write!(out, "{LEDGER_MAGIC}\ncrc32={crc:08x}\n");
+    out.push_str(LEDGER_MAGIC);
+    out.push_str("\ncrc32=");
+    push_hex8_u32(out, crc);
+    out.push('\n');
     out.push_str(body);
 }
 
-/// Parses and validates a CRC32-protected `CRNCAP01` ledger payload.
-pub fn decode_ledger(raw: &str) -> Result<CaptureLedgerSnapshot, CapturePipelineError> {
+/// Decodes and validates a CRC32-protected `CRNCAP01` ledger into reusable `out` without
+/// reallocating `out.receipts` capacity across reloads.
+pub fn decode_ledger_into(
+    raw: &str,
+    out: &mut CaptureLedgerSnapshot,
+) -> Result<(), CapturePipelineError> {
     let mut lines = raw.lines();
     let Some(magic) = lines.next() else {
         return Err(CapturePipelineError::CorruptLedger("empty ledger"));
@@ -1543,30 +1581,46 @@ pub fn decode_ledger(raw: &str) -> Result<CaptureLedgerSnapshot, CapturePipeline
         ));
     }
 
-    let mut receipts = Vec::new();
+    out.receipts.clear();
+    out.next_receipt_id = next_receipt_id;
     let mut prev_id = 0u64;
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        if receipts.len() >= MAX_LEDGER_ENTRIES {
+        if out.receipts.len() >= MAX_LEDGER_ENTRIES {
+            out.receipts.clear();
             return Err(CapturePipelineError::CorruptLedger(
                 "receipt count exceeds MAX_LEDGER_ENTRIES",
             ));
         }
-        let r = decode_receipt_line(line, next_receipt_id)?;
+        let r = match decode_receipt_line(line, next_receipt_id) {
+            Ok(r) => r,
+            Err(e) => {
+                out.receipts.clear();
+                return Err(e);
+            }
+        };
         if r.id <= prev_id {
+            out.receipts.clear();
             return Err(CapturePipelineError::CorruptLedger(
                 "receipt ids must be strictly increasing",
             ));
         }
         prev_id = r.id;
-        receipts.push(r);
+        out.receipts.push(r);
     }
-    Ok(CaptureLedgerSnapshot {
-        next_receipt_id,
-        receipts,
-    })
+    Ok(())
+}
+
+/// Parses and validates a CRC32-protected `CRNCAP01` ledger payload.
+pub fn decode_ledger(raw: &str) -> Result<CaptureLedgerSnapshot, CapturePipelineError> {
+    let mut snap = CaptureLedgerSnapshot {
+        next_receipt_id: 1,
+        receipts: Vec::new(),
+    };
+    decode_ledger_into(raw, &mut snap)?;
+    Ok(snap)
 }
 
 /// Recovers a persisted `CRNCAP01` ledger from primary or backup, resetting cleanly when corrupt.
@@ -1877,7 +1931,96 @@ fn parse_utc_date_time(unix_secs: u64) -> Result<DateTime, CapturePipelineError>
     Ok(dt)
 }
 
-fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipelineError> {
+fn hash_recording_header(
+    hasher: &mut Sha256,
+    kind: CaptureArtifactKind,
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio_mix: AudioCaptureMix,
+) -> u64 {
+    let mut dec = [0u8; 20];
+    let w_bytes = format_u64_bytes(u64::from(width), &mut dec);
+    let mut dec_h = [0u8; 20];
+    let h_bytes = format_u64_bytes(u64::from(height), &mut dec_h);
+    let mut dec_f = [0u8; 20];
+    let fps_bytes = format_u64_bytes(u64::from(fps), &mut dec_f);
+    let kind_b = kind.as_str().as_bytes();
+    let mix_b = audio_mix.as_str().as_bytes();
+    hasher.update(b"FTYP_CRANOS_NVENC:");
+    hasher.update(kind_b);
+    hasher.update(b":");
+    hasher.update(w_bytes);
+    hasher.update(b"x");
+    hasher.update(h_bytes);
+    hasher.update(b"@");
+    hasher.update(fps_bytes);
+    hasher.update(b"fps:");
+    hasher.update(mix_b);
+    (18 + kind_b.len() + 1 + w_bytes.len() + 1 + h_bytes.len() + 1 + fps_bytes.len() + 4 + mix_b.len()) as u64
+}
+
+fn format_u64_bytes(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    &buf[pos..]
+}
+
+fn push_u64(out: &mut String, n: u64) {
+    let mut buf = [0u8; 20];
+    let bytes = format_u64_bytes(n, &mut buf);
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        out.push_str(s);
+    }
+}
+
+fn push_padded_u32(out: &mut String, mut n: u32, width: usize) {
+    let mut buf = [b'0'; 10];
+    let mut pos = buf.len();
+    for _ in 0..width {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    while n > 0 && pos > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex8_u32(out: &mut String, val: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 8];
+    for (idx, dst) in buf.iter_mut().enumerate() {
+        let shift = (7 - idx) * 4;
+        *dst = HEX[((val >> shift) & 0xF) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
+}
+
+fn is_already_canonical_capture_path(raw: &str) -> bool {
+    if raw == "/" {
+        return true;
+    }
+    !raw.ends_with('/')
+        && !raw.contains("//")
+        && !raw.contains("/.")
+}
+
+fn validate_strict_capture_path_raw(raw: &str) -> Result<(), CapturePipelineError> {
     if raw.is_empty() || raw.len() > MAX_CAPTURE_PATH_BYTES || !raw.starts_with('/') {
         return Err(CapturePipelineError::InvalidSavePolicy(
             "capture path must be non-empty absolute path",
@@ -1891,7 +2034,15 @@ fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipeline
             "capture path contains forbidden bytes",
         ));
     }
-    let mut out = String::new();
+    Ok(())
+}
+
+fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipelineError> {
+    validate_strict_capture_path_raw(raw)?;
+    if is_already_canonical_capture_path(raw) {
+        return Ok(String::from(raw));
+    }
+    let mut out = String::with_capacity(raw.len());
     for seg in raw.split('/') {
         if seg.is_empty() {
             continue;
@@ -1908,6 +2059,16 @@ fn canonicalize_strict_capture_path(raw: &str) -> Result<String, CapturePipeline
         out.push('/');
     }
     Ok(out)
+}
+
+fn canonicalize_strict_capture_path_owned(
+    owned: String,
+) -> Result<String, CapturePipelineError> {
+    validate_strict_capture_path_raw(&owned)?;
+    if is_already_canonical_capture_path(&owned) {
+        return Ok(owned);
+    }
+    canonicalize_strict_capture_path(&owned)
 }
 
 fn decode_receipt_line(
@@ -1954,7 +2115,7 @@ fn decode_receipt_line(
     let kind = CaptureArtifactKind::parse(f2)
         .ok_or(CapturePipelineError::CorruptLedger("unknown artifact kind"))?;
     let source_summary = percent_decode(f3)?;
-    let canonical_path = canonicalize_strict_capture_path(&percent_decode(f4)?)?;
+    let canonical_path = canonicalize_strict_capture_path_owned(percent_decode(f4)?)?;
     if canonical_path == "/" {
         return Err(CapturePipelineError::CorruptLedger(
             "receipt path cannot be '/'",

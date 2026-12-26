@@ -89,22 +89,43 @@ impl VenusBridge {
         if !self.is_quiet(grant) {
             return Err(String::from("the graphics card still works for this guest"));
         }
-        if self.parked().iter().any(|card| card.program == token.program) {
+        if self
+            .clients
+            .iter()
+            .any(|c| matches!(&c.place, Place::Parked { token: t, .. } if t.program == token.program))
+        {
             return Err(String::from("this program has a parked card already"));
         }
         let client_idx = self.clients.iter().position(|c| c.grant == grant);
         let client_idx = client_idx.ok_or_else(|| String::from("unknown GPU client grant"))?;
-        let mut mappings = Vec::new();
-        let mut mapped = Vec::new();
-        for resource in &mut self.clients[client_idx].resources {
-            if let Some(old) = resource.mapped.take() {
-                mappings.push((resource.resource_id, old.guest_offset));
-                mapped.push((resource.resource_id, old, resource.size));
+        let res_len = self.clients[client_idx].resources.len();
+        let mut mapped_count = 0usize;
+        for r in &self.clients[client_idx].resources {
+            if r.mapped.is_some() {
+                mapped_count += 1;
             }
         }
-        self.clients[client_idx].place = Place::Parked { token, since_ns: now_ns, mappings };
-        let unmap = |(id, old, size)| self.begin_blob_unmap(grant, id, old, size, false);
-        Ok(mapped.into_iter().map(unmap).collect())
+        let mut mappings = Vec::with_capacity(mapped_count);
+        let mut actions = Vec::with_capacity(mapped_count);
+        self.clients[client_idx].place = Place::Parked {
+            token,
+            since_ns: now_ns,
+            mappings: Vec::new(),
+        };
+        for ridx in 0..res_len {
+            let (id, mapped, size) = {
+                let r = &mut self.clients[client_idx].resources[ridx];
+                (r.resource_id, r.mapped.take(), r.size)
+            };
+            if let Some(old) = mapped {
+                mappings.push((id, old.guest_offset));
+                actions.push(self.begin_blob_unmap(grant, id, old, size, false));
+            }
+        }
+        if let Place::Parked { mappings: dst, .. } = &mut self.clients[client_idx].place {
+            *dst = mappings;
+        }
+        Ok(actions)
     }
 
     /// Gives the parked card to the guest that starts from the saved memory with this token. The token
@@ -140,10 +161,23 @@ impl VenusBridge {
 
     fn request_mappings(&mut self, client_idx: usize) -> Result<(), String> {
         let hdr = CtrlHdr { cmd_type: 0, flags: 0, fence_id: 0, ctx_id: 0, ring_idx: 0 };
-        for (resource_id, guest_offset, size) in self.clients[client_idx].missing_mappings() {
-            self.request_map(
-                client_idx, NO_DESCRIPTOR, hdr, CTRL_HDR_BYTES, resource_id, guest_offset, size,
-            )?;
+        let len = match &self.clients[client_idx].place {
+            Place::Attaching { mappings } => mappings.len(),
+            _ => 0,
+        };
+        for idx in 0..len {
+            let next = {
+                let c = &self.clients[client_idx];
+                let Place::Attaching { mappings } = &c.place else {
+                    break;
+                };
+                c.missing_mapping_at(mappings[idx])
+            };
+            if let Some((resource_id, guest_offset, size)) = next {
+                self.request_map(
+                    client_idx, NO_DESCRIPTOR, hdr, CTRL_HDR_BYTES, resource_id, guest_offset, size,
+                )?;
+            }
         }
         Ok(())
     }
@@ -158,7 +192,7 @@ impl VenusBridge {
         };
         if self.inflight_ops.iter().any(asks) {
             Attach::Waiting
-        } else if client.missing_mappings().is_empty() {
+        } else if !client.has_missing_mappings() {
             Attach::Ready
         } else {
             Attach::Failed
@@ -194,19 +228,26 @@ impl VenusBridge {
         self.clients.iter().filter(|client| client.place.is_parked()).count()
     }
 
+    /// Populates `out` with programs holding a parked card (oldest first), reusing `out`.
+    pub fn parked_into(&self, out: &mut Vec<ParkedCard>) {
+        out.clear();
+        for client in &self.clients {
+            if let Place::Parked { token, since_ns, .. } = &client.place {
+                out.push(ParkedCard {
+                    program: token.program.clone(),
+                    since_ns: *since_ns,
+                    blob_bytes: client.used_bytes,
+                    dead: client.dead,
+                });
+            }
+        }
+        out.sort_by_key(|card| card.since_ns);
+    }
+
     /// The programs with a parked card. The one that waits for the longest time comes first.
     pub fn parked(&self) -> Vec<ParkedCard> {
-        let card = |client: &ClientState| match &client.place {
-            Place::Parked { token, since_ns, .. } => Some(ParkedCard {
-                program: token.program.clone(),
-                since_ns: *since_ns,
-                blob_bytes: client.used_bytes,
-                dead: client.dead,
-            }),
-            _ => None,
-        };
-        let mut cards: Vec<_> = self.clients.iter().filter_map(card).collect();
-        cards.sort_by_key(|card| card.since_ns);
+        let mut cards = Vec::new();
+        self.parked_into(&mut cards);
         cards
     }
 
@@ -216,18 +257,22 @@ impl VenusBridge {
 }
 
 impl ClientState {
-    /// The mappings of the saved memory that the woken guest does not have yet.
-    fn missing_mappings(&self) -> Vec<(u32, u64, u64)> {
-        let Place::Attaching { mappings } = &self.place else { return Vec::new() };
-        let missing = |&(id, offset): &Mapping| {
-            let resource = self.resources.iter().find(|r| r.resource_id == id);
-            match resource {
-                Some(r) if r.mapped.as_ref().is_some_and(|m| m.guest_offset == offset) => None,
-                Some(r) => Some((id, offset, r.size)),
-                // The service answers this with an error, so the attach fails.
-                None => Some((id, offset, 0)),
-            }
+    fn missing_mapping_at(&self, (id, offset): Mapping) -> Option<(u32, u64, u64)> {
+        let resource = self.resources.iter().find(|r| r.resource_id == id);
+        match resource {
+            Some(r) if r.mapped.as_ref().is_some_and(|m| m.guest_offset == offset) => None,
+            Some(r) => Some((id, offset, r.size)),
+            // The service answers this with an error, so the attach fails.
+            None => Some((id, offset, 0)),
+        }
+    }
+
+    fn has_missing_mappings(&self) -> bool {
+        let Place::Attaching { mappings } = &self.place else {
+            return false;
         };
-        mappings.iter().filter_map(missing).collect()
+        mappings
+            .iter()
+            .any(|&m| self.missing_mapping_at(m).is_some())
     }
 }

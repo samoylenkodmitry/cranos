@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     string::String,
     vec,
     vec::Vec,
@@ -2464,6 +2464,26 @@ pub trait ServiceProvider {
     ) -> Result<TlsHttpReply, i64> {
         Err(EIO)
     }
+
+    /// Borrowed variant of [`Self::on_tls_http`] allowing zero-allocation header inspection.
+    #[allow(clippy::too_many_arguments)]
+    fn on_tls_http_ref(
+        &mut self,
+        proc_id: u64,
+        method: HttpMethod,
+        host: &str,
+        port: u16,
+        path: &str,
+        headers: HttpHeadersRef<'_>,
+        body: &[u8],
+    ) -> Result<TlsHttpReply, i64> {
+        if headers.is_empty() {
+            self.on_tls_http(proc_id, method, host, port, path, &[], body)
+        } else {
+            let owned = headers.to_vec();
+            self.on_tls_http(proc_id, method, host, port, path, &owned, body)
+        }
+    }
 }
 
 /// Default provider used when callers drive [`ServiceBroker::dispatch_frame`] directly.
@@ -2570,7 +2590,7 @@ struct CameraLeaseState {
     device_id: u32,
     max_frame_bytes: usize,
     max_inflight_frames: usize,
-    inflight_frames: BTreeSet<u64>,
+    inflight_frames: Vec<u64>,
     next_seq: u64,
 }
 
@@ -2585,12 +2605,13 @@ struct ScopedStorageState {
 pub struct ServiceBroker {
     next_id: u64,
     grants: BTreeMap<u64, ActiveGrant>,
-    proc_grants: BTreeMap<u64, BTreeSet<u64>>,
+    proc_grants: BTreeMap<u64, Vec<u64>>,
     prefs_store: BTreeMap<String, ScopedPrefsNamespace>,
     audio_streams: BTreeMap<u64, AudioStreamState>,
     mic_streams: BTreeMap<u64, MicStreamState>,
     camera_leases: BTreeMap<u64, CameraLeaseState>,
     camera_feeds: BTreeMap<u32, VecDeque<CameraFrame>>,
+    recycled_camera_bufs: Vec<Vec<u8>>,
     storage_objects: BTreeMap<u64, ScopedStorageState>,
     requests_handled: u64,
     unauthorized_attempts: u64,
@@ -2620,6 +2641,7 @@ impl ServiceBroker {
             mic_streams: BTreeMap::new(),
             camera_leases: BTreeMap::new(),
             camera_feeds: BTreeMap::new(),
+            recycled_camera_bufs: Vec::new(),
             storage_objects: BTreeMap::new(),
             requests_handled: 0,
             unauthorized_attempts: 0,
@@ -2643,7 +2665,7 @@ impl ServiceBroker {
         if proc_id == 0 {
             return Err(EINVAL);
         }
-        let existing_count = self.proc_grants.get(&proc_id).map_or(0, BTreeSet::len);
+        let existing_count = self.proc_grants.get(&proc_id).map_or(0, Vec::len);
         if existing_count >= MAX_GRANTS_PER_PROCESS {
             return Err(ENOSPC);
         }
@@ -2661,7 +2683,7 @@ impl ServiceBroker {
                 cap: normalized,
             },
         );
-        self.proc_grants.entry(proc_id).or_default().insert(id);
+        self.proc_grants.entry(proc_id).or_default().push(id);
         self.grants_issued = self.grants_issued.saturating_add(1);
         Ok(GrantId(id))
     }
@@ -2871,9 +2893,11 @@ impl ServiceBroker {
             return RevocationSummary::default();
         }
         let _ = self.grants.remove(&grant_id.0);
-        if let Some(set) = self.proc_grants.get_mut(&proc_id) {
-            set.remove(&grant_id.0);
-            if set.is_empty() {
+        if let Some(list) = self.proc_grants.get_mut(&proc_id) {
+            if let Some(pos) = list.iter().position(|&id| id == grant_id.0) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
                 self.proc_grants.remove(&proc_id);
             }
         }
@@ -2882,7 +2906,7 @@ impl ServiceBroker {
             grants_revoked: 1,
             ..Default::default()
         };
-        self.reclaim_grant_resources(proc_id, grant_id.0, &mut summary, provider);
+        self.reclaim_resources_matching(proc_id, Some(grant_id.0), &mut summary, provider);
         summary
     }
 
@@ -2903,20 +2927,25 @@ impl ServiceBroker {
         let Some(grant_ids) = self.proc_grants.remove(&proc_id) else {
             return summary;
         };
-        for gid in grant_ids {
+        for &gid in &grant_ids {
             if self.grants.remove(&gid).is_some() {
                 summary.grants_revoked += 1;
                 self.grants_revoked = self.grants_revoked.saturating_add(1);
-                self.reclaim_grant_resources(proc_id, gid, &mut summary, provider);
+            }
+        }
+        self.reclaim_resources_matching(proc_id, None, &mut summary, provider);
+        for &gid in &grant_ids {
+            if self.storage_objects.remove(&gid).is_some() {
+                summary.storage_handles_closed += 1;
             }
         }
         summary
     }
 
-    fn reclaim_grant_resources(
+    fn reclaim_resources_matching(
         &mut self,
         proc_id: u64,
-        grant_id: u64,
+        only_grant_id: Option<u64>,
         summary: &mut RevocationSummary,
         provider: &mut dyn ServiceProvider,
     ) {
@@ -2924,7 +2953,9 @@ impl ServiceBroker {
             let mut audio_ids = [0u64; MAX_TOTAL_AUDIO_STREAMS];
             let mut count = 0usize;
             for (&id, s) in &self.audio_streams {
-                if s.grant_id == grant_id && count < audio_ids.len() {
+                let matches = s.proc_id == proc_id
+                    && only_grant_id.is_none_or(|gid| s.grant_id == gid);
+                if matches && count < audio_ids.len() {
                     audio_ids[count] = id;
                     count += 1;
                 }
@@ -2941,7 +2972,9 @@ impl ServiceBroker {
             let mut mic_ids = [0u64; MAX_TOTAL_MIC_STREAMS];
             let mut count = 0usize;
             for (&id, s) in &self.mic_streams {
-                if s.grant_id == grant_id && count < mic_ids.len() {
+                let matches = s.proc_id == proc_id
+                    && only_grant_id.is_none_or(|gid| s.grant_id == gid);
+                if matches && count < mic_ids.len() {
                     mic_ids[count] = id;
                     count += 1;
                 }
@@ -2958,7 +2991,9 @@ impl ServiceBroker {
             let mut cam_ids = [0u64; MAX_TOTAL_CAMERA_LEASES];
             let mut count = 0usize;
             for (&id, s) in &self.camera_leases {
-                if s.grant_id == grant_id && count < cam_ids.len() {
+                let matches = s.proc_id == proc_id
+                    && only_grant_id.is_none_or(|gid| s.grant_id == gid);
+                if matches && count < cam_ids.len() {
                     cam_ids[count] = id;
                     count += 1;
                 }
@@ -2976,7 +3011,9 @@ impl ServiceBroker {
             }
         }
 
-        if self.storage_objects.remove(&grant_id).is_some() {
+        if let Some(gid) = only_grant_id
+            && self.storage_objects.remove(&gid).is_some()
+        {
             summary.storage_handles_closed += 1;
         }
     }
@@ -2995,12 +3032,59 @@ impl ServiceBroker {
         if frame.width == 0 || frame.height == 0 || frame.bytes.len() > MAX_CAMERA_FRAME_BYTES {
             return Err(EINVAL);
         }
+        self.push_camera_frame_queued(device_id, frame);
+        Ok(())
+    }
+
+    /// Enqueues captured camera bytes for `device_id` reusing internal pooled buffers with zero
+    /// steady-state heap allocations once buffers have warmed.
+    pub fn enqueue_camera_frame_slice(
+        &mut self,
+        device_id: u32,
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<(), i64> {
+        if width == 0 || height == 0 || bytes.len() > MAX_CAMERA_FRAME_BYTES {
+            return Err(EINVAL);
+        }
+        let mut buf = self
+            .recycled_camera_bufs
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(bytes.len()));
+        buf.clear();
+        buf.extend_from_slice(bytes);
+        self.push_camera_frame_queued(
+            device_id,
+            CameraFrame {
+                width,
+                height,
+                bytes: buf,
+            },
+        );
+        Ok(())
+    }
+
+    fn push_camera_frame_queued(&mut self, device_id: u32, frame: CameraFrame) {
+        let recycled = &mut self.recycled_camera_bufs;
         let queue = self.camera_feeds.entry(device_id).or_default();
         while queue.len() >= MAX_QUEUED_CAMERA_FRAMES_PER_DEVICE {
-            let _ = queue.pop_front();
+            if let Some(dropped) = queue.pop_front() {
+                Self::recycle_camera_buf_into(recycled, dropped.bytes);
+            }
         }
         queue.push_back(frame);
-        Ok(())
+    }
+
+    fn recycle_camera_buf_into(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+        if pool.len() < MAX_QUEUED_CAMERA_FRAMES_PER_DEVICE && buf.capacity() > 0 {
+            buf.clear();
+            pool.push(buf);
+        }
+    }
+
+    fn recycle_camera_buf(&mut self, buf: Vec<u8>) {
+        Self::recycle_camera_buf_into(&mut self.recycled_camera_bufs, buf);
     }
 
     /// Returns committed bytes inside a granted [`ServiceKind::ScopedStorage`] handle owned by `proc_id`.
@@ -4050,7 +4134,7 @@ impl ServiceBroker {
                 device_id,
                 max_frame_bytes,
                 max_inflight_frames,
-                inflight_frames: BTreeSet::new(),
+                inflight_frames: Vec::with_capacity(max_inflight_frames.min(16)),
                 next_seq: 1,
             },
         );
@@ -4071,9 +4155,9 @@ impl ServiceBroker {
         provider: &mut dyn ServiceProvider,
         out: &mut [u8],
     ) -> Result<usize, DispatchIntoErr> {
-        let (frame_id, seq, frame) =
+        let (frame_id, seq, frame, from_feed) =
             self.exec_camera_acquire_frame_checked(proc_id, lease_id, provider, out.len())?;
-        encode_response_ref_into(
+        let encoded = encode_response_ref_into(
             req_id,
             kind,
             op,
@@ -4086,7 +4170,11 @@ impl ServiceBroker {
             }),
             out,
         )
-        .map_err(DispatchIntoErr::Ipc)
+        .map_err(DispatchIntoErr::Ipc);
+        if from_feed {
+            self.recycle_camera_buf(frame.bytes);
+        }
+        encoded
     }
 
     fn exec_camera_acquire_frame(
@@ -4096,7 +4184,7 @@ impl ServiceBroker {
         provider: &mut dyn ServiceProvider,
     ) -> Result<ServiceResponse, i64> {
         match self.exec_camera_acquire_frame_checked(proc_id, lease_id, provider, usize::MAX) {
-            Ok((frame_id, seq, frame)) => Ok(ServiceResponse::CameraFrameAcquired {
+            Ok((frame_id, seq, frame, _)) => Ok(ServiceResponse::CameraFrameAcquired {
                 frame_id,
                 seq,
                 width: frame.width,
@@ -4114,7 +4202,7 @@ impl ServiceBroker {
         lease_id: u64,
         provider: &mut dyn ServiceProvider,
         out_len: usize,
-    ) -> Result<(u64, u64, CameraFrame), DispatchIntoErr> {
+    ) -> Result<(u64, u64, CameraFrame, bool), DispatchIntoErr> {
         let Some(lease) = self.camera_leases.get(&lease_id) else {
             return Err(DispatchIntoErr::Errno(EACCES));
         };
@@ -4139,11 +4227,13 @@ impl ServiceBroker {
             (peeked.bytes.len(), true)
         };
         if frame_bytes_len > max_frame_bytes {
-            if from_feed {
-                let _ = self
+            if from_feed
+                && let Some(dropped) = self
                     .camera_feeds
                     .get_mut(&device_id)
-                    .and_then(VecDeque::pop_front);
+                    .and_then(VecDeque::pop_front)
+            {
+                self.recycle_camera_buf(dropped.bytes);
             }
             return Err(DispatchIntoErr::Errno(ENOSPC));
         }
@@ -4177,10 +4267,10 @@ impl ServiceBroker {
             .ok_or(DispatchIntoErr::Errno(EACCES))?;
         let seq = lease.next_seq;
         lease.next_seq = lease.next_seq.saturating_add(1);
-        lease.inflight_frames.insert(frame_id);
+        lease.inflight_frames.push(frame_id);
         self.camera_frames_leased = self.camera_frames_leased.saturating_add(1);
 
-        Ok((frame_id, seq, frame))
+        Ok((frame_id, seq, frame, from_feed))
     }
 
     fn exec_camera_release_frame(
@@ -4193,9 +4283,13 @@ impl ServiceBroker {
         let Some(lease) = self.camera_leases.get_mut(&lease_id) else {
             return Err(EACCES);
         };
-        if lease.proc_id != proc_id || !lease.inflight_frames.remove(&frame_id) {
+        if lease.proc_id != proc_id {
             return Err(EACCES);
         }
+        let Some(pos) = lease.inflight_frames.iter().position(|&id| id == frame_id) else {
+            return Err(EACCES);
+        };
+        lease.inflight_frames.swap_remove(pos);
         self.camera_frames_released = self.camera_frames_released.saturating_add(1);
         provider.on_camera_frame_released(proc_id, lease_id, frame_id);
         Ok(ServiceResponse::Ack)
@@ -4321,11 +4415,8 @@ impl ServiceBroker {
 
         let reply = if let Some(h) = owned_headers {
             provider.on_tls_http(proc_id, method, norm_host, port, path, h, body)
-        } else if wire_headers.is_empty() {
-            provider.on_tls_http(proc_id, method, norm_host, port, path, &[], body)
         } else {
-            let materialized = wire_headers.to_vec();
-            provider.on_tls_http(proc_id, method, norm_host, port, path, &materialized, body)
+            provider.on_tls_http_ref(proc_id, method, norm_host, port, path, wire_headers, body)
         }
         .map_err(DispatchIntoErr::Errno)?;
         if reply.headers.len() > MAX_HTTP_HEADERS

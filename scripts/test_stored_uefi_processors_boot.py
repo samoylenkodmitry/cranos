@@ -82,7 +82,7 @@ def control(tmp: Path, image: Path, what: str) -> None:
         "-drive", f"id=disk,if=none,format=raw,file={image},snapshot=on", "-device", "nvme,drive=disk,serial=CONTROL"])
     try:
         # The sleeping guest resets the computer at this step and begins again.
-        wanted = f"SECOND n={RESET_AT} .*SECOND n=10 " if what == "sleeps" else f"SECOND n={RESET_AT} "
+        wanted = rf"SECOND n={RESET_AT} [^\n]*\n" + (r".*SECOND n=10 " if what == "sleeps" else "")
         end = time.monotonic() + 120
         while not re.search(wanted, text := log.read_text(errors="replace"), re.DOTALL):
             assert "failed" not in text and "panic" not in text, text[-2000:]

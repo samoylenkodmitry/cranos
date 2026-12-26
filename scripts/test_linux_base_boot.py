@@ -14,6 +14,7 @@ seven processors. Both programs keep the processors of their settings.
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -36,6 +37,8 @@ from build import Image
 KEY = "base:@linux"
 NAMES = ("first", "second", "wine")
 COLORS = ((255, 0, 135), (0, 224, 118))
+RECORD = re.compile(r"\[start\] first picture after (\d+) ms: guest runs (\d+), command [-\d]+, first read (\d+), "
+                    r"window [-\d]+, (\d+) reads with (\d+) KiB took (\d+) ms, processors worked (\d+) ms")
 
 
 class GuestImage(Image):
@@ -105,7 +108,18 @@ def launch(desktop, log, index, control=False):
         assert apps and not any("launching " in line for line in apps), lines[-2000:]
         assert "[guest-boot-ms] role=app" not in lines, lines[-2000:]
         print(f"PASS {NAMES[index]} used {KEY}, first frame after {elapsed:.3f} s", flush=True)
+        check_record(log, offset, elapsed * 1000)
     return surface
+
+
+def check_record(log, offset, elapsed_ms):
+    """CranOS writes the steps of the start after the first picture. Their order and their sizes must fit."""
+    wait_for("record of the start", lambda: RECORD.search(log.read_bytes()[offset:].decode(errors="replace")), 5)
+    line = RECORD.search(log.read_bytes()[offset:].decode(errors="replace"))
+    picture, runs, read, reads, kib, waited, worked = map(int, line.groups())
+    assert runs <= read <= picture <= elapsed_ms + 50, line[0]
+    assert reads and kib and worked and waited <= picture, line[0]
+    print(line[0], flush=True)
 
 
 def check_cores(log):

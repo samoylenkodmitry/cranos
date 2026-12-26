@@ -259,6 +259,7 @@ pub mod snapshot_retention_policy;
 pub mod snapshot_store_init;
 pub mod sntp;
 pub mod source_store;
+pub mod start_record;
 pub mod stick;
 pub mod sticks;
 pub mod storage_driver_sdk;

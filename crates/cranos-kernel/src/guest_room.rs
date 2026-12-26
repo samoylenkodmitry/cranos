@@ -83,9 +83,10 @@ impl Watch {
         Self { guest: window.zip(memory), shown: false }
     }
 
-    /// One look in each pass of the loop of the guest.
-    pub fn look(&mut self) {
-        let Some((id, memory)) = self.guest else { return };
+    /// One look in each pass of the loop of the guest. Returns true once, at the first picture.
+    pub fn look(&mut self) -> bool {
+        let Some((id, memory)) = self.guest else { return false };
+        let before = self.shown;
         if !self.shown && crate::live_window::has_shown(id, None) {
             self.shown = true;
             mem::guest_shows_picture(memory);
@@ -95,6 +96,7 @@ impl Watch {
             let grown = mem::guest_frames(memory).grown_now_bytes() as u64;
             RESERVES.lock().set_grown(id.instance, grown);
         }
+        self.shown != before
     }
 }
 

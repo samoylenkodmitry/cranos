@@ -24,6 +24,7 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
+use cranos_runtime::start_record::{StartRecord, Step};
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
@@ -1031,6 +1032,8 @@ pub(super) struct SmpShared<'a> {
     tsc_hz: u64,
     pub(crate) window: Option<Window>,
     pub(crate) surface: Option<Binding>,
+    /// The steps until the first picture.
+    start: StartRecord,
     pub(crate) direct_gpu: bool,
     pub(crate) gpu_service_ctrl: bool,
     /// The storage service that runs in this guest.
@@ -3364,8 +3367,11 @@ pub(super) unsafe fn run_vcpu_slice(
                             {
                                 let cr3 = rd_u64(v, SAVE_CR3);
                                 shared.ensure_gva_range_writable(cr3, regs.rbx, regs.rcx as usize);
-                                handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize)
-                                    .unwrap_or(u64::MAX)
+                                let got = handle_zygote_recv(id, &shared.mem, cr3, regs.rbx, regs.rcx as usize);
+                                if got.is_some_and(|bytes| bytes > 0) {
+                                    shared.start.mark(Step::Command, crate::cpu::now_nanos);
+                                }
+                                got.unwrap_or(u64::MAX)
                             } else {
                                 u64::MAX
                             };
@@ -3534,6 +3540,7 @@ pub(super) unsafe fn run_vcpu_slice(
                         HC_WINDOW_META_V2 => {
                             let cr3 = rd_u64(v, SAVE_CR3);
                             let val = if let Some(Window::Application(id, ..)) = shared.window {
+                                shared.start.mark(Step::Window, crate::cpu::now_nanos);
                                 handle_window_meta_v2(
                                     id,
                                     &shared.mem,
@@ -3961,6 +3968,8 @@ pub(crate) struct SmpSnapshotCaptureCfg {
 }
 
 pub(crate) struct SmpRunArgs<'a> {
+    /// The begin of the work for this guest.
+    pub asked_ns: u64,
     pub reservation: SmpVcpuReservation,
     pub pages: &'static SvmProbePages,
     pub mem: Arc<GuestMemTable>,
@@ -3990,9 +3999,13 @@ fn serve_disks(
     file: &mut Option<crate::svm_mmio::GuestDiskFile>,
     volume: &mut Option<crate::guest_volume::Volume>,
 ) -> bool {
-    let mut ended = file
-        .as_mut()
-        .is_some_and(|file| SMP_APP_BLK_CHANNELS[slot_idx].service_once(file));
+    let image = &SMP_APP_BLK_CHANNELS[slot_idx];
+    let mut ended = file.as_mut().is_some_and(|file| image.service_once(file));
+    if ended {
+        let (bytes, ns) = image.last_reply();
+        shared.start.mark(Step::Read, crate::cpu::now_nanos);
+        shared.start.read(bytes, ns);
+    }
     ended |= volume
         .as_mut()
         .is_some_and(|volume| SMP_APP_VOL_CHANNELS[slot_idx].service_volume_once(volume));
@@ -4463,6 +4476,7 @@ pub(crate) async fn run_smp_guest<'a>(
         tsc_hz,
         window: args.window,
         surface: args.surface,
+        start: StartRecord::new(args.asked_ns),
         direct_gpu: args.direct_gpu,
         gpu_service_ctrl: args.gpu_service_ctrl,
         storage_service: args.storage_service,
@@ -4618,6 +4632,8 @@ pub(crate) async fn run_smp_guest<'a>(
             return Err(err);
         }
 
+        shared.start.mark(Step::Runs, crate::cpu::now_nanos);
+
         // Declared BEFORE `pool_guard` so async cancellation drops `pool_guard` first (quiescing
         // every pool AP worker) before BSP releases `vcpus`, `shared`, ext4 file, or volume lease.
         let mut bsp_blk_file = args.bsp_blk_ro;
@@ -4692,7 +4708,9 @@ pub(crate) async fn run_smp_guest<'a>(
             }
             crate::gpu_bridge::drain_pending_fb_updates();
             let _ = pool::reap_drained_workers();
-            memory.look();
+            if memory.look() && args.asked_ns != 0 {
+                crate::kprintln!("[start] {}", shared.start.line(crate::cpu::now_nanos()));
+            }
             cranos_runtime::checkpoint().await;
         }
 

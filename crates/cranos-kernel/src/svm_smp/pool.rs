@@ -1034,7 +1034,12 @@ extern "C" fn pool_ap_entry(ctx: *mut ()) {
                             (*guest).run(key.vcpu_id as usize, &mut turn)
                         }
                     };
-                    awake_since = count_ticks(&GUEST_TICKS, awake_since);
+                    let began = awake_since;
+                    awake_since = count_ticks(&GUEST_TICKS, began);
+                    if let PooledVm::Linux { shared, .. } = guest {
+                        let mhz = (tsc_hz / 1_000_000).max(1);
+                        (*shared).start.ran(awake_since.saturating_sub(began).saturating_mul(1000) / mhz);
+                    }
                     let (wake_other, wake_bsp_quiesced) = with_pool(|inner| {
                         let w = inner.sched.yield_vcpu(ap_idx, key, outcome);
                         inner.publish_demand();

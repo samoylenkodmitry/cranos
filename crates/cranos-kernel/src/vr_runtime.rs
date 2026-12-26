@@ -15,6 +15,7 @@ use std::sync::{Mutex, MutexGuard};
 use cranos_runtime::audio::{FRAME_BYTES, Loopback, PACKET_BYTES};
 use cranos_runtime::surface::Binding;
 use cranos_runtime::vr_bus::{Codec as BusCodec, SessionState as BusSessionState};
+use cranos_runtime::vr_host_hotpath::ByteBufPool;
 use cranos_runtime::vr_presentation::{DEFAULT_IDR_COOLDOWN_NS, EyeFrameQueue, IdrGate};
 use cranvr_proto::media::FrameMeta;
 use cranvr_proto::message::{
@@ -115,6 +116,7 @@ struct VrRuntimeState {
     pending_eye_frames: EyeFrameQueue<SubmittedEyeFrame>,
     pending_haptics: VecDeque<Haptics>,
     pending_audio: VecDeque<Audio>,
+    audio_buf_pool: ByteBufPool,
 
     audio_seq: u32,
     last_game_audio_ns: u64,
@@ -160,6 +162,7 @@ impl VrRuntimeState {
             pending_eye_frames: EyeFrameQueue::new(MAX_PENDING_EYE_FRAMES),
             pending_haptics: VecDeque::new(),
             pending_audio: VecDeque::new(),
+            audio_buf_pool: ByteBufPool::new(MAX_PENDING_AUDIO, MAX_AUDIO_BYTES),
             audio_seq: 0,
             last_game_audio_ns: 0,
             host_audio: Loopback::new(),
@@ -333,7 +336,14 @@ pub fn on_session_disconnected() {
         st.pending_eye_frames.clear();
         st.eye_idr_gate.reset();
         st.pending_haptics.clear();
-        st.pending_audio.clear();
+        let VrRuntimeState {
+            pending_audio,
+            audio_buf_pool,
+            ..
+        } = &mut *st;
+        for aud in pending_audio.drain(..) {
+            audio_buf_pool.recycle(aud.pcm);
+        }
         st.last_game_audio_ns = 0;
     }
     crate::audio::on_headset_connection_changed();
@@ -435,48 +445,58 @@ pub fn snapshot_for_bus() -> VrBusHostSnapshot {
 }
 
 /// Drains all outbound VR eye frames, audio (including paced bare-metal HDA PCM), haptics, and
-/// state transitions for `vr_host::poll()`.
-pub fn take_outbound(now_ns: u64) -> VrOutboundBatch {
+/// state transitions into `batch`, reusing its existing `Vec` capacities.
+pub fn take_outbound_into(now_ns: u64, batch: &mut VrOutboundBatch) {
+    batch.eye_stream_update = None;
+    batch.eye_config = None;
+    batch.eye_frames.clear();
+    batch.haptics.clear();
+    batch.audio.clear();
+    batch.game_runs = None;
+    batch.game_screen = None;
+    batch.tracking_wish = None;
+    batch.mic_wanted = None;
+
     let mut st = state();
-    let mut audio: Vec<Audio> = st.pending_audio.drain(..).collect();
+    batch.audio.extend(st.pending_audio.drain(..));
 
     if st.connected {
-        let mut sequence = st.audio_seq;
-        st.host_audio.poll(now_ns, |host_time, pcm| {
+        let VrRuntimeState {
+            audio_seq,
+            host_audio,
+            audio_buf_pool,
+            ..
+        } = &mut *st;
+        let mut sequence = *audio_seq;
+        host_audio.poll(now_ns, |host_time, pcm| {
             sequence = sequence.wrapping_add(1);
-            audio.push(Audio {
+            batch.audio.push(Audio {
                 sequence,
                 host_time,
-                pcm: pcm.to_vec(),
+                pcm: audio_buf_pool.take_copy(pcm),
             });
         });
-        st.audio_seq = sequence;
+        *audio_seq = sequence;
     }
 
-    let mut eye_frames = Vec::with_capacity(st.pending_eye_frames.len());
     let VrRuntimeState {
         pending_eye_frames,
         eye_idr_gate,
         ..
     } = &mut *st;
+    batch.eye_frames.reserve(pending_eye_frames.len());
     for eye in pending_eye_frames.drain() {
         eye_idr_gate.on_frame_sent(now_ns, eye.meta.frame, eye.meta.key);
-        eye_frames.push(eye);
+        batch.eye_frames.push(eye);
     }
 
-    let mut batch = VrOutboundBatch {
-        eye_stream_update: if st.eye_stream_update_dirty {
-            st.eye_stream_update_dirty = false;
-            st.active_stream_params.clone()
-        } else {
-            None
-        },
-        eye_config: st.pending_eye_config.take(),
-        eye_frames,
-        haptics: st.pending_haptics.drain(..).collect(),
-        audio,
-        ..VrOutboundBatch::default()
-    };
+    if st.eye_stream_update_dirty {
+        st.eye_stream_update_dirty = false;
+        batch.eye_stream_update = st.active_stream_params.clone();
+    }
+    batch.eye_config = st.pending_eye_config.take();
+    batch.haptics.extend(st.pending_haptics.drain(..));
+
     if st.game_runs_dirty {
         st.game_runs_dirty = false;
         batch.game_runs = Some(st.game_runs);
@@ -493,7 +513,17 @@ pub fn take_outbound(now_ns: u64) -> VrOutboundBatch {
         st.mic_wanted_dirty = false;
         batch.mic_wanted = Some(st.mic_wanted);
     }
-    batch
+}
+
+/// Returns transmitted [`Audio`] PCM buffers to the runtime pool for zero-allocation reuse.
+pub fn recycle_audio_bufs(audio: &mut Vec<Audio>) {
+    if audio.is_empty() {
+        return;
+    }
+    let mut st = state();
+    for aud in audio.drain(..) {
+        st.audio_buf_pool.recycle(aud.pcm);
+    }
 }
 
 pub fn summary() -> VrRuntimeSummary {
@@ -604,7 +634,14 @@ pub fn on_game_detached() {
         st.pending_eye_frames.clear();
         st.eye_idr_gate.reset();
         st.pending_haptics.clear();
-        st.pending_audio.clear();
+        let VrRuntimeState {
+            pending_audio,
+            audio_buf_pool,
+            ..
+        } = &mut *st;
+        for aud in pending_audio.drain(..) {
+            audio_buf_pool.recycle(aud.pcm);
+        }
         st.last_game_audio_ns = 0;
         if st.game_screen.is_some() {
             st.game_screen = None;
@@ -694,15 +731,18 @@ pub fn push_mixed_audio_s16le(pcm: &[u8], now_ns: u64) {
         return;
     }
     if st.pending_audio.len() >= MAX_PENDING_AUDIO {
-        st.pending_audio.pop_front();
+        if let Some(evicted) = st.pending_audio.pop_front() {
+            st.audio_buf_pool.recycle(evicted.pcm);
+        }
         st.game_audio_queue_overflows = st.game_audio_queue_overflows.saturating_add(1);
     }
     st.audio_seq = st.audio_seq.wrapping_add(1);
     let sequence = st.audio_seq;
+    let buf = st.audio_buf_pool.take_copy(pcm);
     st.pending_audio.push_back(Audio {
         sequence,
         host_time: now_ns,
-        pcm: pcm.to_vec(),
+        pcm: buf,
     });
 }
 

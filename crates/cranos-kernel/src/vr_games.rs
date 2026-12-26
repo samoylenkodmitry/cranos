@@ -9,6 +9,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::vr_host_hotpath::{
+    contains_ascii_ignore_case, ends_with_ascii_ignore_case, parse_vdf_value_borrowed,
+    starts_with_ascii_ignore_case, write_vr_launch_env,
+};
+
 use crate::sync::SpinMutex;
 use crate::{ext4, fat32, live_window, ntfs};
 
@@ -40,17 +45,7 @@ fn known_vr_app(app_id: &str) -> Option<(&'static str, bool)> {
 
 /// Parses `"key" "value"` pairs from a Valve ACF/VDF manifest file.
 pub fn parse_vdf_value(text: &str, key: &str) -> Option<String> {
-    for raw_line in text.lines() {
-        let mut parts = raw_line.split('"');
-        let Some(_lead) = parts.next() else { continue };
-        let Some(k) = parts.next() else { continue };
-        let Some(_sep) = parts.next() else { continue };
-        let Some(v) = parts.next() else { continue };
-        if k.eq_ignore_ascii_case(key) {
-            return Some(String::from(v));
-        }
-    }
-    None
+    parse_vdf_value_borrowed(text, key).map(String::from)
 }
 
 fn list_dir_any(path: &str) -> Vec<(String, bool)> {
@@ -125,20 +120,34 @@ fn find_game_exe(library_root: &str, install_dir: &str, app_id: &str) -> Option<
     }
     // Generic VR check: detect Unity OpenXR or OpenVR plugins in the game directory.
     let mut is_vr = false;
-    let mut best_exe: Option<String> = None;
+    let mut best_exe: Option<&str> = None;
+    let mut sub_path = String::with_capacity(game_dir.len() + 64);
     for (name, is_dir) in &entries {
-        let lower = name.to_ascii_lowercase();
-        if !is_dir && lower.ends_with(".exe") && !lower.contains("crashhandler") && !lower.contains("unins") {
-            if best_exe.is_none() || lower.starts_with(&install_dir.to_ascii_lowercase()) {
-                best_exe = Some(name.clone());
-            }
+        if !is_dir
+            && ends_with_ascii_ignore_case(name, ".exe")
+            && !contains_ascii_ignore_case(name, "crashhandler")
+            && !contains_ascii_ignore_case(name, "unins")
+            && (best_exe.is_none() || starts_with_ascii_ignore_case(name, install_dir))
+        {
+            best_exe = Some(name.as_str());
         }
-        if *is_dir && lower.ends_with("_data") {
-            let sub = list_dir_any(&format!("{game_dir}/{name}/UnitySubsystems"));
-            if sub.iter().any(|(sn, _)| sn.to_ascii_lowercase().contains("openxr")) {
+        if *is_dir && ends_with_ascii_ignore_case(name, "_data") {
+            sub_path.clear();
+            sub_path.push_str(&game_dir);
+            sub_path.push('/');
+            sub_path.push_str(name);
+            let base_len = sub_path.len();
+            sub_path.push_str("/UnitySubsystems");
+            let sub = list_dir_any(&sub_path);
+            if sub
+                .iter()
+                .any(|(sn, _)| contains_ascii_ignore_case(sn, "openxr"))
+            {
                 is_vr = true;
             }
-            let plugins = list_dir_any(&format!("{game_dir}/{name}/Plugins/x86_64"));
+            sub_path.truncate(base_len);
+            sub_path.push_str("/Plugins/x86_64");
+            let plugins = list_dir_any(&sub_path);
             if plugins
                 .iter()
                 .any(|(pn, _)| pn.eq_ignore_ascii_case("openvr_api.dll"))
@@ -148,7 +157,7 @@ fn find_game_exe(library_root: &str, install_dir: &str, app_id: &str) -> Option<
         }
     }
     if is_vr {
-        best_exe.map(|exe| (exe, false))
+        best_exe.map(|exe| (String::from(exe), false))
     } else {
         None
     }
@@ -157,9 +166,13 @@ fn find_game_exe(library_root: &str, install_dir: &str, app_id: &str) -> Option<
 /// Looks for VR games in the Steam libraries of all disks. The caller gives the result to [`show`].
 pub fn find() -> Vec<DiscoveredVrGame> {
     let mut found: Vec<DiscoveredVrGame> = Vec::new();
+    let mut path_buf = String::with_capacity(128);
     for root in candidate_steam_libraries() {
-        let steamapps = format!("{root}/steamapps");
-        let files = list_dir_any(&steamapps);
+        path_buf.clear();
+        path_buf.push_str(&root);
+        path_buf.push_str("/steamapps");
+        let steamapps_len = path_buf.len();
+        let files = list_dir_any(&path_buf);
         if files.is_empty() {
             continue;
         }
@@ -180,22 +193,25 @@ pub fn find() -> Vec<DiscoveredVrGame> {
             if found.iter().any(|g| g.app_id == app_id) {
                 continue;
             }
-            let Some(acf) = read_text_any(&format!("{steamapps}/{fname}")) else {
+            path_buf.truncate(steamapps_len);
+            path_buf.push('/');
+            path_buf.push_str(&fname);
+            let Some(acf) = read_text_any(&path_buf) else {
                 continue;
             };
-            let Some(name) = parse_vdf_value(&acf, "name") else {
+            let Some(name) = parse_vdf_value_borrowed(&acf, "name") else {
                 continue;
             };
-            let Some(install_dir) = parse_vdf_value(&acf, "installdir") else {
+            let Some(install_dir) = parse_vdf_value_borrowed(&acf, "installdir") else {
                 continue;
             };
-            let Some((exe_rel, eye_per_pass)) = find_game_exe(&root, &install_dir, app_id) else {
+            let Some((exe_rel, eye_per_pass)) = find_game_exe(&root, install_dir, app_id) else {
                 continue;
             };
             found.push(DiscoveredVrGame {
                 app_id: String::from(app_id),
-                name,
-                install_dir,
+                name: String::from(name),
+                install_dir: String::from(install_dir),
                 library_root: root.clone(),
                 exe_rel,
                 eye_per_pass_recommended: eye_per_pass,
@@ -256,32 +272,19 @@ pub fn launch_vr_game_with_options(
     } else {
         opts.steam_app_id.trim()
     };
-    let mut env_body = format!(
-        "CRANVR_LAUNCH_APPID={}\nCRANVR_LAUNCH_NAME={}\nCRANVR_LAUNCH_INSTALLDIR={}\nCRANVR_LAUNCH_EXE={}\nCRANVR_EYE_PER_PASS={}\n",
-        effective_appid.replace('\n', " "),
-        game.name.replace('\n', " "),
-        game.install_dir.replace('\n', " "),
-        game.exe_rel.replace('\n', " "),
-        if effective_eye_per_pass { "1" } else { "0" },
+    let mut env_body = String::with_capacity(256);
+    write_vr_launch_env(
+        &mut env_body,
+        effective_appid,
+        &game.name,
+        &game.install_dir,
+        &game.exe_rel,
+        effective_eye_per_pass,
+        Some(opts.args.as_str()),
+        Some(opts.dll_overrides.as_str()),
+        opts.render_scale,
+        opts.openvr.or(Some(wine.openvr)).map(|o| o.key()),
     );
-    if !opts.args.trim().is_empty() {
-        env_body.push_str(&format!(
-            "CRANVR_LAUNCH_ARGS={}\n",
-            opts.args.trim().replace('\n', " ")
-        ));
-    }
-    if !opts.dll_overrides.trim().is_empty() {
-        env_body.push_str(&format!(
-            "CRANVR_DLL_OVERRIDES={}\n",
-            opts.dll_overrides.trim().replace('\n', " ")
-        ));
-    }
-    if let Some(scale) = opts.render_scale {
-        env_body.push_str(&format!("CRANVR_RENDER_SCALE={scale}\n"));
-    }
-    if let Some(openvr) = opts.openvr.or(Some(wine.openvr)) {
-        env_body.push_str(&format!("CRANVR_OPENVR={}\n", openvr.key()));
-    }
 
     let temporary = sys_cfg.default_temporary(&catalog[vr_idx]);
     let mut extra_mounts = Vec::new();
@@ -353,8 +356,8 @@ pub fn stop_vr_container() -> Result<String, String> {
             ..
         } = item.kind
         {
-            if item.title.to_ascii_lowercase().contains("steam")
-                || item.title.to_ascii_lowercase().contains("vr")
+            if contains_ascii_ignore_case(&item.title, "steam")
+                || contains_ascii_ignore_case(&item.title, "vr")
             {
                 let subject =
                     cranos_runtime::host_desktop::CatalogItem::format_binding_subject(live.binding);
@@ -381,8 +384,8 @@ pub fn steam_container_status() -> (bool, bool) {
                 running: Some(_),
                 ..
             }
-        ) && (item.title.to_ascii_lowercase().contains("steam")
-            || item.title.to_ascii_lowercase().contains("vr"))
+        ) && (contains_ascii_ignore_case(&item.title, "steam")
+            || contains_ascii_ignore_case(&item.title, "vr"))
     });
     (configured, running)
 }

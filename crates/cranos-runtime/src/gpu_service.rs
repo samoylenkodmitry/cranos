@@ -15,10 +15,25 @@
 //!   permanently quarantine those backing pages (`quarantine_revocation`) so they can never be
 //!   recycled to another guest.
 
+#![forbid(unsafe_code)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 use core::ops::Range;
+
+#[cold]
+#[inline(never)]
+fn cold_err_str(msg: &'static str) -> String {
+    String::from(msg)
+}
+
+#[cold]
+#[inline(never)]
+fn cold_err_fmt(args: fmt::Arguments<'_>) -> String {
+    format!("{args}")
+}
 
 use crate::vulkan::FlatHandleMap;
 
@@ -101,14 +116,14 @@ impl ShmWindow {
             || !guest_base.is_multiple_of(BLOB_PAGE_SIZE)
             || !len.is_multiple_of(BLOB_PAGE_SIZE)
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "SHM window base={guest_base:#x} len={len:#x} must be non-zero and 4 KiB aligned"
-            ));
+            )));
         }
         if guest_base.checked_add(len).is_none() {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "SHM window base={guest_base:#x} + len={len:#x} wraps u64"
-            ));
+            )));
         }
         Ok(Self { guest_base, len })
     }
@@ -253,6 +268,13 @@ impl IntervalSet {
     #[inline]
     const fn is_empty(&self) -> bool {
         self.root == NO_NODE
+    }
+
+    #[inline]
+    fn clear_keep_capacity(&mut self) {
+        self.nodes.clear();
+        self.root = NO_NODE;
+        self.free_head = NO_NODE;
     }
 
     #[inline]
@@ -503,6 +525,26 @@ struct ClientSession {
     last_fence: u64,
 }
 
+impl ClientSession {
+    fn clear_keep_capacity(&mut self) {
+        self.used_bytes = 0;
+        self.contexts.clear();
+        self.blobs.clear();
+        self.blob_index.clear();
+        self.guest_active.clear_keep_capacity();
+        self.guest_pending.clear_keep_capacity();
+        self.guest_quarantined.clear_keep_capacity();
+        self.last_fence = 0;
+    }
+
+    fn reset_for_reuse(&mut self, grant: ClientGrant, shm: ShmWindow, quota_bytes: u64) {
+        self.grant = grant;
+        self.shm = shm;
+        self.quota_bytes = quota_bytes;
+        self.clear_keep_capacity();
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingFlush {
     revocation_id: RevocationId,
@@ -529,6 +571,7 @@ pub struct GpuServiceBroker {
     next_client_generation: u64,
     next_revocation_id: u64,
     clients: Vec<ClientSession>,
+    retired_sessions: Vec<ClientSession>,
     client_index: FlatHandleMap<u64, usize>,
     pending_flushes: Vec<PendingFlush>,
     pending_index: FlatHandleMap<u64, usize>,
@@ -541,12 +584,12 @@ impl GpuServiceBroker {
     /// `max_clients` concurrent isolated app guests.
     pub fn new(slab_bytes: u64, max_clients: usize) -> Result<Self, String> {
         if slab_bytes == 0 || !slab_bytes.is_multiple_of(BLOB_PAGE_SIZE) {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "GPU service blob slab {slab_bytes:#x} must be non-zero and 4 KiB aligned"
-            ));
+            )));
         }
         if max_clients == 0 {
-            return Err(String::from("max_clients must be at least 1"));
+            return Err(cold_err_str("max_clients must be at least 1"));
         }
         Ok(Self {
             max_clients,
@@ -555,6 +598,7 @@ impl GpuServiceBroker {
             next_client_generation: 1,
             next_revocation_id: 1,
             clients: Vec::new(),
+            retired_sessions: Vec::new(),
             client_index: FlatHandleMap::new(),
             pending_flushes: Vec::new(),
             pending_index: FlatHandleMap::new(),
@@ -590,49 +634,55 @@ impl GpuServiceBroker {
         quota_bytes: u64,
     ) -> Result<ClientGrant, String> {
         if self.clients.len() >= self.max_clients {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "GPU service client limit ({}) reached",
                 self.max_clients
-            ));
+            )));
         }
         if quota_bytes == 0
             || !quota_bytes.is_multiple_of(BLOB_PAGE_SIZE)
             || quota_bytes > shm.len
             || quota_bytes > self.slab_bytes
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "invalid client blob quota {quota_bytes:#x} (shm={:#x}, slab={:#x})",
                 shm.len, self.slab_bytes
-            ));
+            )));
         }
         let client_generation = self.next_client_generation;
         if client_generation >= HOST_NVENC_GEN_MIN as u64 {
-            return Err(String::from(
+            return Err(cold_err_str(
                 "GPU client generation counter reached reserved host range",
             ));
         }
         self.next_client_generation = client_generation
             .checked_add(1)
-            .ok_or_else(|| String::from("GPU client generation counter exhausted"))?;
+            .ok_or_else(|| cold_err_str("GPU client generation counter exhausted"))?;
 
         let grant = ClientGrant {
             service_generation: self.service_generation,
             client_generation,
         };
         let idx = self.clients.len();
-        self.clients.push(ClientSession {
-            grant,
-            shm,
-            quota_bytes,
-            used_bytes: 0,
-            contexts: FlatHandleMap::new(),
-            blobs: Vec::new(),
-            blob_index: FlatHandleMap::new(),
-            guest_active: IntervalSet::new(),
-            guest_pending: IntervalSet::new(),
-            guest_quarantined: IntervalSet::new(),
-            last_fence: 0,
-        });
+        let session = if let Some(mut recycled) = self.retired_sessions.pop() {
+            recycled.reset_for_reuse(grant, shm, quota_bytes);
+            recycled
+        } else {
+            ClientSession {
+                grant,
+                shm,
+                quota_bytes,
+                used_bytes: 0,
+                contexts: FlatHandleMap::new(),
+                blobs: Vec::new(),
+                blob_index: FlatHandleMap::new(),
+                guest_active: IntervalSet::new(),
+                guest_pending: IntervalSet::new(),
+                guest_quarantined: IntervalSet::new(),
+                last_fence: 0,
+            }
+        };
+        self.clients.push(session);
         self.client_index.insert(client_generation, idx);
         Ok(grant)
     }
@@ -645,22 +695,24 @@ impl GpuServiceBroker {
         capset_id: u32,
     ) -> Result<(), String> {
         if capset_id != VIRTIO_GPU_CAPSET_VENUS {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "unsupported virtio-gpu capset {capset_id} (expected Venus=4)"
-            ));
+            )));
         }
         if context_id == 0 {
-            return Err(String::from("context_id 0 is reserved"));
+            return Err(cold_err_str("context_id 0 is reserved"));
         }
         let client = self.client_mut(grant)?;
         if client.contexts.len() >= MAX_CONTEXTS_PER_CLIENT {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "Venus context limit ({MAX_CONTEXTS_PER_CLIENT}) reached for client"
-            ));
+            )));
         }
         let key = u64::from(context_id);
         if client.contexts.contains_key(&key) {
-            return Err(format!("duplicate Venus context {context_id}"));
+            return Err(cold_err_fmt(format_args!(
+                "duplicate Venus context {context_id}"
+            )));
         }
         client.contexts.insert(key, 0);
         Ok(())
@@ -677,11 +729,11 @@ impl GpuServiceBroker {
         let &bound = client
             .contexts
             .get(&key)
-            .ok_or_else(|| format!("unknown Venus context {context_id}"))?;
+            .ok_or_else(|| cold_err_fmt(format_args!("unknown Venus context {context_id}")))?;
         if bound > 0 {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "cannot destroy context {context_id} while blobs remain mapped"
-            ));
+            )));
         }
         client.contexts.remove(&key);
         Ok(())
@@ -694,42 +746,42 @@ impl GpuServiceBroker {
     /// service-slab pages across all clients.
     pub fn map_blob(&mut self, grant: ClientGrant, spec: BlobSpec) -> Result<BlobMapping, String> {
         if spec.resource_id == 0 {
-            return Err(String::from("resource_id 0 is reserved"));
+            return Err(cold_err_str("resource_id 0 is reserved"));
         }
         if spec.size == 0
             || !spec.size.is_multiple_of(BLOB_PAGE_SIZE)
             || !spec.guest_offset.is_multiple_of(BLOB_PAGE_SIZE)
             || !spec.service_offset.is_multiple_of(BLOB_PAGE_SIZE)
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "blob resource {} offsets/size must be non-zero and 4 KiB aligned",
                 spec.resource_id
-            ));
+            )));
         }
 
         let guest_end = spec
             .guest_offset
             .checked_add(spec.size)
-            .ok_or_else(|| String::from("guest blob offset + size wraps u64"))?;
+            .ok_or_else(|| cold_err_str("guest blob offset + size wraps u64"))?;
         let service_end = spec
             .service_offset
             .checked_add(spec.size)
-            .ok_or_else(|| String::from("service slab offset + size wraps u64"))?;
+            .ok_or_else(|| cold_err_str("service slab offset + size wraps u64"))?;
         if service_end > self.slab_bytes {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "service slab range {:#x}..{:#x} exceeds slab {:#x}",
                 spec.service_offset, service_end, self.slab_bytes
-            ));
+            )));
         }
 
         if self
             .service_reserved
             .overlaps(spec.service_offset, service_end)
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "service slab range {:#x}..{:#x} overlaps an active, pending-flush, or quarantined region",
                 spec.service_offset, service_end
-            ));
+            )));
         }
 
         let client_idx = self.client_idx(grant)?;
@@ -737,63 +789,69 @@ impl GpuServiceBroker {
         if !client.guest_pending.is_empty()
             && client.guest_pending.overlaps(spec.guest_offset, guest_end)
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "guest SHM range {:#x}..{:#x} awaits NPT TLB flush confirmation",
                 spec.guest_offset, guest_end
-            ));
+            )));
         }
         if !client.guest_quarantined.is_empty()
             && client
                 .guest_quarantined
                 .overlaps(spec.guest_offset, guest_end)
         {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "guest SHM range {:#x}..{:#x} is permanently quarantined for this client",
                 spec.guest_offset, guest_end
-            ));
+            )));
         }
 
         let ctx_key = u64::from(spec.context_id);
         if !client.contexts.contains_key(&ctx_key) {
-            return Err(format!("unknown Venus context {}", spec.context_id));
+            return Err(cold_err_fmt(format_args!(
+                "unknown Venus context {}",
+                spec.context_id
+            )));
         }
         if client.blobs.len() >= MAX_BLOBS_PER_CLIENT {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "mapped blob limit ({MAX_BLOBS_PER_CLIENT}) reached for client"
-            ));
+            )));
         }
         if guest_end > client.shm.len {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "guest SHM range {:#x}..{:#x} exceeds SHM window {:#x}",
                 spec.guest_offset, guest_end, client.shm.len
-            ));
+            )));
         }
         let new_used = client
             .used_bytes
             .checked_add(spec.size)
-            .ok_or_else(|| String::from("client blob byte accounting overflow"))?;
+            .ok_or_else(|| cold_err_str("client blob byte accounting overflow"))?;
         if new_used > client.quota_bytes {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "client blob quota exceeded ({new_used:#x} > {:#x})",
                 client.quota_bytes
-            ));
+            )));
         }
         let res_key = u64::from(spec.resource_id);
         if client.blob_index.contains_key(&res_key) {
-            return Err(format!("duplicate blob resource {}", spec.resource_id));
+            return Err(cold_err_fmt(format_args!(
+                "duplicate blob resource {}",
+                spec.resource_id
+            )));
         }
         if client.guest_active.overlaps(spec.guest_offset, guest_end) {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "guest SHM range {:#x}..{:#x} overlaps an existing client mapping",
                 spec.guest_offset, guest_end
-            ));
+            )));
         }
 
         let guest_gpa = client
             .shm
             .guest_base
             .checked_add(spec.guest_offset)
-            .ok_or_else(|| String::from("guest GPA wraps u64"))?;
+            .ok_or_else(|| cold_err_str("guest GPA wraps u64"))?;
 
         let mapped_after_fence = client.last_fence;
         let blob_idx = client.blobs.len();
@@ -838,7 +896,7 @@ impl GpuServiceBroker {
         let pos = client
             .blob_index
             .remove(&res_key)
-            .ok_or_else(|| format!("unknown blob resource {resource_id}"))?;
+            .ok_or_else(|| cold_err_fmt(format_args!("unknown blob resource {resource_id}")))?;
         let blob = client.blobs.swap_remove(pos);
         if pos < client.blobs.len() {
             let moved_id = u64::from(client.blobs[pos].resource_id);
@@ -876,10 +934,10 @@ impl GpuServiceBroker {
     pub fn complete_fence(&mut self, grant: ClientGrant, fence_id: u64) -> Result<(), String> {
         let client = self.client_mut(grant)?;
         if fence_id <= client.last_fence {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "non-monotonic fence {fence_id} (last={})",
                 client.last_fence
-            ));
+            )));
         }
         client.last_fence = fence_id;
         Ok(())
@@ -896,43 +954,47 @@ impl GpuServiceBroker {
         fence_id: u64,
     ) -> Result<PresentSurface, String> {
         if width == 0 || height == 0 {
-            return Err(String::from("present surface dimensions must be non-zero"));
+            return Err(cold_err_str("present surface dimensions must be non-zero"));
         }
         let min_stride = width
             .checked_mul(4)
-            .ok_or_else(|| String::from("present surface width overflows RGBA8 stride"))?;
+            .ok_or_else(|| cold_err_str("present surface width overflows RGBA8 stride"))?;
         if stride < min_stride {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "stride {stride} smaller than RGBA8 row {min_stride}"
-            ));
+            )));
         }
         let frame_bytes = (stride as u64)
             .checked_mul(height as u64)
-            .ok_or_else(|| String::from("present surface byte size overflows u64"))?;
+            .ok_or_else(|| cold_err_str("present surface byte size overflows u64"))?;
 
         let client = self.client(grant)?;
         if fence_id == 0 || fence_id > client.last_fence {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "present fence {fence_id} has not completed (last={})",
                 client.last_fence
-            ));
+            )));
         }
         let &pos = client
             .blob_index
             .get(&u64::from(resource_id))
-            .ok_or_else(|| format!("present resource {resource_id} is not mapped for client"))?;
+            .ok_or_else(|| {
+                cold_err_fmt(format_args!(
+                    "present resource {resource_id} is not mapped for client"
+                ))
+            })?;
         let blob = &client.blobs[pos];
         if fence_id <= blob.mapped_after_fence {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "present fence {fence_id} predates resource {resource_id} mapping generation (mapped_after={})",
                 blob.mapped_after_fence
-            ));
+            )));
         }
         if frame_bytes > blob.size {
-            return Err(format!(
+            return Err(cold_err_fmt(format_args!(
                 "present frame {frame_bytes:#x} exceeds mapped blob size {:#x}",
                 blob.size
-            ));
+            )));
         }
         Ok(PresentSurface {
             grant,
@@ -963,20 +1025,33 @@ impl GpuServiceBroker {
     ) -> Result<(), String> {
         out.clear();
         if grant.service_generation != self.service_generation {
-            return Err(String::from("stale or unknown GPU client grant"));
+            return Err(cold_err_str("stale or unknown GPU client grant"));
         }
         let &pos = self
             .client_index
             .get(&grant.client_generation)
-            .ok_or_else(|| String::from("stale or unknown GPU client grant"))?;
+            .ok_or_else(|| cold_err_str("stale or unknown GPU client grant"))?;
         self.check_revocation_headroom(self.clients[pos].blobs.len())?;
         self.client_index.remove(&grant.client_generation);
-        let client = self.clients.swap_remove(pos);
+        let mut client = self.clients.swap_remove(pos);
         if pos < self.clients.len() {
             let moved_gen = self.clients[pos].grant.client_generation;
             self.client_index.insert(moved_gen, pos);
         }
-        self.retire_session_blobs_into(client.grant, client.shm.guest_base, &client.blobs, out)
+        let res = Self::retire_session_blobs_into(
+            &mut self.next_revocation_id,
+            &mut self.pending_flushes,
+            &mut self.pending_index,
+            client.grant,
+            client.shm.guest_base,
+            &client.blobs,
+            out,
+        );
+        if self.retired_sessions.len() < self.max_clients.min(64) {
+            client.clear_keep_capacity();
+            self.retired_sessions.push(client);
+        }
+        res
     }
 
     /// Restarts the GPU-service VM: bumps `service_generation`, revokes every active client into
@@ -993,21 +1068,28 @@ impl GpuServiceBroker {
         let next_gen = self
             .service_generation
             .checked_add(1)
-            .ok_or_else(|| String::from("GPU service generation counter exhausted"))?;
+            .ok_or_else(|| cold_err_str("GPU service generation counter exhausted"))?;
         let total_blobs: usize = self.clients.iter().map(|c| c.blobs.len()).sum();
         self.check_revocation_headroom(total_blobs)?;
         self.service_generation = next_gen;
         self.client_index.clear();
         out.reserve(total_blobs);
 
-        let drained = core::mem::take(&mut self.clients);
-        for session in drained {
-            self.retire_session_blobs_into(
+        let pool_cap = self.max_clients.min(64);
+        for mut session in self.clients.drain(..) {
+            Self::retire_session_blobs_into(
+                &mut self.next_revocation_id,
+                &mut self.pending_flushes,
+                &mut self.pending_index,
                 session.grant,
                 session.shm.guest_base,
                 &session.blobs,
                 out,
             )?;
+            if self.retired_sessions.len() < pool_cap {
+                session.clear_keep_capacity();
+                self.retired_sessions.push(session);
+            }
         }
         Ok(())
     }
@@ -1018,10 +1100,12 @@ impl GpuServiceBroker {
         &mut self,
         revocation_id: RevocationId,
     ) -> Result<(), String> {
-        let pos = self
-            .pending_index
-            .remove(&revocation_id.0)
-            .ok_or_else(|| format!("unknown or already retired revocation {:?}", revocation_id))?;
+        let pos = self.pending_index.remove(&revocation_id.0).ok_or_else(|| {
+            cold_err_fmt(format_args!(
+                "unknown or already retired revocation {:?}",
+                revocation_id
+            ))
+        })?;
         let pending = self.pending_flushes.swap_remove(pos);
         if pos < self.pending_flushes.len() {
             let moved_id = self.pending_flushes[pos].revocation_id.0;
@@ -1045,10 +1129,12 @@ impl GpuServiceBroker {
         revocation_id: RevocationId,
         reason: BlobQuarantineReason,
     ) -> Result<QuarantinedSlab, String> {
-        let pos = self
-            .pending_index
-            .remove(&revocation_id.0)
-            .ok_or_else(|| format!("unknown or already retired revocation {:?}", revocation_id))?;
+        let pos = self.pending_index.remove(&revocation_id.0).ok_or_else(|| {
+            cold_err_fmt(format_args!(
+                "unknown or already retired revocation {:?}",
+                revocation_id
+            ))
+        })?;
         let pending = self.pending_flushes.swap_remove(pos);
         if pos < self.pending_flushes.len() {
             let moved_id = self.pending_flushes[pos].revocation_id.0;
@@ -1077,7 +1163,7 @@ impl GpuServiceBroker {
     fn check_revocation_headroom(&self, count: usize) -> Result<(), String> {
         self.next_revocation_id
             .checked_add(count as u64)
-            .ok_or_else(|| String::from("GPU revocation counter exhausted"))?;
+            .ok_or_else(|| cold_err_str("GPU revocation counter exhausted"))?;
         Ok(())
     }
 
@@ -1085,29 +1171,35 @@ impl GpuServiceBroker {
         let id = self.next_revocation_id;
         self.next_revocation_id = id
             .checked_add(1)
-            .ok_or_else(|| String::from("GPU revocation counter exhausted"))?;
+            .ok_or_else(|| cold_err_str("GPU revocation counter exhausted"))?;
         Ok(RevocationId(id))
     }
 
     fn retire_session_blobs_into(
-        &mut self,
+        next_revocation_id: &mut u64,
+        pending_flushes: &mut Vec<PendingFlush>,
+        pending_index: &mut FlatHandleMap<u64, usize>,
         grant: ClientGrant,
         guest_base: u64,
         blobs: &[ActiveBlob],
         out: &mut Vec<BlobUnmap>,
     ) -> Result<(), String> {
         out.reserve(blobs.len());
-        self.pending_flushes.reserve(blobs.len());
+        pending_flushes.reserve(blobs.len());
         for blob in blobs {
-            let rev_id = self.alloc_revocation_id()?;
-            let p_idx = self.pending_flushes.len();
-            self.pending_flushes.push(PendingFlush {
+            let id = *next_revocation_id;
+            *next_revocation_id = id
+                .checked_add(1)
+                .ok_or_else(|| cold_err_str("GPU revocation counter exhausted"))?;
+            let rev_id = RevocationId(id);
+            let p_idx = pending_flushes.len();
+            pending_flushes.push(PendingFlush {
                 revocation_id: rev_id,
                 grant,
                 guest_range: blob.guest_offset..(blob.guest_offset + blob.size),
                 service_range: blob.service_offset..(blob.service_offset + blob.size),
             });
-            self.pending_index.insert(rev_id.0, p_idx);
+            pending_index.insert(rev_id.0, p_idx);
             out.push(BlobUnmap {
                 revocation_id: rev_id,
                 grant,
@@ -1123,12 +1215,12 @@ impl GpuServiceBroker {
     #[inline]
     fn client_idx(&self, grant: ClientGrant) -> Result<usize, String> {
         if grant.service_generation != self.service_generation {
-            return Err(String::from("stale GPU service generation grant"));
+            return Err(cold_err_str("stale GPU service generation grant"));
         }
         self.client_index
             .get(&grant.client_generation)
             .copied()
-            .ok_or_else(|| String::from("stale or unknown GPU client grant"))
+            .ok_or_else(|| cold_err_str("stale or unknown GPU client grant"))
     }
 
     #[inline]

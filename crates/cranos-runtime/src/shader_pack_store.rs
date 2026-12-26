@@ -8,19 +8,17 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
-use crate::dev_loop::hex_encode_32;
-use crate::shader_handles::{CrnpStageKey, crnp_header, fnv1a64, lookup_crnp_key, parse_crnv};
+use crate::shader_handles::{CrnpStageKey, crnp_header, fnv1a64};
 use crate::wgsl_pipeline::{
-    MAX_ENTRY_POINT_LEN, ShaderStage, json_escape, validate_entry_identifier,
+    MAX_ENTRY_POINT_LEN, ShaderStage, json_escape_into, validate_entry_identifier,
 };
 
 /// Magic bytes identifying a persistent shader provenance store bank (`"CRNSHD01"`).
@@ -168,6 +166,52 @@ pub struct ShaderPackManifest {
     pub entries: Vec<ShaderProvenanceEntry>,
 }
 
+use crate::shader_handles::parse_crnv;
+
+fn stage_key_hash(key: CrnpStageKey) -> usize {
+    let h = key.source_hash
+        ^ key.overrides_hash.rotate_left(17)
+        ^ key.entry_hash.rotate_left(33);
+    (h ^ (h >> 32)) as usize
+}
+
+fn check_unique_keys_direct(
+    entries: &[ShaderProvenanceEntry],
+) -> Result<(), ShaderPackStoreError> {
+    if entries.len() <= 24 {
+        for (i, entry) in entries.iter().enumerate() {
+            let key = entry.stage_key();
+            if entries[..i].iter().any(|prev| prev.stage_key() == key) {
+                return Err(ShaderPackStoreError::InvalidManifest(format!(
+                    "duplicate CRNP stage key for '{}'",
+                    entry.entry_point
+                )));
+            }
+        }
+        return Ok(());
+    }
+    let mut table = [0u16; 512];
+    for (i, entry) in entries.iter().enumerate() {
+        let key = entry.stage_key();
+        let mut slot_idx = stage_key_hash(key) & 511;
+        loop {
+            let existing = table[slot_idx];
+            if existing == 0 {
+                table[slot_idx] = (i + 1) as u16;
+                break;
+            }
+            if entries[usize::from(existing - 1)].stage_key() == key {
+                return Err(ShaderPackStoreError::InvalidManifest(format!(
+                    "duplicate CRNP stage key for '{}'",
+                    entry.entry_point
+                )));
+            }
+            slot_idx = (slot_idx + 1) & 511;
+        }
+    }
+    Ok(())
+}
+
 impl ShaderPackManifest {
     /// Validates structural invariants without inspecting an external pack byte slice.
     pub fn validate_invariants(&self) -> Result<(), ShaderPackStoreError> {
@@ -196,7 +240,6 @@ impl ShaderPackManifest {
                 self.entries.len()
             )));
         }
-        let mut seen = BTreeSet::new();
         for entry in &self.entries {
             validate_entry_identifier(&entry.entry_point)
                 .map_err(|e| ShaderPackStoreError::InvalidManifest(format!("{e}")))?;
@@ -206,14 +249,8 @@ impl ShaderPackManifest {
                     entry.entry_point
                 )));
             }
-            if !seen.insert(entry.stage_key()) {
-                return Err(ShaderPackStoreError::InvalidManifest(format!(
-                    "duplicate CRNP stage key for '{}'",
-                    entry.entry_point
-                )));
-            }
         }
-        Ok(())
+        check_unique_keys_direct(&self.entries)
     }
 }
 
@@ -566,6 +603,13 @@ pub fn build_provenance_manifest(
             inputs.len()
         )));
     }
+    let table_end = 24usize
+        .checked_add(hdr.entry_count.checked_mul(32).ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(String::from("CRNP table overflow"))
+        })?)
+        .ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(String::from("CRNP table overflow"))
+        })?;
 
     let mut entries = Vec::with_capacity(inputs.len());
     for input in inputs {
@@ -577,12 +621,13 @@ pub fn build_provenance_manifest(
             overrides_hash: input.overrides_hash,
             entry_hash,
         };
-        let raw_crnv = lookup_crnp_key(pack_bytes, key).ok_or_else(|| {
-            ShaderPackStoreError::MissingArchiveEntry {
-                entry_point: String::from(input.entry_point),
-                source_hash: input.source_hash,
-            }
-        })?;
+        let raw_crnv =
+            lookup_crnp_v2_entry(pack_bytes, table_end, hdr.entry_count, key).ok_or_else(|| {
+                ShaderPackStoreError::MissingArchiveEntry {
+                    entry_point: String::from(input.entry_point),
+                    source_hash: input.source_hash,
+                }
+            })?;
         let blob = parse_crnv(raw_crnv).ok_or_else(|| {
             ShaderPackStoreError::InvalidCrnpArchive(format!(
                 "corrupt CRNV blob for '{}'",
@@ -629,6 +674,111 @@ pub fn build_provenance_manifest(
     Ok(manifest)
 }
 
+fn lookup_crnp_v2_entry(
+    pack: &[u8],
+    table_end: usize,
+    entry_count: usize,
+    key: CrnpStageKey,
+) -> Option<&[u8]> {
+    for i in 0..entry_count {
+        let base = 24 + i * 32;
+        let sh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
+        let oh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
+        let eh = u64::from_le_bytes(pack[base + 16..base + 24].try_into().ok()?);
+        if sh == key.source_hash && oh == key.overrides_hash && eh == key.entry_hash {
+            let off = u32::from_le_bytes(pack[base + 24..base + 28].try_into().ok()?) as usize;
+            let len = u32::from_le_bytes(pack[base + 28..base + 32].try_into().ok()?) as usize;
+            if off < table_end {
+                return None;
+            }
+            let end = off.checked_add(len)?;
+            return pack.get(off..end);
+        }
+    }
+    None
+}
+
+fn verify_pack_archive_header_and_entries<'a, I>(
+    pack_sha256: &[u8; 32],
+    target_sm: ShaderSmArch,
+    compiler_id: u64,
+    format_version: u32,
+    entry_count: usize,
+    entries: I,
+    pack_bytes: &[u8],
+) -> Result<(), ShaderPackStoreError>
+where
+    I: Iterator<Item = (CrnpStageKey, ShaderStage, &'a str, u64, [u8; 32])>,
+{
+    if sha256_bytes(pack_bytes) != *pack_sha256 {
+        return Err(ShaderPackStoreError::ArchiveDigestMismatch);
+    }
+    let hdr = crnp_header(pack_bytes).ok_or_else(|| {
+        ShaderPackStoreError::InvalidCrnpArchive(String::from("malformed CRNP header"))
+    })?;
+    if hdr.version != format_version {
+        return Err(ShaderPackStoreError::InvalidFormatVersion {
+            expected: format_version,
+            got: hdr.version,
+        });
+    }
+    if hdr.sm != target_sm.as_u32() {
+        return Err(ShaderPackStoreError::SmMismatch {
+            expected: target_sm.as_u32(),
+            got: hdr.sm,
+        });
+    }
+    if hdr.compiler_id != compiler_id {
+        return Err(ShaderPackStoreError::CompilerIdMismatch {
+            expected: compiler_id,
+            got: hdr.compiler_id,
+        });
+    }
+    if hdr.entry_count != entry_count {
+        return Err(ShaderPackStoreError::InvalidManifest(format!(
+            "archive entry count {} != manifest entries {}",
+            hdr.entry_count, entry_count
+        )));
+    }
+    let table_end = 24usize
+        .checked_add(hdr.entry_count.checked_mul(32).ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(String::from("CRNP table overflow"))
+        })?)
+        .ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(String::from("CRNP table overflow"))
+        })?;
+    for (stage_key, stage, entry_point, source_hash, sass_sha256) in entries {
+        let raw_crnv = lookup_crnp_v2_entry(pack_bytes, table_end, hdr.entry_count, stage_key)
+            .ok_or_else(|| ShaderPackStoreError::MissingArchiveEntry {
+                entry_point: String::from(entry_point),
+                source_hash,
+            })?;
+        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
+            ShaderPackStoreError::InvalidCrnpArchive(format!(
+                "corrupt CRNV blob for '{entry_point}'"
+            ))
+        })?;
+        if blob.sm != target_sm.as_u32() {
+            return Err(ShaderPackStoreError::SmMismatch {
+                expected: target_sm.as_u32(),
+                got: blob.sm,
+            });
+        }
+        if blob.stage != mesa_stage_for(stage) {
+            return Err(ShaderPackStoreError::InvalidCrnpArchive(format!(
+                "CRNV stage {} mismatch for '{entry_point}'",
+                blob.stage
+            )));
+        }
+        if sha256_bytes(raw_crnv) != sass_sha256 {
+            return Err(ShaderPackStoreError::SassDigestMismatch {
+                entry_point: String::from(entry_point),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Cryptographically verifies a [`ShaderPackManifest`] against raw `CRNP` v2 archive bytes,
 /// ensuring identical pack digest, header SM, compiler ID, entry count, and per-shader SASS SHA-256.
 pub fn verify_pack_manifest_and_archive(
@@ -636,69 +786,23 @@ pub fn verify_pack_manifest_and_archive(
     pack_bytes: &[u8],
 ) -> Result<(), ShaderPackStoreError> {
     manifest.validate_invariants()?;
-    if sha256_bytes(pack_bytes) != manifest.pack_sha256 {
-        return Err(ShaderPackStoreError::ArchiveDigestMismatch);
-    }
-    let hdr = crnp_header(pack_bytes).ok_or_else(|| {
-        ShaderPackStoreError::InvalidCrnpArchive(String::from("malformed CRNP header"))
-    })?;
-    if hdr.version != manifest.format_version {
-        return Err(ShaderPackStoreError::InvalidFormatVersion {
-            expected: manifest.format_version,
-            got: hdr.version,
-        });
-    }
-    if hdr.sm != manifest.target_sm.as_u32() {
-        return Err(ShaderPackStoreError::SmMismatch {
-            expected: manifest.target_sm.as_u32(),
-            got: hdr.sm,
-        });
-    }
-    if hdr.compiler_id != manifest.compiler_id {
-        return Err(ShaderPackStoreError::CompilerIdMismatch {
-            expected: manifest.compiler_id,
-            got: hdr.compiler_id,
-        });
-    }
-    if hdr.entry_count != manifest.entries.len() {
-        return Err(ShaderPackStoreError::InvalidManifest(format!(
-            "archive entry count {} != manifest entries {}",
-            hdr.entry_count,
-            manifest.entries.len()
-        )));
-    }
-    for entry in &manifest.entries {
-        let raw_crnv = lookup_crnp_key(pack_bytes, entry.stage_key()).ok_or_else(|| {
-            ShaderPackStoreError::MissingArchiveEntry {
-                entry_point: entry.entry_point.clone(),
-                source_hash: entry.source_hash,
-            }
-        })?;
-        let blob = parse_crnv(raw_crnv).ok_or_else(|| {
-            ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "corrupt CRNV blob for '{}'",
-                entry.entry_point
-            ))
-        })?;
-        if blob.sm != manifest.target_sm.as_u32() {
-            return Err(ShaderPackStoreError::SmMismatch {
-                expected: manifest.target_sm.as_u32(),
-                got: blob.sm,
-            });
-        }
-        if blob.stage != mesa_stage_for(entry.stage) {
-            return Err(ShaderPackStoreError::InvalidCrnpArchive(format!(
-                "CRNV stage {} mismatch for '{}'",
-                blob.stage, entry.entry_point
-            )));
-        }
-        if sha256_bytes(raw_crnv) != entry.sass_sha256 {
-            return Err(ShaderPackStoreError::SassDigestMismatch {
-                entry_point: entry.entry_point.clone(),
-            });
-        }
-    }
-    Ok(())
+    verify_pack_archive_header_and_entries(
+        &manifest.pack_sha256,
+        manifest.target_sm,
+        manifest.compiler_id,
+        manifest.format_version,
+        manifest.entries.len(),
+        manifest.entries.iter().map(|entry| {
+            (
+                entry.stage_key(),
+                entry.stage,
+                entry.entry_point.as_str(),
+                entry.source_hash,
+                entry.sass_sha256,
+            )
+        }),
+        pack_bytes,
+    )
 }
 
 /// Verifies 3 independent clean builds of a `CRNP` v2 shader pack for bit-for-bit determinism,
@@ -855,48 +959,6 @@ impl SmPackSlots {
             ActivePackSlot::Candidate => self.candidate.as_ref(),
         }
     }
-
-    fn validate_slot_coherence(&self, pinned_compiler_id: u64) -> Result<(), ShaderPackStoreError> {
-        let validate_one = |m: &ShaderPackManifest| -> Result<(), ShaderPackStoreError> {
-            m.validate_invariants()?;
-            if m.target_sm != self.sm {
-                return Err(ShaderPackStoreError::SmMismatch {
-                    expected: self.sm.as_u32(),
-                    got: m.target_sm.as_u32(),
-                });
-            }
-            if pinned_compiler_id != 0 && m.compiler_id != pinned_compiler_id {
-                return Err(ShaderPackStoreError::CompilerIdMismatch {
-                    expected: pinned_compiler_id,
-                    got: m.compiler_id,
-                });
-            }
-            Ok(())
-        };
-        if let Some(m) = &self.recovery {
-            validate_one(m)?;
-        }
-        if let Some(m) = &self.stable {
-            validate_one(m)?;
-        }
-        if let Some(m) = &self.candidate {
-            validate_one(m)?;
-        }
-        let active_ok = match self.active_slot {
-            ActivePackSlot::Empty => true,
-            ActivePackSlot::Recovery => self.recovery.is_some(),
-            ActivePackSlot::Stable => self.stable.is_some(),
-            ActivePackSlot::Candidate => self.candidate.is_some(),
-        };
-        if !active_ok {
-            return Err(ShaderPackStoreError::InvalidManifest(format!(
-                "active_slot '{}' points to absent manifest for {}",
-                self.active_slot.as_str(),
-                self.sm.name()
-            )));
-        }
-        Ok(())
-    }
 }
 
 /// Persistent multi-SM (`sm_75`, `sm_86`, `sm_89`) shader pack provenance and rollback ledger.
@@ -947,6 +1009,77 @@ impl ShaderPackStore {
             .sum()
     }
 
+    /// Formats deterministic store telemetry and multi-SM matrix status into `out` without
+    /// intermediate heap allocations once `out` has capacity.
+    pub fn write_status_json(
+        &self,
+        active_bank: Option<usize>,
+        unreadable_banks: usize,
+        corrupt_banks: usize,
+        store_unavailable: Option<&str>,
+        warnings: &[String],
+        out: &mut String,
+    ) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"magic\":\"CRNSHD01\",\"version\":{},\"generation\":{},\"pinned_compiler_id\":\"{:#018x}\",\"promotions\":{},\"rollbacks\":{},\"total_provenance_entries\":{},\"active_bank\":",
+            SHADER_STORE_VERSION,
+            self.generation,
+            self.pinned_compiler_id,
+            self.promotions,
+            self.rollbacks,
+            self.total_provenance_entries(),
+        );
+        match active_bank {
+            Some(bank) => {
+                let _ = write!(out, "{bank}");
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"unreadable_banks\":{unreadable_banks},\"corrupt_banks\":{corrupt_banks},\"store_unavailable\":",
+        );
+        match store_unavailable {
+            Some(msg) => {
+                out.push('"');
+                json_escape_into(msg, out);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"warnings\":[");
+        for (i, warn) in warnings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('"');
+            json_escape_into(warn, out);
+            out.push('"');
+        }
+        out.push_str("],\"matrix\":[");
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"sm\":{},\"arch\":\"{}\",\"active_slot\":\"{}\",\"recovery\":",
+                slot.sm.as_u32(),
+                slot.sm.name(),
+                slot.active_slot.as_str(),
+            );
+            write_manifest_summary_json(slot.recovery.as_ref(), out);
+            out.push_str(",\"stable\":");
+            write_manifest_summary_json(slot.stable.as_ref(), out);
+            out.push_str(",\"candidate\":");
+            write_manifest_summary_json(slot.candidate.as_ref(), out);
+            out.push('}');
+        }
+        out.push_str("]}\n");
+    }
+
     /// Formats deterministic store telemetry and multi-SM matrix status as compact JSON.
     pub fn to_status_json(
         &self,
@@ -956,58 +1089,47 @@ impl ShaderPackStore {
         store_unavailable: Option<&str>,
         warnings: &[String],
     ) -> String {
-        let mut out = format!(
-            "{{\"magic\":\"CRNSHD01\",\"version\":{},\"generation\":{},\"pinned_compiler_id\":\"{:#018x}\",\"promotions\":{},\"rollbacks\":{},\"total_provenance_entries\":{},\"active_bank\":{},\"unreadable_banks\":{},\"corrupt_banks\":{},\"store_unavailable\":{},\"warnings\":[",
-            SHADER_STORE_VERSION,
-            self.generation,
-            self.pinned_compiler_id,
-            self.promotions,
-            self.rollbacks,
-            self.total_provenance_entries(),
-            active_bank.map_or_else(|| String::from("null"), |b| format!("{b}")),
+        let mut out = String::with_capacity(1024);
+        self.write_status_json(
+            active_bank,
             unreadable_banks,
             corrupt_banks,
-            store_unavailable.map_or_else(
-                || String::from("null"),
-                |s| format!("\"{}\"", json_escape(s))
-            ),
+            store_unavailable,
+            warnings,
+            &mut out,
         );
-        for (i, warn) in warnings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push('"');
-            out.push_str(&json_escape(warn));
-            out.push('"');
-        }
-        out.push_str("],\"matrix\":[");
-        for (i, slot) in self.slots.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = core::fmt::write(
-                &mut out,
-                format_args!(
-                    "{{\"sm\":{},\"arch\":\"{}\",\"active_slot\":\"{}\",\"recovery\":{},\"stable\":{},\"candidate\":{}}}",
-                    slot.sm.as_u32(),
-                    slot.sm.name(),
-                    slot.active_slot.as_str(),
-                    manifest_summary_json(slot.recovery.as_ref()),
-                    manifest_summary_json(slot.stable.as_ref()),
-                    manifest_summary_json(slot.candidate.as_ref()),
-                ),
-            );
-        }
-        out.push_str("]}\n");
         out
     }
 
-    /// Encodes the store into a CRC32-authenticated `CRNSHD01` binary envelope.
-    pub fn encode(&self) -> Result<Vec<u8>, String> {
-        let mut out = Vec::with_capacity(512);
+    /// Encodes the store into a caller-supplied `CRNSHD01` byte buffer with zero heap allocations
+    /// once `out` has sufficient capacity.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        self.encode_with_generation_into(self.generation, out)
+    }
+
+    fn encode_with_generation_into(
+        &self,
+        generation: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let total_len = store_encoded_len(self)?;
+        if total_len > MAX_SHADER_STORE_BYTES {
+            return Err(format!(
+                "encoded shader pack store ({total_len} B) exceeds {MAX_SHADER_STORE_BYTES} B limit",
+            ));
+        }
+        for slot in &self.slots {
+            for opt in [&slot.recovery, &slot.stable, &slot.candidate] {
+                if let Some(man) = opt.as_ref() {
+                    man.validate_invariants().map_err(|e| format!("{e}"))?;
+                }
+            }
+        }
+        out.clear();
+        out.reserve(total_len);
         out.extend_from_slice(SHADER_STORE_MAGIC);
         out.extend_from_slice(&SHADER_STORE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
+        out.extend_from_slice(&generation.to_le_bytes());
         out.extend_from_slice(&self.pinned_compiler_id.to_le_bytes());
         out.extend_from_slice(&self.promotions.to_le_bytes());
         out.extend_from_slice(&self.rollbacks.to_le_bytes());
@@ -1015,114 +1137,394 @@ impl ShaderPackStore {
         for slot in &self.slots {
             out.extend_from_slice(&slot.sm.as_u32().to_le_bytes());
             out.push(slot.active_slot as u8);
-            encode_opt_manifest(&mut out, slot.recovery.as_ref())?;
-            encode_opt_manifest(&mut out, slot.stable.as_ref())?;
-            encode_opt_manifest(&mut out, slot.candidate.as_ref())?;
+            encode_opt_manifest(out, slot.recovery.as_ref());
+            encode_opt_manifest(out, slot.stable.as_ref());
+            encode_opt_manifest(out, slot.candidate.as_ref());
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
-        if out.len() > MAX_SHADER_STORE_BYTES {
-            return Err(format!(
-                "encoded shader pack store ({} B) exceeds {} B limit",
-                out.len(),
-                MAX_SHADER_STORE_BYTES
-            ));
-        }
+        Ok(())
+    }
+
+    /// Encodes the store into a CRC32-authenticated `CRNSHD01` binary envelope.
+    pub fn encode(&self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
         Ok(out)
+    }
+
+    /// Decodes and authenticates a `CRNSHD01` envelope into zero-copy borrowed views without
+    /// heap allocations.
+    pub fn decode_ref(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> {
+        decode_store_ref_inner(raw)
+    }
+
+    /// Decodes and authenticates a `CRNSHD01` binary envelope directly into `self`, reusing
+    /// existing `Vec` and `String` capacities across calls. Leaves `self` unchanged on error.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), String> {
+        let view = Self::decode_ref(raw)?;
+        self.generation = view.generation;
+        self.pinned_compiler_id = view.pinned_compiler_id;
+        self.promotions = view.promotions;
+        self.rollbacks = view.rollbacks;
+        for (dst, src) in self.slots.iter_mut().zip(view.slots.iter()) {
+            dst.sm = src.sm;
+            dst.active_slot = src.active_slot;
+            assign_opt_manifest(&mut dst.recovery, src.recovery);
+            assign_opt_manifest(&mut dst.stable, src.stable);
+            assign_opt_manifest(&mut dst.candidate, src.candidate);
+        }
+        Ok(())
     }
 
     /// Decodes and authenticates a `CRNSHD01` binary envelope (magic, version, CRC32, and SM matrix).
     pub fn decode(raw: &[u8]) -> Result<Self, String> {
-        const MIN_STORE_BYTES: usize = 8 + 4 + 8 + 8 + 8 + 8 + 4 + 4;
-        if raw.len() < MIN_STORE_BYTES || raw.len() > MAX_SHADER_STORE_BYTES {
-            return Err(String::from("shader store blob length out of bounds"));
-        }
-        let body = &raw[..raw.len() - 4];
-        let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
-        if crc32_ieee(body) != expected_crc {
-            return Err(String::from("shader store CRC32 mismatch"));
-        }
-        let mut cur = StoreCursor::new(body);
-        if cur.take(8)? != SHADER_STORE_MAGIC {
-            return Err(String::from("shader store magic mismatch"));
-        }
-        let version = cur.u32()?;
-        if version != SHADER_STORE_VERSION {
-            return Err(format!("unsupported shader store version {version}"));
-        }
-        let generation = cur.u64()?;
-        let pinned_compiler_id = cur.u64()?;
-        let promotions = cur.u64()?;
-        let rollbacks = cur.u64()?;
-        let slot_count = cur.u32()? as usize;
-        if slot_count != 3 {
-            return Err(format!("expected 3 SM matrix slots, got {slot_count}"));
-        }
-
-        let mut slots = [
-            SmPackSlots::new(ShaderSmArch::Sm75),
-            SmPackSlots::new(ShaderSmArch::Sm86),
-            SmPackSlots::new(ShaderSmArch::Sm89),
-        ];
-        let mut seen = [false; 3];
-        for _ in 0..slot_count {
-            let sm_raw = cur.u32()?;
-            let sm = ShaderSmArch::from_u32(sm_raw).map_err(|e| format!("{e}"))?;
-            let idx = sm.matrix_index();
-            if seen[idx] {
-                return Err(format!("duplicate SM matrix slot {}", sm.name()));
-            }
-            seen[idx] = true;
-            let active_slot = ActivePackSlot::from_u8(cur.u8()?)
-                .ok_or_else(|| String::from("invalid ActivePackSlot discriminant"))?;
-            let recovery = decode_opt_manifest(&mut cur)?;
-            let stable = decode_opt_manifest(&mut cur)?;
-            let candidate = decode_opt_manifest(&mut cur)?;
-            let s = SmPackSlots {
-                sm,
-                recovery,
-                stable,
-                candidate,
-                active_slot,
-            };
-            s.validate_slot_coherence(pinned_compiler_id)
-                .map_err(|e| format!("{e}"))?;
-            slots[idx] = s;
-        }
-        if cur.remaining() != 0 {
-            return Err(String::from("trailing bytes in shader store envelope"));
-        }
-        Ok(Self {
-            generation,
-            pinned_compiler_id,
-            promotions,
-            rollbacks,
-            slots,
-        })
+        let view = Self::decode_ref(raw)?;
+        Ok(view.to_owned_store())
     }
 }
 
-fn manifest_summary_json(m: Option<&ShaderPackManifest>) -> String {
-    match m {
-        None => String::from("null"),
-        Some(man) => format!(
-            "{{\"pack_sha256\":\"{}\",\"toolchain_sha256\":\"{}\",\"compiler_id\":\"{:#018x}\",\"format_version\":{},\"entries\":{},\"offline_linux_free\":{}}}",
-            hex_encode_32(&man.pack_sha256),
-            hex_encode_32(&man.toolchain_sha256),
-            man.compiler_id,
-            man.format_version,
-            man.entry_count,
-            man.offline_linux_free,
-        ),
+/// Zero-copy borrowed view of one provenance entry decoded from `CRNSHD01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderProvenanceEntryRef<'a> {
+    pub wgsl_sha256: [u8; 32],
+    pub naga_ir_sha256: [u8; 32],
+    pub source_hash: u64,
+    pub overrides_hash: u64,
+    pub sass_sha256: [u8; 32],
+    pub stage: ShaderStage,
+    pub entry_point: &'a str,
+    pub entry_hash: u64,
+}
+
+impl ShaderProvenanceEntryRef<'_> {
+    /// Returns the `CRNP` v2 stage key matching this provenance record.
+    pub const fn stage_key(&self) -> CrnpStageKey {
+        CrnpStageKey {
+            source_hash: self.source_hash,
+            overrides_hash: self.overrides_hash,
+            entry_hash: self.entry_hash,
+        }
+    }
+
+    fn matches_owned(&self, owned: &ShaderProvenanceEntry) -> bool {
+        self.wgsl_sha256 == owned.wgsl_sha256
+            && self.naga_ir_sha256 == owned.naga_ir_sha256
+            && self.source_hash == owned.source_hash
+            && self.overrides_hash == owned.overrides_hash
+            && self.sass_sha256 == owned.sass_sha256
+            && self.stage == owned.stage
+            && self.entry_point == owned.entry_point
+            && self.entry_hash == owned.entry_hash
     }
 }
 
-fn encode_opt_manifest(out: &mut Vec<u8>, m: Option<&ShaderPackManifest>) -> Result<(), String> {
+/// Zero-copy borrowed view of one manifest decoded from `CRNSHD01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderPackManifestRef<'a> {
+    pub pack_sha256: [u8; 32],
+    pub target_sm: ShaderSmArch,
+    pub compiler_id: u64,
+    pub toolchain_sha256: [u8; 32],
+    pub format_version: u32,
+    pub entry_count: u32,
+    pub offline_linux_free: bool,
+    entries_bytes: &'a [u8],
+}
+
+impl<'a> ShaderPackManifestRef<'a> {
+    /// Returns the number of shader provenance entries in this manifest.
+    pub const fn entry_count(&self) -> usize {
+        self.entry_count as usize
+    }
+
+    /// Iterates provenance entries sequentially without heap allocations.
+    pub fn entries(&self) -> impl Iterator<Item = ShaderProvenanceEntryRef<'a>> + '_ {
+        ManifestEntriesIter {
+            cur: StoreCursor::new(self.entries_bytes),
+            remaining: self.entry_count as usize,
+        }
+    }
+
+    /// Looks up an entry matching `key` without allocating.
+    pub fn find_entry(&self, key: CrnpStageKey) -> Option<ShaderProvenanceEntryRef<'a>> {
+        self.entries().find(|e| e.stage_key() == key)
+    }
+
+    /// Cryptographically verifies this borrowed manifest against raw `CRNP` v2 archive bytes
+    /// without heap allocations on valid packs.
+    pub fn verify_against_archive(&self, pack_bytes: &[u8]) -> Result<(), ShaderPackStoreError> {
+        verify_pack_archive_header_and_entries(
+            &self.pack_sha256,
+            self.target_sm,
+            self.compiler_id,
+            self.format_version,
+            self.entry_count as usize,
+            self.entries().map(|entry| {
+                (
+                    entry.stage_key(),
+                    entry.stage,
+                    entry.entry_point,
+                    entry.source_hash,
+                    entry.sass_sha256,
+                )
+            }),
+            pack_bytes,
+        )
+    }
+
+    /// Converts this borrowed manifest into an owned [`ShaderPackManifest`].
+    pub fn to_owned_manifest(&self) -> ShaderPackManifest {
+        let mut entries = Vec::with_capacity(self.entry_count as usize);
+        for entry in self.entries() {
+            entries.push(ShaderProvenanceEntry {
+                wgsl_sha256: entry.wgsl_sha256,
+                naga_ir_sha256: entry.naga_ir_sha256,
+                source_hash: entry.source_hash,
+                overrides_hash: entry.overrides_hash,
+                sass_sha256: entry.sass_sha256,
+                stage: entry.stage,
+                entry_point: String::from(entry.entry_point),
+                entry_hash: entry.entry_hash,
+            });
+        }
+        ShaderPackManifest {
+            pack_sha256: self.pack_sha256,
+            target_sm: self.target_sm,
+            compiler_id: self.compiler_id,
+            toolchain_sha256: self.toolchain_sha256,
+            format_version: self.format_version,
+            entry_count: self.entry_count,
+            offline_linux_free: self.offline_linux_free,
+            entries,
+        }
+    }
+
+    fn matches_owned(&self, owned: &ShaderPackManifest) -> bool {
+        if self.pack_sha256 != owned.pack_sha256
+            || self.target_sm != owned.target_sm
+            || self.compiler_id != owned.compiler_id
+            || self.toolchain_sha256 != owned.toolchain_sha256
+            || self.format_version != owned.format_version
+            || self.entry_count != owned.entry_count
+            || self.offline_linux_free != owned.offline_linux_free
+            || self.entries().count() != owned.entries.len()
+        {
+            return false;
+        }
+        self.entries()
+            .zip(owned.entries.iter())
+            .all(|(r, o)| r.matches_owned(o))
+    }
+}
+
+struct ManifestEntriesIter<'a> {
+    cur: StoreCursor<'a>,
+    remaining: usize,
+}
+
+impl<'a> Iterator for ManifestEntriesIter<'a> {
+    type Item = ShaderProvenanceEntryRef<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        read_entry_ref_unchecked(&mut self.cur)
+    }
+}
+
+/// Zero-copy borrowed compatibility slots for one SM target decoded from `CRNSHD01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmPackSlotsRef<'a> {
+    pub sm: ShaderSmArch,
+    pub recovery: Option<ShaderPackManifestRef<'a>>,
+    pub stable: Option<ShaderPackManifestRef<'a>>,
+    pub candidate: Option<ShaderPackManifestRef<'a>>,
+    pub active_slot: ActivePackSlot,
+}
+
+impl<'a> SmPackSlotsRef<'a> {
+    /// Returns the currently active borrowed manifest for `sm`, if populated.
+    pub const fn active_manifest(&self) -> Option<ShaderPackManifestRef<'a>> {
+        match self.active_slot {
+            ActivePackSlot::Empty => None,
+            ActivePackSlot::Recovery => self.recovery,
+            ActivePackSlot::Stable => self.stable,
+            ActivePackSlot::Candidate => self.candidate,
+        }
+    }
+
+    fn matches_owned(&self, owned: &SmPackSlots) -> bool {
+        self.sm == owned.sm
+            && self.active_slot == owned.active_slot
+            && match_opt_manifest(self.recovery, owned.recovery.as_ref())
+            && match_opt_manifest(self.stable, owned.stable.as_ref())
+            && match_opt_manifest(self.candidate, owned.candidate.as_ref())
+    }
+}
+
+/// Zero-copy borrowed multi-SM store view decoded from `CRNSHD01`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderPackStoreRef<'a> {
+    pub generation: u64,
+    pub pinned_compiler_id: u64,
+    pub promotions: u64,
+    pub rollbacks: u64,
+    pub slots: [SmPackSlotsRef<'a>; 3],
+}
+
+impl<'a> ShaderPackStoreRef<'a> {
+    /// Returns an immutable borrowed view of the compatibility slots for `sm`.
+    pub const fn slot(&self, sm: ShaderSmArch) -> &SmPackSlotsRef<'a> {
+        &self.slots[sm.matrix_index()]
+    }
+
+    /// Converts this borrowed store view into an owned [`ShaderPackStore`].
+    pub fn to_owned_store(&self) -> ShaderPackStore {
+        let map_slot = |s: &SmPackSlotsRef<'a>| SmPackSlots {
+            sm: s.sm,
+            recovery: s.recovery.map(|m| m.to_owned_manifest()),
+            stable: s.stable.map(|m| m.to_owned_manifest()),
+            candidate: s.candidate.map(|m| m.to_owned_manifest()),
+            active_slot: s.active_slot,
+        };
+        ShaderPackStore {
+            generation: self.generation,
+            pinned_compiler_id: self.pinned_compiler_id,
+            promotions: self.promotions,
+            rollbacks: self.rollbacks,
+            slots: [
+                map_slot(&self.slots[0]),
+                map_slot(&self.slots[1]),
+                map_slot(&self.slots[2]),
+            ],
+        }
+    }
+
+    fn matches_store(&self, expected: &ShaderPackStore, expected_generation: u64) -> bool {
+        self.generation == expected_generation
+            && self.pinned_compiler_id == expected.pinned_compiler_id
+            && self.promotions == expected.promotions
+            && self.rollbacks == expected.rollbacks
+            && self
+                .slots
+                .iter()
+                .zip(expected.slots.iter())
+                .all(|(r, o)| r.matches_owned(o))
+    }
+}
+
+fn match_opt_manifest(r: Option<ShaderPackManifestRef<'_>>, o: Option<&ShaderPackManifest>) -> bool {
+    match (r, o) {
+        (None, None) => true,
+        (Some(rv), Some(ov)) => rv.matches_owned(ov),
+        _ => false,
+    }
+}
+
+fn assign_opt_manifest(dst: &mut Option<ShaderPackManifest>, src: Option<ShaderPackManifestRef<'_>>) {
+    let Some(src_man) = src else {
+        *dst = None;
+        return;
+    };
+    let Some(existing) = dst.as_mut() else {
+        *dst = Some(src_man.to_owned_manifest());
+        return;
+    };
+    existing.pack_sha256 = src_man.pack_sha256;
+    existing.target_sm = src_man.target_sm;
+    existing.compiler_id = src_man.compiler_id;
+    existing.toolchain_sha256 = src_man.toolchain_sha256;
+    existing.format_version = src_man.format_version;
+    existing.entry_count = src_man.entry_count;
+    existing.offline_linux_free = src_man.offline_linux_free;
+    let count = src_man.entry_count as usize;
+    let existing_len = existing.entries.len();
+    for (reuse_idx, entry) in src_man.entries().enumerate() {
+        if reuse_idx < existing_len {
+            let slot = &mut existing.entries[reuse_idx];
+            slot.wgsl_sha256 = entry.wgsl_sha256;
+            slot.naga_ir_sha256 = entry.naga_ir_sha256;
+            slot.source_hash = entry.source_hash;
+            slot.overrides_hash = entry.overrides_hash;
+            slot.sass_sha256 = entry.sass_sha256;
+            slot.stage = entry.stage;
+            slot.entry_point.clear();
+            slot.entry_point.push_str(entry.entry_point);
+            slot.entry_hash = entry.entry_hash;
+        } else {
+            existing.entries.push(ShaderProvenanceEntry {
+                wgsl_sha256: entry.wgsl_sha256,
+                naga_ir_sha256: entry.naga_ir_sha256,
+                source_hash: entry.source_hash,
+                overrides_hash: entry.overrides_hash,
+                sass_sha256: entry.sass_sha256,
+                stage: entry.stage,
+                entry_point: String::from(entry.entry_point),
+                entry_hash: entry.entry_hash,
+            });
+        }
+    }
+    existing.entries.truncate(count);
+}
+
+fn manifest_encoded_len(m: &ShaderPackManifest) -> usize {
+    let entries_bytes: usize = m
+        .entries
+        .iter()
+        .map(|e| 32 + 32 + 8 + 8 + 32 + 1 + 2 + e.entry_point.len() + 8)
+        .sum();
+    1 + 32 + 4 + 8 + 32 + 4 + 4 + 1 + entries_bytes
+}
+
+fn store_encoded_len(store: &ShaderPackStore) -> Result<usize, String> {
+    let mut total = 8usize + 4 + 8 + 8 + 8 + 8 + 4 + 4;
+    for slot in &store.slots {
+        total += 4 + 1;
+        for opt in [&slot.recovery, &slot.stable, &slot.candidate] {
+            total = total
+                .checked_add(opt.as_ref().map_or(1, manifest_encoded_len))
+                .ok_or_else(|| String::from("shader store size overflow"))?;
+        }
+    }
+    Ok(total)
+}
+
+fn write_hex_32_into(bytes: &[u8; 32], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    if let Ok(hex) = core::str::from_utf8(&buf) {
+        out.push_str(hex);
+    }
+}
+
+fn write_manifest_summary_json(m: Option<&ShaderPackManifest>, out: &mut String) {
+    let Some(man) = m else {
+        out.push_str("null");
+        return;
+    };
+    out.push_str("{\"pack_sha256\":\"");
+    write_hex_32_into(&man.pack_sha256, out);
+    out.push_str("\",\"toolchain_sha256\":\"");
+    write_hex_32_into(&man.toolchain_sha256, out);
+    let _ = write!(
+        out,
+        "\",\"compiler_id\":\"{:#018x}\",\"format_version\":{},\"entries\":{},\"offline_linux_free\":{}}}",
+        man.compiler_id, man.format_version, man.entry_count, man.offline_linux_free,
+    );
+}
+
+fn encode_opt_manifest(out: &mut Vec<u8>, m: Option<&ShaderPackManifest>) {
     let Some(man) = m else {
         out.push(0);
-        return Ok(());
+        return;
     };
-    man.validate_invariants().map_err(|e| format!("{e}"))?;
     out.push(1);
     out.extend_from_slice(&man.pack_sha256);
     out.extend_from_slice(&man.target_sm.as_u32().to_le_bytes());
@@ -1142,10 +1544,170 @@ fn encode_opt_manifest(out: &mut Vec<u8>, m: Option<&ShaderPackManifest>) -> Res
         out.extend_from_slice(entry.entry_point.as_bytes());
         out.extend_from_slice(&entry.entry_hash.to_le_bytes());
     }
+}
+
+fn read_stage_u8(byte: u8) -> Result<ShaderStage, String> {
+    match byte as u32 {
+        MESA_STAGE_VERTEX => Ok(ShaderStage::Vertex),
+        MESA_STAGE_FRAGMENT => Ok(ShaderStage::Fragment),
+        MESA_STAGE_COMPUTE => Ok(ShaderStage::Compute),
+        other => Err(format!("invalid shader stage byte {other}")),
+    }
+}
+
+fn read_entry_ref_unchecked<'a>(cur: &mut StoreCursor<'a>) -> Option<ShaderProvenanceEntryRef<'a>> {
+    let wgsl_sha256 = cur.hash32().ok()?;
+    let naga_ir_sha256 = cur.hash32().ok()?;
+    let source_hash = cur.u64().ok()?;
+    let overrides_hash = cur.u64().ok()?;
+    let sass_sha256 = cur.hash32().ok()?;
+    let stage = read_stage_u8(cur.u8().ok()?).ok()?;
+    let entry_point = cur.str_slice(MAX_ENTRY_POINT_LEN).ok()?;
+    let entry_hash = cur.u64().ok()?;
+    Some(ShaderProvenanceEntryRef {
+        wgsl_sha256,
+        naga_ir_sha256,
+        source_hash,
+        overrides_hash,
+        sass_sha256,
+        stage,
+        entry_point,
+        entry_hash,
+    })
+}
+
+fn read_stage_key_at(buf: &[u8], record_off: usize) -> CrnpStageKey {
+    let source_hash = u64::from_le_bytes(buf[record_off + 64..record_off + 72].try_into().unwrap());
+    let overrides_hash =
+        u64::from_le_bytes(buf[record_off + 72..record_off + 80].try_into().unwrap());
+    let name_len =
+        usize::from(u16::from_le_bytes(buf[record_off + 113..record_off + 115].try_into().unwrap()));
+    let eh_off = record_off + 115 + name_len;
+    let entry_hash = u64::from_le_bytes(buf[eh_off..eh_off + 8].try_into().unwrap());
+    CrnpStageKey {
+        source_hash,
+        overrides_hash,
+        entry_hash,
+    }
+}
+
+fn check_unique_keys_ref(
+    buf: &[u8],
+    offsets: &[u32],
+    new_key: CrnpStageKey,
+    new_entry_point: &str,
+) -> Result<(), String> {
+    if offsets
+        .iter()
+        .any(|&off| read_stage_key_at(buf, off as usize) == new_key)
+    {
+        return Err(format!(
+            "{}",
+            ShaderPackStoreError::InvalidManifest(format!(
+                "duplicate CRNP stage key for '{new_entry_point}'"
+            ))
+        ));
+    }
     Ok(())
 }
 
-fn decode_opt_manifest(cur: &mut StoreCursor<'_>) -> Result<Option<ShaderPackManifest>, String> {
+fn validate_manifest_ref_coherence(
+    sm: ShaderSmArch,
+    pinned_compiler_id: u64,
+    active_slot: ActivePackSlot,
+    recovery: Option<ShaderPackManifestRef<'_>>,
+    stable: Option<ShaderPackManifestRef<'_>>,
+    candidate: Option<ShaderPackManifestRef<'_>>,
+) -> Result<(), ShaderPackStoreError> {
+    let check = |m: ShaderPackManifestRef<'_>| -> Result<(), ShaderPackStoreError> {
+        if m.target_sm != sm {
+            return Err(ShaderPackStoreError::SmMismatch {
+                expected: sm.as_u32(),
+                got: m.target_sm.as_u32(),
+            });
+        }
+        if pinned_compiler_id != 0 && m.compiler_id != pinned_compiler_id {
+            return Err(ShaderPackStoreError::CompilerIdMismatch {
+                expected: pinned_compiler_id,
+                got: m.compiler_id,
+            });
+        }
+        Ok(())
+    };
+    if let Some(m) = recovery {
+        check(m)?;
+    }
+    if let Some(m) = stable {
+        check(m)?;
+    }
+    if let Some(m) = candidate {
+        check(m)?;
+    }
+    let active_ok = match active_slot {
+        ActivePackSlot::Empty => true,
+        ActivePackSlot::Recovery => recovery.is_some(),
+        ActivePackSlot::Stable => stable.is_some(),
+        ActivePackSlot::Candidate => candidate.is_some(),
+    };
+    if !active_ok {
+        return Err(ShaderPackStoreError::InvalidManifest(format!(
+            "active_slot '{}' points to absent manifest for {}",
+            active_slot.as_str(),
+            sm.name()
+        )));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check_unique_keys_ref_large(
+    entries_slice: &[u8],
+    offsets: &mut [u32; MAX_MANIFEST_ENTRIES],
+    entry_starts_count: usize,
+) -> Result<(), String> {
+    let mut hash_table = [0u16; 512];
+    let mut cur = StoreCursor::new(entries_slice);
+    for i in 0..entry_starts_count {
+        let rel_start = cur.pos;
+        let _ = cur.hash32()?;
+        let _ = cur.hash32()?;
+        let source_hash = cur.u64()?;
+        let overrides_hash = cur.u64()?;
+        let _ = cur.hash32()?;
+        let _ = cur.u8()?;
+        let entry_point = cur.str_slice(MAX_ENTRY_POINT_LEN)?;
+        let entry_hash = cur.u64()?;
+        offsets[i] = rel_start as u32;
+        let key = CrnpStageKey {
+            source_hash,
+            overrides_hash,
+            entry_hash,
+        };
+        let mut slot_idx = stage_key_hash(key) & 511;
+        loop {
+            let existing = hash_table[slot_idx];
+            if existing == 0 {
+                hash_table[slot_idx] = (i + 1) as u16;
+                break;
+            }
+            let prev_off = offsets[usize::from(existing - 1)] as usize;
+            if read_stage_key_at(entries_slice, prev_off) == key {
+                return Err(format!(
+                    "{}",
+                    ShaderPackStoreError::InvalidManifest(format!(
+                        "duplicate CRNP stage key for '{entry_point}'"
+                    ))
+                ));
+            }
+            slot_idx = (slot_idx + 1) & 511;
+        }
+    }
+    Ok(())
+}
+
+fn decode_opt_manifest_ref<'a>(
+    cur: &mut StoreCursor<'a>,
+) -> Result<Option<ShaderPackManifestRef<'a>>, String> {
     match cur.u8()? {
         0 => Ok(None),
         1 => {
@@ -1160,33 +1722,68 @@ fn decode_opt_manifest(cur: &mut StoreCursor<'_>) -> Result<Option<ShaderPackMan
                 return Err(format!("manifest entry count {count} out of range"));
             }
             let offline_linux_free = cur.bool()?;
-            let mut entries = Vec::with_capacity(count);
-            for _ in 0..count {
-                let wgsl_sha256 = cur.hash32()?;
-                let naga_ir_sha256 = cur.hash32()?;
+            if format_version != 2 {
+                return Err(format!(
+                    "{}",
+                    ShaderPackStoreError::InvalidFormatVersion {
+                        expected: 2,
+                        got: format_version,
+                    }
+                ));
+            }
+            if compiler_id == 0 {
+                return Err(format!("{}", ShaderPackStoreError::CompilerIdUnpinnedOrZero));
+            }
+            if !offline_linux_free {
+                return Err(format!("{}", ShaderPackStoreError::LinuxDependencyPresent));
+            }
+
+            let entries_start = cur.pos;
+            let mut small_offsets = [0u32; 24];
+
+            for i in 0..count {
+                let rel_start = cur.pos - entries_start;
+                let _wgsl = cur.hash32()?;
+                let _naga = cur.hash32()?;
                 let source_hash = cur.u64()?;
                 let overrides_hash = cur.u64()?;
-                let sass_sha256 = cur.hash32()?;
-                let stage = match cur.u8()? as u32 {
-                    MESA_STAGE_VERTEX => ShaderStage::Vertex,
-                    MESA_STAGE_FRAGMENT => ShaderStage::Fragment,
-                    MESA_STAGE_COMPUTE => ShaderStage::Compute,
-                    other => return Err(format!("invalid shader stage byte {other}")),
-                };
-                let entry_point = cur.string(MAX_ENTRY_POINT_LEN)?;
+                let _sass = cur.hash32()?;
+                let _stage = read_stage_u8(cur.u8()?)?;
+                let entry_point = cur.str_slice(MAX_ENTRY_POINT_LEN)?;
                 let entry_hash = cur.u64()?;
-                entries.push(ShaderProvenanceEntry {
-                    wgsl_sha256,
-                    naga_ir_sha256,
-                    source_hash,
-                    overrides_hash,
-                    sass_sha256,
-                    stage,
-                    entry_point,
-                    entry_hash,
-                });
+
+                validate_entry_identifier(entry_point).map_err(|e| {
+                    format!("{}", ShaderPackStoreError::InvalidManifest(format!("{e}")))
+                })?;
+                if entry_hash != fnv1a64(entry_point.as_bytes()) {
+                    return Err(format!(
+                        "{}",
+                        ShaderPackStoreError::InvalidManifest(format!(
+                            "entry_hash mismatch for '{entry_point}'"
+                        ))
+                    ));
+                }
+                if count <= 24 {
+                    let key = CrnpStageKey {
+                        source_hash,
+                        overrides_hash,
+                        entry_hash,
+                    };
+                    check_unique_keys_ref(
+                        &cur.buf[entries_start..],
+                        &small_offsets[..i],
+                        key,
+                        entry_point,
+                    )?;
+                    small_offsets[i] = rel_start as u32;
+                }
             }
-            let man = ShaderPackManifest {
+            let entries_bytes = &cur.buf[entries_start..cur.pos];
+            if count > 24 {
+                let mut large_offsets = [0u32; MAX_MANIFEST_ENTRIES];
+                check_unique_keys_ref_large(entries_bytes, &mut large_offsets, count)?;
+            }
+            Ok(Some(ShaderPackManifestRef {
                 pack_sha256,
                 target_sm,
                 compiler_id,
@@ -1194,13 +1791,93 @@ fn decode_opt_manifest(cur: &mut StoreCursor<'_>) -> Result<Option<ShaderPackMan
                 format_version,
                 entry_count,
                 offline_linux_free,
-                entries,
-            };
-            man.validate_invariants().map_err(|e| format!("{e}"))?;
-            Ok(Some(man))
+                entries_bytes,
+            }))
         }
         other => Err(format!("invalid optional manifest tag {other}")),
     }
+}
+
+fn decode_store_ref_inner(raw: &[u8]) -> Result<ShaderPackStoreRef<'_>, String> {
+    const MIN_STORE_BYTES: usize = 8 + 4 + 8 + 8 + 8 + 8 + 4 + 4;
+    if raw.len() < MIN_STORE_BYTES || raw.len() > MAX_SHADER_STORE_BYTES {
+        return Err(String::from("shader store blob length out of bounds"));
+    }
+    let body = &raw[..raw.len() - 4];
+    let expected_crc = u32::from_le_bytes(raw[raw.len() - 4..].try_into().unwrap());
+    if crc32_ieee(body) != expected_crc {
+        return Err(String::from("shader store CRC32 mismatch"));
+    }
+    let mut cur = StoreCursor::new(body);
+    if cur.take(8)? != SHADER_STORE_MAGIC {
+        return Err(String::from("shader store magic mismatch"));
+    }
+    let version = cur.u32()?;
+    if version != SHADER_STORE_VERSION {
+        return Err(format!("unsupported shader store version {version}"));
+    }
+    let generation = cur.u64()?;
+    let pinned_compiler_id = cur.u64()?;
+    let promotions = cur.u64()?;
+    let rollbacks = cur.u64()?;
+    let slot_count = cur.u32()? as usize;
+    if slot_count != 3 {
+        return Err(format!("expected 3 SM matrix slots, got {slot_count}"));
+    }
+
+    let empty_slot = |sm| SmPackSlotsRef {
+        sm,
+        recovery: None,
+        stable: None,
+        candidate: None,
+        active_slot: ActivePackSlot::Empty,
+    };
+    let mut slots = [
+        empty_slot(ShaderSmArch::Sm75),
+        empty_slot(ShaderSmArch::Sm86),
+        empty_slot(ShaderSmArch::Sm89),
+    ];
+    let mut seen = [false; 3];
+    for _ in 0..slot_count {
+        let sm_raw = cur.u32()?;
+        let sm = ShaderSmArch::from_u32(sm_raw).map_err(|e| format!("{e}"))?;
+        let idx = sm.matrix_index();
+        if seen[idx] {
+            return Err(format!("duplicate SM matrix slot {}", sm.name()));
+        }
+        seen[idx] = true;
+        let active_slot = ActivePackSlot::from_u8(cur.u8()?)
+            .ok_or_else(|| String::from("invalid ActivePackSlot discriminant"))?;
+        let recovery = decode_opt_manifest_ref(&mut cur)?;
+        let stable = decode_opt_manifest_ref(&mut cur)?;
+        let candidate = decode_opt_manifest_ref(&mut cur)?;
+        validate_manifest_ref_coherence(
+            sm,
+            pinned_compiler_id,
+            active_slot,
+            recovery,
+            stable,
+            candidate,
+        )
+        .map_err(|e| format!("{e}"))?;
+        slots[idx] = SmPackSlotsRef {
+            sm,
+            recovery,
+            stable,
+            candidate,
+            active_slot,
+        };
+    }
+    if cur.remaining() != 0 {
+        return Err(String::from("trailing bytes in shader store envelope"));
+    }
+    Ok(ShaderPackStoreRef {
+        generation,
+        pinned_compiler_id,
+        promotions,
+        rollbacks,
+        slots,
+    })
 }
 
 struct StoreCursor<'a> {
@@ -1252,15 +1929,13 @@ impl<'a> StoreCursor<'a> {
         Ok(self.take(32)?.try_into().unwrap())
     }
 
-    fn string(&mut self, max_len: usize) -> Result<String, String> {
+    fn str_slice(&mut self, max_len: usize) -> Result<&'a str, String> {
         let len = usize::from(u16::from_le_bytes(self.take(2)?.try_into().unwrap()));
         if len > max_len {
             return Err(format!("shader store string len {len} > {max_len}"));
         }
         let bytes = self.take(len)?;
-        let s = core::str::from_utf8(bytes)
-            .map_err(|_| String::from("non-UTF-8 string in shader store"))?;
-        Ok(String::from(s))
+        core::str::from_utf8(bytes).map_err(|_| String::from("non-UTF-8 string in shader store"))
     }
 }
 
@@ -1357,7 +2032,8 @@ struct WriteAttempt<'a> {
     target_bank: usize,
     active_bank: Option<usize>,
     expected_prev_gen: u64,
-    committed: &'a ShaderPackStore,
+    expected_next_gen: u64,
+    staged: &'a ShaderPackStore,
     encoded: &'a [u8],
     recover_if_committed: bool,
 }
@@ -1371,13 +2047,13 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
     let target_name = SHADER_STORE_BANKS[target_bank];
     let target_read = io.read_bank(target_name);
     if let Ok(Some(bytes)) = &target_read
-        && let Ok(parsed) = ShaderPackStore::decode(bytes)
+        && let Ok(parsed) = ShaderPackStore::decode_ref(bytes)
     {
         if attempt.recover_if_committed
             && bytes.as_slice() == attempt.encoded
-            && parsed == *attempt.committed
+            && parsed.matches_store(attempt.staged, attempt.expected_next_gen)
         {
-            return Ok((target_bank, attempt.committed.generation));
+            return Ok((target_bank, attempt.expected_next_gen));
         }
         if parsed.generation > attempt.expected_prev_gen {
             return Err(ShaderStorePersistError::Ambiguous(format!(
@@ -1389,7 +2065,7 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
 
     let target_not_committed = match target_read {
         Ok(None) => true,
-        Ok(Some(bytes)) => match ShaderPackStore::decode(&bytes) {
+        Ok(Some(bytes)) => match ShaderPackStore::decode_ref(&bytes) {
             Err(_) => true,
             Ok(parsed) => parsed.generation <= attempt.expected_prev_gen,
         },
@@ -1405,7 +2081,7 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
         Some(prev_bank) => {
             let prev_name = SHADER_STORE_BANKS[prev_bank];
             match io.read_bank(prev_name) {
-                Ok(Some(bytes)) => match ShaderPackStore::decode(&bytes) {
+                Ok(Some(bytes)) => match ShaderPackStore::decode_ref(&bytes) {
                     Ok(parsed) if parsed.generation == attempt.expected_prev_gen => {
                         Err(ShaderStorePersistError::AbortedClean(cause))
                     }
@@ -1429,7 +2105,7 @@ fn reconcile_after_write<IO: ShaderStoreIo>(
             let other_bank = 1 - target_bank;
             match io.read_bank(SHADER_STORE_BANKS[other_bank]) {
                 Ok(None) => Err(ShaderStorePersistError::AbortedClean(cause)),
-                Ok(Some(bytes)) => match ShaderPackStore::decode(&bytes) {
+                Ok(Some(bytes)) => match ShaderPackStore::decode_ref(&bytes) {
                     Err(_) => Err(ShaderStorePersistError::AbortedClean(cause)),
                     Ok(parsed) if parsed.generation <= attempt.expected_prev_gen => {
                         Err(ShaderStorePersistError::AbortedClean(cause))
@@ -1462,7 +2138,7 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
     let target_name = SHADER_STORE_BANKS[target_bank];
     match io.read_bank(target_name) {
         Ok(Some(existing)) => {
-            if let Ok(parsed) = ShaderPackStore::decode(&existing)
+            if let Ok(parsed) = ShaderPackStore::decode_ref(&existing)
                 && parsed.generation > expected_prev_gen
             {
                 return Err(ShaderStorePersistError::AbortedClean(format!(
@@ -1482,17 +2158,17 @@ pub fn commit_store_to<IO: ShaderStoreIo>(
     let next_gen = expected_prev_gen.checked_add(1).ok_or_else(|| {
         ShaderStorePersistError::AbortedClean(String::from("shader store generation overflow"))
     })?;
-    let mut committed = staged.clone();
-    committed.generation = next_gen;
-    let encoded = committed
-        .encode()
+    let mut encoded = Vec::new();
+    staged
+        .encode_with_generation_into(next_gen, &mut encoded)
         .map_err(ShaderStorePersistError::AbortedClean)?;
 
     let mut attempt = WriteAttempt {
         target_bank,
         active_bank,
         expected_prev_gen,
-        committed: &committed,
+        expected_next_gen: next_gen,
+        staged,
         encoded: &encoded,
         recover_if_committed: true,
     };

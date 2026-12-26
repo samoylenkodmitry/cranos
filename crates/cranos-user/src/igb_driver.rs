@@ -12,6 +12,9 @@ use cranos_runtime::driver_sdk::{
     PciDmaInfo,
 };
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
+use cranos_runtime::ld_userdrv_zygote_hotpath::{
+    IgbInfoView, write_drv_rc_err_into, write_igb_info_into, write_mac_colon_hex_into,
+};
 
 use crate::virtio_pci::{dma_read_inline, dma_write_inline, svc_poll_into, svc_reply_inline};
 use crate::{pci_dma_info, pci_mmio_read, pci_mmio_write, sys};
@@ -556,13 +559,6 @@ impl IgbNic {
         let _ = pci_mmio_read(self.mmio_h, IGB_ICR, 4);
         let _ = pci_mmio_write(self.mmio_h, IGB_EICR, 4, 0xFFFF_FFFF);
     }
-
-    fn format_mac(&self) -> String {
-        format!(
-            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
-            self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
-        )
-    }
 }
 
 /// One-shot trial probe for Intel 82576 (`igb`): checks capability bounds, reads MAC, performs
@@ -633,7 +629,8 @@ pub(crate) fn run_pci_igb_probe(
         nic.shutdown();
         return 201;
     }
-    let mac_str = nic.format_mac();
+    let mut mac_str = String::with_capacity(17);
+    write_mac_colon_hex_into(&mut mac_str, nic.mac);
     let link = u8::from(nic.link_up());
     nic.shutdown();
     println!(
@@ -661,6 +658,7 @@ pub(crate) fn run_service_igb(
 
     let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
     let mut rx_buf = [0u8; MAX_ETH_FRAME];
+    let mut reply_buf = String::with_capacity(192);
     loop {
         let (req_id, payload_len) = match svc_poll_into(&mut buf) {
             Ok(v) => v,
@@ -671,18 +669,18 @@ pub(crate) fn run_service_igb(
         };
         let payload = &buf[SVC_IPC_HDR_LEN..SVC_IPC_HDR_LEN + payload_len];
         if payload == b"info" {
-            let reply = format!(
-                "IGB_INFO mac={} link={} devid={:#06x} iova={:#x} mapped={} tx={} rx={} irqs={}",
-                nic.format_mac(),
-                u8::from(nic.link_up()),
-                nic.info.bdf_devid,
-                nic.info.iova_base,
-                nic.info.mapped_bytes,
-                nic.tx_frames,
-                nic.rx_frames,
-                nic.total_irqs
-            );
-            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+            let view = IgbInfoView {
+                mac: nic.mac,
+                link_up: nic.link_up(),
+                bdf_devid: nic.info.bdf_devid,
+                iova_base: nic.info.iova_base,
+                mapped_bytes: nic.info.mapped_bytes,
+                tx_frames: nic.tx_frames,
+                rx_frames: nic.rx_frames,
+                total_irqs: nic.total_irqs,
+            };
+            write_igb_info_into(&mut reply_buf, &view);
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                 nic.shutdown();
                 return rc;
             }
@@ -716,8 +714,8 @@ pub(crate) fn run_service_igb(
                     }
                 }
                 Err(NicError::Recoverable(rc)) => {
-                    let msg = format!("IGB_XFER_ERR rc={rc}");
-                    if let Err(r) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                    write_drv_rc_err_into(&mut reply_buf, "IGB_XFER_ERR", rc);
+                    if let Err(r) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
                         nic.shutdown();
                         return r;
                     }
@@ -725,8 +723,8 @@ pub(crate) fn run_service_igb(
                 Err(NicError::Fatal(rc)) => {
                     // Uncertain hardware/ring ownership: send error reply and exit immediately so
                     // the kernel supervisor tears down grants and performs hardware PCIe FLR.
-                    let msg = format!("IGB_FATAL_ERR rc={rc}");
-                    let _ = svc_reply_inline(req_id, -1, msg.as_bytes());
+                    write_drv_rc_err_into(&mut reply_buf, "IGB_FATAL_ERR", rc);
+                    let _ = svc_reply_inline(req_id, -1, reply_buf.as_bytes());
                     nic.shutdown();
                     return rc;
                 }

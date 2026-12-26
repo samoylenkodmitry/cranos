@@ -11,6 +11,9 @@ use core::arch::asm;
 
 use cranos_runtime::driver_sdk::GrantInfoEntry;
 use cranos_runtime::driver_service::{SVC_IPC_HDR_LEN, SVC_MAX_PAYLOAD_LEN};
+use cranos_runtime::ld_userdrv_zygote_hotpath::{
+    VgpuInfoView, write_vgpu_hex_resp_into, write_vgpu_info_into, write_vgpu_render_ok_into,
+};
 
 use crate::virtio_pci::{
     VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE, VirtioModernQueue, dma_read_inline, dma_write_inline,
@@ -446,6 +449,7 @@ pub(crate) fn run_service_vgpu(
         Err(rc) => return rc,
     };
     let mut buf = [0u8; SVC_IPC_HDR_LEN + SVC_MAX_PAYLOAD_LEN];
+    let mut reply_buf = String::with_capacity(192);
 
     loop {
         let (req_id, payload_len) = match svc_poll_into(&mut buf) {
@@ -465,17 +469,17 @@ pub(crate) fn run_service_vgpu(
         };
         let trimmed = text.trim();
         if trimmed == "info" {
-            let reply = format!(
-                "VGPU_INFO devid={:#06x} display={}x{} scanouts={} frames={} active_res={} irqs={}",
-                gpu.queue.info.bdf_devid,
-                gpu.display_w,
-                gpu.display_h,
-                gpu.num_scanouts,
-                gpu.frames_rendered,
-                gpu.active_res_id,
-                gpu.queue.total_irqs
-            );
-            if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+            let view = VgpuInfoView {
+                bdf_devid: gpu.queue.info.bdf_devid,
+                display_w: gpu.display_w,
+                display_h: gpu.display_h,
+                num_scanouts: gpu.num_scanouts,
+                frames_rendered: gpu.frames_rendered,
+                active_res_id: gpu.active_res_id,
+                total_irqs: gpu.queue.total_irqs,
+            };
+            write_vgpu_info_into(&mut reply_buf, &view);
+            if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                 gpu.shutdown();
                 return rc;
             }
@@ -499,18 +503,22 @@ pub(crate) fn run_service_vgpu(
             };
             match gpu.render_bands(top_rgb, bot_rgb) {
                 Ok((res_id, fnv, irqs)) => {
-                    let reply = format!(
-                        "VGPU_RENDER_OK res={res_id} frames={} hash={fnv:016x} irqs={irqs} total_irqs={}",
-                        gpu.frames_rendered, gpu.queue.total_irqs
+                    write_vgpu_render_ok_into(
+                        &mut reply_buf,
+                        res_id,
+                        gpu.frames_rendered,
+                        fnv,
+                        irqs,
+                        gpu.queue.total_irqs,
                     );
-                    if let Err(rc) = svc_reply_inline(req_id, 0, reply.as_bytes()) {
+                    if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }
                 }
                 Err(GpuError::Recoverable(ty)) => {
-                    let msg = format!("VGPU_ERR_PROTO resp={ty:#x}");
-                    if let Err(rc) = svc_reply_inline(req_id, -1, msg.as_bytes()) {
+                    write_vgpu_hex_resp_into(&mut reply_buf, "VGPU_ERR_PROTO", ty);
+                    if let Err(rc) = svc_reply_inline(req_id, -1, reply_buf.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }
@@ -529,8 +537,8 @@ pub(crate) fn run_service_vgpu(
                     }
                 }
                 Err(GpuError::Recoverable(ty)) => {
-                    let msg = format!("VGPU_BAD_RES_REJECTED resp={ty:#x}");
-                    if let Err(rc) = svc_reply_inline(req_id, 0, msg.as_bytes()) {
+                    write_vgpu_hex_resp_into(&mut reply_buf, "VGPU_BAD_RES_REJECTED", ty);
+                    if let Err(rc) = svc_reply_inline(req_id, 0, reply_buf.as_bytes()) {
                         gpu.shutdown();
                         return rc;
                     }

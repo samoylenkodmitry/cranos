@@ -1,12 +1,15 @@
 //! Brings the files of a program to the disk when it ends. The rules are in the runtime.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    classify_last_save_reply, write_last_save_late_body_into, write_last_save_late_title_into,
+    write_last_save_refused_body_into, write_last_save_refused_title_into,
+};
 use cranos_runtime::last_save::{LastSaves, Outcome, Refusal, Saved, Service};
 use cranos_runtime::storage_rpc::RpcTicket;
 use cranos_runtime::surface::Binding;
 use cranos_runtime::unsaved_files::end_of;
-use cranos_runtime::vfs_bridge::{STATUS_EAGAIN, STATUS_OK};
 
 use crate::cpu::now_nanos;
 use crate::shell_ui::Shared;
@@ -27,12 +30,8 @@ impl Service for Disks {
     }
 
     fn answer(&mut self, ticket: RpcTicket) -> Option<Result<bool, i16>> {
-        Some(match storage_bridge::poll_vfs2_rpc(ticket)? {
-            Ok(reply) if reply.status == STATUS_OK => Ok(true),
-            Ok(reply) if reply.status != STATUS_EAGAIN => Err(reply.status),
-            // Without an answer the service can also be gone. The next question finds that out.
-            _ => Ok(false),
-        })
+        let status = storage_bridge::poll_vfs2_rpc(ticket)?.map(|reply| reply.status);
+        Some(classify_last_save_reply(status))
     }
 
     fn leave(&mut self, ticket: RpcTicket) {
@@ -116,13 +115,25 @@ fn report(shared: &Shared, saved: &Saved) {
         }
         Outcome::Refused(status) => {
             crate::kprintln!("[last-save] '{program}': {vol} refused changes with status {status}");
-            let text = |disk: &str| format!("{disk} did not take the last changes. Files can be missing.");
-            (format!("{program} could not save"), text)
+            let mut title = String::new();
+            write_last_save_refused_title_into(&mut title, program);
+            let text = |disk: &str| {
+                let mut body = String::new();
+                write_last_save_refused_body_into(&mut body, disk);
+                body
+            };
+            (title, text)
         }
         Outcome::Late => {
             crate::kprintln!("[last-save] '{program}': {vol} still writes after {ms} ms");
-            let text = |disk: &str| format!("{disk} is slow and does not have the last changes yet. Keep the power on.");
-            (format!("{program} still saves"), text)
+            let mut title = String::new();
+            write_last_save_late_title_into(&mut title, program);
+            let text = |disk: &str| {
+                let mut body = String::new();
+                write_last_save_late_body_into(&mut body, disk);
+                body
+            };
+            (title, text)
         }
     };
     if !hidden {

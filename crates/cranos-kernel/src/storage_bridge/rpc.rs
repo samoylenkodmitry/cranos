@@ -4,18 +4,13 @@
 
 use crate::sync::SpinMutex;
 use core::sync::atomic::{AtomicU32, Ordering};
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    RPC_STATE_ABORTED, RPC_STATE_IDLE, RPC_STATE_IN_FLIGHT, RPC_STATE_REPLY_READY,
+    RPC_STATE_REQUEST_READY, rpc_abort_preserves_reply, rpc_can_submit, rpc_next_state_after_poll,
+    rpc_poll_should_wait,
+};
 use cranos_runtime::storage_rpc::{StorageMailboxOps, VfsMessage};
 use cranos_runtime::vfs_bridge::STATUS_EIO;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-enum RpcState {
-    Idle = 0,
-    RequestReady = 1,
-    InFlight = 2,
-    ReplyReady = 3,
-    Aborted = 4,
-}
 
 struct Frame {
     generation: u64,
@@ -48,7 +43,7 @@ pub(super) struct RpcMailbox {
 impl RpcMailbox {
     pub(super) const fn new() -> Self {
         Self {
-            state: AtomicU32::new(RpcState::Aborted as u32),
+            state: AtomicU32::new(RPC_STATE_ABORTED),
             frame: SpinMutex::new(Frame::empty(0)),
         }
     }
@@ -56,7 +51,7 @@ impl RpcMailbox {
     pub(super) fn start(&self, generation: u64) {
         let mut frame = self.frame.lock();
         *frame = Frame::empty(generation);
-        self.state.store(RpcState::Idle as u32, Ordering::Release);
+        self.state.store(RPC_STATE_IDLE, Ordering::Release);
     }
 
     /// The service has ended. The caller still gets a reply that is here.
@@ -65,22 +60,19 @@ impl RpcMailbox {
         if frame.generation != generation {
             return;
         }
-        frame.ended = self.state.load(Ordering::Relaxed) == RpcState::ReplyReady as u32;
+        frame.ended = rpc_abort_preserves_reply(self.state.load(Ordering::Relaxed));
         if !frame.ended {
-            self.state
-                .store(RpcState::Aborted as u32, Ordering::Release);
+            self.state.store(RPC_STATE_ABORTED, Ordering::Release);
         }
     }
 
     pub(super) fn pending(&self) -> bool {
-        self.state.load(Ordering::SeqCst) == RpcState::RequestReady as u32
+        self.state.load(Ordering::SeqCst) == RPC_STATE_REQUEST_READY
     }
 
     pub(super) fn submit(&self, generation: u64, op: u16, data: VfsMessage) -> Result<(), i16> {
         let mut frame = self.frame.lock();
-        if frame.generation != generation
-            || self.state.load(Ordering::Relaxed) != RpcState::Idle as u32
-        {
+        if !rpc_can_submit(frame.generation, generation, self.state.load(Ordering::Relaxed)) {
             return Err(STATUS_EIO);
         }
         frame.op = op;
@@ -89,7 +81,7 @@ impl RpcMailbox {
         // that flag before its final pending() check. Order both pairs so
         // at least one CPU observes the other CPU's store.
         self.state
-            .store(RpcState::RequestReady as u32, Ordering::SeqCst);
+            .store(RPC_STATE_REQUEST_READY, Ordering::SeqCst);
         Ok(())
     }
 
@@ -111,8 +103,7 @@ impl RpcMailbox {
         };
         let delivered = deliver(frame.op, data)?;
         frame.data = None;
-        self.state
-            .store(RpcState::InFlight as u32, Ordering::Release);
+        self.state.store(RPC_STATE_IN_FLIGHT, Ordering::Release);
         Ok(Some(delivered))
     }
 
@@ -123,12 +114,11 @@ impl RpcMailbox {
         if core::mem::take(&mut frame.discard_reply) {
             return false;
         }
-        if self.state.load(Ordering::Relaxed) != RpcState::InFlight as u32 {
+        if self.state.load(Ordering::Relaxed) != RPC_STATE_IN_FLIGHT {
             return false;
         }
         frame.data = reply.and_then(|(op, data)| (op == frame.op).then_some(data));
-        self.state
-            .store(RpcState::ReplyReady as u32, Ordering::Release);
+        self.state.store(RPC_STATE_REPLY_READY, Ordering::Release);
         frame.data.is_some()
     }
 
@@ -136,27 +126,25 @@ impl RpcMailbox {
     /// aborted until a new storage VM starts.
     pub(super) fn poll(&self, generation: u64, expired: bool) -> Option<Result<VfsMessage, i16>> {
         let state = self.state.load(Ordering::Acquire);
-        if !expired
-            && (state == RpcState::RequestReady as u32 || state == RpcState::InFlight as u32)
-        {
+        if rpc_poll_should_wait(state, expired) {
             return None;
         }
         let mut frame = self.frame.lock();
         let state = self.state.load(Ordering::Relaxed);
-        if frame.generation != generation || state == RpcState::Aborted as u32 {
+        if frame.generation != generation || state == RPC_STATE_ABORTED {
             return Some(Err(STATUS_EIO));
         }
-        let result = if state == RpcState::ReplyReady as u32 {
+        let result = if state == RPC_STATE_REPLY_READY {
             frame.data.take().ok_or(STATUS_EIO)
         } else {
-            if state == RpcState::InFlight as u32 {
+            if state == RPC_STATE_IN_FLIGHT {
                 frame.discard_reply = true;
             }
             frame.data = None;
             Err(STATUS_EIO)
         };
-        let next = if frame.ended { RpcState::Aborted } else { RpcState::Idle };
-        self.state.store(next as u32, Ordering::Release);
+        let next = rpc_next_state_after_poll(frame.ended);
+        self.state.store(next, Ordering::Release);
         Some(result)
     }
 }

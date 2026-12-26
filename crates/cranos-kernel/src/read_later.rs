@@ -6,6 +6,9 @@ use core::future::{Future, poll_fn};
 use core::pin::{Pin, pin};
 use core::task::Poll;
 
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    clamp_disk_read_range, read_later_should_settle,
+};
 use cranos_runtime::read_later::{Answers, Parts, Question, Request};
 use cranos_runtime::storage_rpc::VfsMessage;
 
@@ -59,7 +62,13 @@ pub async fn all<F: Future>(looks: impl Iterator<Item = F>) -> Vec<F::Output> {
         if looks.iter().all(|(_, found)| found.is_some()) { Poll::Ready(()) } else { Poll::Pending }
     })
     .await;
-    looks.into_iter().filter_map(|(_, found)| found).collect()
+    let mut out = Vec::with_capacity(looks.len());
+    for (_, found) in looks {
+        if let Some(value) = found {
+            out.push(value);
+        }
+    }
+    out
 }
 
 /// Ends a read of a disk that gives no answer. The driver keeps its buffer until the disk is done.
@@ -90,10 +99,14 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
         for question in open {
             match question {
                 Question::Disk(range) => {
-                    let size = nvme::disk_info(range.disk).map_or(0, |disk| disk.total_sectors * disk.sector_size as u64);
-                    let end = (range.at + range.len as u64).min(size);
-                    can_change |= crate::fat32::holds(range.disk, range.at..end);
-                    let mut data = vec![0; end.saturating_sub(range.at) as usize];
+                    let (total_sectors, sector_size) =
+                        nvme::disk_info(range.disk).map_or((0, 0), |disk| {
+                            (disk.total_sectors, disk.sector_size as u64)
+                        });
+                    let clamped =
+                        clamp_disk_read_range(range.at, range.len, total_sectors, sector_size);
+                    can_change |= crate::fat32::holds(range.disk, range.at..clamped.end);
+                    let mut data = vec![0; clamped.len];
                     let done = match OpenDisk::new(range.disk) {
                         Ok(mut disk) if skips_silent => {
                             unless_silent(range.disk, disk.read_later(range.at, &mut data)).await
@@ -113,7 +126,7 @@ async fn run<T>(mut reader: impl FnMut() -> T, skips_silent: bool) -> T {
         }
         if can_change && writes != crate::fat32::writes() {
             restarts += 1;
-            if restarts > RESTARTS {
+            if read_later_should_settle(restarts, RESTARTS) {
                 crate::fat32::settled().await;
             }
             (answers, writes) = (Answers::default(), crate::fat32::writes());

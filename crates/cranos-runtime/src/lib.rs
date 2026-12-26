@@ -187,6 +187,7 @@ pub mod kernel_guest;
 pub mod kernel_session_docs_hotpath;
 pub mod kernel_policy_tail_hotpath;
 pub mod kernel_wregs_gsp_nvbg_vrb_hotpath;
+pub mod kernel_queues_rpc_svc_hotpath;
 pub mod kernel_zim_config_hotpath;
 pub mod kept_memory;
 pub mod keyboard;

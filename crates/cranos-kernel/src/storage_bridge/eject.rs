@@ -1,8 +1,11 @@
 //! Non-blocking manual eject state and its handoff to shutdown (`LastEject`).
 
 use alloc::string::String;
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    check_may_eject, select_last_eject_generation,
+};
 use cranos_runtime::session_end::Disks;
-use cranos_runtime::storage_rpc::{EJECT_STILL_SAVES, Eject, RpcTicket, VfsMessage, eject_result};
+use cranos_runtime::storage_rpc::{Eject, RpcTicket, VfsMessage, eject_result};
 
 /// Live state snapshot of one storage service inspected during eject transitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,24 +45,19 @@ pub struct LastEject {
 /// Generation that a newly started [`LastEject`] tracks: the live generation when running,
 /// or the unreaped manual eject's generation when the guest exited earlier in the same pass.
 pub const fn last_eject_generation(live_generation: u64, pending_user_eject_gen: u64) -> u64 {
-    if live_generation != 0 { live_generation } else { pending_user_eject_gen }
+    select_last_eject_generation(live_generation, pending_user_eject_gen)
 }
 
 /// Checks whether a new eject RPC may be submitted for `view`.
 pub fn may_eject(view: ServiceView, user_eject_gen: u64) -> Result<(), String> {
-    if view.stopping {
-        return Err(String::from("The storage service is stopping already."));
-    }
-    if !view.ready {
-        return Err(String::from("The storage service is not ready. Try again in a moment."));
-    }
-    if view.eject_received {
-        return Err(String::from(EJECT_STILL_SAVES));
-    }
-    if user_eject_gen != 0 && user_eject_gen == view.generation {
-        return Err(String::from("The storage service is ejecting already."));
-    }
-    Ok(())
+    check_may_eject(
+        view.ready,
+        view.stopping,
+        view.eject_received,
+        view.generation,
+        user_eject_gen,
+    )
+    .map_err(String::from)
 }
 
 /// Resolves an `OP_SYNC_UNMOUNT` reply for `generation` against the live `view`.
@@ -126,7 +124,10 @@ pub fn step_last_eject(
         *last = LastEject { generation: view.generation, ticket: None, fault: None };
     }
     match last.ticket {
-        None if !user_eject_pending && may_eject(view, 0).is_ok() => {
+        None if !user_eject_pending
+            && check_may_eject(view.ready, view.stopping, view.eject_received, view.generation, 0)
+                .is_ok() =>
+        {
             LastStep::Submit(view.generation)
         }
         None => LastStep::Pump,

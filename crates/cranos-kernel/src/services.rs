@@ -2,6 +2,10 @@
 //! supervisor mappings. A request never contains an address or a run ID.
 use crate::{hda, private_volume::PrivateFiles, sync::SpinMutex};
 use alloc::vec::Vec;
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    AudioOutputErrKind, encode_ipc_reply_status, map_audio_output_err_code,
+    validate_ipc_request_len,
+};
 use cranos_runtime::lifecycle::allocate_id;
 use cranos_runtime::service_ipc::{
     BrokerTelemetry, CameraFrame, GrantId, IpcCodecError, RevocationSummary, SERVICE_IPC_HEADER_LEN,
@@ -60,10 +64,12 @@ fn reply(result: Result<(), hda::OutputError>) -> service::Result<u64> {
     use hda::OutputError;
     match result {
         Ok(()) => Ok(service::OK),
-        Err(OutputError::Invalid) => Err(service::INVALID),
-        Err(OutputError::Unavailable) => Err(service::UNAVAILABLE),
-        Err(OutputError::Busy) => Err(audio::BUSY),
-        Err(OutputError::Timeout) => Err(service::IO),
+        Err(OutputError::Invalid) => Err(map_audio_output_err_code(AudioOutputErrKind::Invalid)),
+        Err(OutputError::Unavailable) => {
+            Err(map_audio_output_err_code(AudioOutputErrKind::Unavailable))
+        }
+        Err(OutputError::Busy) => Err(map_audio_output_err_code(AudioOutputErrKind::Busy)),
+        Err(OutputError::Timeout) => Err(map_audio_output_err_code(AudioOutputErrKind::Timeout)),
     }
 }
 
@@ -107,17 +113,24 @@ impl Services {
     /// Dispatches one versioned `cranos-abi` service IPC frame inside `buf[..len]` and writes
     /// the serialized reply back into `buf`, returning `service::OK | reply_len` on success.
     pub fn ipc_request(&mut self, len: usize, buf: &mut [u8]) -> u64 {
-        if !(SERVICE_IPC_HEADER_LEN..=SERVICE_IPC_MAX_FRAME).contains(&len) || len > buf.len() {
+        if !validate_ipc_request_len(len, buf.len(), SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME) {
             return service::INVALID;
         }
         let Ok(reply) = dispatch_ring3_ipc(self.ipc_proc_id, &buf[..len]) else {
             return service::INVALID;
         };
-        if reply.len() > buf.len() || reply.len() > service::LENGTH as usize {
-            return service::FULL;
-        }
+        let status = match encode_ipc_reply_status(
+            reply.len(),
+            buf.len(),
+            service::OK,
+            service::FULL,
+            service::LENGTH,
+        ) {
+            Ok(status) => status,
+            Err(full) => return full,
+        };
         buf[..reply.len()].copy_from_slice(&reply);
-        service::OK | (reply.len() as u64 & service::LENGTH)
+        status
     }
 
     pub fn file_request(

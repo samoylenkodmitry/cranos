@@ -3,6 +3,10 @@
 //! Only the queue in `bulk.rs` has several outstanding commands.
 use super::cpu;
 use core::sync::atomic::{Ordering, fence};
+use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
+    NVME_NO_NAMESPACE_ERR, advance_nvme_cq_cursor, advance_nvme_sq_tail, decode_nvme_cqe_words,
+    nvme_cqe_phase_matches, pack_nvme_cdw0_cid,
+};
 use cranos_runtime::nvme_recovery::{CommandIds, Fault};
 
 pub(super) const Q_DEPTH: usize = 32;
@@ -52,27 +56,24 @@ pub(super) struct Completion {
 }
 
 /// The controller has no namespace with the number of the command.
-pub(super) const NO_NAMESPACE: &str = "NVMe namespace does not exist";
-/// The generic status "Invalid Namespace or Format".
-const INVALID_NAMESPACE: u32 = 0x0B;
+pub(super) const NO_NAMESPACE: &str = NVME_NO_NAMESPACE_ERR;
 
 /// The controller publishes an entry with its phase bit. A volatile read of
 /// the whole entry can fetch an old result before it sees the new phase.
 pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -> Option<Completion> {
     let status = word(3);
-    if ((status >> 16) & 1 != 0) != phase {
+    if !nvme_cqe_phase_matches(status, phase) {
         return None;
     }
     // The DMA buffer is coherent on x86. Keep all payload loads after the phase check.
     fence(Ordering::Acquire);
+    let dw2 = word(2);
+    let dw0 = if (status >> 17) == 0 { word(0) } else { 0 };
+    let decoded = decode_nvme_cqe_words(dw0, dw2, status);
     Some(Completion {
-        cid: status as u16,
-        queue: (word(2) >> 16) as u16,
-        result: match status >> 17 {
-            0 => Ok(word(0)),
-            fault if fault & 0x7FF == INVALID_NAMESPACE => Err(NO_NAMESPACE),
-            _ => Err("NVMe command failed"),
-        },
+        cid: decoded.cid,
+        queue: decoded.queue,
+        result: decoded.result,
     })
 }
 
@@ -170,13 +171,13 @@ impl NvmeQueue {
         while is_taken(cid) {
             cid = self.ids.next();
         }
-        cmd.cdw0 = (cmd.cdw0 & 0xFFFF) | ((cid as u32) << 16);
+        cmd.cdw0 = pack_nvme_cdw0_cid(cmd.cdw0, cid);
 
         unsafe {
             let sq_slot = (self.sq_phys as *mut NvmeCmd).add(self.sq_tail);
             sq_slot.write_volatile(cmd);
         }
-        self.sq_tail = (self.sq_tail + 1) % Q_DEPTH;
+        self.sq_tail = advance_nvme_sq_tail(self.sq_tail, Q_DEPTH);
         fence(Ordering::SeqCst);
         unsafe {
             (self.sq_db as *mut u32).write_volatile(self.sq_tail as u32);
@@ -201,11 +202,8 @@ impl NvmeQueue {
             // SAFETY: the completion ring stays mapped and cq_head is below Q_DEPTH.
             unsafe { (&raw const (*entry)[index]).read_volatile() }
         })?;
-        self.cq_head += 1;
-        if self.cq_head == Q_DEPTH {
-            self.cq_head = 0;
-            self.cq_phase = !self.cq_phase;
-        }
+        (self.cq_head, self.cq_phase) =
+            advance_nvme_cq_cursor(self.cq_head, self.cq_phase, Q_DEPTH);
         fence(Ordering::SeqCst);
         unsafe {
             (self.cq_db as *mut u32).write_volatile(self.cq_head as u32);

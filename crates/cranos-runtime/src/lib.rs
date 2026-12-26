@@ -69,6 +69,7 @@ pub mod windows_container;
 pub mod work_state;
 pub mod frame_pacer;
 pub mod frame_pool;
+pub mod fs_hotpath;
 pub mod futex;
 pub mod generated_app;
 #[forbid(unsafe_code)]

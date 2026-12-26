@@ -20,6 +20,10 @@ use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayout
 use cranos_runtime::guest_request::{Link, link_page};
 use cranos_runtime::intent::KeptOpen;
 use cranos_runtime::linux_app;
+use cranos_runtime::live_surface_batch::{
+    LiveRenderJson, LiveSessionJsonRow, LiveTimingJson, SmallCopyBatch, V2WindowJsonRow,
+    write_live_render_json, write_live_session_json, write_live_timing_json, write_v2_window_json,
+};
 use cranos_runtime::render::{Backend, Stats};
 use cranos_runtime::session_end::View;
 use cranos_runtime::silence::{self, Next, Questions, Seen, Why};
@@ -36,6 +40,7 @@ use cranos_shell::controls::Action;
 use cranos_shell::theme::palette;
 use alloc::rc::Rc;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static NEXT_V2_HOST_WINDOW_ID: AtomicU64 = AtomicU64::new(1000);
@@ -1092,17 +1097,74 @@ pub fn present_v2(id: Binding, desc: &PresentV2, pixels: Vec<u8>) -> u64 {
     }
 }
 
-/// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
-/// active guest sessions (for multi-window compositing and CranVR lifted windows). The windows of a
-/// closed guest are not among them.
-pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+struct V2SyncScratch {
+    snaps: Vec<V2WindowSnapshot>,
+    ids: Vec<HostWindowId>,
+    closed: Vec<Binding>,
+    snap_labels: Vec<String>,
+    newly_mapped: Vec<HostWindowId>,
+    frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)>,
+}
+
+impl V2SyncScratch {
+    const fn new() -> Self {
+        Self {
+            snaps: Vec::new(),
+            ids: Vec::new(),
+            closed: Vec::new(),
+            snap_labels: Vec::new(),
+            newly_mapped: Vec::new(),
+            frames_to_build: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::new())
+    }
+
+    fn put(&mut self, mut returned: Self) {
+        const MAX_CAP: usize = 64;
+        returned.snaps.clear();
+        returned.ids.clear();
+        returned.closed.clear();
+        returned.snap_labels.clear();
+        returned.newly_mapped.clear();
+        returned.frames_to_build.clear();
+        if returned.snaps.capacity() > MAX_CAP {
+            returned.snaps.shrink_to(MAX_CAP);
+        }
+        if returned.ids.capacity() > MAX_CAP {
+            returned.ids.shrink_to(MAX_CAP);
+        }
+        if returned.closed.capacity() > MAX_CAP {
+            returned.closed.shrink_to(MAX_CAP);
+        }
+        if returned.snap_labels.capacity() > MAX_CAP {
+            returned.snap_labels.shrink_to(MAX_CAP);
+        }
+        if returned.newly_mapped.capacity() > MAX_CAP {
+            returned.newly_mapped.shrink_to(MAX_CAP);
+        }
+        if returned.frames_to_build.capacity() > MAX_CAP {
+            returned.frames_to_build.shrink_to(MAX_CAP);
+        }
+        if self.snaps.capacity() <= returned.snaps.capacity() {
+            *self = returned;
+        }
+    }
+}
+
+static V2_SYNC_SCRATCH: SpinMutex<V2SyncScratch> = SpinMutex::new(V2SyncScratch::new());
+
+fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostWindowId>) {
+    out.clear();
     let now = cpu::now_nanos();
     let mut slot = windows();
-    let mut out = Vec::new();
     for w in slot.items.iter_mut().filter(|w| !w.leaves) {
         let binding = w.channel.id;
-        let ids: Vec<HostWindowId> = w.v2.windows().iter().map(|v| v.host_id).collect();
-        for hid in ids {
+        ids.clear();
+        ids.extend(w.v2.windows().iter().map(|v| v.host_id));
+        for &hid in ids.iter() {
             let front = w.v2.latch_front(hid);
             if !w.v2.opens(hid, now) {
                 continue;
@@ -1131,6 +1193,15 @@ pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
             }
         }
     }
+}
+
+/// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
+/// active guest sessions (for multi-window compositing and CranVR lifted windows). The windows of a
+/// closed guest are not among them.
+pub fn v2_windows_snapshot() -> Vec<V2WindowSnapshot> {
+    let mut out = Vec::new();
+    let mut ids = Vec::new();
+    v2_windows_snapshot_into(&mut out, &mut ids);
     out
 }
 
@@ -1358,6 +1429,13 @@ pub fn take_v2_move_drag_request() -> Option<HostWindowId> {
 
 /// Does what the programs asked with the buttons of their own title bars.
 fn apply_v2_state_requests(s: &mut UiShared) -> bool {
+    let has_any = windows()
+        .items
+        .iter()
+        .any(|w| !w.pending_v2_state.is_empty());
+    if !has_any {
+        return false;
+    }
     let work_w = s.desktop.workspace_w();
     let work_h = s.desktop.workspace_h();
     let screen_w = s.desktop.screen_w;
@@ -2495,14 +2573,40 @@ fn sync_v2_windows(
     show_cursor: bool,
     allow_fast_blit: bool,
 ) -> bool {
-    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let snaps = v2_windows_snapshot();
-    let closed: Vec<Binding> = windows().items.iter().filter(|w| w.leaves).map(|w| w.channel.id).collect();
-    // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
-    let snap_labels: Vec<String> = snaps
+    // Zero-allocation fast exit on desktop frames when no Wire ABI v2 windows or pending
+    // v2 state/raise transitions exist anywhere.
+    let any_session_v2 = windows()
+        .items
         .iter()
-        .map(|sn| resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id))
-        .collect();
+        .any(|w| !w.v2.windows().is_empty() || !w.pending_v2_state.is_empty());
+    if !any_session_v2 {
+        let st = V2_HOST_WINDOWS.lock();
+        if st.windows.is_empty()
+            && st.away.is_empty()
+            && st.pending_raise.is_none()
+            && st.synced_layout_rev == st.layout_rev
+        {
+            return false;
+        }
+    }
+
+    let rec_binding = crate::win_agent_host::recovery_desktop_binding();
+    let mut scratch = V2_SYNC_SCRATCH.lock().take();
+    v2_windows_snapshot_into(&mut scratch.snaps, &mut scratch.ids);
+    scratch.closed.clear();
+    {
+        let slot = windows();
+        scratch
+            .closed
+            .extend(slot.items.iter().filter(|w| w.leaves).map(|w| w.channel.id));
+    }
+    // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
+    scratch.snap_labels.clear();
+    for sn in &scratch.snaps {
+        scratch
+            .snap_labels
+            .push(resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id));
+    }
     let work_w = s.desktop.screen_w.max(640.0);
     let work_h = s.desktop.workspace_h().max(400.0);
 
@@ -2516,7 +2620,8 @@ fn sync_v2_windows(
     let mut changed = false;
     let mut newly_focused: Option<HostWindowId> = None;
     let mut focus_cleared = false;
-    let mut frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)> = Vec::new();
+    scratch.frames_to_build.clear();
+    scratch.newly_mapped.clear();
     let focused_before;
 
     {
@@ -2534,18 +2639,17 @@ fn sync_v2_windows(
 
         let old_len = st.windows.len();
         let V2HostWindowsState { windows, away, .. } = &mut *st;
-        let is_shown = |hw: &V2HostWindow| snaps.iter().any(|sn| sn.host_id == hw.host_id);
-        let back = put_windows_away(windows, away, is_shown, |hw| closed.contains(&hw.binding));
+        let is_shown = |hw: &V2HostWindow| scratch.snaps.iter().any(|sn| sn.host_id == hw.host_id);
+        let back = put_windows_away(windows, away, is_shown, |hw| scratch.closed.contains(&hw.binding));
         if st.windows.len() != old_len || back != 0 {
             changed = true;
         }
 
-        let mut newly_mapped: Vec<HostWindowId> = Vec::new();
         for hw in st.windows.iter_mut().rev().take(back).rev() {
             hw.window_state = None;
-            newly_mapped.push(hw.host_id);
+            scratch.newly_mapped.push(hw.host_id);
         }
-        for (sn, app_label) in snaps.iter().zip(snap_labels.iter()) {
+        for (sn, app_label) in scratch.snaps.iter().zip(scratch.snap_labels.iter()) {
             let is_overlay = matches!(sn.kind, WindowKind::Popup | WindowKind::Tooltip);
             let existing = st.windows.iter().position(|w| w.host_id == sn.host_id);
             let parent = sn
@@ -2672,7 +2776,7 @@ fn sync_v2_windows(
                 st.windows.push(hw);
                 st.layout_rev = st.layout_rev.wrapping_add(1);
                 if !sn.is_behind {
-                    newly_mapped.push(sn.host_id);
+                    scratch.newly_mapped.push(sn.host_id);
                 }
                 changed = true;
             }
@@ -2696,7 +2800,7 @@ fn sync_v2_windows(
                     && !is_overlay
                     && !s.desktop.has_popover()
                     && !s.desktop.has_banner();
-                frames_to_build.push((
+                scratch.frames_to_build.push((
                     sn.host_id,
                     frame.commit_seq,
                     frame.geom_w,
@@ -2714,7 +2818,7 @@ fn sync_v2_windows(
             &v2_focus_entries_locked(&st, rec_binding),
             focused_before,
             &prev_owner_chain,
-            &newly_mapped,
+            &scratch.newly_mapped,
         );
         if next_focused != focused_before {
             st.focused = next_focused;
@@ -2753,7 +2857,7 @@ fn sync_v2_windows(
         changed = true;
     }
 
-    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in frames_to_build {
+    for (hid, seq, gw, gh, picture, bar, can_fb, chosen) in scratch.frames_to_build.drain(..) {
         if can_fb
             && let Some(ws) = v2_window_state(hid)
             && ui.fast_blit_window_body_by_state(
@@ -2816,6 +2920,7 @@ fn sync_v2_windows(
             }
         }
     }
+    V2_SYNC_SCRATCH.lock().put(scratch);
     tell_v2_places((work_w as u32, work_h as u32));
 
     changed
@@ -2824,7 +2929,7 @@ fn sync_v2_windows(
 /// Tells each program the new places of its windows. A program without them opens a menu of a large
 /// window at a wrong place. Windows places its menus itself and ignores this event.
 fn tell_v2_places(work: (u32, u32)) {
-    let mut moved = Vec::new();
+    let mut moved: SmallCopyBatch<(HostWindowId, (u32, u32, u64)), 16> = SmallCopyBatch::new();
     for w in &mut V2_HOST_WINDOWS.lock().windows {
         let (x, y) = w.picture_pos();
         let place = Some(((x as i32, y as i32), work));
@@ -2833,9 +2938,9 @@ fn tell_v2_places(work: (u32, u32)) {
             moved.push((w.host_id, place_event((x as i32, y as i32), work)));
         }
     }
-    for (host_id, (a, b, work)) in moved {
+    moved.for_each(|(host_id, (a, b, work))| {
         let _ = push_v2_event_by_host_id(host_id, PLACE, a, b, work);
-    }
+    });
 }
 
 /// Renders every mapped Wire ABI v2 guest window as an independent CranOS floating/CSD/popup window.
@@ -4785,7 +4890,10 @@ pub fn sync(
         }
         // Hash and scan the RGBA buffer outside the `WINDOWS` spinlock so AP vCPUs
         // calling `poll`/`publish_*` never contend with bitmap construction on BSP.
-        let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels.clone());
+        // Move `frame.pixels` directly into `ImageBitmap` (avoiding a redundant ~8 MiB clone):
+        // once `w.front = Some(image)` and `w.front_seq == w.seq`, `w.raw_rgba` is unused until
+        // a later `fast_blit` leaves `front_seq < seq`.
+        let built = ImageBitmap::from_rgba8(frame.width, frame.height, frame.pixels);
         if let Some(state) = window {
             ui.use_scene(state);
         }
@@ -4807,7 +4915,7 @@ pub fn sync(
                     }
                 }
                 w.size = (frame.width, frame.height);
-                w.raw_rgba = Some(frame.pixels);
+                w.raw_rgba = None;
                 w.front = Some(image);
                 w.front_seq = frame.seq;
                 w.seq = frame.seq;
@@ -4860,9 +4968,9 @@ pub fn presented() {
 }
 
 pub fn status_json() -> String {
+    let mut out = String::with_capacity(1024);
     let (
         id,
-        sessions,
         menu,
         saved,
         focused,
@@ -4891,56 +4999,50 @@ pub fn status_json() -> String {
         let Some(w) = slot.items.last() else {
             return String::from(r#"{"active":false,"pending":false,"queued":0,"frame_bytes":0}"#);
         };
-        let sessions: Vec<String> = slot
-            .items
-            .iter()
-            .map(|item| {
-                format!(
-                    r#"{{"surface_id":{},"instance":{},"saved":{},"frames":{},"consumed":{},"focused":{}}}"#,
-                    item.channel.id.surface,
-                    item.channel.id.instance,
-                    item.saved,
-                    item.channel.frames,
-                    item.channel.consumed,
-                    item.focused,
-                )
-            })
-            .collect();
-        let c = &w.channel;
-        let timing = c.frame_timing().map_or_else(
-            || String::from("null"),
-            |t| {
-                let us = |time: u64| time.saturating_sub(t.queued) / 1000;
-                format!(
-                    r#"{{"event":{},"frame":{},"delivered_us":{},"guest_us":{:?},"marked_us":{},"published_us":{},"presented_us":{}}}"#,
-                    t.event,
-                    t.frame,
-                    us(t.delivered),
-                    t.stages_us,
-                    us(t.marked),
-                    us(t.published),
-                    us(t.presented),
-                )
-            },
-        );
-        let render = match w.render {
-            None => String::from("null"),
-            Some((backend, stats)) => {
-                let name = match backend {
-                    Backend::Hardware => "gpu",
-                    Backend::Reference => "cpu",
-                    Backend::Venus => "venus",
-                    Backend::DirectGpu => "direct",
-                };
-                format!(
-                    r#"{{"backend":"{}","clears":{},"readbacks":{},"fences":{},"errors":{}}}"#,
-                    name, stats.clears, stats.readbacks, stats.fences, stats.errors,
-                )
+        out.push_str(r#"{"active":true,"sessions":["#);
+        for (i, item) in slot.items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
-        };
+            write_live_session_json(
+                &mut out,
+                &LiveSessionJsonRow {
+                    surface_id: item.channel.id.surface,
+                    instance: item.channel.id.instance,
+                    saved: item.saved,
+                    frames: item.channel.frames,
+                    consumed: item.channel.consumed,
+                    focused: item.focused,
+                },
+            );
+        }
+        let c = &w.channel;
+        let timing = c.frame_timing().map(|t| {
+            let us = |time: u64| time.saturating_sub(t.queued) / 1000;
+            (
+                t.event,
+                t.frame,
+                us(t.delivered),
+                t.stages_us,
+                us(t.marked),
+                us(t.published),
+                us(t.presented),
+            )
+        });
+        let render = w.render.map(|(backend, stats)| LiveRenderJson {
+            backend: match backend {
+                Backend::Hardware => "gpu",
+                Backend::Reference => "cpu",
+                Backend::Venus => "venus",
+                Backend::DirectGpu => "direct",
+            },
+            clears: stats.clears,
+            readbacks: stats.readbacks,
+            fences: stats.fences,
+            errors: stats.errors,
+        });
         (
             c.id,
-            sessions,
             slot.menu,
             w.saved,
             w.focused,
@@ -4966,44 +5068,46 @@ pub fn status_json() -> String {
             timing,
         )
     };
-    let v2_wins_json: Vec<String> = {
+    out.push_str(r#"],"v2_windows":["#);
+    {
         let st = V2_HOST_WINDOWS.lock();
-        st.windows
-            .iter()
-            .map(|w| {
-                serde_json::json!({
-                    "host_id": w.host_id.0,
-                    "local_win_id": w.local_win_id,
-                    "launch_id": w.launch_id,
-                    "has_frame": w.has_frame,
-                    "title": w.title,
-                    "app_id": w.app_id,
-                    "x": w.rect.x,
-                    "y": w.rect.y,
-                    "w": w.rect.w,
-                    "h": w.rect.h,
-                    "picture_w": w.bitmap.as_ref().map_or(0, |picture| picture.width()),
-                    "picture_h": w.bitmap.as_ref().map_or(0, |picture| picture.height()),
-                    "commit_seq": w.bitmap_seq,
-                    "scene_seq": w.scene_seq,
-                    "focused": st.focused == Some(w.host_id),
-                    "minimized": w.minimized,
-                    "maximized": w.maximized,
-                    "fullscreen": w.fullscreen,
-                })
-                .to_string()
-            })
-            .collect()
-    };
+        for (i, w) in st.windows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_v2_window_json(
+                &mut out,
+                &V2WindowJsonRow {
+                    host_id: w.host_id.0,
+                    local_win_id: w.local_win_id,
+                    launch_id: w.launch_id,
+                    has_frame: w.has_frame,
+                    title: &w.title,
+                    app_id: &w.app_id,
+                    x: w.rect.x,
+                    y: w.rect.y,
+                    w: w.rect.w,
+                    h: w.rect.h,
+                    picture_w: w.bitmap.as_ref().map_or(0, |picture| picture.width()),
+                    picture_h: w.bitmap.as_ref().map_or(0, |picture| picture.height()),
+                    commit_seq: w.bitmap_seq,
+                    scene_seq: w.scene_seq,
+                    focused: st.focused == Some(w.host_id),
+                    minimized: w.minimized,
+                    maximized: w.maximized,
+                    fullscreen: w.fullscreen,
+                },
+            );
+        }
+    }
     let web = crate::net::guest::status(id);
-    format!(
+    let _ = write!(
+        out,
         concat!(
-            r#"{{"active":true,"sessions":[{}],"v2_windows":[{}],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
+            r#"],"menu":{},"saved":{},"instance":{},"surface_id":{},"focused":{},"width":{},"height":{},"viewport":[{},{}],"#,
             r#""frames":{},"rejected":{},"presented":{},"pending":{},"frame_bytes":{},"queued":{},"consumed":{},"dropped":{},"#,
-            r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"fast_blits":{},"inbox_supported":{},"import_us":{},"render":{},"web":{},"input_frames":{},"input_to_present_us":{},"max_tick_us":{},"frame_timing":{}}}"#
+            r#""gpu_imports":{},"cpu_imports":{},"venus_imports":{},"fast_blits":{},"inbox_supported":{},"import_us":{},"render":"#
         ),
-        sessions.join(","),
-        v2_wins_json.join(","),
         menu,
         saved,
         id.instance,
@@ -5027,13 +5131,26 @@ pub fn status_json() -> String {
         fast_blits,
         inbox_supported,
         import_us,
-        render,
-        web,
-        input_frames,
-        latency_us,
-        max_tick_us,
-        timing
-    )
+    );
+    write_live_render_json(&mut out, render);
+    let _ = write!(
+        out,
+        r#","web":{web},"input_frames":{input_frames},"input_to_present_us":{latency_us},"max_tick_us":{max_tick_us},"frame_timing":"#
+    );
+    write_live_timing_json(
+        &mut out,
+        timing.as_ref().map(|t| LiveTimingJson {
+            event: t.0,
+            frame: t.1,
+            delivered_us: t.2,
+            guest_us: &t.3,
+            marked_us: t.4,
+            published_us: t.5,
+            presented_us: t.6,
+        }),
+    );
+    out.push('}');
+    out
 }
 
 /// Detail next to the name of the program in the title bar of the common window.

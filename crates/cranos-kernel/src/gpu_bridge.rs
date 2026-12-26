@@ -16,6 +16,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::ops::{Deref, DerefMut, Range};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -31,6 +32,12 @@ use cranos_runtime::gpu_protocol::{
 use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::host_nvenc::{
     HostNvencEvent, HostNvencPool, HostPageOp, write_scatter_gather_rows,
+};
+use cranos_runtime::live_surface_batch::{
+    Bar1ConsoleJsonFields, DisplayClientJsonRow, FenceClientJsonRow, GpuTelemetryJsonRow,
+    MAX_RETAINED_SG_RANGES, ParkedCardJsonRow, ScatterGatherIndex, write_bar1_fields_json,
+    write_display_client_json, write_fence_client_json, write_gpu_telemetry_json,
+    write_parked_card_json,
 };
 use cranos_runtime::npt_plan::NptDiff;
 use cranos_runtime::nvenc_bridge::{LiveResourceInfo, NvencBridge};
@@ -205,39 +212,27 @@ impl TelemetryState {
         }
     }
 
-    fn json(&self, now_ns: u64) -> String {
+    fn write_json(&self, now_ns: u64, out: &mut String) {
         let Some((t, sample_ns)) = self.last_sample else {
-            return String::from("null");
+            out.push_str("null");
+            return;
         };
-        let age_ms = now_ns.saturating_sub(sample_ns) / 1_000_000;
-        let gpu_w = match t.power_mw {
-            Some(mw) => format!("{}.{:02}", mw / 1000, (mw % 1000) / 10),
-            None => String::from("null"),
-        };
-        let (gpu_util, mem_util) = match t.util {
+        let (gpu_util_pct, mem_util_pct) = match t.util {
             Some(u) => (Some(u.gpu_pct), Some(u.mem_pct)),
             None => (None, None),
         };
-        let (vram_used, vram_free, vram_total) = match t.vram {
-            Some(v) => (
-                format!("{}", v.used_bytes >> 20),
-                format!("{}", v.free_bytes >> 20),
-                format!("{}", v.total_bytes >> 20),
-            ),
-            None => (
-                String::from("null"),
-                String::from("null"),
-                String::from("null"),
-            ),
+        let row = GpuTelemetryJsonRow {
+            age_ms: now_ns.saturating_sub(sample_ns) / 1_000_000,
+            pstate: t.pstate,
+            power_mw: t.power_mw,
+            temp_c: t.temp_c,
+            gpu_util_pct,
+            mem_util_pct,
+            vram_mib: t
+                .vram
+                .map(|v| (v.used_bytes >> 20, v.free_bytes >> 20, v.total_bytes >> 20)),
         };
-        format!(
-            r#"{{"age_ms":{age_ms},"pstate":{},"power_mw":{},"gpu_w":{gpu_w},"temp_c":{},"gpu_util_pct":{},"mem_util_pct":{},"vram_used_mib":{vram_used},"vram_free_mib":{vram_free},"vram_total_mib":{vram_total}}}"#,
-            opt_u32_json(t.pstate),
-            opt_u32_json(t.power_mw),
-            opt_u32_json(t.temp_c),
-            opt_u32_json(gpu_util),
-            opt_u32_json(mem_util),
-        )
+        write_gpu_telemetry_json(out, Some(&row));
     }
 }
 
@@ -2473,6 +2468,64 @@ fn pose_from_bus(arr: [f32; 7]) -> cranvr_proto::wire::Pose {
     }
 }
 
+static DRM_SCANOUT_SG_SCRATCH: SpinMutex<ScatterGatherIndex> =
+    SpinMutex::new(ScatterGatherIndex::new());
+
+struct VrBusPumpScratch {
+    tracking: Vec<u8>,
+    input_hold: Vec<u8>,
+    views: Vec<u8>,
+    recenter: Vec<u8>,
+    actions: Vec<HostVrAction>,
+}
+
+impl VrBusPumpScratch {
+    const fn new() -> Self {
+        Self {
+            tracking: Vec::new(),
+            input_hold: Vec::new(),
+            views: Vec::new(),
+            recenter: Vec::new(),
+            actions: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        core::mem::replace(self, Self::new())
+    }
+
+    fn put(&mut self, mut returned: Self) {
+        const MAX_BUF_CAP: usize = 4096;
+        const MAX_ACTIONS_CAP: usize = 32;
+        returned.tracking.clear();
+        returned.input_hold.clear();
+        returned.views.clear();
+        returned.recenter.clear();
+        returned.actions.clear();
+        if returned.tracking.capacity() > MAX_BUF_CAP {
+            returned.tracking.shrink_to(MAX_BUF_CAP);
+        }
+        if returned.input_hold.capacity() > MAX_BUF_CAP {
+            returned.input_hold.shrink_to(MAX_BUF_CAP);
+        }
+        if returned.views.capacity() > MAX_BUF_CAP {
+            returned.views.shrink_to(MAX_BUF_CAP);
+        }
+        if returned.recenter.capacity() > MAX_BUF_CAP {
+            returned.recenter.shrink_to(MAX_BUF_CAP);
+        }
+        if returned.actions.capacity() > MAX_ACTIONS_CAP {
+            returned.actions.shrink_to(MAX_ACTIONS_CAP);
+        }
+        if self.actions.capacity() <= returned.actions.capacity() {
+            *self = returned;
+        }
+    }
+}
+
+static VR_BUS_PUMP_SCRATCH: SpinMutex<VrBusPumpScratch> =
+    SpinMutex::new(VrBusPumpScratch::new());
+
 /// Pumps the opt-in `0xD000_6000` `"CVRB"` VR session bus and drains zero-detour `CNVG` op 7
 /// RTX 2070 stereo eye frames directly into `vr_runtime`.
 ///
@@ -2482,28 +2535,28 @@ pub fn pump_vr_bus(now_ns: u64) {
     if VR_BUS_CLIENT_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    macro_rules! encode_proto {
-        ($val:expr) => {{
-            let mut buf = Vec::new();
-            cranvr_proto::wire::encode($val, &mut buf).ok().map(|()| buf)
-        }};
-    }
     let snap = vr_runtime::snapshot_for_bus();
-    let mut tracking_bytes: Option<Vec<u8>> = None;
-    let mut input_hold_bytes: Option<Vec<u8>> = None;
-    let mut views_bytes: Option<Vec<u8>> = None;
-    let mut recenter_bytes: Option<Vec<u8>> = None;
+    let mut scratch = VR_BUS_PUMP_SCRATCH.lock().take();
+    let mut tracking_state: Option<bool> = None;
+    let mut input_hold_state: Option<bool> = None;
+    let mut views_state: Option<bool> = None;
+    let mut recenter_state: Option<bool> = None;
 
     macro_rules! cached_encode {
-        ($cache:expr, $val:expr) => {{
-            if $cache.is_none() {
-                $cache = encode_proto!($val);
+        ($state:expr, $buf:expr, $val:expr) => {{
+            if $state.is_none() {
+                $buf.clear();
+                $state = Some(cranvr_proto::wire::encode($val, &mut $buf).is_ok());
             }
-            $cache.as_deref()
+            if $state == Some(true) {
+                Some($buf.as_slice())
+            } else {
+                None
+            }
         }};
     }
 
-    let mut actions: Vec<HostVrAction> = Vec::new();
+    scratch.actions.clear();
     let mut woke_guest = false;
 
     {
@@ -2526,7 +2579,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                     }
                     peer.last_session_epoch = 0;
                 }
-                actions.push(HostVrAction::GameDetach);
+                scratch.actions.push(HostVrAction::GameDetach);
             }
 
             for peer_idx in 0..svc.vr_bus_peers.len() {
@@ -2562,7 +2615,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                             }
                             if snap.connected {
                                 if let Some((ep, ref v)) = snap.views
-                                    && let Some(b) = cached_encode!(views_bytes, v)
+                                    && let Some(b) = cached_encode!(views_state, scratch.views, v)
                                     && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
                                 {
                                     peer.last_views_epoch = ep;
@@ -2575,7 +2628,8 @@ pub fn pump_vr_bus(now_ns: u64) {
                                     pushed_any_tx = true;
                                 }
                                 if let Some((ep, ref r)) = snap.recenter
-                                    && let Some(b) = cached_encode!(recenter_bytes, r)
+                                    && let Some(b) =
+                                        cached_encode!(recenter_state, scratch.recenter, r)
                                     && svc.vr_bus.send(grant, BusMessage::Recenter(b)).is_ok()
                                 {
                                     peer.last_recenter_epoch = ep;
@@ -2609,7 +2663,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                                         .iter()
                                         .find(|(_, g)| *g == grant)
                                         .map(|(b, _)| *b);
-                                    actions.push(HostVrAction::GameAttach(attach, owner));
+                                    scratch.actions.push(HostVrAction::GameAttach(attach, owner));
                                 } else {
                                     let _ = svc.vr_bus.send(
                                         grant,
@@ -2648,7 +2702,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                                         other.last_session_epoch = 0;
                                     }
                                 }
-                                actions.push(HostVrAction::GameDetach);
+                                scratch.actions.push(HostVrAction::GameDetach);
                             }
                         }
                         BusGuestEvent::DecoderConfig(cfg) => {
@@ -2658,7 +2712,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                                         .attached_codec
                                         .unwrap_or(BusCodec::Hevc),
                                 );
-                                actions.push(HostVrAction::EyeConfig(codec, cfg));
+                                scratch.actions.push(HostVrAction::EyeConfig(codec, cfg));
                             }
                         }
                         BusGuestEvent::GameAudio {
@@ -2669,7 +2723,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                             if svc.vr_bus_attached == Some(grant)
                                 && format == BusAudioFormat::Pcm16
                             {
-                                actions.push(HostVrAction::GameAudio(data));
+                                scratch.actions.push(HostVrAction::GameAudio(data));
                             }
                         }
                         BusGuestEvent::Haptic {
@@ -2679,7 +2733,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                             amplitude,
                         } => {
                             if svc.vr_bus_attached == Some(grant) {
-                                actions.push(HostVrAction::Haptic(
+                                scratch.actions.push(HostVrAction::Haptic(
                                     cranvr_proto::message::Haptics {
                                         hand,
                                         duration_ns: (duration_s.max(0.0) * 1_000_000_000.0) as u64,
@@ -2699,17 +2753,17 @@ pub fn pump_vr_bus(now_ns: u64) {
                                     )
                                     .ok()
                                 };
-                                actions.push(HostVrAction::GameScreen(screen));
+                                scratch.actions.push(HostVrAction::GameScreen(screen));
                             }
                         }
                         BusGuestEvent::MicWanted(wanted) => {
                             if svc.vr_bus_attached == Some(grant) {
-                                actions.push(HostVrAction::MicWanted(wanted));
+                                scratch.actions.push(HostVrAction::MicWanted(wanted));
                             }
                         }
                         BusGuestEvent::TrackingWish(bits) => {
                             if svc.vr_bus_attached == Some(grant) {
-                                actions.push(HostVrAction::TrackingWish(
+                                scratch.actions.push(HostVrAction::TrackingWish(
                                     cranvr_proto::tracking::Features(bits as u8).known(),
                                 ));
                             }
@@ -2746,7 +2800,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                         }
                         if snap.connected {
                             if let Some((ep, ref v)) = snap.views
-                                && let Some(b) = cached_encode!(views_bytes, v)
+                                && let Some(b) = cached_encode!(views_state, scratch.views, v)
                                 && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
                             {
                                 peer.last_views_epoch = ep;
@@ -2763,7 +2817,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                     if snap.connected {
                         if let Some((ep, ref v)) = snap.views
                             && ep != peer.last_views_epoch
-                            && let Some(b) = cached_encode!(views_bytes, v)
+                            && let Some(b) = cached_encode!(views_state, scratch.views, v)
                             && svc.vr_bus.send(grant, BusMessage::Views(b)).is_ok()
                         {
                             peer.last_views_epoch = ep;
@@ -2771,7 +2825,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                         }
                         if let Some((ep, ref r)) = snap.recenter
                             && ep != peer.last_recenter_epoch
-                            && let Some(b) = cached_encode!(recenter_bytes, r)
+                            && let Some(b) = cached_encode!(recenter_state, scratch.recenter, r)
                             && svc.vr_bus.send(grant, BusMessage::Recenter(b)).is_ok()
                         {
                             peer.last_recenter_epoch = ep;
@@ -2788,7 +2842,8 @@ pub fn pump_vr_bus(now_ns: u64) {
                             if snap.session_state.focus {
                                 if let Some((ep, ref t)) = snap.tracking
                                     && ep != peer.last_tracking_epoch
-                                    && let Some(b) = cached_encode!(tracking_bytes, t)
+                                    && let Some(b) =
+                                        cached_encode!(tracking_state, scratch.tracking, t)
                                     && svc.vr_bus.send(grant, BusMessage::Tracking(b)).is_ok()
                                 {
                                     peer.last_tracking_epoch = ep;
@@ -2796,7 +2851,8 @@ pub fn pump_vr_bus(now_ns: u64) {
                                 }
                                 if let Some((ep, ref ih)) = snap.input_hold
                                     && ep != peer.last_input_hold_epoch
-                                    && let Some(b) = cached_encode!(input_hold_bytes, ih)
+                                    && let Some(b) =
+                                        cached_encode!(input_hold_state, scratch.input_hold, ih)
                                     && svc.vr_bus.send(grant, BusMessage::InputHold(b)).is_ok()
                                 {
                                     peer.last_input_hold_epoch = ep;
@@ -2832,7 +2888,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                     );
                     let is_key = info.keyframe || frame.picture_type == 3;
                     if (info.params_changed || is_key) && !peer.annex_b_params.is_empty() {
-                        actions.push(HostVrAction::EyeConfig(
+                        scratch.actions.push(HostVrAction::EyeConfig(
                             codec,
                             peer.annex_b_params.as_bytes().to_vec(),
                         ));
@@ -2849,7 +2905,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                     {
                         (ew.saturating_mul(2), eh)
                     } else {
-                        actions.push(HostVrAction::RequestEyeIdr);
+                        scratch.actions.push(HostVrAction::RequestEyeIdr);
                         continue;
                     };
                     let meta = cranvr_proto::media::FrameMeta {
@@ -2865,7 +2921,7 @@ pub fn pump_vr_bus(now_ns: u64) {
                         eye_poses,
                         slices: alloc::vec![cranvr_proto::wire::Rect { x: 0, y: 0, w, h }],
                     };
-                    actions.push(HostVrAction::EyeFrame(SubmittedEyeFrame {
+                    scratch.actions.push(HostVrAction::EyeFrame(SubmittedEyeFrame {
                         meta,
                         bitstream: frame.bitstream,
                     }));
@@ -2881,7 +2937,7 @@ pub fn pump_vr_bus(now_ns: u64) {
         notify_smp_clients_with_ready_work();
     }
 
-    for action in actions {
+    for action in scratch.actions.drain(..) {
         match action {
             HostVrAction::GameAttach(attach, owner) => {
                 vr_runtime::on_game_attached(
@@ -2906,6 +2962,7 @@ pub fn pump_vr_bus(now_ns: u64) {
             HostVrAction::TrackingWish(f) => vr_runtime::set_tracking_wish(f),
         }
     }
+    VR_BUS_PUMP_SCRATCH.lock().put(scratch);
 }
 
 static LAST_VENUS_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
@@ -3061,13 +3118,6 @@ pub fn quarantine_guest_npt_unmap(rev_id: RevocationId) {
     }
 }
 
-fn opt_u32_json(v: Option<u32>) -> String {
-    match v {
-        Some(n) => format!("{n}"),
-        None => String::from("null"),
-    }
-}
-
 /// Returns an owned snapshot of the GPU service's physical DRM display connectors, if active.
 ///
 /// Callers cache this snapshot on explicit refresh/open rather than invoking it during UI repaints.
@@ -3127,23 +3177,14 @@ fn reset_drm_scanout_state() {
     LAST_DRM_CURSOR_SEQ.store(u64::MAX, Ordering::Release);
 }
 
-fn write_scatter_gather_pixel(ranges: &[Range<u64>], byte_offset: usize, px: u32) {
-    let mut rem = byte_offset;
-    for r in ranges {
-        let len = (r.end - r.start) as usize;
-        if rem + 4 <= len {
-            let dst = (r.start + rem as u64) as *mut u8;
-            // SAFETY: `ranges` were validated by `validate_host_slot_pfn_runs` as WB
-            // GPU-service RAM and `HOST_SLOT_ACTIVE_WRITERS` pins VM RAM across the write.
-            unsafe {
-                core::ptr::copy_nonoverlapping(px.to_le_bytes().as_ptr(), dst, 4);
-            }
-            return;
+fn write_scatter_gather_pixel_indexed(sg: &ScatterGatherIndex, byte_offset: usize, px: u32) {
+    if let Some(phys) = sg.resolve_span(byte_offset, 4) {
+        let dst = phys as *mut u8;
+        // SAFETY: `sg` ranges were validated by `validate_host_slot_pfn_runs` as WB
+        // GPU-service RAM and `HOST_SLOT_ACTIVE_WRITERS` pins VM RAM across the write.
+        unsafe {
+            core::ptr::copy_nonoverlapping(px.to_le_bytes().as_ptr(), dst, 4);
         }
-        if rem < len {
-            return;
-        }
-        rem -= len;
     }
 }
 
@@ -3251,16 +3292,18 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
             return;
         }
     }
-    let snapshot = {
+    let mut sg = core::mem::take(&mut *DRM_SCANOUT_SG_SCRATCH.lock());
+    let dims = {
         let guard = lock_state_ro();
         match &*guard {
             ServiceState::Active(svc) if svc.service_vm_alive && !svc.stopping => {
                 if let Some(bridge) = svc.bridge.as_ref()
                     && !bridge.display_scanout_blit_inflight()
                     && let Some(((w, h, pitch), ranges)) = bridge.display_scanout_ready()
+                    && sg.rebuild_from(ranges)
                 {
                     HOST_SLOT_ACTIVE_WRITERS.fetch_add(1, Ordering::SeqCst);
-                    Some((w, h, pitch, ranges.to_vec()))
+                    Some((w, h, pitch))
                 } else {
                     None
                 }
@@ -3268,7 +3311,9 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
             _ => None,
         }
     };
-    let Some((dst_w, dst_h, dst_pitch, ranges)) = snapshot else {
+    let Some((dst_w, dst_h, dst_pitch)) = dims else {
+        sg.clear_and_trim(MAX_RETAINED_SG_RANGES);
+        *DRM_SCANOUT_SG_SCRATCH.lock() = sg;
         return;
     };
     struct ScanoutWriterGuard;
@@ -3283,7 +3328,7 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
             return false;
         }
         write_scatter_gather_rows(
-            &ranges,
+            sg.ranges(),
             dst_pitch,
             dst_h,
             (sw as usize) * 4,
@@ -3307,11 +3352,13 @@ pub fn present_drm_displays_if_active(now_ns: u64) {
                 let off = (py as usize)
                     .saturating_mul(pitch_usize)
                     .saturating_add((px as usize).saturating_mul(4));
-                write_scatter_gather_pixel(&ranges, off, color);
+                write_scatter_gather_pixel_indexed(&sg, off, color);
             }
         });
     }
     drop(_writer_guard);
+    sg.clear_and_trim(MAX_RETAINED_SG_RANGES);
+    *DRM_SCANOUT_SG_SCRATCH.lock() = sg;
     if !copied {
         return;
     }
@@ -3351,61 +3398,30 @@ pub fn status_json() -> String {
     let dedicated_ap = is_service_dedicated_ap();
     let direct_gpu = is_direct_gpu_active();
     let drain = *LAST_RENDERER_DRAIN.lock();
-    let bar1_fields = format!(
-        r#","dedicated_ap":{dedicated_ap},"direct_gpu":{direct_gpu},"last_renderer_drain":"{drain}","bar1_writes_allowed":{},"bar1_shift_bytes":{},"bar1_top_shadow":{},"bar1_top_pixel":{},"bar1_mid_shadow":{},"bar1_mid_pixel":{}"#,
-        bar1.writes_allowed,
-        bar1.shift_bytes,
-        opt_u32_json(bar1.top_shadow),
-        opt_u32_json(bar1.top_pixel),
-        opt_u32_json(bar1.mid_shadow),
-        opt_u32_json(bar1.mid_pixel),
-    );
+    let bar1_fields = Bar1ConsoleJsonFields {
+        dedicated_ap,
+        direct_gpu,
+        last_renderer_drain: drain,
+        writes_allowed: bar1.writes_allowed,
+        shift_bytes: bar1.shift_bytes,
+        top_shadow: bar1.top_shadow,
+        top_pixel: bar1.top_pixel,
+        mid_shadow: bar1.mid_shadow,
+        mid_pixel: bar1.mid_pixel,
+    };
+    let mut out = String::with_capacity(1024);
     let mut wake_service = false;
-    let json = {
+    {
         let mut guard = lock_state();
         match &mut *guard {
-            ServiceState::Idle => format!(
-                r#"{{"active":false,"ready":false,"resident_idle":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null,"gpu_telemetry_state":"idle","gpu_telemetry":null{bar1_fields}}}"#,
-            ),
+            ServiceState::Idle => {
+                out.push_str(
+                    r#"{"active":false,"ready":false,"resident_idle":false,"clients":0,"active_spans":0,"pending_unmaps":0,"display_outputs":null,"gpu_telemetry_state":"idle","gpu_telemetry":null"#,
+                );
+                write_bar1_fields_json(&mut out, &bar1_fields);
+                out.push('}');
+            }
             ServiceState::Active(svc) => {
-                let cancel = match svc.last_unmap_cancel {
-                    Some((id, rev)) => format!(
-                        r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
-                        id.instance, id.surface, rev.0
-                    ),
-                    None => String::from("null"),
-                };
-                let display_cancel = match svc.last_display_cancel {
-                    Some(hit) => format!(
-                        r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
-                        hit.id.instance, hit.id.surface, hit.generation, hit.seq, hit.copies, hit.renderer_pending
-                    ),
-                    None => String::from("null"),
-                };
-                let display_outputs = svc.bridge.as_ref()
-                    .and_then(|bridge| bridge.displays())
-                    .map(|outputs| outputs.json())
-                    .unwrap_or_else(|| String::from("null"));
-                let display_clients = svc.client_bindings.iter().filter_map(|&(id, grant)| {
-                    let copies = svc.bridge.as_ref()?.client_display_copies(grant)?;
-                    Some(format!(
-                        r#"{{"instance":{},"surface_id":{},"generation":{},"copies":{}}}"#,
-                        id.instance, id.surface, grant.client_generation, copies
-                    ))
-                }).collect::<Vec<_>>().join(",");
-                let fence_clients = svc.client_bindings.iter().filter_map(|&(_, grant)| {
-                    let f = svc.bridge.as_ref()?.fence_stats(grant)?;
-                    Some(format!(
-                        concat!(
-                            r#"{{"generation":{},"fused":{},"split":{},"empty":{},"polls":{},"notifications":{},"#,
-                            r#""acks":{},"ack_ns":{},"retired":{},"retire_ns":{},"max_retire_ns":{},"#,
-                            r#""dequeued":{},"dequeue_ns":{},"max_dequeue_ns":{}}}"#
-                        ),
-                        grant.client_generation, f.fused, f.split, f.empty, f.polls, f.notifications,
-                        f.acknowledgements, f.ack_ns, f.retired, f.retire_ns, f.max_retire_ns,
-                        f.dequeued, f.dequeue_ns, f.max_dequeue_ns
-                    ))
-                }).collect::<Vec<_>>().join(",");
                 let notifications = svc.bridge.as_ref().map_or(0, VenusBridge::fence_notifications);
                 let service_polls = svc.bridge.as_ref().map_or(0, VenusBridge::service_fence_polls);
                 let display_copies = svc.bridge.as_ref().map_or(0, VenusBridge::display_copies);
@@ -3436,17 +3452,9 @@ pub fn status_json() -> String {
                     wake_service = true;
                 }
                 let telemetry_state = svc.telemetry.state_label();
-                let telemetry_json = svc.telemetry.json(now);
-                let kept = svc.bridge.as_ref().map(VenusBridge::parked).unwrap_or_default().iter().map(|card| {
-                    format!(
-                        r#"{{"program":"{}","seconds":{},"blob_bytes":{}}}"#,
-                        crate::tools::json_escape(&card.program),
-                        now.saturating_sub(card.since_ns) / 1_000_000_000,
-                        card.blob_bytes
-                    )
-                }).collect::<Vec<_>>().join(",");
-                format!(
-                    r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":[{kept}],"active_spans":{},"pending_unmaps":{},"waiting_fences":{},"inflight":{},"queued":{},"tx_bytes":{},"ready_completions":{},"display_copies":{display_copies},"display_outputs":{display_outputs},"display_clients":[{display_clients}],"last_display_cancel":{display_cancel},"fence_clients":[{fence_clients}],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":{cancel},"gpu_telemetry_state":"{telemetry_state}","gpu_telemetry":{telemetry_json}{bar1_fields}}}"#,
+                let _ = write!(
+                    out,
+                    r#"{{"active":true,"alive":{},"stopping":{},"ready":{},"resident_idle":{resident_idle},"nvenc_available":{},"host_vr_refs":{},"host_nvenc_pins":{host_nvenc_pins},"host_nvenc_frames":{host_nvenc_frames},"card_open":{card_open},"card_lost":{card_lost},"refcount":{},"clients":{},"kept":["#,
                     svc.service_vm_alive,
                     svc.stopping,
                     ready,
@@ -3454,21 +3462,126 @@ pub fn status_json() -> String {
                     svc.host_vr_refs,
                     svc.refcount,
                     clients,
-                    spans,
-                    unmaps,
-                    waiting_fences,
-                    inflight,
-                    queued,
-                    tx_bytes,
-                    ready_completions
-                )
+                );
+                if let Some(bridge) = svc.bridge.as_ref() {
+                    let mut first = true;
+                    for card in bridge.parked() {
+                        if !first {
+                            out.push(',');
+                        }
+                        first = false;
+                        write_parked_card_json(
+                            &mut out,
+                            &ParkedCardJsonRow {
+                                program: &card.program,
+                                seconds: now.saturating_sub(card.since_ns) / 1_000_000_000,
+                                blob_bytes: card.blob_bytes,
+                            },
+                        );
+                    }
+                }
+                let _ = write!(
+                    out,
+                    r#"],"active_spans":{spans},"pending_unmaps":{unmaps},"waiting_fences":{waiting_fences},"inflight":{inflight},"queued":{queued},"tx_bytes":{tx_bytes},"ready_completions":{ready_completions},"display_copies":{display_copies},"display_outputs":"#
+                );
+                if let Some(outputs) = svc.bridge.as_ref().and_then(|bridge| bridge.displays()) {
+                    out.push_str(&outputs.json());
+                } else {
+                    out.push_str("null");
+                }
+                out.push_str(r#","display_clients":["#);
+                if let Some(bridge) = svc.bridge.as_ref() {
+                    let mut first = true;
+                    for &(id, grant) in &svc.client_bindings {
+                        if let Some(copies) = bridge.client_display_copies(grant) {
+                            if !first {
+                                out.push(',');
+                            }
+                            first = false;
+                            write_display_client_json(
+                                &mut out,
+                                &DisplayClientJsonRow {
+                                    instance: id.instance,
+                                    surface_id: id.surface,
+                                    generation: grant.client_generation,
+                                    copies,
+                                },
+                            );
+                        }
+                    }
+                }
+                out.push_str(r#"],"last_display_cancel":"#);
+                match svc.last_display_cancel {
+                    Some(hit) => {
+                        let _ = write!(
+                            out,
+                            r#"{{"instance":{},"surface_id":{},"generation":{},"seq":{},"copies":{},"renderer_pending":{}}}"#,
+                            hit.id.instance,
+                            hit.id.surface,
+                            hit.generation,
+                            hit.seq,
+                            hit.copies,
+                            hit.renderer_pending,
+                        );
+                    }
+                    None => out.push_str("null"),
+                }
+                out.push_str(r#","fence_clients":["#);
+                if let Some(bridge) = svc.bridge.as_ref() {
+                    let mut first = true;
+                    for &(_, grant) in &svc.client_bindings {
+                        if let Some(f) = bridge.fence_stats(grant) {
+                            if !first {
+                                out.push(',');
+                            }
+                            first = false;
+                            write_fence_client_json(
+                                &mut out,
+                                &FenceClientJsonRow {
+                                    generation: grant.client_generation,
+                                    fused: f.fused,
+                                    split: f.split,
+                                    empty: f.empty,
+                                    polls: f.polls,
+                                    notifications: f.notifications,
+                                    acks: f.acknowledgements,
+                                    ack_ns: f.ack_ns,
+                                    retired: f.retired,
+                                    retire_ns: f.retire_ns,
+                                    max_retire_ns: f.max_retire_ns,
+                                    dequeued: f.dequeued,
+                                    dequeue_ns: f.dequeue_ns,
+                                    max_dequeue_ns: f.max_dequeue_ns,
+                                },
+                            );
+                        }
+                    }
+                }
+                let _ = write!(
+                    out,
+                    r#"],"service_fence_polls":{service_polls},"fence_notifications":{notifications},"last_unmap_cancel":"#
+                );
+                match svc.last_unmap_cancel {
+                    Some((id, rev)) => {
+                        let _ = write!(
+                            out,
+                            r#"{{"instance":{},"surface_id":{},"revocation":{}}}"#,
+                            id.instance, id.surface, rev.0,
+                        );
+                    }
+                    None => out.push_str("null"),
+                }
+                let _ = write!(out, r#","gpu_telemetry_state":"{telemetry_state}","gpu_telemetry":"#);
+                svc.telemetry.write_json(now, &mut out);
+                write_bar1_fields_json(&mut out, &bar1_fields);
+                out.push('}');
             }
         }
-    };
+    }
     if wake_service {
         notify_service_tx_ready();
     }
-    json
+    out
 }
 
 fn close_client_actions(grant: ClientGrant) -> Vec<GuestNptAction> {

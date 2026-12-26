@@ -160,6 +160,7 @@ pub mod last_save;
 pub mod lifecycle;
 pub mod linux_app;
 pub mod linux_base;
+pub mod live_surface_batch;
 pub mod expert_cache;
 pub mod model_arena_reclaim;
 pub mod model_load;

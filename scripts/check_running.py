@@ -18,6 +18,7 @@ the open windows and the end of the log there. The script stores a picture of th
 The token comes from the variable CRANOS_TOKEN.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import http.client
 import json
@@ -452,9 +453,10 @@ def model(m, args):
     assert answer["words"] >= 5, "no answer to the question after a stopped one"
 
 
-def model_first(m, args):
-    """The model writes while a person starts a program."""
-    steps, state = m.steps, dict(count=0, stop=False)
+@contextmanager
+def writing_model(m):
+    """The model writes a long answer. `state["count"]` is the number of its parts so far."""
+    state = dict(count=0, stop=False)
     m.cool()
 
     def seen(count):
@@ -470,23 +472,44 @@ def model_first(m, args):
     writer.start()
     try:
         wait_for("begin of the answer", lambda: state["count"] > 5 or state.get("error"), 60)
-        m.pause()
-        mark = steps.log_text()[-300:]
-        surface, _, seconds = m.start(args.card or args.linux)
-        at = state["count"]
-        steps.value(f"{m.kind} beside the model", seconds, "s")
-        time.sleep(2)
-        if state["count"] == at and HOT_CARD.search(m.log_after(mark)):
-            steps.note("the model waited for a cooler graphics card")
-            wait_for("word of the model after the pause", lambda: state["count"] > at or "error" in state, 60)
-        assert "error" not in state, state["error"]
-        assert "answer" not in state, "the answer ended before the program was open"
-        assert state["count"] > at, "the model stopped while the program was open"
-        m.smooth("longest pause, model first")
-        m.end(surface)
+        yield state
     finally:
         state["stop"] = True
         writer.join(60)
+
+
+def goes_on(m, state, mark):
+    """The model must write while the program is open. `mark` is the end of the log from before the program."""
+    at = state["count"]
+    time.sleep(2)
+    if state["count"] == at and HOT_CARD.search(m.log_after(mark)):
+        m.steps.note("the model waited for a cooler graphics card")
+        wait_for("word of the model after the pause", lambda: state["count"] > at or "error" in state, 60)
+    assert "error" not in state, state["error"]
+    assert "answer" not in state, "the answer ended before the program was open"
+    assert state["count"] > at, "the model stopped while the program was open"
+
+
+def model_first(m, args):
+    """The model writes while a person starts a program."""
+    with writing_model(m) as state:
+        m.pause()
+        mark = m.steps.log_text()[-300:]
+        surface, _, seconds = m.start(args.card or args.linux)
+        m.steps.value(f"{m.kind} beside the model", seconds, "s")
+        goes_on(m, state, mark)
+        m.smooth("longest pause, model first")
+        m.end(surface)
+
+
+def windows_beside_model(m, args):
+    """The model writes while a person starts a Windows program."""
+    for _ in range(args.starts):
+        with writing_model(m) as state:
+            mark = m.steps.log_text()[-300:]
+            m.steps.value("Windows program beside the model", m.start_windows(args.windows, args.disk), "s")
+            goes_on(m, state, mark)
+            m.stop_windows()
 
 
 def program_first(m, args):
@@ -532,6 +555,7 @@ STEPS = (
     ("a Windows program", windows_program, ("windows",), ("stored systems",)),
     ("the model", model, ("model",), ()),
     ("a program starts beside the model", model_first, ("linux", "model"), ("a Linux program", "the model")),
+    ("a Windows program beside the model", windows_beside_model, ("windows", "model"), ("a Windows program", "the model")),
     ("the model starts beside a program", program_first, ("linux", "model"), ("a Linux program", "the model")),
     ("everything ends", end_of_the_check, (), ()),
 )

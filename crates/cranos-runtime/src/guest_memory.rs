@@ -158,6 +158,7 @@ pub struct Arena {
     slots: [Option<Lease>; SLOTS],
     generation: u64,
     quarantined: [bool; SLOTS],
+    used_bytes: usize,
 }
 
 impl Default for Arena {
@@ -172,6 +173,7 @@ impl Arena {
             slots: [None; SLOTS],
             generation: 0,
             quarantined: [false; SLOTS],
+            used_bytes: 0,
         }
     }
 
@@ -188,35 +190,47 @@ impl Arena {
             .ok_or("no free guest slot")?;
         let short = "insufficient contiguous arena RAM for micro-VM";
         let len = bytes.max(1).div_ceil(PAGE).checked_mul(PAGE).ok_or(short)?;
-        let mut end = capacity & !(PAGE - 1);
-        // A collision excludes everything above the lowest intersecting start.
-        // Recheck the new candidate because a hole may be smaller than len.
-        loop {
-            let start = end.checked_sub(len).filter(|&s| s >= model).ok_or(short)?;
-            let collision = self
-                .slots
-                .iter()
-                .flatten()
-                .filter(|s| s.start < end && start < s.start + s.len)
-                .map(|s| s.start)
-                .min();
-            if let Some(next) = collision {
-                end = next;
-                continue;
-            }
-            self.generation = self
-                .generation
-                .checked_add(1)
-                .ok_or("guest generation exhausted")?;
-            let lease = Lease {
-                index,
-                generation: self.generation,
-                start,
-                len,
-            };
-            self.slots[index] = Some(lease);
-            return Ok(lease);
+        let mut occupied = [(0usize, 0usize); SLOTS];
+        let mut count = 0usize;
+        for s in self.slots.iter().flatten() {
+            occupied[count] = (s.start, s.start + s.len);
+            count += 1;
         }
+        // Sort occupied disjoint leases descending by start address so a single top-down
+        // scan finds the highest conflict-free `[start, end)` window without rescanning SLOTS.
+        for i in 1..count {
+            let cur = occupied[i];
+            let mut j = i;
+            while j > 0 && occupied[j - 1].0 < cur.0 {
+                occupied[j] = occupied[j - 1];
+                j -= 1;
+            }
+            occupied[j] = cur;
+        }
+        let mut end = capacity & !(PAGE - 1);
+        for &(s_start, s_end) in &occupied[..count] {
+            let start = end.checked_sub(len).filter(|&s| s >= model).ok_or(short)?;
+            if s_end <= start {
+                break;
+            }
+            if s_start < end && start < s_end {
+                end = s_start;
+            }
+        }
+        let start = end.checked_sub(len).filter(|&s| s >= model).ok_or(short)?;
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or("guest generation exhausted")?;
+        let lease = Lease {
+            index,
+            generation: self.generation,
+            start,
+            len,
+        };
+        self.slots[index] = Some(lease);
+        self.used_bytes = self.used_bytes.saturating_add(len);
+        Ok(lease)
     }
 
     pub fn contains(&self, lease: Lease) -> bool {
@@ -241,11 +255,12 @@ impl Arena {
             return false;
         }
         self.slots[lease.index] = None;
+        self.used_bytes = self.used_bytes.saturating_sub(lease.len);
         true
     }
 
     pub fn used(&self) -> usize {
-        self.slots.iter().flatten().map(|s| s.len).sum()
+        self.used_bytes
     }
 
     /// Holes above the lowest guest are available to other guests only.

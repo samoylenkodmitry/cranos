@@ -1,7 +1,7 @@
 //! Execution limits for the shared guest arena. Only an installed application
 //! can renew its budget. A compiler with a window remains a finite job.
 use crate::surface::Binding;
-use alloc::{format, string::String};
+use alloc::string::String;
 
 #[derive(Clone, Copy)]
 pub enum Window {
@@ -35,22 +35,67 @@ pub struct Exhausted {
 }
 
 impl Exhausted {
+    /// Formats the exhaustion message into caller-provided `out` with zero heap
+    /// allocations once `out` has capacity.
+    pub fn write_reason(self, label: Option<&str>, cycles_per_second: u64, out: &mut String) {
+        out.clear();
+        let extra = label.map_or(0, str::len);
+        out.reserve(extra + 80);
+        match label {
+            None => out.push_str("builder used its budget of "),
+            Some(name) if self.had_output => {
+                out.push_str("Linux container '");
+                out.push_str(name);
+                out.push_str("' used its budget of ");
+            }
+            Some(name) => {
+                out.push_str("Linux container '");
+                out.push_str(name);
+                out.push_str("' used its startup budget of ");
+            }
+        }
+        match self.limit {
+            Limit::Cycles(n) => {
+                push_u64_dec(out, n / cycles_per_second.max(1));
+                out.push_str(" s");
+            }
+            Limit::Exits(n) => {
+                push_u64_dec(out, u64::from(n));
+                out.push_str(" exits");
+            }
+        }
+        if label.is_some() {
+            out.push_str(if self.had_output {
+                " without an idle poll"
+            } else {
+                " without a frame"
+            });
+        }
+    }
+
     /// The desktop shows the first 115 characters of this line after it closes
     /// the window. The longest label still leaves room for the limit.
     pub fn reason(self, label: Option<&str>, cycles_per_second: u64) -> String {
-        let limit = match self.limit {
-            Limit::Cycles(n) => format!("{} s", n / cycles_per_second.max(1)),
-            Limit::Exits(n) => format!("{n} exits"),
-        };
-        match label {
-            None => format!("builder used its budget of {limit}"),
-            Some(name) if self.had_output => {
-                format!("Linux container '{name}' used its budget of {limit} without an idle poll")
-            }
-            Some(name) => {
-                format!("Linux container '{name}' used its startup budget of {limit} without a frame")
-            }
-        }
+        let mut out = String::new();
+        self.write_reason(label, cycles_per_second, &mut out);
+        out
+    }
+}
+
+fn push_u64_dec(out: &mut String, mut val: u64) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    if val == 0 {
+        out.push('0');
+        return;
+    }
+    while val > 0 {
+        digits[len] = b'0' + (val % 10) as u8;
+        val /= 10;
+        len += 1;
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i] as char);
     }
 }
 
@@ -185,11 +230,20 @@ impl TurnPicker {
         }
 
         if count > 0 {
-            let has_plain_runnable = slots.iter().any(|&s| s == SlotState::Runnable);
+            let start = self.next_guest % count;
+            let mut first_reply: Option<usize> = None;
+            let mut first_runnable: Option<usize> = None;
+            for offset in 0..count {
+                let idx = (start + offset) % count;
+                match slots[idx] {
+                    SlotState::GpuReplyReady if first_reply.is_none() => first_reply = Some(idx),
+                    SlotState::Runnable if first_runnable.is_none() => first_runnable = Some(idx),
+                    SlotState::Idle | SlotState::GpuReplyReady | SlotState::Runnable => {}
+                }
+            }
+            let has_plain_runnable = first_runnable.is_some();
             let allow_reply_priority = !has_plain_runnable || self.reply_streak < MAX_REPLY_STREAK;
-            if allow_reply_priority
-                && let Some(idx) = self.find_from(slots, |s| s == SlotState::GpuReplyReady)
-            {
+            if allow_reply_priority && let Some(idx) = first_reply {
                 self.next_guest = (idx + 1) % count;
                 self.last_gpu_service = false;
                 self.reply_streak = if has_plain_runnable {
@@ -199,52 +253,30 @@ impl TurnPicker {
                 };
                 return Some(Turn::Guest(idx));
             }
-            if !allow_reply_priority
-                && let Some(idx) = self.find_from(slots, |s| s == SlotState::Runnable)
-            {
+            if !allow_reply_priority && let Some(idx) = first_runnable {
                 self.next_guest = (idx + 1) % count;
                 self.last_gpu_service = false;
                 self.reply_streak = 0;
                 return Some(Turn::Guest(idx));
             }
-        }
-
-        if gpu_busy && service_needs_poll && !self.last_gpu_service {
+            if gpu_busy && service_needs_poll && !self.last_gpu_service {
+                self.last_gpu_service = true;
+                return Some(Turn::GpuService);
+            }
+            if let Some(idx) = first_runnable.or(first_reply) {
+                self.next_guest = (idx + 1) % count;
+                self.last_gpu_service = false;
+                self.reply_streak = 0;
+                return Some(Turn::Guest(idx));
+            }
+        } else if gpu_busy && service_needs_poll && !self.last_gpu_service {
             self.last_gpu_service = true;
             return Some(Turn::GpuService);
-        }
-
-        if count > 0
-            && let Some(idx) = self.find_from(slots, |s| s != SlotState::Idle)
-        {
-            self.next_guest = (idx + 1) % count;
-            self.last_gpu_service = false;
-            self.reply_streak = 0;
-            return Some(Turn::Guest(idx));
         }
 
         if gpu_busy {
             self.last_gpu_service = true;
             return Some(Turn::GpuService);
-        }
-        None
-    }
-
-    fn find_from(
-        &self,
-        slots: &[SlotState],
-        mut pred: impl FnMut(SlotState) -> bool,
-    ) -> Option<usize> {
-        let count = slots.len();
-        if count == 0 {
-            return None;
-        }
-        let start = self.next_guest % count;
-        for offset in 0..count {
-            let idx = (start + offset) % count;
-            if pred(slots[idx]) {
-                return Some(idx);
-            }
         }
         None
     }

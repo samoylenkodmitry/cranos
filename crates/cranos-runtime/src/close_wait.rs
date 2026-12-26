@@ -1,7 +1,6 @@
 //! The wait for a program after a person closed its window. CranOS keeps a copy of its memory. A
 //! program without a copy ends by the rules of [`crate::session_end`].
 
-use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -9,7 +8,7 @@ const NONE: u32 = 0;
 const SAVE: u32 = 1;
 const SAVE_AND_END: u32 = 2;
 const WRITE_AND_END: u32 = 3;
-/// The program has seen the order.
+// The program has seen the order.
 const TAKEN: u32 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +24,7 @@ pub enum Order {
 /// The order for one guest. The guest asks for it.
 pub struct SaveOrder {
     order: AtomicU32,
-    /// CranOS can start this program from a copy of its memory.
+    // CranOS can start this program from a copy of its memory.
     copies: AtomicBool,
 }
 
@@ -40,7 +39,10 @@ pub enum Progress {
 
 impl SaveOrder {
     pub const fn new() -> Self {
-        Self { order: AtomicU32::new(NONE), copies: AtomicBool::new(false) }
+        Self {
+            order: AtomicU32::new(NONE),
+            copies: AtomicBool::new(false),
+        }
     }
 
     /// Starts the work for a new guest.
@@ -70,7 +72,9 @@ impl SaveOrder {
     /// the same work with and without a copy.
     pub fn take(&self) -> u64 {
         let mark = |order| (order != NONE).then_some(order | TAKEN);
-        let order = self.order.try_update(Ordering::AcqRel, Ordering::Acquire, mark);
+        let order = self
+            .order
+            .try_update(Ordering::AcqRel, Ordering::Acquire, mark);
         u64::from((order.unwrap_or(NONE) & !TAKEN).min(SAVE_AND_END))
     }
 
@@ -83,7 +87,9 @@ impl SaveOrder {
         }
         // [`CloseWait::update`] reads the order first.
         self.copies.store(false, Ordering::Release);
-        self.order.try_update(Ordering::AcqRel, Ordering::Acquire, goes_on).is_ok()
+        self.order
+            .try_update(Ordering::AcqRel, Ordering::Acquire, goes_on)
+            .is_ok()
     }
 
     /// Returns true when CranOS copies the memory of the guest that has written its files.
@@ -105,10 +111,13 @@ impl SaveOrder {
         }
     }
 
-    /// Takes back an order that the guest has not seen. Returns the progress before.
+    // Takes back an order that the guest has not seen. Returns the progress before.
     fn withdraw(&self) -> Progress {
         let open = |order: u32| (order != NONE && order & TAKEN == 0).then_some(NONE);
-        match self.order.try_update(Ordering::AcqRel, Ordering::Acquire, open) {
+        match self
+            .order
+            .try_update(Ordering::AcqRel, Ordering::Acquire, open)
+        {
             Ok(_) => Progress::Open,
             Err(_) => self.progress(),
         }
@@ -130,7 +139,7 @@ pub const SAVE_NS: u64 = 30_000_000_000;
 enum Phase {
     Order,
     Saving,
-    /// The order is gone. A guest with a good copy ends now.
+    // The order is gone. A guest with a good copy ends now.
     Leaving,
 }
 
@@ -152,7 +161,10 @@ pub struct CloseWait {
 impl CloseWait {
     /// The guest has an order to save. `extra_ns`: the time until the order reaches it.
     pub fn new(now_ns: u64, extra_ns: u64) -> Self {
-        Self { phase: Phase::Order, until_ns: now_ns + TAKE_NS + extra_ns }
+        Self {
+            phase: Phase::Order,
+            until_ns: now_ns + TAKE_NS + extra_ns,
+        }
     }
 
     /// The order cannot reach the guest.
@@ -173,13 +185,19 @@ impl CloseWait {
         match self.phase {
             Phase::Order if late => match order.map_or(Progress::Done, SaveOrder::withdraw) {
                 Progress::Taken => {
-                    *self = Self { phase: Phase::Saving, until_ns: now_ns + SAVE_NS };
+                    *self = Self {
+                        phase: Phase::Saving,
+                        until_ns: now_ns + SAVE_NS,
+                    };
                     Step::TellSlow
                 }
                 Progress::Open | Progress::Done => Step::Quit,
             },
             Phase::Saving if gone => {
-                *self = Self { phase: Phase::Leaving, until_ns: now_ns + TAKE_NS };
+                *self = Self {
+                    phase: Phase::Leaving,
+                    until_ns: now_ns + TAKE_NS,
+                };
                 Step::Wait
             }
             Phase::Saving | Phase::Leaving if late => Step::Quit,
@@ -188,11 +206,33 @@ impl CloseWait {
     }
 }
 
+/// Writes the close-wait denial message directly into caller-provided `out` with zero
+/// heap allocations once `out` has capacity.
+pub fn write_cannot_save_text(label: &str, process: u64, out: &mut String) {
+    let letters = process.to_le_bytes();
+    let mut name_len = 0usize;
+    while name_len < letters.len() && letters[name_len].is_ascii_graphic() {
+        name_len += 1;
+    }
+    out.clear();
+    out.reserve(label.len() + name_len + 96);
+    out.push_str(label);
+    out.push_str(": CranOS cannot keep the memory, because ");
+    if name_len == 0 {
+        out.push_str("a program");
+    } else {
+        let name = core::str::from_utf8(&letters[..name_len]).unwrap_or_default();
+        out.push_str("the program '");
+        out.push_str(name);
+        out.push('\'');
+    }
+    out.push_str(" in the container holds the graphics card");
+}
+
 /// The reason in the log for a person. `process` is the register of the guest with the first letters of
 /// the process that is in the way.
 pub fn cannot_save_text(label: &str, process: u64) -> String {
-    let letters = process.to_le_bytes();
-    let name: String = letters.iter().take_while(|b| b.is_ascii_graphic()).map(|&b| char::from(b)).collect();
-    let who = if name.is_empty() { String::from("a program") } else { format!("the program '{name}'") };
-    format!("{label}: CranOS cannot keep the memory, because {who} in the container holds the graphics card")
+    let mut out = String::new();
+    write_cannot_save_text(label, process, &mut out);
+    out
 }

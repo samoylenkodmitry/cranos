@@ -3,6 +3,7 @@
 //! The host controller moves the bytes. This module knows their meaning and what to do after an
 //! error. Each function waits only through its [`Wire`], so the desktop core works on between two
 //! steps and a slow or broken stick stops nothing.
+#![forbid(unsafe_code)]
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -12,7 +13,7 @@ pub use link::{Endpoint, Host, Link, Order, Trouble};
 
 /// The largest transfer of one command. Old sticks take no longer one.
 pub const PIECE: usize = 64 * 1024;
-/// The bytes of a command block, a status and a sense reply.
+// The bytes of a command block, a status and a sense reply.
 const COMMAND: usize = 31;
 const STATUS: usize = 13;
 const SENSE: usize = 18;
@@ -34,11 +35,53 @@ pub type Moved<T> = core::result::Result<T, Broken>;
 pub trait Wire {
     fn output(&mut self, data: &[u8], limit_ns: u64) -> impl Future<Output = Moved<usize>>;
     fn input(&mut self, len: usize, limit_ns: u64) -> impl Future<Output = Moved<Vec<u8>>>;
+    /// Reads `len` incoming bytes directly into caller-owned `dst` (cleared and resized),
+    /// avoiding per-command heap allocations when implemented by a buffered transport.
+    fn input_into(
+        &mut self,
+        len: usize,
+        limit_ns: u64,
+        dst: &mut Vec<u8>,
+    ) -> impl Future<Output = Moved<()>> {
+        async move {
+            let got = self.input(len, limit_ns).await?;
+            dst.clear();
+            dst.extend_from_slice(&got);
+            Ok(())
+        }
+    }
     /// Brings both sides back to the point before a command.
     fn reset(&mut self) -> impl Future<Output = Moved<()>>;
     fn pause(&mut self, ns: u64) -> impl Future<Output = ()>;
     /// A number that the last commands did not have.
     fn tag(&mut self) -> u32;
+}
+
+/// Reusable scratch buffers for zero-allocation [`read_into`] USB mass-storage transfers.
+#[derive(Clone, Debug, Default)]
+pub struct ReadBuffers {
+    data: Vec<u8>,
+    status: Vec<u8>,
+    sense: Vec<u8>,
+}
+
+impl ReadBuffers {
+    pub const fn new() -> Self {
+        Self {
+            data: Vec::new(),
+            status: Vec::new(),
+            sense: Vec::new(),
+        }
+    }
+
+    /// Pre-allocates sector, status, and sense scratch buffers for [`read_into`].
+    pub fn with_capacity(sector_bytes: usize) -> Self {
+        Self {
+            data: Vec::with_capacity(sector_bytes),
+            status: Vec::with_capacity(STATUS),
+            sense: Vec::with_capacity(SENSE),
+        }
+    }
 }
 
 /// Why a request failed.
@@ -76,19 +119,13 @@ pub struct Shape {
 
 struct Command<'a> {
     block: &'a [u8],
-    /// The bytes that the stick sends.
+    // The bytes that the stick sends.
     len: usize,
-    /// The stick can use this time for the data and once more for the status.
+    // The stick can use this time for the data and once more for the status.
     limit_ns: u64,
 }
 
-enum Answer {
-    Good(Vec<u8>),
-    /// The stick has an error report.
-    Check,
-}
-
-/// The parts of an error report that matter here.
+// The parts of an error report that matter here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Sense {
     key: u8,
@@ -101,9 +138,14 @@ const UNIT_ATTENTION: u8 = 6;
 const NO_MEDIUM: u8 = 0x3A;
 const MEDIUM_CHANGED: u8 = 0x28;
 
-/// Sends one command and reads its status. After `Err(Broken::Failed)` the stick is reset.
-async fn exchange(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
-    match steps(wire, command).await {
+// Sends one command and reads its status. After `Err(Broken::Failed)` the stick is reset.
+async fn exchange_into(
+    wire: &mut impl Wire,
+    command: &Command<'_>,
+    data: &mut Vec<u8>,
+    status: &mut Vec<u8>,
+) -> Moved<bool> {
+    match steps_into(wire, command, data, status).await {
         Err(Broken::Failed) => {
             wire.reset().await?;
             Err(Broken::Failed)
@@ -112,7 +154,12 @@ async fn exchange(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> 
     }
 }
 
-async fn steps(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
+async fn steps_into(
+    wire: &mut impl Wire,
+    command: &Command<'_>,
+    data: &mut Vec<u8>,
+    status: &mut Vec<u8>,
+) -> Moved<bool> {
     let tag = wire.tag();
     let len = command.len;
     let mut wrapper = [0; COMMAND];
@@ -125,58 +172,97 @@ async fn steps(wire: &mut impl Wire, command: &Command<'_>) -> Moved<Answer> {
     if wire.output(&wrapper, 5_000 * MS).await? != COMMAND {
         return Err(Broken::Failed);
     }
-    let mut data = Vec::new();
+    data.clear();
     if len != 0 {
-        data = wire.input(len, command.limit_ns).await?;
+        wire.input_into(len, command.limit_ns, data).await?;
     }
-    let mut status = wire.input(STATUS, command.limit_ns).await?;
+    wire.input_into(STATUS, command.limit_ns, status).await?;
     if status.is_empty() {
         // Some sticks put a stall or an empty packet before the status.
-        status = wire.input(STATUS, command.limit_ns).await?;
+        wire.input_into(STATUS, command.limit_ns, status).await?;
     }
-    let answers = status.len() == STATUS && status[..4] == *b"USBS" && status[4..8] == tag.to_le_bytes();
-    let missing = if answers { u32::from_le_bytes([status[8], status[9], status[10], status[11]]) as usize } else { 0 };
+    let answers =
+        status.len() == STATUS && status[..4] == *b"USBS" && status[4..8] == tag.to_le_bytes();
+    let missing = if answers {
+        u32::from_le_bytes([status[8], status[9], status[10], status[11]]) as usize
+    } else {
+        0
+    };
     match status.get(12) {
         // The caller decides whether less bytes are enough.
         Some(0) if answers && missing <= len => {
             data.truncate(len - missing);
-            Ok(Answer::Good(data))
+            Ok(true)
         }
-        Some(1) if answers => Ok(Answer::Check),
+        Some(1) if answers => Ok(false),
         _ => Err(Broken::Failed),
     }
 }
 
-async fn sense(wire: &mut impl Wire) -> Moved<Sense> {
+async fn sense_into(
+    wire: &mut impl Wire,
+    sense_buf: &mut Vec<u8>,
+    status: &mut Vec<u8>,
+) -> Moved<Sense> {
     let block = [0x03, 0, 0, 0, SENSE as u8, 0];
-    let command = Command { block: &block, len: SENSE, limit_ns: 5_000 * MS };
-    Ok(match exchange(wire, &command).await? {
-        Answer::Good(report) if report.len() >= 13 && report[0] & 0x7E == 0x70 => {
-            Sense { key: report[2] & 0xF, code: report[12] }
-        }
-        _ => Sense { key: u8::MAX, code: 0 },
-    })
+    let command = Command {
+        block: &block,
+        len: SENSE,
+        limit_ns: 5_000 * MS,
+    };
+    Ok(
+        match exchange_into(wire, &command, sense_buf, status).await? {
+            true if sense_buf.len() >= 13 && sense_buf[0] & 0x7E == 0x70 => Sense {
+                key: sense_buf[2] & 0xF,
+                code: sense_buf[12],
+            },
+            _ => Sense {
+                key: u8::MAX,
+                code: 0,
+            },
+        },
+    )
 }
 
-/// Sends a command until it works or a later try cannot help. `None`: the stick does not know it.
-async fn run(wire: &mut impl Wire, command: Command<'_>, opening: bool) -> Result<Option<Vec<u8>>> {
+// Sends a command until it works or a later try cannot help. Returns `Ok(false)` when unknown.
+async fn run_into(
+    wire: &mut impl Wire,
+    command: Command<'_>,
+    opening: bool,
+    bufs: &mut ReadBuffers,
+) -> Result<bool> {
     let mut errors = 0;
     let mut waits = 0;
     loop {
-        let sense = match exchange(wire, &command).await {
-            Ok(Answer::Good(data)) => return Ok(Some(data)),
-            Ok(Answer::Check) => sense(wire).await,
+        let sense = match exchange_into(wire, &command, &mut bufs.data, &mut bufs.status).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => sense_into(wire, &mut bufs.sense, &mut bufs.status).await,
             Err(broken) => Err(broken),
         };
         match sense {
             Err(Broken::Gone) => return Err(Fault::Gone),
             // The stick finished the command.
-            Ok(Sense { key: 0 | 1, .. }) if command.len == 0 => return Ok(Some(Vec::new())),
-            Ok(Sense { key: NOT_READY | UNIT_ATTENTION, code: NO_MEDIUM }) => return Err(Fault::Changed),
-            Ok(Sense { key: UNIT_ATTENTION, code: MEDIUM_CHANGED }) if !opening => return Err(Fault::Changed),
-            Ok(Sense { key: ILLEGAL_REQUEST, .. }) => return Ok(None),
+            Ok(Sense { key: 0 | 1, .. }) if command.len == 0 => {
+                bufs.data.clear();
+                return Ok(true);
+            }
+            Ok(Sense {
+                key: NOT_READY | UNIT_ATTENTION,
+                code: NO_MEDIUM,
+            }) => return Err(Fault::Changed),
+            Ok(Sense {
+                key: UNIT_ATTENTION,
+                code: MEDIUM_CHANGED,
+            }) if !opening => return Err(Fault::Changed),
+            Ok(Sense {
+                key: ILLEGAL_REQUEST,
+                ..
+            }) => return Ok(false),
             // The stick starts.
-            Ok(Sense { key: NOT_READY | UNIT_ATTENTION, .. }) if waits < 50 => waits += 1,
+            Ok(Sense {
+                key: NOT_READY | UNIT_ATTENTION,
+                ..
+            }) if waits < 50 => waits += 1,
             _ if errors < 2 => errors += 1,
             _ => return Err(Fault::Broken),
         }
@@ -188,32 +274,76 @@ fn be32(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
 
+fn format_inquiry_name(raw: &[u8]) -> String {
+    let mut name = String::with_capacity(raw.len());
+    let mut need_space = false;
+    for &b in raw {
+        if b.is_ascii_graphic() {
+            if need_space && !name.is_empty() {
+                name.push(' ');
+            }
+            need_space = false;
+            name.push(b as char);
+        } else {
+            need_space = true;
+        }
+    }
+    name
+}
+
 /// Asks a new stick for its name and its size.
 pub async fn open(wire: &mut impl Wire) -> Result<Shape> {
-    let ask = |block, len| Command { block, len, limit_ns: 5_000 * MS };
-    let about = run(wire, ask(&[0x12, 0, 0, 0, 36, 0], 36), true).await?.unwrap_or_default();
-    let text: String = about.get(8..32).unwrap_or_default().iter().map(|&b| if b.is_ascii_graphic() { b as char } else { ' ' }).collect();
-    let name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ask = |block, len| Command {
+        block,
+        len,
+        limit_ns: 5_000 * MS,
+    };
+    let mut bufs = ReadBuffers::with_capacity(36);
+    let has_about = run_into(wire, ask(&[0x12, 0, 0, 0, 36, 0], 36), true, &mut bufs).await?;
+    let name = if has_about {
+        format_inquiry_name(bufs.data.get(8..32).unwrap_or_default())
+    } else {
+        String::new()
+    };
 
-    run(wire, ask(&[0; 6], 0), true).await?;
-    let size = run(wire, ask(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8), true).await?.filter(|reply| reply.len() == 8).ok_or(Fault::Broken)?;
-    let (mut last, mut sector) = (u64::from(be32(&size)), be32(&size[4..]) as usize);
+    let _ = run_into(wire, ask(&[0; 6], 0), true, &mut bufs).await?;
+    if !run_into(
+        wire,
+        ask(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
+        true,
+        &mut bufs,
+    )
+    .await?
+        || bufs.data.len() != 8
+    {
+        return Err(Fault::Broken);
+    }
+    let (mut last, mut sector) = (u64::from(be32(&bufs.data)), be32(&bufs.data[4..]) as usize);
     if last == u64::from(u32::MAX) {
         let long = [0x9E, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 0, 0];
-        let size = run(wire, ask(&long, 32), true).await?.filter(|reply| reply.len() >= 12).ok_or(Fault::Broken)?;
-        last = u64::from(be32(&size)) << 32 | u64::from(be32(&size[4..]));
-        sector = be32(&size[8..]) as usize;
+        if !run_into(wire, ask(&long, 32), true, &mut bufs).await? || bufs.data.len() < 12 {
+            return Err(Fault::Broken);
+        }
+        last = u64::from(be32(&bufs.data)) << 32 | u64::from(be32(&bufs.data[4..]));
+        sector = be32(&bufs.data[8..]) as usize;
     }
     if !sector.is_power_of_two() || !(512..=4096).contains(&sector) || last == u64::MAX {
         return Err(Fault::Broken);
     }
-    Ok(Shape { name, sector, sectors: last + 1 })
+    Ok(Shape {
+        name,
+        sector,
+        sectors: last + 1,
+    })
 }
 
-/// The command that reads whole sectors, and its length.
+// The command that reads whole sectors, and its length.
 fn read_command(first: u64, count: usize) -> ([u8; 16], usize) {
     let mut block = [0; 16];
-    if let (Ok(short), true) = (u32::try_from(first), first + count as u64 <= u64::from(u32::MAX)) {
+    if let (Ok(short), true) = (
+        u32::try_from(first),
+        first + count as u64 <= u64::from(u32::MAX),
+    ) {
         block[0] = 0x28;
         block[2..6].copy_from_slice(&short.to_be_bytes());
         block[7..9].copy_from_slice(&(count as u16).to_be_bytes());
@@ -226,14 +356,27 @@ fn read_command(first: u64, count: usize) -> ([u8; 16], usize) {
     }
 }
 
-async fn read_sectors(wire: &mut impl Wire, shape: &Shape, first: u64, count: usize) -> Result<Vec<u8>> {
+async fn read_sectors_into(
+    wire: &mut impl Wire,
+    shape: &Shape,
+    first: u64,
+    count: usize,
+    bufs: &mut ReadBuffers,
+) -> Result<()> {
     let (block, size) = read_command(first, count);
     let len = count * shape.sector;
-    let command = Command { block: &block[..size], len, limit_ns: 10_000 * MS };
-    run(wire, command, false).await?.filter(|data| data.len() == len).ok_or(Fault::Broken)
+    let command = Command {
+        block: &block[..size],
+        len,
+        limit_ns: 10_000 * MS,
+    };
+    if !run_into(wire, command, false, bufs).await? || bufs.data.len() != len {
+        return Err(Fault::Broken);
+    }
+    Ok(())
 }
 
-/// The sectors of the next command: the first one, their number, and the bytes before the request.
+// The sectors of the next command: the first one, their number, and the bytes before the request.
 fn piece(shape: &Shape, offset: u64, len: usize) -> Result<(u64, usize, usize)> {
     let sector = shape.sector as u64;
     let end = offset.checked_add(len as u64).ok_or(Fault::Bounds)?;
@@ -241,19 +384,40 @@ fn piece(shape: &Shape, offset: u64, len: usize) -> Result<(u64, usize, usize)> 
         return Err(Fault::Bounds);
     }
     let before = (offset % sector) as usize;
-    Ok((offset / sector, (before + len).min(PIECE).div_ceil(shape.sector), before))
+    Ok((
+        offset / sector,
+        (before + len).min(PIECE).div_ceil(shape.sector),
+        before,
+    ))
+}
+
+/// Reads `len` bytes from the stick at byte `offset` directly into `out` using reusable `bufs`,
+/// avoiding per-command heap allocations once `out` and `bufs` have capacity.
+pub async fn read_into(
+    wire: &mut impl Wire,
+    shape: &Shape,
+    mut offset: u64,
+    len: usize,
+    out: &mut Vec<u8>,
+    bufs: &mut ReadBuffers,
+) -> Result<()> {
+    out.clear();
+    out.reserve(len);
+    while out.len() < len {
+        let rest = len - out.len();
+        let (first, count, before) = piece(shape, offset, rest)?;
+        read_sectors_into(wire, shape, first, count, bufs).await?;
+        let part = &bufs.data[before..bufs.data.len().min(before + rest)];
+        out.extend_from_slice(part);
+        offset += part.len() as u64;
+    }
+    Ok(())
 }
 
 /// Reads any bytes of the stick.
-pub async fn read(wire: &mut impl Wire, shape: &Shape, mut offset: u64, len: usize) -> Result<Vec<u8>> {
+pub async fn read(wire: &mut impl Wire, shape: &Shape, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(len);
-    while data.len() < len {
-        let rest = len - data.len();
-        let (first, count, before) = piece(shape, offset, rest)?;
-        let sectors = read_sectors(wire, shape, first, count).await?;
-        let part = &sectors[before..sectors.len().min(before + rest)];
-        data.extend_from_slice(part);
-        offset += part.len() as u64;
-    }
+    let mut bufs = ReadBuffers::with_capacity(PIECE.min(len.saturating_add(shape.sector)));
+    read_into(wire, shape, offset, len, &mut data, &mut bufs).await?;
     Ok(data)
 }

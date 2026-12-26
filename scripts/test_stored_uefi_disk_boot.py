@@ -243,6 +243,10 @@ def with_two_processors(computer: Computer, older: Path | None, has_room: bool) 
         if has_room:
             goes_on(cranos, one, stored_one)
             assert number(cranos) == 1
+        else:
+            state = Run(cranos, processors=1).until(lambda seen: len(seen) >= 1, 120)
+            assert state["started_from"] == "firmware", "a copy without its end came back"
+            cranos.stop()
         print(f"PASS a power cut in the save, the older copy {case}", flush=True)
         two, stored_two = store_and_save(cranos, 8, processors=2)
         check_both(two.text, "guest with two processors", 7)

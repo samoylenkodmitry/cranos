@@ -209,26 +209,44 @@ pub fn build_hung_kernel_elf(total_size: usize) -> Vec<u8> {
     img
 }
 
+/// Appends a `SLOTB.MET` manifest directly into `out` with zero temporary hex `String`s.
+pub fn format_candidate_manifest_into(image: Image, tries: u8, mirrored: bool, out: &mut String) {
+    out.clear();
+    out.push_str("tries=");
+    push_u64_dec(out, tries as u64);
+    if mirrored {
+        out.push('/');
+        push_u64_dec(out, tries as u64);
+    }
+    out.push_str("\npromoted=0\nsize=");
+    push_u64_dec(out, image.size as u64);
+    out.push_str("\nsha256=");
+    push_hex_32(out, &image.hash);
+    out.push('\n');
+}
+
 /// Formats a `SLOTB.MET` manifest matching `boot_slots::write_candidate_later`.
 pub fn format_candidate_manifest(image: Image, tries: u8, mirrored: bool) -> String {
-    let sha = hex_digest(&image.hash);
-    if mirrored {
-        format!(
-            "tries={tries}/{tries}\npromoted=0\nsize={}\nsha256={sha}\n",
-            image.size
-        )
-    } else {
-        format!(
-            "tries={tries}\npromoted=0\nsize={}\nsha256={sha}\n",
-            image.size
-        )
-    }
+    let mut out = String::with_capacity(112);
+    format_candidate_manifest_into(image, tries, mirrored, &mut out);
+    out
+}
+
+/// Appends a legacy pre-migration promoted `SLOTB.MET` record directly into `out`.
+pub fn format_legacy_promoted_manifest_into(image: Image, out: &mut String) {
+    out.clear();
+    out.push_str("tries=0\npromoted=1\nsize=");
+    push_u64_dec(out, image.size as u64);
+    out.push_str("\nsha256=");
+    push_hex_32(out, &image.hash);
+    out.push('\n');
 }
 
 /// Formats a legacy pre-migration promoted `SLOTB.MET` record (`tries=0`, `promoted=1`).
 pub fn format_legacy_promoted_manifest(image: Image) -> String {
-    let sha = hex_digest(&image.hash);
-    format!("tries=0\npromoted=1\nsize={}\nsha256={sha}\n", image.size)
+    let mut out = String::with_capacity(112);
+    format_legacy_promoted_manifest_into(image, &mut out);
+    out
 }
 
 /// Borrowed metadata and verification flags for zero-allocation boot-slot selection.
@@ -817,6 +835,19 @@ impl FaultInjectingBootStore {
         copy
     }
 
+    /// Transactional ESP file write reusing existing slot capacity on clean updates.
+    pub fn write_file_copy(&mut self, target: EspFile, data: &[u8]) -> Result<(), StoreError> {
+        if self.write_fault.is_none()
+            && let Some(slot) = self.files[target.index()].as_mut()
+        {
+            self.write_count = self.write_count.saturating_add(1);
+            slot.clear();
+            slot.extend_from_slice(data);
+            return Ok(());
+        }
+        self.write_file(target, data.to_vec())
+    }
+
     /// Transactional ESP file write with deterministic fault injection.
     pub fn write_file(&mut self, target: EspFile, data: Vec<u8>) -> Result<(), StoreError> {
         let step = self.write_count;
@@ -881,13 +912,20 @@ impl FaultInjectingBootStore {
 
     fn consume_trial_debit(&mut self, meta: Candidate, raw: &mut [u8]) -> bool {
         let fault = self.debit_fault.take();
-        let disk_before = self.files[EspFile::TrialMeta.index()].clone();
-        let Some(disk_buf) = disk_before else {
+        let Some(disk_slice) = self.files[EspFile::TrialMeta.index()].as_deref() else {
             return false;
         };
+        if disk_slice.len() > MAX_META {
+            return false;
+        }
+        let disk_len = disk_slice.len();
+        let mut disk_before_buf = [0u8; MAX_META];
+        disk_before_buf[..disk_len].copy_from_slice(disk_slice);
+        let disk_before = &disk_before_buf[..disk_len];
 
         struct DebitState {
-            working: Vec<u8>,
+            working: [u8; MAX_META],
+            len: usize,
             cursor: usize,
             flushed: bool,
             dead_after_flush: bool,
@@ -904,7 +942,7 @@ impl FaultInjectingBootStore {
                     return None;
                 }
                 let mut st = self.state.borrow_mut();
-                if offset > st.working.len() {
+                if offset > st.len {
                     return None;
                 }
                 st.cursor = offset;
@@ -918,15 +956,14 @@ impl FaultInjectingBootStore {
                     Some(TrialDebitFault::ShortWrite) => {
                         let short = count.len().saturating_sub(1);
                         let cursor = st.cursor;
-                        if short > 0 && cursor + short <= st.working.len() {
+                        if short > 0 && cursor + short <= st.len {
                             st.working[cursor..cursor + short].copy_from_slice(&count[..short]);
                         }
                         return Some(short);
                     }
                     Some(TrialDebitFault::PowerCutTornMirror) => {
-                        // Write only the first byte of `n/n`, tearing the mirrored pair on disk.
                         let cursor = st.cursor;
-                        if !count.is_empty() && cursor < st.working.len() {
+                        if !count.is_empty() && cursor < st.len {
                             st.working[cursor] = count[0];
                         }
                         st.flushed = true;
@@ -936,7 +973,7 @@ impl FaultInjectingBootStore {
                 }
                 let start = st.cursor;
                 let end = start.checked_add(count.len())?;
-                if end > st.working.len() {
+                if end > st.len {
                     return None;
                 }
                 st.working[start..end].copy_from_slice(count);
@@ -967,7 +1004,8 @@ impl FaultInjectingBootStore {
         }
 
         let state = core::cell::RefCell::new(DebitState {
-            working: disk_buf.clone(),
+            working: disk_before_buf,
+            len: disk_len,
             cursor: 0,
             flushed: false,
             dead_after_flush: false,
@@ -981,16 +1019,16 @@ impl FaultInjectingBootStore {
             .consume(raw, handle, |readback| {
                 let st = state.borrow();
                 let live: &[u8] = match fault {
-                    Some(TrialDebitFault::StaleReadback) => &disk_buf,
+                    Some(TrialDebitFault::StaleReadback) => disk_before,
                     Some(TrialDebitFault::TruncatedReadback) => {
-                        let cut = st.working.len().saturating_sub(1);
+                        let cut = st.len.saturating_sub(1);
                         if cut > readback.len() {
                             return None;
                         }
                         readback[..cut].copy_from_slice(&st.working[..cut]);
                         return Some(cut);
                     }
-                    _ => &st.working,
+                    _ => &st.working[..st.len],
                 };
                 if live.len() > readback.len() {
                     return None;
@@ -1004,22 +1042,17 @@ impl FaultInjectingBootStore {
         if st.dead_after_flush {
             self.firmware_reads_dead = true;
         }
+        let persist_working = fault == Some(TrialDebitFault::PowerCutTornMirror)
+            || ok
+            || (st.flushed && fault == Some(TrialDebitFault::CloseFail));
         if fault == Some(TrialDebitFault::PowerCutTornMirror) {
             self.power_cuts_injected = self.power_cuts_injected.saturating_add(1);
-            self.files[EspFile::TrialMeta.index()] = Some(st.working);
-            return false;
         }
-        if ok {
-            self.files[EspFile::TrialMeta.index()] = Some(st.working);
-            true
-        } else {
-            if st.flushed && fault == Some(TrialDebitFault::CloseFail) {
-                // Close failed after flush: debit may already sit on media, costing an attempt
-                // without granting permission to boot.
-                self.files[EspFile::TrialMeta.index()] = Some(st.working);
-            }
-            false
+        if persist_working && let Some(slot) = self.files[EspFile::TrialMeta.index()].as_mut() {
+            slot.clear();
+            slot.extend_from_slice(&st.working[..st.len]);
         }
+        ok && fault != Some(TrialDebitFault::PowerCutTornMirror)
     }
 }
 
@@ -1076,16 +1109,28 @@ pub struct UpdateMachine {
 }
 
 impl UpdateMachine {
-    /// Initializes an update machine with immutable Recovery A and default watchdog settings.
-    pub fn new(recovery_elf: Vec<u8>) -> Result<Self, KernelElfError> {
-        Ok(Self {
-            store: FaultInjectingBootStore::new(recovery_elf)?,
+    /// Initializes an update machine directly from an already-validated [`FaultInjectingBootStore`].
+    pub const fn from_store(store: FaultInjectingBootStore) -> Self {
+        Self {
+            store,
             watchdog: SimulatedI6300Esb::new(),
             explicit_watchdog_secs: 0,
             trial_watchdog_secs: 0,
             running: None,
             history: Vec::new(),
-        })
+        }
+    }
+
+    /// Initializes an update machine with immutable Recovery A and default watchdog settings.
+    pub fn new(recovery_elf: Vec<u8>) -> Result<Self, KernelElfError> {
+        Ok(Self::from_store(FaultInjectingBootStore::new(
+            recovery_elf,
+        )?))
+    }
+
+    /// Clears recorded boot history while preserving existing `history` vector capacity.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 
     /// Configures `\EFI\cranos\watchdog` using the real 20..=600 s clamp.
@@ -1311,7 +1356,7 @@ impl UpdateMachine {
         self.preserve_legacy_if_needed()?;
         self.invalidate_running_trial();
         self.store
-            .write_file(EspFile::TrialImage, elf.to_vec())
+            .write_file_copy(EspFile::TrialImage, elf)
             .map_err(UpdateError::Store)?;
         self.write_candidate_meta(image, tries.clamp(1, MAX_TRIES as u32) as u8)?;
         Ok(image)
@@ -1326,9 +1371,8 @@ impl UpdateMachine {
         let data = self
             .store
             .file(EspFile::TrialImage)
-            .ok_or(UpdateError::MissingTrialMetadata)?
-            .to_vec();
-        let (image, _) = describe_kernel_image(&data).map_err(UpdateError::KernelElf)?;
+            .ok_or(UpdateError::MissingTrialMetadata)?;
+        let (image, _) = describe_kernel_image(data).map_err(UpdateError::KernelElf)?;
         self.write_candidate_meta(image, tries.clamp(1, MAX_TRIES as u32) as u8)?;
         Ok(image)
     }
@@ -1339,17 +1383,23 @@ impl UpdateMachine {
             return Err(UpdateError::EspUnavailable);
         }
         let running = self.running.ok_or(UpdateError::MissingBootIdentity)?;
-        let raw = self
+        let mut raw_buf = [0u8; MAX_META];
+        let raw_slice = self
             .store
             .file(EspFile::TrialMeta)
-            .ok_or(UpdateError::MissingTrialMetadata)?
-            .to_vec();
-        let elf_bytes = self
+            .ok_or(UpdateError::MissingTrialMetadata)?;
+        if raw_slice.len() > MAX_META {
+            return Err(UpdateError::MissingTrialMetadata);
+        }
+        let raw_len = raw_slice.len();
+        raw_buf[..raw_len].copy_from_slice(raw_slice);
+        let raw = &raw_buf[..raw_len];
+
+        let elf_slice = self
             .store
             .file(EspFile::TrialImage)
-            .ok_or(UpdateError::MissingTrialMetadata)?
-            .to_vec();
-        let (image, _) = describe_kernel_image(&elf_bytes).map_err(UpdateError::KernelElf)?;
+            .ok_or(UpdateError::MissingTrialMetadata)?;
+        let (image, _) = describe_kernel_image(elf_slice).map_err(UpdateError::KernelElf)?;
 
         let banks = self.decode_stable_banks();
         let bank0_intact =
@@ -1361,7 +1411,7 @@ impl UpdateMachine {
             boot_update: running.update,
             health: running.health,
             invalidated: running.invalidated,
-            trial_meta_raw: &raw,
+            trial_meta_raw: raw,
             candidate_image: image,
             stable0_meta: self.store.file(EspFile::Stable0Meta),
             stable1_meta: self.store.file(EspFile::Stable1Meta),
@@ -1369,17 +1419,19 @@ impl UpdateMachine {
             bank1_intact,
         })?;
 
+        let elf_bytes = self
+            .store
+            .file(EspFile::TrialImage)
+            .ok_or(UpdateError::MissingTrialMetadata)?
+            .to_vec();
         self.store
             .write_file(EspFile::stable_image(plan.target_bank), elf_bytes)
             .map_err(UpdateError::Store)?;
         self.store
-            .write_file(
-                EspFile::stable_meta(plan.target_bank),
-                plan.record_bytes.to_vec(),
-            )
+            .write_file_copy(EspFile::stable_meta(plan.target_bank), &plan.record_bytes)
             .map_err(UpdateError::Store)?;
 
-        if Candidate::decode(&raw).is_some_and(|m| m.tries > 0) {
+        if Candidate::decode(raw).is_some_and(|m| m.tries > 0) {
             let _ = self.write_candidate_meta(image, 0);
         }
 
@@ -1441,9 +1493,10 @@ impl UpdateMachine {
 
     fn write_candidate_meta(&mut self, image: Image, tries: u8) -> Result<(), UpdateError> {
         self.invalidate_running_trial();
-        let text = format_candidate_manifest(image, tries, true);
+        let mut buf = [0u8; MAX_META];
+        let len = write_candidate_manifest_stack(image, tries, true, &mut buf);
         self.store
-            .write_file(EspFile::TrialMeta, text.into_bytes())
+            .write_file_copy(EspFile::TrialMeta, &buf[..len])
             .map_err(UpdateError::Store)
     }
 
@@ -1522,29 +1575,51 @@ impl UpdateAcceptanceReport {
             && self.hw_watchdog_resets_verified >= 1
     }
 
+    /// Appends the Stage 5 update acceptance report as compact JSON directly into `out` with zero
+    /// intermediate formatting allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":");
+        out.push_str(if self.all_passed() { "true" } else { "false" });
+        out.push_str(",\"promotion_cycles\":\"");
+        push_u64_dec(out, self.promotion_cycles_passed as u64);
+        out.push('/');
+        push_u64_dec(out, self.promotion_cycles_total as u64);
+        out.push_str("\",\"rollback_cases\":\"");
+        push_u64_dec(out, self.rollback_cases_passed as u64);
+        out.push('/');
+        push_u64_dec(out, self.rollback_cases_total as u64);
+        out.push_str("\",\"power_loss_cases\":\"");
+        push_u64_dec(out, self.power_loss_cases_passed as u64);
+        out.push('/');
+        push_u64_dec(out, self.power_loss_cases_total as u64);
+        out.push_str("\",\"forged_rejections\":\"");
+        push_u64_dec(out, self.forged_promotion_rejections_passed as u64);
+        out.push('/');
+        push_u64_dec(out, self.forged_promotion_rejections_total as u64);
+        out.push_str("\",\"final_generation\":");
+        push_u64_dec(out, self.final_generation);
+        out.push_str(",\"recovery_intact\":");
+        out.push_str(if self.recovery_intact {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"zero_last_good_losses\":");
+        out.push_str(if self.zero_last_good_losses {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"hw_watchdog_resets_verified\":");
+        push_u64_dec(out, self.hw_watchdog_resets_verified);
+        out.push_str("}\n");
+    }
+
     /// Formats the Stage 5 update acceptance report as compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            concat!(
-                "{{\"ok\":{},\"promotion_cycles\":\"{}/{}\",\"rollback_cases\":\"{}/{}\",",
-                "\"power_loss_cases\":\"{}/{}\",\"forged_rejections\":\"{}/{}\",",
-                "\"final_generation\":{},\"recovery_intact\":{},\"zero_last_good_losses\":{},",
-                "\"hw_watchdog_resets_verified\":{}}}\n"
-            ),
-            self.all_passed(),
-            self.promotion_cycles_passed,
-            self.promotion_cycles_total,
-            self.rollback_cases_passed,
-            self.rollback_cases_total,
-            self.power_loss_cases_passed,
-            self.power_loss_cases_total,
-            self.forged_promotion_rejections_passed,
-            self.forged_promotion_rejections_total,
-            self.final_generation,
-            self.recovery_intact,
-            self.zero_last_good_losses,
-            self.hw_watchdog_resets_verified
-        )
+        let mut out = String::with_capacity(288);
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -1585,9 +1660,11 @@ pub fn run_update_acceptance_suite() -> UpdateAcceptanceReport {
 
     let mut gen9_elf = Vec::new();
     let mut gen10_elf = Vec::new();
+    let mut elf = build_test_kernel_elf(b"cranos-stage5-gen-00", MIN_IMAGE);
     for generation in 1..=(STAGE5_PROMOTION_CYCLES as u64) {
-        let tag = format!("cranos-stage5-gen-{generation:02}");
-        let elf = build_test_kernel_elf(tag.as_bytes(), MIN_IMAGE);
+        let len = elf.len();
+        elf[len - 2] = b'0' + ((generation / 10) % 10) as u8;
+        elf[len - 1] = b'0' + (generation % 10) as u8;
         if generation == 9 {
             gen9_elf = elf.clone();
         } else if generation == 10 {
@@ -1691,10 +1768,24 @@ fn record_case(
     }
 }
 
+fn record_case_idx(
+    passed: &mut usize,
+    total: &mut usize,
+    ok: bool,
+    prefix: &str,
+    idx: usize,
+    detail: &mut Option<String>,
+) {
+    *total += 1;
+    if ok {
+        *passed += 1;
+    } else if detail.is_none() {
+        *detail = Some(format!("case failed: {prefix}_{idx}"));
+    }
+}
+
 fn clone_machine(disk: &FaultInjectingBootStore) -> UpdateMachine {
-    let mut m = UpdateMachine::new(disk.recovery_bytes().to_vec()).expect("valid recovery");
-    m.store = disk.snapshot_disk();
-    m
+    UpdateMachine::from_store(disk.snapshot_disk())
 }
 
 fn run_rollback_matrix(
@@ -2096,11 +2187,12 @@ fn run_power_loss_matrix(
         if !ok {
             report.zero_last_good_losses = false;
         }
-        record_case(
+        record_case_idx(
             &mut report.power_loss_cases_passed,
             &mut report.power_loss_cases_total,
             ok,
-            &format!("power_loss_trial_image_{idx}"),
+            "power_loss_trial_image",
+            idx,
             &mut report.failure_detail,
         );
     }
@@ -2125,11 +2217,12 @@ fn run_power_loss_matrix(
         if !ok {
             report.zero_last_good_losses = false;
         }
-        record_case(
+        record_case_idx(
             &mut report.power_loss_cases_passed,
             &mut report.power_loss_cases_total,
             ok,
-            &format!("power_loss_trial_meta_trunc_{idx}"),
+            "power_loss_trial_meta_trunc",
+            idx,
             &mut report.failure_detail,
         );
     }
@@ -2162,11 +2255,12 @@ fn run_power_loss_matrix(
         if !ok {
             report.zero_last_good_losses = false;
         }
-        record_case(
+        record_case_idx(
             &mut report.power_loss_cases_passed,
             &mut report.power_loss_cases_total,
             ok,
-            &format!("power_loss_trial_meta_misc_{idx}"),
+            "power_loss_trial_meta_misc",
+            idx,
             &mut report.failure_detail,
         );
     }
@@ -2281,11 +2375,16 @@ fn run_power_loss_matrix(
             if !ok {
                 report.zero_last_good_losses = false;
             }
+            if !ok && report.failure_detail.is_none() {
+                report.failure_detail = Some(format!(
+                    "case failed: power_loss_stable_elf_{base_label}_{idx}"
+                ));
+            }
             record_case(
                 &mut report.power_loss_cases_passed,
                 &mut report.power_loss_cases_total,
                 ok,
-                &format!("power_loss_stable_elf_{base_label}_{idx}"),
+                "power_loss_stable_elf",
                 &mut report.failure_detail,
             );
         }
@@ -2374,11 +2473,16 @@ fn run_power_loss_matrix(
             if !ok {
                 report.zero_last_good_losses = false;
             }
+            if !ok && report.failure_detail.is_none() {
+                report.failure_detail = Some(format!(
+                    "case failed: power_loss_stable_meta_{base_label}_{idx}"
+                ));
+            }
             record_case(
                 &mut report.power_loss_cases_passed,
                 &mut report.power_loss_cases_total,
                 ok,
-                &format!("power_loss_stable_meta_{base_label}_{idx}"),
+                "power_loss_stable_meta",
                 &mut report.failure_detail,
             );
         }
@@ -2611,12 +2715,80 @@ fn read_array_8(bytes: &[u8], offset: usize) -> [u8; 8] {
     ]
 }
 
-fn hex_digest(hash: &[u8; 32]) -> String {
+fn write_candidate_manifest_stack(
+    image: Image,
+    tries: u8,
+    mirrored: bool,
+    out: &mut [u8; MAX_META],
+) -> usize {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in hash {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+    let mut pos = 0usize;
+    let push_slice = |buf: &mut [u8; MAX_META], p: &mut usize, s: &[u8]| {
+        let take = s.len().min(MAX_META.saturating_sub(*p));
+        buf[*p..*p + take].copy_from_slice(&s[..take]);
+        *p += take;
+    };
+    let push_dec = |buf: &mut [u8; MAX_META], p: &mut usize, mut n: u64| {
+        let mut tmp = [0u8; 20];
+        let mut idx = tmp.len();
+        loop {
+            idx -= 1;
+            tmp[idx] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let s = &tmp[idx..];
+        let take = s.len().min(MAX_META.saturating_sub(*p));
+        buf[*p..*p + take].copy_from_slice(&s[..take]);
+        *p += take;
+    };
+    push_slice(out, &mut pos, b"tries=");
+    push_dec(out, &mut pos, tries as u64);
+    if mirrored {
+        push_slice(out, &mut pos, b"/");
+        push_dec(out, &mut pos, tries as u64);
     }
-    out
+    push_slice(out, &mut pos, b"\npromoted=0\nsize=");
+    push_dec(out, &mut pos, image.size as u64);
+    push_slice(out, &mut pos, b"\nsha256=");
+    for &b in &image.hash {
+        if pos + 2 > MAX_META {
+            break;
+        }
+        out[pos] = HEX[(b >> 4) as usize];
+        out[pos + 1] = HEX[(b & 0x0F) as usize];
+        pos += 2;
+    }
+    push_slice(out, &mut pos, b"\n");
+    pos
+}
+
+fn push_u64_dec(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn push_hex_32(out: &mut String, hash: &[u8; 32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 64];
+    for (i, &b) in hash.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+    }
+    if let Ok(s) = core::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
 }

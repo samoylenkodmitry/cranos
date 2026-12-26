@@ -5,10 +5,9 @@
 //! CRC32 detects corruption and truncation of the encoded bytes; atomic write replacement and
 //! private non-public storage isolation are enforced by the host storage layer.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
 use crate::wifi::crypto::pbkdf2_hmac_sha1_psk;
@@ -113,15 +112,25 @@ impl WifiProfile {
         })
     }
 
-    /// Returns a strictly redacted summary line safe for logs, diagnostics, and UI display.
-    pub fn redacted_summary(&self) -> String {
-        format!(
+    /// Writes a strictly redacted summary line directly into `out` with zero heap allocations
+    /// once `out` has capacity.
+    pub fn write_redacted_summary(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
             "ssid={} security={} auto={} prio={}",
             self.ssid,
             self.credentials.kind_str(),
             self.auto_connect,
             self.priority
-        )
+        );
+    }
+
+    /// Returns a strictly redacted summary line safe for logs, diagnostics, and UI display.
+    pub fn redacted_summary(&self) -> String {
+        let mut out = String::with_capacity(self.ssid.len() + 40);
+        self.write_redacted_summary(&mut out);
+        out
     }
 }
 
@@ -177,29 +186,42 @@ impl WifiProfileStore {
     }
 
     /// Selects the highest-priority (lowest numeric value) `auto_connect` profile matching any
-    /// scanned SSID.
+    /// scanned SSID with zero heap allocations.
     pub fn best_match_for_ssids<'a>(
         &'a self,
         ssids: impl IntoIterator<Item = &'a str>,
     ) -> Option<&'a WifiProfile> {
-        let seen: Vec<&str> = ssids.into_iter().collect();
+        let mut matched = [false; MAX_WIFI_PROFILES];
+        for scanned in ssids {
+            for (idx, p) in self.profiles.iter().enumerate().take(MAX_WIFI_PROFILES) {
+                if p.auto_connect && p.ssid == scanned {
+                    matched[idx] = true;
+                }
+            }
+        }
         self.profiles
             .iter()
-            .filter(|p| p.auto_connect && seen.contains(&p.ssid.as_str()))
+            .enumerate()
+            .take(MAX_WIFI_PROFILES)
+            .filter(|&(idx, _)| matched[idx])
+            .map(|(_, p)| p)
             .min_by_key(|p| p.priority)
     }
 
-    /// Encodes profiles into a CRC32-protected binary payload safe for atomic ESP writes.
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+    /// Encodes profiles directly into `out` as a CRC32-protected binary payload, reusing `out`
+    /// capacity (`0` steady-state heap allocations).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
         if self.profiles.len() > MAX_WIFI_PROFILES {
             return Err("too many Wi-Fi profiles");
         }
-        let mut out = Vec::with_capacity(128);
+        out.clear();
+        out.reserve(128);
         out.extend_from_slice(WIFI_STORE_MAGIC);
         out.push(self.profiles.len() as u8);
         for (idx, p) in self.profiles.iter().enumerate() {
             validate_ssid(&p.ssid)?;
             if self.profiles[..idx].iter().any(|prev| prev.ssid == p.ssid) {
+                out.clear();
                 return Err("duplicate Wi-Fi profile SSID");
             }
             let ssid_b = p.ssid.as_bytes();
@@ -217,10 +239,18 @@ impl WifiProfileStore {
             }
         }
         if out.len() + 4 > MAX_WIFI_STORE_BYTES {
+            out.clear();
             return Err("Wi-Fi profile store exceeds size limit");
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encodes profiles into a CRC32-protected binary payload safe for atomic ESP writes.
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::with_capacity(128);
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
@@ -295,29 +325,37 @@ impl WifiProfileStore {
         Ok(store)
     }
 
-    /// Emits a strictly redacted JSON array safe for HTTP APIs, logs, and diagnostic bundles.
-    pub fn redacted_json(&self) -> String {
-        let mut out = String::from("[");
+    /// Writes a strictly redacted JSON array into `out` with zero heap allocations once `out`
+    /// has capacity.
+    pub fn write_redacted_json(&self, out: &mut String) {
+        out.clear();
+        out.push('[');
         for (i, p) in self.profiles.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            let escaped = escape_json(&p.ssid);
-            out.push_str(&format!(
-                "{{\"ssid\":\"{}\",\"security\":\"{}\",\"auto_connect\":{},\"priority\":{}}}",
-                escaped,
+            out.push_str("{\"ssid\":\"");
+            push_escaped_json(out, &p.ssid);
+            let _ = write!(
+                out,
+                "\",\"security\":\"{}\",\"auto_connect\":{},\"priority\":{}}}",
                 p.credentials.kind_str(),
                 p.auto_connect,
                 p.priority
-            ));
+            );
         }
         out.push(']');
+    }
+
+    /// Emits a strictly redacted JSON array safe for HTTP APIs, logs, and diagnostic bundles.
+    pub fn redacted_json(&self) -> String {
+        let mut out = String::with_capacity(2 + self.profiles.len() * 80);
+        self.write_redacted_json(&mut out);
         out
     }
 }
 
-fn escape_json(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn push_escaped_json(out: &mut String, s: &str) {
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -325,5 +363,4 @@ fn escape_json(s: &str) -> String {
             c => out.push(c),
         }
     }
-    out
 }

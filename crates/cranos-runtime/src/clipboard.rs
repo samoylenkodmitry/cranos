@@ -18,7 +18,6 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 /// Four-byte magic prefix for serialized multi-MIME clipboard bundles.
 pub const WIRE_MAGIC: [u8; 4] = *b"CLP1";
@@ -205,15 +204,17 @@ impl ClipboardEntry {
             }
             out.clear();
         }
-        let first_mime = self
-            .offerings
-            .first()
-            .map_or("binary", |o| o.mime.as_str());
+        let first_mime = self.offerings.first().map_or("binary", |o| o.mime.as_str());
         let bytes = self.total_bytes();
+        out.push('[');
+        out.push_str(first_mime);
+        out.push_str(" \u{00B7} ");
         if bytes >= 1024 {
-            let _ = write!(out, "[{first_mime} · {} KiB]", bytes / 1024);
+            push_usize_dec(out, bytes / 1024);
+            out.push_str(" KiB]");
         } else {
-            let _ = write!(out, "[{first_mime} · {bytes} B]");
+            push_usize_dec(out, bytes);
+            out.push_str(" B]");
         }
     }
 
@@ -279,7 +280,10 @@ where
 
 /// Encodes MIME offerings into caller-provided `out` in `CLP1` binary wire format with zero heap
 /// allocations once `out` has capacity.
-pub fn encode_bundle_into(offerings: &[MimeOffering], out: &mut Vec<u8>) -> Result<(), &'static str> {
+pub fn encode_bundle_into(
+    offerings: &[MimeOffering],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     let total = validate_bundle_parts(
         offerings.len(),
         offerings.iter().map(|o| (o.mime.as_str(), o.data.len())),
@@ -287,7 +291,9 @@ pub fn encode_bundle_into(offerings: &[MimeOffering], out: &mut Vec<u8>) -> Resu
     write_bundle_parts(
         offerings.len(),
         total,
-        offerings.iter().map(|o| (o.mime.as_str(), o.data.as_slice())),
+        offerings
+            .iter()
+            .map(|o| (o.mime.as_str(), o.data.as_slice())),
         out,
     );
     Ok(())
@@ -329,7 +335,9 @@ pub fn encode_bundle(offerings: &[MimeOffering]) -> Result<Vec<u8>, &'static str
     Ok(out)
 }
 
-fn decode_bundle_stack<'a>(raw: &'a [u8]) -> Result<([MimeOfferingRef<'a>; MAX_OFFERINGS], usize), &'static str> {
+fn decode_bundle_stack<'a>(
+    raw: &'a [u8],
+) -> Result<([MimeOfferingRef<'a>; MAX_OFFERINGS], usize), &'static str> {
     if raw.len() < 8 || raw.len() > MAX_ENTRY_BYTES || raw[0..4] != WIRE_MAGIC {
         return Err("invalid clipboard bundle header");
     }
@@ -339,7 +347,10 @@ fn decode_bundle_stack<'a>(raw: &'a [u8]) -> Result<([MimeOfferingRef<'a>; MAX_O
         return Err("invalid clipboard offering count");
     }
     let mut off = 8usize;
-    let mut slots = [MimeOfferingRef { mime: "", data: &[] }; MAX_OFFERINGS];
+    let mut slots = [MimeOfferingRef {
+        mime: "",
+        data: &[],
+    }; MAX_OFFERINGS];
     for idx in 0..count {
         if off + 6 > raw.len() {
             return Err("truncated clipboard offering header");
@@ -355,10 +366,15 @@ fn decode_bundle_stack<'a>(raw: &'a [u8]) -> Result<([MimeOfferingRef<'a>; MAX_O
         if data_end > raw.len() {
             return Err("truncated clipboard offering payload");
         }
-        let mime = core::str::from_utf8(&raw[off..mime_end]).map_err(|_| "non-utf8 mime")?;
-        if !is_valid_mime(mime) {
+        if raw[off..mime_end]
+            .iter()
+            .any(|&b| !(0x21..=0x7E).contains(&b))
+            || mime_len == 0
+            || mime_len > MAX_MIME_LEN
+        {
             return Err("invalid clipboard MIME type");
         }
+        let mime = core::str::from_utf8(&raw[off..mime_end]).map_err(|_| "non-utf8 mime")?;
         if slots[..idx].iter().any(|existing| existing.mime == mime) {
             return Err("duplicate clipboard MIME offering");
         }
@@ -468,6 +484,53 @@ impl ClipboardHistory {
         })
     }
 
+    fn insert_front_recycled(
+        &mut self,
+        source: &str,
+        source_binding: Option<u64>,
+        timestamp_ns: u64,
+        count: usize,
+        mut fill_slot: impl FnMut(usize, &mut String, &mut Vec<u8>),
+    ) {
+        self.next_gen = self.next_gen.saturating_add(1);
+        let mut entry = if self.entries.len() >= MAX_HISTORY_ENTRIES {
+            let mut old = self.entries.pop().unwrap();
+            while self.entries.len() >= MAX_HISTORY_ENTRIES {
+                let _ = self.entries.pop();
+            }
+            old.source.clear();
+            old.source.push_str(source);
+            old.source_binding = source_binding;
+            old.timestamp_ns = timestamp_ns;
+            old.generation = self.next_gen;
+            old
+        } else {
+            ClipboardEntry {
+                generation: self.next_gen,
+                source: String::from(source),
+                source_binding,
+                timestamp_ns,
+                offerings: Vec::with_capacity(count),
+            }
+        };
+        for idx in 0..count {
+            if idx < entry.offerings.len() {
+                let slot = &mut entry.offerings[idx];
+                slot.mime.clear();
+                slot.data.clear();
+                fill_slot(idx, &mut slot.mime, &mut slot.data);
+            } else {
+                let mut mime = String::new();
+                let mut data = Vec::new();
+                fill_slot(idx, &mut mime, &mut data);
+                entry.offerings.push(MimeOffering { mime, data });
+            }
+        }
+        entry.offerings.truncate(count);
+        self.entries.insert(0, entry);
+        self.enforce_limits();
+    }
+
     fn insert_front_entry(&mut self, mut entry: ClipboardEntry) {
         self.next_gen = self.next_gen.saturating_add(1);
         entry.generation = self.next_gen;
@@ -531,20 +594,17 @@ impl ClipboardHistory {
         {
             return Ok((front.generation, false));
         }
-        let mut owned = Vec::with_capacity(offerings.len());
-        for o in offerings {
-            owned.push(MimeOffering {
-                mime: String::from(o.mime),
-                data: o.data.to_vec(),
-            });
-        }
-        self.insert_front_entry(ClipboardEntry {
-            generation: 0,
-            source: String::from(source),
+        self.insert_front_recycled(
+            source,
             source_binding,
             timestamp_ns,
-            offerings: owned,
-        });
+            offerings.len(),
+            |idx, mime_out, data_out| {
+                let o = offerings[idx];
+                mime_out.push_str(o.mime);
+                data_out.extend_from_slice(o.data);
+            },
+        );
         Ok((self.next_gen, true))
     }
 
@@ -563,6 +623,24 @@ impl ClipboardHistory {
         )?;
         if self.front_matches_plain_text(raw) {
             return Ok((self.entries[0].generation, false));
+        }
+        if self.entries.len() >= MAX_HISTORY_ENTRIES {
+            let source = make_source();
+            self.insert_front_recycled(
+                &source,
+                None,
+                timestamp_ns,
+                2,
+                |idx, mime_out, data_out| {
+                    mime_out.push_str(if idx == 0 {
+                        "text/plain;charset=utf-8"
+                    } else {
+                        "text/plain"
+                    });
+                    data_out.extend_from_slice(raw);
+                },
+            );
+            return Ok((self.next_gen, true));
         }
         let offerings = vec![
             MimeOffering {
@@ -735,6 +813,23 @@ impl ContainerClipboardGate {
             && host_gen > 0
             && self.approved_gen != host_gen
             && self.last_exported_gen != host_gen
+    }
+}
+
+fn push_usize_dec(out: &mut String, mut v: usize) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    while v > 0 {
+        digits[len] = b'0' + (v % 10) as u8;
+        v /= 10;
+        len += 1;
+    }
+    for i in (0..len).rev() {
+        out.push(digits[i] as char);
     }
 }
 

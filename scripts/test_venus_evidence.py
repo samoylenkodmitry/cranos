@@ -374,6 +374,57 @@ class EvidenceTests(unittest.TestCase):
             unload(Server(4_056_781), [2], [before], 50_000)
 
     @patch("capture_model_switch.run")
+    @patch("capture_model_switch.sample_windows")
+    @patch("capture_model_switch.venus_windows")
+    @patch("capture_model_switch.time.sleep")
+    def test_switch_separates_reply_and_unload_pauses(self, sleep, windows, samples, reply):
+        class Server:
+            model = ""
+            pause = 4_056_781
+
+            def get(self, path, timeout):
+                if path == "/desktop/pause":
+                    row = dict(longest_us=self.pause, disk_us=0)
+                    self.pause = 0
+                elif path == "/gpu/service/status":
+                    row = dict(alive=True, ready=True, stopping=False, card_lost=False,
+                               card_open=bool(self.model))
+                elif path == "/models":
+                    row = dict(models=[dict(index=0), dict(index=1)])
+                elif path == "/health":
+                    row = dict(model=self.model, gpu_llm=bool(self.model), loading=False)
+                return json.dumps(row), {}
+
+            def post_json(self, path, body, timeout):
+                self.model = "test" if path == "/models/load" else ""
+                if not self.model:
+                    self.pause = max(self.pause, 15_625)
+                return 200, json.dumps(dict(ok=True, model=self.model, index=0, unloaded=not self.model))
+
+        def point(i):
+            return [dict(identity=(1,), model="test", commits=i, retired=i)]
+
+        def stream(server, tokens, surfaces):
+            server.pause = max(server.pause, pause)
+            return {2: dict(completion_tokens=96)}
+
+        reply.side_effect = stream
+        for pause in (149_999, 150_000, 399_898):
+            with self.subTest(pause=pause):
+                windows.side_effect = [point(1), point(4)]
+                samples.side_effect = [point(2), point(3)]
+                server = Server()
+                rows = capture(server, [0, 1], [2])
+                if pause < 150_000:
+                    row = next(rows)
+                    self.assertEqual(row["reply_pause"]["longest_us"], pause)
+                    self.assertEqual(row["unload"]["longest_us"], 15_625)
+                else:
+                    with self.assertRaisesRegex(ValueError, f"{pause} us during reply"):
+                        next(rows)
+                self.assertEqual(server.model, "")
+
+    @patch("capture_model_switch.run")
     @patch("capture_model_switch.venus_windows")
     def test_gpu_switch_rejects_cpu_fallback_on_first_prompt(self, windows, reply):
         idle = dict(model="", loading=False, gpu_llm=False)
@@ -386,6 +437,7 @@ class EvidenceTests(unittest.TestCase):
 
             def get(self, path, timeout):
                 row = {"/health": self.health, "/gpu/service/status": service,
+                       "/desktop/pause": dict(longest_us=100),
                        "/models": dict(models=[dict(index=0), dict(index=1)])}[path]
                 return json.dumps(row), {}
 

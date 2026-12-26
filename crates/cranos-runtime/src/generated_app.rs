@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Sandboxed generated-app registry, capability grants, staged preview, and
 //! atomic code+state commit and rollback.
 
@@ -87,29 +88,53 @@ impl AppRights {
     }
 }
 
+const SENSOR_COUNT: usize = 6;
+
+const fn sensor_index(sensor: Sensor) -> usize {
+    match sensor {
+        Sensor::Cpu => 0,
+        Sensor::Gpu => 1,
+        Sensor::CpuFan => 2,
+        Sensor::GpuFan => 3,
+        Sensor::Power => 4,
+        Sensor::Clock => 5,
+    }
+}
+
 /// Per-instance capability grants bound to an active [`Lifecycle`] run.
 #[derive(Clone, Debug, Default)]
 pub struct InstanceGrants {
     timer: Option<Grant<()>>,
     task_read: Option<Grant<()>>,
-    sensors: Vec<(Sensor, Grant<Sensor>)>,
+    sensors: [Option<Grant<Sensor>>; SENSOR_COUNT],
     actions: Vec<(ActionId, Grant<ActionId>)>,
 }
 
 impl InstanceGrants {
     /// Issue explicit grants scoped to `life`'s active run.
     pub fn issue(life: &Lifecycle, rights: &AppRights) -> Option<Self> {
-        let timer = if rights.allow_timers {
-            Some(life.grant(())?)
+        let mut grants = Self::default();
+        if grants.reissue(life, rights) {
+            Some(grants)
+        } else {
+            None
+        }
+    }
+
+    fn reissue(&mut self, life: &Lifecycle, rights: &AppRights) -> bool {
+        self.timer = if rights.allow_timers {
+            let Some(g) = life.grant(()) else { return false; };
+            Some(g)
         } else {
             None
         };
-        let task_read = if rights.allow_task_queries {
-            Some(life.grant(())?)
+        self.task_read = if rights.allow_task_queries {
+            let Some(g) = life.grant(()) else { return false; };
+            Some(g)
         } else {
             None
         };
-        let mut sensors = Vec::new();
+        self.sensors = [None; SENSOR_COUNT];
         for sensor in [
             Sensor::Cpu,
             Sensor::Gpu,
@@ -119,19 +144,19 @@ impl InstanceGrants {
             Sensor::Clock,
         ] {
             if rights.allowed_sensors.contains(sensor) {
-                sensors.push((sensor, life.grant(sensor)?));
+                let Some(g) = life.grant(sensor) else { return false; };
+                self.sensors[sensor_index(sensor)] = Some(g);
             }
         }
-        let mut actions = Vec::new();
-        for &action in &rights.allowed_actions {
-            actions.push((action, life.grant(action)?));
+        self.actions.clear();
+        if !rights.allowed_actions.is_empty() {
+            self.actions.reserve(rights.allowed_actions.len());
+            for &action in &rights.allowed_actions {
+                let Some(g) = life.grant(action) else { return false; };
+                self.actions.push((action, g));
+            }
         }
-        Some(Self {
-            timer,
-            task_read,
-            sensors,
-            actions,
-        })
+        true
     }
 
     pub fn resolve_timer(&self, life: &Lifecycle) -> Result<(), PreviewDiagnostic> {
@@ -151,17 +176,12 @@ impl InstanceGrants {
     }
 
     pub fn resolve_sensor(&self, life: &Lifecycle, sensor: Sensor) -> Result<Sensor, PreviewDiagnostic> {
-        let grant = self
-            .sensors
-            .iter()
-            .find(|(s, _)| *s == sensor)
-            .map(|(_, g)| *g)
-            .ok_or_else(|| {
-                PreviewDiagnostic::rights(format!(
-                    "sensor read '{}' requires explicit ReadSensor grant",
-                    sensor.key()
-                ))
-            })?;
+        let grant = self.sensors[sensor_index(sensor)].ok_or_else(|| {
+            PreviewDiagnostic::rights(format!(
+                "sensor read '{}' requires explicit ReadSensor grant",
+                sensor.key()
+            ))
+        })?;
         life.resolve(grant)
             .ok_or_else(|| PreviewDiagnostic::rights("sensor grant revoked"))
     }
@@ -274,116 +294,140 @@ impl fmt::Display for PreviewDiagnostic {
     }
 }
 
+// Must stay strictly lexicographically sorted for binary search.
 const AMBIENT_DENIED_PRIMITIVES: &[&str] = &[
-    "file_write",
-    "file_read",
-    "file_list",
-    "ssd_list",
-    "ssd_read",
-    "ssd_read_range",
-    "block_disks",
-    "block_read",
-    "usb_controllers",
-    "usb_disks",
-    "usb_control_in",
-    "usb_control_out",
-    "ventoy_info",
-    "gpu_bar0",
-    "gpu_bar1",
-    "gpu_bar3",
-    "jit_arena",
-    "pci_read32",
-    "pci_write32",
-    "mmio_map_uc",
-    "mmio_read32",
-    "mmio_write32",
-    "mem_read8",
-    "mem_read16",
-    "mem_read32",
-    "mem_read64",
-    "mem_write64",
-    "rdmsr",
-    "wrmsr",
-    "io_in8",
-    "io_in16",
-    "io_in32",
-    "io_out8",
-    "io_out16",
-    "io_out32",
-    "cpuid",
-    "exec_x86",
-    "acpi_rsdp",
-    "smbios_addr",
-    "efi_mmap",
-    "gop_info",
-    "cpu_regs",
-    "pci_ecam",
-    "dma_alloc",
-    "ring0_unlocked",
-    "elf_run",
-    "elf_run_last",
-    "elf_run_build",
-    "net_ip",
-    "net_info",
-    "net_ping",
-    "net_arp_scan",
-    "net_sniff",
-    "net_http_get",
-    "nvme_smart",
     "acpi_audit",
-    "audio_ready",
+    "acpi_rsdp",
     "audio_beep",
-    "audio_wave",
-    "audio_sfx",
     "audio_chord",
     "audio_drum",
     "audio_play",
+    "audio_ready",
+    "audio_sfx",
     "audio_stop",
-    "fb_width",
-    "width",
-    "fb_height",
-    "height",
-    "fb_begin",
+    "audio_wave",
     "begin_frame",
-    "fb_present",
-    "present",
-    "fb_cursor",
-    "cursor",
-    "fb_rgb",
-    "rgb",
-    "fb_clear",
-    "clear",
-    "fb_pixel",
-    "pixel",
-    "fb_rect",
-    "rect",
-    "fb_grad_v",
-    "grad_v",
-    "fb_line",
-    "line",
-    "fb_circle",
+    "block_disks",
+    "block_read",
     "circle",
+    "clear",
+    "cpu_regs",
+    "cpuid",
+    "cursor",
+    "dma_alloc",
+    "efi_mmap",
+    "elf_run",
+    "elf_run_build",
+    "elf_run_last",
+    "exec_x86",
+    "fb_begin",
+    "fb_circle",
+    "fb_clear",
+    "fb_cursor",
     "fb_fill_circle",
-    "fill_circle",
-    "fb_tri",
-    "tri",
     "fb_fill_tri",
-    "fill_tri",
+    "fb_grad_v",
+    "fb_height",
+    "fb_line",
+    "fb_pixel",
+    "fb_present",
     "fb_raycast",
-    "raycast",
+    "fb_rect",
+    "fb_rgb",
     "fb_text",
-    "text",
-    "sleep_ms",
-    "wait_key",
+    "fb_tri",
+    "fb_width",
+    "file_list",
+    "file_read",
+    "file_write",
+    "fill_circle",
+    "fill_tri",
+    "gop_info",
+    "gpu_bar0",
+    "gpu_bar1",
+    "gpu_bar3",
+    "grad_v",
+    "height",
+    "io_in16",
+    "io_in32",
+    "io_in8",
+    "io_out16",
+    "io_out32",
+    "io_out8",
+    "jit_arena",
     "key_poll",
+    "line",
+    "mem_read16",
+    "mem_read32",
+    "mem_read64",
+    "mem_read8",
+    "mem_write64",
+    "mmio_map_uc",
+    "mmio_read32",
+    "mmio_write32",
+    "mouse_btn",
     "mouse_x",
     "mouse_y",
-    "mouse_btn",
+    "net_arp_scan",
+    "net_http_get",
+    "net_info",
+    "net_ip",
+    "net_ping",
+    "net_sniff",
+    "nvme_smart",
+    "pci_ecam",
+    "pci_read32",
+    "pci_write32",
+    "pixel",
+    "present",
+    "raycast",
+    "rdmsr",
+    "rect",
+    "rgb",
+    "ring0_unlocked",
+    "sleep_ms",
+    "smbios_addr",
+    "ssd_list",
+    "ssd_read",
+    "ssd_read_range",
+    "text",
+    "tri",
+    "usb_control_in",
+    "usb_control_out",
+    "usb_controllers",
+    "usb_disks",
+    "ventoy_info",
+    "wait_key",
+    "width",
+    "wrmsr",
 ];
+
+fn is_ambient_denied_primitive(name: &str) -> bool {
+    let b = name.as_bytes();
+    (3..=16).contains(&b.len())
+        && (b'a'..=b'w').contains(&b[0])
+        && AMBIENT_DENIED_PRIMITIVES.binary_search(&name).is_ok()
+}
+
+/// Zero-allocation intrinsic policy check returning `true` iff `name` is permitted under `rights`.
+pub fn is_intrinsic_permitted(name: &str, rights: &AppRights) -> bool {
+    if is_ambient_denied_primitive(name) {
+        return false;
+    }
+    match name {
+        "task_value" => rights.allow_task_queries,
+        "temp_cpu" => rights.allowed_sensors.contains(Sensor::Cpu),
+        "temp_gpu" => rights.allowed_sensors.contains(Sensor::Gpu),
+        "fan_cpu" => rights.allowed_sensors.contains(Sensor::CpuFan),
+        "fan_gpu" => rights.allowed_sensors.contains(Sensor::GpuFan),
+        "cpu_mhz" => rights.allowed_sensors.contains(Sensor::Clock),
+        _ => true,
+    }
+}
 
 /// Enforce zero ambient hardware or storage authority inside generated apps and previews.
 pub fn authorize_intrinsic(name: &str, rights: &AppRights) -> Result<(), PreviewDiagnostic> {
-    if AMBIENT_DENIED_PRIMITIVES.contains(&name) {
+    if is_ambient_denied_primitive(name) {
         return Err(PreviewDiagnostic::rights(format!(
             "permission denied: '{name}' has no ambient hardware or storage authority"
         )));
@@ -460,12 +504,12 @@ impl AppStateSnapshot {
         self.slots.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
-    pub fn set_slot(&mut self, key: impl Into<String>, value: StateValue) {
-        let key = key.into();
-        if let Some((_, existing)) = self.slots.iter_mut().find(|(k, _)| k == &key) {
+    pub fn set_slot(&mut self, key: impl Into<String> + AsRef<str>, value: StateValue) {
+        let key_str = key.as_ref();
+        if let Some((_, existing)) = self.slots.iter_mut().find(|(k, _)| k == key_str) {
             *existing = value;
         } else {
-            self.slots.push((key, value));
+            self.slots.push((key.into(), value));
         }
     }
 
@@ -476,13 +520,17 @@ impl AppStateSnapshot {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn set_text(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        let key = key.into();
-        let value = value.into();
-        if let Some((_, existing)) = self.text_fields.iter_mut().find(|(k, _)| k == &key) {
-            *existing = value;
+    pub fn set_text(
+        &mut self,
+        key: impl Into<String> + AsRef<str>,
+        value: impl Into<String> + AsRef<str>,
+    ) {
+        let key_str = key.as_ref();
+        if let Some((_, existing)) = self.text_fields.iter_mut().find(|(k, _)| k == key_str) {
+            existing.clear();
+            existing.push_str(value.as_ref());
         } else {
-            self.text_fields.push((key, value));
+            self.text_fields.push((key.into(), value.into()));
         }
     }
 
@@ -490,12 +538,12 @@ impl AppStateSnapshot {
         self.scrolls.iter().find(|(k, _)| k == key).map(|(_, v)| *v)
     }
 
-    pub fn set_scroll(&mut self, key: impl Into<String>, offset: f32) {
-        let key = key.into();
-        if let Some((_, existing)) = self.scrolls.iter_mut().find(|(k, _)| k == &key) {
+    pub fn set_scroll(&mut self, key: impl Into<String> + AsRef<str>, offset: f32) {
+        let key_str = key.as_ref();
+        if let Some((_, existing)) = self.scrolls.iter_mut().find(|(k, _)| k == key_str) {
             *existing = offset;
         } else {
-            self.scrolls.push((key, offset));
+            self.scrolls.push((key.into(), offset));
         }
     }
 
@@ -506,13 +554,17 @@ impl AppStateSnapshot {
             .map(|(_, v)| v.as_str())
     }
 
-    pub fn set_effect(&mut self, key: impl Into<String>, dep: impl Into<String>) {
-        let key = key.into();
-        let dep = dep.into();
-        if let Some((_, existing)) = self.effects.iter_mut().find(|(k, _)| k == &key) {
-            *existing = dep;
+    pub fn set_effect(
+        &mut self,
+        key: impl Into<String> + AsRef<str>,
+        dep: impl Into<String> + AsRef<str>,
+    ) {
+        let key_str = key.as_ref();
+        if let Some((_, existing)) = self.effects.iter_mut().find(|(k, _)| k == key_str) {
+            existing.clear();
+            existing.push_str(dep.as_ref());
         } else {
-            self.effects.push((key, dep));
+            self.effects.push((key.into(), dep.into()));
         }
     }
 
@@ -523,12 +575,12 @@ impl AppStateSnapshot {
             .map(|(_, v)| v)
     }
 
-    pub fn set_query(&mut self, key: impl Into<String>, value: StateValue) {
-        let key = key.into();
-        if let Some((_, existing)) = self.query_outputs.iter_mut().find(|(k, _)| k == &key) {
+    pub fn set_query(&mut self, key: impl Into<String> + AsRef<str>, value: StateValue) {
+        let key_str = key.as_ref();
+        if let Some((_, existing)) = self.query_outputs.iter_mut().find(|(k, _)| k == key_str) {
             *existing = value;
         } else {
-            self.query_outputs.push((key, value));
+            self.query_outputs.push((key.into(), value));
         }
     }
 }
@@ -553,33 +605,31 @@ impl FakeClock {
 /// Missing values stay `None` and are never converted to `0`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RecordedTelemetry {
-    sensors: Vec<(Sensor, Option<u32>)>,
+    sensors: [Option<Option<u32>>; SENSOR_COUNT],
     tasks: Vec<(String, Option<u32>, Option<u32>)>,
 }
 
 impl RecordedTelemetry {
     pub fn set_sensor(&mut self, sensor: Sensor, value: Option<u32>) {
-        if let Some((_, slot)) = self.sensors.iter_mut().find(|(s, _)| *s == sensor) {
-            *slot = value;
-        } else {
-            self.sensors.push((sensor, value));
-        }
+        self.sensors[sensor_index(sensor)] = Some(value);
     }
 
     pub fn sensor(&self, sensor: Sensor) -> Option<u32> {
-        self.sensors
-            .iter()
-            .find(|(s, _)| *s == sensor)
-            .and_then(|(_, v)| *v)
+        self.sensors[sensor_index(sensor)].flatten()
     }
 
-    pub fn set_task(&mut self, name: impl Into<String>, latest: Option<u32>, peak: Option<u32>) {
-        let name = name.into();
-        if let Some((_, l, p)) = self.tasks.iter_mut().find(|(n, _, _)| n == &name) {
+    pub fn set_task(
+        &mut self,
+        name: impl Into<String> + AsRef<str>,
+        latest: Option<u32>,
+        peak: Option<u32>,
+    ) {
+        let key = name.as_ref();
+        if let Some((_, l, p)) = self.tasks.iter_mut().find(|(n, _, _)| n == key) {
             *l = latest;
             *p = peak;
         } else {
-            self.tasks.push((name, latest, peak));
+            self.tasks.push((name.into(), latest, peak));
         }
     }
 
@@ -641,11 +691,19 @@ impl PreviewServices {
     }
 
     pub fn set_rights(&mut self, rights: AppRights) {
+        self.set_rights_ref(&rights);
+    }
+
+    fn set_rights_ref(&mut self, rights: &AppRights) {
         self.teardown();
+        self.timers.clear();
+        self.staged_writes.clear();
+        self.invoked_actions.clear();
         self.life = Lifecycle::register();
         self.life.start();
-        self.grants = InstanceGrants::issue(&self.life, &rights).expect("started lifecycle issues grants");
-        self.rights = rights;
+        let ok = self.grants.reissue(&self.life, rights);
+        debug_assert!(ok, "started lifecycle issues grants");
+        self.rights.clone_from(rights);
     }
 
     pub fn active_timer_ids(&self) -> Vec<(u64, u64)> {
@@ -912,7 +970,6 @@ pub struct VerifiedCandidate {
     code: String,
     rights: AppRights,
     pre_interaction_state: AppStateSnapshot,
-    controls: Vec<String>,
     report: PreviewReport,
 }
 
@@ -1254,12 +1311,13 @@ impl AppRegistry {
         services: &mut PreviewServices,
     ) -> Result<VerifiedCandidate, PreviewDiagnostic> {
         let clean_name = validate_app_name(spec.name)?;
-        let title = if spec.title.trim().is_empty() {
+        let trimmed_title = spec.title.trim();
+        let title = if trimmed_title.is_empty() {
             clean_name.clone()
         } else {
-            String::from(spec.title.trim())
+            String::from(trimmed_title)
         };
-        let mut working_state = match self.app(&clean_name) {
+        let working_state = match self.app(&clean_name) {
             Some(existing) => {
                 if existing.live_state.schema_version != spec.schema_version {
                     return Err(PreviewDiagnostic::commit(format!(
@@ -1272,11 +1330,11 @@ impl AppRegistry {
             None => AppStateSnapshot::new(spec.schema_version),
         };
 
-        services.set_rights(spec.rights.clone());
+        services.set_rights_ref(&spec.rights);
         let outcome = self.run_preview_steps(
             spec.code,
             &spec.interaction,
-            &mut working_state,
+            working_state,
             evaluator,
             services,
         );
@@ -1297,7 +1355,6 @@ impl AppRegistry {
             code: String::from(spec.code),
             rights: spec.rights,
             pre_interaction_state,
-            controls: first_frame.interactive_controls.clone(),
             report: PreviewReport {
                 node_count: first_frame.node_count,
                 interactive_controls: first_frame.interactive_controls,
@@ -1313,60 +1370,70 @@ impl AppRegistry {
         &self,
         code: &str,
         interaction: &PreviewInteraction,
-        working_state: &mut AppStateSnapshot,
+        mut working_state: AppStateSnapshot,
         evaluator: &mut dyn AppEvaluator,
         services: &mut PreviewServices,
     ) -> Result<PreviewStepOutput, PreviewDiagnostic> {
         evaluator.parse_and_check_controls(code)?;
-        let first_frame = evaluator.eval_frame(code, working_state, services)?;
+        let first_frame = evaluator.eval_frame(code, &mut working_state, services)?;
         if first_frame.node_count == 0 && first_frame.queries.is_empty() {
             return Err(PreviewDiagnostic::query(
                 "first frame produced no UI controls or query output",
             ));
         }
-        let pre_interaction_state = working_state.clone();
 
-        let (post_frame, exercised_control) = match interaction {
-            PreviewInteraction::Passive => (first_frame.clone(), None),
+        let (pre_interaction_state, queries, exercised_control) = match interaction {
+            PreviewInteraction::Passive => {
+                let queries =
+                    evaluator.query_output(code, &working_state, &first_frame, services)?;
+                (working_state, queries, None)
+            }
             PreviewInteraction::Control { control, input } => {
+                let pre = working_state.clone();
                 let frame = evaluator.invoke_control(
                     code,
                     control,
                     input.as_deref(),
-                    working_state,
+                    &mut working_state,
                     services,
                 )?;
-                let verified_frame = evaluator.eval_frame(code, working_state, services)?;
-                let merged = if verified_frame.node_count > 0 {
-                    verified_frame
+                let verified_frame = evaluator.eval_frame(code, &mut working_state, services)?;
+                let post_frame = if verified_frame.node_count > 0 {
+                    &verified_frame
                 } else {
-                    frame
+                    &frame
                 };
-                (merged, Some(control.clone()))
+                let queries = evaluator.query_output(code, &working_state, post_frame, services)?;
+                (pre, queries, Some(control.clone()))
             }
             PreviewInteraction::AutoFirst => {
-                if let Some(first_ctrl) = first_frame.interactive_controls.first().cloned() {
+                if let Some(first_ctrl) = first_frame.interactive_controls.first() {
+                    let pre = working_state.clone();
                     let frame = evaluator.invoke_control(
                         code,
-                        &first_ctrl,
+                        first_ctrl,
                         None,
-                        working_state,
+                        &mut working_state,
                         services,
                     )?;
-                    let verified_frame = evaluator.eval_frame(code, working_state, services)?;
-                    let merged = if verified_frame.node_count > 0 {
-                        verified_frame
+                    let verified_frame =
+                        evaluator.eval_frame(code, &mut working_state, services)?;
+                    let post_frame = if verified_frame.node_count > 0 {
+                        &verified_frame
                     } else {
-                        frame
+                        &frame
                     };
-                    (merged, Some(first_ctrl))
+                    let queries =
+                        evaluator.query_output(code, &working_state, post_frame, services)?;
+                    (pre, queries, Some(first_ctrl.clone()))
                 } else {
-                    (first_frame.clone(), None)
+                    let queries =
+                        evaluator.query_output(code, &working_state, &first_frame, services)?;
+                    (working_state, queries, None)
                 }
             }
         };
 
-        let queries = evaluator.query_output(code, working_state, &post_frame, services)?;
         Ok(PreviewStepOutput {
             pre_interaction_state,
             first_frame,
@@ -1395,29 +1462,35 @@ impl AppRegistry {
             id: rev_id,
             code: candidate.code,
             schema_version: candidate.schema_version,
-            controls: candidate.controls,
+            controls: candidate.report.interactive_controls,
         };
         let compatible_slots = candidate.pre_interaction_state.slots.len()
             + candidate.pre_interaction_state.text_fields.len();
 
         if let Some(existing) = self.apps.iter_mut().find(|a| a.name == candidate.name) {
-            let prev_rev = existing.current.clone();
-            let prev_state = existing.live_state.clone();
+            let prev_rev = core::mem::replace(&mut existing.current, next_rev);
+            let prev_state =
+                core::mem::replace(&mut existing.live_state, candidate.pre_interaction_state);
             existing.title = candidate.title;
-            existing.rights = candidate.rights.clone();
+            existing.rights = candidate.rights;
             existing.previous = Some(prev_rev);
             existing.previous_state = Some(prev_state);
-            existing.current = next_rev.clone();
-            existing.live_state = candidate.pre_interaction_state;
 
             let app_id = existing.id;
             for inst in self.instances.iter_mut().filter(|i| i.app_id == app_id) {
-                inst.previous_revision = Some(inst.current_revision.clone());
+                let prev_inst_rev =
+                    core::mem::replace(&mut inst.current_revision, existing.current.clone());
+                inst.previous_revision = Some(prev_inst_rev);
                 inst.previous_state = Some(inst.state.clone());
-                inst.current_revision = next_rev.clone();
-                inst.rights = existing.rights.clone();
+                inst.rights.clone_from(&existing.rights);
                 if inst.life.status().run.is_some() {
-                    inst.grants = InstanceGrants::issue(&inst.life, &inst.rights);
+                    if let Some(grants) = inst.grants.as_mut() {
+                        if !grants.reissue(&inst.life, &inst.rights) {
+                            inst.grants = None;
+                        }
+                    } else {
+                        inst.grants = InstanceGrants::issue(&inst.life, &inst.rights);
+                    }
                 }
             }
             return Ok(CommitReceipt {
@@ -1517,15 +1590,24 @@ impl AppRegistry {
         title_override: Option<&str>,
         open_surface: bool,
     ) -> Result<Status, PreviewDiagnostic> {
-        let app = self
-            .app(name)
-            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?
-            .clone();
-        let title = title_override
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(String::from)
-            .unwrap_or(app.title);
+        Self::spawn_instance_from(&self.apps, &mut self.instances, name, title_override, open_surface)
+    }
+
+    fn spawn_instance_from(
+        apps: &[AppDefinition],
+        instances: &mut Vec<RunningAppInstance>,
+        name: &str,
+        title_override: Option<&str>,
+        open_surface: bool,
+    ) -> Result<Status, PreviewDiagnostic> {
+        let app = apps
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| PreviewDiagnostic::commit(format!("compose app '{name}' not found")))?;
+        let title = match title_override.map(str::trim).filter(|t| !t.is_empty()) {
+            Some(override_str) => String::from(override_str),
+            None => app.title.clone(),
+        };
         let mut life = Lifecycle::register();
         life.start();
         if open_surface {
@@ -1533,15 +1615,15 @@ impl AppRegistry {
         }
         let grants = InstanceGrants::issue(&life, &app.rights);
         let status = life.status();
-        self.instances.push(RunningAppInstance {
+        instances.push(RunningAppInstance {
             app_id: app.id,
             title,
             life,
-            rights: app.rights,
+            rights: app.rights.clone(),
             grants,
-            current_revision: app.current,
+            current_revision: app.current.clone(),
             previous_revision: None,
-            state: app.live_state,
+            state: app.live_state.clone(),
             previous_state: None,
             timers: Vec::new(),
         });
@@ -1600,8 +1682,17 @@ impl AppRegistry {
         telemetry: &dyn LiveTelemetry,
         action_sink: Option<&mut dyn LiveActionSink>,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
-        let inst = self
-            .instances
+        Self::invoke_instance_in(&mut self.instances, req, evaluator, telemetry, action_sink)
+    }
+
+    fn invoke_instance_in(
+        instances: &mut [RunningAppInstance],
+        req: InstanceControlInvoke<'_>,
+        evaluator: &mut dyn AppEvaluator,
+        telemetry: &dyn LiveTelemetry,
+        action_sink: Option<&mut dyn LiveActionSink>,
+    ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
+        let inst = instances
             .iter_mut()
             .find(|i| i.instance_id() == Some(req.instance))
             .ok_or_else(|| PreviewDiagnostic::commit("retired run or surface"))?;
@@ -1706,13 +1797,12 @@ impl AppRegistry {
             .actions
             .iter()
             .find(|a| a.id == id)
-            .cloned()
             .ok_or_else(|| PreviewDiagnostic::commit("unknown action id"))?;
-        match action.target {
+        match &action.target {
             AppActionTarget::TaskSampler { open_surface, .. } => {
                 let launch = env
                     .tasks
-                    .invoke_action(id, caller, open_surface, env.now_ms, save_task)
+                    .invoke_action(id, caller, *open_surface, env.now_ms, save_task)
                     .map_err(PreviewDiagnostic::commit)?;
                 Ok(ActionDispatchResult::Task(launch))
             }
@@ -1722,15 +1812,17 @@ impl AppRegistry {
                 open_surface,
             } => {
                 let app_id = self
-                    .app(&app_name)
+                    .apps
+                    .iter()
+                    .find(|a| a.name == *app_name)
                     .ok_or_else(|| {
                         PreviewDiagnostic::commit(format!("compose app '{app_name}' not found"))
                     })?
                     .id;
-                if singleton
+                if *singleton
                     && let Some(idx) = self.instances.iter().position(|i| i.app_id == app_id)
                 {
-                    if open_surface {
+                    if *open_surface {
                         self.instances[idx].life.attach();
                     }
                     let status = self.instances[idx].life.status();
@@ -1743,7 +1835,13 @@ impl AppRegistry {
                         reused_instance: true,
                     });
                 }
-                let status = self.spawn_instance(&app_name, None, open_surface)?;
+                let status = Self::spawn_instance_from(
+                    &self.apps,
+                    &mut self.instances,
+                    app_name,
+                    None,
+                    *open_surface,
+                )?;
                 Ok(ActionDispatchResult::AppInstance {
                     action_id: id,
                     caller,
@@ -1760,10 +1858,12 @@ impl AppRegistry {
                 input,
             } => {
                 let target_inst = if let Some(inst_id) = instance {
-                    inst_id
+                    *inst_id
                 } else {
                     let app_id = self
-                        .app(&app_name)
+                        .apps
+                        .iter()
+                        .find(|a| a.name == *app_name)
                         .ok_or_else(|| {
                             PreviewDiagnostic::commit(format!(
                                 "compose app '{app_name}' not found"
@@ -1777,14 +1877,17 @@ impl AppRegistry {
                         .ok_or_else(|| PreviewDiagnostic::commit("no running app instance"))?
                 };
                 let surface = self
-                    .instance(target_inst)
+                    .instances
+                    .iter()
+                    .find(|i| i.instance_id() == Some(target_inst))
                     .and_then(RunningAppInstance::surface_id)
                     .ok_or_else(|| PreviewDiagnostic::commit("instance has no attached surface"))?;
-                let frame = self.invoke_instance(
+                let frame = Self::invoke_instance_in(
+                    &mut self.instances,
                     InstanceControlInvoke {
                         instance: target_inst,
                         surface,
-                        control: &control,
+                        control,
                         input: input.as_deref(),
                         now_ms: env.now_ms,
                     },

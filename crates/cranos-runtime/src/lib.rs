@@ -64,6 +64,7 @@ pub mod elf_loader_policy;
 pub mod ended_program;
 pub mod energy;
 pub mod entropy;
+pub mod fb_kvm_stream_hotpath;
 pub mod file_ops;
 pub mod files;
 pub mod flight_recorder;

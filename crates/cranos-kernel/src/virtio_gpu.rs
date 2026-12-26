@@ -8,6 +8,8 @@ use alloc::string::String;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::fb_kvm_stream_hotpath::{VirtioGpuProbeView, write_virtio_gpu_probe_json};
+
 use crate::cpu;
 use crate::gpu_hal;
 use crate::mem;
@@ -488,15 +490,20 @@ pub fn run_probe() -> Result<String, String> {
         c.copy_from_slice(&[40, 180, 220, 255]);
     }
     let elapsed_us = st.present(64, 64, &px, false)?;
-    let pci = format!("{:02x}:{:02x}.{}", st.bus, st.dev, st.func);
-    Ok(format!(
-        "{{\"ok\":true,\"pci\":\"{}\",\"display_w\":{},\"display_h\":{},\"qsize\":{},\"resource_id\":{},\"present_us\":{},\"flushes\":{}}}\n",
-        pci,
-        dw,
-        dh,
-        st.qsize,
-        st.active_res_id,
-        elapsed_us,
-        FLUSH_COUNT.load(Ordering::Relaxed),
-    ))
+    let mut out = String::new();
+    write_virtio_gpu_probe_json(
+        &mut out,
+        &VirtioGpuProbeView {
+            bus: st.bus,
+            dev: st.dev,
+            func: st.func,
+            display_w: dw,
+            display_h: dh,
+            qsize: st.qsize,
+            resource_id: st.active_res_id,
+            present_us: elapsed_us,
+            flushes: FLUSH_COUNT.load(Ordering::Relaxed),
+        },
+    );
+    Ok(out)
 }

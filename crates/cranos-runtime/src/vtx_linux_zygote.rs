@@ -2557,7 +2557,7 @@ impl VtxLinuxVirtioBus {
 }
 
 #[inline]
-fn write_desc_entry<W>(
+pub(crate) fn write_desc_entry<W>(
     ring_base: u64,
     slot: u16,
     addr: u64,
@@ -2578,7 +2578,12 @@ where
 }
 
 #[inline]
-fn write_avail_and_advance<W>(ring_base: u64, idx: u16, head: u16, write_gpa: &mut W) -> bool
+pub(crate) fn write_avail_and_advance<W>(
+    ring_base: u64,
+    idx: u16,
+    head: u16,
+    write_gpa: &mut W,
+) -> bool
 where
     W: FnMut(u64, &[u8]) -> bool,
 {

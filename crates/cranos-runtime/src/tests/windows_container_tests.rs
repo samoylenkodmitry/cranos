@@ -65,6 +65,10 @@ fn the_disk_holds_the_agent() {
 
 const SECOND: u64 = 1_000_000_000;
 
+fn did(requests: u64, halts: u64) -> Work {
+    Work { requests, halts, all_rest: halts }
+}
+
 // The answers of each half second. `work`: is the agent there, the requests and the halts in a second.
 fn answers(work: &[(u64, bool, u64, u64)]) -> (Next, u64) {
     let mut preparation = Preparation::new(0);
@@ -76,7 +80,7 @@ fn answers(work: &[(u64, bool, u64, u64)]) -> (Next, u64) {
                 requests + new_requests / 2,
                 halts + new_halts / 2,
             );
-            let next = preparation.look(now, ready, now, false, requests, halts);
+            let next = preparation.look(now, ready, now, false, did(requests, halts));
             if next != Next::Wait {
                 return (next, now / SECOND);
             }
@@ -103,13 +107,28 @@ fn a_started_windows_is_stored_when_its_work_ends() {
 }
 
 #[test]
+fn windows_with_two_processors_is_quiet_when_both_rest() {
+    let look = |ready: bool, all_rest: u64| {
+        let mut preparation = Preparation::new(0);
+        (1..=100).map(|second| {
+            let work = Work { requests: 0, halts: 64 * second, all_rest: all_rest * second };
+            preparation.look(second * SECOND, ready, second * SECOND, false, work)
+        }).find(|next| *next != Next::Wait)
+    };
+    assert_eq!(look(true, 64), Some(Next::Store { quiet: true }));
+    // One processor halts, and the other one works. Before the sign-in this is no fault.
+    assert_eq!(look(true, 0), None);
+    assert_eq!(look(false, 0), None);
+}
+
+#[test]
 fn a_preparation_names_the_time_of_its_next_look() {
     let mut preparation = Preparation::new(3 * SECOND);
     for second in 4..100 {
         assert_eq!(preparation.next_look_ns(), second * SECOND);
-        let _ = preparation.look(second * SECOND - 1, true, second * SECOND, false, 0, 0);
+        let _ = preparation.look(second * SECOND - 1, true, second * SECOND, false, did(0, 0));
         assert_eq!(preparation.next_look_ns(), second * SECOND, "a look before this time changes nothing");
-        let _ = preparation.look(second * SECOND, true, second * SECOND, false, 0, 0);
+        let _ = preparation.look(second * SECOND, true, second * SECOND, false, did(0, 0));
     }
 }
 
@@ -117,11 +136,11 @@ fn a_preparation_names_the_time_of_its_next_look() {
 fn a_waiting_program_gets_its_windows_after_the_sign_in() {
     let mut preparation = Preparation::new(0);
     assert_eq!(
-        preparation.look(60 * SECOND, false, 60 * SECOND, true, 0, 0),
+        preparation.look(60 * SECOND, false, 60 * SECOND, true, did(0, 0)),
         Next::Wait
     );
     assert_eq!(
-        preparation.look(60 * SECOND + 1, true, 60 * SECOND, true, 9000, 0),
+        preparation.look(60 * SECOND + 1, true, 60 * SECOND, true, did(9000, 0)),
         Next::Store { quiet: false }
     );
 }
@@ -137,20 +156,19 @@ fn a_copy_has_the_clock_service_when_windows_starts_it() {
                 second > 20,
                 second.min(12) * SECOND,
                 wanted,
-                0,
-                64 * second,
+                did(0, 64 * second),
             );
             assert_eq!(next, Next::Wait, "{second}");
         }
         assert_eq!(
-            preparation.look(41 * SECOND, true, 41 * SECOND, wanted, 0, 64 * 41),
+            preparation.look(41 * SECOND, true, 41 * SECOND, wanted, did(0, 64 * 41)),
             Next::Store { quiet: !wanted }
         );
         // Windows refuses the service.
         let mut preparation = Preparation::new(0);
         let limit = Preparation::LONGEST_CLOCK_NS / SECOND;
         let stored = (1..).find(|&second| {
-            preparation.look(second * SECOND, true, 0, wanted, 0, 64 * second)
+            preparation.look(second * SECOND, true, 0, wanted, did(0, 64 * second))
                 == Next::Store { quiet: !wanted }
         });
         assert_eq!(stored, Some(limit + 2));
@@ -195,19 +213,19 @@ fn the_time_without_work_counts_for_no_limit() {
     for ready in [false, true] {
         let mut preparation = Preparation::new(0);
         assert_eq!(
-            preparation.look(10 * SECOND, ready, 0, false, 900, 0),
+            preparation.look(10 * SECOND, ready, 0, false, did(900, 0)),
             Next::Wait
         );
         preparation.stood_still(pause);
         assert_eq!(
-            preparation.look(pause + 11 * SECOND, ready, 0, false, 900, 0),
+            preparation.look(pause + 11 * SECOND, ready, 0, false, did(900, 0)),
             Next::Wait
         );
     }
     // The clock service asks again after the pause, so its old question does not count.
     let mut preparation = Preparation::new(0);
     assert_eq!(
-        preparation.look(60 * SECOND, true, 60 * SECOND, false, 0, 64),
+        preparation.look(60 * SECOND, true, 60 * SECOND, false, did(0, 64)),
         Next::Wait
     );
     preparation.stood_still(10 * SECOND);

@@ -61,7 +61,7 @@ use cranos_runtime::win_lifecycle::{
     TempDiskWarningTracker, classify_uefi_disk_spec_with_mode,
 };
 use cranos_runtime::win_snapshot::{BinReader, BinWriter};
-use cranos_runtime::windows_container::{GiveWay, Next, Preparation};
+use cranos_runtime::windows_container::{GiveWay, Next, Preparation, Work};
 use cranos_runtime::win_platform::{
     AcpiPm, BOCHS_FB_GPA, BOCHS_FB_SIZE, BochsFbBuffer, BochsVbe, DEFAULT_MAX_WARM_RESETS,
     FW_CFG_DATA_PORT, FW_CFG_DMA_HI_PORT, FW_CFG_DMA_LO_PORT, FW_CFG_SEL_PORT, FwCfg,
@@ -1002,8 +1002,9 @@ struct Boot {
     still: u32,
     /// One bit for each processor that did not run since its last `HLT`.
     halted: u32,
-    /// How often the last processor with work halted.
-    all_halts: u64,
+    /// See [`Work`].
+    halts: u64,
+    all_rest: u64,
     shutdown_reason: String,
     reset_req: Option<WarmResetSource>,
     _frames: SparseVmFramesGuard,
@@ -3102,7 +3103,8 @@ impl Guest<'_> {
             let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
             // No program is open, so only the clock service reads this page.
             let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
-            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, b.all_halts) {
+            let work = Work { requests: reads + writes, halts: b.halts, all_rest: b.all_rest };
+            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, work) {
                 Next::Wait => {}
                 Next::Store { quiet: now_quiet } => {
                     s.quiet = now_quiet;
@@ -3607,7 +3609,8 @@ impl Guest<'_> {
                 }
                 p.hlt.on_vmexit_hlt();
                 b.halted |= 1 << p.id;
-                b.all_halts += u64::from(b.halted.count_ones() as usize == b.apics.count());
+                b.halts += 1;
+                b.all_rest += u64::from(b.halted.count_ones() as usize == b.apics.count());
             }
             0x48 | VMEXIT_SHUTDOWN => {
                 // 0x48 = #DF intercept (vector 8), 0x7F = SHUTDOWN
@@ -5255,7 +5258,8 @@ impl Guest<'_> {
             wants_still: false,
             still: (1 << all.count()) - 2,
             halted: (1 << all.count()) - 2,
-            all_halts: 0,
+            halts: 0,
+            all_rest: 0,
             guest_mem,
             flash_frames,
             fb_frames,

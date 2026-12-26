@@ -38,6 +38,7 @@ def start(tmp, image, what, ask=False, **options):
     fields = record(log, "firmware-exit")
     print(f"{what}: {fields}", flush=True)
     assert int(fields["calls"]) >= 1 and all(int(us) > 0 for us in fields["us"].split(",")), fields
+    assert re.search(r"\[nvme\] \S+ stopped after \d+ us, ready after \d+ us, gave its data after \d+ us", log), log
     assert re.search(r"\[xhci\] 1 active controller\(s\), 1 total HID", log), "CranOS does not drive the USB tablet"
     return fields, FILE in names
 

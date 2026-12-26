@@ -8,6 +8,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crate::cpu;
 use crate::kprintln;
@@ -175,6 +176,10 @@ struct PendingController {
     db_stride: u64,
     to_ms: u64,
     ctrl: Option<NvmeController>,
+    /// The times in ns of the wish to stop, the stop and the first ready answer.
+    began: u64,
+    stopped: u64,
+    ready: Cell<u64>,
 }
 
 fn prepare_nvme_disable(pci: &Device, pml4_phys: u64) -> Option<(PendingController, BootPollState)> {
@@ -202,7 +207,8 @@ fn prepare_nvme_disable(pci: &Device, pml4_phys: u64) -> Option<(PendingControll
     if (cc & 1) != 0 {
         wr32(bar + 0x14, cc & !1);
     }
-    let deadline = cpu::now_nanos().saturating_add(to_ms.saturating_mul(1_000_000));
+    let began = cpu::now_nanos();
+    let deadline = began.saturating_add(to_ms.saturating_mul(1_000_000));
     Some((
         PendingController {
             pci_loc: (pci.bus, pci.dev, pci.func),
@@ -210,12 +216,16 @@ fn prepare_nvme_disable(pci: &Device, pml4_phys: u64) -> Option<(PendingControll
             db_stride,
             to_ms,
             ctrl: None,
+            began,
+            stopped: 0,
+            ready: Cell::new(0),
         },
         BootPollState::Disabling { deadline },
     ))
 }
 
 fn allocate_and_enable_nvme(pending: &mut PendingController) -> Option<u64> {
+    pending.stopped = cpu::now_nanos();
     // 2. Allocate Admin + I/O queues and DMA buffers
     let asq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
     let acq_phys = mem::alloc_dma_zeroed(4096, 4096)?;
@@ -362,7 +372,13 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
     // slow or failing controller never delays another controller's reset or enablement.
     poll_boot_controllers(
         &mut pending,
-        |p| rd32(p.bar + 0x1C),
+        |p| {
+            let csts = rd32(p.bar + 0x1C);
+            if p.ctrl.is_some() && csts & 1 != 0 {
+                p.ready.set(cpu::now_nanos());
+            }
+            csts
+        },
         allocate_and_enable_nvme,
         cpu::now_nanos,
         cpu::busy_wait_us,
@@ -371,6 +387,7 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
     let mut ctrls = Vec::new();
     let mut disks = Vec::new();
     for (p, state) in pending {
+        let asked = cpu::now_nanos();
         let started = match state {
             BootPollState::Ready => p.ctrl.ok_or(NO_MEMORY).and_then(finish_nvme_setup),
             BootPollState::EnableAllocFailed => Err(NO_MEMORY),
@@ -385,6 +402,13 @@ pub fn init(pml4_phys: u64, all_pci: &[Device]) -> usize {
         match started {
             Ok(ctrl) if ctrl.namespaces.is_empty() => {}
             Ok(ctrl) => {
+                let (bus, dev, func) = p.pci_loc;
+                kprintln!(
+                    "[nvme] {bus:02x}:{dev:02x}.{func} stopped after {} us, ready after {} us, gave its data after {} us",
+                    (p.stopped - p.began) / 1000,
+                    (p.ready.get() - p.stopped) / 1000,
+                    (cpu::now_nanos() - asked) / 1000
+                );
                 for &(nsid, sector_size, total_sectors) in &ctrl.namespaces {
                     disks.push(NvmeNamespace {
                         ctrl_idx: ctrls.len(),

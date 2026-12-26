@@ -87,6 +87,15 @@ emulation belong in separate reports. Physical cold starts and warm
 restarts each need a separate set of samples. The desktop must also work
 when a configured service is unavailable.
 
+## The start of the disks
+
+The kernel stops each NVMe disk and starts it again with its own queues. All disks do this at the same time. The start
+waits for the slowest one. The log has a line for each disk:
+
+```
+[nvme] 00:03.0 stopped after 12 us, ready after 60 us, gave its data after 300 us
+```
+
 ## The end of the firmware
 
 `ExitBootServices` runs code of the firmware. On the test laptop the loader needs 25 ms before this call. The memory map

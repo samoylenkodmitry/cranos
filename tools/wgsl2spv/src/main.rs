@@ -1,6 +1,9 @@
+#![forbid(unsafe_code)]
+
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process;
 
 use naga::back::spv;
@@ -19,22 +22,37 @@ fn stage_tag(stage: ShaderStage) -> &'static str {
     }
 }
 
+fn read_into(path: &Path, out: &mut String) {
+    let mut file = File::open(path).unwrap_or_else(|e| {
+        eprintln!("error: read {}: {e}", path.display());
+        process::exit(1);
+    });
+    file.read_to_string(out).unwrap_or_else(|e| {
+        eprintln!("error: read {}: {e}", path.display());
+        process::exit(1);
+    });
+}
+
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = env::args().skip(1);
     let mut prepends: Vec<PathBuf> = Vec::new();
     let mut overrides = naga::back::PipelineConstants::default();
     let mut out_dir: Option<PathBuf> = None;
     let mut input: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
             "--prepend" => {
-                i += 1;
-                prepends.push(PathBuf::from(&args[i]));
+                let Some(path) = args.next() else {
+                    eprintln!("error: --prepend expects a path argument");
+                    process::exit(2);
+                };
+                prepends.push(PathBuf::from(path));
             }
             "--override" => {
-                i += 1;
-                let spec = &args[i];
+                let Some(spec) = args.next() else {
+                    eprintln!("error: --override expects KEY=VALUE");
+                    process::exit(2);
+                };
                 let Some((k, v)) = spec.split_once('=') else {
                     eprintln!("error: --override expects KEY=VALUE, got {spec}");
                     process::exit(2);
@@ -46,39 +64,50 @@ fn main() {
                 overrides.insert(k.to_string(), parsed);
             }
             "--out-dir" => {
-                i += 1;
-                out_dir = Some(PathBuf::from(&args[i]));
+                let Some(dir) = args.next() else {
+                    eprintln!("error: --out-dir expects a directory argument");
+                    process::exit(2);
+                };
+                out_dir = Some(PathBuf::from(dir));
             }
-            path => input = Some(PathBuf::from(path)),
+            _ => input = Some(PathBuf::from(arg)),
         }
-        i += 1;
     }
     let (Some(input), Some(out_dir)) = (input, out_dir) else {
-        eprintln!("usage: wgsl2spv [--prepend file.wgsl]... [--override K=V]... --out-dir DIR input.wgsl");
+        eprintln!(
+            "usage: wgsl2spv [--prepend file.wgsl]... [--override K=V]... --out-dir DIR input.wgsl"
+        );
         process::exit(2);
     };
 
-    let mut source = String::new();
+    let mut total_bytes = fs::metadata(&input).map_or(0, |m| m.len() as usize);
     for p in &prepends {
-        source.push_str(&fs::read_to_string(p).unwrap_or_else(|e| {
-            eprintln!("error: read {}: {e}", p.display());
-            process::exit(1);
-        }));
+        total_bytes =
+            total_bytes.saturating_add(fs::metadata(p).map_or(0, |m| m.len() as usize) + 1);
+    }
+    let mut source = String::with_capacity(total_bytes);
+    for p in &prepends {
+        read_into(p, &mut source);
         source.push('\n');
     }
-    source.push_str(&fs::read_to_string(&input).unwrap_or_else(|e| {
-        eprintln!("error: read {}: {e}", input.display());
-        process::exit(1);
-    }));
+    read_into(&input, &mut source);
 
     let module = wgsl::parse_str(&source).unwrap_or_else(|e| {
-        eprintln!("wgsl parse error in {}: {}", input.display(), e.emit_to_string(&source));
+        eprintln!(
+            "wgsl parse error in {}: {}",
+            input.display(),
+            e.emit_to_string(&source)
+        );
         process::exit(1);
     });
     let info = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .unwrap_or_else(|e| {
-            eprintln!("wgsl validation error in {}: {}", input.display(), e.emit_to_string(&source));
+            eprintln!(
+                "wgsl validation error in {}: {}",
+                input.display(),
+                e.emit_to_string(&source)
+            );
             process::exit(1);
         });
 
@@ -89,6 +118,9 @@ fn main() {
         ..spv::Options::default()
     };
 
+    let mut spv_bytes: Vec<u8> = Vec::new();
+    let mut spv_path = PathBuf::new();
+    let mut file_name = String::new();
     for ep in &module.entry_points {
         let (eff_mod, eff_info) = naga::back::pipeline_constants::process_overrides(
             &module,
@@ -97,7 +129,11 @@ fn main() {
             &overrides,
         )
         .unwrap_or_else(|e| {
-            eprintln!("override eval error ({}:{}): {e:?}", input.display(), ep.name);
+            eprintln!(
+                "override eval error ({}:{}): {e:?}",
+                input.display(),
+                ep.name
+            );
             process::exit(1);
         });
         let pipe = spv::PipelineOptions {
@@ -109,12 +145,23 @@ fn main() {
             process::exit(1);
         });
         let st = stage_tag(ep.stage);
-        let spv_path = out_dir.join(format!("{}__{}.spv", st, ep.name));
-        let mut bytes = Vec::with_capacity(words.len() * 4);
-        for w in words {
-            bytes.extend_from_slice(&w.to_le_bytes());
+        file_name.clear();
+        file_name.push_str(st);
+        file_name.push_str("__");
+        file_name.push_str(&ep.name);
+        file_name.push_str(".spv");
+        spv_path.clone_from(&out_dir);
+        spv_path.push(&file_name);
+
+        spv_bytes.clear();
+        let need = words.len() * 4;
+        if spv_bytes.capacity() < need {
+            spv_bytes.reserve(need - spv_bytes.len());
         }
-        fs::write(&spv_path, &bytes).expect("write spv");
+        for w in words {
+            spv_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        fs::write(&spv_path, &spv_bytes).expect("write spv");
         println!("{st}\t{}\t{}", ep.name, spv_path.display());
     }
 }

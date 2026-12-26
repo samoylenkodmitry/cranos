@@ -16,7 +16,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
@@ -200,27 +200,77 @@ pub struct ValidatedBuildScriptOutput {
 }
 
 impl ValidatedBuildScriptOutput {
+    /// Resets every vector in `self` cleanly while keeping allocated capacities for reuse.
+    pub fn clear(&mut self) {
+        self.cfgs.clear();
+        self.envs.clear();
+        self.link_libs.clear();
+        self.link_search_paths.clear();
+        self.rerun_if_changed.clear();
+        self.rerun_if_env_changed.clear();
+        self.warnings.clear();
+        self.output_sha256 = [0u8; 32];
+    }
+
+    fn copy_from_reusing(&mut self, src: &Self) {
+        copy_str_vec(&mut self.cfgs, &src.cfgs);
+        for (i, (k, v)) in src.envs.iter().enumerate() {
+            if let Some((dk, dv)) = self.envs.get_mut(i) {
+                dk.clear();
+                dk.push_str(k);
+                dv.clear();
+                dv.push_str(v);
+            } else {
+                self.envs
+                    .push((String::from(k.as_str()), String::from(v.as_str())));
+            }
+        }
+        self.envs.truncate(src.envs.len());
+
+        for (i, lib) in src.link_libs.iter().enumerate() {
+            if let Some(slot) = self.link_libs.get_mut(i) {
+                reuse_opt_str(&mut slot.kind, lib.kind.as_deref());
+                slot.name.clear();
+                slot.name.push_str(&lib.name);
+            } else {
+                self.link_libs.push(lib.clone());
+            }
+        }
+        self.link_libs.truncate(src.link_libs.len());
+
+        for (i, search) in src.link_search_paths.iter().enumerate() {
+            if let Some(slot) = self.link_search_paths.get_mut(i) {
+                reuse_opt_str(&mut slot.kind, search.kind.as_deref());
+                slot.path.clear();
+                slot.path.push_str(&search.path);
+            } else {
+                self.link_search_paths.push(search.clone());
+            }
+        }
+        self.link_search_paths.truncate(src.link_search_paths.len());
+
+        copy_str_vec(&mut self.rerun_if_changed, &src.rerun_if_changed);
+        copy_str_vec(&mut self.rerun_if_env_changed, &src.rerun_if_env_changed);
+        copy_str_vec(&mut self.warnings, &src.warnings);
+        self.output_sha256 = src.output_sha256;
+    }
+
     /// Applies validated `cfg`, `link-search`, and `link-lib` directives onto `invocation`.
     pub fn apply_to_invocation(&self, invocation: &mut RustcInvocation) {
+        let extra =
+            self.cfgs.len() * 2 + self.link_search_paths.len() * 2 + self.link_libs.len() * 2;
+        invocation.args.reserve(extra);
         for cfg in &self.cfgs {
             invocation.args.push(String::from("--cfg"));
             invocation.args.push(cfg.clone());
         }
         for search in &self.link_search_paths {
             invocation.args.push(String::from("-L"));
-            if let Some(kind) = &search.kind {
-                invocation.args.push(format!("{kind}={}", search.path));
-            } else {
-                invocation.args.push(search.path.clone());
-            }
+            push_opt_kind_arg(&mut invocation.args, search.kind.as_deref(), &search.path);
         }
         for lib in &self.link_libs {
             invocation.args.push(String::from("-l"));
-            if let Some(kind) = &lib.kind {
-                invocation.args.push(format!("{kind}={}", lib.name));
-            } else {
-                invocation.args.push(lib.name.clone());
-            }
+            push_opt_kind_arg(&mut invocation.args, lib.kind.as_deref(), &lib.name);
         }
     }
 }
@@ -568,6 +618,22 @@ impl MemoryArtifactStore {
         }
     }
 
+    /// Creates an empty in-memory artifact store with pre-allocated capacity for `min_entries`.
+    pub fn with_capacity(min_entries: usize) -> Self {
+        let mut store = Self::new();
+        if min_entries > 0 {
+            let mut cap = 16usize;
+            while min_entries * 4 > cap * 3 {
+                cap = cap.saturating_mul(2);
+            }
+            store.occupied = vec![false; cap];
+            store.keys = vec![[0u8; 32]; cap];
+            store.vals = (0..cap).map(|_| None).collect();
+            store.seqs = vec![0u64; cap];
+        }
+        store
+    }
+
     /// Total raw artifact payload bytes currently retained in this store.
     #[inline]
     pub const fn total_payload_bytes(&self) -> usize {
@@ -598,7 +664,12 @@ impl MemoryArtifactStore {
 
         let mut remaining_bytes = self.total_payload_bytes;
         let mut evicted = 0usize;
-        let mut drop_flags = vec![false; self.occupied.len()];
+        let mut stack_drop = [0u64; 8];
+        let mut heap_drop: Vec<bool> = Vec::new();
+        let use_stack = self.occupied.len() <= stack_drop.len() * 64;
+        if !use_stack {
+            heap_drop.resize(self.occupied.len(), false);
+        }
         for &(_, _, slot) in &live {
             if remaining_bytes <= max_payload_bytes {
                 break;
@@ -606,7 +677,11 @@ impl MemoryArtifactStore {
             if let Some(ref art) = self.vals[slot] {
                 remaining_bytes = remaining_bytes.saturating_sub(art.bytes.len());
             }
-            drop_flags[slot] = true;
+            if use_stack {
+                stack_drop[slot >> 6] |= 1u64 << (slot & 63);
+            } else {
+                heap_drop[slot] = true;
+            }
             evicted += 1;
         }
         if evicted == 0 {
@@ -638,7 +713,12 @@ impl MemoryArtifactStore {
             self.vals = (0..new_cap).map(|_| None).collect();
             self.seqs = vec![0u64; new_cap];
             for i in 0..old_occ.len() {
-                if !old_occ[i] || drop_flags[i] {
+                let dropped = if use_stack {
+                    (stack_drop[i >> 6] & (1u64 << (i & 63))) != 0
+                } else {
+                    heap_drop[i]
+                };
+                if !old_occ[i] || dropped {
                     continue;
                 }
                 let Some(art) = old_vals[i].take() else {
@@ -829,7 +909,7 @@ impl MemoryArtifactStore {
     /// Decodes and cryptographically verifies a `CRNART01` binary snapshot fail-closed.
     pub fn decode_crnart01(bytes: &[u8]) -> Result<Self, ArtifactCodecError> {
         let (entry_count, _, _) = Self::verify_crnart01_envelope(bytes)?;
-        let mut store = Self::new();
+        let mut store = Self::with_capacity(entry_count);
         let mut cur = CRNART01_HEADER_BYTES;
 
         for _ in 0..entry_count {
@@ -1492,12 +1572,14 @@ pub fn parse_build_script_directive(
     }
 }
 
-/// Parses, validates, and canonicalizes an entire `build.rs` stdout stream, optionally enforcing
-/// every directive against an active [`ProcMacroSandbox`] build-script invocation.
-pub fn parse_build_script_stdout(
+/// Parses, validates, and canonicalizes an entire `build.rs` stdout stream into reusable
+/// `out` storage (using `directive_scratch` to eliminate intermediate path rewrite allocations).
+pub fn parse_build_script_stdout_into(
     stdout: &str,
     mut sandbox_ctx: Option<(&mut ProcMacroSandbox, InvocationId, UnitId, &str)>,
-) -> Result<ValidatedBuildScriptOutput, PipelineError> {
+    out: &mut ValidatedBuildScriptOutput,
+    directive_scratch: &mut String,
+) -> Result<(), PipelineError> {
     if stdout.len() > MAX_BUILD_SCRIPT_STDOUT_BYTES {
         return Err(PipelineError::BuildScriptDirective {
             line: 0,
@@ -1505,80 +1587,160 @@ pub fn parse_build_script_stdout(
         });
     }
 
-    let mut out = ValidatedBuildScriptOutput::default();
+    let mut n_cfgs = 0usize;
+    let mut n_envs = 0usize;
+    let mut n_libs = 0usize;
+    let mut n_searches = 0usize;
+    let mut n_rerun_changed = 0usize;
+    let mut n_rerun_env = 0usize;
+    let mut n_warnings = 0usize;
     let mut directive_count = 0usize;
 
     for (idx, raw_line) in stdout.split('\n').enumerate() {
         let line_no = idx + 1;
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let Some(parsed) = parse_build_script_directive(line).map_err(|reason| {
-            PipelineError::BuildScriptDirective {
-                line: line_no,
-                reason,
+        let parsed = match parse_build_script_directive(line) {
+            Ok(Some(p)) => p,
+            Ok(None) => continue,
+            Err(reason) => {
+                out.clear();
+                return Err(PipelineError::BuildScriptDirective {
+                    line: line_no,
+                    reason,
+                });
             }
-        })?
-        else {
-            continue;
         };
 
         directive_count += 1;
         if directive_count > MAX_BUILD_SCRIPT_DIRECTIVES {
+            out.clear();
             return Err(PipelineError::BuildScriptDirective {
                 line: line_no,
                 reason: DirectiveRejectReason::TooManyDirectives,
             });
         }
 
-        if let Some((ref mut sandbox, inv_id, unit_id, crate_src_root)) = sandbox_ctx {
-            authorize_directive_in_sandbox(sandbox, inv_id, unit_id, crate_src_root, line, parsed)?;
+        if let Some((ref mut sandbox, inv_id, unit_id, crate_src_root)) = sandbox_ctx
+            && let Err(err) = authorize_directive_in_sandbox(
+                sandbox,
+                inv_id,
+                unit_id,
+                crate_src_root,
+                line,
+                parsed,
+                directive_scratch,
+            )
+        {
+            out.clear();
+            return Err(err);
         }
 
         match parsed {
-            BuildScriptDirectiveRef::RustcCfg(cfg) => out.cfgs.push(String::from(cfg)),
+            BuildScriptDirectiveRef::RustcCfg(cfg) => {
+                push_unique_str_slot(&mut out.cfgs, &mut n_cfgs, cfg);
+            }
             BuildScriptDirectiveRef::RustcEnv { key, value } => {
-                if let Some(existing) = out.envs.iter_mut().find(|(k, _)| k == key) {
+                if let Some(existing) = out.envs[..n_envs].iter_mut().find(|(k, _)| k == key) {
                     existing.1.clear();
                     existing.1.push_str(value);
+                } else if let Some((dk, dv)) = out.envs.get_mut(n_envs) {
+                    dk.clear();
+                    dk.push_str(key);
+                    dv.clear();
+                    dv.push_str(value);
+                    n_envs += 1;
                 } else {
                     out.envs.push((String::from(key), String::from(value)));
+                    n_envs += 1;
                 }
             }
             BuildScriptDirectiveRef::RustcLinkLib { kind, name } => {
-                let spec = LinkLibSpec {
-                    kind: kind.map(String::from),
-                    name: String::from(name),
-                };
-                if !out.link_libs.contains(&spec) {
-                    out.link_libs.push(spec);
+                if !out.link_libs[..n_libs]
+                    .iter()
+                    .any(|s| s.kind.as_deref() == kind && s.name == name)
+                {
+                    if let Some(slot) = out.link_libs.get_mut(n_libs) {
+                        reuse_opt_str(&mut slot.kind, kind);
+                        slot.name.clear();
+                        slot.name.push_str(name);
+                    } else {
+                        out.link_libs.push(LinkLibSpec {
+                            kind: kind.map(String::from),
+                            name: String::from(name),
+                        });
+                    }
+                    n_libs += 1;
                 }
             }
             BuildScriptDirectiveRef::RustcLinkSearch { kind, path } => {
-                let spec = LinkSearchSpec {
-                    kind: kind.map(String::from),
-                    path: String::from(path),
-                };
-                if !out.link_search_paths.contains(&spec) {
-                    out.link_search_paths.push(spec);
+                if !out.link_search_paths[..n_searches]
+                    .iter()
+                    .any(|s| s.kind.as_deref() == kind && s.path == path)
+                {
+                    if let Some(slot) = out.link_search_paths.get_mut(n_searches) {
+                        reuse_opt_str(&mut slot.kind, kind);
+                        slot.path.clear();
+                        slot.path.push_str(path);
+                    } else {
+                        out.link_search_paths.push(LinkSearchSpec {
+                            kind: kind.map(String::from),
+                            path: String::from(path),
+                        });
+                    }
+                    n_searches += 1;
                 }
             }
             BuildScriptDirectiveRef::RerunIfChanged(path) => {
-                out.rerun_if_changed.push(String::from(path));
+                push_unique_str_slot(&mut out.rerun_if_changed, &mut n_rerun_changed, path);
             }
             BuildScriptDirectiveRef::RerunIfEnvChanged(key) => {
-                out.rerun_if_env_changed.push(String::from(key));
+                push_unique_str_slot(&mut out.rerun_if_env_changed, &mut n_rerun_env, key);
             }
-            BuildScriptDirectiveRef::Warning(msg) => out.warnings.push(String::from(msg)),
+            BuildScriptDirectiveRef::Warning(msg) => {
+                if let Some(slot) = out.warnings.get_mut(n_warnings) {
+                    slot.clear();
+                    slot.push_str(msg);
+                } else {
+                    out.warnings.push(String::from(msg));
+                }
+                n_warnings += 1;
+            }
         }
     }
 
-    out.cfgs.sort();
-    out.cfgs.dedup();
-    out.envs.sort_by(|a, b| a.0.cmp(&b.0));
-    out.rerun_if_changed.sort();
-    out.rerun_if_changed.dedup();
-    out.rerun_if_env_changed.sort();
-    out.rerun_if_env_changed.dedup();
-    out.output_sha256 = compute_build_script_output_sha256(&out);
+    out.cfgs.truncate(n_cfgs);
+    out.envs.truncate(n_envs);
+    out.link_libs.truncate(n_libs);
+    out.link_search_paths.truncate(n_searches);
+    out.rerun_if_changed.truncate(n_rerun_changed);
+    out.rerun_if_env_changed.truncate(n_rerun_env);
+    out.warnings.truncate(n_warnings);
+
+    if out.cfgs.len() > 1 {
+        out.cfgs.sort();
+    }
+    if out.envs.len() > 1 {
+        out.envs.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    if out.rerun_if_changed.len() > 1 {
+        out.rerun_if_changed.sort();
+    }
+    if out.rerun_if_env_changed.len() > 1 {
+        out.rerun_if_env_changed.sort();
+    }
+    out.output_sha256 = compute_build_script_output_sha256(out);
+    Ok(())
+}
+
+/// Parses, validates, and canonicalizes an entire `build.rs` stdout stream, optionally enforcing
+/// every directive against an active [`ProcMacroSandbox`] build-script invocation.
+pub fn parse_build_script_stdout(
+    stdout: &str,
+    sandbox_ctx: Option<(&mut ProcMacroSandbox, InvocationId, UnitId, &str)>,
+) -> Result<ValidatedBuildScriptOutput, PipelineError> {
+    let mut out = ValidatedBuildScriptOutput::default();
+    let mut directive_scratch = String::new();
+    parse_build_script_stdout_into(stdout, sandbox_ctx, &mut out, &mut directive_scratch)?;
     Ok(out)
 }
 
@@ -1750,6 +1912,44 @@ pub fn probe_keys_cache_hits_into(
     Ok((hits, misses))
 }
 
+/// Reusable scratch buffers for zero-allocation steady-state [`CargoPipeline::execute_with_scratch`]
+/// and [`CargoPipeline::execute_into_receipt`] execution.
+#[derive(Clone, Debug, Default)]
+pub struct CargoPipelineScratch {
+    effective_keys: Vec<[u8; 32]>,
+    bs_present: Vec<bool>,
+    bs_outputs: Vec<ValidatedBuildScriptOutput>,
+    crate_src_root: String,
+    out_dir_str: String,
+    directive_scratch: String,
+    primary_name: String,
+    dep_names: Vec<String>,
+    trans_deps: Vec<UnitId>,
+    traversal_stack: Vec<UnitId>,
+    visited_words: Vec<u64>,
+    sysroot_digests: Vec<[u8; 32]>,
+}
+
+impl CargoPipelineScratch {
+    /// Creates empty reusable pipeline scratch storage with zero initial heap allocations.
+    pub const fn new() -> Self {
+        Self {
+            effective_keys: Vec::new(),
+            bs_present: Vec::new(),
+            bs_outputs: Vec::new(),
+            crate_src_root: String::new(),
+            out_dir_str: String::new(),
+            directive_scratch: String::new(),
+            primary_name: String::new(),
+            dep_names: Vec::new(),
+            trans_deps: Vec::new(),
+            traversal_stack: Vec::new(),
+            visited_words: Vec::new(),
+            sysroot_digests: Vec::new(),
+        }
+    }
+}
+
 /// End-to-end native offline workspace build, cache, link, and loader-verification runner.
 pub struct CargoPipeline;
 
@@ -1775,6 +1975,75 @@ impl CargoPipeline {
         B: UnitCompilerBackend,
         C: CancellationCheck,
     {
+        let mut scratch = CargoPipelineScratch::new();
+        Self::execute_with_scratch(
+            graph,
+            config,
+            store,
+            backend,
+            sysroot_rlibs,
+            cancel,
+            &mut scratch,
+        )
+    }
+
+    /// Executes the full build pipeline reusing `scratch` storage to minimize intermediate
+    /// allocations during compilation and linking.
+    pub fn execute_with_scratch<S, B, C>(
+        graph: &BuildGraph,
+        config: &PipelineConfig,
+        store: &mut S,
+        backend: &mut B,
+        sysroot_rlibs: &[LinkInput<'_>],
+        cancel: &C,
+        scratch: &mut CargoPipelineScratch,
+    ) -> Result<PipelineReceipt, PipelineError>
+    where
+        S: ArtifactStore,
+        B: UnitCompilerBackend,
+        C: CancellationCheck,
+    {
+        let mut receipt = PipelineReceipt {
+            total_units: 0,
+            total_waves: 0,
+            cached_units: 0,
+            compiled_units: 0,
+            build_scripts_run: 0,
+            linked_bins: Vec::new(),
+            effective_unit_keys: Vec::new(),
+            reproducible_sha256: [0u8; 32],
+        };
+        Self::execute_into_receipt(
+            graph,
+            config,
+            store,
+            backend,
+            sysroot_rlibs,
+            cancel,
+            scratch,
+            &mut receipt,
+        )?;
+        Ok(receipt)
+    }
+
+    /// Executes the full build pipeline directly into caller-owned `receipt` using `scratch`,
+    /// achieving zero heap allocations in steady state on fully cached multi-crate rebuilds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_into_receipt<S, B, C>(
+        graph: &BuildGraph,
+        config: &PipelineConfig,
+        store: &mut S,
+        backend: &mut B,
+        sysroot_rlibs: &[LinkInput<'_>],
+        cancel: &C,
+        scratch: &mut CargoPipelineScratch,
+        receipt: &mut PipelineReceipt,
+    ) -> Result<(), PipelineError>
+    where
+        S: ArtifactStore,
+        B: UnitCompilerBackend,
+        C: CancellationCheck,
+    {
         config
             .loader_policy
             .validate()
@@ -1783,14 +2052,37 @@ impl CargoPipeline {
             ProcMacroSandbox::new(config.sandbox_config).map_err(PipelineError::SandboxConfig)?;
 
         let unit_count = graph.units().len();
-        let mut effective_keys = vec![[0u8; 32]; unit_count];
-        let mut build_script_outputs: Vec<Option<ValidatedBuildScriptOutput>> =
-            vec![None; unit_count];
-        let mut linked_bins: Vec<LinkedBinaryReceipt> = Vec::new();
+        scratch.effective_keys.clear();
+        scratch.effective_keys.resize(unit_count, [0u8; 32]);
+        scratch.bs_present.clear();
+        scratch.bs_present.resize(unit_count, false);
+        while scratch.bs_outputs.len() < unit_count {
+            scratch
+                .bs_outputs
+                .push(ValidatedBuildScriptOutput::default());
+        }
+
+        // Precompute sysroot archive SHA-256 digests once instead of re-hashing on every Bin unit.
+        let mut stack_sysroot = [[0u8; 32]; 16];
+        let sysroot_shas: &[[u8; 32]] = if sysroot_rlibs.len() <= stack_sysroot.len() {
+            for (i, inp) in sysroot_rlibs.iter().enumerate() {
+                stack_sysroot[i] = sha256_bytes(inp.bytes);
+            }
+            &stack_sysroot[..sysroot_rlibs.len()]
+        } else {
+            scratch.sysroot_digests.clear();
+            scratch.sysroot_digests.reserve(sysroot_rlibs.len());
+            for inp in sysroot_rlibs {
+                scratch.sysroot_digests.push(sha256_bytes(inp.bytes));
+            }
+            scratch.sysroot_digests.as_slice()
+        };
+
         let mut cached_units = 0usize;
         let mut compiled_units = 0usize;
         let mut build_scripts_run = 0usize;
         let mut completed_units = 0usize;
+        let mut bin_idx = 0usize;
 
         for wave in 0..graph.wave_count() {
             if cancel.is_cancelled() {
@@ -1810,18 +2102,23 @@ impl CargoPipeline {
                     });
                 }
                 let unit = &graph.units()[uid.index()];
-                let bs_dep_output = find_build_script_output(unit, &build_script_outputs);
+                let bs_dep_output =
+                    find_build_script_output(unit, &scratch.bs_present, &scratch.bs_outputs);
                 let eff_key = compute_effective_unit_key(
                     unit,
-                    &effective_keys,
+                    &scratch.effective_keys,
                     bs_dep_output,
                     if unit.kind == UnitKind::Bin {
-                        Some((&config.link_config, sysroot_rlibs))
+                        Some(BinLinkCtx {
+                            link_cfg: &config.link_config,
+                            sysroot_rlibs,
+                            sysroot_shas,
+                        })
                     } else {
                         None
                     },
                 );
-                effective_keys[uid.index()] = eff_key;
+                scratch.effective_keys[uid.index()] = eff_key;
 
                 // 1. Content-addressed cache lookup with fail-closed SHA-256 verification.
                 let cached_hit = match store.get_verified(&eff_key) {
@@ -1837,20 +2134,27 @@ impl CargoPipeline {
                 if let Some(artifact) = cached_hit {
                     cached_units += 1;
                     if unit.kind == UnitKind::BuildScript {
-                        build_script_outputs[uid.index()] = artifact.build_script_output.clone();
+                        if let Some(ref bs) = artifact.build_script_output {
+                            scratch.bs_outputs[uid.index()].copy_from_reusing(bs);
+                            scratch.bs_present[uid.index()] = true;
+                        } else {
+                            scratch.bs_present[uid.index()] = false;
+                        }
                     } else if unit.kind == UnitKind::Bin {
                         let loader_plan =
                             verify_elf_with_loader_policy(uid, &artifact.bytes, config)?;
-                        linked_bins.push(LinkedBinaryReceipt {
-                            unit_id: uid,
-                            crate_name: unit.crate_name.clone(),
-                            cache_key: eff_key,
-                            elf_sha256: artifact.content_sha256,
-                            elf_bytes: artifact.bytes.len(),
-                            link_stats: None,
+                        push_linked_bin_receipt(
+                            &mut receipt.linked_bins,
+                            &mut bin_idx,
+                            uid,
+                            &unit.crate_name,
+                            eff_key,
+                            artifact.content_sha256,
+                            artifact.bytes.len(),
+                            None,
                             loader_plan,
-                            from_cache: true,
-                        });
+                            true,
+                        );
                     }
                     completed_units += 1;
                     continue;
@@ -1872,19 +2176,31 @@ impl CargoPipeline {
                 };
 
                 // Register host build.rs / proc-macro execution inside ProcMacroSandbox.
-                let crate_src_root = format!(
-                    "{}/{}",
-                    config.sandbox_src_root.trim_end_matches('/'),
-                    sanitize_path_segment(&unit.package.name)
-                );
-                let out_dir_str = format!(
-                    "{}/{}-{}",
-                    config.sandbox_out_root.trim_end_matches('/'),
-                    sanitize_path_segment(&unit.package.name),
-                    uid.0
-                );
                 let active_inv_id =
                     if matches!(unit.kind, UnitKind::BuildScript | UnitKind::ProcMacro) {
+                        scratch.crate_src_root.clear();
+                        scratch
+                            .crate_src_root
+                            .push_str(config.sandbox_src_root.trim_end_matches('/'));
+                        scratch.crate_src_root.push('/');
+                        push_sanitized_path_segment(
+                            &unit.package.name,
+                            &mut scratch.crate_src_root,
+                        );
+
+                        if unit.kind == UnitKind::BuildScript {
+                            scratch.out_dir_str.clear();
+                            scratch
+                                .out_dir_str
+                                .push_str(config.sandbox_out_root.trim_end_matches('/'));
+                            scratch.out_dir_str.push('/');
+                            push_sanitized_path_segment(
+                                &unit.package.name,
+                                &mut scratch.out_dir_str,
+                            );
+                            scratch.out_dir_str.push('-');
+                            push_u32_decimal(&mut scratch.out_dir_str, uid.0);
+                        }
                         let exec_kind = match unit.kind {
                             UnitKind::BuildScript => MacroExecKind::BuildScript,
                             _ => MacroExecKind::ProcMacro,
@@ -1894,10 +2210,10 @@ impl CargoPipeline {
                             ring: ExecutionRing::Ring3,
                             kind: exec_kind,
                             binary_sha256: bin_digest,
-                            crate_src_root: &crate_src_root,
+                            crate_src_root: &scratch.crate_src_root,
                             sysroot_dir: &config.sandbox_sysroot_dir,
                             out_dir: if exec_kind == MacroExecKind::BuildScript {
-                                Some(&out_dir_str)
+                                Some(scratch.out_dir_str.as_str())
                             } else {
                                 None
                             },
@@ -1919,7 +2235,7 @@ impl CargoPipeline {
                     if dep.is_build_script {
                         continue;
                     }
-                    let dep_key = effective_keys[dep.unit_id.index()];
+                    let dep_key = scratch.effective_keys[dep.unit_id.index()];
                     let dep_art = match store.get_verified(&dep_key) {
                         Ok(Some(art)) => art,
                         Ok(None) => {
@@ -2008,19 +2324,19 @@ impl CargoPipeline {
                     UnitKind::BuildScript => {
                         let stdout_text = compiled.build_script_stdout.as_deref().unwrap_or("");
                         let inv_id = active_inv_id.expect("build script always sandboxed");
-                        let parsed_bs = match parse_build_script_stdout(
+                        if let Err(err) = parse_build_script_stdout_into(
                             stdout_text,
-                            Some((&mut sandbox, inv_id, uid, &crate_src_root)),
+                            Some((&mut sandbox, inv_id, uid, &scratch.crate_src_root)),
+                            &mut scratch.bs_outputs[uid.index()],
+                            &mut scratch.directive_scratch,
                         ) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                sandbox.finish_invocation(inv_id);
-                                return Err(err);
-                            }
-                        };
+                            sandbox.finish_invocation(inv_id);
+                            return Err(err);
+                        }
                         sandbox.finish_invocation(inv_id);
+                        scratch.bs_present[uid.index()] = true;
+                        let parsed_bs = scratch.bs_outputs[uid.index()].clone();
                         let stored_bytes = parsed_bs.output_sha256.to_vec();
-                        build_script_outputs[uid.index()] = Some(parsed_bs.clone());
                         store.put(
                             eff_key,
                             StoredArtifact::new(
@@ -2064,20 +2380,34 @@ impl CargoPipeline {
                         {
                             (compiled.bytes, None)
                         } else {
-                            let trans_deps = collect_transitive_target_libs(graph, uid);
-                            let mut link_inputs: Vec<LinkInput<'_>> =
-                                Vec::with_capacity(1 + trans_deps.len() + sysroot_rlibs.len());
-                            let primary_name = format!("{}.o", unit.crate_name);
+                            collect_transitive_target_libs_into(
+                                graph,
+                                uid,
+                                &mut scratch.visited_words,
+                                &mut scratch.traversal_stack,
+                                &mut scratch.trans_deps,
+                            );
+                            let mut link_inputs: Vec<LinkInput<'_>> = Vec::with_capacity(
+                                1 + scratch.trans_deps.len() + sysroot_rlibs.len(),
+                            );
+                            scratch.primary_name.clear();
+                            scratch.primary_name.push_str(&unit.crate_name);
+                            scratch.primary_name.push_str(".o");
                             link_inputs.push(LinkInput {
-                                name: &primary_name,
+                                name: &scratch.primary_name,
                                 bytes: &compiled.bytes,
                             });
-                            let mut dep_names: Vec<String> = Vec::with_capacity(trans_deps.len());
-                            for &dep_uid in &trans_deps {
-                                dep_names.push(graph.units()[dep_uid.index()].artifact_filename());
+                            while scratch.dep_names.len() < scratch.trans_deps.len() {
+                                scratch.dep_names.push(String::new());
                             }
-                            for (i, &dep_uid) in trans_deps.iter().enumerate() {
-                                let dep_key = effective_keys[dep_uid.index()];
+                            for (i, &dep_uid) in scratch.trans_deps.iter().enumerate() {
+                                write_artifact_filename_into(
+                                    &graph.units()[dep_uid.index()],
+                                    &mut scratch.dep_names[i],
+                                );
+                            }
+                            for (i, &dep_uid) in scratch.trans_deps.iter().enumerate() {
+                                let dep_key = scratch.effective_keys[dep_uid.index()];
                                 let dep_art = match store.get_verified(&dep_key) {
                                     Ok(Some(art)) => art,
                                     Ok(None) => {
@@ -2095,7 +2425,7 @@ impl CargoPipeline {
                                     }
                                 };
                                 link_inputs.push(LinkInput {
-                                    name: &dep_names[i],
+                                    name: &scratch.dep_names[i],
                                     bytes: &dep_art.bytes,
                                 });
                             }
@@ -2120,16 +2450,18 @@ impl CargoPipeline {
                         let elf_sha256 = stored.content_sha256;
                         let elf_len = stored.bytes.len();
                         store.put(eff_key, stored);
-                        linked_bins.push(LinkedBinaryReceipt {
-                            unit_id: uid,
-                            crate_name: unit.crate_name.clone(),
-                            cache_key: eff_key,
+                        push_linked_bin_receipt(
+                            &mut receipt.linked_bins,
+                            &mut bin_idx,
+                            uid,
+                            &unit.crate_name,
+                            eff_key,
                             elf_sha256,
-                            elf_bytes: elf_len,
+                            elf_len,
                             link_stats,
                             loader_plan,
-                            from_cache: false,
-                        });
+                            false,
+                        );
                     }
                 }
                 compiled_units += 1;
@@ -2137,18 +2469,58 @@ impl CargoPipeline {
             }
         }
 
-        let reproducible_sha256 = compute_receipt_sha256(&effective_keys, &linked_bins);
-        Ok(PipelineReceipt {
-            total_units: unit_count,
-            total_waves: graph.wave_count(),
-            cached_units,
-            compiled_units,
-            build_scripts_run,
-            linked_bins,
-            effective_unit_keys: effective_keys,
-            reproducible_sha256,
-        })
+        receipt.linked_bins.truncate(bin_idx);
+        receipt.total_units = unit_count;
+        receipt.total_waves = graph.wave_count();
+        receipt.cached_units = cached_units;
+        receipt.compiled_units = compiled_units;
+        receipt.build_scripts_run = build_scripts_run;
+        receipt.effective_unit_keys.clear();
+        receipt
+            .effective_unit_keys
+            .extend_from_slice(&scratch.effective_keys);
+        receipt.reproducible_sha256 =
+            compute_receipt_sha256(&receipt.effective_unit_keys, &receipt.linked_bins);
+        Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_linked_bin_receipt(
+    dst: &mut Vec<LinkedBinaryReceipt>,
+    slot_idx: &mut usize,
+    unit_id: UnitId,
+    crate_name: &str,
+    cache_key: [u8; 32],
+    elf_sha256: [u8; 32],
+    elf_bytes: usize,
+    link_stats: Option<LinkStats>,
+    loader_plan: AslrLayoutPlan,
+    from_cache: bool,
+) {
+    if let Some(r) = dst.get_mut(*slot_idx) {
+        r.unit_id = unit_id;
+        r.crate_name.clear();
+        r.crate_name.push_str(crate_name);
+        r.cache_key = cache_key;
+        r.elf_sha256 = elf_sha256;
+        r.elf_bytes = elf_bytes;
+        r.link_stats = link_stats;
+        r.loader_plan = loader_plan;
+        r.from_cache = from_cache;
+    } else {
+        dst.push(LinkedBinaryReceipt {
+            unit_id,
+            crate_name: String::from(crate_name),
+            cache_key,
+            elf_sha256,
+            elf_bytes,
+            link_stats,
+            loader_plan,
+            from_cache,
+        });
+    }
+    *slot_idx += 1;
 }
 
 fn verify_elf_with_loader_policy(
@@ -2185,23 +2557,35 @@ fn verify_elf_with_loader_policy(
         })
 }
 
-fn collect_transitive_target_libs(graph: &BuildGraph, root: UnitId) -> Vec<UnitId> {
-    let mut visited = BTreeSet::new();
-    let mut stack = vec![root];
-    let mut libs = Vec::new();
+fn collect_transitive_target_libs_into(
+    graph: &BuildGraph,
+    root: UnitId,
+    visited_words: &mut Vec<u64>,
+    stack: &mut Vec<UnitId>,
+    libs: &mut Vec<UnitId>,
+) {
+    let needed_words = graph.units().len().div_ceil(64).max(1);
+    visited_words.clear();
+    visited_words.resize(needed_words, 0);
+    stack.clear();
+    libs.clear();
+    stack.push(root);
     while let Some(uid) = stack.pop() {
         let unit = &graph.units()[uid.index()];
         for dep in &unit.deps {
             if dep.is_build_script {
                 continue;
             }
-            let dep_unit = &graph.units()[dep.unit_id.index()];
-            if dep_unit.target == CompileTarget::Target
-                && dep_unit.kind == UnitKind::Lib
-                && visited.insert(dep.unit_id)
-            {
-                libs.push(dep.unit_id);
-                stack.push(dep.unit_id);
+            let d_idx = dep.unit_id.index();
+            let dep_unit = &graph.units()[d_idx];
+            if dep_unit.target == CompileTarget::Target && dep_unit.kind == UnitKind::Lib {
+                let w = d_idx >> 6;
+                let bit = 1u64 << (d_idx & 63);
+                if (visited_words[w] & bit) == 0 {
+                    visited_words[w] |= bit;
+                    libs.push(dep.unit_id);
+                    stack.push(dep.unit_id);
+                }
             }
         }
     }
@@ -2212,26 +2596,32 @@ fn collect_transitive_target_libs(graph: &BuildGraph, root: UnitId) -> Vec<UnitI
         let wb = graph.units()[b.index()].wave;
         wb.cmp(&wa).then_with(|| a.cmp(b))
     });
-    libs
 }
 
 fn find_build_script_output<'a>(
     unit: &BuildUnit,
-    bs_outputs: &'a [Option<ValidatedBuildScriptOutput>],
+    bs_present: &[bool],
+    bs_outputs: &'a [ValidatedBuildScriptOutput],
 ) -> Option<&'a ValidatedBuildScriptOutput> {
     for dep in &unit.deps {
-        if dep.is_build_script {
-            return bs_outputs[dep.unit_id.index()].as_ref();
+        if dep.is_build_script && bs_present[dep.unit_id.index()] {
+            return Some(&bs_outputs[dep.unit_id.index()]);
         }
     }
     None
+}
+
+struct BinLinkCtx<'a> {
+    link_cfg: &'a LinkConfig,
+    sysroot_rlibs: &'a [LinkInput<'a>],
+    sysroot_shas: &'a [[u8; 32]],
 }
 
 fn compute_effective_unit_key(
     unit: &BuildUnit,
     effective_keys: &[[u8; 32]],
     bs_output: Option<&ValidatedBuildScriptOutput>,
-    bin_link_ctx: Option<(&LinkConfig, &[LinkInput<'_>])>,
+    bin_link_ctx: Option<BinLinkCtx<'_>>,
 ) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(PIPELINE_UNIT_KEY_DOMAIN);
@@ -2247,14 +2637,17 @@ fn compute_effective_unit_key(
         h.update([u8::from(dep.is_build_script)]);
         h.update(effective_keys[dep.unit_id.index()]);
     }
-    if let Some((link_cfg, sysroot_rlibs)) = bin_link_ctx {
+    if let Some(ctx) = bin_link_ctx {
         h.update([1u8]);
-        h.update([link_cfg.layout as u8, u8::from(link_cfg.gc_sections)]);
-        hash_len_str(&mut h, &link_cfg.entry);
-        h.update((sysroot_rlibs.len() as u64).to_le_bytes());
-        for inp in sysroot_rlibs {
+        h.update([
+            ctx.link_cfg.layout as u8,
+            u8::from(ctx.link_cfg.gc_sections),
+        ]);
+        hash_len_str(&mut h, &ctx.link_cfg.entry);
+        h.update((ctx.sysroot_rlibs.len() as u64).to_le_bytes());
+        for (inp, sha) in ctx.sysroot_rlibs.iter().zip(ctx.sysroot_shas.iter()) {
             hash_len_str(&mut h, inp.name);
-            h.update(sha256_bytes(inp.bytes));
+            h.update(sha);
         }
     } else {
         h.update([0u8]);
@@ -2330,27 +2723,33 @@ fn authorize_directive_in_sandbox(
     crate_src_root: &str,
     raw_line: &str,
     parsed: BuildScriptDirectiveRef<'_>,
+    scratch: &mut String,
 ) -> Result<(), PipelineError> {
     let decision = match parsed {
         BuildScriptDirectiveRef::RerunIfChanged(path) if !path.starts_with('/') => {
-            let rewritten = format!("cargo::rerun-if-changed={crate_src_root}/{path}");
+            scratch.clear();
+            scratch.push_str("cargo::rerun-if-changed=");
+            scratch.push_str(crate_src_root);
+            scratch.push('/');
+            scratch.push_str(path);
             sandbox.authorize_sandbox_io(
                 inv_id,
-                SandboxIoOp::EmitCargoDirective {
-                    directive: &rewritten,
-                },
+                SandboxIoOp::EmitCargoDirective { directive: scratch },
             )
         }
         BuildScriptDirectiveRef::RustcLinkSearch { kind, path } if !path.starts_with('/') => {
-            let rewritten = match kind {
-                Some(k) => format!("cargo::rustc-link-search={k}={crate_src_root}/{path}"),
-                None => format!("cargo::rustc-link-search={crate_src_root}/{path}"),
-            };
+            scratch.clear();
+            scratch.push_str("cargo::rustc-link-search=");
+            if let Some(k) = kind {
+                scratch.push_str(k);
+                scratch.push('=');
+            }
+            scratch.push_str(crate_src_root);
+            scratch.push('/');
+            scratch.push_str(path);
             sandbox.authorize_sandbox_io(
                 inv_id,
-                SandboxIoOp::EmitCargoDirective {
-                    directive: &rewritten,
-                },
+                SandboxIoOp::EmitCargoDirective { directive: scratch },
             )
         }
         _ => sandbox.authorize_sandbox_io(
@@ -2369,8 +2768,98 @@ fn authorize_directive_in_sandbox(
     }
 }
 
-fn sanitize_path_segment(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
+fn reuse_opt_str(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => {
+            d.clear();
+            d.push_str(s);
+        }
+        (d, Some(s)) => *d = Some(String::from(s)),
+        (d, None) => *d = None,
+    }
+}
+
+fn push_unique_str_slot(dst: &mut Vec<String>, used: &mut usize, val: &str) {
+    if dst[..*used].iter().any(|s| s == val) {
+        return;
+    }
+    if let Some(slot) = dst.get_mut(*used) {
+        slot.clear();
+        slot.push_str(val);
+    } else {
+        dst.push(String::from(val));
+    }
+    *used += 1;
+}
+
+fn copy_str_vec(dst: &mut Vec<String>, src: &[String]) {
+    for (i, s) in src.iter().enumerate() {
+        if let Some(slot) = dst.get_mut(i) {
+            slot.clear();
+            slot.push_str(s);
+        } else {
+            dst.push(String::from(s.as_str()));
+        }
+    }
+    dst.truncate(src.len());
+}
+
+fn push_opt_kind_arg(args: &mut Vec<String>, kind: Option<&str>, val: &str) {
+    if let Some(k) = kind {
+        let mut s = String::with_capacity(k.len() + 1 + val.len());
+        s.push_str(k);
+        s.push('=');
+        s.push_str(val);
+        args.push(s);
+    } else {
+        args.push(String::from(val));
+    }
+}
+
+fn push_u32_decimal(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn write_artifact_filename_into(unit: &BuildUnit, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.clear();
+    if matches!(unit.kind, UnitKind::Lib | UnitKind::ProcMacro) {
+        out.push_str("lib");
+    }
+    out.push_str(&unit.crate_name);
+    out.push('-');
+    let mut hex_buf = [0u8; 16];
+    for (i, &b) in unit.cache_key[..8].iter().enumerate() {
+        hex_buf[i * 2] = HEX[usize::from(b >> 4)];
+        hex_buf[i * 2 + 1] = HEX[usize::from(b & 0x0F)];
+    }
+    if let Ok(s) = core::str::from_utf8(&hex_buf) {
+        out.push_str(s);
+    }
+    match unit.kind {
+        UnitKind::Lib => out.push_str(".rlib"),
+        UnitKind::ProcMacro => out.push_str(".so"),
+        UnitKind::BuildScript | UnitKind::Bin => {}
+    }
+}
+
+fn push_sanitized_path_segment(name: &str, out: &mut String) {
+    if name.is_empty() {
+        out.push_str("crate");
+        return;
+    }
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
             out.push(b as char);
@@ -2378,10 +2867,6 @@ fn sanitize_path_segment(name: &str) -> String {
             out.push('_');
         }
     }
-    if out.is_empty() {
-        out.push_str("crate");
-    }
-    out
 }
 
 fn nonzero_digest(mut d: [u8; 32]) -> [u8; 32] {

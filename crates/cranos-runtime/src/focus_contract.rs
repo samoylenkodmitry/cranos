@@ -399,13 +399,19 @@ impl ShellFocusState {
     }
 
     pub fn bind_notification(&mut self, id: NotificationId, run_id: RunId) -> bool {
-        let Some(run) = self.run(run_id) else {
+        let Some(run) = self.runs.iter().find(|r| r.id == run_id) else {
             return false;
         };
-        let app_id = run.app_id.clone();
-        self.notifications.retain(|n| n.id != id);
-        self.notifications
-            .push(NotificationBinding { id, run_id, app_id });
+        if let Some(existing) = self.notifications.iter_mut().find(|n| n.id == id) {
+            existing.run_id = run_id;
+            existing.app_id.clone_from(&run.app_id);
+        } else {
+            self.notifications.push(NotificationBinding {
+                id,
+                run_id,
+                app_id: run.app_id.clone(),
+            });
+        }
         true
     }
 
@@ -841,6 +847,27 @@ pub fn decide_targeted_window_button(
     }
 }
 
+/// Zero-allocation variant of [`resolve_global_bar_app_label`] returning a borrowed label slice.
+pub fn resolve_global_bar_app_label_str<'a>(
+    launch_label: Option<&'a str>,
+    session_label: Option<&'a str>,
+    wayland_app_id: Option<&'a str>,
+) -> &'a str {
+    if let Some(lbl) = launch_label.map(str::trim).filter(|s| !s.is_empty()) {
+        return lbl;
+    }
+    if let Some(lbl) = session_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("Shared:"))
+    {
+        return lbl;
+    }
+    if let Some(aid) = wayland_app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return aid;
+    }
+    "Application"
+}
+
 /// Resolves the Global System Menu Bar application label from installed launch/session identity,
 /// never preferring a window's document title (which belongs in window chrome and switchers).
 pub fn resolve_global_bar_app_label(
@@ -848,19 +875,11 @@ pub fn resolve_global_bar_app_label(
     session_label: Option<&str>,
     wayland_app_id: Option<&str>,
 ) -> String {
-    if let Some(lbl) = launch_label.map(str::trim).filter(|s| !s.is_empty()) {
-        return String::from(lbl);
-    }
-    if let Some(lbl) = session_label
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("Shared:"))
-    {
-        return String::from(lbl);
-    }
-    if let Some(aid) = wayland_app_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return String::from(aid);
-    }
-    String::from("Application")
+    String::from(resolve_global_bar_app_label_str(
+        launch_label,
+        session_label,
+        wayland_app_id,
+    ))
 }
 
 /// Lightweight snapshot of one mapped Wire ABI v2 window ordered back-to-front in z-order.
@@ -1433,7 +1452,7 @@ pub fn purge_v2_session_windows(
 
 fn write_truncated_dock_label_into(name: &str, max_chars: usize, out: &mut String) {
     out.clear();
-    if name.chars().nth(max_chars).is_none() {
+    if name.len() <= max_chars || name.chars().nth(max_chars).is_none() {
         out.push_str(name);
         return;
     }
@@ -1445,6 +1464,24 @@ fn write_truncated_dock_label_into(name: &str, max_chars: usize, out: &mut Strin
 }
 
 fn truncated_label_eq(a: &str, b: &str, max_chars: usize) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() <= max_chars && b.len() <= max_chars {
+        return false;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        let a_over = a.len() > max_chars;
+        let b_over = b.len() > max_chars;
+        if a_over != b_over || !a_over {
+            return false;
+        }
+        if max_chars == 0 {
+            return true;
+        }
+        let keep = max_chars - 1;
+        return a.as_bytes()[..keep] == b.as_bytes()[..keep];
+    }
     let a_over = a.chars().nth(max_chars).is_some();
     let b_over = b.chars().nth(max_chars).is_some();
     if !a_over && !b_over {
@@ -1539,8 +1576,19 @@ pub fn build_v2_dock_tasks_into(
     let mut inline_indices = [0usize; INLINE_WINDOW_SCRATCH];
     let mut spill_indices: Vec<usize> = Vec::new();
     let mut inline_len = 0usize;
+    let mut visible_modals = [ModalScope::None; INLINE_WINDOW_SCRATCH];
+    let mut n_modals = 0usize;
+    let mut overflow_modals = false;
 
     for (idx, w) in windows.iter().enumerate() {
+        if !w.hidden && !matches!(w.modal_scope, ModalScope::None) {
+            if n_modals < INLINE_WINDOW_SCRATCH {
+                visible_modals[n_modals] = w.modal_scope;
+                n_modals += 1;
+            } else {
+                overflow_modals = true;
+            }
+        }
         if !is_v2_dock_eligible(w) {
             continue;
         }
@@ -1576,29 +1624,137 @@ pub fn build_v2_dock_tasks_into(
     }
 
     let task_count = eligible.len();
+    let mut raw_inline = [""; INLINE_WINDOW_SCRATCH];
+    let mut raw_spill: Vec<&str> = Vec::new();
+    let raw_labels: &[&str] = if task_count <= INLINE_WINDOW_SCRATCH {
+        let mut trimmed_apps = [""; INLINE_WINDOW_SCRATCH];
+        let mut dup_mask = 0u64;
+        for (i, &win_idx) in eligible.iter().enumerate() {
+            trimmed_apps[i] = windows[win_idx].app_label.trim();
+        }
+        for i in 0..task_count {
+            let app_trimmed = trimmed_apps[i];
+            if app_trimmed.is_empty() {
+                let title_trimmed = windows[eligible[i]].title.trim();
+                raw_inline[i] = if !title_trimmed.is_empty() {
+                    title_trimmed
+                } else {
+                    "App"
+                };
+                continue;
+            }
+            if (dup_mask >> i) & 1 == 0 {
+                for (j, app_other) in trimmed_apps.iter().enumerate().take(task_count).skip(i + 1) {
+                    if app_other.eq_ignore_ascii_case(app_trimmed) {
+                        dup_mask |= (1u64 << i) | (1u64 << j);
+                    }
+                }
+            }
+            let same_app = (dup_mask >> i) & 1 != 0;
+            let title_trimmed = windows[eligible[i]].title.trim();
+            raw_inline[i] = if same_app && !title_trimmed.is_empty() {
+                title_trimmed
+            } else {
+                app_trimmed
+            };
+        }
+        &raw_inline[..task_count]
+    } else {
+        raw_spill.reserve(task_count);
+        for (i, &win_idx) in eligible.iter().enumerate() {
+            raw_spill.push(resolve_raw_dock_label(
+                &windows[win_idx],
+                eligible,
+                windows,
+                i,
+            ));
+        }
+        raw_spill.as_slice()
+    };
+
+    let mut collides_inline = [false; INLINE_WINDOW_SCRATCH];
+    let mut ranks_inline = [1usize; INLINE_WINDOW_SCRATCH];
+    if task_count <= INLINE_WINDOW_SCRATCH {
+        let mut trunc_prefixes: [&[u8]; INLINE_WINDOW_SCRATCH] = [&[]; INLINE_WINDOW_SCRATCH];
+        let mut over_flags = [false; INLINE_WINDOW_SCRATCH];
+        let mut ascii_flags = [false; INLINE_WINDOW_SCRATCH];
+        for i in 0..task_count {
+            let s = raw_labels[i];
+            let is_ascii = s.is_ascii();
+            ascii_flags[i] = is_ascii;
+            let over = if is_ascii {
+                s.len() > max_chars
+            } else {
+                s.len() > max_chars && s.chars().nth(max_chars).is_some()
+            };
+            over_flags[i] = over;
+            trunc_prefixes[i] = if !over {
+                s.as_bytes()
+            } else if max_chars == 0 {
+                &[]
+            } else if is_ascii {
+                &s.as_bytes()[..max_chars - 1]
+            } else {
+                let keep = max_chars - 1;
+                let end = s.char_indices().nth(keep).map_or(s.len(), |(idx, _)| idx);
+                &s.as_bytes()[..end]
+            };
+        }
+        for i in 0..task_count {
+            for j in (i + 1)..task_count {
+                let eq = if over_flags[i] == over_flags[j] {
+                    trunc_prefixes[i] == trunc_prefixes[j]
+                } else if ascii_flags[i] && ascii_flags[j] {
+                    false
+                } else {
+                    truncated_label_eq(raw_labels[i], raw_labels[j], max_chars)
+                };
+                if eq {
+                    collides_inline[i] = true;
+                    collides_inline[j] = true;
+                    ranks_inline[j] += 1;
+                }
+            }
+        }
+    }
+
     for (i, &win_idx) in eligible.iter().enumerate() {
         let w = &windows[win_idx];
-        let raw_i = resolve_raw_dock_label(w, eligible, windows, i);
-        let effective_target_id = resolve_blocking_modal(windows, w.host_id);
+        let raw_i = raw_labels[i];
+        let may_have_modal = overflow_modals
+            || visible_modals[..n_modals].iter().any(|&ms| match ms {
+                ModalScope::Window(owner) => owner == w.host_id,
+                ModalScope::Run(run) => run == w.run_id,
+                ModalScope::None => false,
+            });
+        let effective_target_id = if may_have_modal {
+            resolve_blocking_modal(windows, w.host_id)
+        } else {
+            w.host_id
+        };
         let blocked_by_modal = effective_target_id != w.host_id;
         let is_focused = focused == Some(w.host_id)
             || focused_chain.contains(w.host_id)
             || (blocked_by_modal && focused == Some(effective_target_id));
 
-        let mut collides = false;
-        let mut rank = 1usize;
-        for (j, &other_idx) in eligible.iter().enumerate() {
-            if j == i {
-                continue;
-            }
-            let raw_j = resolve_raw_dock_label(&windows[other_idx], eligible, windows, j);
-            if raw_j == raw_i || truncated_label_eq(raw_j, raw_i, max_chars) {
-                collides = true;
-                if j < i {
-                    rank += 1;
+        let (collides, rank) = if task_count <= INLINE_WINDOW_SCRATCH {
+            (collides_inline[i], ranks_inline[i])
+        } else {
+            let mut collides = false;
+            let mut rank = 1usize;
+            for (j, &raw_j) in raw_labels.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                if raw_j == raw_i || truncated_label_eq(raw_j, raw_i, max_chars) {
+                    collides = true;
+                    if j < i {
+                        rank += 1;
+                    }
                 }
             }
-        }
+            (collides, rank)
+        };
 
         if i == out.len() {
             out.push(V2DockTask {

@@ -2913,7 +2913,7 @@ impl vm_snapshot_store::pack::Memory for System {
 
 fn start_system(fill: u8) {
     let about = vec![fill; 6000];
-    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6 });
+    save::start_system(save::System { memory: std::sync::Arc::new(System(fill)), key: SYSTEM, label: "Other", about, mem_mib: 6, vcpus: 2 });
 }
 
 fn save_system(fill: u8) -> bool {
@@ -2967,6 +2967,7 @@ fn a_started_system_comes_back_after_a_power_off() {
     assert_eq!((load_system(), load("mine")), (Ok(2), Some(9)));
     let system = entries().into_iter().find(|entry| entry.app_key == SYSTEM).unwrap();
     assert!(system.byte_len < 5 * MIB as u64, "the empty memory takes {} bytes", system.byte_len);
+    assert_eq!(system.vcpu_count, 2);
 }
 
 #[test]

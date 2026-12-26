@@ -101,7 +101,7 @@ pub(in crate::svm_uefi) fn save() {
         agent: copy.agent.clone(),
         disks: copy.disks.iter().map(|disk| disk.runs()).collect(),
     };
-    let mem_mib = copy.manifest.source.mem_mib;
+    let (mem_mib, vcpus) = (copy.manifest.source.mem_mib, copy.processors() as u8);
     match record.encode() {
         Ok(about) => save::start_system(System {
             memory: Arc::new(Parts::new(copy)),
@@ -109,6 +109,7 @@ pub(in crate::svm_uefi) fn save() {
             label: "Windows",
             about,
             mem_mib,
+            vcpus,
         }),
         Err(why) => kprintln!("[uefi] the stored guest stays in the RAM: {why}"),
     }

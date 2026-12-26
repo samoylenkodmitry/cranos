@@ -78,6 +78,7 @@ pub struct System {
     /// What the next start of CranOS must know about this copy. It is encrypted like the memory.
     pub about: Vec<u8>,
     pub mem_mib: u32,
+    pub vcpus: u8,
 }
 
 /// A copy that is not on the disk yet.
@@ -391,7 +392,7 @@ impl Source {
     }
 
     fn system(system: System) -> Self {
-        let System { memory, key, about, mem_mib, .. } = system;
+        let System { memory, key, about, mem_mib, vcpus, .. } = system;
         Self {
             rank: Rank::System,
             version: 0,
@@ -399,7 +400,7 @@ impl Source {
                 app_key: key.into(),
                 mem_mib,
                 chunk_count: memory.chunks() as u32,
-                vcpu_count: 1,
+                vcpu_count: vcpus,
                 ..SnapshotStoreSlot::default()
             },
             about: About::System(about),

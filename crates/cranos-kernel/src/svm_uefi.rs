@@ -36,6 +36,15 @@ use cranos_runtime::guest_memory::{GuestRamLayout, MAX_GUEST_RAM_MIB};
 use cranos_runtime::guest_net::MTU as GUEST_NET_MTU;
 use cranos_runtime::guest_room::Need;
 use cranos_runtime::ioapic::{IOAPIC_MMIO_BASE, IOAPIC_MMIO_SIZE, VirtualIoapic};
+use cranos_runtime::kernel_svm_smp_uefi_hotpath::{
+    NvmePciSummaryFields, UefiCowRejectView, UefiRegsView, UefiResultJsonView, UefiStatusJsonView,
+    UefiVbeView, UefiWinAgentView, join_lines_into, push_capped_trace_with, push_hex_byte_lower,
+    sync_string_vec_in_place, write_cow_full_error_into, write_eoi_retrigger_trace_into,
+    write_managed_image_rev_tag_into, write_nvme_pci_summary_into, write_rdmsr_trace_into,
+    write_uefi_result_json_into, write_uefi_status_json_into, write_utf8_lossy_tail_into,
+    write_vmmcall_trace_into, write_warm_reset_nvme_trace_into, write_warm_reset_trace_into,
+    write_wrmsr_trace_into,
+};
 use cranos_runtime::npt_plan::{NptDiff, NptMemoryType, NptPageSize, NptSpan, PAGE_2M};
 use cranos_runtime::page_copies::StartPages;
 use cranos_runtime::pci_passthrough::AccessWidth;
@@ -277,7 +286,9 @@ fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
 fn managed_image_rev_tag(file: &mut crate::ext4::OpenFile) -> String {
     let mut hdr = [0u8; 4096];
     let _ = read_ext4_range(file, 0, &mut hdr);
-    format!("len={}:hdr={:016x}", file.size(), fnv1a_64_bytes(&hdr))
+    let mut out = String::with_capacity(48);
+    write_managed_image_rev_tag_into(&mut out, file.size(), fnv1a_64_bytes(&hdr));
+    out
 }
 
 /// Resolves the live [`ActiveWindowsBacking`] for a managed Windows disk image by probing its
@@ -715,208 +726,158 @@ pub fn request_graceful_shutdown() -> bool {
     }
 }
 
-fn cow_reject_json(r: CowReject) -> serde_json::Value {
-    serde_json::json!({
-        "nsid": r.nsid,
-        "lba": r.lba,
-        "sectors": r.sectors,
-        "reason": r.reason.as_str(),
-    })
+fn cow_reject_view(r: CowReject) -> UefiCowRejectView<'static> {
+    UefiCowRejectView {
+        nsid: r.nsid,
+        lba: r.lba,
+        sectors: r.sectors,
+        reason: r.reason.as_str(),
+    }
 }
 
 /// Returns live JSON telemetry for `GET /vm/uefi/status`.
 pub fn status_json() -> String {
     // A guest that waits for its copy from the disk has no state of its own yet.
     let running = is_running();
+    let in_pool = UEFI_IN_POOL.load(Ordering::Acquire) != 0;
+    let clock_reads = UEFI_CLOCK_READS.load(Ordering::Relaxed);
+    let windows_state_val = windows_base::state();
+    let windows_state = windows_state_val.name();
+    let core_waits = svm_smp::core_waits_json(UEFI_SLOT).to_string();
     let st = UEFI_STATUS.lock();
-    let vbe = serde_json::json!({
-        "enabled": st.vbe_enabled,
-        "width": st.vbe_width,
-        "height": st.vbe_height,
-        "bpp": st.vbe_bpp,
-    });
-    let regs = serde_json::json!({
-        "rax": format!("{:#x}", st.last_rax),
-        "rcx": format!("{:#x}", st.last_rcx),
-        "rdx": format!("{:#x}", st.last_rdx),
-        "rsp": format!("{:#x}", st.last_rsp),
-        "r8": format!("{:#x}", st.last_r8),
-        "r9": format!("{:#x}", st.last_r9),
-        "rflags": format!("{:#x}", st.last_rflags),
-        "cr0": format!("{:#x}", st.last_cr0),
-        "cr2": format!("{:#x}", st.last_cr2),
-        "cr3": format!("{:#x}", st.last_cr3),
-        "cr4": format!("{:#x}", st.last_cr4),
-    });
-    let mut out = serde_json::json!({
-        "running": running || st.running,
-        "in_pool": UEFI_IN_POOL.load(Ordering::Acquire) != 0,
-        "core_waits": svm_smp::core_waits_json(UEFI_SLOT),
-        "firmware": st.firmware,
-        "disk": st.disk,
-        "mem_mib": st.mem_mib,
-        "exits": st.exits,
-        "elapsed_ms": st.elapsed_ms,
-        "vbe": vbe,
-        "bochs_fb_gpa": format!("{:#x}", st.bochs_fb_gpa),
-        "nvme_bar_gpa": format!("{:#x}", st.nvme_bar_gpa),
-        "nvme_reads": st.nvme_reads,
-        "nvme_writes": st.nvme_writes,
-        "nvme_read_us": st.nvme_read_us,
-        "nvme_write_us": st.nvme_write_us,
-        "nvme_image_bytes": st.nvme_image_bytes,
-        "nvme_image_bytes_again": st.nvme_image_bytes_again,
-        "nvme_doorbells": st.nvme_doorbells.count,
-        "nvme_requests": st.nvme_doorbells.requests,
-        "nvme_requests_most": st.nvme_doorbells.most,
-        "cow_pages": st.cow_pages,
-        "cow_cap_pages": st.cow_cap_pages,
-        "cow_allocated_bytes": st.cow_allocated_bytes,
-        "cow_overflows": st.cow_overflows,
-        "cow_first_reject": st.cow_first_reject.map(cow_reject_json),
-        "frames_presented": st.frames_presented,
-        "fb_blits_skipped": st.fb_blits_skipped,
-        "halted": st.halted,
-        "hlt_count": st.hlt_count,
-        "clock_reads": UEFI_CLOCK_READS.load(Ordering::Relaxed),
-        "hlt_immediate_wakes": st.hlt_immediate_wakes,
-        "yield_count": st.yield_count,
-        "yield_wait_us": st.yield_wait_us,
-        "max_yield_gap_us": st.max_yield_gap_us,
-        "warm_resets": st.warm_resets,
-        "last_reset_source": st.last_reset_source,
-        "shutdown_reason": st.shutdown_reason,
-        "last_error": st.last_error,
-        "last_exit_code": format!("{:#x}", st.last_exit_code),
-        "last_rip": format!("{:#x}", st.last_rip),
-        "regs": regs,
-    });
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert(String::from("started_from"), serde_json::json!(st.started_from));
-        obj.insert(String::from("windows"), serde_json::json!(windows_base::state().name()));
-        obj.insert(String::from("copy_refused"), serde_json::json!(st.copy_refused));
-        obj.insert(String::from("store_error"), serde_json::json!(st.store_error));
-        obj.insert(String::from("waits_for_memory"), serde_json::json!(st.waits_for_memory));
-        obj.insert(String::from("stop_error"), serde_json::json!(st.stop_error));
-        obj.insert(String::from("start_us"), serde_json::json!(st.start_us));
-        obj.insert(String::from("memory_copies"), serde_json::json!(st.memory_copies));
-        obj.insert(String::from("memory_copied_mib"), serde_json::json!(st.memory_copied_bytes >> 20));
-        obj.insert(
-            String::from("last_pre_code_hex"),
-            serde_json::json!(st.last_pre_code_hex),
-        );
-        obj.insert(
-            String::from("last_code_hex"),
-            serde_json::json!(st.last_code_hex),
-        );
-        obj.insert(
-            String::from("stack_top"),
-            serde_json::json!(st.stack_top.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>()),
-        );
-        obj.insert(
-            String::from("bugcheck_data"),
-            serde_json::json!(st.bugcheck_data.iter().map(|v| format!("{v:#x}")).collect::<Vec<_>>()),
-        );
-        obj.insert(
-            String::from("xhci_bar_gpa"),
-            serde_json::json!(format!("{:#x}", st.xhci_bar_gpa)),
-        );
-        obj.insert(
-            String::from("tablet_active"),
-            serde_json::json!(st.tablet_active),
-        );
-        obj.insert(
-            String::from("tablet_reports"),
-            serde_json::json!(st.tablet_reports),
-        );
-        obj.insert(String::from("xhci_cmds"), serde_json::json!(st.xhci_cmds));
-        obj.insert(String::from("xhci_ep0"), serde_json::json!(st.xhci_ep0));
-        obj.insert(
-            String::from("xhci_port_resets"),
-            serde_json::json!(st.xhci_port_resets),
-        );
-        obj.insert(
-            String::from("e1000_bar_gpa"),
-            serde_json::json!(format!("{:#x}", st.e1000_bar_gpa)),
-        );
-        obj.insert(
-            String::from("e1000_io_bar"),
-            serde_json::json!(format!("{:#x}", st.e1000_io_bar)),
-        );
-        obj.insert(
-            String::from("e1000_link_up"),
-            serde_json::json!(st.e1000_link_up),
-        );
-        obj.insert(
-            String::from("e1000_tx_frames"),
-            serde_json::json!(st.e1000_tx_frames),
-        );
-        obj.insert(
-            String::from("e1000_rx_frames"),
-            serde_json::json!(st.e1000_rx_frames),
-        );
-        obj.insert(
-            String::from("e1000_irqs"),
-            serde_json::json!(st.e1000_irqs),
-        );
-        obj.insert(
-            String::from("e1000_dhcp_acks"),
-            serde_json::json!(st.e1000_dhcp_acks),
-        );
-        obj.insert(
-            String::from("e1000_arp_replies"),
-            serde_json::json!(st.e1000_arp_replies),
-        );
-        obj.insert(
-            String::from("net_lease_active"),
-            serde_json::json!(st.net_lease_active),
-        );
-        obj.insert(
-            String::from("net_lease_recoveries"),
-            serde_json::json!(st.net_lease_recoveries),
-        );
-        obj.insert(
-            String::from("win_agent"),
-            serde_json::json!({
-                "enabled": st.agent.agent_mode,
-                "connected": st.agent.agent_connected,
-                "phase": st.agent.agent_phase,
-                "input_owner": st.agent.input_owner,
-                "host_file_grants_enabled": st.agent.host_file_grants_enabled,
-                "agent_gen": st.agent.agent_gen,
-                "session_gen": st.agent.session_gen,
-                "mapped_windows": st.agent.mapped_windows,
-                "frames_decoded": st.agent.frames_decoded,
-                "events_sent": st.agent.events_sent,
-                "launches_sent": st.agent.launches_sent,
-                "launches_succeeded": st.agent.launches_succeeded,
-                "launches_failed": st.agent.launches_failed,
-                "clock_off_ms": st.agent.clock_off_ms,
-                "forced_resets": st.agent.forced_resets,
-                "concurrent_syn_resets": st.agent.concurrent_syn_resets,
-                "last_launch_error": st.agent.last_launch_error,
-            }),
-        );
-        obj.insert(
-            String::from("nvme_pci"),
-            serde_json::json!(st.nvme_pci_summary),
-        );
-        obj.insert(
-            String::from("nvme_trace_tail"),
-            serde_json::json!(st.nvme_trace_tail),
-        );
-        obj.insert(
-            String::from("hypercalls"),
-            serde_json::json!(st.hypercalls),
-        );
-        obj.insert(String::from("unseen_events"), serde_json::json!(st.unseen_events));
-        let count = (running || st.running).then_some(st.processors).filter(|count| *count > 0);
-        obj.insert(String::from("processors"), processors::status_json(count));
-        obj.insert(String::from("trace_tail"), serde_json::json!(st.trace_tail));
-        obj.insert(String::from("debug_tail"), serde_json::json!(st.debug_tail));
-        obj.insert(String::from("serial_tail"), serde_json::json!(st.serial_tail));
-    }
-    out.to_string()
+    let count = (running || st.running)
+        .then_some(st.processors)
+        .filter(|count| *count > 0);
+    let processors = processors::status_json(count).to_string();
+    let cap = 2048
+        + core_waits.len()
+        + processors.len()
+        + st.nvme_pci_summary.len()
+        + st.trace_tail.len()
+        + st.debug_tail.len()
+        + st.serial_tail.len()
+        + st.nvme_trace_tail.len() * 48;
+    let mut out = String::with_capacity(cap);
+    write_uefi_status_json_into(
+        &mut out,
+        &UefiStatusJsonView {
+            running: running || st.running,
+            in_pool,
+            core_waits_json: &core_waits,
+            firmware: &st.firmware,
+            disk: &st.disk,
+            mem_mib: st.mem_mib,
+            exits: st.exits,
+            elapsed_ms: st.elapsed_ms,
+            vbe: UefiVbeView {
+                enabled: st.vbe_enabled,
+                width: st.vbe_width,
+                height: st.vbe_height,
+                bpp: st.vbe_bpp,
+            },
+            bochs_fb_gpa: st.bochs_fb_gpa,
+            nvme_bar_gpa: st.nvme_bar_gpa,
+            nvme_reads: st.nvme_reads,
+            nvme_writes: st.nvme_writes,
+            nvme_read_us: st.nvme_read_us,
+            nvme_write_us: st.nvme_write_us,
+            nvme_image_bytes: st.nvme_image_bytes,
+            nvme_image_bytes_again: st.nvme_image_bytes_again,
+            nvme_doorbells: st.nvme_doorbells.count,
+            nvme_requests: st.nvme_doorbells.requests,
+            nvme_requests_most: u64::from(st.nvme_doorbells.most),
+            cow_pages: st.cow_pages,
+            cow_cap_pages: st.cow_cap_pages,
+            cow_allocated_bytes: st.cow_allocated_bytes,
+            cow_overflows: st.cow_overflows,
+            cow_first_reject: st.cow_first_reject.map(cow_reject_view),
+            frames_presented: st.frames_presented,
+            fb_blits_skipped: st.fb_blits_skipped,
+            halted: st.halted,
+            hlt_count: st.hlt_count,
+            clock_reads,
+            hlt_immediate_wakes: st.hlt_immediate_wakes,
+            yield_count: st.yield_count,
+            yield_wait_us: st.yield_wait_us,
+            max_yield_gap_us: st.max_yield_gap_us,
+            warm_resets: st.warm_resets,
+            last_reset_source: &st.last_reset_source,
+            shutdown_reason: &st.shutdown_reason,
+            last_error: &st.last_error,
+            last_exit_code: st.last_exit_code,
+            last_rip: st.last_rip,
+            regs: UefiRegsView {
+                rax: st.last_rax,
+                rcx: st.last_rcx,
+                rdx: st.last_rdx,
+                rsp: st.last_rsp,
+                r8: st.last_r8,
+                r9: st.last_r9,
+                rflags: st.last_rflags,
+                cr0: st.last_cr0,
+                cr2: st.last_cr2,
+                cr3: st.last_cr3,
+                cr4: st.last_cr4,
+            },
+            started_from: st.started_from,
+            windows_state,
+            copy_refused: &st.copy_refused,
+            store_error: &st.store_error,
+            waits_for_memory: st.waits_for_memory,
+            stop_error: &st.stop_error,
+            start_us: st.start_us,
+            memory_copies: st.memory_copies,
+            memory_copied_mib: st.memory_copied_bytes >> 20,
+            last_pre_code_hex: &st.last_pre_code_hex,
+            last_code_hex: &st.last_code_hex,
+            stack_top: &st.stack_top,
+            bugcheck_data: &st.bugcheck_data,
+            xhci_bar_gpa: st.xhci_bar_gpa,
+            tablet_active: st.tablet_active,
+            tablet_reports: st.tablet_reports,
+            xhci_cmds: st.xhci_cmds,
+            xhci_ep0: st.xhci_ep0,
+            xhci_port_resets: u64::from(st.xhci_port_resets),
+            e1000_bar_gpa: st.e1000_bar_gpa,
+            e1000_io_bar: u32::from(st.e1000_io_bar),
+            e1000_link_up: st.e1000_link_up,
+            e1000_tx_frames: st.e1000_tx_frames,
+            e1000_rx_frames: st.e1000_rx_frames,
+            e1000_irqs: st.e1000_irqs,
+            e1000_dhcp_acks: st.e1000_dhcp_acks,
+            e1000_arp_replies: st.e1000_arp_replies,
+            net_lease_active: st.net_lease_active,
+            net_lease_recoveries: st.net_lease_recoveries,
+            win_agent: UefiWinAgentView {
+                enabled: st.agent.agent_mode,
+                connected: st.agent.agent_connected,
+                phase: &st.agent.agent_phase,
+                input_owner: &st.agent.input_owner,
+                host_file_grants_enabled: st.agent.host_file_grants_enabled,
+                agent_gen: st.agent.agent_gen,
+                session_gen: st.agent.session_gen,
+                mapped_windows: st.agent.mapped_windows,
+                frames_decoded: st.agent.frames_decoded,
+                events_sent: st.agent.events_sent,
+                launches_sent: st.agent.launches_sent,
+                launches_succeeded: st.agent.launches_succeeded,
+                launches_failed: st.agent.launches_failed,
+                clock_off_ms: st.agent.clock_off_ms,
+                forced_resets: st.agent.forced_resets,
+                concurrent_syn_resets: st.agent.concurrent_syn_resets,
+                last_launch_error: &st.agent.last_launch_error,
+            },
+            nvme_pci: &st.nvme_pci_summary,
+            nvme_trace_tail: &st.nvme_trace_tail,
+            hypercalls: &st.hypercalls,
+            unseen_events: st.unseen_events,
+            processors_json: &processors,
+            trace_tail: &st.trace_tail,
+            debug_tail: &st.debug_tail,
+            serial_tail: &st.serial_tail,
+        },
+    );
+    out
 }
 
 struct SparseVmFramesGuard(SparseVmId);
@@ -2154,8 +2115,9 @@ fn push_capped_log(buf: &mut Vec<u8>, byte: u8) {
 }
 
 fn tail_string(bytes: &[u8], max_chars: usize) -> String {
-    let start = bytes.len().saturating_sub(max_chars);
-    String::from_utf8_lossy(&bytes[start..]).into_owned()
+    let mut out = String::with_capacity(bytes.len().min(max_chars));
+    write_utf8_lossy_tail_into(&mut out, bytes, max_chars);
+    out
 }
 
 fn read_firmware_bytes(path: &str) -> Result<Vec<u8>, String> {
@@ -2247,37 +2209,39 @@ fn blit_bochs_fb_to_window(
     }
 }
 
-fn nvme_pci_summary_str(pci: &VirtualPciBus, nvme: &VirtualNvme) -> String {
+fn write_nvme_pci_summary(out: &mut String, pci: &VirtualPciBus, nvme: &VirtualNvme) {
     let s = pci.nvme_pci_state();
-    format!(
-        "cmd={:#06x} bar0={:#x}(en={}) msi(en={} mask={} pend={} addr={:#x} data={:#06x}) intx_dis={} csts={:#x} intms={:#x} irq_assert={} posts={}",
-        s.command,
-        s.bar0,
-        u8::from(s.bar0_enabled),
-        u8::from(s.msi_enabled),
-        u8::from(s.msi_masked),
-        u8::from(s.msi_pending),
-        s.msi_addr,
-        s.msi_data,
-        u8::from(s.intx_disabled),
-        nvme.read32(0x1C),
-        nvme.read32(0x0C),
-        u8::from(nvme.irq_asserted()),
-        nvme.interrupting_cqe_posts(),
-    )
+    out.clear();
+    write_nvme_pci_summary_into(
+        out,
+        &NvmePciSummaryFields {
+            command: s.command,
+            bar0: s.bar0,
+            bar0_enabled: s.bar0_enabled,
+            msi_enabled: s.msi_enabled,
+            msi_masked: s.msi_masked,
+            msi_pending: s.msi_pending,
+            msi_addr: s.msi_addr,
+            msi_data: s.msi_data,
+            intx_disabled: s.intx_disabled,
+            csts: nvme.read32(0x1C),
+            intms: nvme.read32(0x0C),
+            irq_asserted: nvme.irq_asserted(),
+            posts: nvme.interrupting_cqe_posts(),
+        },
+    );
 }
 
 fn format_cow_full_error(reject: CowReject, disk: &UefiDiskSet) -> String {
-    format!(
-        "Windows CoW overlay full (nsid={} lba={} sectors={} reason={} used={}/{} pages, {} MiB allocated)",
-        reject.nsid,
-        reject.lba,
-        reject.sectors,
-        reject.reason.as_str(),
+    let mut out = String::with_capacity(128);
+    write_cow_full_error_into(
+        &mut out,
+        &cow_reject_view(reject),
         disk.cow_pages(),
         disk.cow_cap_pages(),
-        disk.cow_allocated_bytes() / (1024 * 1024),
-    )
+        disk.cow_allocated_bytes(),
+    );
+    out
 }
 
 fn resolve_overlay_container(
@@ -2465,7 +2429,28 @@ impl UefiDebugView<'_> {
         st.e1000_arp_replies = eth_stats.arp_replies;
         st.net_lease_active = snap.net_lease_active;
         st.net_lease_recoveries = snap.net_lease_recoveries;
-        st.agent = snap.agent.clone();
+        st.agent.agent_mode = snap.agent.agent_mode;
+        st.agent.agent_connected = snap.agent.agent_connected;
+        st.agent.agent_phase.clear();
+        st.agent.agent_phase.push_str(&snap.agent.agent_phase);
+        st.agent.input_owner.clear();
+        st.agent.input_owner.push_str(&snap.agent.input_owner);
+        st.agent.host_file_grants_enabled = snap.agent.host_file_grants_enabled;
+        st.agent.agent_gen = snap.agent.agent_gen;
+        st.agent.session_gen = snap.agent.session_gen;
+        st.agent.mapped_windows = snap.agent.mapped_windows;
+        st.agent.frames_decoded = snap.agent.frames_decoded;
+        st.agent.events_sent = snap.agent.events_sent;
+        st.agent.launches_sent = snap.agent.launches_sent;
+        st.agent.launches_succeeded = snap.agent.launches_succeeded;
+        st.agent.launches_failed = snap.agent.launches_failed;
+        st.agent.clock_off_ms = snap.agent.clock_off_ms;
+        st.agent.forced_resets = snap.agent.forced_resets;
+        st.agent.concurrent_syn_resets = snap.agent.concurrent_syn_resets;
+        st.agent.last_launch_error.clear();
+        st.agent
+            .last_launch_error
+            .push_str(&snap.agent.last_launch_error);
         st.nvme_reads = nr;
         st.nvme_writes = nw;
         st.nvme_read_us = nr_us;
@@ -2516,7 +2501,7 @@ impl UefiDebugView<'_> {
         st.last_cr2 = snap_cr2;
         st.last_cr3 = snap_cr3;
         st.last_cr4 = snap_cr4;
-        let mut pre_hex = String::new();
+        st.last_pre_code_hex.clear();
         for bi in (1u64..=16).rev() {
             if let Some(gpa) = unsafe {
                 translate_any_mode(
@@ -2530,13 +2515,12 @@ impl UefiDebugView<'_> {
             } && let Some(byte) =
                 unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
             {
-                let _ = core::fmt::Write::write_fmt(&mut pre_hex, format_args!("{byte:02x}"));
+                push_hex_byte_lower(&mut st.last_pre_code_hex, byte);
             } else {
                 break;
             }
         }
-        st.last_pre_code_hex = pre_hex;
-        let mut code_hex = String::new();
+        st.last_code_hex.clear();
         for bi in 0u64..16 {
             if let Some(gpa) = unsafe {
                 translate_any_mode(
@@ -2550,13 +2534,12 @@ impl UefiDebugView<'_> {
             } && let Some(byte) =
                 unsafe { read_phys_u8(self.guest_mem, self.flash_gpa, self.flash_frames, gpa) }
             {
-                let _ = core::fmt::Write::write_fmt(&mut code_hex, format_args!("{byte:02x}"));
+                push_hex_byte_lower(&mut st.last_code_hex, byte);
             } else {
                 break;
             }
         }
-        st.last_code_hex = code_hex;
-        let mut stack_top = Vec::new();
+        st.stack_top.clear();
         for si in 0u64..8 {
             let mut q = [0u8; 8];
             let mut ok = true;
@@ -2580,13 +2563,12 @@ impl UefiDebugView<'_> {
                 }
             }
             if ok {
-                stack_top.push(u64::from_le_bytes(q));
+                st.stack_top.push(u64::from_le_bytes(q));
             } else {
                 break;
             }
         }
-        st.stack_top = stack_top;
-        let mut bc_data = Vec::new();
+        st.bugcheck_data.clear();
         if last_rip >= 0xFFFF_8000_0000_0000 {
             let mut ntos_base = None;
             let start_cand = last_rip & !0x1F_FFFF;
@@ -2614,7 +2596,8 @@ impl UefiDebugView<'_> {
             }
             if let Some(base) = ntos_base {
                 let bc_va = base.wrapping_add(0x00F4_6BE0);
-                let mut tmp = Vec::with_capacity(5);
+                let mut tmp = [0u64; 5];
+                let mut tmp_len = 0usize;
                 for qi in 0u64..5 {
                     let mut q = [0u8; 8];
                     let mut ok = true;
@@ -2638,22 +2621,22 @@ impl UefiDebugView<'_> {
                         }
                     }
                     if ok {
-                        tmp.push(u64::from_le_bytes(q));
+                        tmp[tmp_len] = u64::from_le_bytes(q);
+                        tmp_len += 1;
                     } else {
                         break;
                     }
                 }
-                if tmp.first().copied().unwrap_or(0) != 0 {
-                    bc_data = tmp;
+                if tmp_len > 0 && tmp[0] != 0 {
+                    st.bugcheck_data.extend_from_slice(&tmp[..tmp_len]);
                 }
             }
         }
-        st.bugcheck_data = bc_data;
-        st.nvme_pci_summary = nvme_pci_summary_str(&self.exec.pci, &self.exec.nvme);
-        st.nvme_trace_tail = self.nvme_trace.to_vec();
-        st.trace_tail = self.trace_log.join("\n");
-        st.debug_tail = tail_string(self.debug_out, 2048);
-        st.serial_tail = tail_string(self.serial_out, 1024);
+        write_nvme_pci_summary(&mut st.nvme_pci_summary, &self.exec.pci, &self.exec.nvme);
+        sync_string_vec_in_place(&mut st.nvme_trace_tail, self.nvme_trace);
+        join_lines_into(&mut st.trace_tail, self.trace_log);
+        write_utf8_lossy_tail_into(&mut st.debug_tail, self.debug_out, 2048);
+        write_utf8_lossy_tail_into(&mut st.serial_tail, self.serial_out, 1024);
     }
 }
 
@@ -3684,13 +3667,9 @@ impl Guest<'_> {
                 // or an interrupt for another processor.
                 let hv_status = if call == HV_CALL_NOTIFY_LONG_SPIN_WAIT { 0 } else { HV_STATUS_INVALID_HYPERCALL_CODE };
                 if hv_status != 0 {
-                    push_trace(
-                        trace_log,
-                        format!(
-                            "VMMCALL rip={rip:#x} rcx={:#x} rdx={:#x} r8={:#x}",
-                            p.regs.rcx, p.regs.rdx, p.regs.r8
-                        ),
-                    );
+                    push_capped_trace_with(trace_log, 32, |line| {
+                        write_vmmcall_trace_into(line, rip, p.regs.rcx, p.regs.rdx, p.regs.r8);
+                    });
                 }
                 unsafe {
                     wr_u64(vmcb, SAVE_RAX, hv_status);
@@ -3731,10 +3710,9 @@ impl Guest<'_> {
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
                                 apics.from_ioapic(deliv);
-                                push_nvme_trace(
-                                    nvme_trace,
-                                    format!("e={exits} eoi_retrigger(x2) vec={:#x}", deliv.vector),
-                                );
+                                push_capped_trace_with(nvme_trace, 64, |line| {
+                                    write_eoi_retrigger_trace_into(line, exits, "x2", deliv.vector);
+                                });
                             }
                             if let Some(act) = apics[me].lapic.x2apic_write_msr(msr, val, now_tsc) {
                                 apics.send(act);
@@ -3751,10 +3729,9 @@ impl Guest<'_> {
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
                                 apics.from_ioapic(deliv);
-                                push_nvme_trace(
-                                    nvme_trace,
-                                    format!("e={exits} eoi_retrigger(hv) vec={:#x}", deliv.vector),
-                                );
+                                push_capped_trace_with(nvme_trace, 64, |line| {
+                                    write_eoi_retrigger_trace_into(line, exits, "hv", deliv.vector);
+                                });
                             }
                             let _ = apics[me].lapic.write32(0xB0, 0, now_tsc);
                         }
@@ -3825,10 +3802,9 @@ impl Guest<'_> {
                         },
                         _ => {
                             if !exec.hyperv.write_msr(msr, val) && !p.mtrrs.write(msr, val) {
-                                push_trace(
-                                    trace_log,
-                                    format!("WRMSR {msr:#x}={val:#x} rip={rip:#x}"),
-                                );
+                                push_capped_trace_with(trace_log, 32, |line| {
+                                    write_wrmsr_trace_into(line, msr, val, rip);
+                                });
                             }
                         }
                     }
@@ -3871,7 +3847,9 @@ impl Guest<'_> {
                         {
                             Some(v) => v,
                             None => {
-                                push_trace(trace_log, format!("RDMSR {msr:#x} rip={rip:#x}"));
+                                push_capped_trace_with(trace_log, 32, |line| {
+                                    write_rdmsr_trace_into(line, msr, rip);
+                                });
                                 0
                             }
                         },
@@ -4856,10 +4834,14 @@ impl Guest<'_> {
                                         && let Some(deliv) = exec.ioapic.eoi(vec)
                                     {
                                         apics.from_ioapic(deliv);
-                                        push_nvme_trace(
-                                            nvme_trace,
-                                            format!("e={exits} eoi_retrigger(mmio) vec={:#x}", deliv.vector),
-                                        );
+                                        push_capped_trace_with(nvme_trace, 64, |line| {
+                                            write_eoi_retrigger_trace_into(
+                                                line,
+                                                exits,
+                                                "mmio",
+                                                deliv.vector,
+                                            );
+                                        });
                                     }
                                     let act = apics[me].lapic.write32(off, val, mmio_tsc);
                                     apics.send(act);
@@ -5433,14 +5415,12 @@ impl Guest<'_> {
             nw,
             reset_ns.saturating_sub(self.start_ns) / 1_000_000
         );
-        push_trace(
-            &mut self.trace_log,
-            format!("--- warm reset #{} ({}) ---", self.warm_resets.count(), source.as_str()),
-        );
-        push_nvme_trace(
-            &mut self.nvme_trace,
-            format!("e={exits} warm_reset #{} ({})", self.warm_resets.count(), source.as_str()),
-        );
+        let mut reset_line = String::with_capacity(48);
+        write_warm_reset_trace_into(&mut reset_line, self.warm_resets.count(), source.as_str());
+        push_trace(&mut self.trace_log, reset_line);
+        push_capped_trace_with(&mut self.nvme_trace, 64, |line| {
+            write_warm_reset_nvme_trace_into(line, exits, self.warm_resets.count(), source.as_str());
+        });
         {
             let mut st = UEFI_STATUS.lock();
             st.warm_resets = self.warm_resets.count();
@@ -5498,10 +5478,14 @@ impl Guest<'_> {
         {
             let mut st = UEFI_STATUS.lock();
             st.running = false;
-            st.shutdown_reason = b.shutdown_reason.clone();
-            st.last_error = self.last_error.clone();
-            st.debug_tail = debug_tail.clone();
-            st.serial_tail = serial_tail.clone();
+            st.shutdown_reason.clear();
+            st.shutdown_reason.push_str(&b.shutdown_reason);
+            st.last_error.clear();
+            st.last_error.push_str(&self.last_error);
+            st.debug_tail.clear();
+            st.debug_tail.push_str(&debug_tail);
+            st.serial_tail.clear();
+            st.serial_tail.push_str(&serial_tail);
         }
 
         kprintln!(
@@ -5524,112 +5508,72 @@ impl Guest<'_> {
             b.shutdown_reason
         );
 
-        let vbe = serde_json::json!({
-            "enabled": (b.exec.vbe.enable & 1) != 0,
-            "width": b.exec.vbe.xres,
-            "height": b.exec.vbe.yres,
-            "bpp": b.exec.vbe.bpp,
-        });
-        let mut out = serde_json::json!({
-            "ok": self.last_error.is_empty(),
-            "firmware": self.fw_path,
-            "disk": self.cfg.disk_spec.as_deref().unwrap_or(""),
-            "mem_mib": self.mem_mib,
-            "elapsed_ms": elapsed_ms,
-            "exits": self.exits,
-            "vbe": vbe,
-            "bochs_fb_gpa": format!("{:#x}", b.bochs_fb_gpa),
-            "nvme_bar_gpa": format!("{:#x}", b.exec.pci.nvme_bar()),
-            "nvme_reads": nr,
-            "nvme_writes": nw,
-            "nvme_read_us": nr_us,
-            "nvme_write_us": nw_us,
-            "cow_pages": self.disk.cow_pages(),
-            "cow_cap_pages": self.disk.cow_cap_pages(),
-            "cow_allocated_bytes": self.disk.cow_allocated_bytes(),
-            "cow_overflows": self.disk.cow_overflows(),
-            "cow_first_reject": self.disk.cow_first_reject().map(cow_reject_json),
-            "frames_presented": self.frames_presented,
-            "fb_blits_skipped": self.fb_blits_skipped,
-            "halted": p.hlt.is_halted(),
-            "hlt_count": total_hlt_count,
-            "hlt_immediate_wakes": total_hlt_imm,
-            "yield_count": self.yield_count,
-            "yield_wait_us": self.yield_wait_ns / 1000,
-            "max_yield_gap_us": self.max_yield_gap_ns / 1000,
-            "warm_resets": self.warm_resets.count(),
-            "last_reset_source": self.warm_resets.last_source().map(WarmResetSource::as_str).unwrap_or(""),
-            "shutdown_reason": b.shutdown_reason,
-            "last_error": self.last_error,
-            "last_exit_code": format!("{:#x}", self.last_exit_code),
-            "last_rip": format!("{:#x}", self.last_rip),
-        });
-        if let Some(obj) = out.as_object_mut() {
-            obj.insert(
-                String::from("xhci_bar_gpa"),
-                serde_json::json!(format!("{:#x}", b.exec.pci.xhci_bar())),
-            );
-            obj.insert(
-                String::from("tablet_active"),
-                serde_json::json!(b.exec.xhci.tablet_active()),
-            );
-            obj.insert(
-                String::from("tablet_reports"),
-                serde_json::json!(b.exec.xhci.total_reports()),
-            );
-            obj.insert(
-                String::from("xhci_cmds"),
-                serde_json::json!(b.exec.xhci.total_commands()),
-            );
-            obj.insert(
-                String::from("xhci_ep0"),
-                serde_json::json!(b.exec.xhci.total_ep0_transfers()),
-            );
-            obj.insert(
-                String::from("xhci_port_resets"),
-                serde_json::json!(b.exec.xhci.port_reset_count()),
-            );
-            let eth_stats = b.exec.eth_bridge.stats();
-            obj.insert(
-                String::from("e1000_bar_gpa"),
-                serde_json::json!(format!("{:#x}", b.exec.pci.e1000_bar())),
-            );
-            obj.insert(
-                String::from("e1000_io_bar"),
-                serde_json::json!(format!("{:#x}", b.exec.pci.e1000_io_bar())),
-            );
-            obj.insert(
-                String::from("e1000_link_up"),
-                serde_json::json!(b.exec.e1000.link_up()),
-            );
-            obj.insert(
-                String::from("e1000_tx_frames"),
-                serde_json::json!(b.exec.e1000.total_tx_frames()),
-            );
-            obj.insert(
-                String::from("e1000_rx_frames"),
-                serde_json::json!(b.exec.e1000.total_rx_frames()),
-            );
-            obj.insert(
-                String::from("e1000_dhcp_acks"),
-                serde_json::json!(eth_stats.dhcp_acks),
-            );
-            obj.insert(
-                String::from("e1000_arp_replies"),
-                serde_json::json!(eth_stats.arp_replies),
-            );
-            obj.insert(
-                String::from("net_lease_active"),
-                serde_json::json!(self.net_lease.is_some()),
-            );
-            obj.insert(
-                String::from("net_lease_recoveries"),
-                serde_json::json!(self.net_recovery.recoveries()),
-            );
-            obj.insert(String::from("debug_tail"), serde_json::json!(debug_tail));
-            obj.insert(String::from("serial_tail"), serde_json::json!(serial_tail));
-        }
-        out.to_string() + "\n"
+        let eth_stats = b.exec.eth_bridge.stats();
+        let mut out = String::with_capacity(1536 + debug_tail.len() + serial_tail.len());
+        write_uefi_result_json_into(
+            &mut out,
+            &UefiResultJsonView {
+                ok: self.last_error.is_empty(),
+                firmware: self.fw_path,
+                disk: self.cfg.disk_spec.as_deref().unwrap_or(""),
+                mem_mib: self.mem_mib,
+                elapsed_ms,
+                exits: self.exits,
+                vbe: UefiVbeView {
+                    enabled: (b.exec.vbe.enable & 1) != 0,
+                    width: b.exec.vbe.xres,
+                    height: b.exec.vbe.yres,
+                    bpp: b.exec.vbe.bpp,
+                },
+                bochs_fb_gpa: b.bochs_fb_gpa,
+                nvme_bar_gpa: b.exec.pci.nvme_bar(),
+                nvme_reads: nr,
+                nvme_writes: nw,
+                nvme_read_us: nr_us,
+                nvme_write_us: nw_us,
+                cow_pages: self.disk.cow_pages(),
+                cow_cap_pages: self.disk.cow_cap_pages(),
+                cow_allocated_bytes: self.disk.cow_allocated_bytes(),
+                cow_overflows: self.disk.cow_overflows(),
+                cow_first_reject: self.disk.cow_first_reject().map(cow_reject_view),
+                frames_presented: self.frames_presented,
+                fb_blits_skipped: self.fb_blits_skipped,
+                halted: p.hlt.is_halted(),
+                hlt_count: total_hlt_count,
+                hlt_immediate_wakes: total_hlt_imm,
+                yield_count: self.yield_count,
+                yield_wait_us: self.yield_wait_ns / 1000,
+                max_yield_gap_us: self.max_yield_gap_ns / 1000,
+                warm_resets: self.warm_resets.count(),
+                last_reset_source: self
+                    .warm_resets
+                    .last_source()
+                    .map(WarmResetSource::as_str)
+                    .unwrap_or(""),
+                shutdown_reason: &b.shutdown_reason,
+                last_error: &self.last_error,
+                last_exit_code: self.last_exit_code,
+                last_rip: self.last_rip,
+                xhci_bar_gpa: b.exec.pci.xhci_bar(),
+                tablet_active: b.exec.xhci.tablet_active(),
+                tablet_reports: b.exec.xhci.total_reports(),
+                xhci_cmds: b.exec.xhci.total_commands(),
+                xhci_ep0: b.exec.xhci.total_ep0_transfers(),
+                xhci_port_resets: u64::from(b.exec.xhci.port_reset_count()),
+                e1000_bar_gpa: b.exec.pci.e1000_bar(),
+                e1000_io_bar: u32::from(b.exec.pci.e1000_io_bar()),
+                e1000_link_up: b.exec.e1000.link_up(),
+                e1000_tx_frames: b.exec.e1000.total_tx_frames(),
+                e1000_rx_frames: b.exec.e1000.total_rx_frames(),
+                e1000_dhcp_acks: eth_stats.dhcp_acks,
+                e1000_arp_replies: eth_stats.arp_replies,
+                net_lease_active: self.net_lease.is_some(),
+                net_lease_recoveries: self.net_recovery.recoveries(),
+                debug_tail: &debug_tail,
+                serial_tail: &serial_tail,
+            },
+        );
+        out
     }
 }
 

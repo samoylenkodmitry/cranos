@@ -17,7 +17,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -25,13 +24,17 @@ use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Binary magic header for persisted capability broker policy blobs.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNCAP02";
 /// Binary schema version for persisted capability broker policy blobs.
 pub const POLICY_CODEC_VERSION: u16 = 1;
+/// Exact encoded wire length in bytes of a `CRNCAP02` policy payload.
+pub const POLICY_WIRE_LEN: usize = 13 + PRINCIPAL_CLASS_COUNT * 15 + 4;
 /// Fixed slot capacity pre-allocated per [`CapabilityBroker`] instance.
 pub const MAX_CAP_SLOTS: usize = 512;
+const OCCUPIED_WORDS: usize = MAX_CAP_SLOTS.div_ceil(64);
 /// Hard ceiling on delegation depth (`depth < MAX_DELEGATION_DEPTH`, depths `0..=7`).
 pub const MAX_DELEGATION_DEPTH: u8 = 8;
 /// Number of distinct [`PrincipalClass`] categories in CranOS.
@@ -342,35 +345,48 @@ impl CapabilityPolicy {
         Ok(())
     }
 
-    /// Encodes the policy table into a deterministic CRC32-authenticated `CRNCAP02` payload.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(13 + PRINCIPAL_CLASS_COUNT * 15 + 4);
-        out.extend_from_slice(&POLICY_CODEC_MAGIC);
-        out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.push(PRINCIPAL_CLASS_COUNT as u8);
+    /// Encodes the policy table directly into a fixed 107-byte `CRNCAP02` array with zero
+    /// heap allocations.
+    pub fn encode_to_array(&self) -> [u8; POLICY_WIRE_LEN] {
+        let mut out = [0u8; POLICY_WIRE_LEN];
+        out[..8].copy_from_slice(&POLICY_CODEC_MAGIC);
+        out[8..10].copy_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
+        out[10..12].copy_from_slice(&0u16.to_le_bytes());
+        out[12] = PRINCIPAL_CLASS_COUNT as u8;
 
-        for class in PrincipalClass::ALL {
-            let p = self.classes[class as usize];
-            out.push(class as u8);
-            out.extend_from_slice(&p.max_active_caps.to_le_bytes());
-            out.push(p.max_delegation_depth);
+        for (i, class) in PrincipalClass::ALL.iter().enumerate() {
+            let p = self.classes[*class as usize];
+            let off = 13 + i * 15;
+            out[off] = *class as u8;
+            out[off + 1..off + 3].copy_from_slice(&p.max_active_caps.to_le_bytes());
+            out[off + 3] = p.max_delegation_depth;
             match p.max_ttl_ms {
                 Some(ttl) => {
-                    out.push(1);
-                    out.extend_from_slice(&ttl.to_le_bytes());
+                    out[off + 4] = 1;
+                    out[off + 5..off + 13].copy_from_slice(&ttl.to_le_bytes());
                 }
                 None => {
-                    out.push(0);
-                    out.extend_from_slice(&0u64.to_le_bytes());
+                    out[off + 4] = 0;
+                    out[off + 5..off + 13].copy_from_slice(&0u64.to_le_bytes());
                 }
             }
-            out.extend_from_slice(&p.forbidden_rights.bits().to_le_bytes());
+            out[off + 13..off + 15].copy_from_slice(&p.forbidden_rights.bits().to_le_bytes());
         }
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..POLICY_WIRE_LEN - 4]);
+        out[POLICY_WIRE_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    /// Encodes the policy table into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.encode_to_array());
+    }
+
+    /// Encodes the policy table into a deterministic CRC32-authenticated `CRNCAP02` payload.
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_to_array().to_vec()
     }
 
     /// Decodes and validates a `CRNCAP02` binary payload fail-closed.
@@ -631,6 +647,7 @@ pub struct CapabilityBroker {
     secret_k1: u64,
     policy: CapabilityPolicy,
     slots: Vec<CapSlot>,
+    occupied_mask: [u64; OCCUPIED_WORDS],
     free_stack: Vec<u16>,
     active_caps: usize,
     total_mints: u64,
@@ -674,6 +691,7 @@ impl CapabilityBroker {
             secret_k1: secret_k1 ^ 0xBF58_476D_1CE4_E5B9,
             policy,
             slots,
+            occupied_mask: [0u64; OCCUPIED_WORDS],
             free_stack,
             active_caps: 0,
             total_mints: 0,
@@ -706,10 +724,25 @@ impl CapabilityBroker {
 
     /// Returns the number of currently live handles owned by `principal`.
     pub fn active_caps_for(&self, principal: PrincipalId) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.occupied.is_some_and(|e| e.owner == principal))
-            .count()
+        if self.active_caps == 0 {
+            return 0;
+        }
+        let mut count = 0usize;
+        for (word_idx, &word) in self.occupied_mask.iter().enumerate() {
+            let mut rem = word;
+            let base = word_idx << 6;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                if self.slots[base + bit]
+                    .occupied
+                    .is_some_and(|e| e.owner == principal)
+                {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Returns cumulative count of allowed `check_access` evaluations.
@@ -772,6 +805,7 @@ impl CapabilityBroker {
             prev_sibling: None,
             next_sibling: None,
         });
+        self.occupied_mask[slot_idx >> 6] |= 1u64 << (slot_idx & 63);
         self.active_caps += 1;
         self.total_mints = self.total_mints.saturating_add(1);
 
@@ -872,6 +906,7 @@ impl CapabilityBroker {
             prev_sibling: None,
             next_sibling: old_first_child,
         });
+        self.occupied_mask[child_idx >> 6] |= 1u64 << (child_idx & 63);
         self.active_caps += 1;
         self.total_delegations = self.total_delegations.saturating_add(1);
 
@@ -974,16 +1009,66 @@ impl CapabilityBroker {
             return Err(CapError::CannotRevokeKernelRoot);
         }
 
+        if self.active_caps == 0 {
+            return Ok(0);
+        }
         let mut total_revoked = 0usize;
-        for slot_idx in 0..self.slots.len() {
-            if self.slots[slot_idx]
-                .occupied
-                .is_some_and(|e| e.owner == principal)
-            {
-                total_revoked += self.revoke_slot_subtree(slot_idx as u16);
+        for word_idx in 0..OCCUPIED_WORDS {
+            let mut pending = self.occupied_mask[word_idx];
+            let base = word_idx << 6;
+            while pending != 0 {
+                let bit = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let slot_idx = base + bit;
+                if self.slots[slot_idx]
+                    .occupied
+                    .is_some_and(|e| e.owner == principal)
+                {
+                    total_revoked += self.revoke_slot_subtree(slot_idx as u16);
+                    pending &= self.occupied_mask[word_idx];
+                }
             }
         }
         Ok(total_revoked)
+    }
+
+    /// Streams read-only JSON status directly into `out` with zero steady-state allocations.
+    pub fn status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&CapSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(320);
+        out.push_str("{\"ok\":true,\"codec_magic\":\"CRNCAP02\",\"codec_version\":");
+        push_u64_dec(out, u64::from(POLICY_CODEC_VERSION));
+        out.push_str(",\"max_slots\":");
+        push_u64_dec(out, MAX_CAP_SLOTS as u64);
+        out.push_str(",\"active_caps\":");
+        push_u64_dec(out, self.active_caps as u64);
+        out.push_str(",\"free_slots\":");
+        push_u64_dec(out, self.free_stack.len() as u64);
+        out.push_str(",\"max_delegation_depth\":");
+        push_u64_dec(out, u64::from(MAX_DELEGATION_DEPTH));
+        out.push_str(",\"total_mints\":");
+        push_u64_dec(out, self.total_mints);
+        out.push_str(",\"total_delegations\":");
+        push_u64_dec(out, self.total_delegations);
+        out.push_str(",\"total_revocations\":");
+        push_u64_dec(out, self.total_revocations);
+        out.push_str(",\"access_allowed\":");
+        push_u64_dec(out, self.access_allowed);
+        out.push_str(",\"access_denied\":");
+        push_u64_dec(out, self.access_denied);
+        out.push_str(",\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(rep) => rep.write_json_object_into(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
     }
 
     /// Formats read-only JSON status for kernel diagnostics endpoints.
@@ -992,25 +1077,9 @@ impl CapabilityBroker {
         selftest_runs: u64,
         last_selftest: Option<&CapSelftestReport>,
     ) -> String {
-        let selftest_json = match last_selftest {
-            Some(rep) => rep.to_json_object(),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":true,\"codec_magic\":\"CRNCAP02\",\"codec_version\":{},\"max_slots\":{},\"active_caps\":{},\"free_slots\":{},\"max_delegation_depth\":{},\"total_mints\":{},\"total_delegations\":{},\"total_revocations\":{},\"access_allowed\":{},\"access_denied\":{},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-            POLICY_CODEC_VERSION,
-            MAX_CAP_SLOTS,
-            self.active_caps,
-            self.free_stack.len(),
-            MAX_DELEGATION_DEPTH,
-            self.total_mints,
-            self.total_delegations,
-            self.total_revocations,
-            self.access_allowed,
-            self.access_denied,
-            selftest_runs,
-            selftest_json,
-        )
+        let mut out = String::new();
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        out
     }
 
     fn lookup_verified(&self, handle: CapHandle) -> Result<CapEntry, CapError> {
@@ -1097,6 +1166,7 @@ impl CapabilityBroker {
             let Some(entry) = self.slots[cur_idx].occupied.take() else {
                 continue;
             };
+            self.occupied_mask[cur_idx >> 6] &= !(1u64 << (cur_idx & 63));
 
             let mut child_opt = entry.first_child;
             while let Some(child_u16) = child_opt {
@@ -1267,16 +1337,22 @@ pub struct CapSelftestReport {
 }
 
 impl CapSelftestReport {
+    /// Streams the self-test report as a JSON object directly into `out` without allocating.
+    pub fn write_json_object_into(&self, out: &mut String) {
+        crate::elf_loader_policy::write_selftest_summary_json_into(
+            out,
+            self.passed,
+            self.checks_passed,
+            self.checks_total,
+            self.failed_check,
+        );
+    }
+
     /// Renders the self-test report as a JSON object string without trailing newline.
     pub fn to_json_object(&self) -> String {
-        let failed = match self.failed_check {
-            Some(name) => format!("\"{name}\""),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":{}}}",
-            self.passed, self.checks_passed, self.checks_total, failed
-        )
+        let mut out = String::with_capacity(96);
+        self.write_json_object_into(&mut out);
+        out
     }
 }
 

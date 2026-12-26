@@ -17,18 +17,20 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Binary magic header for persisted LLM agent sandbox policy blobs.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNAGT01";
 /// Binary schema version for persisted LLM agent sandbox policy blobs.
 pub const POLICY_CODEC_VERSION: u16 = 1;
+/// Exact encoded wire length in bytes of a `CRNAGT01` policy payload.
+pub const POLICY_WIRE_LEN: usize = 26;
 /// Fixed capacity of the inline SHA-256 hash-chained receipt ring.
 pub const RECEIPT_RING_CAPACITY: usize = 64;
 /// Fixed capacity of the inline reversible LIFO undo checkpoint stack.
@@ -339,11 +341,12 @@ impl AgentSandboxPolicy {
         Ok(())
     }
 
-    /// Encodes this policy into a deterministic CRC32-authenticated `CRNAGT01` binary blob.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(26);
-        out.extend_from_slice(&POLICY_CODEC_MAGIC);
-        out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
+    /// Encodes this policy directly into a fixed 26-byte CRC32-authenticated `CRNAGT01` array
+    /// with zero heap allocations.
+    pub fn encode_to_array(&self) -> [u8; POLICY_WIRE_LEN] {
+        let mut out = [0u8; POLICY_WIRE_LEN];
+        out[..8].copy_from_slice(&POLICY_CODEC_MAGIC);
+        out[8..10].copy_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
         let mut flags = 0u16;
         if self.taint_blocks_tier3 {
             flags |= FLAG_TAINT_BLOCKS_TIER3;
@@ -351,16 +354,27 @@ impl AgentSandboxPolicy {
         if self.taint_confirms_tier2 {
             flags |= FLAG_TAINT_CONFIRMS_TIER2;
         }
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.push(self.autonomy_level as u8);
-        out.extend_from_slice(&self.max_calls_per_turn.to_le_bytes());
-        out.extend_from_slice(&self.max_mutating_per_session.to_le_bytes());
-        out.extend_from_slice(&self.max_write_kib.to_le_bytes());
-        out.push(self.max_identical_repeats);
+        out[10..12].copy_from_slice(&flags.to_le_bytes());
+        out[12] = self.autonomy_level as u8;
+        out[13..15].copy_from_slice(&self.max_calls_per_turn.to_le_bytes());
+        out[15..17].copy_from_slice(&self.max_mutating_per_session.to_le_bytes());
+        out[17..21].copy_from_slice(&self.max_write_kib.to_le_bytes());
+        out[21] = self.max_identical_repeats;
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..POLICY_WIRE_LEN - 4]);
+        out[POLICY_WIRE_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    /// Encodes this policy into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.encode_to_array());
+    }
+
+    /// Encodes this policy into a deterministic CRC32-authenticated `CRNAGT01` binary blob.
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_to_array().to_vec()
     }
 
     /// Decodes and validates a `CRNAGT01` binary payload fail-closed.
@@ -608,15 +622,23 @@ impl ActionReceiptRing {
         self.last_hash
     }
 
-    /// Exports retained receipts in chronological order into a `Vec` for inspection or audits.
-    pub fn export_chronological(&self) -> Vec<ActionReceipt> {
-        let mut out = Vec::with_capacity(self.len);
+    /// Writes retained receipts in chronological order into caller-owned `out` with zero heap
+    /// allocations once `out` has capacity for [`RECEIPT_RING_CAPACITY`].
+    pub fn export_chronological_into(&self, out: &mut Vec<ActionReceipt>) {
+        out.clear();
+        out.reserve(self.len);
         for offset in 0..self.len {
             let idx = (self.head + offset) % RECEIPT_RING_CAPACITY;
             if let Some(rec) = self.entries[idx] {
                 out.push(rec);
             }
         }
+    }
+
+    /// Exports retained receipts in chronological order into a `Vec` for inspection or audits.
+    pub fn export_chronological(&self) -> Vec<ActionReceipt> {
+        let mut out = Vec::with_capacity(self.len);
+        self.export_chronological_into(&mut out);
         out
     }
 
@@ -761,19 +783,17 @@ struct ReceiptHashInput {
 }
 
 fn compute_receipt_hash(input: &ReceiptHashInput) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"CRNAGT01-RCPT");
-    hasher.update(input.prev_hash);
-    hasher.update(input.seq.to_le_bytes());
-    hasher.update(input.tool_id.0.to_le_bytes());
-    hasher.update([input.effective_tier as u8]);
-    hasher.update(input.args_hash);
-    hasher.update([input.verdict_code, u8::from(input.tainted)]);
-    hasher.update(input.timestamp_ms.to_le_bytes());
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    let mut preimage = [0u8; 100];
+    preimage[..13].copy_from_slice(b"CRNAGT01-RCPT");
+    preimage[13..45].copy_from_slice(&input.prev_hash);
+    preimage[45..53].copy_from_slice(&input.seq.to_le_bytes());
+    preimage[53..57].copy_from_slice(&input.tool_id.0.to_le_bytes());
+    preimage[57] = input.effective_tier as u8;
+    preimage[58..90].copy_from_slice(&input.args_hash);
+    preimage[90] = input.verdict_code;
+    preimage[91] = u8::from(input.tainted);
+    preimage[92..100].copy_from_slice(&input.timestamp_ms.to_le_bytes());
+    Sha256::digest(preimage).into()
 }
 
 /// Taint-aware, zero-allocation hot-path tool execution sandbox for CranOS's local LLM.
@@ -1015,37 +1035,82 @@ impl AgentSandboxBroker {
         decision
     }
 
+    /// Streams read-only JSON status directly into `out` with zero steady-state allocations.
+    pub fn status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&SandboxSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(480);
+        out.push_str("{\"ok\":true,\"codec_magic\":\"CRNAGT01\",\"codec_version\":");
+        push_u64_dec(out, u64::from(POLICY_CODEC_VERSION));
+        out.push_str(",\"session_id\":");
+        push_u64_dec(out, self.session_id.0);
+        out.push_str(",\"autonomy_level\":");
+        push_u64_dec(out, u64::from(self.policy.autonomy_level as u8));
+        out.push_str(",\"session_tainted\":");
+        out.push_str(if self.session_tainted {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"lock_screen_active\":");
+        out.push_str(if self.lock_screen_active {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"taint_blocks_tier3\":");
+        out.push_str(if self.policy.taint_blocks_tier3 {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"taint_confirms_tier2\":");
+        out.push_str(if self.policy.taint_confirms_tier2 {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"receipts_retained\":");
+        push_u64_dec(out, self.receipts.len() as u64);
+        out.push_str(",\"undo_checkpoints\":");
+        push_u64_dec(out, self.undo_len as u64);
+        out.push_str(",\"total_evaluations\":");
+        push_u64_dec(out, self.total_evaluations);
+        out.push_str(",\"tainted_security_denials\":");
+        push_u64_dec(out, self.tainted_security_denials);
+        out.push_str(",\"tainted_confirm_escalations\":");
+        push_u64_dec(out, self.tainted_confirm_escalations);
+        out.push_str(",\"lock_screen_denials\":");
+        push_u64_dec(out, self.lock_screen_denials);
+        out.push_str(",\"loop_breaker_blocks\":");
+        push_u64_dec(out, self.loop_breaker_blocks);
+        out.push_str(",\"budget_denials\":");
+        push_u64_dec(out, self.budget_denials);
+        out.push_str(",\"taint_events\":");
+        push_u64_dec(out, self.taint_events);
+        out.push_str(",\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(rep) => rep.write_json_object_into(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
     /// Formats read-only JSON status for kernel diagnostics endpoints.
     pub fn status_json(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&SandboxSelftestReport>,
     ) -> String {
-        let selftest_json = match last_selftest {
-            Some(rep) => rep.to_json_object(),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":true,\"codec_magic\":\"CRNAGT01\",\"codec_version\":{},\"session_id\":{},\"autonomy_level\":{},\"session_tainted\":{},\"lock_screen_active\":{},\"taint_blocks_tier3\":{},\"taint_confirms_tier2\":{},\"receipts_retained\":{},\"undo_checkpoints\":{},\"total_evaluations\":{},\"tainted_security_denials\":{},\"tainted_confirm_escalations\":{},\"lock_screen_denials\":{},\"loop_breaker_blocks\":{},\"budget_denials\":{},\"taint_events\":{},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-            POLICY_CODEC_VERSION,
-            self.session_id.0,
-            self.policy.autonomy_level as u8,
-            self.session_tainted,
-            self.lock_screen_active,
-            self.policy.taint_blocks_tier3,
-            self.policy.taint_confirms_tier2,
-            self.receipts.len(),
-            self.undo_len,
-            self.total_evaluations,
-            self.tainted_security_denials,
-            self.tainted_confirm_escalations,
-            self.lock_screen_denials,
-            self.loop_breaker_blocks,
-            self.budget_denials,
-            self.taint_events,
-            selftest_runs,
-            selftest_json,
-        )
+        let mut out = String::new();
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        out
     }
 
     fn decide_tool_call(&self, req: ToolCallRequest, effective_tier: ToolRiskTier) -> ToolDecision {
@@ -1201,16 +1266,22 @@ pub struct SandboxSelftestReport {
 }
 
 impl SandboxSelftestReport {
+    /// Streams the self-test report as a JSON object directly into `out` without allocating.
+    pub fn write_json_object_into(&self, out: &mut String) {
+        crate::elf_loader_policy::write_selftest_summary_json_into(
+            out,
+            self.passed,
+            self.checks_passed,
+            self.checks_total,
+            self.failed_check,
+        );
+    }
+
     /// Renders the self-test report as a JSON object string without trailing newline.
     pub fn to_json_object(&self) -> String {
-        let failed = match self.failed_check {
-            Some(name) => format!("\"{name}\""),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":{}}}",
-            self.passed, self.checks_passed, self.checks_total, failed
-        )
+        let mut out = String::with_capacity(96);
+        self.write_json_object_into(&mut out);
+        out
     }
 }
 

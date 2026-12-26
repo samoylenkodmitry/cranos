@@ -16,18 +16,20 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Binary magic header for persisted ELF loader policy blobs.
 pub const POLICY_CODEC_MAGIC: [u8; 8] = *b"CRNELF01";
 /// Binary schema version for persisted ELF loader policy blobs.
 pub const POLICY_CODEC_VERSION: u16 = 1;
+/// Exact encoded wire length in bytes of a `CRNELF01` policy payload.
+pub const POLICY_WIRE_LEN: usize = 34;
 /// Architectural x86-64 virtual memory page size in bytes.
 pub const PAGE_SIZE: u64 = 4096;
 /// Minimum permitted user-space virtual address (blocks null-page and low-64KiB mappings).
@@ -535,11 +537,12 @@ impl ElfLoaderPolicy {
         validate_and_plan_into(self, spec, tier, aslr, out_regions)
     }
 
-    /// Encodes this policy into a deterministic 34-byte CRC32-authenticated `CRNELF01` blob.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(34);
-        out.extend_from_slice(&POLICY_CODEC_MAGIC);
-        out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
+    /// Encodes this policy directly into a fixed 34-byte CRC32-authenticated `CRNELF01` array
+    /// with zero heap allocations.
+    pub fn encode_to_array(&self) -> [u8; POLICY_WIRE_LEN] {
+        let mut out = [0u8; POLICY_WIRE_LEN];
+        out[..8].copy_from_slice(&POLICY_CODEC_MAGIC);
+        out[8..10].copy_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
         let mut flags = 0u16;
         if self.require_wx_strict {
             flags |= FLAG_REQUIRE_WX_STRICT;
@@ -553,14 +556,26 @@ impl ElfLoaderPolicy {
         if self.require_aslr_entropy {
             flags |= FLAG_REQUIRE_ASLR_ENTROPY;
         }
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&self.stack_guard_pages.to_le_bytes());
-        for mib in self.max_memsz_mib {
-            out.extend_from_slice(&mib.to_le_bytes());
+        out[10..12].copy_from_slice(&flags.to_le_bytes());
+        out[12..14].copy_from_slice(&self.stack_guard_pages.to_le_bytes());
+        for (i, mib) in self.max_memsz_mib.iter().enumerate() {
+            let off = 14 + i * 4;
+            out[off..off + 4].copy_from_slice(&mib.to_le_bytes());
         }
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..POLICY_WIRE_LEN - 4]);
+        out[POLICY_WIRE_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    /// Encodes this policy into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.encode_to_array());
+    }
+
+    /// Encodes this policy into a deterministic 34-byte CRC32-authenticated `CRNELF01` blob.
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_to_array().to_vec()
     }
 
     /// Decodes and validates a `CRNELF01` binary payload fail-closed.
@@ -617,31 +632,70 @@ impl ElfLoaderPolicy {
         }
     }
 
+    /// Streams read-only JSON status directly into `out` with zero steady-state allocations.
+    pub fn status_json_into(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&LoaderSelftestReport>,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(320);
+        out.push_str("{\"ok\":true,\"codec_magic\":\"CRNELF01\",\"codec_version\":");
+        push_u64_dec(out, u64::from(POLICY_CODEC_VERSION));
+        out.push_str(",\"require_wx_strict\":");
+        out.push_str(if self.require_wx_strict {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"require_pie_for_untrusted\":");
+        out.push_str(if self.require_pie_for_untrusted {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"require_relro_bind_now\":");
+        out.push_str(if self.require_relro_bind_now {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"require_aslr_entropy\":");
+        out.push_str(if self.require_aslr_entropy {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"stack_guard_pages\":");
+        push_u64_dec(out, u64::from(self.stack_guard_pages));
+        out.push_str(",\"max_memsz_mib\":[");
+        push_u64_dec(out, u64::from(self.max_memsz_mib[0]));
+        out.push(',');
+        push_u64_dec(out, u64::from(self.max_memsz_mib[1]));
+        out.push(',');
+        push_u64_dec(out, u64::from(self.max_memsz_mib[2]));
+        out.push(',');
+        push_u64_dec(out, u64::from(self.max_memsz_mib[3]));
+        out.push_str("],\"selftest_runs\":");
+        push_u64_dec(out, selftest_runs);
+        out.push_str(",\"last_selftest\":");
+        match last_selftest {
+            Some(rep) => rep.write_json_object_into(out),
+            None => out.push_str("null"),
+        }
+        out.push_str("}\n");
+    }
+
     /// Formats read-only JSON status for kernel diagnostics endpoints.
     pub fn status_json(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&LoaderSelftestReport>,
     ) -> String {
-        let selftest_json = match last_selftest {
-            Some(rep) => rep.to_json_object(),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":true,\"codec_magic\":\"CRNELF01\",\"codec_version\":{},\"require_wx_strict\":{},\"require_pie_for_untrusted\":{},\"require_relro_bind_now\":{},\"require_aslr_entropy\":{},\"stack_guard_pages\":{},\"max_memsz_mib\":[{},{},{},{}],\"selftest_runs\":{},\"last_selftest\":{}}}\n",
-            POLICY_CODEC_VERSION,
-            self.require_wx_strict,
-            self.require_pie_for_untrusted,
-            self.require_relro_bind_now,
-            self.require_aslr_entropy,
-            self.stack_guard_pages,
-            self.max_memsz_mib[0],
-            self.max_memsz_mib[1],
-            self.max_memsz_mib[2],
-            self.max_memsz_mib[3],
-            selftest_runs,
-            selftest_json,
-        )
+        let mut out = String::new();
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        out
     }
 }
 
@@ -935,11 +989,17 @@ pub fn validate_and_plan_into(
     )?;
 
     // Optional PT_TLS + Variant II TCB with guard pages on both sides.
+    let mut bands_disjoint = matches!(spec.object_type, ElfObjectType::EtDyn);
+    let mut prev_band_end = img_guard_hi;
+
     let (tcb_fs_base, tls_tcb_neg_offset) =
         if let Some((aligned_tls_size, tls_map_bytes)) = tls_layout {
             let tls_base = BAND_TLS_START
                 .checked_add(tls_slide)
                 .ok_or(ElfLoadDeny::AddressArithmeticOverflow)?;
+            let tls_guard_lo = tls_base
+                .checked_sub(guard_bytes)
+                .ok_or(ElfLoadDeny::LowAddressMappingForbidden)?;
             let tls_end = push_guarded_arena(
                 out_regions,
                 &mut region_count,
@@ -949,7 +1009,8 @@ pub fn validate_and_plan_into(
                 SegmentFlags::READ | SegmentFlags::WRITE,
                 RegionKind::TlsBlock,
             )?;
-            let _ = tls_end;
+            bands_disjoint &= prev_band_end <= tls_guard_lo;
+            prev_band_end = tls_end + guard_bytes;
             let fs_base = tls_base
                 .checked_add(aligned_tls_size)
                 .ok_or(ElfLoadDeny::AddressArithmeticOverflow)?;
@@ -963,7 +1024,10 @@ pub fn validate_and_plan_into(
     let heap_base = BAND_HEAP_START
         .checked_add(heap_slide)
         .ok_or(ElfLoadDeny::AddressArithmeticOverflow)?;
-    let _ = push_guarded_arena(
+    let heap_guard_lo = heap_base
+        .checked_sub(guard_bytes)
+        .ok_or(ElfLoadDeny::LowAddressMappingForbidden)?;
+    let heap_end = push_guarded_arena(
         out_regions,
         &mut region_count,
         heap_base,
@@ -972,12 +1036,17 @@ pub fn validate_and_plan_into(
         SegmentFlags::READ | SegmentFlags::WRITE,
         RegionKind::HeapArena,
     )?;
+    bands_disjoint &= prev_band_end <= heap_guard_lo;
+    prev_band_end = heap_end + guard_bytes;
 
     // mmap arena (RW, NX) with guard pages on both sides.
     let mmap_base = BAND_MMAP_START
         .checked_add(mmap_slide)
         .ok_or(ElfLoadDeny::AddressArithmeticOverflow)?;
-    let _ = push_guarded_arena(
+    let mmap_guard_lo = mmap_base
+        .checked_sub(guard_bytes)
+        .ok_or(ElfLoadDeny::LowAddressMappingForbidden)?;
+    let mmap_end = push_guarded_arena(
         out_regions,
         &mut region_count,
         mmap_base,
@@ -986,11 +1055,16 @@ pub fn validate_and_plan_into(
         SegmentFlags::READ | SegmentFlags::WRITE,
         RegionKind::MmapArena,
     )?;
+    bands_disjoint &= prev_band_end <= mmap_guard_lo;
+    prev_band_end = mmap_end + guard_bytes;
 
     // Downward-growing user stack (RW, NX) with guard pages on both sides.
     let stack_bottom = BAND_STACK_START
         .checked_add(stack_slide)
         .ok_or(ElfLoadDeny::AddressArithmeticOverflow)?;
+    let stack_guard_lo = stack_bottom
+        .checked_sub(guard_bytes)
+        .ok_or(ElfLoadDeny::LowAddressMappingForbidden)?;
     let stack_top = push_guarded_arena(
         out_regions,
         &mut region_count,
@@ -1000,24 +1074,40 @@ pub fn validate_and_plan_into(
         SegmentFlags::READ | SegmentFlags::WRITE,
         RegionKind::UserStack,
     )?;
+    bands_disjoint &= prev_band_end <= stack_guard_lo;
     let initial_rsp = stack_top - 16;
 
     // Universal post-plan audit: canonical bounds, W^X, and pairwise non-overlap across ALL
-    // mapped and guard regions (catches fixed ET_EXEC collisions fail-closed!).
+    // mapped and guard regions. When disjoint ASLR bands already prove zero cross-band overlap,
+    // skip the O(R^2) inner scan while keeping exact per-region checks and fallback for ET_EXEC.
     let planned = &out_regions[..region_count];
-    for (i, a) in planned.iter().enumerate() {
-        if a.start < MIN_USER_VADDR || a.end > MAX_USER_VADDR || a.start >= a.end {
-            return Err(ElfLoadDeny::KernelOrNonCanonicalAddress);
+    if bands_disjoint {
+        for a in planned {
+            if a.start < MIN_USER_VADDR || a.end > MAX_USER_VADDR || a.start >= a.end {
+                return Err(ElfLoadDeny::KernelOrNonCanonicalAddress);
+            }
+            if !a.start.is_multiple_of(PAGE_SIZE) || !a.end.is_multiple_of(PAGE_SIZE) {
+                return Err(ElfLoadDeny::InvalidSegmentAlignment);
+            }
+            if policy.require_wx_strict && a.flags.is_writable_and_executable() {
+                return Err(ElfLoadDeny::WritableAndExecutableSegment);
+            }
         }
-        if !a.start.is_multiple_of(PAGE_SIZE) || !a.end.is_multiple_of(PAGE_SIZE) {
-            return Err(ElfLoadDeny::InvalidSegmentAlignment);
-        }
-        if policy.require_wx_strict && a.flags.is_writable_and_executable() {
-            return Err(ElfLoadDeny::WritableAndExecutableSegment);
-        }
-        for b in &planned[(i + 1)..] {
-            if a.overlaps(*b) {
-                return Err(ElfLoadDeny::RegionLayoutCollision);
+    } else {
+        for (i, a) in planned.iter().enumerate() {
+            if a.start < MIN_USER_VADDR || a.end > MAX_USER_VADDR || a.start >= a.end {
+                return Err(ElfLoadDeny::KernelOrNonCanonicalAddress);
+            }
+            if !a.start.is_multiple_of(PAGE_SIZE) || !a.end.is_multiple_of(PAGE_SIZE) {
+                return Err(ElfLoadDeny::InvalidSegmentAlignment);
+            }
+            if policy.require_wx_strict && a.flags.is_writable_and_executable() {
+                return Err(ElfLoadDeny::WritableAndExecutableSegment);
+            }
+            for b in &planned[(i + 1)..] {
+                if a.overlaps(*b) {
+                    return Err(ElfLoadDeny::RegionLayoutCollision);
+                }
             }
         }
     }
@@ -1215,17 +1305,48 @@ pub struct LoaderSelftestReport {
 }
 
 impl LoaderSelftestReport {
+    /// Streams the self-test report as a JSON object directly into `out` without allocating.
+    pub fn write_json_object_into(&self, out: &mut String) {
+        write_selftest_summary_json_into(
+            out,
+            self.passed,
+            self.checks_passed,
+            self.checks_total,
+            self.failed_check,
+        );
+    }
+
     /// Renders the self-test report as a JSON object string without trailing newline.
     pub fn to_json_object(&self) -> String {
-        let failed = match self.failed_check {
-            Some(name) => format!("\"{name}\""),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":{}}}",
-            self.passed, self.checks_passed, self.checks_total, failed
-        )
+        let mut out = String::with_capacity(96);
+        self.write_json_object_into(&mut out);
+        out
     }
+}
+
+pub(crate) fn write_selftest_summary_json_into(
+    out: &mut String,
+    passed: bool,
+    checks_passed: u32,
+    checks_total: u32,
+    failed_check: Option<&'static str>,
+) {
+    out.push_str("{\"passed\":");
+    out.push_str(if passed { "true" } else { "false" });
+    out.push_str(",\"checks_passed\":");
+    push_u64_dec(out, u64::from(checks_passed));
+    out.push_str(",\"checks_total\":");
+    push_u64_dec(out, u64::from(checks_total));
+    out.push_str(",\"failed_check\":");
+    match failed_check {
+        Some(name) => {
+            out.push('"');
+            out.push_str(name);
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    out.push('}');
 }
 
 type SelftestCheck = (&'static str, fn() -> bool);

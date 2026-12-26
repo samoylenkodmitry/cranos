@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -17,6 +16,8 @@ use crate::block_volume::crc32_ieee;
 pub const SHARE_POLICY_MAGIC: &[u8; 8] = b"CRNSHR01";
 /// Wire format version for `CRNSHR01`.
 pub const SHARE_POLICY_VERSION: u32 = 1;
+/// Exact encoded wire length in bytes of a `CRNSHR01` policy payload.
+pub const SHARE_POLICY_WIRE_LEN: usize = 8 + 4 + 8 + 4 + 2 + 4 + 1 + 4;
 /// Hard fixed capacity of tracked grants inside [`ScreenSharePortal`].
 pub const MAX_SHARE_GRANTS: usize = 32;
 /// Default share frame-rate ceiling (Hz) preserving desktop/VR GPU headroom.
@@ -258,29 +259,42 @@ impl ScreenSharePolicyConfig {
         Ok(())
     }
 
+    /// Encodes this configuration directly into a fixed 35-byte `CRNSHR01` array with zero
+    /// heap allocations.
+    pub fn encode_to_array(&self) -> Result<[u8; SHARE_POLICY_WIRE_LEN], ShareError> {
+        self.validate()?;
+        let mut out = [0u8; SHARE_POLICY_WIRE_LEN];
+        out[0..8].copy_from_slice(SHARE_POLICY_MAGIC);
+        out[8..12].copy_from_slice(&SHARE_POLICY_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        out[20] = u8::from(self.portal_enabled);
+        out[21] = u8::from(self.allow_container_monitor_share);
+        out[22] = u8::from(self.redact_sensitive_windows);
+        out[23] = u8::from(self.blackout_on_lock_screen);
+        out[24..26].copy_from_slice(&self.max_share_fps.to_le_bytes());
+        out[26..30].copy_from_slice(&self.max_session_ttl_secs.to_le_bytes());
+        out[30] = self.max_grants_per_requester;
+        let crc = crc32_ieee(&out[..SHARE_POLICY_WIRE_LEN - 4]);
+        out[SHARE_POLICY_WIRE_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Encodes this configuration into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), ShareError> {
+        let encoded = self.encode_to_array()?;
+        out.clear();
+        out.extend_from_slice(&encoded);
+        Ok(())
+    }
+
     /// Encodes this configuration into a CRC32-authenticated `CRNSHR01` payload.
     pub fn encode(&self) -> Result<Vec<u8>, ShareError> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(40);
-        out.extend_from_slice(SHARE_POLICY_MAGIC);
-        out.extend_from_slice(&SHARE_POLICY_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.push(u8::from(self.portal_enabled));
-        out.push(u8::from(self.allow_container_monitor_share));
-        out.push(u8::from(self.redact_sensitive_windows));
-        out.push(u8::from(self.blackout_on_lock_screen));
-        out.extend_from_slice(&self.max_share_fps.to_le_bytes());
-        out.extend_from_slice(&self.max_session_ttl_secs.to_le_bytes());
-        out.push(self.max_grants_per_requester);
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        Ok(self.encode_to_array()?.to_vec())
     }
 
     /// Decodes and CRC32-authenticates a `CRNSHR01` payload fail-closed.
     pub fn decode(raw: &[u8]) -> Result<Self, ShareError> {
-        const EXPECTED_LEN: usize = 8 + 4 + 8 + 4 + 2 + 4 + 1 + 4;
-        if raw.len() < EXPECTED_LEN {
+        if raw.len() < SHARE_POLICY_WIRE_LEN {
             return Err(ShareError::Truncated);
         }
         let body = &raw[..raw.len() - 4];
@@ -288,7 +302,7 @@ impl ScreenSharePolicyConfig {
         if crc32_ieee(body) != expected_crc {
             return Err(ShareError::CorruptCrc);
         }
-        if raw.len() > EXPECTED_LEN {
+        if raw.len() > SHARE_POLICY_WIRE_LEN {
             return Err(ShareError::TrailingBytes);
         }
         let mut cur = PolicyCursor::new(body);
@@ -408,6 +422,8 @@ pub struct FrameShareScene<'a> {
 pub struct ScreenSharePortal {
     config: ScreenSharePolicyConfig,
     slots: [Option<GrantSlot>; MAX_SHARE_GRANTS],
+    pending_mask: u32,
+    active_mask: u32,
     next_grant_id: u64,
     next_generation: u64,
     total_requested: u64,
@@ -422,6 +438,8 @@ impl ScreenSharePortal {
         Ok(Self {
             config,
             slots: [None; MAX_SHARE_GRANTS],
+            pending_mask: 0,
+            active_mask: 0,
             next_grant_id: 1,
             next_generation: 1,
             total_requested: 0,
@@ -436,17 +454,13 @@ impl ScreenSharePortal {
     }
 
     /// Returns `(active_grants, pending_grants, total_revoked)`.
-    pub fn stats(&self) -> (usize, usize, u64) {
-        let mut active = 0usize;
-        let mut pending = 0usize;
-        for s in self.slots.iter().flatten() {
-            match s.state {
-                GrantState::Active => active += 1,
-                GrantState::PendingOwnerApproval => pending += 1,
-                GrantState::Revoked => {}
-            }
-        }
-        (active, pending, self.total_revoked)
+    #[inline]
+    pub const fn stats(&self) -> (usize, usize, u64) {
+        (
+            self.active_mask.count_ones() as usize,
+            self.pending_mask.count_ones() as usize,
+            self.total_revoked,
+        )
     }
 
     /// Updates policy configuration under `HostOwner` authority, immediately shutting down all
@@ -505,27 +519,27 @@ impl ScreenSharePortal {
             ShareTarget::VrSpectatorView => {}
         }
 
-        let live_for_req = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|s| {
-                s.requester == requester
-                    && matches!(
-                        s.state,
-                        GrantState::PendingOwnerApproval | GrantState::Active
-                    )
-            })
-            .count();
+        let live_mask = self.pending_mask | self.active_mask;
+        let mut live_for_req = 0usize;
+        let mut scan = live_mask;
+        while scan != 0 {
+            let idx = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if let Some(s) = self.slots[idx]
+                && s.requester == requester
+            {
+                live_for_req += 1;
+            }
+        }
         if live_for_req >= usize::from(self.config.max_grants_per_requester) {
             return Err(ShareError::GrantQuotaExceeded);
         }
 
-        let slot_idx = self
-            .slots
-            .iter()
-            .position(|slot| slot.is_none() || slot.is_some_and(|g| g.state == GrantState::Revoked))
-            .ok_or(ShareError::GrantTableFull)?;
+        let free_mask = !live_mask;
+        if free_mask == 0 {
+            return Err(ShareError::GrantTableFull);
+        }
+        let slot_idx = free_mask.trailing_zeros() as usize;
 
         let grant_id = self.next_grant_id;
         let generation = self.next_generation;
@@ -544,6 +558,7 @@ impl ScreenSharePortal {
             last_frame_ms: None,
         };
         self.slots[slot_idx] = Some(entry);
+        self.pending_mask |= 1u32 << slot_idx;
         self.total_requested = self.total_requested.saturating_add(1);
 
         Ok(ShareGrant {
@@ -565,6 +580,9 @@ impl ScreenSharePortal {
             slot.state = GrantState::Revoked;
             slot.generation = self.next_generation;
             self.next_generation = self.next_generation.saturating_add(1);
+            let bit = 1u32 << slot_idx;
+            self.pending_mask &= !bit;
+            self.active_mask &= !bit;
             self.total_revoked = self.total_revoked.saturating_add(1);
         }
     }
@@ -609,6 +627,9 @@ impl ScreenSharePortal {
         slot.state = GrantState::Active;
         slot.generation = new_gen;
         slot.expires_at_ms = expires_at_ms;
+        let bit = 1u32 << pending.slot_index;
+        self.pending_mask &= !bit;
+        self.active_mask |= bit;
         self.total_approved = self.total_approved.saturating_add(1);
 
         Ok(ShareGrant {
@@ -645,8 +666,11 @@ impl ScreenSharePortal {
     }
 
     fn revoke_matching(&mut self, mut predicate: impl FnMut(&GrantSlot) -> bool) -> usize {
+        let mut live = self.pending_mask | self.active_mask;
         let mut revoked = 0usize;
-        for idx in 0..MAX_SHARE_GRANTS {
+        while live != 0 {
+            let idx = live.trailing_zeros() as usize;
+            live &= live - 1;
             if let Some(slot) = self.slots[idx]
                 && slot.state != GrantState::Revoked
                 && predicate(&slot)
@@ -845,28 +869,54 @@ pub struct ScreenShareSelftestReport {
 }
 
 impl ScreenShareSelftestReport {
+    /// Streams this self-test report as compact JSON directly into `out` without allocating
+    /// intermediate strings.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.reserve(240 + self.detail.len());
+        out.push_str("{\"ok\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"owner_approval_and_sensitive_deny_verified\":");
+        out.push_str(if self.owner_approval_and_sensitive_deny_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"dynamic_mask_and_lock_blackout_verified\":");
+        out.push_str(if self.dynamic_mask_and_lock_blackout_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"close_auto_revoke_verified\":");
+        out.push_str(if self.close_auto_revoke_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"fps_quota_and_kill_switch_verified\":");
+        out.push_str(if self.fps_quota_and_kill_switch_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_crc_verified\":");
+        out.push_str(if self.codec_crc_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"detail\":\"");
+        crate::print_spool_policy::push_detail_escaped(out, &self.detail);
+        out.push_str("\"}");
+    }
+
     /// Serializes this self-test report into compact JSON.
     pub fn to_json(&self) -> String {
-        let mut detail_escaped = String::with_capacity(self.detail.len());
-        for ch in self.detail.chars() {
-            match ch {
-                '\\' => detail_escaped.push_str("\\\\"),
-                '"' => detail_escaped.push_str("\\\""),
-                '\n' => detail_escaped.push_str("\\n"),
-                _ => detail_escaped.push(ch),
-            }
-        }
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"owner_approval_and_sensitive_deny_verified\":{},\"dynamic_mask_and_lock_blackout_verified\":{},\"close_auto_revoke_verified\":{},\"fps_quota_and_kill_switch_verified\":{},\"codec_crc_verified\":{},\"detail\":\"{}\"}}",
-            self.passed,
-            self.passed,
-            self.owner_approval_and_sensitive_deny_verified,
-            self.dynamic_mask_and_lock_blackout_verified,
-            self.close_auto_revoke_verified,
-            self.fps_quota_and_kill_switch_verified,
-            self.codec_crc_verified,
-            detail_escaped,
-        )
+        let mut out = String::new();
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -1115,9 +1165,13 @@ pub fn run_selftest() -> ScreenShareSelftestReport {
             "all screen-share owner-approval, vault masking, lock blackout, close auto-revocation, and CRNSHR01 checks passed",
         )
     } else {
-        format!(
+        use core::fmt::Write;
+        let mut msg = String::with_capacity(96);
+        let _ = write!(
+            &mut msg,
             "selftest failed: approve={owner_approval_and_sensitive_deny_verified} mask={dynamic_mask_and_lock_blackout_verified} close={close_auto_revoke_verified} quota={fps_quota_and_kill_switch_verified} codec={codec_crc_verified}"
-        )
+        );
+        msg
     };
 
     ScreenShareSelftestReport {

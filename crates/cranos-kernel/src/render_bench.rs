@@ -3,11 +3,14 @@
 //! - `raw_wgpu` / `raw_wgpu_rebind`: direct `wgpu::CommandEncoder` submission over `wgpu::custom`,
 //! - `direct_0xc597`: inline Turing `0xC597` pushbuffer emission with zero `wgpu::custom` layer.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use core::cell::Cell;
 
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    RenderBenchLeg, RenderBenchReport, write_render_bench_log_line_into,
+    write_render_bench_report_json_into,
+};
 use cranpose::prelude::*;
 use cranpose_core::MutableState;
 use cranpose_services::SystemTheme;
@@ -180,67 +183,48 @@ fn run(keys: usize, frames: usize) -> Result<KeyBenchReport, String> {
     })
 }
 
-fn fmt_us(s: BenchLegStats) -> u64 {
-    s.total_ns / s.frames.max(1) / 1_000
+fn bench_leg(s: BenchLegStats) -> RenderBenchLeg {
+    RenderBenchLeg {
+        frames: s.frames,
+        total_ns: s.total_ns,
+        allocs_per_frame: s.allocs_per_frame,
+        bytes_per_frame: s.bytes_per_frame,
+        passes_per_frame: s.passes_per_frame,
+        draws_per_frame: s.draws_per_frame,
+        pb_words_per_frame: s.pb_words_per_frame,
+    }
 }
 
-fn fmt_leg_json(s: BenchLegStats) -> String {
-    format!(
-        "{{\"frames\":{},\"us_per_frame\":{},\"ns_per_frame\":{},\"allocs_per_frame\":{},\"bytes_per_frame\":{},\"passes_per_frame\":{},\"draws_per_frame\":{},\"pb_words_per_frame\":{}}}",
-        s.frames,
-        fmt_us(s),
-        s.total_ns / s.frames.max(1),
-        s.allocs_per_frame,
-        s.bytes_per_frame,
-        s.passes_per_frame,
-        s.draws_per_frame,
-        s.pb_words_per_frame,
-    )
-}
-
-fn fmt_leg_line(name: &str, s: BenchLegStats) -> String {
-    format!(
-        "{}={}us({}alloc/{}B/{}p/{}d/{}w)",
-        name,
-        fmt_us(s),
-        s.allocs_per_frame,
-        s.bytes_per_frame,
-        s.passes_per_frame,
-        s.draws_per_frame,
-        s.pb_words_per_frame,
-    )
+impl KeyBenchReport {
+    fn to_runtime_report(&self) -> RenderBenchReport {
+        RenderBenchReport {
+            hw_0xc597: self.hw_0xc597,
+            keys: self.keys,
+            full_cold: bench_leg(self.full_cold),
+            full_static: bench_leg(self.full_static),
+            recompose_anim: bench_leg(self.recompose_anim),
+            uniform_anim: bench_leg(self.uniform_anim),
+            raw_wgpu: bench_leg(self.raw_wgpu),
+            raw_wgpu_rebind: bench_leg(self.raw_wgpu_rebind),
+            direct_0xc597: bench_leg(self.direct_0xc597),
+        }
+    }
 }
 
 pub fn run_json(keys: usize, frames: usize) -> Result<String, String> {
     let r = run(keys, frames)?;
-    Ok(format!(
-        "{{\"ok\":true,\"hw_0xc597\":{},\"keys\":{},\"full_cold\":{},\"full_static\":{},\"recompose_anim\":{},\"uniform_anim\":{},\"raw_wgpu\":{},\"raw_wgpu_rebind\":{},\"direct_0xc597\":{}}}\n",
-        r.hw_0xc597,
-        r.keys,
-        fmt_leg_json(r.full_cold),
-        fmt_leg_json(r.full_static),
-        fmt_leg_json(r.recompose_anim),
-        fmt_leg_json(r.uniform_anim),
-        fmt_leg_json(r.raw_wgpu),
-        fmt_leg_json(r.raw_wgpu_rebind),
-        fmt_leg_json(r.direct_0xc597),
-    ))
+    let mut out = String::new();
+    write_render_bench_report_json_into(&r.to_runtime_report(), &mut out);
+    Ok(out)
 }
 
 pub fn log_default() {
     match run(40, 8) {
-        Ok(r) => crate::kprintln!(
-            "[bench] render_keys ok=true hw={} keys={} {} {} {} {} {} {} {}",
-            r.hw_0xc597,
-            r.keys,
-            fmt_leg_line("full_cold", r.full_cold),
-            fmt_leg_line("full_static", r.full_static),
-            fmt_leg_line("recompose_anim", r.recompose_anim),
-            fmt_leg_line("uniform_anim", r.uniform_anim),
-            fmt_leg_line("raw_wgpu", r.raw_wgpu),
-            fmt_leg_line("raw_rebind", r.raw_wgpu_rebind),
-            fmt_leg_line("direct_0xc597", r.direct_0xc597),
-        ),
+        Ok(r) => {
+            let mut line = String::new();
+            write_render_bench_log_line_into(&r.to_runtime_report(), &mut line);
+            crate::kprintln!("{line}");
+        }
         Err(err) => crate::kprintln!("[bench] render_keys ok=false err={}", err),
     }
 }

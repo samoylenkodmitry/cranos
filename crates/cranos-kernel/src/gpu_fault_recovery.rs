@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Kernel-side GPU fault containment diagnostics and bounded zero-leak self-test endpoints.
 
-use alloc::format;
 use alloc::string::String;
 
 use crate::cpu;
@@ -13,6 +12,10 @@ use cranos_runtime::gpu_fault_recovery::{
 use cranos_runtime::gpu_vas::{
     GpuAccessKind, GpuClientId, GpuMapFlags, GpuMapRequest, GpuMemAperture, GpuPageSize,
     GpuPhysSpan, GpuVasConfig, GpuVasError, GpuVasManager,
+};
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    GpuFaultSelftestMetrics, write_gpu_fault_selftest_err_json_into,
+    write_gpu_fault_selftest_ok_json_into,
 };
 
 static FAULT_CTRL: SpinMutex<Option<GpuFaultController>> = SpinMutex::new(None);
@@ -36,7 +39,11 @@ pub fn status_json() -> String {
 pub fn run_selftest_json() -> String {
     match run_selftest_inner() {
         Ok(report) => report,
-        Err(err) => format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err),
+        Err(err) => {
+            let mut out = String::new();
+            write_gpu_fault_selftest_err_json_into(err, &mut out);
+            out
+        }
     }
 }
 
@@ -303,12 +310,18 @@ fn run_selftest_inner() -> Result<String, &'static str> {
         return Err("non-zero resource leak detected after selftest");
     }
 
-    Ok(format!(
-        "{{\"ok\":true,\"checks_passed\":5,\"siblings_preserved\":2,\"faults_contained\":{},\"quarantined_clients\":{},\"watchdog_timeouts\":{},\"reclaimed_phys_bytes\":{},\"reclaimed_pdbs\":{},\"leaked_vases\":0,\"leaked_leases\":0,\"leaked_pdbs\":0}}\n",
-        ctrl_snap.total_faults,
-        ctrl_snap.quarantined_clients,
-        ctrl_snap.total_watchdog_timeouts,
-        ctrl_snap.total_reclaimed_phys_bytes,
-        ctrl_snap.total_reclaimed_pdbs,
-    ))
+    let mut out = String::new();
+    write_gpu_fault_selftest_ok_json_into(
+        GpuFaultSelftestMetrics {
+            checks_passed: 5,
+            siblings_preserved: 2,
+            faults_contained: ctrl_snap.total_faults,
+            quarantined_clients: ctrl_snap.quarantined_clients,
+            watchdog_timeouts: ctrl_snap.total_watchdog_timeouts,
+            reclaimed_phys_bytes: ctrl_snap.total_reclaimed_phys_bytes,
+            reclaimed_pdbs: ctrl_snap.total_reclaimed_pdbs,
+        },
+        &mut out,
+    );
+    Ok(out)
 }

@@ -2,6 +2,10 @@
 //! firmware resource match. No bus scans, interrupt routing or pin changes.
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    TouchpadAction, encode_dw_i2c_cmd_word, i2c_hid_report_slice, plan_touchpad_emit,
+    ssdt_matches_synaptics_i2c_hid,
+};
 use cranos_runtime::touchpad::{Bringup, BringupIo, BringupStep, Pointer, Tracker};
 use std::sync::Mutex;
 
@@ -45,17 +49,7 @@ fn resources() -> bool {
         let Some(table) = acpi::find_table_bytes_nth(b"SSDT", index) else {
             break;
         };
-        let has = |v: &[u8]| table.windows(v.len()).any(|s| s == v);
-        // The SSDT gives I2CD's Memory32Fixed resource, the GPIO bank,
-        // the 100 kHz serial resource and its level-low interrupt pin.
-        if has(b"I2CD\x08_HID\x0dAMDI0010\0\x08_UID\x0a\x03")
-            && has(b"\x86\x09\x00\x01\x00\x50\xdc\xfe\x00\x10\x00\x00")
-            && has(b"\x86\x09\x00\x01\x00\x15\xd8\xfe\x00\x04\x00\x00")
-            && has(b"SYNA1202\0\x08_CID\x0dPNP0C50\0")
-            && has(b"\xa0\x86\x01\x00\x2c\x00\\_SB.I2CD\0\x8c\x20\0\x01\x00\x01\x00\x12")
-            && has(b"\x10\x00\\_SB.GPIO\0")
-            && has(b"\x70\x0a\x20HID2")
-        {
+        if ssdt_matches_synaptics_i2c_hid(&table) {
             return true;
         }
     }
@@ -102,18 +96,8 @@ fn transfer(prefix: &[u8], response: &mut [u8]) -> bool {
             recv += 1;
         }
         if sent < total && rd(STATUS) & 2 != 0 && sent < prefix.len() + recv + 4 {
-            let mut word = if sent < prefix.len() {
-                u32::from(prefix[sent])
-            } else {
-                1 << 8 // read
-            };
-            if sent != 0 && sent == prefix.len() {
-                word |= 1 << 10;
-            }
-            if sent + 1 == total {
-                word |= 1 << 9;
-            }
-            wr(DATA, word);
+            let write_byte = prefix.get(sent).copied().unwrap_or(0);
+            wr(DATA, encode_dw_i2c_cmd_word(sent, prefix.len(), total, write_byte));
             sent += 1;
         }
         sent == total && recv == response.len() && flags & STOP != 0
@@ -187,31 +171,17 @@ pub fn resume_after_s3(pml4: u64) {
 }
 
 fn emit(previous: u8, e: Pointer) -> bool {
-    let mut emitted = false;
-    if e.dx != 0 || e.dy != 0 {
-        input::push(InputEvent::MouseMove { dx: e.dx, dy: e.dy });
-        emitted = true;
-    }
-    if e.wheel != 0 {
-        input::push(InputEvent::MouseWheel { delta: e.wheel });
-        emitted = true;
-    }
-    for button in 0..2 {
-        if (previous ^ e.buttons) & (1 << button) != 0 {
-            input::push(InputEvent::MouseButton {
-                button,
-                pressed: e.buttons & (1 << button) != 0,
-            });
-            emitted = true;
+    let batch = plan_touchpad_emit(previous, e);
+    for &action in batch.as_slice() {
+        match action {
+            TouchpadAction::Move { dx, dy } => input::push(InputEvent::MouseMove { dx, dy }),
+            TouchpadAction::Wheel { delta } => input::push(InputEvent::MouseWheel { delta }),
+            TouchpadAction::Button { button, pressed } => {
+                input::push(InputEvent::MouseButton { button, pressed });
+            }
         }
     }
-    if e.tap && previous == 0 && e.buttons == 0 {
-        for pressed in [true, false] {
-            input::push(InputEvent::MouseButton { button: 0, pressed });
-        }
-        emitted = true;
-    }
-    emitted
+    batch.emitted()
 }
 
 pub fn poll() {
@@ -265,8 +235,7 @@ pub fn poll() {
             let mut bytes = [0; 128];
             if transfer(&[], &mut bytes[..device.len]) {
                 let read_ns = cpu::now_nanos();
-                let used = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-                if let Some(report) = bytes[..device.len].get(2..used)
+                if let Some(report) = i2c_hid_report_slice(&bytes[..device.len])
                     && let Some(event) = device.tracker.update(report, read_ns / 1_000_000)
                 {
                     device.errors = 0;

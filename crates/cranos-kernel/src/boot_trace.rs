@@ -2,14 +2,16 @@
 //! before calibration. Serial output comes after initialization and first dispatch; `/boot/trace`
 //! keeps the full milestone breakdown accessible over HTTP across the session.
 use alloc::string::String;
-use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::SpinMutex;
 use crate::{cpu, kprintln};
 use cranos_boot_info::slots::{FirmwareExit, LoaderTiming};
-use cranos_boot_info::timing::{Handoff, elapsed_us, stamp};
+use cranos_boot_info::timing::{Handoff, stamp};
 use cranos_runtime::boot_profile::{ColdBootTrace, RawBootTrace};
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    compute_boot_input_us, should_accept_loader_timing, write_boot_us_report_into,
+};
 
 const MAX_PHASE_MARKS: usize = 48;
 
@@ -173,7 +175,11 @@ impl Trace {
 
     pub fn set_loader_timing(&self, timing: Option<LoaderTiming>) {
         if let Some(timing) = timing
-            && self.handoff.is_some_and(|h| timing.entry == h.loader && timing.exit == h.exit)
+            && should_accept_loader_timing(
+                self.handoff.map(|h| (h.loader, h.exit)),
+                timing.entry,
+                timing.exit,
+            )
         {
             *UEFI_TIMING.lock() = Some(timing);
         }
@@ -211,25 +217,20 @@ impl Trace {
         if self.len == 0 {
             return;
         }
-        let mut line = alloc::format!("[BOOT_US] clock={source} hz={hz}");
-        let mut field = |name: &str, start, end| {
-            if let Some(us) = elapsed_us(start, end, hz) {
-                let _ = write!(line, " {name}={us}");
-            }
-        };
-        let base = if let Some(h) = self.handoff {
-            field("loader", h.loader, h.exit);
-            field("entry", h.exit, self.entry);
-            h.exit
-        } else {
-            self.entry
-        };
-        for &(name, end) in &self.marks[..self.len] {
-            field(name, base, end);
-        }
-        kprintln!("{} pci_buses={}", line, pci_buses);
+        let mut line = String::new();
+        write_boot_us_report_into(
+            &mut line,
+            source,
+            hz,
+            self.handoff.map(|h| (h.loader, h.exit)),
+            self.entry,
+            &self.marks[..self.len],
+            pci_buses,
+        );
+        kprintln!("{line}");
         if let Some(exit) = self.firmware_exit {
-            let mut line = String::from("[firmware-exit] ");
+            line.clear();
+            line.push_str("[firmware-exit] ");
             let _ = exit.write(&mut line, hz);
             kprintln!("{line}");
         }
@@ -245,9 +246,8 @@ impl Trace {
         }
         let end = stamp();
         self.responded = true;
-        let gap = self.max_gap.max(end.saturating_sub(self.last_dispatch));
-        if let (Some(elapsed), Some(max_gap)) =
-            (elapsed_us(started, end, hz), elapsed_us(0, gap, hz))
+        if let Some((elapsed, max_gap)) =
+            compute_boot_input_us(started, end, self.last_dispatch, self.max_gap, hz)
         {
             kprintln!(
                 "[BOOT_INPUT_US] dispatch_to_frame={} max_dispatch_gap={}",

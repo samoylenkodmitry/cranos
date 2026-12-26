@@ -5,27 +5,17 @@ use core::arch::asm;
 pub use scan::Device;
 
 use crate::sync::SpinMutex;
+use cranos_runtime::kernel_hda_i2c_pci_boot_hotpath::{
+    pci_class_name, pci_cmd_disable_bus_master, pci_config_address, pci_next_cap_offset,
+    pci_status_has_capabilities,
+};
 
 const PCI_CONFIG_ADDR: u16 = 0xCF8;
 const PCI_CONFIG_DATA: u16 = 0xCFC;
 
 impl Device {
     pub fn class_name(&self) -> &'static str {
-        match (self.class, self.subclass, self.prog_if) {
-            (0x01, 0x08, 0x02) => "NVMe SSD",
-            (0x01, 0x06, _) => "SATA AHCI",
-            (0x02, 0x00, _) => "Ethernet NIC",
-            (0x02, 0x80, _) => "Wi-Fi Controller",
-            (0x03, 0x00, _) => "VGA / GPU",
-            (0x03, 0x02, _) => "3D GPU",
-            (0x04, 0x03, _) => "HD Audio",
-            (0x06, 0x00, _) => "Host Bridge",
-            (0x06, 0x01, _) => "ISA/LPC Bridge",
-            (0x06, 0x04, _) => "PCIe Bridge",
-            (0x0C, 0x03, 0x30) => "USB xHCI",
-            (0x0C, 0x05, _) => "SMBus",
-            _ => "PCI Device",
-        }
+        pci_class_name(self.class, self.subclass, self.prog_if)
     }
 }
 
@@ -78,11 +68,7 @@ unsafe fn inb(port: u16) -> u8 {
 }
 
 fn config_address(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
-    0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((dev as u32) << 11)
-        | ((func as u32) << 8)
-        | ((offset as u32) & 0xFC)
+    pci_config_address(bus, dev, func, offset)
 }
 
 pub(crate) fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
@@ -143,29 +129,23 @@ pub(crate) fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
 /// without writing `1` to upper-16 W1C PCI Status bits.
 pub(crate) fn pci_disable_bus_master(bus: u8, dev: u8, func: u8) {
     let cmd = pci_read16(bus, dev, func, 0x04);
-    pci_write16(bus, dev, func, 0x04, (cmd & !0x0004) | 0x0400);
+    pci_write16(bus, dev, func, 0x04, pci_cmd_disable_bus_master(cmd));
 }
 
 /// Walks the PCI Capabilities List for `(bus, dev, func)` and returns the configuration space
 /// byte offset of the first capability matching `cap_id`, if present.
 pub(crate) fn find_capability(bus: u8, dev: u8, func: u8, cap_id: u8) -> Option<u8> {
-    let status = pci_read16(bus, dev, func, 0x06);
-    if (status & (1 << 4)) == 0 {
+    if !pci_status_has_capabilities(pci_read16(bus, dev, func, 0x06)) {
         return None;
     }
-    let mut cap = pci_read8(bus, dev, func, 0x34) & 0xFC;
+    let mut cap = pci_next_cap_offset(pci_read8(bus, dev, func, 0x34), 0)?;
     for _ in 0..48 {
-        if cap < 0x40 {
-            break;
-        }
-        let id = pci_read8(bus, dev, func, cap);
-        if id == cap_id {
+        if pci_read8(bus, dev, func, cap) == cap_id {
             return Some(cap);
         }
-        let next = pci_read8(bus, dev, func, cap + 1) & 0xFC;
-        if next == cap {
+        let Some(next) = pci_next_cap_offset(pci_read8(bus, dev, func, cap + 1), cap) else {
             break;
-        }
+        };
         cap = next;
     }
     None

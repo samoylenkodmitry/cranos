@@ -5,11 +5,13 @@
 
 use alloc::vec::Vec;
 
-use crate::win_snapshot::bin::{BinReader, BinWriter};
+use crate::win_snapshot::bin::BinReader;
 
 pub const IOAPIC_MMIO_BASE: u64 = 0xFEC0_0000;
 pub const IOAPIC_MMIO_SIZE: u64 = 0x1000;
 pub const IOAPIC_NUM_PINS: usize = 24;
+/// Serialized byte length of a [`VirtualIoapic`] snapshot (`4 + 4 + 24*8 + 4`).
+pub const SNAPSHOT_BYTES: usize = 4 + 4 + IOAPIC_NUM_PINS * 8 + 4;
 
 const REG_IOAPICID: u32 = 0x00;
 const REG_IOAPICVER: u32 = 0x01;
@@ -37,6 +39,8 @@ pub struct VirtualIoapic {
     id: u32,
     redtbl: [u64; IOAPIC_NUM_PINS],
     pin_level: u32,
+    // Bit `p` is set iff pin `p` is level-triggered and currently holds Remote-IRR.
+    remote_irr_mask: u32,
 }
 
 impl VirtualIoapic {
@@ -47,6 +51,7 @@ impl VirtualIoapic {
             // Hardware reset leaves every redirection entry masked (bit 16 = 1).
             redtbl: [REDTBL_MASKED; IOAPIC_NUM_PINS],
             pin_level: 0,
+            remote_irr_mask: 0,
         }
     }
 
@@ -111,6 +116,11 @@ impl VirtualIoapic {
                     (old & 0x0000_0000_FFFF_FFFF) | (u64::from(val) << 32)
                 };
                 self.redtbl[pin] = new;
+                let irr_bit = u32::from(
+                    (new & (REDTBL_TRIGGER_LEVEL | REDTBL_REMOTE_IRR))
+                        == (REDTBL_TRIGGER_LEVEL | REDTBL_REMOTE_IRR),
+                ) << pin;
+                self.remote_irr_mask = (self.remote_irr_mask & !(1u32 << pin)) | irr_bit;
                 // Unmasking an already-asserted level-triggered pin fires immediately.
                 let is_asserted = (self.pin_level & (1u32 << pin)) != 0;
                 if is_asserted && (new & REDTBL_TRIGGER_LEVEL) != 0 {
@@ -157,14 +167,18 @@ impl VirtualIoapic {
     /// Broadcast EOI from a guest LAPIC: clears Remote-IRR on matching level-triggered pins and
     /// re-delivers if the line is still asserted.
     pub fn eoi(&mut self, vector: u8) -> Option<IoapicDelivery> {
+        let mut pending = self.remote_irr_mask;
+        if pending == 0 {
+            return None;
+        }
         let mut retrigger = None;
-        for pin in 0..IOAPIC_NUM_PINS {
+        while pending != 0 {
+            let pin = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
             let entry = self.redtbl[pin];
-            if (entry & REDTBL_TRIGGER_LEVEL) != 0
-                && (entry & REDTBL_REMOTE_IRR) != 0
-                && (entry as u8) == vector
-            {
+            if (entry as u8) == vector {
                 self.redtbl[pin] &= !REDTBL_REMOTE_IRR;
+                self.remote_irr_mask &= !(1u32 << pin);
                 if (self.pin_level & (1u32 << pin)) != 0 && retrigger.is_none() {
                     retrigger = self.try_deliver(pin);
                 }
@@ -189,6 +203,7 @@ impl VirtualIoapic {
         }
         if level {
             self.redtbl[pin] |= REDTBL_REMOTE_IRR;
+            self.remote_irr_mask |= 1u32 << pin;
         }
         Some(IoapicDelivery {
             vector,
@@ -199,16 +214,30 @@ impl VirtualIoapic {
         })
     }
 
+    /// Encodes I/O APIC state into a stack-allocated 204-byte array with zero heap allocations.
+    pub fn encode_snapshot_array(&self) -> [u8; SNAPSHOT_BYTES] {
+        let mut buf = [0u8; SNAPSHOT_BYTES];
+        buf[0..4].copy_from_slice(&self.ioregsel.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.id.to_le_bytes());
+        for (idx, &entry) in self.redtbl.iter().enumerate() {
+            let off = 8 + idx * 8;
+            buf[off..off + 8].copy_from_slice(&entry.to_le_bytes());
+        }
+        buf[8 + IOAPIC_NUM_PINS * 8..SNAPSHOT_BYTES].copy_from_slice(&self.pin_level.to_le_bytes());
+        buf
+    }
+
+    /// Writes I/O APIC snapshot directly into caller-provided `out`, reusing capacity cleanly.
+    pub fn encode_snapshot_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&self.encode_snapshot_array());
+    }
+
     /// Serializes I/O APIC selector, ID, 24 redirection entries, and asserted pin levels.
     pub fn encode_snapshot(&self) -> Vec<u8> {
-        let mut w = BinWriter::with_capacity(216);
-        w.put_u32(self.ioregsel);
-        w.put_u32(self.id);
-        for &entry in &self.redtbl {
-            w.put_u64(entry);
-        }
-        w.put_u32(self.pin_level);
-        w.into_vec()
+        let mut out = Vec::new();
+        self.encode_snapshot_into(&mut out);
+        out
     }
 
     /// Restores a [`VirtualIoapic`] from bytes produced by [`Self::encode_snapshot`].
@@ -217,12 +246,25 @@ impl VirtualIoapic {
         let ioregsel = r.take_u32()?;
         let id = r.take_u32()?;
         let mut redtbl = [REDTBL_MASKED; IOAPIC_NUM_PINS];
-        for entry in &mut redtbl {
-            *entry = r.take_u64()?;
+        let mut remote_irr_mask = 0u32;
+        for (pin, entry) in redtbl.iter_mut().enumerate() {
+            let val = r.take_u64()?;
+            *entry = val;
+            if (val & (REDTBL_TRIGGER_LEVEL | REDTBL_REMOTE_IRR))
+                == (REDTBL_TRIGGER_LEVEL | REDTBL_REMOTE_IRR)
+            {
+                remote_irr_mask |= 1u32 << pin;
+            }
         }
         let pin_level = r.take_u32()?;
         r.finish()?;
-        Ok(Self { ioregsel, id, redtbl, pin_level })
+        Ok(Self {
+            ioregsel,
+            id,
+            redtbl,
+            pin_level,
+            remote_irr_mask,
+        })
     }
 }
 

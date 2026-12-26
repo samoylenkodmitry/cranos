@@ -2,7 +2,7 @@
 //! clears and readback. No advertised OpenGL or Vulkan capability sets.
 //! The backend sees dimensions and a color, never client addresses or code.
 use crate::guest_mem::GuestMemTable;
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 
 pub const MAX_BYTES: usize = 256 * 1024;
 const MAX_OBJECTS: usize = 8;
@@ -47,6 +47,7 @@ pub struct Device {
     failed: bool,
     contexts: Vec<u32>,
     textures: Vec<Texture>,
+    spare_textures: Vec<Texture>,
 }
 
 struct Texture {
@@ -76,13 +77,22 @@ impl Texture {
 pub type Clear = fn(u32, u32, [u8; 4], &mut [u8]) -> bool;
 
 pub fn reference_clear(_: u32, _: u32, color: [u8; 4], dst: &mut [u8]) -> bool {
-    for pixel in dst.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&color);
-    }
+    dst.as_chunks_mut::<4>().0.fill(color);
     true
 }
 
 impl Device {
+    /// Pre-allocates internal object tables up to `MAX_OBJECTS` so steady-state
+    /// context/texture churn stays free of table reallocations.
+    pub fn reserve_objects(&mut self) {
+        self.contexts
+            .reserve(MAX_OBJECTS.saturating_sub(self.contexts.len()));
+        self.textures
+            .reserve(MAX_OBJECTS.saturating_sub(self.textures.len()));
+        self.spare_textures
+            .reserve(MAX_OBJECTS.saturating_sub(self.spare_textures.len()));
+    }
+
     pub fn stats(&self) -> Stats {
         self.stats
     }
@@ -130,11 +140,16 @@ impl Device {
     ) -> [u8; 24] {
         let mut response = [0; 24];
         let mut code = INVALID;
-        if (24..=MAX_REQUEST).contains(&bytes.len()) && bytes.len() % 4 == 0 {
-            let words: Vec<u32> = bytes
-                .chunks_exact(4)
-                .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
-                .collect();
+        if (24..=MAX_REQUEST).contains(&bytes.len()) && bytes.len().is_multiple_of(4) {
+            let mut words_buf = [0u32; MAX_REQUEST / 4];
+            let words_len = bytes.len() / 4;
+            for (dst, chunk) in words_buf[..words_len]
+                .iter_mut()
+                .zip(bytes.as_chunks::<4>().0)
+            {
+                *dst = u32::from_le_bytes(*chunk);
+            }
+            let words = &words_buf[..words_len];
             if words[1] & 1 != 0 {
                 response[4] = 1;
                 response[8..16].copy_from_slice(&bytes[8..16]);
@@ -205,32 +220,60 @@ impl Device {
                 if size > MAX_BYTES {
                     return Err(INVALID);
                 }
-                self.textures.push(Texture {
-                    id,
-                    context: None,
-                    width,
-                    height,
-                    pages: Vec::new(),
-                    pixels: vec![0; size],
-                    valid: false,
-                });
+                let mut tex = if let Some(pos) = self
+                    .spare_textures
+                    .iter()
+                    .position(|s| s.pixels.capacity() >= size)
+                {
+                    self.spare_textures.swap_remove(pos)
+                } else {
+                    self.spare_textures.pop().unwrap_or_else(|| Texture {
+                        id,
+                        context: None,
+                        width,
+                        height,
+                        pages: Vec::new(),
+                        pixels: Vec::new(),
+                        valid: false,
+                    })
+                };
+                tex.id = id;
+                tex.context = None;
+                tex.width = width;
+                tex.height = height;
+                tex.pages.clear();
+                tex.pixels.clear();
+                tex.pixels.resize(size, 0);
+                tex.valid = false;
+                self.textures.push(tex);
             }
             (UNREF, &[id, _]) => {
-                self.texture(id)?;
-                self.textures.retain(|t| t.id != id);
+                let pos = self
+                    .textures
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or(RESOURCE)?;
+                let mut tex = self.textures.swap_remove(pos);
+                if self.spare_textures.len() < MAX_OBJECTS {
+                    tex.pages.clear();
+                    tex.pixels.clear();
+                    tex.context = None;
+                    tex.valid = false;
+                    self.spare_textures.push(tex);
+                }
             }
             (BACKING, [id, count, entries @ ..]) => {
                 let t = self.texture(*id)?;
                 if !t.pages.is_empty()
-                    || entries.len() % 4 != 0
+                    || !entries.len().is_multiple_of(4)
                     || entries.len() / 4 != *count as usize
                 {
                     return Err(INVALID);
                 }
-                let mut pages = Vec::new();
+                let entry_count = *count as usize;
                 let mut total = 0usize;
                 let layout = mem.layout();
-                for e in entries.chunks_exact(4) {
+                for e in entries.as_chunks::<4>().0 {
                     let gpa = e[0] as u64 | (e[1] as u64) << 32;
                     let len = e[2] as usize;
                     if !gpa.is_multiple_of(4096) || len == 0 || !len.is_multiple_of(4096) {
@@ -238,13 +281,17 @@ impl Device {
                     }
                     layout.gpa_to_offset(gpa, len).ok_or(INVALID)?;
                     total = total.checked_add(len).ok_or(INVALID)?;
-                    // Private frames can change between attachment and readback.
-                    pages.push((gpa, len));
                 }
                 if total != t.pixels.len().next_multiple_of(4096) {
                     return Err(INVALID);
                 }
-                t.pages = pages;
+                t.pages.reserve(entry_count);
+                for e in entries.as_chunks::<4>().0 {
+                    let gpa = e[0] as u64 | (e[1] as u64) << 32;
+                    let len = e[2] as usize;
+                    // Private frames can change between attachment and readback.
+                    t.pages.push((gpa, len));
+                }
             }
             (DETACH, &[id, _]) => self.texture(id)?.pages.clear(),
             (ATTACH_CONTEXT, &[id, _]) if self.contexts.contains(&ctx) => {
@@ -300,6 +347,9 @@ impl Device {
         Ok(())
     }
 }
+
+#[cfg(test)]
+use alloc::vec;
 
 #[cfg(test)]
 #[path = "tests/render_tests.rs"]

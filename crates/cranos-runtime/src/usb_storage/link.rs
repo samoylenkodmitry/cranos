@@ -7,10 +7,10 @@ use alloc::vec::Vec;
 use core::future::Future;
 
 const MS: u64 = 1_000_000;
-/// A control request and a command of the controller end in this time.
+// A control request and a command of the controller end in this time.
 const CONTROL: u64 = 2_000 * MS;
 const COMMAND: u64 = 500 * MS;
-/// A stick gets this time after a reset.
+// A stick gets this time after a reset.
 const AFTER_RESET: u64 = 100 * MS;
 
 /// What the controller has to do. A number is the place of an endpoint in the context of the device.
@@ -50,6 +50,11 @@ pub trait Host {
     fn put(&self, data: &[u8]);
     /// Copies the bytes of the last transfer out of the buffer.
     fn get(&self, len: usize) -> Vec<u8>;
+    /// Copies the bytes of the last transfer directly into caller-owned `dst` (reusing its capacity).
+    fn get_into(&self, len: usize, dst: &mut Vec<u8>) {
+        dst.clear();
+        dst.extend_from_slice(&self.get(len));
+    }
     fn note(&self, order: Order, trouble: Trouble);
 }
 
@@ -63,7 +68,10 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub const fn new(address: u8) -> Self {
-        Self { address, place: (address & 0xF) * 2 + (address >> 7) }
+        Self {
+            address,
+            place: (address & 0xF) * 2 + (address >> 7),
+        }
     }
 }
 
@@ -83,10 +91,16 @@ const fn request(kind: u8, request: u8, index: u8) -> u64 {
 impl<H: Host> Link<H> {
     /// `tag` is the number of the last command.
     pub const fn new(host: H, interface: u8, input: Endpoint, output: Endpoint, tag: u32) -> Self {
-        Self { host, interface, input, output, tag }
+        Self {
+            host,
+            interface,
+            input,
+            output,
+            tag,
+        }
     }
 
-    /// Sends an order that can fail without harm.
+    // Sends an order that can fail without harm.
     async fn attempt(&self, order: Order) -> Moved<()> {
         match self.host.ask(order, COMMAND).await {
             Err(Trouble::Gone) => Err(Broken::Gone),
@@ -94,14 +108,19 @@ impl<H: Host> Link<H> {
         }
     }
 
-    /// Sends a control request. The control endpoint takes the next request also after an error.
+    // Sends a control request. The control endpoint takes the next request also after an error.
     async fn control(&self, setup: u64) -> Moved<()> {
         let trouble = match self.host.ask(Order::Control(setup), CONTROL).await {
             Ok(_) => return Ok(()),
             Err(Trouble::Gone) => return Err(Broken::Gone),
             Err(trouble) => trouble,
         };
-        self.attempt(if trouble == Trouble::Late { Order::Stop(1) } else { Order::Unhalt(1) }).await?;
+        self.attempt(if trouble == Trouble::Late {
+            Order::Stop(1)
+        } else {
+            Order::Unhalt(1)
+        })
+        .await?;
         self.attempt(Order::Rewind(1)).await?;
         Err(Broken::Failed)
     }
@@ -140,6 +159,12 @@ impl<H: Host> Wire for Link<H> {
     async fn input(&mut self, len: usize, limit: u64) -> Moved<Vec<u8>> {
         let moved = self.bulk(true, len.min(PIECE), limit).await?;
         Ok(self.host.get(moved))
+    }
+
+    async fn input_into(&mut self, len: usize, limit: u64, dst: &mut Vec<u8>) -> Moved<()> {
+        let moved = self.bulk(true, len.min(PIECE), limit).await?;
+        self.host.get_into(moved, dst);
+        Ok(())
     }
 
     async fn reset(&mut self) -> Moved<()> {

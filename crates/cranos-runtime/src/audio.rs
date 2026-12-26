@@ -1,6 +1,7 @@
 //! A process can submit clips or streams without exposing its memory to DMA.
-use crate::service::{INVALID, Identity, Result};
+use crate::service::{INVALID, Result, hex, valid_filename};
 use alloc::vec::Vec;
+use sha2::{Digest, Sha256};
 
 pub mod gaps;
 pub mod mic;
@@ -152,9 +153,7 @@ impl AudioConfig {
     }
 
     pub fn validate(&self) -> core::result::Result<(), &'static str> {
-        if self.volume_pct > 100
-            || self.speakers_volume_pct > 100
-            || self.headset_volume_pct > 100
+        if self.volume_pct > 100 || self.speakers_volume_pct > 100 || self.headset_volume_pct > 100
         {
             return Err("audio volume_pct must be 0..=100");
         }
@@ -194,7 +193,13 @@ const fn scaled_pct(master: u8, sink: u8) -> u8 {
         0
     } else {
         let v = (m * s + 50) / 100;
-        if v == 0 { 1 } else if v > 100 { 100 } else { v as u8 }
+        if v == 0 {
+            1
+        } else if v > 100 {
+            100
+        } else {
+            v as u8
+        }
     }
 }
 
@@ -215,22 +220,33 @@ pub fn permitted(policy: &str, file: &str, bytes: &[u8]) -> bool {
     if policy.len() > 4096 {
         return false;
     }
-    let mut entries = Vec::<Identity>::new();
-    for row in policy.lines() {
+    // Every valid row needs at least a 5-char `A.ELF`, whitespace, and 64-hex-digit digest (70 B),
+    // so a 4096-byte policy contains at most 58 valid entries; stack tracking avoids heap allocs.
+    let mut seen = [""; 64];
+    let mut matched_hash: Option<[u8; 32]> = None;
+    for (count, row) in policy.lines().enumerate() {
         let mut columns = row.split_ascii_whitespace();
         let (Some(name), Some(digest), None) = (columns.next(), columns.next(), columns.next())
         else {
             return false;
         };
-        let Some(entry) = Identity::parse(name, digest) else {
-            return false;
-        };
-        if entries.iter().any(|e| e.file == name) {
+        if count >= seen.len()
+            || !valid_filename(name)
+            || digest.len() != 64
+            || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            || seen[..count].contains(&name)
+        {
             return false;
         }
-        entries.push(entry);
+        seen[count] = name;
+        if name == file {
+            let Some(hash) = hex::<32>(digest) else {
+                return false;
+            };
+            matched_hash = Some(hash);
+        }
     }
-    entries.iter().any(|e| e.matches(file, bytes))
+    matched_hash.is_some_and(|expected| Sha256::digest(bytes)[..] == expected)
 }
 
 pub fn pcm(frames: usize, buffer: &[u8]) -> Result<&[u8]> {
@@ -270,6 +286,14 @@ impl Loopback {
     pub fn stop(&mut self) {
         self.samples.clear();
         self.cursor = 0;
+    }
+
+    /// Pre-allocates playback buffer capacity up to [`PLAYBACK_BYTES`] so repeated
+    /// clips avoid heap reallocations.
+    pub fn reserve_playback(&mut self, bytes: usize) {
+        let want = bytes.min(PLAYBACK_BYTES);
+        self.samples
+            .reserve(want.saturating_sub(self.samples.len()));
     }
 
     pub fn start(&mut self, pcm: &[u8], now_ns: u64) {

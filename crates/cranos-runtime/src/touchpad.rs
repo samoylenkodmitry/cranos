@@ -208,7 +208,12 @@ impl Tracker {
             ..Pointer::default()
         };
         let (mut x, mut y, mut n, mut ids) = (0, 0, 0, 0u8);
-        for point in report[1..26].chunks_exact(5).take(report[28] as usize) {
+        for point in report[1..26]
+            .as_chunks::<5>()
+            .0
+            .iter()
+            .take(report[28] as usize)
+        {
             if point[0] & 3 != 3 {
                 continue;
             }
@@ -256,6 +261,24 @@ impl Tracker {
         self.fingers = n;
         self.ids = ids;
         Some(event)
+    }
+
+    /// Streams a contiguous buffer of packed 30-byte HID-over-I2C reports without
+    /// allocating an intermediate event vector, returning decoded event count.
+    pub fn update_packed_30(
+        &mut self,
+        packed: &[u8],
+        ms: u64,
+        mut on_event: impl FnMut(Pointer),
+    ) -> usize {
+        let mut count = 0usize;
+        for frame in packed.as_chunks::<30>().0 {
+            if let Some(ev) = self.update(frame, ms) {
+                on_event(ev);
+                count += 1;
+            }
+        }
+        count
     }
 }
 

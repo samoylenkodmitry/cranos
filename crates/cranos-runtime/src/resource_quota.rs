@@ -7,7 +7,8 @@
 //! 16 GiB/8c, and 64+ GiB/16+c hosts balance native Ring-3 workers, Linux/Windows containers, and
 //! optional LLM workloads without ever starving desktop rendering or core system services.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 /// Maximum concurrent tracked workloads accepted by [`ResourceArbiter`].
 pub const MAX_TRACKED_WORKLOADS: usize = 128;
@@ -344,9 +345,12 @@ impl RebalanceReport {
         self.allocations.iter().find(|a| a.id == id)
     }
 
-    /// Formats the host capacity, pressure state, and per-workload allocations as JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
+    /// Writes the host capacity, pressure state, and per-workload allocations as JSON into `out`
+    /// with zero heap allocations once `out` has sufficient capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
             "{{\"ok\":true,\"total_ram_mib\":{},\"physical_cores\":{},\"usable_cores\":{},\"host_desktop_reserve_mib\":{},\"service_reserve_mib\":{},\"guest_pool_mib\":{},\"pressure\":\"{}\",\"effective_host_reserve_mib\":{},\"effective_service_reserve_mib\":{},\"available_guest_mib\":{},\"total_non_protected_target_mib\":{},\"total_non_protected_resident_mib\":{},\"total_balloon_reclaim_mib\":{},\"workloads\":[",
             self.capacity.total_ram_mib,
             self.capacity.physical_cores,
@@ -360,7 +364,7 @@ impl RebalanceReport {
             self.available_guest_mib,
             self.total_non_protected_target_mib,
             self.total_non_protected_resident_mib,
-            self.total_balloon_reclaim_mib,
+            self.total_non_protected_balloon_reclaim(),
         );
         for (i, w) in self.allocations.iter().enumerate() {
             if i > 0 {
@@ -371,9 +375,10 @@ impl RebalanceReport {
                 BalloonAction::Inflate { delta_mib } => ("inflate", delta_mib),
                 BalloonAction::Deflate { delta_mib } => ("deflate", delta_mib),
             };
-            out.push_str(&format!("{{\"id\":{},\"name\":\"", w.id.0));
-            escape_json_into(&mut out, &w.name);
-            out.push_str(&format!(
+            let _ = write!(out, "{{\"id\":{},\"name\":\"", w.id.0);
+            escape_json_into(out, &w.name);
+            let _ = write!(
+                out,
                 "\",\"class\":\"{}\",\"resident_mib\":{},\"target_ram_mib\":{},\"balloon_target_mib\":{},\"balloon_action\":\"{}\",\"balloon_delta_mib\":{},\"over_quota_mib\":{},\"vcpu_cap\":{},\"cpu_share_permille\":{}}}",
                 w.class.as_str(),
                 w.resident_mib,
@@ -384,9 +389,19 @@ impl RebalanceReport {
                 w.over_quota_mib,
                 w.vcpu_cap,
                 w.cpu_share_permille,
-            ));
+            );
         }
         out.push_str("]}\n");
+    }
+
+    const fn total_non_protected_balloon_reclaim(&self) -> u64 {
+        self.total_balloon_reclaim_mib
+    }
+
+    /// Formats the host capacity, pressure state, and per-workload allocations as JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(288 + self.allocations.len().saturating_mul(192));
+        self.write_json_into(&mut out);
         out
     }
 }
@@ -412,12 +427,27 @@ struct TrackedWorkload {
     last_target_ram_mib: u64,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RebalanceScratch {
+    non_prot_indices: Vec<usize>,
+    floors: Vec<u64>,
+    soft_caps: Vec<u64>,
+    hard_caps: Vec<u64>,
+    ram_weights: Vec<u64>,
+    target_ram: Vec<u64>,
+    water_ranked: Vec<usize>,
+    cpu_shares: Vec<u16>,
+    cpu_weights: Vec<u64>,
+    cpu_rems: Vec<(u128, u64, usize)>,
+}
+
 /// Host-proportional RAM/vCPU quota arbiter and deterministic OOM containment state machine.
 #[derive(Clone, Debug)]
 pub struct ResourceArbiter {
     capacity: HostCapacity,
     workloads: Vec<TrackedWorkload>,
     last_report: RebalanceReport,
+    scratch: RebalanceScratch,
     total_evictions: u64,
     total_reclaimed_mib: u64,
 }
@@ -439,10 +469,11 @@ impl ResourceArbiter {
                 total_balloon_reclaim_mib: 0,
                 allocations: Vec::new(),
             },
+            scratch: RebalanceScratch::default(),
             total_evictions: 0,
             total_reclaimed_mib: 0,
         };
-        let _ = arbiter.rebalance();
+        let _ = arbiter.rebalance_in_place();
         arbiter
     }
 
@@ -481,8 +512,11 @@ impl ResourceArbiter {
         self.total_reclaimed_mib
     }
 
-    /// Registers a new workload, validates invariants, and rebalances RAM/balloon/vCPU quotas.
-    pub fn register(&mut self, mut spec: WorkloadSpec) -> Result<RebalanceReport, &'static str> {
+    /// Registers a new workload, validates invariants, and rebalances in place, returning `&RebalanceReport`.
+    pub fn register_in_place(
+        &mut self,
+        mut spec: WorkloadSpec,
+    ) -> Result<&RebalanceReport, &'static str> {
         if spec.id.0 == 0 || spec.name.is_empty() {
             return Err("workload id and name must be non-empty");
         }
@@ -505,24 +539,38 @@ impl ResourceArbiter {
             spec,
         };
         self.workloads.push(entry);
-        Ok(self.rebalance())
+        Ok(self.rebalance_in_place())
     }
 
-    /// Removes a cleanly exited workload and returns its RAM and vCPU shares to remaining workloads.
-    pub fn unregister(&mut self, id: WorkloadId) -> Result<RebalanceReport, &'static str> {
+    /// Registers a new workload, validates invariants, and rebalances RAM/balloon/vCPU quotas.
+    pub fn register(&mut self, spec: WorkloadSpec) -> Result<RebalanceReport, &'static str> {
+        self.register_in_place(spec).cloned()
+    }
+
+    /// Removes a cleanly exited workload and rebalances in place, returning `&RebalanceReport`.
+    pub fn unregister_in_place(
+        &mut self,
+        id: WorkloadId,
+    ) -> Result<&RebalanceReport, &'static str> {
         let Some(pos) = self.workloads.iter().position(|w| w.spec.id == id) else {
             return Err("unknown workload id");
         };
         self.workloads.remove(pos);
-        Ok(self.rebalance())
+        Ok(self.rebalance_in_place())
     }
 
-    /// Updates observed resident memory consumption for `id` and rebalances quotas/pressure.
-    pub fn update_resident(
+    /// Removes a cleanly exited workload and returns its RAM and vCPU shares to remaining workloads.
+    pub fn unregister(&mut self, id: WorkloadId) -> Result<RebalanceReport, &'static str> {
+        self.unregister_in_place(id).cloned()
+    }
+
+    /// Updates observed resident memory consumption for `id` and rebalances in place with zero heap
+    /// allocations once scratch and report buffers have capacity.
+    pub fn update_resident_in_place(
         &mut self,
         id: WorkloadId,
         resident_mib: u64,
-    ) -> Result<RebalanceReport, &'static str> {
+    ) -> Result<&RebalanceReport, &'static str> {
         let Some(w) = self.workloads.iter_mut().find(|w| w.spec.id == id) else {
             return Err("unknown workload id");
         };
@@ -534,12 +582,25 @@ impl ResourceArbiter {
                 .high_water_mib
                 .max(resident_mib.saturating_add(w.current_balloon_mib));
         }
-        Ok(self.rebalance())
+        Ok(self.rebalance_in_place())
+    }
+
+    /// Updates observed resident memory consumption for `id` and rebalances quotas/pressure.
+    pub fn update_resident(
+        &mut self,
+        id: WorkloadId,
+        resident_mib: u64,
+    ) -> Result<RebalanceReport, &'static str> {
+        self.update_resident_in_place(id, resident_mib).cloned()
     }
 
     /// Promotes non-protected workload `id` to [`WorkloadClass::FocusedForeground`] while
-    /// demoting any prior focused foreground workload to [`WorkloadClass::ActiveBackground`].
-    pub fn set_focus(&mut self, id: WorkloadId) -> Result<RebalanceReport, &'static str> {
+    /// demoting any prior focused foreground workload to [`WorkloadClass::ActiveBackground`],
+    /// rebalancing in place with zero heap allocations once warmed.
+    pub fn set_focus_in_place(
+        &mut self,
+        id: WorkloadId,
+    ) -> Result<&RebalanceReport, &'static str> {
         let Some(target_idx) = self.workloads.iter().position(|w| w.spec.id == id) else {
             return Err("unknown workload id");
         };
@@ -554,25 +615,49 @@ impl ResourceArbiter {
                 reapply_focus_class(cap, w, WorkloadClass::ActiveBackground);
             }
         }
-        Ok(self.rebalance())
+        Ok(self.rebalance_in_place())
+    }
+
+    /// Promotes non-protected workload `id` to [`WorkloadClass::FocusedForeground`] while
+    /// demoting any prior focused foreground workload to [`WorkloadClass::ActiveBackground`].
+    pub fn set_focus(&mut self, id: WorkloadId) -> Result<RebalanceReport, &'static str> {
+        self.set_focus_in_place(id).cloned()
     }
 
     /// Recomputes proportional memory budgets, VirtIO balloon targets, pressure level, and
-    /// dynamic vCPU caps/shares across every active workload.
-    pub fn rebalance(&mut self) -> RebalanceReport {
+    /// dynamic vCPU caps/shares in place into [`Self::last_report`] with zero heap allocations once
+    /// internal scratch and report buffers have capacity.
+    pub fn rebalance_in_place(&mut self) -> &RebalanceReport {
         let n = self.workloads.len();
-        let host_res_explicit: u64 = self
-            .workloads
-            .iter()
-            .filter(|w| w.spec.class == WorkloadClass::ProtectedHost)
-            .map(|w| w.spec.resident_mib.max(w.spec.min_ram_mib))
-            .sum();
-        let svc_res_explicit: u64 = self
-            .workloads
-            .iter()
-            .filter(|w| w.spec.class == WorkloadClass::CoreService)
-            .map(|w| w.spec.resident_mib.max(w.spec.min_ram_mib))
-            .sum();
+        let mut host_res_explicit = 0u64;
+        let mut svc_res_explicit = 0u64;
+        let scratch = &mut self.scratch;
+
+        scratch.non_prot_indices.clear();
+        scratch.floors.clear();
+        scratch.floors.resize(n, 0);
+        scratch.soft_caps.clear();
+        scratch.soft_caps.resize(n, 0);
+        scratch.hard_caps.clear();
+        scratch.hard_caps.resize(n, 0);
+        scratch.ram_weights.clear();
+        scratch.ram_weights.resize(n, 0);
+        scratch.target_ram.clear();
+        scratch.target_ram.resize(n, 0);
+
+        for (idx, w) in self.workloads.iter().enumerate() {
+            match w.spec.class {
+                WorkloadClass::ProtectedHost => {
+                    host_res_explicit = host_res_explicit
+                        .saturating_add(w.spec.resident_mib.max(w.spec.min_ram_mib));
+                }
+                WorkloadClass::CoreService => {
+                    svc_res_explicit = svc_res_explicit
+                        .saturating_add(w.spec.resident_mib.max(w.spec.min_ram_mib));
+                }
+                _ => scratch.non_prot_indices.push(idx),
+            }
+        }
 
         let effective_host_reserve = self
             .capacity
@@ -590,24 +675,11 @@ impl ResourceArbiter {
             .min(remaining_after_host);
         let available_guest_mib = remaining_after_host.saturating_sub(effective_service_reserve);
 
-        // Identify non-protected workloads and compute their effective floors/ceilings.
-        let non_prot_indices: Vec<usize> = self
-            .workloads
-            .iter()
-            .enumerate()
-            .filter_map(|(i, w)| (!w.spec.class.is_protected()).then_some(i))
-            .collect();
-
-        let mut floors = vec![0u64; n];
-        let mut soft_caps = vec![0u64; n];
-        let mut hard_caps = vec![0u64; n];
-        let mut ram_weights = vec![0u64; n];
-
         let mut floor_sum = 0u64;
         let mut soft_sum = 0u64;
         let mut non_prot_resident_sum = 0u64;
 
-        for &idx in &non_prot_indices {
+        for &idx in &scratch.non_prot_indices {
             let w = &self.workloads[idx];
             let floor = match w.spec.class {
                 // Loaded model weights stay pinned at min/resident unless evicted cleanly.
@@ -616,10 +688,10 @@ impl ResourceArbiter {
             };
             let soft = w.spec.soft_cap_mib.max(floor);
             let hard = w.spec.hard_cap_mib.max(soft);
-            floors[idx] = floor;
-            soft_caps[idx] = soft;
-            hard_caps[idx] = hard;
-            ram_weights[idx] = w
+            scratch.floors[idx] = floor;
+            scratch.soft_caps[idx] = soft;
+            scratch.hard_caps[idx] = hard;
+            scratch.ram_weights[idx] = w
                 .spec
                 .class
                 .base_ram_weight()
@@ -653,44 +725,45 @@ impl ResourceArbiter {
             PressureLevel::Normal
         };
 
-        // Allocate non-protected RAM targets without exceeding `available_guest_mib`.
-        let mut target_ram = vec![0u64; n];
         for (idx, w) in self.workloads.iter().enumerate() {
             if w.spec.class.is_protected() {
-                target_ram[idx] = w.spec.resident_mib.max(w.spec.min_ram_mib);
+                scratch.target_ram[idx] = w.spec.resident_mib.max(w.spec.min_ram_mib);
             }
         }
 
-        if !non_prot_indices.is_empty() {
+        if !scratch.non_prot_indices.is_empty() {
             if floor_sum <= available_guest_mib {
-                for &idx in &non_prot_indices {
-                    target_ram[idx] = floors[idx];
+                for &idx in &scratch.non_prot_indices {
+                    scratch.target_ram[idx] = scratch.floors[idx];
                 }
                 let mut rem = available_guest_mib.saturating_sub(floor_sum);
                 // Phase A: fill proportionally up to soft_cap_mib.
                 rem = water_fill(
-                    &non_prot_indices,
-                    &mut target_ram,
-                    &soft_caps,
-                    &ram_weights,
+                    &scratch.non_prot_indices,
+                    &mut scratch.target_ram,
+                    &scratch.soft_caps,
+                    &scratch.ram_weights,
+                    &mut scratch.water_ranked,
                     rem,
                 );
                 // Phase B: burst elastic headroom up to hard_cap_mib.
                 let _ = water_fill(
-                    &non_prot_indices,
-                    &mut target_ram,
-                    &hard_caps,
-                    &ram_weights,
+                    &scratch.non_prot_indices,
+                    &mut scratch.target_ram,
+                    &scratch.hard_caps,
+                    &scratch.ram_weights,
+                    &mut scratch.water_ranked,
                     rem,
                 );
             } else {
                 // Deficit under Critical pressure: scale proportionally inside available_guest_mib
                 // bounded by each workload's floor so reserves stay strictly protected.
                 let _ = water_fill(
-                    &non_prot_indices,
-                    &mut target_ram,
-                    &floors,
-                    &ram_weights,
+                    &scratch.non_prot_indices,
+                    &mut scratch.target_ram,
+                    &scratch.floors,
+                    &scratch.ram_weights,
+                    &mut scratch.water_ranked,
                     available_guest_mib,
                 );
             }
@@ -698,20 +771,26 @@ impl ResourceArbiter {
 
         // Compute dynamic vCPU caps (1..=usable_cores) and exact 1000-permille shares.
         let usable = self.capacity.usable_cores;
-        let non_prot_req_sum: usize = non_prot_indices
+        let non_prot_req_sum: usize = scratch
+            .non_prot_indices
             .iter()
             .map(|&idx| self.workloads[idx].spec.requested_vcpus.clamp(1, usable))
             .sum();
         let cpu_contended = non_prot_req_sum > usable;
 
-        let cpu_shares = compute_cpu_shares_permille(&self.workloads);
+        compute_cpu_shares_permille_into(
+            &self.workloads,
+            &mut scratch.cpu_shares,
+            &mut scratch.cpu_weights,
+            &mut scratch.cpu_rems,
+        );
 
         let mut total_non_protected_target_mib = 0u64;
         let mut total_balloon_reclaim_mib = 0u64;
-        let mut allocations = Vec::with_capacity(n);
+        let allocations = &mut self.last_report.allocations;
 
         for (idx, w) in self.workloads.iter_mut().enumerate() {
-            let tgt = target_ram[idx];
+            let tgt = scratch.target_ram[idx];
             w.last_target_ram_mib = tgt;
 
             let (desired_balloon, balloon_action) = if w.spec.class.is_protected() {
@@ -758,44 +837,66 @@ impl ResourceArbiter {
             };
 
             let over_quota_mib = w.spec.resident_mib.saturating_sub(tgt);
+            let min_floor_mib = if w.spec.class.is_protected() {
+                w.spec.min_ram_mib
+            } else {
+                scratch.floors[idx]
+            };
             if !w.spec.class.is_protected() {
                 total_non_protected_target_mib = total_non_protected_target_mib.saturating_add(tgt);
                 total_balloon_reclaim_mib =
                     total_balloon_reclaim_mib.saturating_add(desired_balloon);
             }
 
-            allocations.push(WorkloadAllocation {
-                id: w.spec.id,
-                name: w.spec.name.clone(),
-                class: w.spec.class,
-                resident_mib: w.spec.resident_mib,
-                min_floor_mib: if w.spec.class.is_protected() {
-                    w.spec.min_ram_mib
-                } else {
-                    floors[idx]
-                },
-                target_ram_mib: tgt,
-                balloon_target_mib: desired_balloon,
-                balloon_action,
-                over_quota_mib,
-                vcpu_cap,
-                cpu_share_permille: cpu_shares[idx],
-            });
+            let share = scratch.cpu_shares[idx];
+            if let Some(slot) = allocations.get_mut(idx) {
+                slot.id = w.spec.id;
+                if slot.name != w.spec.name {
+                    slot.name.clear();
+                    slot.name.push_str(&w.spec.name);
+                }
+                slot.class = w.spec.class;
+                slot.resident_mib = w.spec.resident_mib;
+                slot.min_floor_mib = min_floor_mib;
+                slot.target_ram_mib = tgt;
+                slot.balloon_target_mib = desired_balloon;
+                slot.balloon_action = balloon_action;
+                slot.over_quota_mib = over_quota_mib;
+                slot.vcpu_cap = vcpu_cap;
+                slot.cpu_share_permille = share;
+            } else {
+                allocations.push(WorkloadAllocation {
+                    id: w.spec.id,
+                    name: w.spec.name.clone(),
+                    class: w.spec.class,
+                    resident_mib: w.spec.resident_mib,
+                    min_floor_mib,
+                    target_ram_mib: tgt,
+                    balloon_target_mib: desired_balloon,
+                    balloon_action,
+                    over_quota_mib,
+                    vcpu_cap,
+                    cpu_share_permille: share,
+                });
+            }
         }
+        allocations.truncate(n);
 
-        let report = RebalanceReport {
-            capacity: self.capacity,
-            pressure,
-            effective_host_reserve_mib: effective_host_reserve,
-            effective_service_reserve_mib: effective_service_reserve,
-            available_guest_mib,
-            total_non_protected_target_mib,
-            total_non_protected_resident_mib: non_prot_resident_sum,
-            total_balloon_reclaim_mib,
-            allocations,
-        };
-        self.last_report = report.clone();
-        report
+        self.last_report.capacity = self.capacity;
+        self.last_report.pressure = pressure;
+        self.last_report.effective_host_reserve_mib = effective_host_reserve;
+        self.last_report.effective_service_reserve_mib = effective_service_reserve;
+        self.last_report.available_guest_mib = available_guest_mib;
+        self.last_report.total_non_protected_target_mib = total_non_protected_target_mib;
+        self.last_report.total_non_protected_resident_mib = non_prot_resident_sum;
+        self.last_report.total_balloon_reclaim_mib = total_balloon_reclaim_mib;
+        &self.last_report
+    }
+
+    /// Recomputes proportional memory budgets, VirtIO balloon targets, pressure level, and
+    /// dynamic vCPU caps/shares across every active workload.
+    pub fn rebalance(&mut self) -> RebalanceReport {
+        self.rebalance_in_place().clone()
     }
 
     /// Deterministically identifies the next evictable non-desktop OOM victim, never returning
@@ -828,17 +929,20 @@ impl ResourceArbiter {
     /// its memory and vCPU shares back to remaining workloads.
     pub fn evict_oom_victim(&mut self) -> Option<OomEviction> {
         let victim_id = self.select_oom_victim()?;
-        let alloc = self.last_report.allocation(victim_id).cloned();
+        let metrics = self
+            .last_report
+            .allocation(victim_id)
+            .map(|a| (a.over_quota_mib, a.target_ram_mib, a.vcpu_cap));
         let pos = self.workloads.iter().position(|w| w.spec.id == victim_id)?;
         let removed = self.workloads.remove(pos);
         self.total_evictions = self.total_evictions.saturating_add(1);
         self.total_reclaimed_mib = self
             .total_reclaimed_mib
             .saturating_add(removed.spec.resident_mib);
-        let _ = self.rebalance();
+        let _ = self.rebalance_in_place();
 
-        let (over_quota_mib, target_ram_mib, vcpu_cap) = match alloc {
-            Some(a) => (a.over_quota_mib, a.target_ram_mib, a.vcpu_cap),
+        let (over_quota_mib, target_ram_mib, vcpu_cap) = match metrics {
+            Some(m) => m,
             None => (
                 removed
                     .spec
@@ -859,17 +963,24 @@ impl ResourceArbiter {
         })
     }
 
+    /// Evicts deterministic non-desktop victims while pressure remains [`PressureLevel::Critical`]
+    /// into caller-owned `out` buffer (`out` is cleared first).
+    pub fn contain_oom_into(&mut self, out: &mut Vec<OomEviction>) {
+        out.clear();
+        while self.pressure() == PressureLevel::Critical {
+            let Some(victim) = self.evict_oom_victim() else {
+                break;
+            };
+            out.push(victim);
+        }
+    }
+
     /// Repeatedly evicts deterministic non-desktop victims while memory pressure remains
     /// [`PressureLevel::Critical`], stopping safely once relieved or only protected host/service
     /// workloads remain.
     pub fn contain_oom(&mut self) -> Vec<OomEviction> {
         let mut evicted = Vec::new();
-        while self.pressure() == PressureLevel::Critical {
-            let Some(victim) = self.evict_oom_victim() else {
-                break;
-            };
-            evicted.push(victim);
-        }
+        self.contain_oom_into(&mut evicted);
         evicted
     }
 }
@@ -1011,6 +1122,7 @@ fn water_fill(
     targets: &mut [u64],
     caps: &[u64],
     weights: &[u64],
+    ranked: &mut Vec<usize>,
     mut budget: u64,
 ) -> u64 {
     if budget == 0 || indices.is_empty() {
@@ -1049,14 +1161,15 @@ fn water_fill(
         budget = budget.saturating_sub(distributed);
         if distributed == 0 {
             // Assign any fractional integer remainder 1 MiB at a time by descending weight.
-            let mut ranked: Vec<usize> = indices
-                .iter()
-                .copied()
-                .filter(|&i| targets[i] < caps[i])
-                .collect();
-            ranked.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
+            ranked.clear();
+            for &idx in indices {
+                if targets[idx] < caps[idx] {
+                    ranked.push(idx);
+                }
+            }
+            ranked.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then(a.cmp(&b)));
             let mut progressed = false;
-            for idx in ranked {
+            for &idx in ranked.iter() {
                 if budget == 0 {
                     break;
                 }
@@ -1072,30 +1185,36 @@ fn water_fill(
     budget
 }
 
-fn compute_cpu_shares_permille(workloads: &[TrackedWorkload]) -> Vec<u16> {
+fn compute_cpu_shares_permille_into(
+    workloads: &[TrackedWorkload],
+    shares: &mut Vec<u16>,
+    weights: &mut Vec<u64>,
+    rems: &mut Vec<(u128, u64, usize)>,
+) {
     let n = workloads.len();
+    shares.clear();
     if n == 0 {
-        return Vec::new();
+        return;
     }
     let min_floor = u16::try_from(1_000 / n.max(1)).unwrap_or(1).clamp(1, 20);
-    let mut shares = vec![min_floor; n];
+    shares.resize(n, min_floor);
     let mut remaining = 1_000u16.saturating_sub(min_floor.saturating_mul(n as u16));
 
-    let weights: Vec<u64> = workloads
-        .iter()
-        .map(|w| {
-            let base = u64::from(w.spec.class.cpu_weight());
-            let prio_boost = u64::from(w.spec.priority) + 50;
-            let lat_mult = if w.spec.latency_sensitive { 3 } else { 2 };
-            base * prio_boost * lat_mult
-        })
-        .collect();
-    let total_w: u128 = weights.iter().map(|&w| u128::from(w)).sum();
+    weights.clear();
+    let mut total_w: u128 = 0;
+    for w in workloads {
+        let base = u64::from(w.spec.class.cpu_weight());
+        let prio_boost = u64::from(w.spec.priority) + 50;
+        let lat_mult = if w.spec.latency_sensitive { 3 } else { 2 };
+        let weight = base * prio_boost * lat_mult;
+        weights.push(weight);
+        total_w += u128::from(weight);
+    }
     if total_w == 0 || remaining == 0 {
-        return shares;
+        return;
     }
 
-    let mut rems = Vec::with_capacity(n);
+    rems.clear();
     let mut used = 0u16;
     for (idx, &w) in weights.iter().enumerate() {
         let num = u128::from(remaining) * u128::from(w);
@@ -1106,15 +1225,14 @@ fn compute_cpu_shares_permille(workloads: &[TrackedWorkload]) -> Vec<u16> {
         rems.push((rem, w, idx));
     }
     remaining = remaining.saturating_sub(used);
-    rems.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-    for (_, _, idx) in rems {
+    rems.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    for &(_, _, idx) in rems.iter() {
         if remaining == 0 {
             break;
         }
         shares[idx] += 1;
         remaining -= 1;
     }
-    shares
 }
 
 fn escape_json_into(out: &mut String, s: &str) {

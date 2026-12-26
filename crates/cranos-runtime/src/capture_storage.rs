@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Storage routing, free-space headroom policy, FAT32 8.3 short-name disambiguation, and
 //! durable-confirm RAM staging lifecycle for CranOS captures (`Pictures/Screenshots` and
 //! `Videos/Recordings`).
@@ -7,10 +8,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
-use crate::work_state::{
-    DocumentWork, EvictionPlan, SaveOutcome, SaveToken, WorkState, plan_ram_eviction,
-};
+use crate::work_state::{DocumentWork, SaveOutcome, SaveToken, WorkState};
 
 /// Minimum free space strictly preserved on the boot EFI System Partition so media captures
 /// can never starve kernel A/B slots, boot metadata, or rescue configuration files.
@@ -44,7 +44,7 @@ pub struct WritableVolumeInfo {
 }
 
 /// Resolved durable destination for one capture file.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CaptureTarget {
     pub mount: String,
     pub root_dir: String,
@@ -53,6 +53,24 @@ pub struct CaptureTarget {
     pub full_path: String,
     pub min_free_reserve: u64,
     pub is_esp: bool,
+}
+
+fn ends_with_ascii_ignore_case(s: &str, suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+fn starts_with_ascii_ignore_case(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 /// Returns `true` when `name` is a safe single-segment capture filename.
@@ -84,22 +102,25 @@ pub fn classify_capture_file(name: &str, from_recordings_dir: bool) -> Option<(&
     if !is_safe_capture_filename(name) {
         return None;
     }
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".bak") {
+    if ends_with_ascii_ignore_case(name, b".bak") {
         return None;
     }
-    if lower.ends_with(".mp4") {
+    if ends_with_ascii_ignore_case(name, b".mp4") {
         Some(("video", "video/mp4"))
-    } else if lower.ends_with(".png") {
-        let kind = if lower.contains("cutout") || lower.starts_with("cranshot") {
+    } else if ends_with_ascii_ignore_case(name, b".png") {
+        let kind = if contains_ascii_ignore_case(name, b"cutout")
+            || starts_with_ascii_ignore_case(name, b"cranshot")
+        {
             "cutout"
         } else {
             "screenshot"
         };
         Some((kind, "image/png"))
-    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+    } else if ends_with_ascii_ignore_case(name, b".jpg")
+        || ends_with_ascii_ignore_case(name, b".jpeg")
+    {
         Some(("screenshot", "image/jpeg"))
-    } else if from_recordings_dir && lower.ends_with(".mkv") {
+    } else if from_recordings_dir && ends_with_ascii_ignore_case(name, b".mkv") {
         Some(("video", "video/x-matroska"))
     } else {
         None
@@ -107,26 +128,22 @@ pub fn classify_capture_file(name: &str, from_recordings_dir: bool) -> Option<(&
 }
 
 fn is_preferred_cranos_label(label: &str) -> bool {
-    let up = label.trim().to_ascii_uppercase();
-    matches!(up.as_str(), "CRANOS" | "CRANOS_DATA" | "CRANOSDATA")
+    let trimmed = label.trim();
+    trimmed.eq_ignore_ascii_case("CRANOS")
+        || trimmed.eq_ignore_ascii_case("CRANOS_DATA")
+        || trimmed.eq_ignore_ascii_case("CRANOSDATA")
 }
 
-/// Chooses the durable storage destination for a capture of `payload_bytes`.
-///
-/// Selection priority:
-/// 1. Dedicated writable non-ESP FAT32 volume labeled `CRANOS` / `CRANOS_DATA` / `CRANOSDATA`
-///    with at least `payload_bytes + DATA_VOLUME_HEADROOM_BYTES` free.
-/// 2. Any other mounted writable non-ESP FAT32 data volume with the largest free space meeting
-///    `payload_bytes + DATA_VOLUME_HEADROOM_BYTES`.
-/// 3. Fallback to `/esp/CRANOS/...` ONLY when the boot ESP keeps strictly at least
-///    `ESP_CAPTURE_HEADROOM_BYTES` (128 MiB) free after the write.
-pub fn choose_capture_target(
+/// Resolves the durable storage destination for `payload_bytes` in place inside `out` with zero
+/// heap allocations once `out` has capacity (`out` is untouched on error).
+pub fn choose_capture_target_into(
     data_volumes: &[WritableVolumeInfo],
     esp_free_bytes: Option<u64>,
     kind: &str,
     file_name: &str,
     payload_bytes: u64,
-) -> Result<CaptureTarget, &'static str> {
+    out: &mut CaptureTarget,
+) -> Result<(), &'static str> {
     if !is_safe_capture_filename(file_name) {
         return Err("invalid capture filename");
     }
@@ -147,36 +164,72 @@ pub fn choose_capture_target(
 
     if let Some(vol) = chosen_data {
         let mount = vol.mount.trim_end_matches('/');
-        let full_dir = format!("{mount}/{subdir}");
-        let full_path = format!("{full_dir}/{file_name}");
-        return Ok(CaptureTarget {
-            mount: String::from(mount),
-            root_dir: String::from(mount),
-            subdir,
-            full_dir,
-            full_path,
-            min_free_reserve: DATA_VOLUME_HEADROOM_BYTES,
-            is_esp: false,
-        });
+        out.mount.clear();
+        out.mount.push_str(mount);
+        out.root_dir.clear();
+        out.root_dir.push_str(mount);
+        out.subdir = subdir;
+        out.full_dir.clear();
+        out.full_dir.push_str(mount);
+        out.full_dir.push('/');
+        out.full_dir.push_str(subdir);
+        out.full_path.clear();
+        out.full_path.push_str(&out.full_dir);
+        out.full_path.push('/');
+        out.full_path.push_str(file_name);
+        out.min_free_reserve = DATA_VOLUME_HEADROOM_BYTES;
+        out.is_esp = false;
+        return Ok(());
     }
 
     let esp_need = payload_bytes.saturating_add(ESP_CAPTURE_HEADROOM_BYTES);
     if esp_free_bytes.is_some_and(|free| free >= esp_need) {
-        let root_dir = String::from("/esp/CRANOS");
-        let full_dir = format!("{root_dir}/{subdir}");
-        let full_path = format!("{full_dir}/{file_name}");
-        return Ok(CaptureTarget {
-            mount: String::from("/esp"),
-            root_dir,
-            subdir,
-            full_dir,
-            full_path,
-            min_free_reserve: ESP_CAPTURE_HEADROOM_BYTES,
-            is_esp: true,
-        });
+        out.mount.clear();
+        out.mount.push_str("/esp");
+        out.root_dir.clear();
+        out.root_dir.push_str("/esp/CRANOS");
+        out.subdir = subdir;
+        out.full_dir.clear();
+        out.full_dir.push_str("/esp/CRANOS/");
+        out.full_dir.push_str(subdir);
+        out.full_path.clear();
+        out.full_path.push_str(&out.full_dir);
+        out.full_path.push('/');
+        out.full_path.push_str(file_name);
+        out.min_free_reserve = ESP_CAPTURE_HEADROOM_BYTES;
+        out.is_esp = true;
+        return Ok(());
     }
 
     Err("no writable CranOS storage with required free headroom")
+}
+
+/// Chooses the durable storage destination for a capture of `payload_bytes`.
+///
+/// Selection priority:
+/// 1. Dedicated writable non-ESP FAT32 volume labeled `CRANOS` / `CRANOS_DATA` / `CRANOSDATA`
+///    with at least `payload_bytes + DATA_VOLUME_HEADROOM_BYTES` free.
+/// 2. Any other mounted writable non-ESP FAT32 data volume with the largest free space meeting
+///    `payload_bytes + DATA_VOLUME_HEADROOM_BYTES`.
+/// 3. Fallback to `/esp/CRANOS/...` ONLY when the boot ESP keeps strictly at least
+///    `ESP_CAPTURE_HEADROOM_BYTES` (128 MiB) free after the write.
+pub fn choose_capture_target(
+    data_volumes: &[WritableVolumeInfo],
+    esp_free_bytes: Option<u64>,
+    kind: &str,
+    file_name: &str,
+    payload_bytes: u64,
+) -> Result<CaptureTarget, &'static str> {
+    let mut target = CaptureTarget::default();
+    choose_capture_target_into(
+        data_volumes,
+        esp_free_bytes,
+        kind,
+        file_name,
+        payload_bytes,
+        &mut target,
+    )?;
+    Ok(target)
 }
 
 /// Returns `true` if `name` fits strict uppercase/clean FAT32 8.3 naming without LFN entries.
@@ -206,11 +259,19 @@ pub fn make_unique_short_name(name: &str, existing_short_names: &[[u8; 11]]) -> 
         Some((s, e)) => (s, e),
         None => (name, ""),
     };
-    let clean_stem: Vec<u8> = stem
-        .bytes()
-        .filter(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
-        .map(|b| b.to_ascii_uppercase())
-        .collect();
+    let mut clean_stem = [b' '; 8];
+    let mut stem_len = 0usize;
+    for b in stem.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            if stem_len < 8 {
+                clean_stem[stem_len] = b.to_ascii_uppercase();
+            }
+            stem_len += 1;
+            if stem_len > 8 {
+                break;
+            }
+        }
+    }
     let mut ext3 = [b' '; 3];
     let mut ei = 0usize;
     for b in ext.bytes() {
@@ -223,21 +284,22 @@ pub fn make_unique_short_name(name: &str, existing_short_names: &[[u8; 11]]) -> 
         }
     }
 
-    if is_strict_83(name) && !clean_stem.is_empty() && clean_stem.len() <= 8 {
+    if is_strict_83(name) && stem_len > 0 && stem_len <= 8 {
         let mut exact = [b' '; 11];
-        exact[..clean_stem.len()].copy_from_slice(&clean_stem);
+        exact[..stem_len].copy_from_slice(&clean_stem[..stem_len]);
         exact[8..11].copy_from_slice(&ext3);
         if !existing_short_names.contains(&exact) {
             return exact;
         }
     }
 
+    let capped_stem_len = stem_len.min(8);
     for n in 1u32..=999_999 {
         let mut suffix_buf = [0u8; 8];
         let suffix = format_tilde_suffix(n, &mut suffix_buf);
         let max_prefix = 8usize.saturating_sub(suffix.len());
         let mut cand = [b' '; 11];
-        let prefix_len = clean_stem.len().min(max_prefix);
+        let prefix_len = capped_stem_len.min(max_prefix);
         if prefix_len > 0 {
             cand[..prefix_len].copy_from_slice(&clean_stem[..prefix_len]);
         } else if max_prefix > 0 {
@@ -279,7 +341,7 @@ fn format_tilde_suffix(mut n: u32, buf: &mut [u8; 8]) -> &[u8] {
 // ============================================================================
 
 /// Outcome of storing a capture: distinguishes confirmed durable persistence from RAM-only fallback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavedCaptureNote {
     pub name: String,
     pub bytes: usize,
@@ -288,15 +350,37 @@ pub struct SavedCaptureNote {
 }
 
 impl SavedCaptureNote {
+    /// Writes the user-facing confirmation into `out` with zero heap allocations once `out` has
+    /// capacity.
+    pub fn write_user_note(&self, verb: &str, out: &mut String) {
+        out.clear();
+        if let Some(ref path) = self.persisted_path {
+            out.push_str(verb);
+            out.push_str(": ");
+            out.push_str(path);
+        } else if let Some(ref err) = self.persist_error {
+            out.push_str("RAM only (");
+            out.push_str(err);
+            out.push_str("): ");
+            out.push_str(&self.name);
+        } else {
+            out.push_str("RAM only: ");
+            out.push_str(&self.name);
+        }
+    }
+
     /// Formats a user-facing confirmation with destination path or honest RAM-only status.
     pub fn user_note(&self, verb: &str) -> String {
-        if let Some(ref path) = self.persisted_path {
-            format!("{verb}: {path}")
+        let cap = if let Some(ref path) = self.persisted_path {
+            verb.len() + 2 + path.len()
         } else if let Some(ref err) = self.persist_error {
-            format!("RAM only ({err}): {}", self.name)
+            13 + err.len() + self.name.len()
         } else {
-            format!("RAM only: {}", self.name)
-        }
+            10 + self.name.len()
+        };
+        let mut out = String::with_capacity(cap);
+        self.write_user_note(verb, &mut out);
+        out
     }
 }
 
@@ -395,6 +479,28 @@ impl CaptureStore {
         id
     }
 
+    /// Formats a collision-free capture filename directly into `out` with zero heap allocations
+    /// once `out` has capacity.
+    pub fn alloc_unique_name_into(
+        &mut self,
+        out: &mut String,
+        mut fill: impl FnMut(u32, &mut String),
+    ) {
+        loop {
+            self.seq = self.seq.wrapping_add(1);
+            out.clear();
+            fill(self.seq, out);
+            if is_safe_capture_filename(out)
+                && !self
+                    .entries
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(out))
+            {
+                return;
+            }
+        }
+    }
+
     /// Allocates a collision-free capture filename inside the current store index.
     pub fn alloc_unique_name(&mut self, mut make_name: impl FnMut(u32) -> String) -> String {
         loop {
@@ -447,25 +553,33 @@ impl CaptureStore {
         }
 
         let size_bytes = bytes.len();
-        let summary: Vec<(WorkState, usize)> = self
-            .entries
-            .iter()
-            .map(|e| (e.work.state(), e.bytes.as_ref().map_or(0, |b| b.len())))
-            .collect();
-        match plan_ram_eviction(&summary, size_bytes, self.max_store_bytes) {
-            EvictionPlan::DropSavedCaches(indices) => {
-                for idx in indices {
-                    if let Some(entry) = self.entries.get_mut(idx)
-                        && let Some(buf) = entry.bytes.take()
-                    {
-                        self.ram_bytes = self.ram_bytes.saturating_sub(buf.len());
-                    }
+        if self.ram_bytes.saturating_add(size_bytes) > self.max_store_bytes {
+            // Check whether dropping Saved caches suffices before mutating any entry.
+            let mut sim_used = self.ram_bytes;
+            for entry in &self.entries {
+                if sim_used.saturating_add(size_bytes) <= self.max_store_bytes {
+                    break;
+                }
+                if entry.work.state() == WorkState::Saved
+                    && let Some(ref b) = entry.bytes
+                {
+                    sim_used = sim_used.saturating_sub(b.len());
                 }
             }
-            EvictionPlan::PreserveUnsaved => {
+            if sim_used.saturating_add(size_bytes) > self.max_store_bytes {
                 return Err(String::from(
                     "Capture memory is full with unsaved captures. Free disk space and save them first.",
                 ));
+            }
+            for entry in &mut self.entries {
+                if self.ram_bytes.saturating_add(size_bytes) <= self.max_store_bytes {
+                    break;
+                }
+                if entry.work.state() == WorkState::Saved
+                    && let Some(buf) = entry.bytes.take()
+                {
+                    self.ram_bytes = self.ram_bytes.saturating_sub(buf.len());
+                }
             }
         }
 
@@ -508,64 +622,62 @@ impl CaptureStore {
         let max_base = 120usize.saturating_sub(ext.len() + 12);
         let base = truncate_ascii_prefix(raw_base, max_base.max(1));
 
-        let mut next_name = String::new();
+        let mut cand = String::with_capacity(base.len() + ext.len() + 12);
+        let mut found = false;
         for _ in 0..1024 {
             self.seq = self.seq.wrapping_add(1);
-            let cand = format!("{base}-{:03}.{ext}", self.seq);
+            cand.clear();
+            let _ = write!(cand, "{base}-{:03}.{ext}", self.seq);
             if is_safe_capture_filename(&cand)
                 && !self
                     .entries
                     .iter()
                     .any(|e| e.name.eq_ignore_ascii_case(&cand))
             {
-                next_name = cand;
+                found = true;
                 break;
             }
         }
-        if next_name.is_empty() {
+        if !found {
             return Err("could not allocate unique capture name");
         }
         if let Some(entry) = self.entries.iter_mut().find(|e| e.name == current_name) {
-            entry.name = next_name.clone();
+            entry.name.clear();
+            entry.name.push_str(&cand);
         }
         self.hydrated = false;
-        Ok(next_name)
+        Ok(cand)
     }
 
-    /// Applies one save attempt outcome to the matching entry ONLY if `token` is still active.
-    ///
-    /// Transitions [`WorkState`] to [`WorkState::Saved`] strictly on [`CaptureSaveOutcome::Durable`].
-    /// Failed or volatile attempts leave pending RAM bytes intact in [`WorkState::Unsaved`] for retry.
-    pub fn complete_save(
+    /// Applies one save attempt outcome to the matching entry ONLY if `token` is still active,
+    /// writing the result into `out` and reusing `out`'s existing string capacities.
+    pub fn complete_save_into(
         &mut self,
         name: &str,
         token: SaveToken,
         outcome: CaptureSaveOutcome,
-    ) -> SavedCaptureNote {
+        out: &mut SavedCaptureNote,
+    ) {
         let idx = self
             .entries
             .iter()
             .position(|e| e.work.instance_id() == token.instance_id)
             .or_else(|| self.entries.iter().position(|e| e.name == name));
-        let entry = idx.and_then(|i| self.entries.get_mut(i));
-
-        let Some(entry) = entry else {
-            return match outcome {
-                CaptureSaveOutcome::Durable(path) => SavedCaptureNote {
-                    name: String::from(name),
-                    bytes: 0,
-                    persisted_path: Some(path),
-                    persist_error: None,
-                },
-                CaptureSaveOutcome::Volatile(err) | CaptureSaveOutcome::Failed(err) => {
-                    SavedCaptureNote {
-                        name: String::from(name),
-                        bytes: 0,
-                        persisted_path: None,
-                        persist_error: Some(err),
-                    }
+        let Some(entry) = idx.and_then(|i| self.entries.get_mut(i)) else {
+            out.name.clear();
+            out.name.push_str(name);
+            out.bytes = 0;
+            match outcome {
+                CaptureSaveOutcome::Durable(path) => {
+                    out.persisted_path = Some(path);
+                    out.persist_error = None;
                 }
-            };
+                CaptureSaveOutcome::Volatile(err) | CaptureSaveOutcome::Failed(err) => {
+                    out.persisted_path = None;
+                    out.persist_error = Some(err);
+                }
+            }
+            return;
         };
 
         let work_outcome = match &outcome {
@@ -574,12 +686,8 @@ impl CaptureStore {
             CaptureSaveOutcome::Failed(_) => SaveOutcome::Failed,
         };
         if !entry.work.finish_save(token, work_outcome) {
-            return SavedCaptureNote {
-                name: entry.name.clone(),
-                bytes: entry.size_bytes,
-                persisted_path: entry.persisted_path.clone(),
-                persist_error: entry.persist_error.clone(),
-            };
+            set_note_from_entry(out, entry);
+            return;
         }
 
         entry.in_flight = false;
@@ -593,17 +701,28 @@ impl CaptureStore {
                 entry.persist_error = Some(reason);
             }
         }
-        SavedCaptureNote {
-            name: entry.name.clone(),
-            bytes: entry.size_bytes,
-            persisted_path: entry.persisted_path.clone(),
-            persist_error: entry.persist_error.clone(),
-        }
+        set_note_from_entry(out, entry);
     }
 
-    /// Starts fresh [`SaveToken`] attempts for every RAM-only capture that is not already in flight.
-    pub fn begin_retries(&mut self) -> Vec<PendingCapture> {
-        let mut out = Vec::new();
+    /// Applies one save attempt outcome to the matching entry ONLY if `token` is still active.
+    ///
+    /// Transitions [`WorkState`] to [`WorkState::Saved`] strictly on [`CaptureSaveOutcome::Durable`].
+    /// Failed or volatile attempts leave pending RAM bytes intact in [`WorkState::Unsaved`] for retry.
+    pub fn complete_save(
+        &mut self,
+        name: &str,
+        token: SaveToken,
+        outcome: CaptureSaveOutcome,
+    ) -> SavedCaptureNote {
+        let mut out = SavedCaptureNote::default();
+        self.complete_save_into(name, token, outcome, &mut out);
+        out
+    }
+
+    /// Collects fresh [`SaveToken`] attempts for every RAM-only capture not already in flight into
+    /// `out` (`out` is cleared first, reusing outer vector capacity).
+    pub fn begin_retries_into(&mut self, out: &mut Vec<PendingCapture>) {
+        out.clear();
         for entry in &mut self.entries {
             if entry.persisted_path.is_some() || entry.in_flight {
                 continue;
@@ -621,6 +740,12 @@ impl CaptureStore {
                 token,
             });
         }
+    }
+
+    /// Starts fresh [`SaveToken`] attempts for every RAM-only capture that is not already in flight.
+    pub fn begin_retries(&mut self) -> Vec<PendingCapture> {
+        let mut out = Vec::new();
+        self.begin_retries_into(&mut out);
         out
     }
 
@@ -693,6 +818,25 @@ impl CaptureStore {
     pub fn find_by_name(&self, name: &str) -> Option<&CaptureEntry> {
         self.entries.iter().rev().find(|e| e.name == name)
     }
+}
+
+fn set_note_str(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(buf), Some(s)) => {
+            buf.clear();
+            buf.push_str(s);
+        }
+        (dst @ None, Some(s)) => *dst = Some(String::from(s)),
+        (dst, None) => *dst = None,
+    }
+}
+
+fn set_note_from_entry(out: &mut SavedCaptureNote, entry: &CaptureEntry) {
+    out.name.clear();
+    out.name.push_str(&entry.name);
+    out.bytes = entry.size_bytes;
+    set_note_str(&mut out.persisted_path, entry.persisted_path.as_deref());
+    set_note_str(&mut out.persist_error, entry.persist_error.as_deref());
 }
 
 fn strip_collision_seq_suffix(stem: &str) -> &str {

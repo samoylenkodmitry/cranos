@@ -1,12 +1,15 @@
 use alloc::format;
 use alloc::string::String;
 
-use cranos_runtime::memory_pressure_policy::{
-    MAX_RECLAIM_ACTIONS, MEMORY_PRESSURE_VERSION, MemoryPressurePolicy,
-    MemoryPressureSelftestReport, MemorySnapshot, PressureState, ReclaimAction, TenantId,
-    TenantMemoryInfo, TenantRole, evaluate_pressure_into, run_selftest,
+use cranos_runtime::fb_kvm_stream_hotpath::{
+    MemoryPressureKernelStatusView, write_memory_pressure_kernel_selftest_json,
+    write_memory_pressure_kernel_status_json,
 };
-use serde_json::{Value, json};
+use cranos_runtime::memory_pressure_policy::{
+    MAX_RECLAIM_ACTIONS, MemoryPressurePolicy, MemoryPressureSelftestReport, MemorySnapshot,
+    PressureState, ReclaimAction, TenantId, TenantMemoryInfo, TenantRole, evaluate_pressure_into,
+    run_selftest,
+};
 
 use crate::mem;
 use crate::sync::SpinMutex;
@@ -42,16 +45,6 @@ impl KernelMemoryPressureState {
 
 static MEMORY_PRESSURE_STATE: SpinMutex<KernelMemoryPressureState> =
     SpinMutex::new(KernelMemoryPressureState::new());
-
-fn report_json(r: MemoryPressureSelftestReport) -> Value {
-    json!({
-        "hysteresis_verified": r.hysteresis_verified,
-        "staged_reclaim_verified": r.staged_reclaim_verified,
-        "balloon_floor_verified": r.balloon_floor_verified,
-        "system_oom_immunity_verified": r.system_oom_immunity_verified,
-        "codec_verified": r.codec_verified,
-    })
-}
 
 pub(crate) fn status_json() -> String {
     let stats = mem::stats();
@@ -142,44 +135,23 @@ pub(crate) fn status_json() -> String {
         )
     };
 
-    let body = json!({
-        "ok": true,
-        "version": MEMORY_PRESSURE_VERSION,
-        "snapshot": {
-            "total_ram_mib": snapshot.total_ram_mib,
-            "free_ram_mib": snapshot.free_ram_mib,
-            "free_pct_tenths": snapshot.free_pct_tenths(),
-            "model_arena_used_mib": model_mib,
-            "guest_ram_used_mib": guests_mib,
+    let mut out = String::new();
+    let mut report_scratch = String::new();
+    write_memory_pressure_kernel_status_json(
+        &mut out,
+        &mut report_scratch,
+        &MemoryPressureKernelStatusView {
+            snapshot,
+            model_arena_used_mib: model_mib,
+            guest_ram_used_mib: guests_mib,
+            pressure,
+            eval,
+            policy,
+            selftest_runs: runs,
+            last_report: last,
         },
-        "state": {
-            "tier": pressure.tier().as_str(),
-            "transitions": pressure.transitions(),
-            "oom_terminations_planned": pressure.oom_terminations_planned(),
-            "unkillable_exhaustions": pressure.unkillable_exhaustions(),
-            "planned_actions": eval.map_or(0, |r| r.action_count),
-            "deficit_mib": eval.map_or(0, |r| r.deficit_mib),
-            "critical_unkillable_exhaustion": eval.is_some_and(|r| r.critical_unkillable_exhaustion),
-        },
-        "policy": {
-            "elevated_enter_pct": policy.elevated_enter_pct,
-            "elevated_exit_pct": policy.elevated_exit_pct,
-            "high_enter_pct": policy.high_enter_pct,
-            "high_exit_pct": policy.high_exit_pct,
-            "critical_enter_pct": policy.critical_enter_pct,
-            "critical_exit_pct": policy.critical_exit_pct,
-            "max_compressed_pool_pct": policy.max_compressed_pool_pct,
-            "default_balloon_floor_pct": policy.default_balloon_floor_pct,
-            "max_reclaim_actions": policy.max_reclaim_actions,
-            "allow_compression": policy.allow_compression,
-        },
-        "selftest": {
-            "runs": runs,
-            "last": last.map(report_json),
-        },
-    })
-    .to_string();
-    format!("{body}\n")
+    );
+    out
 }
 
 pub(crate) fn selftest_json() -> Result<String, String> {
@@ -190,12 +162,8 @@ pub(crate) fn selftest_json() -> Result<String, String> {
         guard.last_report = Some(report);
         guard.selftest_runs
     };
-    let body = json!({
-        "ok": true,
-        "version": MEMORY_PRESSURE_VERSION,
-        "selftest_runs": runs,
-        "report": report_json(report),
-    })
-    .to_string();
-    Ok(format!("{body}\n"))
+    let mut out = String::new();
+    let mut report_scratch = String::new();
+    write_memory_pressure_kernel_selftest_json(&mut out, &mut report_scratch, runs, &report);
+    Ok(out)
 }

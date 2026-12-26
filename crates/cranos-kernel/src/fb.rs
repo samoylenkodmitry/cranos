@@ -26,6 +26,10 @@ use cranos_runtime::bar1_console::{
     Bar1AccessState, Bar1ConsoleLifecycle, ConsoleGeometry, PANEL_SAMPLE_COUNT, PanelSnapshot,
     TU106_ZERO_FB_SHIFT_BYTES, bar1_pixel_word_offset, clip_bar1_row_words,
 };
+use cranos_runtime::fb_kvm_stream_hotpath::{
+    FB_CURSOR_H, FB_CURSOR_MASK, FB_CURSOR_W, PixelRect, RfbPixelFormat, ShadowCursorOverlay,
+    ShadowFrameView, encode_rect_rfb_into, encode_shadow_bmp_into, tile_hash_shadow,
+};
 use cranos_runtime::host_desktop::{CursorSnapshot, DesktopPixelFormat};
 
 use crate::sync::SpinMutex;
@@ -2005,28 +2009,9 @@ pub fn diag_strip(fraction_of_8: u32, color_xrgb: u32, height: u32) {
     }
 }
 
-const CURSOR_W: usize = 12;
-const CURSOR_H: usize = 16;
-
-// 1 = black outline, 2 = white fill, 0 = transparent
-const CURSOR_MASK: [[u8; CURSOR_W]; CURSOR_H] = [
-    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0],
-    [1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0],
-    [1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0],
-    [1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0],
-    [1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0],
-    [1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0],
-    [1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 0],
-    [1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0, 0],
-    [1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0, 0],
-    [1, 1, 0, 0, 1, 2, 2, 1, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0],
-];
+const CURSOR_W: usize = FB_CURSOR_W;
+const CURSOR_H: usize = FB_CURSOR_H;
+const CURSOR_MASK: &[[u8; CURSOR_W]; CURSOR_H] = &FB_CURSOR_MASK;
 
 pub struct Framebuffer {
     ptr: *mut u32,
@@ -2111,34 +2096,18 @@ impl Framebuffer {
     }
 
     #[inline]
-    fn unpack_rgb(&self, px: u32) -> (u8, u8, u8) {
-        match self.format {
-            PixelFormat::Bgrx8 => (((px >> 16) & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, (px & 0xFF) as u8),
-            PixelFormat::Rgbx8 => ((px & 0xFF) as u8, ((px >> 8) & 0xFF) as u8, ((px >> 16) & 0xFF) as u8),
+    fn shadow_frame_view(&self) -> ShadowFrameView<'_> {
+        ShadowFrameView {
+            shadow: &self.shadow,
+            width: self.width,
+            height: self.height,
+            is_bgrx: self.format == PixelFormat::Bgrx8,
+            cursor: ShadowCursorOverlay {
+                drawn: self.cursor_drawn,
+                x: self.cursor_x,
+                y: self.cursor_y,
+            },
         }
-    }
-
-    #[inline]
-    fn sample_with_cursor(&self, x: usize, y: usize) -> (u8, u8, u8) {
-        if self.cursor_drawn {
-            let cx = self.cursor_x as usize;
-            let cy = self.cursor_y as usize;
-            if x >= cx && y >= cy {
-                let rx = x - cx;
-                let ry = y - cy;
-                if rx < CURSOR_W && ry < CURSOR_H {
-                    let m = CURSOR_MASK[ry][rx];
-                    if m == 1 {
-                        return (8, 12, 20);
-                    } else if m == 2 {
-                        return (248, 250, 252);
-                    }
-                }
-            }
-        }
-        let idx = y * (self.width as usize) + x;
-        let px = self.shadow.get(idx).copied().unwrap_or(0);
-        self.unpack_rgb(px)
     }
 
     #[inline]
@@ -2603,73 +2572,9 @@ pub fn encode_screen_bmp(scale: u32) -> Option<Vec<u8>> {
         return None;
     }
     let fb = unsafe { &*ptr };
-    if fb.width == 0 || fb.height == 0 || fb.shadow.len() != (fb.width as usize) * (fb.height as usize) {
-        return None;
-    }
-    let sc = match scale {
-        1 => 1usize,
-        4 => 4usize,
-        _ => 2usize,
-    };
-    let out_w = (fb.width as usize / sc).max(1);
-    let out_h = (fb.height as usize / sc).max(1);
-    let row_bytes = (out_w * 3 + 3) & !3;
-    let pixel_bytes = row_bytes * out_h;
-    let file_size = 54 + pixel_bytes;
-
-    let mut bmp = Vec::with_capacity(file_size);
-    // BITMAPFILEHEADER (14 bytes)
-    bmp.extend_from_slice(b"BM");
-    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&54u32.to_le_bytes());
-    // BITMAPINFOHEADER (40 bytes)
-    bmp.extend_from_slice(&40u32.to_le_bytes());
-    bmp.extend_from_slice(&(out_w as i32).to_le_bytes());
-    bmp.extend_from_slice(&(out_h as i32).to_le_bytes());
-    bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
-    bmp.extend_from_slice(&24u16.to_le_bytes()); // 24bpp BGR
-    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
-    bmp.extend_from_slice(&2835u32.to_le_bytes());
-    bmp.extend_from_slice(&2835u32.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-    bmp.extend_from_slice(&0u32.to_le_bytes());
-
-    let pad = row_bytes - out_w * 3;
-    let area = (sc * sc) as u32;
-    let half = area / 2;
-    for oy in (0..out_h).rev() {
-        let sy = oy * sc;
-        for ox in 0..out_w {
-            let sx = ox * sc;
-            let (r, g, b) = if sc == 1 {
-                fb.sample_with_cursor(sx, sy)
-            } else {
-                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
-                for dy in 0..sc {
-                    for dx in 0..sc {
-                        let (pr, pg, pb) = fb.sample_with_cursor(sx + dx, sy + dy);
-                        sr += pr as u32;
-                        sg += pg as u32;
-                        sb += pb as u32;
-                    }
-                }
-                (
-                    ((sr + half) / area) as u8,
-                    ((sg + half) / area) as u8,
-                    ((sb + half) / area) as u8,
-                )
-            };
-            bmp.push(b);
-            bmp.push(g);
-            bmp.push(r);
-        }
-        for _ in 0..pad {
-            bmp.push(0);
-        }
-    }
-    Some(bmp)
+    let view = fb.shadow_frame_view();
+    let mut bmp = Vec::new();
+    encode_shadow_bmp_into(&view, scale, &mut bmp).then_some(bmp)
 }
 
 /// Computes a fast content hash over a tile `(tx, ty, tw, th)` in the RAM shadow framebuffer,
@@ -2680,32 +2585,8 @@ pub fn tile_hash(tx: u32, ty: u32, tw: u32, th: u32) -> u64 {
         return 0;
     }
     let fb = unsafe { &*ptr };
-    let w = fb.width as usize;
-    let h = fb.height as usize;
-    if fb.shadow.len() != w * h {
-        return 0;
-    }
-    let x0 = (tx as usize).min(w);
-    let y0 = (ty as usize).min(h);
-    let x1 = (tx as usize + tw as usize).min(w);
-    let y1 = (ty as usize + th as usize).min(h);
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for y in y0..y1 {
-        let row = &fb.shadow[y * w + x0..y * w + x1];
-        for &px in row {
-            hash ^= px as u64;
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    if fb.cursor_drawn {
-        let cx = fb.cursor_x as usize;
-        let cy = fb.cursor_y as usize;
-        if cx < x1 && cx + CURSOR_W > x0 && cy < y1 && cy + CURSOR_H > y0 {
-            hash ^= ((cx as u64) << 32) | (cy as u64) | 0xA5A5_0000_0000_0000;
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    hash
+    let view = fb.shadow_frame_view();
+    tile_hash_shadow(&view, PixelRect { x: tx, y: ty, w: tw, h: th })
 }
 
 /// Encodes a framebuffer rectangle directly into the VNC client's negotiated RFB PixelFormat.
@@ -2730,103 +2611,20 @@ pub fn encode_rect_rfb(
         return;
     }
     let fb = unsafe { &*ptr };
-    let fw = fb.width as usize;
-    let fh = fb.height as usize;
-    if fb.shadow.len() != fw * fh {
-        return;
-    }
-    let x0 = (x as usize).min(fw);
-    let y0 = (y as usize).min(fh);
-    let x1 = (x as usize + w as usize).min(fw);
-    let y1 = (y as usize + h as usize).min(fh);
-
-    // Fast path: 32bpp little-endian BGRX (r=16, g=8, b=0, max=255)
-    let fast_bgrx = bpp == 32
-        && !big_endian
-        && r_max == 255
-        && g_max == 255
-        && b_max == 255
-        && r_shift == 16
-        && g_shift == 8
-        && b_shift == 0;
-    let rect_w = x1 - x0;
-    let rect_h = y1 - y0;
-    if rect_w == 0 || rect_h == 0 {
-        return;
-    }
-    let bytes_per_px = (bpp as usize / 8).max(1);
-    out.reserve(rect_w * rect_h * bytes_per_px);
-
-    if fast_bgrx {
-        let old_len = out.len();
-        out.resize(old_len + rect_w * rect_h * 4, 0);
-        let (dst_chunks, _) = out[old_len..].as_chunks_mut::<4>();
-        let is_bgrx = fb.format == PixelFormat::Bgrx8;
-        let cx = fb.cursor_x as usize;
-        let cy = fb.cursor_y as usize;
-        let cursor_in_x = fb.cursor_drawn && cx < x1 && cx + CURSOR_W > x0;
-        for row_i in 0..rect_h {
-            let py = y0 + row_i;
-            let dst_row = &mut dst_chunks[row_i * rect_w..(row_i + 1) * rect_w];
-            let src_row = &fb.shadow[py * fw + x0..py * fw + x1];
-            if is_bgrx {
-                for (&px, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-                    *dst = (px & 0x00FF_FFFF).to_le_bytes();
-                }
-            } else {
-                for (&px, dst) in src_row.iter().zip(dst_row.iter_mut()) {
-                    *dst = [
-                        ((px >> 16) & 0xFF) as u8,
-                        ((px >> 8) & 0xFF) as u8,
-                        (px & 0xFF) as u8,
-                        0,
-                    ];
-                }
-            }
-            if cursor_in_x && py >= cy && py < cy + CURSOR_H {
-                let ry = py - cy;
-                let rx_start = x0.saturating_sub(cx);
-                let rx_end = (x1 - cx).min(CURSOR_W);
-                for rx in rx_start..rx_end {
-                    let m = CURSOR_MASK[ry][rx];
-                    if m == 1 {
-                        dst_row[cx + rx - x0] = [20, 12, 8, 0];
-                    } else if m == 2 {
-                        dst_row[cx + rx - x0] = [252, 250, 248, 0];
-                    }
-                }
-            }
-        }
-        return;
-    }
-
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let (r, g, b) = fb.sample_with_cursor(px, py);
-            let rv = ((r as u32 * r_max as u32 + 127) / 255) << (r_shift & 31);
-            let gv = ((g as u32 * g_max as u32 + 127) / 255) << (g_shift & 31);
-            let bv = ((b as u32 * b_max as u32 + 127) / 255) << (b_shift & 31);
-            let val = rv | gv | bv;
-            match bpp {
-                32 => {
-                    let bs = if big_endian {
-                        val.to_be_bytes()
-                    } else {
-                        val.to_le_bytes()
-                    };
-                    out.extend_from_slice(&bs);
-                }
-                16 => {
-                    let v16 = val as u16;
-                    let bs = if big_endian {
-                        v16.to_be_bytes()
-                    } else {
-                        v16.to_le_bytes()
-                    };
-                    out.extend_from_slice(&bs);
-                }
-                _ => out.push(val as u8),
-            }
-        }
-    }
+    let view = fb.shadow_frame_view();
+    encode_rect_rfb_into(
+        &view,
+        PixelRect { x, y, w, h },
+        RfbPixelFormat {
+            bpp,
+            big_endian,
+            r_max,
+            g_max,
+            b_max,
+            r_shift,
+            g_shift,
+            b_shift,
+        },
+        out,
+    );
 }

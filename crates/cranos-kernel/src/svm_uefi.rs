@@ -117,6 +117,11 @@ const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop sta
 /// A key or a packet for the guest wakes no core, so the guest looks for them after this time.
 const LONGEST_REST_NS: u64 = 1_000_000;
 const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
+/// The guest waits long for a lock. The answer needs no work.
+const HV_CALL_NOTIFY_LONG_SPIN_WAIT: u16 = 0x0008;
+const HV_STATUS_INVALID_HYPERCALL_CODE: u64 = 2;
+/// Windows knows fewer calls. A faulty guest could try all numbers.
+const MOST_HYPERCALLS: usize = 32;
 const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
 const NET_RX_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz active-loop RX poll; HLT/refill polls immediately
 const NET_RX_BURST_MAX: usize = 16;
@@ -525,6 +530,7 @@ struct UefiStatus {
     bugcheck_data: Vec<u64>,
     nvme_pci_summary: String,
     nvme_trace_tail: Vec<String>,
+    hypercalls: Vec<(u16, u64)>,
     trace_tail: String,
     debug_tail: String,
     serial_tail: String,
@@ -629,6 +635,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     bugcheck_data: Vec::new(),
     nvme_pci_summary: String::new(),
     nvme_trace_tail: Vec::new(),
+    hypercalls: Vec::new(),
     trace_tail: String::new(),
     debug_tail: String::new(),
     serial_tail: String::new(),
@@ -875,6 +882,10 @@ pub fn status_json() -> String {
             String::from("nvme_trace_tail"),
             serde_json::json!(st.nvme_trace_tail),
         );
+        obj.insert(
+            String::from("hypercalls"),
+            serde_json::json!(st.hypercalls),
+        );
         obj.insert(String::from("trace_tail"), serde_json::json!(st.trace_tail));
         obj.insert(String::from("debug_tail"), serde_json::json!(st.debug_tail));
         obj.insert(String::from("serial_tail"), serde_json::json!(st.serial_tail));
@@ -1041,6 +1052,8 @@ struct Guest<'a> {
     debug_out: Vec<u8>,
     trace_log: Vec<String>,
     nvme_trace: Vec<String>,
+    /// The numbers of the calls to Hyper-V and how often the guest made each of them.
+    hypercalls: Vec<(u16, u64)>,
     frames_presented: u64,
     fb_blits_skipped: u64,
     exits: u64,
@@ -2770,6 +2783,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         debug_out: Vec::new(),
         trace_log: Vec::new(),
         nvme_trace: Vec::new(),
+        hypercalls: Vec::new(),
         frames_presented: 0,
         fb_blits_skipped: 0,
         exits: 0,
@@ -3532,11 +3546,15 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                 handle_guest_xsetbv(vmcb, &p.regs, host_xsave, &mut p.xcr0);
             },
             VMEXIT_VMMCALL => {
-                let call_code = (p.regs.rcx & 0xFFFF) as u16;
-                let hv_status: u64 = match call_code {
-                    0x0002 | 0x0003 | 0x0008 | 0x0012 | 0x0013 | 0x0014 | 0x0015 | 0x0016 => 0,
-                    _ => 0x0002,
-                };
+                let call = (p.regs.rcx & 0xFFFF) as u16;
+                match s.hypercalls.iter().position(|(known, _)| *known == call) {
+                    Some(at) => s.hypercalls[at].1 += 1,
+                    None if s.hypercalls.len() < MOST_HYPERCALLS => s.hypercalls.push((call, 1)),
+                    None => {}
+                }
+                // CranOS offers the guest no other call. An answer "done" without the work would lose a flush
+                // or an interrupt for another processor.
+                let hv_status = if call == HV_CALL_NOTIFY_LONG_SPIN_WAIT { 0 } else { HV_STATUS_INVALID_HYPERCALL_CODE };
                 if hv_status != 0 {
                     push_trace(
                         trace_log,
@@ -5218,6 +5236,7 @@ impl Guest<'_> {
             view.apply_scalars(&mut st, &snap);
             if all || now_ns.saturating_sub(self.last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS {
                 view.apply_debug(&mut st, self.last_rip);
+                st.hypercalls.clone_from(&self.hypercalls);
                 self.last_debug_snap_ns = now_ns;
             }
         }

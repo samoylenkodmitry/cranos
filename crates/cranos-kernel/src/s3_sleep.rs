@@ -23,14 +23,17 @@ use cranos_runtime::acpi_sleep::{
     PowerPorts, S3_WAKE_MAGIC, S3_WAKE_STATE_OFFSET, S3_WAKE_WOKE_FLAG_OFFSET, SleepType,
     build_s3_trampoline, build_s3_writes, select_trampoline_page,
 };
+use cranos_runtime::xapian_hwid_hotpath::{
+    S3StatusJsonView, write_s3_blocker_reason_into, write_s3_blockers_json, write_s3_status_json,
+};
 
 use crate::acpi::{self, S3Plan};
 use crate::pci::inw;
 use crate::sync::SpinMutex;
 use crate::{
     ahci, buttons, core_tls, cpu, fat32, fb, forensics, gdt, hda, hw_watchdog, i2c_hid, idt, iommu,
-    kprintln, local_time, net, nvgpu, nvme, power, ps2, serial, smp, svm, svm_smp, svm_uefi, tools,
-    wifi, xhci,
+    kprintln, local_time, net, nvgpu, nvme, power, ps2, serial, smp, svm, svm_smp, svm_uefi, wifi,
+    xhci,
 };
 
 static PML4_PHYS: AtomicU64 = AtomicU64::new(0);
@@ -180,16 +183,9 @@ pub struct S3Reject {
 
 /// Formats a slice of blocker identifiers as a JSON string array.
 pub fn blockers_json(blockers: &[&str]) -> String {
-    let mut out = String::from("[");
-    for (i, b) in blockers.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        out.push_str(b);
-        out.push('"');
-    }
-    out.push(']');
+    let cap: usize = 2 + blockers.iter().map(|b| b.len() + 3).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    write_s3_blockers_json(&mut out, blockers);
     out
 }
 
@@ -227,19 +223,19 @@ pub fn take_resume_repaint() -> bool {
 fn find_low_trampoline_page(facs_phys: Option<u64>) -> Option<u32> {
     let map = forensics::memory_map_snapshot();
     let mut regions: Vec<(u64, u64, bool)> = Vec::new();
-    let mut forbidden: Vec<u64> = Vec::with_capacity(8);
     // Avoid page 0 (IVT/BDA) and SMP startup pages (0x7000 mailbox, 0x8000 AP trampoline).
-    forbidden.push(0x0000);
-    forbidden.push(0x7000);
-    forbidden.push(0x8000);
+    let mut forbidden = [0x0000u64, 0x7000, 0x8000, 0, 0];
+    let mut forbidden_len = 3usize;
     let rsdp = RSDP_PHYS.load(Ordering::Acquire);
     if rsdp != 0 && rsdp < 0x10_0000 {
-        forbidden.push(rsdp & !0xFFF);
+        forbidden[forbidden_len] = rsdp & !0xFFF;
+        forbidden_len += 1;
     }
     if let Some(facs) = facs_phys
         && facs < 0x10_0000
     {
-        forbidden.push(facs & !0xFFF);
+        forbidden[forbidden_len] = facs & !0xFFF;
+        forbidden_len += 1;
     }
     for (start, len, kind) in map {
         if start >= 0x10_0000 {
@@ -251,7 +247,7 @@ fn find_low_trampoline_page(facs_phys: Option<u64>) -> Option<u32> {
             regions.push((start, len, false));
         }
     }
-    select_trampoline_page(&regions, &forbidden)
+    select_trampoline_page(&regions, &forbidden[..forbidden_len])
 }
 
 fn collect_active_blockers() -> Vec<&'static str> {
@@ -310,7 +306,9 @@ pub fn probe() -> S3Probe {
     let reason = if let Some(err) = hw_err {
         Some(String::from(err))
     } else if !active_blockers.is_empty() {
-        Some(format!("blocked by active workload: {}", active_blockers.join(", ")))
+        let mut msg = String::with_capacity(32 + active_blockers.len() * 20);
+        write_s3_blocker_reason_into(&active_blockers, &mut msg);
+        Some(msg)
     } else {
         None
     };
@@ -360,53 +358,34 @@ pub fn preflight_check() -> Result<S3Preflight, S3Reject> {
 pub fn status_json() -> String {
     let p = probe();
     let m = METRICS.lock();
-    let opt_hex16 = |v: Option<u16>| {
-        v.map_or_else(|| String::from("null"), |n| format!("\"{:#x}\"", n))
-    };
-    let opt_hex64 = |v: Option<u64>| {
-        v.map_or_else(|| String::from("null"), |n| format!("\"{:#x}\"", n))
-    };
-    let opt_u64 = |v: Option<u64>| {
-        v.map_or_else(|| String::from("null"), |n| format!("{n}"))
-    };
-    let opt_u8 = |v: Option<u8>| {
-        v.map_or_else(|| String::from("null"), |n| format!("{n}"))
-    };
-    let reason = p.reason.as_deref().map_or_else(
-        || String::from("null"),
-        |r| format!("\"{}\"", tools::json_escape(r)),
-    );
-    let blockers = blockers_json(&p.active_blockers);
-    let last_result = if m.last_result.is_empty() {
-        "never"
-    } else {
-        m.last_result.as_str()
-    };
     let locked = crate::lock_screen::is_locked();
-    format!(
-        "{{\"supported\":{},\"ready\":{},\"reason\":{},\"locked\":{},\"pm1a_cnt\":{},\"pm1b_cnt\":{},\"pm1a_sts\":{},\"pm1b_sts\":{},\"s3_slp_typ_a\":{},\"s3_slp_typ_b\":{},\"facs_addr\":{},\"facs_valid\":{},\"facs_version\":{},\"trampoline_phys\":{},\"pml4_phys\":\"{:#x}\",\"active_blockers\":{},\"sleep_count\":{},\"last_woke_via_trampoline\":{},\"last_resume_ms\":{},\"last_quiesce_ms\":{},\"last_result\":\"{}\"}}\n",
-        p.supported,
-        p.ready,
-        reason,
-        locked,
-        opt_hex16(p.ports.map(|pp| pp.control_a)),
-        opt_hex16(p.ports.and_then(|pp| pp.control_b)),
-        opt_hex16(p.ports.and_then(|pp| pp.status_a)),
-        opt_hex16(p.ports.and_then(|pp| pp.status_b)),
-        opt_u8(p.sleep.map(|s| s.a)),
-        opt_u8(p.sleep.map(|s| s.b)),
-        opt_hex64(p.facs_phys),
-        p.facs_version.is_some(),
-        opt_u8(p.facs_version),
-        opt_hex64(p.trampoline_phys.map(u64::from)),
-        p.pml4_phys,
-        blockers,
-        m.sleep_count,
-        m.last_woke_via_trampoline,
-        opt_u64(m.last_resume_ms),
-        opt_u64(m.last_quiesce_ms),
-        tools::json_escape(last_result),
-    )
+    let mut out = String::with_capacity(512);
+    write_s3_status_json(
+        &mut out,
+        &S3StatusJsonView {
+            supported: p.supported,
+            ready: p.ready,
+            reason: p.reason.as_deref(),
+            locked,
+            pm1a_cnt: p.ports.map(|pp| pp.control_a),
+            pm1b_cnt: p.ports.and_then(|pp| pp.control_b),
+            pm1a_sts: p.ports.and_then(|pp| pp.status_a),
+            pm1b_sts: p.ports.and_then(|pp| pp.status_b),
+            s3_slp_typ_a: p.sleep.map(|s| s.a),
+            s3_slp_typ_b: p.sleep.map(|s| s.b),
+            facs_addr: p.facs_phys,
+            facs_version: p.facs_version,
+            trampoline_phys: p.trampoline_phys,
+            pml4_phys: p.pml4_phys,
+            active_blockers: &p.active_blockers,
+            sleep_count: m.sleep_count,
+            last_woke_via_trampoline: m.last_woke_via_trampoline,
+            last_resume_ms: m.last_resume_ms,
+            last_quiesce_ms: m.last_quiesce_ms,
+            last_result: m.last_result.as_str(),
+        },
+    );
+    out
 }
 
 /// Validates and runs a full fail-closed ACPI S3 suspend and hardware resume cycle on BSP.

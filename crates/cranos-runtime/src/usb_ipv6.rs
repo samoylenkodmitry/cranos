@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Pure `no_std` bare-metal IPv6 link-local (`fe80::`) + ICMPv6 NDP + UDP + TCP stack
 //! for direct USB 3.0 CDC-NCM communication with wired VR headsets (e.g. Meta Quest 3)
 //! without booting any Linux networking VM.
@@ -50,9 +51,7 @@ const MAX_NEIGHBORS: usize = 8;
 const MAX_TX_FRAMES: usize = 512;
 
 /// Link-local all-nodes IPv6 multicast address (`ff02::1`).
-pub const IPV6_ALL_NODES: [u8; 16] = [
-    0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-];
+pub const IPV6_ALL_NODES: [u8; 16] = [0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
 /// Derives a locally-administered unicast host MAC strictly distinct from `device_mac`.
 pub const fn derive_host_mac(device_mac: [u8; 6]) -> [u8; 6] {
@@ -112,27 +111,55 @@ pub fn ipv6_upper_checksum(
     next_hdr: u8,
     payload: &[u8],
 ) -> u16 {
-    let mut sum: u32 = 0;
-    let add_slice = |sum: &mut u32, bytes: &[u8]| {
-        let mut i = 0usize;
-        while i + 1 < bytes.len() {
-            *sum += u32::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-            i += 2;
-        }
-        if i < bytes.len() {
-            *sum += u32::from(bytes[i]) << 8;
-        }
-    };
-    add_slice(&mut sum, &src_ip);
-    add_slice(&mut sum, &dst_ip);
-    let len_be = (payload.len() as u32).to_be_bytes();
-    add_slice(&mut sum, &len_be);
-    add_slice(&mut sum, &[0, 0, 0, next_hdr]);
-    add_slice(&mut sum, payload);
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
+    let mut total: u64 = u64::from(next_hdr) + u64::from(payload.len() as u32);
+    for pair in src_ip.as_chunks::<2>().0 {
+        total += u64::from(u16::from_be_bytes(*pair));
     }
-    !(sum as u16)
+    for pair in dst_ip.as_chunks::<2>().0 {
+        total += u64::from(u16::from_be_bytes(*pair));
+    }
+    let (pairs, rem) = payload.as_chunks::<2>();
+    // 32,768 pairs * 65,535 < 2^31 < u32::MAX, so `s` never wraps while staying NEON-vectorizable.
+    for block in pairs.chunks(32768) {
+        let mut s = 0u32;
+        for pair in block {
+            s += u32::from(u16::from_be_bytes(*pair));
+        }
+        total += u64::from(s);
+    }
+    if let Some(&b) = rem.first() {
+        total += u64::from(b) << 8;
+    }
+    while (total >> 16) != 0 {
+        total = (total & 0xFFFF) + (total >> 16);
+    }
+    !(total as u16)
+}
+
+/// Borrowed inbound application event produced by [`UsbIpv6Stack::handle_frame_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbIpv6EventRef<'a> {
+    Udp {
+        src_ip: [u8; 16],
+        src_mac: [u8; 6],
+        src_port: u16,
+        dst_port: u16,
+        payload: &'a [u8],
+    },
+    TcpAccepted {
+        conn_id: u32,
+        peer_ip: [u8; 16],
+        peer_mac: [u8; 6],
+        peer_port: u16,
+        local_port: u16,
+    },
+    TcpData {
+        conn_id: u32,
+        data: &'a [u8],
+    },
+    TcpClosed {
+        conn_id: u32,
+    },
 }
 
 /// Inbound application event produced by [`UsbIpv6Stack::handle_frame`].
@@ -241,7 +268,8 @@ pub struct UsbIpv6Stack {
     tcp_listen_port: u16,
     next_conn_id: u32,
     isn_counter: u32,
-    neighbors: Vec<([u8; 16], [u8; 6])>,
+    neighbors: [([u8; 16], [u8; 6]); MAX_NEIGHBORS],
+    neighbor_len: usize,
     conns: [TcpConn; MAX_TCP_CONNS],
     tx_frames: VecDeque<Vec<u8>>,
     events: VecDeque<UsbIpv6Event>,
@@ -261,7 +289,8 @@ impl UsbIpv6Stack {
             tcp_listen_port,
             next_conn_id: 1,
             isn_counter: 0x4352_5636,
-            neighbors: Vec::new(),
+            neighbors: [([0; 16], [0; 6]); MAX_NEIGHBORS],
+            neighbor_len: 0,
             conns: core::array::from_fn(|_| TcpConn::new()),
             tx_frames: VecDeque::new(),
             events: VecDeque::new(),
@@ -278,7 +307,7 @@ impl UsbIpv6Stack {
 
     /// Looks up a cached Ethernet MAC for a link-local IPv6 peer.
     pub fn lookup_neighbor(&self, ip: [u8; 16]) -> Option<[u8; 6]> {
-        self.neighbors
+        self.neighbors[..self.neighbor_len]
             .iter()
             .find(|&&(nip, _)| nip == ip)
             .map(|&(_, mac)| mac)
@@ -288,14 +317,19 @@ impl UsbIpv6Stack {
         if ip == [0; 16] || ip[0] == 0xFF || (mac[0] & 0x01) != 0 {
             return;
         }
-        if let Some(entry) = self.neighbors.iter_mut().find(|(nip, _)| *nip == ip) {
-            entry.1 = mac;
-            return;
+        for entry in &mut self.neighbors[..self.neighbor_len] {
+            if entry.0 == ip {
+                entry.1 = mac;
+                return;
+            }
         }
-        if self.neighbors.len() >= MAX_NEIGHBORS {
-            self.neighbors.remove(0);
+        if self.neighbor_len < MAX_NEIGHBORS {
+            self.neighbors[self.neighbor_len] = (ip, mac);
+            self.neighbor_len += 1;
+        } else {
+            self.neighbors.copy_within(1..MAX_NEIGHBORS, 0);
+            self.neighbors[MAX_NEIGHBORS - 1] = (ip, mac);
         }
-        self.neighbors.push((ip, mac));
     }
 
     /// Pops the next outbound Ethernet II frame queued for USB CDC-NCM Bulk-OUT.
@@ -310,6 +344,46 @@ impl UsbIpv6Stack {
 
     /// Processes one inbound raw Ethernet II frame from the USB CDC-NCM interface.
     pub fn handle_frame(&mut self, frame: &[u8], now_ns: u64) {
+        let mut events = core::mem::take(&mut self.events);
+        let mut tx_frames = core::mem::take(&mut self.tx_frames);
+        {
+            let mut sink = TxSink::Queue(&mut tx_frames);
+            self.handle_frame_core(frame, now_ns, &mut sink, &mut |ev| {
+                events.push_back(ev.to_owned())
+            });
+        }
+        self.tx_frames = tx_frames;
+        self.events = events;
+    }
+
+    /// Processes one inbound raw Ethernet II frame with zero heap allocations for UDP, ICMPv6
+    /// NDP/Echo, and TCP control frames, delivering borrowed events to `on_event` and outbound
+    /// Ethernet frames via `on_tx`.
+    pub fn handle_frame_with<'a, E, T>(
+        &mut self,
+        frame: &'a [u8],
+        now_ns: u64,
+        tx_scratch: &mut [u8; MAX_ETH_FRAME],
+        mut on_event: E,
+        mut on_tx: T,
+    ) where
+        E: FnMut(UsbIpv6EventRef<'a>),
+        T: FnMut(&[u8]),
+    {
+        let mut sink = TxSink::Slice {
+            buf: tx_scratch,
+            cb: &mut on_tx,
+        };
+        self.handle_frame_core(frame, now_ns, &mut sink, &mut on_event);
+    }
+
+    fn handle_frame_core<'a>(
+        &mut self,
+        frame: &'a [u8],
+        now_ns: u64,
+        tx_sink: &mut TxSink<'_>,
+        on_event: &mut dyn FnMut(UsbIpv6EventRef<'a>),
+    ) {
         if frame.len() < MIN_ETH_FRAME + IPV6_HDR_LEN || frame.len() > MAX_ETH_FRAME {
             return;
         }
@@ -345,10 +419,10 @@ impl UsbIpv6Stack {
 
         let l4 = &ip[IPV6_HDR_LEN..IPV6_HDR_LEN + payload_len];
         match next_hdr {
-            NEXT_HDR_ICMPV6 => self.handle_icmpv6(src_mac, src_ip, dst_ip, hop_limit, l4),
-            NEXT_HDR_UDP => self.handle_udp(src_mac, src_ip, dst_ip, l4),
+            NEXT_HDR_ICMPV6 => self.handle_icmpv6(src_mac, src_ip, dst_ip, hop_limit, l4, tx_sink),
+            NEXT_HDR_UDP => handle_udp(src_mac, src_ip, dst_ip, l4, on_event),
             NEXT_HDR_TCP if dst_ip == self.host_ip => {
-                self.handle_tcp(src_mac, src_ip, l4, now_ns);
+                self.handle_tcp(src_mac, src_ip, l4, now_ns, tx_sink, on_event);
             }
             _ => {}
         }
@@ -388,6 +462,102 @@ impl UsbIpv6Stack {
         rejected
     }
 
+    fn resolve_udp_target(
+        &self,
+        dst_ip: [u8; 16],
+        dst_mac: Option<[u8; 6]>,
+        payload: &[u8],
+    ) -> Option<([u8; 6], usize)> {
+        if payload.len() > IPV6_UDP_MAX_PAYLOAD {
+            return None;
+        }
+        let mac = if dst_ip[0] == 0xFF {
+            ipv6_multicast_mac(dst_ip)
+        } else {
+            dst_mac.or_else(|| self.lookup_neighbor(dst_ip))?
+        };
+        let udp_len = 8 + payload.len();
+        let total = MIN_ETH_FRAME + IPV6_HDR_LEN + udp_len;
+        if total > MAX_ETH_FRAME {
+            return None;
+        }
+        Some((mac, udp_len))
+    }
+
+    /// Encodes one IPv6 UDP Ethernet II frame directly into `out`, reusing `out`'s existing
+    /// capacity for zero steady-state heap allocations.
+    pub fn encode_udp_frame_into(
+        &self,
+        dst_ip: [u8; 16],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some((dst_mac, udp_len)) = self.resolve_udp_target(dst_ip, dst_mac, payload) else {
+            return false;
+        };
+        let total = MIN_ETH_FRAME + IPV6_HDR_LEN + udp_len;
+        out.resize(total, 0);
+        write_ipv6_eth_header(
+            out,
+            dst_mac,
+            self.host_mac,
+            self.host_ip,
+            dst_ip,
+            NEXT_HDR_UDP,
+            64,
+            udp_len,
+        );
+        fill_udp_l4(
+            &mut out[MIN_ETH_FRAME + IPV6_HDR_LEN..total],
+            self.host_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            payload,
+        );
+        true
+    }
+
+    /// Encodes one IPv6 UDP Ethernet II frame directly into stack slice `out`, returning the
+    /// encoded frame length on success (`0` heap allocations).
+    pub fn encode_udp_frame_slice(
+        &self,
+        dst_ip: [u8; 16],
+        dst_mac: Option<[u8; 6]>,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let (dst_mac, udp_len) = self.resolve_udp_target(dst_ip, dst_mac, payload)?;
+        let total = MIN_ETH_FRAME + IPV6_HDR_LEN + udp_len;
+        if out.len() < total {
+            return None;
+        }
+        write_ipv6_eth_header(
+            &mut out[..total],
+            dst_mac,
+            self.host_mac,
+            self.host_ip,
+            dst_ip,
+            NEXT_HDR_UDP,
+            64,
+            udp_len,
+        );
+        fill_udp_l4(
+            &mut out[MIN_ETH_FRAME + IPV6_HDR_LEN..total],
+            self.host_ip,
+            dst_ip,
+            src_port,
+            dst_port,
+            payload,
+        );
+        Some(total)
+    }
+
     /// Sends one IPv6 UDP datagram to `dst_ip` (`dst_mac` may be omitted to use the neighbor cache).
     pub fn send_udp(
         &mut self,
@@ -397,28 +567,23 @@ impl UsbIpv6Stack {
         dst_port: u16,
         payload: &[u8],
     ) -> bool {
-        if payload.len() > IPV6_UDP_MAX_PAYLOAD {
-            return false;
-        }
-        let dst_mac = if dst_ip[0] == 0xFF {
-            ipv6_multicast_mac(dst_ip)
-        } else if let Some(mac) = dst_mac.or_else(|| self.lookup_neighbor(dst_ip)) {
-            mac
-        } else {
+        let Some((dst_mac, udp_len)) = self.resolve_udp_target(dst_ip, dst_mac, payload) else {
             return false;
         };
-        let udp_len = 8 + payload.len();
-        let mut udp = vec![0u8; udp_len];
-        udp[0..2].copy_from_slice(&src_port.to_be_bytes());
-        udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
-        udp[8..].copy_from_slice(payload);
-        let mut csum = ipv6_upper_checksum(self.host_ip, dst_ip, NEXT_HDR_UDP, &udp);
-        if csum == 0 {
-            csum = 0xFFFF;
-        }
-        udp[6..8].copy_from_slice(&csum.to_be_bytes());
-        self.enqueue_ipv6(dst_mac, dst_ip, NEXT_HDR_UDP, 64, &udp)
+        let host_ip = self.host_ip;
+        let host_mac = self.host_mac;
+        let mut sink = TxSink::Queue(&mut self.tx_frames);
+        emit_ipv6_l4(
+            &mut sink,
+            host_mac,
+            host_ip,
+            dst_mac,
+            dst_ip,
+            NEXT_HDR_UDP,
+            64,
+            udp_len,
+            &mut |l4| fill_udp_l4(l4, host_ip, dst_ip, src_port, dst_port, payload),
+        )
     }
 
     /// Appends outbound application bytes to TCP connection `conn_id` and transmits immediately.
@@ -443,7 +608,14 @@ impl UsbIpv6Stack {
         ) {
             return false;
         }
-        self.pump_tcp_tx(idx, now_ns);
+        let host_mac = self.host_mac;
+        let host_ip = self.host_ip;
+        let mut tx_frames = core::mem::take(&mut self.tx_frames);
+        {
+            let mut sink = TxSink::Queue(&mut tx_frames);
+            pump_tcp_tx_conn(host_mac, host_ip, &mut self.conns[idx], &mut sink, now_ns);
+        }
+        self.tx_frames = tx_frames;
         true
     }
 
@@ -455,36 +627,50 @@ impl UsbIpv6Stack {
             .position(|c| c.id == conn_id && c.state == TcpState::Established)
         {
             self.conns[idx].close_after_tx = true;
-            self.pump_tcp_tx(idx, now_ns);
+            let host_mac = self.host_mac;
+            let host_ip = self.host_ip;
+            let mut tx_frames = core::mem::take(&mut self.tx_frames);
+            {
+                let mut sink = TxSink::Queue(&mut tx_frames);
+                pump_tcp_tx_conn(host_mac, host_ip, &mut self.conns[idx], &mut sink, now_ns);
+            }
+            self.tx_frames = tx_frames;
         }
     }
 
     /// Drives RTO retransmissions and idle timeouts for active TCP connections.
     pub fn poll_timers(&mut self, now_ns: u64) {
-        for idx in 0..MAX_TCP_CONNS {
-            let state = self.conns[idx].state;
-            if state == TcpState::Closed {
-                continue;
-            }
-            let idle = now_ns.saturating_sub(self.conns[idx].last_rx_ns);
-            let limit = match state {
-                TcpState::SynReceived | TcpState::FinWait => 5_000_000_000,
-                TcpState::Established => TCP_IDLE_TIMEOUT_NS,
-                TcpState::Closed => 0,
-            };
-            if idle >= limit {
-                let conn_id = self.conns[idx].id;
-                let was_established = state == TcpState::Established;
-                self.conns[idx].reset();
-                if was_established && conn_id != 0 {
-                    self.events.push_back(UsbIpv6Event::TcpClosed { conn_id });
+        let host_mac = self.host_mac;
+        let host_ip = self.host_ip;
+        let mut tx_frames = core::mem::take(&mut self.tx_frames);
+        {
+            let mut sink = TxSink::Queue(&mut tx_frames);
+            for idx in 0..MAX_TCP_CONNS {
+                let state = self.conns[idx].state;
+                if state == TcpState::Closed {
+                    continue;
                 }
-                continue;
-            }
-            if state == TcpState::Established {
-                self.pump_tcp_tx(idx, now_ns);
+                let idle = now_ns.saturating_sub(self.conns[idx].last_rx_ns);
+                let limit = match state {
+                    TcpState::SynReceived | TcpState::FinWait => 5_000_000_000,
+                    TcpState::Established => TCP_IDLE_TIMEOUT_NS,
+                    TcpState::Closed => 0,
+                };
+                if idle >= limit {
+                    let conn_id = self.conns[idx].id;
+                    let was_established = state == TcpState::Established;
+                    self.conns[idx].reset();
+                    if was_established && conn_id != 0 {
+                        self.events.push_back(UsbIpv6Event::TcpClosed { conn_id });
+                    }
+                    continue;
+                }
+                if state == TcpState::Established {
+                    pump_tcp_tx_conn(host_mac, host_ip, &mut self.conns[idx], &mut sink, now_ns);
+                }
             }
         }
+        self.tx_frames = tx_frames;
     }
 
     fn handle_icmpv6(
@@ -494,6 +680,7 @@ impl UsbIpv6Stack {
         dst_ip: [u8; 16],
         hop_limit: u8,
         icmp: &[u8],
+        tx_sink: &mut TxSink<'_>,
     ) {
         if icmp.len() < 8 {
             return;
@@ -506,18 +693,31 @@ impl UsbIpv6Stack {
         if code != 0 {
             return;
         }
+        let host_mac = self.host_mac;
+        let host_ip = self.host_ip;
         match kind {
             ICMPV6_ECHO_REQ => {
                 if src_ip == [0; 16] || src_ip[0] == 0xFF {
                     return;
                 }
-                let mut reply = icmp.to_vec();
-                reply[0] = ICMPV6_ECHO_REPLY;
-                reply[2] = 0;
-                reply[3] = 0;
-                let csum = ipv6_upper_checksum(self.host_ip, src_ip, NEXT_HDR_ICMPV6, &reply);
-                reply[2..4].copy_from_slice(&csum.to_be_bytes());
-                self.enqueue_ipv6(src_mac, src_ip, NEXT_HDR_ICMPV6, 64, &reply);
+                emit_ipv6_l4(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
+                    src_mac,
+                    src_ip,
+                    NEXT_HDR_ICMPV6,
+                    64,
+                    icmp.len(),
+                    &mut |l4| {
+                        l4.copy_from_slice(icmp);
+                        l4[0] = ICMPV6_ECHO_REPLY;
+                        l4[2] = 0;
+                        l4[3] = 0;
+                        let csum = ipv6_upper_checksum(host_ip, src_ip, NEXT_HDR_ICMPV6, l4);
+                        l4[2..4].copy_from_slice(&csum.to_be_bytes());
+                    },
+                );
             }
             ICMPV6_NEIGHBOR_SOLICIT if hop_limit == 255 && icmp.len() >= 24 => {
                 let mut target = [0u8; 16];
@@ -527,7 +727,7 @@ impl UsbIpv6Stack {
                 {
                     self.record_neighbor(src_ip, opt_mac);
                 }
-                if target != self.host_ip {
+                if target != host_ip {
                     return;
                 }
                 // Build Neighbor Advertisement with Target Link-Layer Address option (type 2).
@@ -536,17 +736,32 @@ impl UsbIpv6Stack {
                 } else {
                     (src_ip, src_mac, 0x60u8) // Solicited | Override
                 };
-                let mut na = [0u8; 32];
-                na[0] = ICMPV6_NEIGHBOR_ADVERT;
-                na[1] = 0;
-                na[4] = flags;
-                na[8..24].copy_from_slice(&self.host_ip);
-                na[24] = 2; // Option Type: Target Link-Layer Address
-                na[25] = 1; // Length: 1 unit of 8 bytes
-                na[26..32].copy_from_slice(&self.host_mac);
-                let csum = ipv6_upper_checksum(self.host_ip, reply_ip, NEXT_HDR_ICMPV6, &na);
-                na[2..4].copy_from_slice(&csum.to_be_bytes());
-                self.enqueue_ipv6(reply_mac, reply_ip, NEXT_HDR_ICMPV6, 255, &na);
+                emit_ipv6_l4(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
+                    reply_mac,
+                    reply_ip,
+                    NEXT_HDR_ICMPV6,
+                    255,
+                    32,
+                    &mut |na| {
+                        na[0] = ICMPV6_NEIGHBOR_ADVERT;
+                        na[1] = 0;
+                        na[2] = 0;
+                        na[3] = 0;
+                        na[4] = flags;
+                        na[5] = 0;
+                        na[6] = 0;
+                        na[7] = 0;
+                        na[8..24].copy_from_slice(&host_ip);
+                        na[24] = 2; // Option Type: Target Link-Layer Address
+                        na[25] = 1; // Length: 1 unit of 8 bytes
+                        na[26..32].copy_from_slice(&host_mac);
+                        let csum = ipv6_upper_checksum(host_ip, reply_ip, NEXT_HDR_ICMPV6, na);
+                        na[2..4].copy_from_slice(&csum.to_be_bytes());
+                    },
+                );
             }
             ICMPV6_NEIGHBOR_ADVERT if hop_limit == 255 && icmp.len() >= 24 => {
                 let mut target = [0u8; 16];
@@ -558,31 +773,15 @@ impl UsbIpv6Stack {
         }
     }
 
-    fn handle_udp(&mut self, src_mac: [u8; 6], src_ip: [u8; 16], dst_ip: [u8; 16], udp: &[u8]) {
-        if udp.len() < 8 {
-            return;
-        }
-        let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
-        let rx_csum = u16::from_be_bytes([udp[6], udp[7]]);
-        if rx_csum == 0 || udp_len < 8 || udp_len > udp.len() {
-            return;
-        }
-        let slice = &udp[..udp_len];
-        if ipv6_upper_checksum(src_ip, dst_ip, NEXT_HDR_UDP, slice) != 0 {
-            return;
-        }
-        let src_port = u16::from_be_bytes([slice[0], slice[1]]);
-        let dst_port = u16::from_be_bytes([slice[2], slice[3]]);
-        self.events.push_back(UsbIpv6Event::Udp {
-            src_ip,
-            src_mac,
-            src_port,
-            dst_port,
-            payload: slice[8..].to_vec(),
-        });
-    }
-
-    fn handle_tcp(&mut self, src_mac: [u8; 6], src_ip: [u8; 16], tcp: &[u8], now_ns: u64) {
+    fn handle_tcp<'a>(
+        &mut self,
+        src_mac: [u8; 6],
+        src_ip: [u8; 16],
+        tcp: &'a [u8],
+        now_ns: u64,
+        tx_sink: &mut TxSink<'_>,
+        on_event: &mut dyn FnMut(UsbIpv6EventRef<'a>),
+    ) {
         if tcp.len() < 20 {
             return;
         }
@@ -601,6 +800,8 @@ impl UsbIpv6Stack {
         let raw_wnd = u16::from_be_bytes([tcp[14], tcp[15]]);
         let options = &tcp[20..hdr_len];
         let payload = &tcp[hdr_len..];
+        let host_mac = self.host_mac;
+        let host_ip = self.host_ip;
 
         if dst_port != self.tcp_listen_port {
             if (flags & TCP_RST) == 0 {
@@ -614,7 +815,10 @@ impl UsbIpv6Stack {
                 } else {
                     TCP_RST | TCP_ACK
                 };
-                self.send_tcp_segment(
+                emit_tcp_segment(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
                     src_mac,
                     src_ip,
                     dst_port,
@@ -686,7 +890,10 @@ impl UsbIpv6Stack {
                 3,
                 TCP_RX_WSCALE,
             ];
-            self.send_tcp_segment(
+            emit_tcp_segment(
+                tx_sink,
+                host_mac,
+                host_ip,
                 src_mac,
                 src_ip,
                 dst_port,
@@ -703,7 +910,10 @@ impl UsbIpv6Stack {
         let Some(idx) = existing else {
             if (flags & TCP_RST) == 0 {
                 let rst_seq = if (flags & TCP_ACK) != 0 { ack } else { 0 };
-                self.send_tcp_segment(
+                emit_tcp_segment(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
                     src_mac,
                     src_ip,
                     dst_port,
@@ -723,7 +933,7 @@ impl UsbIpv6Stack {
             let was_established = self.conns[idx].state == TcpState::Established;
             self.conns[idx].reset();
             if was_established && conn_id != 0 {
-                self.events.push_back(UsbIpv6Event::TcpClosed { conn_id });
+                on_event(UsbIpv6EventRef::TcpClosed { conn_id });
             }
             return;
         }
@@ -737,7 +947,7 @@ impl UsbIpv6Stack {
             if (flags & TCP_ACK) != 0 && ack == self.conns[idx].our_una {
                 self.conns[idx].state = TcpState::Established;
                 let c = &self.conns[idx];
-                self.events.push_back(UsbIpv6Event::TcpAccepted {
+                on_event(UsbIpv6EventRef::TcpAccepted {
                     conn_id: c.id,
                     peer_ip: c.peer_ip,
                     peer_mac: c.peer_mac,
@@ -754,29 +964,22 @@ impl UsbIpv6Stack {
                 if seq == self.conns[idx].peer_seq {
                     self.conns[idx].peer_seq = self.conns[idx].peer_seq.wrapping_add(1);
                 }
-                let (peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
-                    let c = &self.conns[idx];
-                    (
-                        c.peer_mac,
-                        c.peer_ip,
-                        c.local_port,
-                        c.peer_port,
-                        c.our_una,
-                        c.peer_seq,
-                    )
-                };
-                self.send_tcp_segment(
-                    peer_mac,
-                    peer_ip,
-                    local_port,
-                    peer_port,
-                    our_una,
-                    peer_seq,
+                let c = &mut self.conns[idx];
+                emit_tcp_segment(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
+                    c.peer_mac,
+                    c.peer_ip,
+                    c.local_port,
+                    c.peer_port,
+                    c.our_una,
+                    c.peer_seq,
                     TCP_ACK,
                     &[],
                     &[],
                 );
-                self.conns[idx].reset();
+                c.reset();
             } else if (flags & TCP_ACK) != 0 && ack == self.conns[idx].our_una {
                 self.conns[idx].reset();
             }
@@ -814,9 +1017,9 @@ impl UsbIpv6Stack {
                     let fresh = &payload[overlap..];
                     self.conns[idx].peer_seq = expected.wrapping_add(fresh.len() as u32);
                     let conn_id = self.conns[idx].id;
-                    self.events.push_back(UsbIpv6Event::TcpData {
+                    on_event(UsbIpv6EventRef::TcpData {
                         conn_id,
-                        data: fresh.to_vec(),
+                        data: fresh,
                     });
                 }
                 need_ack = true;
@@ -826,251 +1029,384 @@ impl UsbIpv6Stack {
             }
         }
 
-        if (flags & TCP_FIN) != 0 && seq.wrapping_add(payload.len() as u32) == self.conns[idx].peer_seq
+        if (flags & TCP_FIN) != 0
+            && seq.wrapping_add(payload.len() as u32) == self.conns[idx].peer_seq
         {
-            self.conns[idx].peer_seq = self.conns[idx].peer_seq.wrapping_add(1);
-            let (conn_id, peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
-                let c = &self.conns[idx];
-                (
-                    c.id,
-                    c.peer_mac,
-                    c.peer_ip,
-                    c.local_port,
-                    c.peer_port,
-                    c.our_una,
-                    c.peer_seq,
-                )
-            };
-            self.send_tcp_segment(
-                peer_mac,
-                peer_ip,
-                local_port,
-                peer_port,
-                our_una,
-                peer_seq,
+            let c = &mut self.conns[idx];
+            c.peer_seq = c.peer_seq.wrapping_add(1);
+            let conn_id = c.id;
+            emit_tcp_segment(
+                tx_sink,
+                host_mac,
+                host_ip,
+                c.peer_mac,
+                c.peer_ip,
+                c.local_port,
+                c.peer_port,
+                c.our_una,
+                c.peer_seq,
                 TCP_ACK | TCP_FIN,
                 &[],
                 &[],
             );
-            self.conns[idx].reset();
-            self.events.push_back(UsbIpv6Event::TcpClosed { conn_id });
+            c.reset();
+            on_event(UsbIpv6EventRef::TcpClosed { conn_id });
             return;
         }
 
         if need_ack {
-            let (peer_mac, peer_ip, local_port, peer_port, our_una, inflight, peer_seq) = {
-                let c = &self.conns[idx];
-                (
-                    c.peer_mac,
-                    c.peer_ip,
-                    c.local_port,
-                    c.peer_port,
-                    c.our_una,
-                    c.tx_sent.saturating_sub(c.tx_acked) as u32,
-                    c.peer_seq,
-                )
-            };
-            self.send_tcp_segment(
-                peer_mac,
-                peer_ip,
-                local_port,
-                peer_port,
-                our_una.wrapping_add(inflight),
-                peer_seq,
+            let c = &self.conns[idx];
+            let inflight = c.tx_sent.saturating_sub(c.tx_acked) as u32;
+            emit_tcp_segment(
+                tx_sink,
+                host_mac,
+                host_ip,
+                c.peer_mac,
+                c.peer_ip,
+                c.local_port,
+                c.peer_port,
+                c.our_una.wrapping_add(inflight),
+                c.peer_seq,
                 TCP_ACK,
                 &[],
                 &[],
             );
         }
 
-        self.pump_tcp_tx(idx, now_ns);
+        pump_tcp_tx_conn(host_mac, host_ip, &mut self.conns[idx], tx_sink, now_ns);
     }
+}
 
-    fn pump_tcp_tx(&mut self, idx: usize, now_ns: u64) {
-        if self.conns[idx].state != TcpState::Established {
-            return;
-        }
-        let in_flight = self.conns[idx]
-            .tx_sent
-            .saturating_sub(self.conns[idx].tx_acked);
-        if in_flight > 0 && now_ns.saturating_sub(self.conns[idx].last_tx_ns) >= TCP_RTO_NS {
-            self.conns[idx].tx_sent = self.conns[idx].tx_acked;
-        }
-
-        let mut sent_segs = 0usize;
-        while sent_segs < 64 {
-            let (tx_acked, tx_sent, tx_len, peer_wnd, peer_mss, peer_mac, peer_ip, local_port, peer_port, our_una, peer_seq) = {
-                let c = &self.conns[idx];
-                (
-                    c.tx_acked,
-                    c.tx_sent,
-                    c.tx_buf.len(),
-                    c.peer_wnd as usize,
-                    c.peer_mss.clamp(536, IPV6_TCP_MSS),
-                    c.peer_mac,
-                    c.peer_ip,
-                    c.local_port,
-                    c.peer_port,
-                    c.our_una,
-                    c.peer_seq,
-                )
-            };
-            if tx_sent >= tx_len {
-                break;
-            }
-            let inflight = tx_sent - tx_acked;
-            let eff_wnd = peer_wnd.min(TCP_MAX_INFLIGHT);
-            if eff_wnd == 0 {
-                if inflight == 0 && now_ns.saturating_sub(self.conns[idx].last_tx_ns) >= TCP_RTO_NS {
-                    let probe = [self.conns[idx].tx_buf[tx_sent]];
-                    if self.send_tcp_segment(
-                        peer_mac,
-                        peer_ip,
-                        local_port,
-                        peer_port,
-                        our_una,
-                        peer_seq,
-                        TCP_ACK,
-                        &[],
-                        &probe,
-                    ) {
-                        self.conns[idx].tx_sent += 1;
-                        self.conns[idx].last_tx_ns = now_ns;
-                    }
-                }
-                break;
-            }
-            if inflight >= eff_wnd {
-                break;
-            }
-            let avail = (tx_len - tx_sent).min(eff_wnd - inflight).min(peer_mss);
-            if avail == 0 {
-                break;
-            }
-            let seq = our_una.wrapping_add(inflight as u32);
-            let burst_end = tx_sent + avail >= tx_len || inflight + avail >= eff_wnd;
-            let flags = if burst_end { TCP_ACK | TCP_PSH } else { TCP_ACK };
-            let mut seg = [0u8; IPV6_TCP_MSS];
-            seg[..avail].copy_from_slice(&self.conns[idx].tx_buf[tx_sent..tx_sent + avail]);
-            if !self.send_tcp_segment(
-                peer_mac,
+impl UsbIpv6EventRef<'_> {
+    /// Materializes an owned [`UsbIpv6Event`], copying any borrowed payload slice.
+    pub fn to_owned(&self) -> UsbIpv6Event {
+        match *self {
+            Self::Udp {
+                src_ip,
+                src_mac,
+                src_port,
+                dst_port,
+                payload,
+            } => UsbIpv6Event::Udp {
+                src_ip,
+                src_mac,
+                src_port,
+                dst_port,
+                payload: payload.to_vec(),
+            },
+            Self::TcpAccepted {
+                conn_id,
                 peer_ip,
-                local_port,
-                peer_port,
-                seq,
-                peer_seq,
-                flags,
-                &[],
-                &seg[..avail],
-            ) {
-                break;
-            }
-            self.conns[idx].tx_sent += avail;
-            self.conns[idx].last_tx_ns = now_ns;
-            sent_segs += 1;
-        }
-
-        let ready_to_fin = {
-            let c = &self.conns[idx];
-            c.close_after_tx && c.tx_acked >= c.tx_buf.len() && c.tx_sent >= c.tx_buf.len()
-        };
-        if ready_to_fin {
-            let (peer_mac, peer_ip, local_port, peer_port, fin_seq, peer_seq) = {
-                let c = &self.conns[idx];
-                (
-                    c.peer_mac,
-                    c.peer_ip,
-                    c.local_port,
-                    c.peer_port,
-                    c.our_una,
-                    c.peer_seq,
-                )
-            };
-            self.send_tcp_segment(
                 peer_mac,
-                peer_ip,
-                local_port,
                 peer_port,
-                fin_seq,
-                peer_seq,
-                TCP_ACK | TCP_FIN,
-                &[],
-                &[],
+                local_port,
+            } => UsbIpv6Event::TcpAccepted {
+                conn_id,
+                peer_ip,
+                peer_mac,
+                peer_port,
+                local_port,
+            },
+            Self::TcpData { conn_id, data } => UsbIpv6Event::TcpData {
+                conn_id,
+                data: data.to_vec(),
+            },
+            Self::TcpClosed { conn_id } => UsbIpv6Event::TcpClosed { conn_id },
+        }
+    }
+}
+
+enum TxSink<'a> {
+    Queue(&'a mut VecDeque<Vec<u8>>),
+    Slice {
+        buf: &'a mut [u8; MAX_ETH_FRAME],
+        cb: &'a mut dyn FnMut(&[u8]),
+    },
+}
+
+#[expect(clippy::too_many_arguments)]
+fn write_ipv6_eth_header(
+    frame: &mut [u8],
+    dst_mac: [u8; 6],
+    host_mac: [u8; 6],
+    host_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    next_hdr: u8,
+    hop_limit: u8,
+    l4_len: usize,
+) {
+    frame[0..6].copy_from_slice(&dst_mac);
+    frame[6..12].copy_from_slice(&host_mac);
+    frame[12..14].copy_from_slice(&ETH_TYPE_IPV6.to_be_bytes());
+    let ip = &mut frame[14..14 + IPV6_HDR_LEN];
+    ip[0] = 0x60;
+    ip[1] = 0;
+    ip[2] = 0;
+    ip[3] = 0;
+    ip[4..6].copy_from_slice(&(l4_len as u16).to_be_bytes());
+    ip[6] = next_hdr;
+    ip[7] = hop_limit;
+    ip[8..24].copy_from_slice(&host_ip);
+    ip[24..40].copy_from_slice(&dst_ip);
+}
+
+fn fill_udp_l4(
+    udp: &mut [u8],
+    host_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) {
+    let udp_len = 8 + payload.len();
+    udp[0..2].copy_from_slice(&src_port.to_be_bytes());
+    udp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    udp[6] = 0;
+    udp[7] = 0;
+    udp[8..].copy_from_slice(payload);
+    let mut csum = ipv6_upper_checksum(host_ip, dst_ip, NEXT_HDR_UDP, udp);
+    if csum == 0 {
+        csum = 0xFFFF;
+    }
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+}
+
+#[expect(clippy::too_many_arguments)]
+fn emit_ipv6_l4(
+    sink: &mut TxSink<'_>,
+    host_mac: [u8; 6],
+    host_ip: [u8; 16],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 16],
+    next_hdr: u8,
+    hop_limit: u8,
+    l4_len: usize,
+    fill_l4: &mut dyn FnMut(&mut [u8]),
+) -> bool {
+    let total = MIN_ETH_FRAME + IPV6_HDR_LEN + l4_len;
+    if total > MAX_ETH_FRAME {
+        return false;
+    }
+    match sink {
+        TxSink::Queue(q) => {
+            if q.len() >= MAX_TX_FRAMES {
+                return false;
+            }
+            let mut frame = vec![0u8; total];
+            write_ipv6_eth_header(
+                &mut frame, dst_mac, host_mac, host_ip, dst_ip, next_hdr, hop_limit, l4_len,
             );
-            let c = &mut self.conns[idx];
-            c.our_una = fin_seq.wrapping_add(1);
-            c.tx_buf.clear();
-            c.tx_acked = 0;
-            c.tx_sent = 0;
-            c.state = TcpState::FinWait;
-            c.last_rx_ns = now_ns;
-            c.last_tx_ns = now_ns;
+            fill_l4(&mut frame[MIN_ETH_FRAME + IPV6_HDR_LEN..total]);
+            q.push_back(frame);
+            true
         }
+        TxSink::Slice { buf, cb } => {
+            write_ipv6_eth_header(
+                &mut buf[..total],
+                dst_mac,
+                host_mac,
+                host_ip,
+                dst_ip,
+                next_hdr,
+                hop_limit,
+                l4_len,
+            );
+            fill_l4(&mut buf[MIN_ETH_FRAME + IPV6_HDR_LEN..total]);
+            cb(&buf[..total]);
+            true
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn emit_tcp_segment(
+    sink: &mut TxSink<'_>,
+    host_mac: [u8; 6],
+    host_ip: [u8; 16],
+    dst_mac: [u8; 6],
+    dst_ip: [u8; 16],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    payload: &[u8],
+) -> bool {
+    let hdr_len = 20 + options.len();
+    if !hdr_len.is_multiple_of(4) || hdr_len > 60 {
+        return false;
+    }
+    emit_ipv6_l4(
+        sink,
+        host_mac,
+        host_ip,
+        dst_mac,
+        dst_ip,
+        NEXT_HDR_TCP,
+        64,
+        hdr_len + payload.len(),
+        &mut |tcp| {
+            tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
+            tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
+            tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+            tcp[8..12].copy_from_slice(&ack.to_be_bytes());
+            tcp[12] = ((hdr_len / 4) as u8) << 4;
+            tcp[13] = flags;
+            tcp[14..16].copy_from_slice(&TCP_RX_RAW_WND.to_be_bytes());
+            tcp[16] = 0;
+            tcp[17] = 0;
+            tcp[18] = 0;
+            tcp[19] = 0;
+            if !options.is_empty() {
+                tcp[20..hdr_len].copy_from_slice(options);
+            }
+            if !payload.is_empty() {
+                tcp[hdr_len..].copy_from_slice(payload);
+            }
+            let csum = ipv6_upper_checksum(host_ip, dst_ip, NEXT_HDR_TCP, tcp);
+            tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+        },
+    )
+}
+
+fn pump_tcp_tx_conn(
+    host_mac: [u8; 6],
+    host_ip: [u8; 16],
+    c: &mut TcpConn,
+    tx_sink: &mut TxSink<'_>,
+    now_ns: u64,
+) {
+    if c.state != TcpState::Established {
+        return;
+    }
+    let in_flight = c.tx_sent.saturating_sub(c.tx_acked);
+    if in_flight > 0 && now_ns.saturating_sub(c.last_tx_ns) >= TCP_RTO_NS {
+        c.tx_sent = c.tx_acked;
     }
 
-    #[expect(clippy::too_many_arguments)]
-    fn send_tcp_segment(
-        &mut self,
-        dst_mac: [u8; 6],
-        dst_ip: [u8; 16],
-        src_port: u16,
-        dst_port: u16,
-        seq: u32,
-        ack: u32,
-        flags: u8,
-        options: &[u8],
-        payload: &[u8],
-    ) -> bool {
-        let hdr_len = 20 + options.len();
-        if !hdr_len.is_multiple_of(4) || hdr_len > 60 {
-            return false;
+    let mut sent_segs = 0usize;
+    let peer_mss = c.peer_mss.clamp(536, IPV6_TCP_MSS);
+    let eff_wnd = (c.peer_wnd as usize).min(TCP_MAX_INFLIGHT);
+    while sent_segs < 64 {
+        let tx_len = c.tx_buf.len();
+        if c.tx_sent >= tx_len {
+            break;
         }
-        let mut tcp = vec![0u8; hdr_len + payload.len()];
-        tcp[0..2].copy_from_slice(&src_port.to_be_bytes());
-        tcp[2..4].copy_from_slice(&dst_port.to_be_bytes());
-        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
-        tcp[8..12].copy_from_slice(&ack.to_be_bytes());
-        tcp[12] = ((hdr_len / 4) as u8) << 4;
-        tcp[13] = flags;
-        tcp[14..16].copy_from_slice(&TCP_RX_RAW_WND.to_be_bytes());
-        if !options.is_empty() {
-            tcp[20..hdr_len].copy_from_slice(options);
+        let inflight = c.tx_sent - c.tx_acked;
+        if eff_wnd == 0 {
+            if inflight == 0 && now_ns.saturating_sub(c.last_tx_ns) >= TCP_RTO_NS {
+                let probe = [c.tx_buf[c.tx_sent]];
+                if emit_tcp_segment(
+                    tx_sink,
+                    host_mac,
+                    host_ip,
+                    c.peer_mac,
+                    c.peer_ip,
+                    c.local_port,
+                    c.peer_port,
+                    c.our_una,
+                    c.peer_seq,
+                    TCP_ACK,
+                    &[],
+                    &probe,
+                ) {
+                    c.tx_sent += 1;
+                    c.last_tx_ns = now_ns;
+                }
+            }
+            break;
         }
-        if !payload.is_empty() {
-            tcp[hdr_len..].copy_from_slice(payload);
+        if inflight >= eff_wnd {
+            break;
         }
-        let csum = ipv6_upper_checksum(self.host_ip, dst_ip, NEXT_HDR_TCP, &tcp);
-        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-        self.enqueue_ipv6(dst_mac, dst_ip, NEXT_HDR_TCP, 64, &tcp)
+        let avail = (tx_len - c.tx_sent).min(eff_wnd - inflight).min(peer_mss);
+        if avail == 0 {
+            break;
+        }
+        let seq = c.our_una.wrapping_add(inflight as u32);
+        let burst_end = c.tx_sent + avail >= tx_len || inflight + avail >= eff_wnd;
+        let flags = if burst_end {
+            TCP_ACK | TCP_PSH
+        } else {
+            TCP_ACK
+        };
+        if !emit_tcp_segment(
+            tx_sink,
+            host_mac,
+            host_ip,
+            c.peer_mac,
+            c.peer_ip,
+            c.local_port,
+            c.peer_port,
+            seq,
+            c.peer_seq,
+            flags,
+            &[],
+            &c.tx_buf[c.tx_sent..c.tx_sent + avail],
+        ) {
+            break;
+        }
+        c.tx_sent += avail;
+        c.last_tx_ns = now_ns;
+        sent_segs += 1;
     }
 
-    fn enqueue_ipv6(
-        &mut self,
-        dst_mac: [u8; 6],
-        dst_ip: [u8; 16],
-        next_hdr: u8,
-        hop_limit: u8,
-        l4: &[u8],
-    ) -> bool {
-        let total = MIN_ETH_FRAME + IPV6_HDR_LEN + l4.len();
-        if total > MAX_ETH_FRAME || self.tx_frames.len() >= MAX_TX_FRAMES {
-            return false;
-        }
-        let mut frame = vec![0u8; total];
-        frame[0..6].copy_from_slice(&dst_mac);
-        frame[6..12].copy_from_slice(&self.host_mac);
-        frame[12..14].copy_from_slice(&ETH_TYPE_IPV6.to_be_bytes());
-        let ip = &mut frame[14..14 + IPV6_HDR_LEN];
-        ip[0] = 0x60;
-        ip[4..6].copy_from_slice(&(l4.len() as u16).to_be_bytes());
-        ip[6] = next_hdr;
-        ip[7] = hop_limit;
-        ip[8..24].copy_from_slice(&self.host_ip);
-        ip[24..40].copy_from_slice(&dst_ip);
-        frame[14 + IPV6_HDR_LEN..].copy_from_slice(l4);
-        self.tx_frames.push_back(frame);
-        true
+    if c.close_after_tx && c.tx_acked >= c.tx_buf.len() && c.tx_sent >= c.tx_buf.len() {
+        let fin_seq = c.our_una;
+        emit_tcp_segment(
+            tx_sink,
+            host_mac,
+            host_ip,
+            c.peer_mac,
+            c.peer_ip,
+            c.local_port,
+            c.peer_port,
+            fin_seq,
+            c.peer_seq,
+            TCP_ACK | TCP_FIN,
+            &[],
+            &[],
+        );
+        c.our_una = fin_seq.wrapping_add(1);
+        c.tx_buf.clear();
+        c.tx_acked = 0;
+        c.tx_sent = 0;
+        c.state = TcpState::FinWait;
+        c.last_rx_ns = now_ns;
+        c.last_tx_ns = now_ns;
     }
+}
+
+fn handle_udp<'a>(
+    src_mac: [u8; 6],
+    src_ip: [u8; 16],
+    dst_ip: [u8; 16],
+    udp: &'a [u8],
+    on_event: &mut dyn FnMut(UsbIpv6EventRef<'a>),
+) {
+    if udp.len() < 8 {
+        return;
+    }
+    let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    let rx_csum = u16::from_be_bytes([udp[6], udp[7]]);
+    if rx_csum == 0 || udp_len < 8 || udp_len > udp.len() {
+        return;
+    }
+    let slice = &udp[..udp_len];
+    if ipv6_upper_checksum(src_ip, dst_ip, NEXT_HDR_UDP, slice) != 0 {
+        return;
+    }
+    let src_port = u16::from_be_bytes([slice[0], slice[1]]);
+    let dst_port = u16::from_be_bytes([slice[2], slice[3]]);
+    on_event(UsbIpv6EventRef::Udp {
+        src_ip,
+        src_mac,
+        src_port,
+        dst_port,
+        payload: &slice[8..],
+    });
 }
 
 fn parse_ndp_lladdr(opts: &[u8], want_type: u8) -> Option<[u8; 6]> {

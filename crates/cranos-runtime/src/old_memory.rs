@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The question about saved memory that this computer cannot open.
 //!
 //! Each closed copy names its main key, see [`crate::sealed::key_id`]. The person can have removed `LOCK.KEY` with
@@ -9,9 +10,9 @@
 //! does not start. Its start brings the question again, for this program alone. No answer means "Later". Nothing
 //! is deleted without a second question.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// A program whose copy has no key here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,12 +94,20 @@ impl OldMemory {
 
     /// A start can fail while the question about its program is already open. Returns true for a change.
     pub fn join(&mut self, question: &mut Question) -> bool {
-        let (late, other): (Vec<_>, Vec<_>) = core::mem::take(&mut self.starts)
-            .into_iter()
-            .partition(|start| question.programs.iter().any(|one| one.name == start.name));
-        self.starts = other;
         let before = question.starts.len();
-        question.starts.extend(late);
+        let mut i = 0;
+        while i < self.starts.len() {
+            if question
+                .programs
+                .iter()
+                .any(|one| one.name == self.starts[i].name)
+            {
+                let moved = self.starts.remove(i);
+                question.starts.push(moved);
+            } else {
+                i += 1;
+            }
+        }
         question.starts.len() > before
     }
 
@@ -109,26 +118,43 @@ impl OldMemory {
 
     /// The desktop calls this while no other question and no page for a password is open. `kept`: all copies
     /// without a key.
-    pub fn next(&mut self, kept: Vec<Kept>) -> Option<Next> {
-        let is_kept = |start: &Start| kept.iter().any(|one| one.name == start.name);
-        let (waiting, free): (Vec<_>, Vec<_>) = core::mem::take(&mut self.starts).into_iter().partition(is_kept);
+    pub fn next(&mut self, mut kept: Vec<Kept>) -> Option<Next> {
+        let is_kept = |name: &str| kept.iter().any(|one| one.name == name);
         let is_typed = core::mem::take(&mut self.typing);
-        if !is_typed {
-            self.starts = waiting;
-        }
-        // Otherwise the person did not type the password of the waiting programs. They stay closed.
-        if !free.is_empty() {
-            return Some(Next::Start(free.into_iter().map(|start| start.program).collect()));
-        }
+        let mut free: Vec<String> = Vec::new();
         if is_typed {
+            for start in self.starts.drain(..) {
+                if !is_kept(&start.name) {
+                    free.push(start.program);
+                }
+            }
+            if !free.is_empty() {
+                return Some(Next::Start(free));
+            }
             return None;
         }
-        let starts = core::mem::take(&mut self.starts);
-        let mut programs = kept;
-        if self.seen {
-            programs.retain(|one| starts.iter().any(|start| start.name == one.name));
+        let mut i = 0;
+        while i < self.starts.len() {
+            if !is_kept(&self.starts[i].name) {
+                let start = self.starts.remove(i);
+                free.push(start.program);
+            } else {
+                i += 1;
+            }
         }
-        (!programs.is_empty()).then_some(Next::Ask(Question { programs, starts, is_second: false }))
+        // Keep waiting programs in `self.starts` untouched; the remaining `free` ones start now.
+        if !free.is_empty() {
+            return Some(Next::Start(free));
+        }
+        let starts = core::mem::take(&mut self.starts);
+        if self.seen {
+            kept.retain(|one| starts.iter().any(|start| start.name == one.name));
+        }
+        (!kept.is_empty()).then_some(Next::Ask(Question {
+            programs: kept,
+            starts,
+            is_second: false,
+        }))
     }
 
     /// The person saw the question. It comes again only with the start of such a program.
@@ -156,22 +182,65 @@ impl OldMemory {
 
 const MOST_NAMES: usize = 4;
 
+fn append_names<'a>(programs: impl Iterator<Item = &'a Kept>, out: &mut String) {
+    let mut known_labels: [&str; MOST_NAMES] = [""; MOST_NAMES];
+    let mut known_total = 0usize;
+    let mut unknown_total = 0usize;
+    for one in programs {
+        if let Some(label) = one.label.as_deref() {
+            if known_total < MOST_NAMES {
+                known_labels[known_total] = label;
+            }
+            known_total += 1;
+        } else {
+            unknown_total += 1;
+        }
+    }
+    let shown = known_total.min(MOST_NAMES);
+    let more = known_total.saturating_sub(MOST_NAMES);
+    let total_items = shown + usize::from(more > 0) + usize::from(unknown_total > 0);
+    if total_items == 0 {
+        return;
+    }
+    let mut emitted = 0usize;
+    let push_sep = |emitted: &mut usize, out: &mut String| {
+        if *emitted > 0 {
+            out.push_str(if *emitted + 1 == total_items { " and " } else { ", " });
+        }
+        *emitted += 1;
+    };
+    for &label in &known_labels[..shown] {
+        push_sep(&mut emitted, out);
+        out.push_str(label);
+    }
+    if more > 0 {
+        push_sep(&mut emitted, out);
+        if more == 1 {
+            out.push_str("1 more program");
+        } else {
+            let _ = write!(out, "{more} more programs");
+        }
+    }
+    if unknown_total == 1 {
+        push_sep(&mut emitted, out);
+        out.push_str("a program that CranOS does not know");
+    } else if unknown_total > 1 {
+        push_sep(&mut emitted, out);
+        let _ = write!(out, "{unknown_total} programs that CranOS does not know");
+    }
+}
+
+/// Appends the formatted program names into `out`, clearing and reusing `out`'s allocation.
+pub fn write_names_into<'a>(programs: impl Iterator<Item = &'a Kept>, out: &mut String) {
+    out.clear();
+    append_names(programs, out);
+}
+
 /// The names in one line, for example "Notes, Files and 2 more programs".
 pub fn names<'a>(programs: impl Iterator<Item = &'a Kept>) -> String {
-    let (known, unknown): (Vec<_>, Vec<_>) = programs.partition(|one| one.label.is_some());
-    let mut parts: Vec<String> = known.iter().filter_map(|one| one.label.clone()).collect();
-    let more = parts.len().saturating_sub(MOST_NAMES);
-    if more > 0 {
-        parts.truncate(MOST_NAMES);
-        parts.push(if more == 1 { "1 more program".into() } else { format!("{more} more programs") });
-    }
-    match unknown.len() {
-        0 => {}
-        1 => parts.push("a program that CranOS does not know".into()),
-        count => parts.push(format!("{count} programs that CranOS does not know")),
-    }
-    let last = parts.pop().unwrap_or_default();
-    if parts.is_empty() { last } else { format!("{} and {last}", parts.join(", ")) }
+    let mut out = String::new();
+    append_names(programs, &mut out);
+    out
 }
 
 impl Question {
@@ -190,39 +259,62 @@ impl Question {
         !self.starts.is_empty() && self.programs.len() == 1
     }
 
-    pub fn title(&self) -> String {
-        let names = names(self.programs.iter());
+    /// Writes the question title directly into `out`, reusing existing capacity.
+    pub fn write_title_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(64);
         if self.is_second {
-            format!("Delete the saved memory of {names}?")
+            out.push_str("Delete the saved memory of ");
+            append_names(self.programs.iter(), out);
+            out.push('?');
         } else {
-            format!("CranOS cannot open the saved memory of {names}")
+            out.push_str("CranOS cannot open the saved memory of ");
+            append_names(self.programs.iter(), out);
         }
     }
 
-    pub fn text(&self) -> String {
+    pub fn title(&self) -> String {
+        let mut out = String::new();
+        self.write_title_into(&mut out);
+        out
+    }
+
+    /// Writes the question body text directly into `out`, reusing existing capacity.
+    pub fn write_text_into(&self, out: &mut String) {
+        out.clear();
         let one = self.programs.len() == 1;
         if self.is_second {
-            let start = if one { "The program starts new." } else { "The programs start new." };
+            out.reserve(96);
+            out.push_str("Nobody can bring this memory back. ");
+            out.push_str(if one { "The program starts new." } else { "The programs start new." });
             let files = match self.programs.iter().filter(|one| one.has_files).count() {
                 0 => "",
                 count if count == self.programs.len() && one => " Its files stay.",
                 count if count == self.programs.len() => " Their files stay.",
                 _ => " The files in the homes stay.",
             };
-            return format!("Nobody can bring this memory back. {start}{files}");
+            out.push_str(files);
+            return;
         }
-        let lost = || self.programs.iter().filter(|one| !one.has_password);
         if !self.has_password() {
-            return String::from("The file EFI/cranos/STORE.KEY with its key is gone. No password opens this memory.");
+            out.push_str("The file EFI/cranos/STORE.KEY with its key is gone. No password opens this memory.");
+            return;
         }
-        match lost().count() {
-            0 => String::from("It needs the password that this computer had before."),
-            _ => format!(
-                "It needs the password that this computer had before. The key for {} is gone, and no password opens \
-                 this memory.",
-                names(lost())
-            ),
+        let mut lost = self.programs.iter().filter(|one| !one.has_password).peekable();
+        if lost.peek().is_none() {
+            out.push_str("It needs the password that this computer had before.");
+        } else {
+            out.reserve(160);
+            out.push_str("It needs the password that this computer had before. The key for ");
+            append_names(lost, out);
+            out.push_str(" is gone, and no password opens this memory.");
         }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write_text_into(&mut out);
+        out
     }
 
     /// The button that leads to the second question, or that is its answer.

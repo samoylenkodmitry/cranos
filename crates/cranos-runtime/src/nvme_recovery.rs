@@ -6,18 +6,23 @@
 //!
 //! No call waits. The caller polls [`Recovery::step`] and passes the time.
 
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
+use core::fmt::Write as _;
+
 pub const READY: u32 = 1;
 pub const FATAL: u32 = 2;
 
 const MS: u64 = 1_000_000;
-/// The controller gets this time to finish a command after an Abort. The caller already has its
-/// error. A slow drive needs no reset, and a reset can drop the write cache of other users.
+// The controller gets this time to finish a command after an Abort. The caller already has its
+// error. A slow drive needs no reset, and a reset can drop the write cache of other users.
 const ABORT: u64 = 25_000 * MS;
 const SETUP: u64 = 10_000 * MS;
 const PROBE: u64 = 1_000 * MS;
 const FIRST_RETRY: u64 = 5_000 * MS;
 const LAST_RETRY: u64 = 60_000 * MS;
-/// The disk counts as failed after this number of lost commands without an answer in between.
+// The disk counts as failed after this number of lost commands without an answer in between.
 const MAX_LOST: u8 = 3;
 
 /// Command identifiers continue after a reset. An old completion never matches a new command.
@@ -125,7 +130,10 @@ pub struct Client {
 
 impl Client {
     pub fn new(now: Epoch) -> Self {
-        Self { opened: now, unflushed: None }
+        Self {
+            opened: now,
+            unflushed: None,
+        }
     }
 
     /// A removed disk can come back with other contents. A reset can drop the write cache. An old
@@ -167,7 +175,7 @@ enum State {
 #[derive(Debug)]
 pub struct Recovery {
     state: State,
-    /// `CAP.TO`: the time limit of the controller for a change of `CSTS.RDY`.
+    // `CAP.TO`: the time limit of the controller for a change of `CSTS.RDY`.
     ready_limit: u64,
     lost: u8,
     retry: u64,
@@ -296,14 +304,20 @@ impl Recovery {
                 if status & READY == 0 {
                     self.epoch.resets = self.epoch.resets.wrapping_add(1);
                     c.enable();
-                    self.state = State::Enabling { until: now + self.ready_limit };
+                    self.state = State::Enabling {
+                        until: now + self.ready_limit,
+                    };
                 } else if now >= until {
                     return self.fail(now, "the controller does not stop", c);
                 }
             }
             State::Enabling { until } => {
                 if status & FATAL != 0 {
-                    return self.fail(now, "the controller reports a fatal error after the reset", c);
+                    return self.fail(
+                        now,
+                        "the controller reports a fatal error after the reset",
+                        c,
+                    );
                 } else if status & READY != 0 {
                     self.state = State::SettingUp { until: now + SETUP };
                 } else if now >= until {
@@ -332,9 +346,29 @@ impl Recovery {
         None
     }
 
+    /// Formats live NVMe recovery state as compact JSON directly into `out` without allocating
+    /// when `out` has sufficient capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"health\":\"{}\",\"ready\":{},\"waiting\":{},\"keeps_commands\":{},\"lost\":{},\"resets\":{},\"returns\":{},\"reason\":\"{}\"}}",
+            self.health().label(),
+            self.is_ready(),
+            self.is_waiting(),
+            self.keeps_commands(),
+            self.lost,
+            self.epoch.resets,
+            self.epoch.returns,
+            self.reason,
+        );
+    }
+
     fn reset(&mut self, now: u64, c: &mut impl Controller) {
         c.disable();
-        self.state = State::Disabling { until: now + self.ready_limit };
+        self.state = State::Disabling {
+            until: now + self.ready_limit,
+        };
     }
 
     fn remove(&mut self, now: u64) -> Event {
@@ -347,7 +381,9 @@ impl Recovery {
 
     fn fail(&mut self, now: u64, reason: &'static str, c: &mut impl Controller) -> Option<Event> {
         c.isolate();
-        self.state = State::Failed { retry: now + self.retry };
+        self.state = State::Failed {
+            retry: now + self.retry,
+        };
         self.retry = (self.retry * 2).min(LAST_RETRY);
         // A later try with the same result adds no second line to the log.
         (core::mem::replace(&mut self.reason, reason) != reason).then_some(Event::Failed(reason))
@@ -366,6 +402,30 @@ pub enum BootPollState {
     EnableAllocFailed,
 }
 
+impl BootPollState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabling { .. } => "disabling",
+            Self::Enabling { .. } => "enabling",
+            Self::Ready => "ready",
+            Self::DisableTimeout => "disable_timeout",
+            Self::ReadyTimeout => "ready_timeout",
+            Self::Fatal(_) => "fatal",
+            Self::EnableAllocFailed => "enable_alloc_failed",
+        }
+    }
+
+    /// Formats this controller's boot bringup state as JSON directly into `out`.
+    pub fn write_status_json_into(self, controller_id: usize, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"id\":{controller_id},\"state\":\"{}\"}}",
+            self.label()
+        );
+    }
+}
+
 /// Polls all NVMe controllers concurrently during shutdown without heap allocation (safe from
 /// fault/panic handlers): sends `CC.SHN = 0b01` to every enabled, present controller, waits up to
 /// `timeout_ns` until all enabled, present controllers reach `CSTS.SHST == 0b10`, and disables bus
@@ -379,34 +439,55 @@ pub fn shutdown_controllers_concurrent<T>(
     mut now_ns: impl FnMut() -> u64,
     timeout_ns: u64,
 ) {
+    let mut pending_mask: u64 = 0;
     let mut any_notified = false;
-    for c in ctrls {
+    for (idx, c) in ctrls.iter().enumerate() {
         let cc = read_cc(c);
         // A removed disk reads as all ones.
         if (cc & 1) != 0 && cc != u32::MAX {
             write_cc(c, (cc & !(3 << 14)) | (1 << 14));
             any_notified = true;
+            if idx < 64 {
+                pending_mask |= 1u64 << idx;
+            }
         }
     }
     if any_notified {
         let dl = now_ns().saturating_add(timeout_ns);
-        while now_ns() < dl {
-            let mut remaining = false;
-            for c in ctrls {
-                let cc = read_cc(c);
-                if (cc & 1) == 0 || cc == u32::MAX {
-                    continue;
+        if ctrls.len() <= 64 {
+            while pending_mask != 0 && now_ns() < dl {
+                let mut mask = pending_mask;
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let csts = read_csts(&ctrls[idx]);
+                    if csts == u32::MAX || ((csts >> 2) & 3) == 2 {
+                        pending_mask &= !(1u64 << idx);
+                    }
                 }
-                let csts = read_csts(c);
-                if csts != u32::MAX && ((csts >> 2) & 3) != 2 {
-                    remaining = true;
+                if pending_mask != 0 {
+                    core::hint::spin_loop();
+                }
+            }
+        } else {
+            while now_ns() < dl {
+                let mut remaining = false;
+                for c in ctrls {
+                    let cc = read_cc(c);
+                    if (cc & 1) == 0 || cc == u32::MAX {
+                        continue;
+                    }
+                    let csts = read_csts(c);
+                    if csts != u32::MAX && ((csts >> 2) & 3) != 2 {
+                        remaining = true;
+                        break;
+                    }
+                }
+                if !remaining {
                     break;
                 }
+                core::hint::spin_loop();
             }
-            if !remaining {
-                break;
-            }
-            core::hint::spin_loop();
         }
     }
     for c in ctrls {
@@ -494,8 +575,18 @@ mod boot_wait_tests {
         let mut sleeps = Vec::new();
         let ctrl1_enabled_at = Cell::new(None);
         let mut items = [
-            (0usize, BootPollState::Disabling { deadline: 1_000_000 }),
-            (1usize, BootPollState::Disabling { deadline: 1_000_000 }),
+            (
+                0usize,
+                BootPollState::Disabling {
+                    deadline: 1_000_000,
+                },
+            ),
+            (
+                1usize,
+                BootPollState::Disabling {
+                    deadline: 1_000_000,
+                },
+            ),
         ];
         poll_boot_controllers(
             &mut items,
@@ -503,7 +594,11 @@ mod boot_wait_tests {
                 if id == 0 {
                     READY // stuck enabled -> DisableTimeout
                 } else if let Some(en_t) = ctrl1_enabled_at.get() {
-                    if clock.get() >= en_t + 40_000 { READY } else { 0 }
+                    if clock.get() >= en_t + 40_000 {
+                        READY
+                    } else {
+                        0
+                    }
                 } else if clock.get() >= 30_000 {
                     0
                 } else {
@@ -532,8 +627,18 @@ mod boot_wait_tests {
         // Case 2: Controller 0 hits FATAL during enable while controller 1 becomes Ready.
         let clock = Cell::new(0u64);
         let mut items = [
-            (0usize, BootPollState::Disabling { deadline: 2_000_000 }),
-            (1usize, BootPollState::Disabling { deadline: 2_000_000 }),
+            (
+                0usize,
+                BootPollState::Disabling {
+                    deadline: 2_000_000,
+                },
+            ),
+            (
+                1usize,
+                BootPollState::Disabling {
+                    deadline: 2_000_000,
+                },
+            ),
         ];
         let enabled = [Cell::new(false), Cell::new(false)];
         poll_boot_controllers(
@@ -563,8 +668,18 @@ mod boot_wait_tests {
         // ctrl 1 fast 10 us disable + 10 us enable) -> finishes in ~800 us, not 1600+ us.
         let clock = Cell::new(0u64);
         let mut items = [
-            (0usize, BootPollState::Disabling { deadline: 5_000_000 }),
-            (1usize, BootPollState::Disabling { deadline: 5_000_000 }),
+            (
+                0usize,
+                BootPollState::Disabling {
+                    deadline: 5_000_000,
+                },
+            ),
+            (
+                1usize,
+                BootPollState::Disabling {
+                    deadline: 5_000_000,
+                },
+            ),
         ];
         let en_t = [Cell::new(None), Cell::new(None)];
         poll_boot_controllers(
@@ -598,7 +713,11 @@ mod boot_wait_tests {
         // ctrl 1: enabled, completes SHST=0b10 immediately after SHN write
         // ctrl 2: enabled, stuck at SHST=0b01 until bounded timeout
         let cc = [Cell::new(u32::MAX), Cell::new(1u32), Cell::new(1u32)];
-        let csts = [Cell::new(u32::MAX), Cell::new(READY), Cell::new(READY | (1 << 2))];
+        let csts = [
+            Cell::new(u32::MAX),
+            Cell::new(READY),
+            Cell::new(READY | (1 << 2)),
+        ];
         let mut notified = [false; 3];
         let mut bm_disabled = [false; 3];
         let ticks = Cell::new(0u64);
@@ -652,6 +771,10 @@ mod boot_wait_tests {
             250_000_000,
         );
         assert_eq!(bm2, [true, true]);
-        assert!(polls2.get() <= 3, "expected immediate exit, got {} polls", polls2.get());
+        assert!(
+            polls2.get() <= 3,
+            "expected immediate exit, got {} polls",
+            polls2.get()
+        );
     }
 }

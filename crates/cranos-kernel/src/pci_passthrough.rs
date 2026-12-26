@@ -19,6 +19,7 @@ use core::ops::Range;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use cranos_runtime::gpu_audio_session_hotpath::retain_non_ecam_bar_mappings;
 use cranos_runtime::iommu_domain::{
     PCI_CMD_BUS_MASTER, PCI_CMD_INTX_DISABLE, PCI_CMD_MEM_SPACE, PciFuncInfo,
 };
@@ -76,14 +77,16 @@ struct HostFuncMeta {
     msix_table_mapped: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct ActiveMsixTrap {
     guest_addr: PciAddress,
     bar_index: u8,
     guest_base: u64,
     host_base: u64,
-    trap_range: Range<u64>,
-    table_range_in_bar: Range<u64>,
+    trap_start: u64,
+    trap_end: u64,
+    table_start_in_bar: u64,
+    table_end_in_bar: u64,
     writable: bool,
     host_shared_mapped: bool,
 }
@@ -418,6 +421,9 @@ pub struct GpuPassthroughRuntime {
     guest_ram_bytes: u64,
     current_plan: NptPlan,
     active_traps: Vec<ActiveMsixTrap>,
+    mappings_scratch: Vec<BarMapping>,
+    claimed_scratch: Vec<Range<u64>>,
+    desired_routes_scratch: Vec<(RouteKey, u8, u8, bool)>,
     slot_bindings: [Option<SlotBinding>; GPU_MSI_VECTOR_COUNT],
     synthetic_pending_slots: u32,
     pending_guest_vectors: [u64; 4],
@@ -551,6 +557,9 @@ impl GpuPassthroughRuntime {
             guest_ram_bytes,
             current_plan: NptPlan::default(),
             active_traps: Vec::new(),
+            mappings_scratch: Vec::with_capacity(16),
+            claimed_scratch: Vec::with_capacity(16),
+            desired_routes_scratch: Vec::with_capacity(GPU_MSI_VECTOR_COUNT),
             slot_bindings: [None; GPU_MSI_VECTOR_COUNT],
             synthetic_pending_slots: 0,
             pending_guest_vectors: [0; 4],
@@ -680,7 +689,7 @@ impl GpuPassthroughRuntime {
             return width.mask();
         }
 
-        if let Some(trap) = self.find_trap(gpa).cloned() {
+        if let Some(trap) = self.find_trap(gpa).copied() {
             self.msix_trap_exits = self.msix_trap_exits.saturating_add(1);
             let bar_off = gpa - trap.guest_base;
             if let Some(v) = self
@@ -692,7 +701,10 @@ impl GpuPassthroughRuntime {
             // Non-MSI-X register sharing the same 4 KiB page as the MSI-X table.
             let access_end = bar_off.saturating_add(width.bytes() as u64);
             if trap.host_shared_mapped
-                && !ranges_overlap(&(bar_off..access_end), &trap.table_range_in_bar)
+                && !ranges_overlap(
+                    &(bar_off..access_end),
+                    &(trap.table_start_in_bar..trap.table_end_in_bar),
+                )
             {
                 return unsafe { read_mmio_width(trap.host_base + bar_off, width) };
             }
@@ -727,7 +739,7 @@ impl GpuPassthroughRuntime {
             return Ok(());
         }
 
-        if let Some(trap) = self.find_trap(gpa).cloned() {
+        if let Some(trap) = self.find_trap(gpa).copied() {
             self.msix_trap_exits = self.msix_trap_exits.saturating_add(1);
             let bar_off = gpa - trap.guest_base;
             if let Some(changed) = self
@@ -743,7 +755,10 @@ impl GpuPassthroughRuntime {
             let access_end = bar_off.saturating_add(width.bytes() as u64);
             if trap.writable
                 && trap.host_shared_mapped
-                && !ranges_overlap(&(bar_off..access_end), &trap.table_range_in_bar)
+                && !ranges_overlap(
+                    &(bar_off..access_end),
+                    &(trap.table_start_in_bar..trap.table_end_in_bar),
+                )
             {
                 unsafe { write_mmio_width(trap.host_base + bar_off, width, val) };
             }
@@ -921,69 +936,36 @@ impl GpuPassthroughRuntime {
     }
 
     fn sync_npt(&mut self, npt: &mut NptTable, flush_tlb: impl FnMut()) -> Result<(), String> {
-        let ecam_range = VIRTUAL_ECAM_BASE..VIRTUAL_ECAM_END;
-        let mappings: Vec<BarMapping> = self
-            .bus
-            .active_mmio_mappings(self.guest_ram_bytes)
-            .into_iter()
-            .filter(|m| {
-                m.guest_base
-                    .checked_add(m.size)
-                    .is_some_and(|end| !ranges_overlap(&(m.guest_base..end), &ecam_range))
-            })
-            .collect();
-        let next_plan = NptPlan::from_bar_mappings(&mappings)?;
+        self.bus.active_mmio_mappings_into(
+            self.guest_ram_bytes,
+            &mut self.mappings_scratch,
+            &mut self.claimed_scratch,
+        );
+        retain_non_ecam_bar_mappings(
+            &mut self.mappings_scratch,
+            VIRTUAL_ECAM_BASE,
+            VIRTUAL_ECAM_END,
+        );
+        let next_plan = NptPlan::from_bar_mappings(&self.mappings_scratch)?;
         let diff = NptPlan::diff(&self.current_plan, &next_plan);
         if !diff.unmap_guest_ranges.is_empty() || !diff.map_spans.is_empty() {
             npt.apply_diff(&diff, flush_tlb)?;
             self.npt_sync_count = self.npt_sync_count.saturating_add(1);
         }
-        self.rebuild_active_traps(&mappings);
+        rebuild_active_traps_into(
+            &mut self.active_traps,
+            &self.funcs,
+            self.backend.as_bare_metal(),
+            &self.mappings_scratch,
+        );
         self.current_plan = next_plan;
         Ok(())
     }
 
-    fn rebuild_active_traps(&mut self, mappings: &[BarMapping]) {
-        self.active_traps.clear();
-        for m in mappings {
-            let (Some(bar_index), Some(trap_range)) = (m.bar_index, m.msix_trap_range.clone()) else {
-                continue;
-            };
-            let table_range_in_bar = self
-                .funcs
-                .iter()
-                .find(|f| f.guest_addr == m.guest_addr)
-                .and_then(|f| f.msix)
-                .filter(|msix| msix.table_bar == bar_index)
-                .map(|msix| {
-                    let start = msix.table_offset as u64;
-                    let end = start.saturating_add((msix.table_size as u64) * 16);
-                    start..end
-                })
-                .unwrap_or(0..0);
-            let host_shared_mapped = if self.backend.as_bare_metal() {
-                self.funcs
-                    .iter()
-                    .find(|f| f.guest_addr == m.guest_addr)
-                    .is_some_and(|f| f.msix_table_mapped)
-            } else {
-                true
-            };
-            self.active_traps.push(ActiveMsixTrap {
-                guest_addr: m.guest_addr,
-                bar_index,
-                guest_base: m.guest_base,
-                host_base: m.host_base,
-                trap_range,
-                table_range_in_bar,
-                writable: !m.is_rom,
-                host_shared_mapped,
-            });
-        }
-    }
-
     fn find_trap(&self, gpa: u64) -> Option<&ActiveMsixTrap> {
-        self.active_traps.iter().find(|t| t.trap_range.contains(&gpa))
+        self.active_traps
+            .iter()
+            .find(|t| gpa >= t.trap_start && gpa < t.trap_end)
     }
 
     fn disable_all_physical_interrupts(&self) {
@@ -1021,8 +1003,9 @@ impl GpuPassthroughRuntime {
     }
 
     fn sync_physical_interrupts(&mut self) {
-        // 1. Collect all currently enabled, unmasked guest MSI / MSI-X routes.
-        let mut desired: Vec<(RouteKey, u8, u8, bool)> = Vec::new();
+        // 1. Collect all currently enabled, unmasked guest MSI / MSI-X routes into reusable scratch.
+        let mut desired = core::mem::take(&mut self.desired_routes_scratch);
+        desired.clear();
         for f in &self.funcs {
             if f.msi.is_some()
                 && let Some(route) = self.bus.msi_route(f.guest_addr)
@@ -1118,6 +1101,7 @@ impl GpuPassthroughRuntime {
                 });
             }
         }
+        self.desired_routes_scratch = desired;
 
         if !self.backend.as_bare_metal() {
             return;
@@ -1250,6 +1234,47 @@ unsafe fn write_mmio_width(phys: u64, width: AccessWidth, val: u32) {
             AccessWidth::Word => write_volatile(phys as *mut u16, val as u16),
             AccessWidth::Dword => write_volatile(phys as *mut u32, val),
         }
+    }
+}
+
+fn rebuild_active_traps_into(
+    active_traps: &mut Vec<ActiveMsixTrap>,
+    funcs: &[HostFuncMeta],
+    bare_metal: bool,
+    mappings: &[BarMapping],
+) {
+    active_traps.clear();
+    for m in mappings {
+        let (Some(bar_index), Some(trap_range)) = (m.bar_index, m.msix_trap_range.as_ref()) else {
+            continue;
+        };
+        let meta = funcs.iter().find(|f| f.guest_addr == m.guest_addr);
+        let (table_start_in_bar, table_end_in_bar) = meta
+            .and_then(|f| f.msix)
+            .filter(|msix| msix.table_bar == bar_index)
+            .map(|msix| {
+                let start = msix.table_offset as u64;
+                let end = start.saturating_add((msix.table_size as u64) * 16);
+                (start, end)
+            })
+            .unwrap_or((0, 0));
+        let host_shared_mapped = if bare_metal {
+            meta.is_some_and(|f| f.msix_table_mapped)
+        } else {
+            true
+        };
+        active_traps.push(ActiveMsixTrap {
+            guest_addr: m.guest_addr,
+            bar_index,
+            guest_base: m.guest_base,
+            host_base: m.host_base,
+            trap_start: trap_range.start,
+            trap_end: trap_range.end,
+            table_start_in_bar,
+            table_end_in_bar,
+            writable: !m.is_rom,
+            host_shared_mapped,
+        });
     }
 }
 

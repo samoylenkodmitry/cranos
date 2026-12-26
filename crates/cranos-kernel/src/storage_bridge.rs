@@ -34,6 +34,11 @@ use cranos_runtime::storage_service::{
     CLAIMED_WRITE, DirectRead, Ext4Part, FsKind, LeasedPartitionSlot, MAX_STORAGE_PARTITIONS, PartitionDesc,
     PartitionOwner, Restarts, StorageLeaseTable,
 };
+use cranos_runtime::storage_vfs_hotpath::{
+    ReaddirWireEntry, StoragePartitionView, decode_vfs2_reply_header, iter_readdir_page,
+    normalize_service_host_path_into, parse_storage_hello, split_normalized_service_path,
+    write_host_vfs_read_json, write_host_vfs_readdir_json, write_storage_status_json,
+};
 use cranos_runtime::unsaved_files::{self, Unsaved};
 use cranos_runtime::user_message;
 use cranos_runtime::vfs_bridge::{
@@ -73,17 +78,6 @@ pub fn take_ui_changed() -> bool {
 }
 /// Programs wait so long for their files after a crash of the service.
 const RESTART_NS: u64 = 30_000_000_000;
-/// A service with this feature follows no link that a guest made. See `vfs_bridge::ServicePath`.
-const GUEST_BASE_FEATURE: &str = "guest-base-v1";
-const FOLDER_OWNER_FEATURE: &str = "folder-owner-v1";
-const HOME_MARK_FEATURE: &str = "home-mark-v1";
-const HOME_SUM_FEATURE: &str = "home-sum-v1";
-const REPLACE_FEATURE: &str = "replace-v1";
-const VOLUME_SYNC_FEATURE: &str = "volume-sync-v1";
-/// A service with this feature opens a volume also after its start.
-const OPEN_VOLUME_FEATURE: &str = "open-volume-v1";
-/// A service with this feature protects the files of [`crate::file_claim`].
-const FILE_CLAIM_FEATURE: &str = "file-claim-v1";
 
 /// One storage guest and the requests to its volumes.
 pub struct Service {
@@ -810,8 +804,10 @@ pub fn last_crash(vol_name: &str) -> Option<unsaved_files::Time> {
 
 /// ext4 gets its names to the disk each second. See `storage_svc.c`.
 pub fn names_after(vol_name: &str) -> unsaved_files::Time {
-    let volumes = LEASES.lock().snapshot();
-    let ext4 = volumes.iter().any(|(disk, _)| disk.vol_name == vol_name && disk.fs_kind == FsKind::Ext4);
+    let ext4 = LEASES
+        .lock()
+        .file_map_by_vol(vol_name)
+        .is_some_and(|(desc, _)| desc.fs_kind == FsKind::Ext4);
     if ext4 { unsaved_files::EXT4_NAMES_AFTER } else { unsaved_files::WRITTEN_AFTER }
 }
 
@@ -825,8 +821,11 @@ pub fn service_volumes() -> Vec<(String, FsKind)> {
 /// The number that the format of this volume gave to it, or nothing. It stays when the disks change
 /// their order.
 pub fn volume_id(vol_name: &str) -> Vec<u8> {
-    let parts = LEASES.lock().snapshot();
-    parts.into_iter().find(|(part, _)| part.vol_name == vol_name).map(|(part, _)| part.volume_id).unwrap_or_default()
+    LEASES
+        .lock()
+        .file_map_by_vol(vol_name)
+        .map(|(desc, _)| desc.volume_id)
+        .unwrap_or_default()
 }
 
 /// Why nobody may write to a disk: a Linux sleeps there, or nobody can know.
@@ -957,33 +956,27 @@ impl Service {
         if generation == 0 {
             return u64::MAX;
         }
-        let Ok(text) = core::str::from_utf8(report) else {
+        let mut volumes = Vec::new();
+        let Some(feats) = parse_storage_hello(report, |vol, rw| {
+            volumes.push((String::from(vol), rw));
+        }) else {
             return u64::MAX;
         };
-        let volumes: Vec<_> = text
-            .lines()
-            .filter_map(|line| line.trim().split_once(':'))
-            .map(|(vol, mode)| (String::from(vol), mode == "rw"))
-            .collect();
         let confirmed = volumes.len() as u64;
-        let confined = text.lines().any(|line| line.trim() == GUEST_BASE_FEATURE);
-        if !confined {
+        if !feats.guests_stay_in_folder {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A guest can leave its granted folder through a link.");
         }
-        self.guests_stay_in_folder.store(confined, Ordering::Release);
-        let owner = text.lines().any(|line| line.trim() == FOLDER_OWNER_FEATURE);
-        self.new_entries_take_owner.store(owner, Ordering::Release);
-        let marks = text.lines().any(|line| line.trim() == HOME_MARK_FEATURE);
-        if !marks {
+        self.guests_stay_in_folder.store(feats.guests_stay_in_folder, Ordering::Release);
+        self.new_entries_take_owner.store(feats.new_entries_take_owner, Ordering::Release);
+        if !feats.marks_homes {
             crate::kprintln!("[storage] STORAGE.CPO is too old. A program with a home folder starts fresh after each close.");
         }
-        self.marks_homes.store(marks, Ordering::Release);
-        self.sums_homes.store(text.lines().any(|line| line.trim() == HOME_SUM_FEATURE), Ordering::Release);
-        self.can_replace.store(text.lines().any(|line| line.trim() == REPLACE_FEATURE), Ordering::Release);
-        self.syncs_volumes.store(text.lines().any(|line| line.trim() == VOLUME_SYNC_FEATURE), Ordering::Release);
-        self.opens_volumes.store(text.lines().any(|line| line.trim() == OPEN_VOLUME_FEATURE), Ordering::Release);
-        let protects = text.lines().any(|line| line.trim() == FILE_CLAIM_FEATURE);
-        self.mounted(generation, protects, volumes);
+        self.marks_homes.store(feats.marks_homes, Ordering::Release);
+        self.sums_homes.store(feats.sums_homes, Ordering::Release);
+        self.can_replace.store(feats.can_replace, Ordering::Release);
+        self.syncs_volumes.store(feats.syncs_volumes, Ordering::Release);
+        self.opens_volumes.store(feats.opens_volumes, Ordering::Release);
+        self.mounted(generation, feats.protects_files, volumes);
         confirmed
     }
 
@@ -1193,19 +1186,16 @@ impl Service {
     /// Handles `HC_STORAGE_SVC_SEND`: records the reply frame and wakes the waiting BSP caller.
     pub(crate) fn handle_send(&self, reply: Option<([u8; HEADER_BYTES], Vec<u8>)>) -> bool {
         let message = reply.and_then(|(hdr, payload)| {
-            if hdr[..4] != VFS2_MAGIC.to_le_bytes() {
-                return None;
-            }
-            let op = u16::from_le_bytes([hdr[4], hdr[5]]);
+            let decoded = decode_vfs2_reply_header(&hdr)?;
             let data = VfsMessage {
-                status: i16::from_le_bytes([hdr[6], hdr[7]]),
-                arg0: u64::from_le_bytes(hdr[8..16].try_into().ok()?),
-                arg1: u32::from_le_bytes(hdr[16..20].try_into().ok()?),
-                aux0: u32::from_le_bytes(hdr[24..28].try_into().ok()?),
-                aux1: u32::from_le_bytes(hdr[28..32].try_into().ok()?),
+                status: decoded.status,
+                arg0: decoded.arg0,
+                arg1: decoded.arg1,
+                aux0: decoded.aux0,
+                aux1: decoded.aux1,
                 payload,
             };
-            Some((op, data))
+            Some((decoded.op, data))
         });
         let accepted = self.rpc.complete(message);
         crate::smp::wake_bsp();
@@ -1909,27 +1899,11 @@ pub async fn ensure_dir_all(vol_name: &str, service_path: &str) -> Result<(), St
 /// Normalizes a CranOS host path (`/ntfs2/foo`, `/vol0/bar`, `vol0:/bar`, `/btrfs0/baz`) to
 /// `(vol_name, service_path, rw)` when that volume is actively owned by `storage-service`.
 pub fn parse_live_service_target(host_path: &str) -> Option<(String, String, bool)> {
-    let trimmed = host_path.trim();
-    let normalized = if let Some((vol, rel)) = trimmed.split_once(':') {
-        let rel = rel.trim_start_matches('/');
-        if rel.is_empty() {
-            format!("/{vol}")
-        } else {
-            format!("/{vol}/{rel}")
-        }
-    } else if trimmed.starts_with('/') {
-        String::from(trimmed)
-    } else {
-        return None;
-    };
-    let target = parse_host_path(&normalized).ok()?;
-    let (vol, rel) = target.service_path()?;
-    let (_, rw) = active_service_vol(&vol)?;
-    let svc_path = if rel == "/" {
-        format!("/{vol}")
-    } else {
-        format!("/{vol}{rel}")
-    };
+    let mut svc_path = String::with_capacity(host_path.len().saturating_add(4));
+    let vol_len = normalize_service_host_path_into(host_path, &mut svc_path).ok()?;
+    let (vol_slice, _) = split_normalized_service_path(&svc_path, vol_len)?;
+    let (_, rw) = active_service_vol(vol_slice)?;
+    let vol = String::from(vol_slice);
     Some((vol, svc_path, rw))
 }
 
@@ -1967,35 +1941,15 @@ pub fn try_list_dir_live(host_path: &str) -> Option<Result<Vec<crate::ext4::FsDi
         if rep.status != STATUS_OK {
             return Some(Err(format!("storage-service readdir status {}", rep.status)));
         }
-        let mut off = 0usize;
-        while off + 12 <= rep.payload.len() {
-            let is_dir = rep.payload[off] != 0;
-            let nlen = u16::from_le_bytes([rep.payload[off + 2], rep.payload[off + 3]]) as usize;
-            let size = u64::from_le_bytes([
-                rep.payload[off + 4],
-                rep.payload[off + 5],
-                rep.payload[off + 6],
-                rep.payload[off + 7],
-                rep.payload[off + 8],
-                rep.payload[off + 9],
-                rep.payload[off + 10],
-                rep.payload[off + 11],
-            ]);
-            off += 12;
-            if off + nlen > rep.payload.len() {
-                break;
-            }
-            if let Ok(name) = core::str::from_utf8(&rep.payload[off..off + nlen])
-                && !crate::wifi::is_restricted_secret_path(name)
-            {
+        for entry in iter_readdir_page(&rep.payload) {
+            if !crate::wifi::is_restricted_secret_path(entry.name) {
                 out.push(crate::ext4::FsDirEntry {
-                    name: String::from(name),
+                    name: String::from(entry.name),
                     inode: 0,
-                    is_dir,
-                    size,
+                    is_dir: entry.is_dir,
+                    size: entry.size,
                 });
             }
-            off += nlen;
         }
         if rep.arg1 == 0 {
             break;
@@ -2037,11 +1991,17 @@ pub fn find_live_container_image(image: &str) -> Option<(String, String, u64)> {
         return None;
     }
     let snap = snapshot_status();
+    let mut svc_path = String::with_capacity(32 + image.len());
     for p in snap.partitions {
         if p.owner != "storage_service" || p.esp {
             continue;
         }
-        let svc_path = format!("/{}/cranos/images/{image}.img", p.vol);
+        svc_path.clear();
+        svc_path.push('/');
+        svc_path.push_str(&p.vol);
+        svc_path.push_str("/cranos/images/");
+        svc_path.push_str(image);
+        svc_path.push_str(".img");
         if let Ok(rep) = execute_vfs2_rpc(
             &p.vol,
             false,
@@ -2163,16 +2123,25 @@ pub fn host_vfs_op(action: &str, path: &str, path2: Option<&str>) -> Result<Stri
         "readdir" => {
             let entries = try_list_dir_live(path)
                 .ok_or_else(|| String::from("volume not owned by storage-service"))??;
-            let list: Vec<serde_json::Value> = entries
-                .into_iter()
-                .map(|e| serde_json::json!({"name": e.name, "is_dir": e.is_dir, "size": e.size}))
-                .collect();
-            Ok(serde_json::json!({"ok": true, "vol": vol, "rw": rw, "entries": list}).to_string())
+            let mut out = String::with_capacity(96 + entries.len().saturating_mul(64));
+            write_host_vfs_readdir_json(
+                &mut out,
+                &vol,
+                rw,
+                entries.iter().map(|e| ReaddirWireEntry {
+                    name: &e.name,
+                    is_dir: e.is_dir,
+                    size: e.size,
+                }),
+            );
+            Ok(out)
         }
         "read" => {
             let txt = try_read_text_live(path, MAX_VFS_BULK_PAYLOAD_BYTES)
                 .ok_or_else(|| String::from("volume not owned by storage-service"))??;
-            Ok(serde_json::json!({"ok": true, "vol": vol, "bytes": txt.len(), "text": txt}).to_string())
+            let mut out = String::with_capacity(64 + txt.len());
+            write_host_vfs_read_json(&mut out, &vol, &txt);
+            Ok(out)
         }
         "mkdir" => {
             let rep = execute_vfs2_rpc(&vol, true, OP_MKDIR, 0o755, 0, 0, 0, svc_path.as_bytes().to_vec())
@@ -2342,32 +2311,40 @@ fn checked(op: u16, reply: Result<VfsMessage, i16>) -> Result<VfsMessage, String
 /// Formats JSON telemetry for `/vm/status` and `/sys`.
 pub(crate) fn status_json() -> String {
     let snap = snapshot_status();
-    let mut parts_json = String::new();
-    for (idx, p) in snap.partitions.iter().enumerate() {
-        if idx > 0 {
-            parts_json.push(',');
-        }
-        parts_json.push_str(&format!(
-            "{{\"vol\":\"{}\",\"fs\":\"{}\",\"disk\":{},\"part\":{},\"mib\":{},\"esp\":{},\"owner\":\"{}\",\"rw\":{}}}",
-            p.vol, p.fs, p.disk, p.part, p.mib, p.esp, p.owner, p.rw,
-        ));
-    }
-    format!(
-        "{{\"state\":\"{}\",\"generation\":{},\"request\":\"{}\",\"guest_folders\":{},\"file_requests\":{},\"saving\":{},\"partitions\":[{}]}}",
+    let request = if main_service().disks.has_pending() {
+        "disk"
+    } else if main_service().disks.has_reply() {
+        "guest"
+    } else {
+        "none"
+    };
+    let file_requests = crate::svm_smp::direct_vfs::counts_json();
+    let saving = crate::last_save::programs();
+    let views: Vec<StoragePartitionView<'_>> = snap
+        .partitions
+        .iter()
+        .map(|p| StoragePartitionView {
+            vol: &p.vol,
+            fs: &p.fs,
+            disk: p.disk,
+            part: p.part,
+            mib: p.mib,
+            esp: p.esp,
+            owner: p.owner,
+            rw: p.rw,
+        })
+        .collect();
+    let est = 192 + file_requests.len() + views.len().saturating_mul(112);
+    let mut out = String::with_capacity(est);
+    write_storage_status_json(
+        &mut out,
         snap.state,
         snap.generation,
-        // The side that a request of the storage guest waits for.
-        if main_service().disks.has_pending() {
-            "disk"
-        } else if main_service().disks.has_reply() {
-            "guest"
-        } else {
-            "none"
-        },
+        request,
         guests_stay_in_folder(),
-        crate::svm_smp::direct_vfs::counts_json(),
-        // Ended programs with files on their way to the disk.
-        serde_json::to_string(&crate::last_save::programs()).unwrap_or_default(),
-        parts_json
-    )
+        &file_requests,
+        &saving,
+        &views,
+    );
+    out
 }

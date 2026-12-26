@@ -5,12 +5,14 @@
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use cranos_runtime::desktop_services_hotpath::{
+    write_intent_dispatch_json_into, write_intent_resolution_json_into,
+};
 use cranos_runtime::intent::{
-    IntentResolution, IntentTarget, IntentVerb, MAX_INTENT_FILE_BYTES, MediaType, NativeHandler,
-    describe_binary_preview, resolve_intent_for_kind, sanitize_open_filename,
+    IntentBinding, IntentResolution, IntentTarget, IntentVerb, MAX_INTENT_FILE_BYTES, MediaType,
+    NativeHandler, describe_binary_preview, resolve_intent_for_kind, sanitize_open_filename,
 };
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::{cannot_open_while_running, opens_of};
@@ -34,16 +36,27 @@ pub struct DispatchOutcome {
     pub detail: String,
 }
 
-/// Resolves the default handler and candidate list for `path`, reading a small
-/// leading byte sample when available for magic-number detection.
-pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolution {
+fn resolve_for_path_with_bindings(
+    path: &str,
+    verb: Option<IntentVerb>,
+    intents: &[IntentBinding],
+) -> IntentResolution {
     let is_dir = desktop::is_any_dir(path);
     let head = if is_dir {
         None
     } else {
         desktop::read_any_bytes(path, 512).ok().map(|(b, _)| b)
     };
-    resolve(path, is_dir, head.as_deref(), verb)
+    let catalog = live_window::catalog();
+    let programs = crate::app_registry::program_types();
+    resolve_intent_for_kind(path, is_dir, head.as_deref(), verb, intents, &catalog, &programs)
+}
+
+/// Resolves the default handler and candidate list for `path`, reading a small
+/// leading byte sample when available for magic-number detection.
+pub fn resolve_for_path(path: &str, verb: Option<IntentVerb>) -> IntentResolution {
+    let cfg = system_config::snapshot();
+    resolve_for_path_with_bindings(path, verb, &cfg.intents)
 }
 
 /// Finds the program for a folder. This reads no disk.
@@ -61,52 +74,20 @@ fn resolve(path: &str, is_dir: bool, head: Option<&[u8]>, verb: Option<IntentVer
 /// Formats a full JSON intent resolution payload for `GET /intents?path=...`.
 pub fn resolution_json(path: Option<&str>, verb: Option<IntentVerb>) -> String {
     let cfg = system_config::snapshot();
-    let bindings_json: Vec<serde_json::Value> = cfg
-        .intents
-        .iter()
-        .map(|b| {
-            serde_json::json!({
-                "media": b.media.mime(),
-                "verb": b.verb.as_str(),
-                "target": b.target.encode().unwrap_or_default(),
-            })
-        })
-        .collect();
-
-    if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
-        let res = resolve_for_path(p, verb);
-        let candidates_json: Vec<serde_json::Value> = res
-            .candidates
-            .iter()
-            .map(|c| {
-                serde_json::json!({
-                    "target": c.target.encode().unwrap_or_default(),
-                    "label": c.label,
-                    "detail": c.detail,
-                    "is_default": c.is_default,
-                    "is_user_override": c.is_user_override,
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "ok": true,
-            "path": p,
-            "media": res.media.mime(),
-            "category": res.media.category(),
-            "verb": res.verb.as_str(),
-            "default": res.default.encode().unwrap_or_default(),
-            "is_user_override": res.is_user_override,
-            "candidates": candidates_json,
-            "bindings": bindings_json,
-        })
-        .to_string()
-    } else {
-        serde_json::json!({
-            "ok": true,
-            "bindings": bindings_json,
-        })
-        .to_string()
-    }
+    let trimmed = path.map(str::trim).filter(|p| !p.is_empty());
+    let res = trimmed.map(|p| resolve_for_path_with_bindings(p, verb, &cfg.intents));
+    let cand_count = res.as_ref().map_or(0, |r| r.candidates.len());
+    let est = 192 + cand_count * 128 + cfg.intents.len() * 96;
+    let mut out = String::with_capacity(est);
+    let mut target_scratch = String::with_capacity(48);
+    write_intent_resolution_json_into(
+        &mut out,
+        &mut target_scratch,
+        trimmed,
+        res.as_ref(),
+        &cfg.intents,
+    );
+    out
 }
 
 /// Applies `POST /intents/default` (`{"media":"...","verb":"...","target":"..."|null}`)
@@ -309,8 +290,10 @@ fn dispatch(
             String::from("opened Web Search")
         }
         IntentTarget::Native(NativeHandler::AiChat) => {
-            let text = desktop::read_any_text(p)?;
-            let excerpt: String = text.chars().take(2400).collect();
+            let mut excerpt = desktop::read_any_text(p)?;
+            if let Some((end, _)) = excerpt.char_indices().nth(2400) {
+                excerpt.truncate(end);
+            }
             let mut s = shared.borrow_mut();
             s.files.status = format!("Sent {p} excerpt to AI Chat");
             s.actions.push(UiAction::AskAiAbout {
@@ -466,14 +449,16 @@ pub fn dispatch_open_json(body: &str, shared: &Rc<RefCell<UiShared>>) -> Result<
         None => None,
     };
     let out = dispatch_open(path, verb, target, shared)?;
-    Ok(serde_json::json!({
-        "ok": true,
-        "path": path,
-        "media": out.media.mime(),
-        "category": out.media.category(),
-        "verb": out.verb.as_str(),
-        "target": out.target.encode().unwrap_or_default(),
-        "detail": out.detail,
-    })
-    .to_string())
+    let mut json = String::with_capacity(160 + path.len() + out.detail.len());
+    let mut target_scratch = String::with_capacity(48);
+    write_intent_dispatch_json_into(
+        &mut json,
+        &mut target_scratch,
+        path,
+        out.media,
+        out.verb,
+        &out.target,
+        &out.detail,
+    );
+    Ok(json)
 }

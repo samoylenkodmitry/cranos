@@ -26,6 +26,9 @@ use crate::nvgpu;
 use crate::nvgpu_exec;
 use crate::nvgpu_ui;
 use crate::sync::SpinMutex;
+use cranos_runtime::gpu_audio_session_hotpath::{
+    VramArbiterStatusView, write_vram_arbiter_status_json_into,
+};
 use cranos_runtime::gpu_startup_policy::GpuStartupMode;
 use cranos_runtime::vram_layout::{
     ACTIVE_COMPOSITOR_DEADLINE_US, InferenceChunkBudget, UiVramBudget, UiVramPool, VramAllocHandle,
@@ -614,40 +617,44 @@ pub fn status_json(inference: Option<crate::llm_session::InferenceInfo>) -> Stri
     let us_per_tok = MEASURED_US_PER_TOKEN.load(Ordering::Relaxed);
     let chunks_planned = CHUNKS_PLANNED.load(Ordering::Relaxed);
     let chunks_clamped = CHUNKS_CLAMPED.load(Ordering::Relaxed);
-    format!(
-        "{{\"mode\":\"{}\",\"llm_loaded\":{},\"gpu_attached\":{},\"backend\":\"{}\",\"startup_policy\":\"{}\",\"gpu_owner\":\"{}\",\"llm_compute_busy\":{},\"scanout_res\":\"{}x{}\",\"display_count\":{},\"ui_reserve_mib\":{},\"model_budget_mib\":{},\"kv_budget_mib\":{},\"chunk_deadline_us\":{},\"compositor_active\":{},\"measured_us_per_token\":{},\"chunks_planned\":{},\"chunks_clamped\":{},\"gop_end_kib\":{},\"gop_scratch_va\":\"{:#x}\",\"gop_scratch_kib\":{},\"gop_scratch_used_kib\":{},\"ui_pool_kib\":{},\"ui_pool_live_kib\":{},\"ui_pool_pending_retire_kib\":{},\"ui_pool_free_kib\":{},\"ui_pool_fragments\":{},\"pt_vram_base_kib\":{},\"arena_base_kib\":{},\"opt_in_ui_pool_mib\":{},\"arena_ui_used_kib\":{},\"arena_free_mib\":{},\"yields_during_llm\":{}}}\n",
-        mode().as_str(),
-        LLM_MODEL_LOADED.load(Ordering::Acquire),
-        gpu_attached,
-        backend,
-        startup_policy,
-        gpu_owner,
-        LLM_COMPUTE_BUSY.load(Ordering::Acquire),
-        budget.scanout_width,
-        budget.scanout_height,
-        budget.display_count,
-        budget.ui_reserve_mib(),
-        budget.model_budget_mib(),
-        budget.kv_budget_mib(),
-        deadline_us,
-        comp_active,
-        us_per_tok,
-        chunks_planned,
-        chunks_clamped,
-        layout.map_or(0, |l| l.gop_end >> 10),
-        gop_va,
-        gop_bytes >> 10,
-        gop_used >> 10,
-        ui_cap >> 10,
-        ui_live >> 10,
-        ui_retire >> 10,
-        ui_free >> 10,
-        ui_frags,
-        layout.map_or(0, |l| l.pt_vram_base >> 10),
-        layout.map_or(0, |l| l.vram_alloc_base >> 10),
-        opt_in_ui_pool_mib(),
-        arena_used >> 10,
-        arena_free_mib,
-        YIELDS_DURING_LLM.load(Ordering::Acquire),
-    )
+    let mut out = String::with_capacity(768);
+    write_vram_arbiter_status_json_into(
+        &mut out,
+        &VramArbiterStatusView {
+            mode: mode().as_str(),
+            llm_loaded: LLM_MODEL_LOADED.load(Ordering::Acquire),
+            gpu_attached,
+            backend,
+            startup_policy,
+            gpu_owner,
+            llm_compute_busy: LLM_COMPUTE_BUSY.load(Ordering::Acquire),
+            scanout_width: budget.scanout_width,
+            scanout_height: budget.scanout_height,
+            display_count: budget.display_count,
+            ui_reserve_mib: budget.ui_reserve_mib(),
+            model_budget_mib: budget.model_budget_mib(),
+            kv_budget_mib: budget.kv_budget_mib(),
+            chunk_deadline_us: deadline_us,
+            compositor_active: comp_active,
+            measured_us_per_token: us_per_tok,
+            chunks_planned,
+            chunks_clamped,
+            gop_end_kib: layout.map_or(0, |l| l.gop_end >> 10),
+            gop_scratch_va: gop_va,
+            gop_scratch_kib: gop_bytes >> 10,
+            gop_scratch_used_kib: gop_used >> 10,
+            ui_pool_kib: ui_cap >> 10,
+            ui_pool_live_kib: ui_live >> 10,
+            ui_pool_pending_retire_kib: ui_retire >> 10,
+            ui_pool_free_kib: ui_free >> 10,
+            ui_pool_fragments: ui_frags,
+            pt_vram_base_kib: layout.map_or(0, |l| l.pt_vram_base >> 10),
+            arena_base_kib: layout.map_or(0, |l| l.vram_alloc_base >> 10),
+            opt_in_ui_pool_mib: opt_in_ui_pool_mib(),
+            arena_ui_used_kib: arena_used >> 10,
+            arena_free_mib,
+            yields_during_llm: YIELDS_DURING_LLM.load(Ordering::Acquire),
+        },
+    );
+    out
 }

@@ -13,6 +13,7 @@ use cranos_runtime::{
     lifecycle::{Command, Lifecycle},
     scheduler::FrameClock,
     surface::{BUTTON, Binding, Channel, KEY, MOTION, RESIZE, TICK},
+    xapian_hwid_hotpath::{NativeMetricsJson, write_native_metrics_json},
 };
 use cranos_shell::{controls::{Action, IconButton}, icons::Symbol};
 use cranpose::{prelude::*, rememberWindowStateAt};
@@ -289,38 +290,41 @@ pub fn metrics(handle: u64, run: u64) -> Result<String, String> {
     let empty_stats = crate::process::Stats::default();
     let s = app.process.as_ref().map_or(&empty_stats, |p| &p.stats);
     let published = app.view.as_ref().map_or(0, |v| v.channel.frames);
-    let open_to_frame_ns = app
-        .view
-        .as_ref()
-        .and_then(|v| v.open_to_frame_ns)
-        .map_or_else(|| String::from("null"), |ns| format!("{ns}"));
+    let open_to_frame_ns = app.view.as_ref().and_then(|v| v.open_to_frame_ns);
     let empty = FrameClock::default();
     let clock = app.view.as_ref().map_or(&empty, |v| &v.clock);
     let (width, height) = app.view.as_ref().map_or((0, 0), |v| (v.width, v.height));
-    Ok(format!(
-        r#"{{"width":{width},"height":{height},"turns":{},"first_turn_ns":{},"last_turn_ns":{},"yields":{},"frames":{},"published":{},"presented":{},"missed":{},"max_gap_ns":{},"replaced":{},"discarded":{},"pending":{},"cpu_ns":{},"longest_ns":{},"service_ns":{},"io_ns":{},"io_polls":{},"waiting_for_io":{},"loading":{},"load_ns":{},"open_to_frame_ns":{open_to_frame_ns},"load_polls":{}}}"#,
-        s.turns,
-        s.first_turn_ns,
-        s.last_turn_ns,
-        s.yields,
-        s.frames,
-        published,
-        clock.presented,
-        clock.missed,
-        clock.max_gap_ns,
-        clock.replaced,
-        app.discarded,
-        app.ready(),
-        s.cpu_ns,
-        s.longest_ns,
-        s.service_ns,
-        s.io_ns,
-        s.io_polls,
-        app.process.as_ref().is_some_and(Process::waiting_for_io),
-        app.loading.is_some(),
-        app.load_ns,
-        app.load_polls
-    ))
+    let mut out = String::with_capacity(384);
+    write_native_metrics_json(
+        &mut out,
+        &NativeMetricsJson {
+            width,
+            height,
+            turns: s.turns,
+            first_turn_ns: s.first_turn_ns,
+            last_turn_ns: s.last_turn_ns,
+            yields: s.yields,
+            frames: s.frames,
+            published,
+            presented: clock.presented,
+            missed: clock.missed,
+            max_gap_ns: clock.max_gap_ns,
+            replaced: clock.replaced,
+            discarded: app.discarded,
+            pending: app.ready(),
+            cpu_ns: s.cpu_ns,
+            longest_ns: s.longest_ns,
+            service_ns: s.service_ns,
+            io_ns: s.io_ns,
+            io_polls: s.io_polls,
+            waiting_for_io: app.process.as_ref().is_some_and(Process::waiting_for_io),
+            loading: app.loading.is_some(),
+            load_ns: app.load_ns,
+            open_to_frame_ns,
+            load_polls: app.load_polls,
+        },
+    );
+    Ok(out)
 }
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
@@ -397,12 +401,25 @@ pub fn shown(visible: impl Iterator<Item = WindowState>) {
         return;
     }
     let now = cpu::now_nanos();
-    let visible: Vec<WindowState> = visible.collect();
+    let mut inline: [Option<WindowState>; 16] = [None; 16];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<WindowState> = Vec::new();
+    for w in visible {
+        if inline_len < inline.len() {
+            inline[inline_len] = Some(w);
+            inline_len += 1;
+        } else {
+            overflow.push(w);
+        }
+    }
+    let is_visible = |target: WindowState| -> bool {
+        inline[..inline_len].contains(&Some(target)) || overflow.contains(&target)
+    };
     for v in apps().iter_mut().filter_map(|a| a.view.as_mut()) {
         let Some((window, seq)) = v.sampled else {
             continue;
         };
-        if !visible.contains(&window) {
+        if !is_visible(window) {
             // The window is minimized or on another workspace.
             SAMPLED.store(true, Ordering::Release);
             continue;
@@ -482,27 +499,36 @@ fn pointer(id: Binding, kind: PointerEventKind, pos: Point) {
 #[composable(no_skip)]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
-    let windows: Vec<_> = apps()
-        .iter()
-        .enumerate()
-        .filter_map(|(n, app)| {
-            let v = app.view.as_ref()?;
-            let (width, height) = v.requested.unwrap_or((v.width, v.height));
-            Some((
-                n,
-                app.process.as_ref()?.adaptive,
-                app.process.as_ref()?.services.files.is_ok(),
-                app.life.status().handle,
-                app.name.clone(),
-                v.channel.id,
-                v.focus_gen,
-                width as f32,
-                height as f32,
-                v.front.clone()?,
-                v.channel.frames,
-            ))
-        })
-        .collect();
+    let windows = {
+        let list = apps();
+        if !list
+            .iter()
+            .any(|app| app.process.is_some() && app.view.as_ref().is_some_and(|v| v.front.is_some()))
+        {
+            Vec::new()
+        } else {
+            list.iter()
+                .enumerate()
+                .filter_map(|(n, app)| {
+                    let v = app.view.as_ref()?;
+                    let (width, height) = v.requested.unwrap_or((v.width, v.height));
+                    Some((
+                        n,
+                        app.process.as_ref()?.adaptive,
+                        app.process.as_ref()?.services.files.is_ok(),
+                        app.life.status().handle,
+                        app.name.clone(),
+                        v.channel.id,
+                        v.focus_gen,
+                        width as f32,
+                        height as f32,
+                        v.front.clone()?,
+                        v.channel.frames,
+                    ))
+                })
+                .collect()
+        }
+    };
     for (index, adaptive, has_files, handle, name, id, focus_gen, w, h, image, seq) in windows {
         cranpose::key(0x5052_4f43_0000_0000u64 ^ id.surface, move || {
             let place = first_place(100.0 + index as f32 * 50., w, h + HEADER_H);

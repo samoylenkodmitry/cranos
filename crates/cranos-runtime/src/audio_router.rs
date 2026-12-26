@@ -5,10 +5,10 @@
 //! All hot-path state uses fixed-capacity inline storage so steady-state mix planning and PCM
 //! filtering perform zero heap allocations.
 
-use alloc::{format, string::String};
-use core::fmt;
+use alloc::{string::String, vec::Vec};
+use core::fmt::{self, Write as _};
 
-use crate::block_volume::crc32_ieee;
+use crate::block_volume::{crc32_ieee, crc32_ieee_update};
 
 /// Magic header for serialized CranOS audio router configuration (`CRNAUD01`).
 pub const AUDIO_ROUTER_CODEC_MAGIC: &[u8; 8] = b"CRNAUD01";
@@ -915,6 +915,9 @@ pub struct RouterStatusSnapshot {
 pub struct AudioRouter {
     endpoints: [Option<AudioEndpoint>; MAX_ENDPOINTS],
     streams: [Option<AudioStream>; MAX_STREAMS],
+    ep_used_mask: u32,
+    stream_used_mask: u32,
+    voice_call_active_mask: u32,
     preferred_output: Option<EndpointId>,
     preferred_input: Option<EndpointId>,
     active_output_mode: Option<OutputRouteMode>,
@@ -934,6 +937,9 @@ impl AudioRouter {
         Self {
             endpoints: [None; MAX_ENDPOINTS],
             streams: [None; MAX_STREAMS],
+            ep_used_mask: 0,
+            stream_used_mask: 0,
+            voice_call_active_mask: 0,
             preferred_output: None,
             preferred_input: None,
             active_output_mode: None,
@@ -945,6 +951,35 @@ impl AudioRouter {
             pacing: PacingTelemetry::new(),
             failover_count: 0,
             last_route_reason: RouteChangeReason::Initial,
+        }
+    }
+
+    #[inline]
+    fn refresh_ep_mask(&mut self, slot: usize) {
+        let bit = 1u32 << slot;
+        if self.endpoints[slot].is_some() {
+            self.ep_used_mask |= bit;
+        } else {
+            self.ep_used_mask &= !bit;
+        }
+    }
+
+    #[inline]
+    fn refresh_stream_masks(&mut self, slot: usize) {
+        let bit = 1u32 << slot;
+        match self.streams[slot] {
+            Some(s) => {
+                self.stream_used_mask |= bit;
+                if s.active && !s.muted && matches!(s.role, StreamRole::VoiceCall) {
+                    self.voice_call_active_mask |= bit;
+                } else {
+                    self.voice_call_active_mask &= !bit;
+                }
+            }
+            None => {
+                self.stream_used_mask &= !bit;
+                self.voice_call_active_mask &= !bit;
+            }
         }
     }
 
@@ -983,9 +1018,11 @@ impl AudioRouter {
             return Ok(());
         }
 
-        let Some(free) = self.endpoints.iter().position(|slot| slot.is_none()) else {
+        let free_mask = !self.ep_used_mask;
+        if free_mask == 0 {
             return Err(AudioRouterError::CapacityExceeded);
-        };
+        }
+        let free = free_mask.trailing_zeros() as usize;
         let mut stored = ep;
         if ep.state == EndpointState::Preferred {
             self.clear_preferred_flag_for_direction(ep.kind.direction());
@@ -996,6 +1033,7 @@ impl AudioRouter {
             stored.state = EndpointState::Preferred;
         }
         self.endpoints[free] = Some(stored);
+        self.refresh_ep_mask(free);
         self.reconcile_routes(RouteChangeReason::HotplugConnect, prev_output);
         Ok(())
     }
@@ -1012,6 +1050,7 @@ impl AudioRouter {
             .find_endpoint_slot(id)
             .ok_or(AudioRouterError::EndpointNotFound)?;
         self.endpoints[slot] = None;
+        self.refresh_ep_mask(slot);
         if self.preferred_output == Some(id) {
             self.preferred_output = None;
         }
@@ -1187,10 +1226,13 @@ impl AudioRouter {
         if stream.direction == StreamDirection::Capture && self.hardware_mic_mute {
             stream.muted = true;
         }
-        let Some(free) = self.streams.iter().position(|s| s.is_none()) else {
+        let free_mask = !self.stream_used_mask;
+        if free_mask == 0 {
             return Err(AudioRouterError::CapacityExceeded);
-        };
+        }
+        let free = free_mask.trailing_zeros() as usize;
         self.streams[free] = Some(stream);
+        self.refresh_stream_masks(free);
         Ok(())
     }
 
@@ -1200,6 +1242,7 @@ impl AudioRouter {
             .find_stream_slot(id)
             .ok_or(AudioRouterError::StreamNotFound)?;
         self.streams[slot] = None;
+        self.refresh_stream_masks(slot);
         Ok(())
     }
 
@@ -1216,7 +1259,7 @@ impl AudioRouter {
         id: StreamId,
         gain_pct: u16,
     ) -> Result<u16, AudioRouterError> {
-        let stream = self.stream_mut_checked(caller, id)?;
+        let (_, stream) = self.stream_slot_mut_checked(caller, id)?;
         stream.gain_pct = gain_pct.min(MAX_STREAM_GAIN_PCT);
         Ok(stream.gain_pct)
     }
@@ -1229,11 +1272,12 @@ impl AudioRouter {
         muted: bool,
     ) -> Result<(), AudioRouterError> {
         let hw_mic_mute = self.hardware_mic_mute;
-        let stream = self.stream_mut_checked(caller, id)?;
+        let (slot, stream) = self.stream_slot_mut_checked(caller, id)?;
         if stream.direction == StreamDirection::Capture && !muted && hw_mic_mute {
             return Err(AudioRouterError::HardwareMicMuted);
         }
         stream.muted = muted;
+        self.refresh_stream_masks(slot);
         Ok(())
     }
 
@@ -1244,8 +1288,9 @@ impl AudioRouter {
         id: StreamId,
         active: bool,
     ) -> Result<(), AudioRouterError> {
-        let stream = self.stream_mut_checked(caller, id)?;
+        let (slot, stream) = self.stream_slot_mut_checked(caller, id)?;
         stream.active = active;
+        self.refresh_stream_masks(slot);
         Ok(())
     }
 
@@ -1256,7 +1301,7 @@ impl AudioRouter {
         id: StreamId,
         target: StreamTarget,
     ) -> Result<(), AudioRouterError> {
-        let stream = self.stream_mut_checked(caller, id)?;
+        let (_, stream) = self.stream_slot_mut_checked(caller, id)?;
         stream.target = target;
         Ok(())
     }
@@ -1299,11 +1344,9 @@ impl AudioRouter {
     }
 
     /// Returns `true` when at least one active, unmuted `VoiceCall` playback/capture stream exists.
+    #[inline]
     pub fn voice_call_active(&self) -> bool {
-        self.streams
-            .iter()
-            .flatten()
-            .any(|s| s.active && !s.muted && matches!(s.role, StreamRole::VoiceCall))
+        self.voice_call_active_mask != 0
     }
 
     /// Sets sample rate (`44_100`, `48_000`, `96_000`), quantum, and clamped drift ppm.
@@ -1381,10 +1424,26 @@ impl AudioRouter {
         plan.active_output_mode = self.active_output_mode;
         plan.active_input = self.active_input;
 
-        for stream in self.streams.iter().flatten() {
+        let default_out_id = self.active_output();
+        let default_out_ep = default_out_id.and_then(|id| self.endpoint(id));
+        let mirror_secondary_ep = match self.active_output_mode {
+            Some(OutputRouteMode::DualMirror { secondary, .. }) => self.endpoint(secondary),
+            _ => None,
+        };
+        let default_in_ep = self.active_input.and_then(|id| self.endpoint(id));
+
+        let mut smask = self.stream_used_mask;
+        while smask != 0 {
+            let slot = smask.trailing_zeros() as usize;
+            smask &= smask - 1;
+            let Some(stream) = self.streams[slot].as_ref() else {
+                continue;
+            };
             match stream.direction {
-                StreamDirection::Playback => self.plan_playback_stream(stream, plan),
-                StreamDirection::Capture => self.plan_capture_stream(stream, plan),
+                StreamDirection::Playback => {
+                    self.plan_playback_stream(stream, default_out_ep, mirror_secondary_ep, plan)
+                }
+                StreamDirection::Capture => self.plan_capture_stream(stream, default_in_ep, plan),
             }
         }
     }
@@ -1425,15 +1484,29 @@ impl AudioRouter {
 
     /// Returns a point-in-time [`RouterStatusSnapshot`].
     pub fn snapshot(&self) -> RouterStatusSnapshot {
-        let mut total_endpoints = 0usize;
+        let total_endpoints = self.ep_used_mask.count_ones() as usize;
         let mut routable_endpoints = 0usize;
-        for ep in self.endpoints.iter().flatten() {
-            total_endpoints += 1;
-            if ep.state.is_routable() {
+        let mut emask = self.ep_used_mask;
+        while emask != 0 {
+            let idx = emask.trailing_zeros() as usize;
+            emask &= emask - 1;
+            if let Some(ep) = &self.endpoints[idx]
+                && ep.state.is_routable()
+            {
                 routable_endpoints += 1;
             }
         }
-        let active_streams = self.streams.iter().flatten().filter(|s| s.active).count();
+        let mut active_streams = 0usize;
+        let mut smask = self.stream_used_mask;
+        while smask != 0 {
+            let idx = smask.trailing_zeros() as usize;
+            smask &= smask - 1;
+            if let Some(s) = &self.streams[idx]
+                && s.active
+            {
+                active_streams += 1;
+            }
+        }
         RouterStatusSnapshot {
             routable_endpoints,
             total_endpoints,
@@ -1459,18 +1532,14 @@ impl AudioRouter {
         self.failover_count
     }
 
-    /// Encodes persistent preferences and per-endpoint levels into a `CRNAUD01` frame with CRC32.
-    pub fn encode_codec(&self) -> alloc::vec::Vec<u8> {
-        let mut ep_count: u16 = 0;
-        for ep in self.endpoints.iter().flatten() {
-            let _ = ep;
-            ep_count = ep_count.saturating_add(1);
-        }
-        let total = CODEC_HEADER_LEN + usize::from(ep_count) * CODEC_ENDPOINT_LEN + CODEC_CRC_LEN;
-        let mut out = alloc::vec::Vec::with_capacity(total);
-        out.extend_from_slice(AUDIO_ROUTER_CODEC_MAGIC);
-        out.extend_from_slice(&AUDIO_ROUTER_CODEC_VERSION.to_le_bytes());
+    /// Exact encoded `CRNAUD01` wire byte length for the current endpoint configuration.
+    pub fn encoded_codec_len(&self) -> usize {
+        let ep_count = self.ep_used_mask.count_ones() as usize;
+        CODEC_HEADER_LEN + ep_count * CODEC_ENDPOINT_LEN + CODEC_CRC_LEN
+    }
 
+    fn emit_codec_body(&self, mut sink: impl FnMut(&[u8])) {
+        let ep_count = self.ep_used_mask.count_ones() as u16;
         let (mirror_p, mirror_s, mirror_gain, mirror_flag) = match self.desired_mirror {
             Some(m) => (m.primary.0, m.secondary.0, m.secondary_gain_pct, 1u16 << 2),
             None => (0, 0, 0, 0),
@@ -1478,36 +1547,72 @@ impl AudioRouter {
         let flags: u16 = u16::from(self.hardware_mic_mute)
             | (u16::from(self.ducking_cfg.enabled) << 1)
             | mirror_flag;
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&self.preferred_output.map_or(0, |id| id.0).to_le_bytes());
-        out.extend_from_slice(&self.preferred_input.map_or(0, |id| id.0).to_le_bytes());
-        out.extend_from_slice(&mirror_p.to_le_bytes());
-        out.extend_from_slice(&mirror_s.to_le_bytes());
-        out.push(mirror_gain);
-        out.push(self.ducking_cfg.duck_pct);
-        out.push(self.ducking_cfg.attack_step_pct);
-        out.push(self.ducking_cfg.release_step_pct);
-        out.push(self.pacing.quantum.wire_tag());
-        out.push(0); // reserved
-        out.extend_from_slice(&ep_count.to_le_bytes());
-        out.extend_from_slice(&self.pacing.sample_rate_hz.to_le_bytes());
-        out.extend_from_slice(&self.pacing.drift_ppm.to_le_bytes());
 
-        for ep in self.endpoints.iter().flatten() {
+        let mut hdr = [0u8; CODEC_HEADER_LEN];
+        hdr[0..8].copy_from_slice(AUDIO_ROUTER_CODEC_MAGIC);
+        hdr[8..10].copy_from_slice(&AUDIO_ROUTER_CODEC_VERSION.to_le_bytes());
+        hdr[10..12].copy_from_slice(&flags.to_le_bytes());
+        hdr[12..16].copy_from_slice(&self.preferred_output.map_or(0, |id| id.0).to_le_bytes());
+        hdr[16..20].copy_from_slice(&self.preferred_input.map_or(0, |id| id.0).to_le_bytes());
+        hdr[20..24].copy_from_slice(&mirror_p.to_le_bytes());
+        hdr[24..28].copy_from_slice(&mirror_s.to_le_bytes());
+        hdr[28] = mirror_gain;
+        hdr[29] = self.ducking_cfg.duck_pct;
+        hdr[30] = self.ducking_cfg.attack_step_pct;
+        hdr[31] = self.ducking_cfg.release_step_pct;
+        hdr[32] = self.pacing.quantum.wire_tag();
+        hdr[33] = 0;
+        hdr[34..36].copy_from_slice(&ep_count.to_le_bytes());
+        hdr[36..40].copy_from_slice(&self.pacing.sample_rate_hz.to_le_bytes());
+        hdr[40..44].copy_from_slice(&(self.pacing.drift_ppm as u32).to_le_bytes());
+        sink(&hdr);
+
+        let mut emask = self.ep_used_mask;
+        while emask != 0 {
+            let idx = emask.trailing_zeros() as usize;
+            emask &= emask - 1;
+            let Some(ep) = &self.endpoints[idx] else {
+                continue;
+            };
             let (kind_tag, bus, param) = encode_endpoint_kind(ep.kind);
             let pref_flags: u8 =
                 u8::from(ep.muted) | (u8::from(ep.state == EndpointState::Preferred) << 1);
-            out.extend_from_slice(&ep.id.0.to_le_bytes());
-            out.push(kind_tag);
-            out.push(ep.volume_pct);
-            out.push(pref_flags);
-            out.push(bus);
-            out.extend_from_slice(&param.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+            let mut rec = [0u8; CODEC_ENDPOINT_LEN];
+            rec[0..4].copy_from_slice(&ep.id.0.to_le_bytes());
+            rec[4] = kind_tag;
+            rec[5] = ep.volume_pct;
+            rec[6] = pref_flags;
+            rec[7] = bus;
+            rec[8..12].copy_from_slice(&param.to_le_bytes());
+            sink(&rec);
         }
+    }
 
-        let crc = crc32_ieee(&out);
+    /// Computes the `CRNAUD01` IEEE CRC32 digest on the stack with zero heap allocations.
+    pub fn codec_crc32(&self) -> u32 {
+        let mut crc = 0u32;
+        self.emit_codec_body(|chunk| {
+            crc = crc32_ieee_update(crc, chunk);
+        });
+        crc
+    }
+
+    /// Encodes persistent preferences directly into caller-owned `out` (`out.clear()` first)
+    /// with zero heap allocations when `out` has capacity for [`Self::encoded_codec_len`].
+    pub fn encode_codec_into(&self, out: &mut Vec<u8>) {
+        let total = self.encoded_codec_len();
+        out.clear();
+        out.reserve(total);
+        self.emit_codec_body(|chunk| out.extend_from_slice(chunk));
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        debug_assert_eq!(out.len(), total);
+    }
+
+    /// Encodes persistent preferences and per-endpoint levels into a `CRNAUD01` frame with CRC32.
+    pub fn encode_codec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_codec_len());
+        self.encode_codec_into(&mut out);
         out
     }
 
@@ -1549,7 +1654,13 @@ impl AudioRouter {
         Ok(self.desired_mirror)
     }
 
-    fn plan_playback_stream(&self, stream: &AudioStream, plan: &mut MixPlan) {
+    fn plan_playback_stream(
+        &self,
+        stream: &AudioStream,
+        default_out_ep: Option<&AudioEndpoint>,
+        mirror_secondary_ep: Option<&AudioEndpoint>,
+        plan: &mut MixPlan,
+    ) {
         if !stream.active || stream.muted || stream.gain_pct == 0 {
             return;
         }
@@ -1565,20 +1676,20 @@ impl AudioRouter {
             return;
         }
 
-        let target_id = self.resolve_stream_sink(stream.target);
-        match (target_id, self.active_output_mode) {
+        let chosen_ep = self.resolve_stream_sink_ep(stream.target, default_out_ep);
+        match (chosen_ep, self.active_output_mode) {
             (
-                Some(chosen),
+                Some(primary_ep),
                 Some(OutputRouteMode::DualMirror {
                     primary,
-                    secondary,
                     secondary_gain_pct,
+                    ..
                 }),
-            ) if chosen == primary => {
-                self.emit_playback_leg(
+            ) if primary_ep.id == primary => {
+                emit_playback_leg(
+                    primary_ep,
                     PlaybackLeg {
                         stream_id: stream.id,
-                        endpoint_id: primary,
                         stream_pct,
                         mirror_scale_pct: 100,
                         is_mirror_secondary: false,
@@ -1586,23 +1697,25 @@ impl AudioRouter {
                     },
                     plan,
                 );
-                self.emit_playback_leg(
-                    PlaybackLeg {
-                        stream_id: stream.id,
-                        endpoint_id: secondary,
-                        stream_pct,
-                        mirror_scale_pct: secondary_gain_pct,
-                        is_mirror_secondary: true,
-                        ducked,
-                    },
-                    plan,
-                );
+                if let Some(sec_ep) = mirror_secondary_ep {
+                    emit_playback_leg(
+                        sec_ep,
+                        PlaybackLeg {
+                            stream_id: stream.id,
+                            stream_pct,
+                            mirror_scale_pct: secondary_gain_pct,
+                            is_mirror_secondary: true,
+                            ducked,
+                        },
+                        plan,
+                    );
+                }
             }
-            (Some(chosen), _) => {
-                self.emit_playback_leg(
+            (Some(ep), _) => {
+                emit_playback_leg(
+                    ep,
                     PlaybackLeg {
                         stream_id: stream.id,
-                        endpoint_id: chosen,
                         stream_pct,
                         mirror_scale_pct: 100,
                         is_mirror_secondary: false,
@@ -1615,38 +1728,12 @@ impl AudioRouter {
         }
     }
 
-    fn emit_playback_leg(&self, leg: PlaybackLeg, plan: &mut MixPlan) {
-        let Some(ep) = self.endpoint(leg.endpoint_id) else {
-            return;
-        };
-        if !ep.kind.is_output() || !ep.state.is_routable() {
-            return;
-        }
-        let sink_gain_pct = if ep.muted {
-            0
-        } else {
-            ((u32::from(ep.volume_pct) * u32::from(leg.mirror_scale_pct) + 50) / 100).min(100) as u8
-        };
-        let eff = if sink_gain_pct == 0 {
-            0
-        } else {
-            ((leg.stream_pct * u32::from(sink_gain_pct) + 50) / 100)
-                .clamp(1, u32::from(MAX_STREAM_GAIN_PCT)) as u16
-        };
-        plan.push_route(
-            MixRouteEntry {
-                stream_id: leg.stream_id,
-                endpoint_id: leg.endpoint_id,
-                effective_gain_pct: eff,
-                is_mirror_secondary: leg.is_mirror_secondary,
-                ducked: leg.ducked,
-            },
-            ep.kind.class(),
-            sink_gain_pct,
-        );
-    }
-
-    fn plan_capture_stream(&self, stream: &AudioStream, plan: &mut MixPlan) {
+    fn plan_capture_stream(
+        &self,
+        stream: &AudioStream,
+        default_in_ep: Option<&AudioEndpoint>,
+        plan: &mut MixPlan,
+    ) {
         if !stream.active {
             return;
         }
@@ -1654,7 +1741,7 @@ impl AudioRouter {
             .capture_endpoint
             .and_then(|id| self.endpoint(id))
             .filter(|ep| ep.kind.is_input() && ep.state.is_routable())
-            .or_else(|| self.active_input.and_then(|id| self.endpoint(id)));
+            .or(default_in_ep);
 
         let ep_id = input_ep.map(|ep| ep.id);
         let ep_gain = input_ep.map_or(0, |ep| if ep.muted { 0 } else { ep.volume_pct });
@@ -1687,16 +1774,21 @@ impl AudioRouter {
         });
     }
 
-    fn resolve_stream_sink(&self, target: StreamTarget) -> Option<EndpointId> {
+    fn resolve_stream_sink_ep<'a>(
+        &'a self,
+        target: StreamTarget,
+        default_out_ep: Option<&'a AudioEndpoint>,
+    ) -> Option<&'a AudioEndpoint> {
         let override_match = match target {
             StreamTarget::Default => None,
             StreamTarget::Endpoint(id) => self
                 .endpoint(id)
-                .filter(|ep| ep.kind.is_output() && ep.state.is_routable())
-                .map(|ep| ep.id),
-            StreamTarget::PreferClass(class) => self.best_output_of_class(class),
+                .filter(|ep| ep.kind.is_output() && ep.state.is_routable()),
+            StreamTarget::PreferClass(class) => self
+                .best_output_of_class(class)
+                .and_then(|id| self.endpoint(id)),
         };
-        override_match.or_else(|| self.active_output())
+        override_match.or(default_out_ep)
     }
 
     fn best_output_of_class(&self, class: EndpointClass) -> Option<EndpointId> {
@@ -1709,7 +1801,13 @@ impl AudioRouter {
         filter_class: Option<EndpointClass>,
     ) -> Option<EndpointId> {
         let mut best: Option<(u8, u16, u32)> = None;
-        for ep in self.endpoints.iter().flatten() {
+        let mut emask = self.ep_used_mask;
+        while emask != 0 {
+            let idx = emask.trailing_zeros() as usize;
+            emask &= emask - 1;
+            let Some(ep) = &self.endpoints[idx] else {
+                continue;
+            };
             if ep.kind.direction() != dir || !ep.state.is_routable() {
                 continue;
             }
@@ -1789,9 +1887,15 @@ impl AudioRouter {
     }
 
     fn find_endpoint_slot(&self, id: EndpointId) -> Option<usize> {
-        self.endpoints
-            .iter()
-            .position(|slot| slot.is_some_and(|ep| ep.id == id))
+        let mut emask = self.ep_used_mask;
+        while emask != 0 {
+            let idx = emask.trailing_zeros() as usize;
+            emask &= emask - 1;
+            if self.endpoints[idx].is_some_and(|ep| ep.id == id) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn endpoint_mut(&mut self, id: EndpointId) -> Result<&mut AudioEndpoint, AudioRouterError> {
@@ -1809,8 +1913,14 @@ impl AudioRouter {
     }
 
     fn clear_preferred_flag_for_direction(&mut self, dir: EndpointDirection) {
-        for ep in self.endpoints.iter_mut().flatten() {
-            if ep.kind.direction() == dir && ep.state == EndpointState::Preferred {
+        let mut emask = self.ep_used_mask;
+        while emask != 0 {
+            let idx = emask.trailing_zeros() as usize;
+            emask &= emask - 1;
+            if let Some(ep) = &mut self.endpoints[idx]
+                && ep.kind.direction() == dir
+                && ep.state == EndpointState::Preferred
+            {
                 ep.state = EndpointState::Available;
             }
         }
@@ -1824,16 +1934,22 @@ impl AudioRouter {
     }
 
     fn find_stream_slot(&self, id: StreamId) -> Option<usize> {
-        self.streams
-            .iter()
-            .position(|slot| slot.is_some_and(|s| s.id == id))
+        let mut smask = self.stream_used_mask;
+        while smask != 0 {
+            let idx = smask.trailing_zeros() as usize;
+            smask &= smask - 1;
+            if self.streams[idx].is_some_and(|s| s.id == id) {
+                return Some(idx);
+            }
+        }
+        None
     }
 
-    fn stream_mut_checked(
+    fn stream_slot_mut_checked(
         &mut self,
         caller: OwnerKind,
         id: StreamId,
-    ) -> Result<&mut AudioStream, AudioRouterError> {
+    ) -> Result<(usize, &mut AudioStream), AudioRouterError> {
         let slot = self
             .find_stream_slot(id)
             .ok_or(AudioRouterError::StreamNotFound)?;
@@ -1843,8 +1959,36 @@ impl AudioRouter {
         if !matches!(caller, OwnerKind::System) && stream.owner != caller {
             return Err(AudioRouterError::PermissionDenied);
         }
-        Ok(stream)
+        Ok((slot, stream))
     }
+}
+
+fn emit_playback_leg(ep: &AudioEndpoint, leg: PlaybackLeg, plan: &mut MixPlan) {
+    if !ep.kind.is_output() || !ep.state.is_routable() {
+        return;
+    }
+    let sink_gain_pct = if ep.muted {
+        0
+    } else {
+        ((u32::from(ep.volume_pct) * u32::from(leg.mirror_scale_pct) + 50) / 100).min(100) as u8
+    };
+    let eff = if sink_gain_pct == 0 {
+        0
+    } else {
+        ((leg.stream_pct * u32::from(sink_gain_pct) + 50) / 100)
+            .clamp(1, u32::from(MAX_STREAM_GAIN_PCT)) as u16
+    };
+    plan.push_route(
+        MixRouteEntry {
+            stream_id: leg.stream_id,
+            endpoint_id: ep.id,
+            effective_gain_pct: eff,
+            is_mirror_secondary: leg.is_mirror_secondary,
+            ducked: leg.ducked,
+        },
+        ep.kind.class(),
+        sink_gain_pct,
+    );
 }
 
 impl Default for AudioRouter {
@@ -1892,27 +2036,80 @@ pub fn mix_s16le_for_sink(
     stream_pcms: &[(StreamId, &[i16])],
     out: &mut [i16],
 ) {
-    out.fill(0);
-    for (sample_idx, dst) in out.iter_mut().enumerate() {
-        let mut acc: i32 = 0;
-        for route in plan.routes() {
-            if route.endpoint_id != sink || route.effective_gain_pct == 0 {
-                continue;
+    let mut pcms: [&[i16]; MAX_MIX_ROUTES] = [&[]; MAX_MIX_ROUTES];
+    let mut gains: [i32; MAX_MIX_ROUTES] = [0i32; MAX_MIX_ROUTES];
+    let mut matched = 0usize;
+
+    for route in plan.routes() {
+        if route.endpoint_id != sink || route.effective_gain_pct == 0 {
+            continue;
+        }
+        if let Some((_, pcm)) = stream_pcms.iter().find(|(id, _)| *id == route.stream_id)
+            && !pcm.is_empty()
+            && matched < MAX_MIX_ROUTES
+        {
+            pcms[matched] = pcm;
+            gains[matched] = i32::from(route.effective_gain_pct);
+            matched += 1;
+        }
+    }
+
+    if matched == 0 {
+        out.fill(0);
+        return;
+    }
+
+    if matched == 1 {
+        let src = pcms[0];
+        let gain = gains[0];
+        let copy_len = out.len().min(src.len());
+        if gain == 100 {
+            for (dst, &s) in out[..copy_len].iter_mut().zip(src[..copy_len].iter()) {
+                *dst = apply_soft_clip_s16(i32::from(s));
             }
-            if let Some((_, pcm)) = stream_pcms.iter().find(|(id, _)| *id == route.stream_id)
-                && let Some(&s) = pcm.get(sample_idx)
-            {
-                acc =
-                    acc.saturating_add((i32::from(s) * i32::from(route.effective_gain_pct)) / 100);
+        } else {
+            for (dst, &s) in out[..copy_len].iter_mut().zip(src[..copy_len].iter()) {
+                *dst = apply_soft_clip_s16((i32::from(s) * gain) / 100);
             }
         }
-        *dst = apply_soft_clip_s16(acc);
+        if copy_len < out.len() {
+            out[copy_len..].fill(0);
+        }
+        return;
+    }
+
+    const CHUNK: usize = 256;
+    let mut acc = [0i32; CHUNK];
+    let mut base = 0usize;
+    while base < out.len() {
+        let clen = (out.len() - base).min(CHUNK);
+        acc[..clen].fill(0);
+        for r in 0..matched {
+            let src = pcms[r];
+            if base >= src.len() {
+                continue;
+            }
+            let slen = clen.min(src.len() - base);
+            let gain = gains[r];
+            if gain == 100 {
+                for (a, &s) in acc[..slen].iter_mut().zip(src[base..base + slen].iter()) {
+                    *a = a.saturating_add(i32::from(s));
+                }
+            } else {
+                for (a, &s) in acc[..slen].iter_mut().zip(src[base..base + slen].iter()) {
+                    *a = a.saturating_add((i32::from(s) * gain) / 100);
+                }
+            }
+        }
+        for (dst, &a) in out[base..base + clen].iter_mut().zip(acc[..clen].iter()) {
+            *dst = apply_soft_clip_s16(a);
+        }
+        base += clen;
     }
 }
 
 struct PlaybackLeg {
     stream_id: StreamId,
-    endpoint_id: EndpointId,
     stream_pct: u32,
     mirror_scale_pct: u8,
     is_mirror_secondary: bool,
@@ -1937,17 +2134,27 @@ pub struct AudioRouterSelftestReport {
 }
 
 impl AudioRouterSelftestReport {
-    /// Serializes this report as deterministic compact JSON.
-    pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"hotplug_failover_ok\":{},\"dual_mirror_ok\":{},\"ducking_ok\":{},\"mic_privacy_ok\":{},\"pacing_and_codec_ok\":{}}}\n",
+    /// Serializes this report directly into caller-owned `out` (`out.clear()` first) with zero
+    /// heap allocations when `out` has capacity.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = writeln!(
+            out,
+            "{{\"ok\":{},\"hotplug_failover_ok\":{},\"dual_mirror_ok\":{},\"ducking_ok\":{},\"mic_privacy_ok\":{},\"pacing_and_codec_ok\":{}}}",
             self.ok,
             self.hotplug_failover_ok,
             self.dual_mirror_ok,
             self.ducking_ok,
             self.mic_privacy_ok,
             self.pacing_and_codec_ok,
-        )
+        );
+    }
+
+    /// Serializes this report as deterministic compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        self.write_json_into(&mut out);
+        out
     }
 }
 

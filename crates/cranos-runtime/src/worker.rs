@@ -4,11 +4,15 @@
 //! user programs (`x86_64-unknown-cranos`). All paths stay strictly scoped to an owned
 //! workspace with zero ambient host filesystem access.
 
+#![forbid(unsafe_code)]
+
 use alloc::{
     collections::{BTreeMap, BTreeSet},
     string::{String, ToString},
     vec::Vec,
 };
+use core::fmt::Write as _;
+use core::ops::Bound;
 
 use crate::elf;
 use crate::process::BASE;
@@ -27,8 +31,7 @@ pub const WORKER_IMAGE_END: u64 = BASE + (512 << 20);
 pub const WORKER_IMAGE_LIMIT: usize = 448 << 20;
 pub const WORKER_STACK_LEN: usize = 8 << 20;
 pub const WORKER_STACK_MAX_LEN: usize = 64 << 20;
-pub const WORKER_STACK_TOP: u64 =
-    BASE + (512 << 20) + (8 << 20) + (WORKER_STACK_MAX_LEN as u64);
+pub const WORKER_STACK_TOP: u64 = BASE + (512 << 20) + (8 << 20) + (WORKER_STACK_MAX_LEN as u64);
 pub const WORKER_STACK_BASE: u64 = WORKER_STACK_TOP - WORKER_STACK_LEN as u64;
 pub const WORKER_MMAP_BASE: u64 = BASE + (640 << 20);
 pub const WORKER_MMAP_END: u64 = BASE + (64 << 30);
@@ -40,6 +43,7 @@ pub const DEFAULT_WORKSPACE_FILES: usize = 1024;
 pub const DEFAULT_WORKSPACE_BYTES: usize = 128 << 20;
 pub const MAX_OPEN_FDS: usize = 64;
 pub const MAX_SPAWN_DEPTH: u8 = 4;
+const MAX_REL_PATH_BYTES: usize = 240;
 
 /// `INT 0x81` syscall numbers (`rax`).
 pub const SYS_EXIT: u64 = 1;
@@ -128,10 +132,20 @@ pub struct StatInfo {
 impl StatInfo {
     pub const WIRE_LEN: usize = 16;
 
+    /// Writes the 16-byte `StatInfo` wire record into `dst`.
+    pub fn encode_into(self, dst: &mut [u8]) -> Option<usize> {
+        if dst.len() < Self::WIRE_LEN {
+            return None;
+        }
+        dst[0..8].copy_from_slice(&self.size.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        dst[12..16].fill(0);
+        Some(Self::WIRE_LEN)
+    }
+
     pub fn encode(self) -> [u8; Self::WIRE_LEN] {
         let mut out = [0u8; Self::WIRE_LEN];
-        out[0..8].copy_from_slice(&self.size.to_le_bytes());
-        out[8..12].copy_from_slice(&self.flags.to_le_bytes());
+        let _ = self.encode_into(&mut out);
         out
     }
 
@@ -152,7 +166,9 @@ pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
     }
     let image = elf::parse(bytes)?;
     if image.dynamic {
-        return Err(String::from("expected a statically linked worker executable"));
+        return Err(String::from(
+            "expected a statically linked worker executable",
+        ));
     }
     let mut next = WORKER_IMAGE_START;
     let mut found_entry = false;
@@ -168,7 +184,9 @@ pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
             || segment.start < next
             || end > WORKER_IMAGE_END
         {
-            return Err(String::from("overlapping, unaligned or out-of-range worker segment"));
+            return Err(String::from(
+                "overlapping, unaligned or out-of-range worker segment",
+            ));
         }
         if segment.executable
             && (segment.start..segment.start + segment.file_len as u64).contains(&image.entry)
@@ -178,7 +196,9 @@ pub fn worker_image(bytes: &[u8]) -> Result<elf::Image, String> {
         next = end.next_multiple_of(WORKER_PAGE as u64);
     }
     if !found_entry {
-        return Err(String::from("worker entry must point into executable file bytes"));
+        return Err(String::from(
+            "worker entry must point into executable file bytes",
+        ));
     }
     Ok(image)
 }
@@ -189,19 +209,75 @@ pub fn worker_image_min_bytes(image: &elf::Image) -> Option<usize> {
     worker_image_min_bytes_with_stack(image, WORKER_STACK_LEN)
 }
 
+struct RangeCounter<const N: usize> {
+    stack: [(u64, u64); N],
+    len: usize,
+    overflow: Vec<(u64, u64)>,
+}
+
+impl<const N: usize> RangeCounter<N> {
+    const fn new() -> Self {
+        Self {
+            stack: [(0, 0); N],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, first: u64, last: u64) {
+        if !self.overflow.is_empty() {
+            self.overflow.push((first, last));
+        } else if self.len < N {
+            self.stack[self.len] = (first, last);
+            self.len += 1;
+        } else {
+            self.overflow.reserve(N * 2);
+            self.overflow.extend_from_slice(&self.stack);
+            self.overflow.push((first, last));
+        }
+    }
+
+    fn count_unique(mut self) -> Option<usize> {
+        let slice = if self.overflow.is_empty() {
+            &mut self.stack[..self.len]
+        } else {
+            self.overflow.as_mut_slice()
+        };
+        if slice.is_empty() {
+            return Some(0);
+        }
+        slice.sort_unstable_by_key(|&(first, _)| first);
+        let mut total = 0usize;
+        let (mut cur_first, mut cur_last) = slice[0];
+        for &(first, last) in &slice[1..] {
+            if first <= cur_last.saturating_add(1) {
+                cur_last = cur_last.max(last);
+            } else {
+                let span =
+                    usize::try_from(cur_last.checked_sub(cur_first)?.checked_add(1)?).ok()?;
+                total = total.checked_add(span)?;
+                cur_first = first;
+                cur_last = last;
+            }
+        }
+        let span = usize::try_from(cur_last.checked_sub(cur_first)?.checked_add(1)?).ok()?;
+        total.checked_add(span)
+    }
+}
+
 /// Computes the exact checked minimum physical bytes required to load `image` (base page tables,
 /// distinct 2 MiB leaf page tables + PDs, exit trampoline, all ELF segments, and `stack_len`
 /// worker stack) before allocating any pages.
 pub fn worker_image_min_bytes_with_stack(image: &elf::Image, stack_len: usize) -> Option<usize> {
     if !(WORKER_STACK_LEN..=WORKER_STACK_MAX_LEN).contains(&stack_len)
-        || stack_len % WORKER_PAGE != 0
+        || !stack_len.is_multiple_of(WORKER_PAGE)
     {
         return None;
     }
     let stack_base = WORKER_STACK_TOP.checked_sub(stack_len as u64)?;
-    let mut pds = BTreeSet::new();
-    let mut pts = BTreeSet::new();
-    pds.insert(0u64);
+    let mut pds = RangeCounter::<32>::new();
+    let mut pts = RangeCounter::<32>::new();
+    pds.push(0, 0);
     let mut region_bytes = 0usize;
 
     let mut account_range = |va: u64, len: usize| -> Option<()> {
@@ -212,16 +288,8 @@ pub fn worker_image_min_bytes_with_stack(image: &elf::Image, stack_len: usize) -
         let end = va.checked_add(aligned as u64)?;
         let rel_start = va.checked_sub(BASE)?;
         let rel_end = end.checked_sub(BASE)?.checked_sub(1)?;
-        let first_pd = rel_start >> 30;
-        let last_pd = rel_end >> 30;
-        for pd in first_pd..=last_pd {
-            pds.insert(pd);
-        }
-        let first_pt = rel_start >> 21;
-        let last_pt = rel_end >> 21;
-        for pt in first_pt..=last_pt {
-            pts.insert(pt);
-        }
+        pds.push(rel_start >> 30, rel_end >> 30);
+        pts.push(rel_start >> 21, rel_end >> 21);
         region_bytes = region_bytes.checked_add(aligned)?;
         Some(())
     };
@@ -232,7 +300,10 @@ pub fn worker_image_min_bytes_with_stack(image: &elf::Image, stack_len: usize) -
     }
     account_range(stack_base, stack_len)?;
 
-    let table_pages = pds.len().checked_add(pts.len())?.checked_add(2)?;
+    let table_pages = pds
+        .count_unique()?
+        .checked_add(pts.count_unique()?)?
+        .checked_add(2)?;
     let table_bytes = table_pages.checked_mul(WORKER_PAGE)?;
     region_bytes.checked_add(table_bytes)
 }
@@ -245,49 +316,92 @@ pub const fn is_valid_tls_base(va: u64) -> bool {
 /// Validates a relative scoped workspace path (no traversal, leading `/`, or control characters).
 pub fn is_valid_rel_path(path: &str) -> bool {
     !path.is_empty()
-        && path.len() <= 240
+        && path.len() <= MAX_REL_PATH_BYTES
         && !path.chars().any(char::is_control)
         && !path.split('/').any(|seg| matches!(seg, "" | "." | ".."))
 }
 
-/// Normalizes a path relative to `cwd` (or workspace root when starting with `/`), rejecting
-/// traversal above workspace root, control characters, and lengths above 240 bytes.
-/// Returns `""` for the workspace root directory.
-pub fn resolve_scoped_path(cwd: &str, raw: &str) -> Result<String, i64> {
-    if raw.len() > 240 {
+/// Normalizes a path relative to `cwd` directly into `out` with zero intermediate heap
+/// allocations and zero output allocations when `out` has capacity.
+pub fn resolve_scoped_path_into(cwd: &str, raw: &str, out: &mut String) -> Result<(), i64> {
+    if raw.len() > MAX_REL_PATH_BYTES {
         return Err(ENAMETOOLONG);
     }
     if raw.chars().any(char::is_control) {
         return Err(EINVAL);
     }
-    let mut parts: Vec<&str> = Vec::new();
+    out.clear();
     if !raw.starts_with('/') && !cwd.is_empty() {
         for seg in cwd.split('/').filter(|s| !s.is_empty()) {
-            parts.push(seg);
+            if !out.is_empty() {
+                out.push('/');
+            }
+            out.push_str(seg);
         }
     }
     for seg in raw.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                if parts.pop().is_none() {
+                if out.is_empty() {
                     return Err(EINVAL);
                 }
+                match out.rfind('/') {
+                    Some(pos) => out.truncate(pos),
+                    None => out.clear(),
+                }
             }
-            other => parts.push(other),
+            other => {
+                let extra = if out.is_empty() {
+                    other.len()
+                } else {
+                    1 + other.len()
+                };
+                if out.len() + extra > MAX_REL_PATH_BYTES {
+                    return Err(ENAMETOOLONG);
+                }
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(other);
+            }
         }
     }
-    let normalized = parts.join("/");
-    if normalized.len() > 240 {
-        return Err(ENAMETOOLONG);
-    }
-    Ok(normalized)
+    Ok(())
 }
 
-fn paths_collide(a: &str, b: &str) -> bool {
-    a == b
-        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
-        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+/// Normalizes a path relative to `cwd` (or workspace root when starting with `/`), rejecting
+/// traversal above workspace root, control characters, and lengths above 240 bytes.
+/// Returns `""` for the workspace root directory.
+pub fn resolve_scoped_path(cwd: &str, raw: &str) -> Result<String, i64> {
+    let mut out = String::new();
+    resolve_scoped_path_into(cwd, raw, &mut out)?;
+    Ok(out)
+}
+
+struct SlashPrefix {
+    buf: [u8; MAX_REL_PATH_BYTES + 1],
+    len: usize,
+}
+
+impl SlashPrefix {
+    fn from_path(path: &str) -> Option<Self> {
+        if path.len() > MAX_REL_PATH_BYTES {
+            return None;
+        }
+        let mut buf = [0u8; MAX_REL_PATH_BYTES + 1];
+        buf[..path.len()].copy_from_slice(path.as_bytes());
+        buf[path.len()] = b'/';
+        Some(Self {
+            buf,
+            len: path.len() + 1,
+        })
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
 }
 
 /// Byte and file breakdown of a [`Workspace`] across compilation and link stages.
@@ -374,9 +488,7 @@ impl Workspace {
             } else if path.starts_with("tmp/") {
                 usage.archive_files += 1;
                 usage.archive_bytes += len;
-            } else if path.starts_with("lib/")
-                || (!path.contains('/') && path.ends_with(".json"))
-            {
+            } else if path.starts_with("lib/") || (!path.contains('/') && path.ends_with(".json")) {
                 usage.sysroot_files += 1;
                 usage.sysroot_bytes += len;
             } else if path.starts_with("cranos/")
@@ -388,6 +500,26 @@ impl Workspace {
             }
         }
         usage
+    }
+
+    /// Formats the workspace usage breakdown as compact JSON directly into `out`.
+    pub fn write_usage_json_into(&self, out: &mut String) {
+        let u = self.usage();
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"total_files\":{},\"total_bytes\":{},\"source_files\":{},\"source_bytes\":{},\"macro_worker_files\":{},\"macro_worker_bytes\":{},\"archive_files\":{},\"archive_bytes\":{},\"sysroot_files\":{},\"sysroot_bytes\":{}}}",
+            u.total_files,
+            u.total_bytes,
+            u.source_files,
+            u.source_bytes,
+            u.macro_worker_files,
+            u.macro_worker_bytes,
+            u.archive_files,
+            u.archive_bytes,
+            u.sysroot_files,
+            u.sysroot_bytes,
+        );
     }
 
     /// Raises workspace file and writable byte budgets monotonically for large self-hosted builds.
@@ -408,9 +540,7 @@ impl Workspace {
         let before_bytes = self.total_bytes;
         let mut dropped_mounted_bytes = 0usize;
         let should_drop = |name: &str| {
-            (name.starts_with("tmp/")
-                || name.starts_with("lib/")
-                || name.starts_with("macros/"))
+            (name.starts_with("tmp/") || name.starts_with("lib/") || name.starts_with("macros/"))
                 && !keep.contains(&name)
         };
         self.files.retain(|name, data| {
@@ -424,7 +554,8 @@ impl Workspace {
             }
         });
         self.inputs.retain(|name| self.files.contains_key(name));
-        self.step_inputs.retain(|name| self.files.contains_key(name));
+        self.step_inputs
+            .retain(|name| self.files.contains_key(name));
         self.mounted_bytes = self.mounted_bytes.saturating_sub(dropped_mounted_bytes);
         self.max_bytes = self.max_bytes.saturating_sub(dropped_mounted_bytes);
         self.total_bytes = self.files.values().map(Vec::len).sum();
@@ -448,10 +579,7 @@ impl Workspace {
             return Err(ENOSPC);
         }
         let added_bytes = inputs.total_bytes;
-        self.max_bytes = self
-            .max_bytes
-            .checked_add(added_bytes)
-            .ok_or(ENOSPC)?;
+        self.max_bytes = self.max_bytes.checked_add(added_bytes).ok_or(ENOSPC)?;
         self.mounted_bytes = added_bytes;
         for (name, bytes) in inputs.files {
             self.insert_input(&name, bytes)?;
@@ -472,8 +600,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Reserve new paths for a single compiler step. Existing inputs,
-    /// including mounted files, must never expire with the step.
+    // Reserve new paths for a single compiler step. Existing inputs,
+    // including mounted files, must never expire with the step.
     pub(crate) fn scope_inputs(&mut self, paths: &[&str]) -> Result<(), i64> {
         if !self.step_inputs.is_empty() || paths.iter().any(|p| self.inputs.contains(*p)) {
             return Err(EINVAL);
@@ -514,11 +642,48 @@ impl Workspace {
         self.files.into_iter().collect()
     }
 
+    fn has_file_descendant_excluding(&self, dir: &str, skip: Option<&str>) -> bool {
+        let Some(prefix) = SlashPrefix::from_path(dir) else {
+            return false;
+        };
+        let p = prefix.as_str();
+        self.files
+            .range::<str, _>((Bound::Included(p), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(p))
+            .any(|(k, _)| skip != Some(k.as_str()))
+    }
+
+    fn has_dir_descendant(&self, dir: &str) -> bool {
+        let Some(prefix) = SlashPrefix::from_path(dir) else {
+            return false;
+        };
+        let p = prefix.as_str();
+        self.dirs
+            .range::<str, _>((Bound::Included(p), Bound::Unbounded))
+            .next()
+            .is_some_and(|k| k.starts_with(p))
+    }
+
+    fn has_ancestor_file_excluding(&self, path: &str, skip: Option<&str>) -> bool {
+        let mut cur = path;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if skip != Some(parent) && self.files.contains_key(parent) {
+                return true;
+            }
+            cur = parent;
+        }
+        false
+    }
+
     /// Inserts or replaces a file while enforcing path safety, directory collision checks, and
     /// file-count / byte quotas.
     pub fn insert(&mut self, path: &str, data: Vec<u8>) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
-            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+            return Err(if path.len() > MAX_REL_PATH_BYTES {
+                ENAMETOOLONG
+            } else {
+                EINVAL
+            });
         }
         if self.inputs.contains(path) {
             return Err(EACCES);
@@ -532,7 +697,9 @@ impl Workspace {
             if self.files.len() >= self.max_files {
                 return Err(ENOSPC);
             }
-            if self.files.keys().any(|k| paths_collide(k, path)) {
+            if self.has_file_descendant_excluding(path, None)
+                || self.has_ancestor_file_excluding(path, None)
+            {
                 return Err(EEXIST);
             }
             0
@@ -546,7 +713,11 @@ impl Workspace {
             return Err(ENOSPC);
         }
         self.total_bytes = next_total;
-        self.files.insert(path.to_string(), data);
+        if let Some(slot) = self.files.get_mut(path) {
+            *slot = data;
+        } else {
+            self.files.insert(path.to_string(), data);
+        }
         Ok(())
     }
 
@@ -568,16 +739,10 @@ impl Workspace {
     }
 
     pub fn is_dir(&self, path: &str) -> bool {
-        if path.is_empty() {
+        if path.is_empty() || self.dirs.contains(path) {
             return true;
         }
-        if self.dirs.contains(path) {
-            return true;
-        }
-        self.files
-            .keys()
-            .chain(self.dirs.iter())
-            .any(|k| k.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+        self.has_file_descendant_excluding(path, None) || self.has_dir_descendant(path)
     }
 
     pub fn metadata(&self, path: &str) -> Result<StatInfo, i64> {
@@ -612,18 +777,17 @@ impl Workspace {
 
     pub fn mkdir(&mut self, path: &str) -> Result<(), i64> {
         if !is_valid_rel_path(path) {
-            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+            return Err(if path.len() > MAX_REL_PATH_BYTES {
+                ENAMETOOLONG
+            } else {
+                EINVAL
+            });
         }
         if self.files.contains_key(path) || self.is_dir(path) {
             return Err(EEXIST);
         }
-        // Reject if any prefix is an existing regular file.
-        let mut prefix = path;
-        while let Some((parent, _)) = prefix.rsplit_once('/') {
-            if self.files.contains_key(parent) {
-                return Err(ENOTDIR);
-            }
-            prefix = parent;
+        if self.has_ancestor_file_excluding(path, None) {
+            return Err(ENOTDIR);
         }
         if self.dirs.len() >= self.max_files {
             return Err(ENOSPC);
@@ -642,12 +806,7 @@ impl Workspace {
         if !self.is_dir(path) {
             return Err(ENOENT);
         }
-        let has_children = self
-            .files
-            .keys()
-            .chain(self.dirs.iter())
-            .any(|k| k.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')));
-        if has_children {
+        if self.has_file_descendant_excluding(path, None) || self.has_dir_descendant(path) {
             return Err(ENOTEMPTY);
         }
         self.dirs.remove(path);
@@ -678,7 +837,8 @@ impl Workspace {
             return Err(ENOTDIR);
         }
         if !self.files.contains_key(to)
-            && self.files.keys().any(|k| k != from && paths_collide(k, to))
+            && (self.has_file_descendant_excluding(to, Some(from))
+                || self.has_ancestor_file_excluding(to, Some(from)))
         {
             return Err(EEXIST);
         }
@@ -689,8 +849,10 @@ impl Workspace {
         Ok(())
     }
 
-    /// Formats immediate children of `dir` (`""` for root) as `F<name>\0` or `D<name>\0`.
-    pub fn readdir(&self, dir: &str) -> Result<Vec<u8>, i64> {
+    /// Formats immediate children of `dir` (`""` for root) into `out` as `F<name>\0` or `D<name>\0`,
+    /// avoiding full-workspace scans and avoiding heap allocation for directories with <= 64
+    /// entries.
+    pub fn readdir_into(&self, dir: &str, out: &mut Vec<u8>) -> Result<(), i64> {
         if !dir.is_empty() && !is_valid_rel_path(dir) {
             return Err(EINVAL);
         }
@@ -700,62 +862,152 @@ impl Workspace {
         if !self.is_dir(dir) {
             return Err(ENOENT);
         }
-        let mut entries: BTreeMap<&str, bool> = BTreeMap::new();
-        for key in self.files.keys() {
-            let rest = if dir.is_empty() {
-                Some(key.as_str())
+        out.clear();
+
+        let prefix = if dir.is_empty() {
+            None
+        } else {
+            SlashPrefix::from_path(dir)
+        };
+        const STACK_CAP: usize = 64;
+        let mut stack_entries: [(&str, bool); STACK_CAP] = [("", false); STACK_CAP];
+        let mut stack_len = 0usize;
+        let mut overflow: Vec<(&str, bool)> = Vec::new();
+
+        #[inline]
+        fn push_entry<'a>(
+            stack: &mut [(&'a str, bool)],
+            stack_len: &mut usize,
+            overflow: &mut Vec<(&'a str, bool)>,
+            name: &'a str,
+            is_dir: bool,
+        ) {
+            if !overflow.is_empty() {
+                overflow.push((name, is_dir));
+            } else if *stack_len < stack.len() {
+                stack[*stack_len] = (name, is_dir);
+                *stack_len += 1;
             } else {
-                key.strip_prefix(dir).and_then(|r| r.strip_prefix('/'))
-            };
-            if let Some(rest) = rest {
-                match rest.split_once('/') {
-                    Some((child_dir, _)) => {
-                        entries.insert(child_dir, true);
-                    }
-                    None => {
-                        entries.entry(rest).or_insert(false);
+                overflow.reserve(stack.len() * 2);
+                overflow.extend_from_slice(stack);
+                overflow.push((name, is_dir));
+            }
+        }
+
+        let p_str = prefix.as_ref().map_or("", SlashPrefix::as_str);
+        let mut last_dir: Option<&str> = None;
+        for (key, _) in self
+            .files
+            .range::<str, _>((Bound::Included(p_str), Bound::Unbounded))
+            .take_while(|(k, _)| k.starts_with(p_str))
+        {
+            let rest = &key.as_str()[p_str.len()..];
+            match rest.split_once('/') {
+                Some((child_dir, _)) => {
+                    if last_dir != Some(child_dir) {
+                        last_dir = Some(child_dir);
+                        push_entry(
+                            &mut stack_entries,
+                            &mut stack_len,
+                            &mut overflow,
+                            child_dir,
+                            true,
+                        );
                     }
                 }
+                None => push_entry(
+                    &mut stack_entries,
+                    &mut stack_len,
+                    &mut overflow,
+                    rest,
+                    false,
+                ),
             }
         }
-        for d in &self.dirs {
-            let rest = if dir.is_empty() {
-                Some(d.as_str())
-            } else {
-                d.strip_prefix(dir).and_then(|r| r.strip_prefix('/'))
-            };
-            if let Some(rest) = rest {
-                let child = rest.split_once('/').map_or(rest, |(c, _)| c);
-                entries.insert(child, true);
+        let mut last_explicit_dir: Option<&str> = None;
+        for d in self
+            .dirs
+            .range::<str, _>((Bound::Included(p_str), Bound::Unbounded))
+            .take_while(|d| d.starts_with(p_str))
+        {
+            let rest = &d.as_str()[p_str.len()..];
+            let child = rest.split_once('/').map_or(rest, |(c, _)| c);
+            if last_explicit_dir != Some(child) {
+                last_explicit_dir = Some(child);
+                push_entry(
+                    &mut stack_entries,
+                    &mut stack_len,
+                    &mut overflow,
+                    child,
+                    true,
+                );
             }
         }
-        let mut out = Vec::new();
-        for (name, is_dir) in entries {
+
+        let entries = if overflow.is_empty() {
+            &mut stack_entries[..stack_len]
+        } else {
+            overflow.as_mut_slice()
+        };
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut prev_name: Option<&str> = None;
+        for &(name, is_dir) in entries.iter() {
+            if prev_name == Some(name) {
+                continue;
+            }
+            prev_name = Some(name);
             out.push(if is_dir { b'D' } else { b'F' });
             out.extend_from_slice(name.as_bytes());
             out.push(0);
         }
+        Ok(())
+    }
+
+    /// Formats immediate children of `dir` (`""` for root) as `F<name>\0` or `D<name>\0`.
+    pub fn readdir(&self, dir: &str) -> Result<Vec<u8>, i64> {
+        let mut out = Vec::new();
+        self.readdir_into(dir, &mut out)?;
         Ok(out)
     }
 
-    /// Formats a deterministic sorted newline-separated list of files matching `prefix`.
-    pub fn list_matching(&self, prefix: &str) -> Result<Vec<u8>, i64> {
+    /// Formats a deterministic sorted newline-separated list of files matching `prefix` directly
+    /// into `out`, using $O(\log N + K)$ B-tree range lookup with zero allocations when `out` has
+    /// capacity.
+    pub fn list_matching_into(&self, prefix: &str, out: &mut Vec<u8>) -> Result<(), i64> {
         let prefix = prefix.trim_end_matches('/');
         if !prefix.is_empty() && !is_valid_rel_path(prefix) {
             return Err(EINVAL);
         }
-        let mut out = Vec::new();
-        for key in self.files.keys() {
-            let matches = prefix.is_empty()
-                || key == prefix
-                || key
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| rest.starts_with('/'));
-            if matches {
+        out.clear();
+        if prefix.is_empty() {
+            for key in self.files.keys() {
                 out.extend_from_slice(key.as_bytes());
                 out.push(b'\n');
             }
+            return Ok(());
         }
+        if let Some((k, _)) = self.files.get_key_value(prefix) {
+            out.extend_from_slice(k.as_bytes());
+            out.push(b'\n');
+        }
+        if let Some(p) = SlashPrefix::from_path(prefix) {
+            let p_str = p.as_str();
+            for (k, _) in self
+                .files
+                .range::<str, _>((Bound::Included(p_str), Bound::Unbounded))
+                .take_while(|(k, _)| k.starts_with(p_str))
+            {
+                out.extend_from_slice(k.as_bytes());
+                out.push(b'\n');
+            }
+        }
+        Ok(())
+    }
+
+    /// Formats a deterministic sorted newline-separated list of files matching `prefix`.
+    pub fn list_matching(&self, prefix: &str) -> Result<Vec<u8>, i64> {
+        let mut out = Vec::new();
+        self.list_matching_into(prefix, &mut out)?;
         Ok(out)
     }
 
@@ -810,6 +1062,7 @@ impl Workspace {
 
 #[derive(Clone, Debug)]
 struct OpenEntry {
+    open: bool,
     path: String,
     cursor: usize,
     readable: bool,
@@ -817,16 +1070,29 @@ struct OpenEntry {
     append: bool,
 }
 
+impl OpenEntry {
+    const fn empty() -> Self {
+        Self {
+            open: false,
+            path: String::new(),
+            cursor: 0,
+            readable: false,
+            writable: false,
+            append: false,
+        }
+    }
+}
+
 /// Per-process descriptor table strictly scoped to an attached [`Workspace`].
 #[derive(Clone, Debug)]
 pub struct FdTable {
-    slots: [Option<OpenEntry>; MAX_OPEN_FDS],
+    slots: [OpenEntry; MAX_OPEN_FDS],
 }
 
 impl Default for FdTable {
     fn default() -> Self {
         Self {
-            slots: [const { None }; MAX_OPEN_FDS],
+            slots: [const { OpenEntry::empty() }; MAX_OPEN_FDS],
         }
     }
 }
@@ -834,7 +1100,11 @@ impl Default for FdTable {
 impl FdTable {
     pub fn open(&mut self, ws: &mut Workspace, path: &str, flags: u64) -> Result<u64, i64> {
         if !is_valid_rel_path(path) {
-            return Err(if path.len() > 240 { ENAMETOOLONG } else { EINVAL });
+            return Err(if path.len() > MAX_REL_PATH_BYTES {
+                ENAMETOOLONG
+            } else {
+                EINVAL
+            });
         }
         let known_mask = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND;
         if flags & !known_mask != 0 {
@@ -851,14 +1121,15 @@ impl FdTable {
         let excl = flags & O_EXCL != 0;
         let trunc = flags & O_TRUNC != 0;
         let append = flags & O_APPEND != 0;
-        if ((create || excl || trunc || append) && !writable) || (writable && ws.inputs.contains(path))
+        if ((create || excl || trunc || append) && !writable)
+            || (writable && ws.inputs.contains(path))
         {
             return Err(EACCES);
         }
         if ws.is_dir(path) {
             return Err(EISDIR);
         }
-        let Some(slot_idx) = self.slots.iter().position(Option::is_none) else {
+        let Some(slot_idx) = self.slots.iter().position(|s| !s.open) else {
             return Err(EMFILE);
         };
         if ws.get(path).is_none() {
@@ -876,13 +1147,14 @@ impl FdTable {
         } else {
             0
         };
-        self.slots[slot_idx] = Some(OpenEntry {
-            path: path.to_string(),
-            cursor,
-            readable,
-            writable,
-            append,
-        });
+        let slot = &mut self.slots[slot_idx];
+        slot.path.clear();
+        slot.path.push_str(path);
+        slot.cursor = cursor;
+        slot.readable = readable;
+        slot.writable = writable;
+        slot.append = append;
+        slot.open = true;
         Ok(FD_FIRST_FILE + slot_idx as u64)
     }
 
@@ -891,7 +1163,7 @@ impl FdTable {
             return Err(EBADF);
         }
         let idx = (fd - FD_FIRST_FILE) as usize;
-        self.slots.get_mut(idx).and_then(Option::as_mut).ok_or(EBADF)
+        self.slots.get_mut(idx).filter(|s| s.open).ok_or(EBADF)
     }
 
     pub fn close(&mut self, fd: u64) -> Result<(), i64> {
@@ -900,10 +1172,10 @@ impl FdTable {
         }
         let idx = (fd - FD_FIRST_FILE) as usize;
         let slot = self.slots.get_mut(idx).ok_or(EBADF)?;
-        if slot.is_none() {
+        if !slot.open {
             return Err(EBADF);
         }
-        *slot = None;
+        slot.open = false;
         Ok(())
     }
 
@@ -958,12 +1230,12 @@ impl FdTable {
             return Err(EBADF);
         }
         let idx = (fd - FD_FIRST_FILE) as usize;
-        let entry = self.slots.get(idx).and_then(Option::as_ref).ok_or(EBADF)?;
+        let entry = self.slots.get(idx).filter(|s| s.open).ok_or(EBADF)?;
         ws.metadata(&entry.path)
     }
 
     pub fn open_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.iter().filter(|s| s.open).count()
     }
 }
 
@@ -975,8 +1247,77 @@ pub struct SpawnRequest {
     pub envs: Vec<(String, String)>,
 }
 
-/// Decodes and validates a `SYS_SPAWN_WAIT` wire payload.
-pub fn decode_spawn_request(mut raw: &[u8]) -> Result<SpawnRequest, i64> {
+/// Zero-copy validated view over a `SYS_SPAWN_WAIT` wire payload with zero heap allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnRequestRef<'a> {
+    pub elf_path: &'a str,
+    args_blob: &'a [u8],
+    args_count: usize,
+    envs_blob: &'a [u8],
+    envs_count: usize,
+}
+
+impl<'a> SpawnRequestRef<'a> {
+    pub const fn args_len(&self) -> usize {
+        self.args_count
+    }
+
+    pub const fn envs_len(&self) -> usize {
+        self.envs_count
+    }
+
+    /// Iterates decoded UTF-8 argument slices without allocating.
+    pub fn iter_args(&self) -> impl Iterator<Item = &'a str> + '_ {
+        let mut rem = self.args_blob;
+        let mut left = self.args_count;
+        core::iter::from_fn(move || {
+            if left == 0 || rem.len() < 4 {
+                return None;
+            }
+            left -= 1;
+            let len = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as usize;
+            let s_bytes = &rem[4..4 + len];
+            rem = &rem[4 + len..];
+            core::str::from_utf8(s_bytes).ok()
+        })
+    }
+
+    /// Iterates decoded `(key, value)` environment pairs without allocating.
+    pub fn iter_envs(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
+        let mut rem = self.envs_blob;
+        let mut left = self.envs_count;
+        core::iter::from_fn(move || {
+            if left == 0 || rem.len() < 4 {
+                return None;
+            }
+            left -= 1;
+            let len = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as usize;
+            let s_bytes = &rem[4..4 + len];
+            rem = &rem[4 + len..];
+            core::str::from_utf8(s_bytes).ok()?.split_once('=')
+        })
+    }
+
+    /// Materializes an owned [`SpawnRequest`].
+    pub fn to_owned(&self) -> SpawnRequest {
+        let mut args = Vec::with_capacity(self.args_count);
+        for arg in self.iter_args() {
+            args.push(arg.to_string());
+        }
+        let mut envs = Vec::with_capacity(self.envs_count);
+        for (k, v) in self.iter_envs() {
+            envs.push((k.to_string(), v.to_string()));
+        }
+        SpawnRequest {
+            elf_path: self.elf_path.to_string(),
+            args,
+            envs,
+        }
+    }
+}
+
+/// Validates and decodes a `SYS_SPAWN_WAIT` wire payload into a zero-copy [`SpawnRequestRef`].
+pub fn decode_spawn_request_ref(mut raw: &[u8]) -> Result<SpawnRequestRef<'_>, i64> {
     fn take<'a>(raw: &mut &'a [u8], len: usize) -> Result<&'a [u8], i64> {
         let (head, tail) = raw.split_at_checked(len).ok_or(EINVAL)?;
         *raw = tail;
@@ -992,38 +1333,44 @@ pub fn decode_spawn_request(mut raw: &[u8]) -> Result<SpawnRequest, i64> {
     if argc > MAX_SPAWN_ARGS || envc > MAX_SPAWN_ENVS {
         return Err(EINVAL);
     }
-    let elf_path = core::str::from_utf8(take(&mut raw, path_len)?)
-        .map_err(|_| EINVAL)?
-        .to_string();
-    if !is_valid_rel_path(&elf_path) {
+    let elf_path = core::str::from_utf8(take(&mut raw, path_len)?).map_err(|_| EINVAL)?;
+    if !is_valid_rel_path(elf_path) {
         return Err(EINVAL);
     }
-    let mut args = Vec::with_capacity(argc);
+    let args_blob = raw;
     for _ in 0..argc {
         let len = take_u32(&mut raw)?;
-        let s = core::str::from_utf8(take(&mut raw, len)?).map_err(|_| EINVAL)?;
-        args.push(s.to_string());
+        let s = take(&mut raw, len)?;
+        let _ = core::str::from_utf8(s).map_err(|_| EINVAL)?;
     }
-    let mut envs = Vec::with_capacity(envc);
+    let args_byte_len = args_blob.len() - raw.len();
+    let args_blob = &args_blob[..args_byte_len];
+    let envs_blob = raw;
     for _ in 0..envc {
         let len = take_u32(&mut raw)?;
         let s = core::str::from_utf8(take(&mut raw, len)?).map_err(|_| EINVAL)?;
-        let Some((k, v)) = s.split_once('=') else {
+        let Some((k, _)) = s.split_once('=') else {
             return Err(EINVAL);
         };
         if k.is_empty() {
             return Err(EINVAL);
         }
-        envs.push((k.to_string(), v.to_string()));
     }
     if !raw.is_empty() {
         return Err(EINVAL);
     }
-    Ok(SpawnRequest {
+    Ok(SpawnRequestRef {
         elf_path,
-        args,
-        envs,
+        args_blob,
+        args_count: argc,
+        envs_blob,
+        envs_count: envc,
     })
+}
+
+/// Decodes and validates a `SYS_SPAWN_WAIT` wire payload.
+pub fn decode_spawn_request(raw: &[u8]) -> Result<SpawnRequest, i64> {
+    decode_spawn_request_ref(raw).map(|req| req.to_owned())
 }
 
 /// Serializes a child worker's status + captured stdout/stderr into `out` (bounded to `out.len()`).

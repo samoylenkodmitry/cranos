@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
 //! A button program runs only on input. The host owns time and the live data.
 //! Compilation and preview touch neither the clock nor the current revision.
 use alloc::{format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 const MAX_MS: u64 = (1 << 40) - 1;
 const MAX_COUNT: u64 = (1 << 20) - 1;
@@ -17,8 +19,9 @@ use crate::saved_apps::{LEGACY_SCHEMA, Snapshot};
 
 impl State {
     pub fn snapshot(self) -> Snapshot {
-        let mut bytes = self.ms.to_le_bytes().to_vec();
-        bytes.extend(self.count.to_le_bytes());
+        let mut bytes = Vec::with_capacity(16);
+        bytes.extend_from_slice(&self.ms.to_le_bytes());
+        bytes.extend_from_slice(&self.count.to_le_bytes());
         Snapshot {
             schema: LEGACY_SCHEMA,
             bytes,
@@ -53,14 +56,37 @@ impl State {
         })
     }
 
+    /// Formats elapsed clock time (`HH:MM:SS.CC`) into `out`, reusing existing capacity.
+    pub fn format_time_into(&self, out: &mut String) {
+        out.clear();
+        let hours = self.ms / 3_600_000;
+        let mins = (self.ms / 60_000) % 60;
+        let secs = (self.ms / 1_000) % 60;
+        let centis = (self.ms / 10) % 100;
+        if hours < 100 {
+            let buf = [
+                b'0' + (hours / 10) as u8,
+                b'0' + (hours % 10) as u8,
+                b':',
+                b'0' + (mins / 10) as u8,
+                b'0' + (mins % 10) as u8,
+                b':',
+                b'0' + (secs / 10) as u8,
+                b'0' + (secs % 10) as u8,
+                b'.',
+                b'0' + (centis / 10) as u8,
+                b'0' + (centis % 10) as u8,
+            ];
+            out.push_str(core::str::from_utf8(&buf).unwrap());
+        } else {
+            let _ = write!(out, "{hours:02}:{mins:02}:{secs:02}.{centis:02}");
+        }
+    }
+
     pub fn time(&self) -> String {
-        format!(
-            "{:02}:{:02}:{:02}.{:02}",
-            self.ms / 3600000,
-            self.ms / 60000 % 60,
-            self.ms / 1000 % 60,
-            self.ms / 10 % 100
-        )
+        let mut out = String::with_capacity(12);
+        self.format_time_into(&mut out);
+        out
     }
 }
 
@@ -130,8 +156,8 @@ impl Program {
         if !counter.is_empty() && !label(counter, 12) {
             return Err("use a short counter label");
         }
-        let mut labels: Vec<String> = Vec::new();
-        let mut clean = String::new();
+        let mut labels: Vec<String> = Vec::with_capacity(4);
+        let mut clean = String::with_capacity(source.len().min(1536));
         for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let (title, body) = line
                 .split_once(':')
@@ -148,7 +174,9 @@ impl Program {
             if !clean.is_empty() {
                 clean.push('\n');
             }
-            clean.push_str(&format!("{title}: {body}"));
+            clean.push_str(title);
+            clean.push_str(": ");
+            clean.push_str(body);
         }
         if clean.len() > 1536 {
             return Err("normalized source exceeds 1536 bytes");
@@ -163,28 +191,28 @@ impl Program {
         })
     }
 
-    /// The body is a compiler input file. It never becomes shell source.
-    pub fn rust(&self) -> String {
-        let mut arms = String::new();
+    /// Writes the generated compiler input source directly into `out`, reusing existing capacity.
+    pub fn write_rust_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(320 + self.source.len());
+        out.push_str(
+            "#![no_std]\n#[unsafe(no_mangle)]\npub extern \"C\" fn _start(button: u64, mut ms: u64, mut count: u64, active: u64) -> u64 {\n    let mut running = active != 0;\n    #[forbid(unsafe_code)]\n    match button {\n        ",
+        );
         for (i, line) in self.source.lines().enumerate() {
             let body = line.split_once(':').unwrap().1;
-            arms.push_str(&format!("{} => {{ {body}\n}},\n", i + 1));
+            let _ = write!(out, "{} => {{ {body}\n}},\n", i + 1);
         }
-        format!(
-            r#"#![no_std]
-#[unsafe(no_mangle)]
-pub extern "C" fn _start(button: u64, mut ms: u64, mut count: u64, active: u64) -> u64 {{
-    let mut running = active != 0;
-    #[forbid(unsafe_code)]
-    match button {{
-        {arms}
-        _ => {{}}
-    }}
-    if ms > {MAX_MS} || count > {MAX_COUNT} {{ return 0; }}
-    {TAG}u64 | ((running as u64) << 60) | (count << 40) | ms
-}}
-"#
-        )
+        let _ = write!(
+            out,
+            "\n        _ => {{}}\n    }}\n    if ms > {MAX_MS} || count > {MAX_COUNT} {{ return 0; }}\n    {TAG}u64 | ((running as u64) << 60) | (count << 40) | ms\n}}\n"
+        );
+    }
+
+    /// The body is a compiler input file. It never becomes shell source.
+    pub fn rust(&self) -> String {
+        let mut out = String::new();
+        self.write_rust_into(&mut out);
+        out
     }
 
     /// Button zero is the read-only view. Exercise every handler on fresh,

@@ -31,7 +31,7 @@ const PAGE: usize = 6000;
 const EXCERPT: usize = 2400;
 
 fn excerpt(value: &str) -> String {
-    value.chars().take(EXCERPT).collect()
+    String::from(cranos_runtime::app_config_bridge_hotpath::excerpt_str(value, EXCERPT))
 }
 
 fn ask_ai(shared: &Shared, title: &str, body: &str) -> impl Fn() + 'static {
@@ -112,11 +112,12 @@ pub fn KiwixView(state: KiwixUiState, typing: Option<TextEdit>, has_model: bool,
             } else if st.hits.is_empty() {
                 let help = "Choose an archive, type some words and press Return.";
                 EmptyState(Symbol::Search, "Offline Library".into(), help.into(), || {});
-            }
-            for (index, hit) in st.hits.iter().enumerate().filter(|_| !reading) {
-                let open = UiAction::KiwixOpen { archive: hit.archive.clone(), path: hit.path.clone(), offset: 0 };
-                let place = format!("{}, {} ({})", hit.archive, hit.path, hit.source);
-                ResultRow(format!("library:hit:{index}"), hit.title.clone(), place, String::new(), index % 2 == 1, act(&sh, open));
+            } else {
+                for (index, hit) in st.hits.iter().enumerate() {
+                    let open = UiAction::KiwixOpen { archive: hit.archive.clone(), path: hit.path.clone(), offset: 0 };
+                    let place = format!("{}, {} ({})", hit.archive, hit.path, hit.source);
+                    ResultRow(format!("library:hit:{index}"), hit.title.clone(), place, String::new(), index % 2 == 1, act(&sh, open));
+                }
             }
         });
         StatusBar(state.status.clone());
@@ -160,13 +161,13 @@ fn archives(state: &Rc<KiwixUiState>, shared: &Shared) {
 fn article(state: &Rc<KiwixUiState>, has_model: bool, shared: &Shared) {
     let (st, sh) = (Rc::clone(state), Rc::clone(shared));
     ContentBar(st.article_title.clone(), move || {
-        let end = (st.article_offset + st.article_text.chars().count()).min(st.article_total);
-        let part = |offset| UiAction::KiwixOpen {
-            archive: st.article_archive.clone(),
-            path: st.article_path.clone(),
-            offset,
-        };
         if st.article_total > PAGE {
+            let end = (st.article_offset + st.article_text.chars().count()).min(st.article_total);
+            let part = |offset| UiAction::KiwixOpen {
+                archive: st.article_archive.clone(),
+                path: st.article_path.clone(),
+                offset,
+            };
             let shown = format!("{} to {end} of {}", st.article_offset + 1, st.article_total);
             Text(shown, Modifier::empty(), text(palette().label_secondary, size::CAPTION));
             let (at, total) = (st.article_offset, st.article_total);
@@ -207,10 +208,16 @@ pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scr
         });
         let (st, sh) = (Rc::clone(&state), Rc::clone(&shared));
         if reading {
-            let (url, body, sh) = (st.page_url.clone(), st.page_text.clone(), Rc::clone(&sh));
+            let (st_bar, sh_bar) = (Rc::clone(&st), Rc::clone(&sh));
             ContentBar(st.page_url.clone(), move || {
                 if has_model {
-                    PushButton("web:ask".into(), "Ask AI".into(), ButtonKind::Normal, true, ask_ai(&sh, &url, &body));
+                    PushButton(
+                        "web:ask".into(),
+                        "Ask AI".into(),
+                        ButtonKind::Normal,
+                        true,
+                        ask_ai(&sh_bar, &st_bar.page_url, &st_bar.page_text),
+                    );
                 }
             });
             Separator(0.0);
@@ -222,24 +229,26 @@ pub fn WebView(state: WebUiState, typing: Option<TextEdit>, has_model: bool, scr
                     NetworkHelp(&sh, "web", failure);
                 }
                 document(st.page_text.clone(), &sh);
-            } else if st.results.is_empty() {
-                match st.failure.clone() {
-                    Some(failure) => {
-                        let sh = Rc::clone(&sh);
-                        EmptyState(Symbol::Globe, failure.text.into(), String::new(), move || NetworkHelp(&sh, "web", &failure));
+            } else {
+                if st.results.is_empty() {
+                    match st.failure.clone() {
+                        Some(failure) => {
+                            let sh = Rc::clone(&sh);
+                            EmptyState(Symbol::Globe, failure.text.into(), String::new(), move || NetworkHelp(&sh, "web", &failure));
+                        }
+                        None => {
+                            let help = "Type some words or an address. Each page opens as text.";
+                            EmptyState(Symbol::Globe, AppId::Web.name().into(), help.into(), || {});
+                        }
                     }
-                    None => {
-                        let help = "Type some words or an address. Each page opens as text.";
-                        EmptyState(Symbol::Globe, AppId::Web.name().into(), help.into(), || {});
-                    }
+                } else if let Some(failure) = &st.failure {
+                    Note(failure.text.into(), palette().orange);
+                    NetworkHelp(&sh, "web", failure);
                 }
-            } else if let Some(failure) = &st.failure {
-                Note(failure.text.into(), palette().orange);
-                NetworkHelp(&sh, "web", failure);
-            }
-            for (index, hit) in st.results.iter().enumerate().filter(|_| !reading) {
-                let open = act(&sh, UiAction::WebFetch(hit.url.clone()));
-                ResultRow(format!("web:hit:{index}"), hit.title.clone(), hit.url.clone(), hit.snippet.clone(), index % 2 == 1, open);
+                for (index, hit) in st.results.iter().enumerate() {
+                    let open = act(&sh, UiAction::WebFetch(hit.url.clone()));
+                    ResultRow(format!("web:hit:{index}"), hit.title.clone(), hit.url.clone(), hit.snippet.clone(), index % 2 == 1, open);
+                }
             }
         });
         StatusBar(state.status.clone());
@@ -447,11 +456,11 @@ pub fn ChatView(state: ChatState, scroll: ScrollState, shared: Shared) {
             } else if st.messages.is_empty() {
                 suggestions(&st, &sh);
             }
-            for message in &st.messages {
-                bubble(message, &sh);
+            for index in 0..st.messages.len() {
+                bubble(&st, index, &sh);
             }
             if !st.scripts.is_empty() {
-                saved_scripts(&st.scripts, &sh);
+                saved_scripts(&st, &sh);
             }
         });
         Separator(0.0);
@@ -481,8 +490,11 @@ fn suggestions(state: &Rc<ChatState>, shared: &Shared) {
 }
 
 /// One message. The user stands at the right in the accent color.
-fn bubble(message: &ChatMessage, shared: &Shared) {
-    let (message, sh, mine) = (message.clone(), Rc::clone(shared), message.is_user);
+fn bubble(state: &Rc<ChatState>, index: usize, shared: &Shared) {
+    let Some(message) = state.messages.get(index) else {
+        return;
+    };
+    let (st, sh, mine) = (Rc::clone(state), Rc::clone(shared), message.is_user);
     Row(
         Modifier::empty().fill_max_width(),
         RowSpec::default().horizontal_arrangement(if mine { LinearArrangement::End } else { LinearArrangement::Start }),
@@ -491,7 +503,7 @@ fn bubble(message: &ChatMessage, shared: &Shared) {
             if mine {
                 Spacer(Modifier::empty().width(space::XL * 3.0));
             }
-            let (body, meta, sh) = (message.text.clone(), message.meta.clone(), Rc::clone(&sh));
+            let (st, sh) = (Rc::clone(&st), Rc::clone(&sh));
             let width = if mine { Modifier::empty() } else { Modifier::empty().weight(1.0) };
             Column(
                 width
@@ -500,14 +512,17 @@ fn bubble(message: &ChatMessage, shared: &Shared) {
                     .padding_symmetric(space::M, space::S),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::XS)),
                 move || {
+                    let Some(message) = st.messages.get(index) else {
+                        return;
+                    };
                     if mine {
-                        Text(body.clone(), Modifier::empty(), text(p.on_accent, size::BODY + 1.0));
+                        Text(message.text.clone(), Modifier::empty(), text(p.on_accent, size::BODY + 1.0));
                     } else {
-                        document(body.clone(), &sh);
+                        document(message.text.clone(), &sh);
                     }
-                    if !meta.is_empty() {
+                    if !message.meta.is_empty() {
                         let ink = if mine { p.on_accent } else { p.label_secondary };
-                        Text(meta.clone(), Modifier::empty(), text(ink, size::SMALL));
+                        Text(message.meta.clone(), Modifier::empty(), text(ink, size::SMALL));
                     }
                 },
             );
@@ -515,17 +530,20 @@ fn bubble(message: &ChatMessage, shared: &Shared) {
     );
 }
 
-fn saved_scripts(scripts: &[String], shared: &Shared) {
+fn saved_scripts(state: &Rc<ChatState>, shared: &Shared) {
     SectionTitle("Saved Scripts".into());
-    let (scripts, sh) = (scripts.to_vec(), Rc::clone(shared));
+    let (st, sh) = (Rc::clone(state), Rc::clone(shared));
     Group(move || {
-        for (index, path) in scripts.iter().enumerate() {
+        for (index, path) in st.scripts.iter().enumerate() {
             if index > 0 {
                 Separator(0.0);
             }
-            let (path, sh) = (path.clone(), Rc::clone(&sh));
+            let (st_row, sh_row) = (Rc::clone(&st), Rc::clone(&sh));
             GroupRow(path.clone(), String::new(), move || {
-                let run = act(&sh, UiAction::RunRamScript(path.clone()));
+                let Some(path) = st_row.scripts.get(index) else {
+                    return;
+                };
+                let run = act(&sh_row, UiAction::RunRamScript(path.clone()));
                 PushButton(format!("chat:script:{path}"), "Run".into(), ButtonKind::Normal, true, run);
             });
         }
@@ -767,13 +785,13 @@ fn sessions(state: &Rc<ContainersState>, shared: &Shared) {
             }
             let name = session.name.as_str();
             let kind = if session.saved { "Saved" } else { "Temporary" };
-            let (sh, session) = (Rc::clone(&sh), session.clone());
+            let (sh, from, surface) = (Rc::clone(&sh), session.from, session.surface);
             let icon = crate::program_icons::icon(Some(session.index), name);
-            ProgramRow(icon, name.into(), format!("{kind}, session {}", session.surface), move || {
-                let resume = act(&sh, UiAction::SelectGuest(session.from, session.surface));
-                let quit = act(&sh, UiAction::QuitGuest(session.surface));
-                PushButton(format!("guest:quit:{}", session.surface), "Quit".into(), ButtonKind::Normal, true, quit);
-                let tag = format!("guest:resume:{}", session.surface);
+            ProgramRow(icon, name.into(), format!("{kind}, session {surface}"), move || {
+                let resume = act(&sh, UiAction::SelectGuest(from, surface));
+                let quit = act(&sh, UiAction::QuitGuest(surface));
+                PushButton(format!("guest:quit:{surface}"), "Quit".into(), ButtonKind::Normal, true, quit);
+                let tag = format!("guest:resume:{surface}");
                 PushButton(tag, "Show".into(), ButtonKind::Primary, true, resume);
             });
         }
@@ -810,14 +828,17 @@ fn catalog(state: &Rc<ContainersState>, shared: &Shared) {
             if row > 0 {
                 Separator(0.0);
             }
-            let (c, sh) = (container.clone(), Rc::clone(&sh));
-            let detail = match (c.home_taken, c.saved) {
+            let (st_row, sh) = (Rc::clone(&st), Rc::clone(&sh));
+            let detail = match (container.home_taken, container.saved) {
                 (true, _) => "A running session uses the saved home",
                 (false, true) => "Saved home",
                 (false, false) => "Temporary",
             };
-            let icon = crate::program_icons::icon(Some(c.index), &c.name);
-            ProgramRow(icon, c.name.clone(), detail.into(), move || {
+            let icon = crate::program_icons::icon(Some(container.index), &container.name);
+            ProgramRow(icon, container.name.clone(), detail.into(), move || {
+                let Some(c) = st_row.containers.get(row) else {
+                    return;
+                };
                 let (key, enabled) = (c.key.clone(), !c.at_start);
                 let at_start = crate::system_config::ConfigChange::SetBootOnStart {
                     app: cranos_runtime::system_config::BootApp::Container(key),

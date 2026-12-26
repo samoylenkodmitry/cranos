@@ -6,21 +6,25 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 
+use cranos_runtime::desktop_services_hotpath::{
+    sanitize_tray_display_into, sanitize_tray_ident_into, write_hotkeys_json_into,
+    write_path_action_id_into, write_tray_invocation_json_into, write_tray_status_json_into,
+};
 use cranos_runtime::focus_contract::{HostWindowId, RunId};
 use cranos_runtime::hotkeys::{HotkeyChord, HotkeyModifiers};
+use cranos_runtime::openai_sse::push_json_escape_strict;
 use cranos_runtime::system_tray::{
     AppHotkeyRequest, DecorationCapabilities, DecorationPolicy, DecorationRegistry, DesktopOwner,
-    GlobalHotkeyBroker, HotkeyConflictSource, HotkeySnapshotEntry, MAX_GLOBAL_TRAY_ITEMS,
-    MAX_TRAY_ITEMS_PER_OWNER, MAX_TRAY_LABEL_BYTES, MAX_TRAY_MENU_ENTRIES, MAX_TRAY_SUBMENU_DEPTH,
-    MAX_TRAY_TOOLTIP_BYTES, SystemTrayRegistry, TrayError, TrayIcon, TrayId, TrayInvocation,
-    TrayItemSpec, TrayMenuEntry, TrayStatus,
+    GlobalHotkeyBroker, MAX_TRAY_LABEL_BYTES, MAX_TRAY_MENU_ENTRIES, MAX_TRAY_SUBMENU_DEPTH,
+    MAX_TRAY_TOOLTIP_BYTES, SystemTrayRegistry, TrayError, TrayIcon, TrayId, TrayItemSpec,
+    TrayMenuEntry, TrayStatus,
 };
+use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_runtime::window_protocol_v2::META_FLAG_RESIZABLE;
 
 use crate::live_window;
 use crate::sync::SpinMutex;
 use crate::system_config;
-use crate::tools::json_escape;
 
 struct KernelSystemTrayState {
     trays: SystemTrayRegistry,
@@ -47,51 +51,20 @@ impl KernelSystemTrayState {
 static SYSTEM_TRAY_STATE: SpinMutex<Option<KernelSystemTrayState>> = SpinMutex::new(None);
 
 fn sanitize_ident(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    for b in raw.bytes() {
-        if out.len() >= 64 {
-            break;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/') {
-            out.push(b as char);
-        } else {
-            out.push('-');
-        }
-    }
-    if out.is_empty() {
-        String::from(fallback)
-    } else {
-        out
-    }
+    let mut out = String::with_capacity(raw.len().min(64).max(fallback.len()));
+    sanitize_tray_ident_into(&mut out, raw, fallback);
+    out
 }
 
 fn sanitize_display_text(raw: &str, fallback: &str, max_bytes: usize) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let needed = ch.len_utf8();
-        if out.len() + needed > max_bytes {
-            break;
-        }
-        out.push(ch);
-    }
-    if out.is_empty() {
-        String::from(fallback)
-    } else {
-        out
-    }
+    let mut out = String::with_capacity(raw.len().min(max_bytes).max(fallback.len()));
+    sanitize_tray_display_into(&mut out, raw, fallback, max_bytes);
+    out
 }
 
 fn format_path_action_id(path: &[usize]) -> String {
-    let mut out = String::from("path:");
-    for (i, seg) in path.iter().enumerate() {
-        if i > 0 {
-            out.push('.');
-        }
-        out.push_str(&format!("{seg}"));
-    }
+    let mut out = String::with_capacity(5 + path.len() * 3);
+    write_path_action_id_into(&mut out, path);
     out
 }
 
@@ -250,23 +223,39 @@ fn cranpose_key_to_token(key: cranpose_ui::Key) -> Option<&'static str> {
 }
 
 fn native_tray_owner(owner_id: u64) -> DesktopOwner {
+    let mut app_id = String::with_capacity(28);
+    write_prefixed_u64_into(&mut app_id, "native-tray-", owner_id);
     DesktopOwner::NativeRun {
         run_id: RunId(owner_id.max(1)),
-        app_id: format!("native-tray-{}", owner_id),
+        app_id,
     }
 }
 
 fn native_shortcut_owner(owner_id: u64) -> DesktopOwner {
+    let mut app_id = String::with_capacity(32);
+    write_prefixed_u64_into(&mut app_id, "native-shortcut-", owner_id);
     DesktopOwner::NativeRun {
         run_id: RunId(owner_id.max(1)),
-        app_id: format!("native-shortcut-{}", owner_id),
+        app_id,
     }
 }
 
 fn sync_from_live_desktop() {
     let menu_rev = cranpose::menu_host::revision();
-    let native_trays = cranpose::menu_host::trays();
-    let native_shortcuts = cranpose::menu_host::shortcuts();
+    let menu_changed = {
+        let guard = SYSTEM_TRAY_STATE.lock();
+        guard
+            .as_ref()
+            .is_none_or(|st| st.last_menu_rev != Some(menu_rev))
+    };
+    let (native_trays, native_shortcuts) = if menu_changed {
+        (
+            Some(cranpose::menu_host::trays()),
+            Some(cranpose::menu_host::shortcuts()),
+        )
+    } else {
+        (None, None)
+    };
     let v2_windows = live_window::v2_windows_snapshot();
     let v2_window_meta: Vec<(HostWindowId, DesktopOwner, String, DecorationCapabilities)> =
         v2_windows
@@ -277,7 +266,11 @@ fn sync_from_live_desktop() {
                 let container = live_window::containers_of(w.binding, w.launch_id)
                     .into_iter()
                     .next()
-                    .unwrap_or_else(|| format!("surface-{binding_id}"));
+                    .unwrap_or_else(|| {
+                        let mut s = String::with_capacity(24);
+                        write_prefixed_u64_into(&mut s, "surface-", binding_id);
+                        s
+                    });
                 let owner = DesktopOwner::GuestSession {
                     binding_id,
                     launch_id,
@@ -302,31 +295,36 @@ fn sync_from_live_desktop() {
 
     st.hotkeys.set_system_hotkeys(eff_system_hotkeys);
 
-    if st.last_menu_rev != Some(menu_rev) {
+    if st.last_menu_rev != Some(menu_rev)
+        && let (Some(native_trays), Some(native_shortcuts)) = (native_trays, native_shortcuts)
+    {
         st.last_menu_rev = Some(menu_rev);
 
         let mut live_tray_ids: Vec<u64> = Vec::with_capacity(native_trays.len());
+        let mut path_scratch = Vec::with_capacity(MAX_TRAY_SUBMENU_DEPTH + 1);
         for t in native_trays {
             live_tray_ids.push(t.owner);
             let owner = native_tray_owner(t.owner);
             let mut total = 0usize;
-            let menu = convert_cranpose_entries(&t.spec.menu, &mut Vec::new(), 0, &mut total);
+            path_scratch.clear();
+            let menu = convert_cranpose_entries(&t.spec.menu, &mut path_scratch, 0, &mut total);
             let icon = TrayIcon::PixelHash {
                 width: t.spec.icon.width().clamp(1, u32::from(u16::MAX)) as u16,
                 height: t.spec.icon.height().clamp(1, u32::from(u16::MAX)) as u16,
                 hash: t.spec.icon.id(),
                 template: t.spec.template,
             };
-            let tooltip =
-                sanitize_display_text(&t.spec.tooltip, "App Tray", MAX_TRAY_TOOLTIP_BYTES);
+            let tooltip = if t.spec.tooltip.is_empty() {
+                String::new()
+            } else {
+                sanitize_display_text(&t.spec.tooltip, "App Tray", MAX_TRAY_TOOLTIP_BYTES)
+            };
+            let mut item_key = String::with_capacity(28);
+            write_prefixed_u64_into(&mut item_key, "host-tray-", t.owner);
             let spec = TrayItemSpec {
-                item_key: format!("host-tray-{}", t.owner),
+                item_key,
                 icon,
-                tooltip: if t.spec.tooltip.is_empty() {
-                    String::new()
-                } else {
-                    tooltip
-                },
+                tooltip,
                 badge: String::new(),
                 status: TrayStatus::Active,
                 primary_action_id: t.spec.on_action.as_ref().map(|_| String::from("primary")),
@@ -359,11 +357,15 @@ fn sync_from_live_desktop() {
                 };
                 if let Ok(chord) = HotkeyChord::new(mods, tok) {
                     let owner = native_shortcut_owner(s.owner);
+                    let mut binding_id = String::with_capacity(24);
+                    write_prefixed_u64_into(&mut binding_id, "global-", s.owner);
+                    let mut action_id = String::with_capacity(28);
+                    write_prefixed_u64_into(&mut action_id, "shortcut:", s.owner);
                     let _ = st.hotkeys.register_app_hotkey(
                         owner,
                         AppHotkeyRequest {
-                            binding_id: format!("global-{}", s.owner),
-                            action_id: format!("shortcut:{}", s.owner),
+                            binding_id,
+                            action_id,
                             intercept_in_guest: matches!(
                                 s.shortcut.key,
                                 cranpose_ui::Key::PrintScreen
@@ -386,12 +388,13 @@ fn sync_from_live_desktop() {
         st.native_shortcut_owners = live_shortcut_ids;
     }
 
-    let live_win_ids: Vec<HostWindowId> = v2_window_meta.iter().map(|(id, ..)| *id).collect();
     let dead_win_ids: Vec<HostWindowId> = st
         .decorations
         .entries()
         .iter()
-        .filter(|e| e.owner.is_guest() && !live_win_ids.contains(&e.window_id))
+        .filter(|e| {
+            e.owner.is_guest() && !v2_window_meta.iter().any(|(id, ..)| *id == e.window_id)
+        })
         .map(|e| e.window_id)
         .collect();
     for wid in dead_win_ids {
@@ -402,197 +405,19 @@ fn sync_from_live_desktop() {
     }
 }
 
-fn menu_entry_json(entry: &TrayMenuEntry) -> serde_json::Value {
-    match entry {
-        TrayMenuEntry::Action {
-            action_id,
-            label,
-            shortcut_hint,
-            enabled,
-        } => serde_json::json!({
-            "kind": "action",
-            "action_id": action_id,
-            "label": label,
-            "shortcut_hint": shortcut_hint,
-            "enabled": enabled,
-        }),
-        TrayMenuEntry::Toggle {
-            action_id,
-            label,
-            checked,
-            enabled,
-        } => serde_json::json!({
-            "kind": "toggle",
-            "action_id": action_id,
-            "label": label,
-            "checked": checked,
-            "enabled": enabled,
-        }),
-        TrayMenuEntry::Separator => serde_json::json!({
-            "kind": "separator",
-        }),
-        TrayMenuEntry::Submenu {
-            label,
-            enabled,
-            entries,
-        } => serde_json::json!({
-            "kind": "submenu",
-            "label": label,
-            "enabled": enabled,
-            "entries": entries.iter().map(menu_entry_json).collect::<Vec<_>>(),
-        }),
-    }
-}
-
-fn tray_icon_json(icon: &TrayIcon) -> serde_json::Value {
-    match icon {
-        TrayIcon::Named(name) => serde_json::json!({ "kind": "named", "name": name }),
-        TrayIcon::Glyph(glyph) => serde_json::json!({ "kind": "glyph", "glyph": glyph }),
-        TrayIcon::PixelHash {
-            width,
-            height,
-            hash,
-            template,
-        } => serde_json::json!({
-            "kind": "pixel_hash",
-            "width": width,
-            "height": height,
-            "hash": hash,
-            "template": template,
-        }),
-    }
-}
-
-fn conflict_source_json(src: &HotkeyConflictSource) -> serde_json::Value {
-    match src {
-        HotkeyConflictSource::SystemBinding {
-            binding_id,
-            action_label,
-        } => serde_json::json!({
-            "kind": "system",
-            "binding_id": binding_id,
-            "action_label": action_label,
-        }),
-        HotkeyConflictSource::AppBinding {
-            runtime_id,
-            owner_key,
-            binding_id,
-        } => serde_json::json!({
-            "kind": "app",
-            "runtime_id": runtime_id.0,
-            "owner_key": owner_key,
-            "binding_id": binding_id,
-        }),
-    }
-}
-
-fn hotkey_entry_json(entry: &HotkeySnapshotEntry) -> serde_json::Value {
-    serde_json::json!({
-        "kind": entry.kind,
-        "binding_id": entry.binding_id,
-        "owner_key": entry.owner_key,
-        "chord": entry.chord.display_label(),
-        "chord_wire": entry.chord.encode().unwrap_or_default(),
-        "action": entry.action,
-        "intercept_in_guest": entry.intercept_in_guest,
-        "active": entry.active,
-        "security_reserved": entry.security_reserved,
-        "blocked_by": entry.blocked_by.as_ref().map(conflict_source_json),
-    })
-}
-
-fn invocation_json(inv: &TrayInvocation) -> serde_json::Value {
-    serde_json::json!({
-        "tray_id": inv.tray_id.0,
-        "owner_key": inv.owner.owner_key(),
-        "app_id": inv.owner.app_id(),
-        "is_guest": inv.owner.is_guest(),
-        "item_key": inv.item_key,
-        "action_id": inv.action_id,
-        "is_primary": inv.is_primary,
-        "toggled_to": inv.toggled_to,
-    })
-}
-
 /// Returns live registered tray items, menus, recent invocations, and negotiated
 /// CSD/SSD decoration states (`GET /desktop/tray`).
 pub fn tray_status_json() -> String {
     sync_from_live_desktop();
     let mut guard = SYSTEM_TRAY_STATE.lock();
     let st = guard.get_or_insert_with(KernelSystemTrayState::new);
-
-    let items: Vec<serde_json::Value> = st
-        .trays
-        .items()
-        .iter()
-        .map(|item| {
-            serde_json::json!({
-                "tray_id": item.id.0,
-                "revision": item.revision,
-                "owner_key": item.owner.owner_key(),
-                "app_id": item.owner.app_id(),
-                "is_guest": item.owner.is_guest(),
-                "item_key": item.item_key,
-                "icon": tray_icon_json(&item.icon),
-                "tooltip": item.tooltip,
-                "badge": item.badge,
-                "status": item.status.as_str(),
-                "primary_action_id": item.primary_action_id,
-                "menu": item.menu.iter().map(menu_entry_json).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-
-    let decorations: Vec<serde_json::Value> = st
-        .decorations
-        .entries()
-        .iter()
-        .map(|d| {
-            serde_json::json!({
-                "window_id": d.window_id.0,
-                "owner_key": d.owner.owner_key(),
-                "app_id": d.owner.app_id(),
-                "is_guest": d.owner.is_guest(),
-                "title": d.title,
-                "mode": d.negotiated.mode.as_str(),
-                "preference": d.capabilities.preference.as_str(),
-                "draw_os_titlebar": d.negotiated.draw_os_titlebar,
-                "os_boundary_indicator": d.negotiated.os_boundary_indicator,
-                "clipboard_control_available": d.negotiated.clipboard_control_available,
-                "emergency_close_affordance": d.negotiated.emergency_close_affordance,
-                "host_resize_affordance": d.negotiated.host_resize_affordance,
-                "host_drag_move_allowed": d.negotiated.host_drag_move_allowed,
-                "fallback_reason": d.negotiated.fallback_reason.map(|r| r.as_str()),
-            })
-        })
-        .collect();
-
-    let recent: Vec<serde_json::Value> = st
-        .trays
-        .recent_invocations()
-        .iter()
-        .map(invocation_json)
-        .collect();
-
-    let policy = st.decorations.policy();
-    let out = serde_json::json!({
-        "ok": true,
-        "revision": st.trays.revision(),
-        "limits": {
-            "per_owner": MAX_TRAY_ITEMS_PER_OWNER,
-            "global": MAX_GLOBAL_TRAY_ITEMS,
-            "menu_entries": MAX_TRAY_MENU_ENTRIES,
-            "submenu_depth": MAX_TRAY_SUBMENU_DEPTH,
-        },
-        "decoration_policy": {
-            "allow_guest_csd": policy.allow_guest_csd,
-            "default_csd_when_capable": policy.default_csd_when_capable,
-        },
-        "items": items,
-        "decorations": decorations,
-        "recent_invocations": recent,
-    });
-    format!("{out}\n")
+    let est = 320
+        + st.trays.items().len() * 384
+        + st.decorations.entries().len() * 384
+        + st.trays.recent_invocations().len() * 192;
+    let mut out = String::with_capacity(est);
+    write_tray_status_json_into(&mut out, &st.trays, &st.decorations);
+    out
 }
 
 /// Validates and dispatches a tray action (`POST /desktop/tray/invoke`).
@@ -660,12 +485,13 @@ pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
             } else {
                 false
             };
-            let json = serde_json::json!({
-                "ok": true,
-                "host_dispatched": host_dispatched,
-                "invocation": invocation_json(&inv),
-            });
-            ("200 OK", format!("{json}\n"))
+            let mut out = String::with_capacity(256);
+            out.push_str("{\"ok\":true,\"host_dispatched\":");
+            out.push_str(if host_dispatched { "true" } else { "false" });
+            out.push_str(",\"invocation\":");
+            write_tray_invocation_json_into(&mut out, &inv);
+            out.push_str("}\n");
+            ("200 OK", out)
         }
         Err(err) => {
             let status = match err {
@@ -674,10 +500,11 @@ pub fn invoke_tray_json(body: &str) -> (&'static str, String) {
                 _ => "400 Bad Request",
             };
             let msg = format!("{err}");
-            (
-                status,
-                format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg)),
-            )
+            let mut out = String::with_capacity(32 + msg.len());
+            out.push_str("{\"ok\":false,\"error\":\"");
+            push_json_escape_strict(&mut out, &msg);
+            out.push_str("\"}\n");
+            (status, out)
         }
     }
 }
@@ -689,31 +516,10 @@ pub fn hotkeys_json() -> String {
     let mut guard = SYSTEM_TRAY_STATE.lock();
     let st = guard.get_or_insert_with(KernelSystemTrayState::new);
 
-    let hotkeys: Vec<serde_json::Value> = st
-        .hotkeys
-        .snapshot()
-        .iter()
-        .map(hotkey_entry_json)
-        .collect();
-    let conflicts: Vec<serde_json::Value> = st
-        .hotkeys
-        .conflicts()
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "shadowed_kind": c.shadowed_kind,
-                "shadowed_id": c.shadowed_id,
-                "shadowed_owner_key": c.shadowed_owner_key,
-                "chord": c.chord.display_label(),
-                "winner": conflict_source_json(&c.winner),
-            })
-        })
-        .collect();
-    let out = serde_json::json!({
-        "ok": true,
-        "hotkeys": hotkeys,
-        "conflicts": conflicts,
-        "user_overrides_count": st.hotkeys.user_overrides().len(),
-    });
-    format!("{out}\n")
+    let snapshot = st.hotkeys.snapshot();
+    let conflicts = st.hotkeys.conflicts();
+    let est = 96 + snapshot.len() * 256 + conflicts.len() * 224;
+    let mut out = String::with_capacity(est);
+    write_hotkeys_json_into(&mut out, &snapshot, &conflicts, st.hotkeys.user_overrides().len());
+    out
 }

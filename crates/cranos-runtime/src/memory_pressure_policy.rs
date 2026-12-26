@@ -3,9 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::string::String;
+use core::cmp::Reverse;
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::notices::push_u64_dec;
 
 /// Magic header for CRC32-authenticated memory pressure policy records (`CRNMEM01`).
 pub const MEMORY_PRESSURE_MAGIC: [u8; 8] = *b"CRNMEM01";
@@ -356,24 +359,29 @@ impl MemoryPressurePolicy {
         Ok(())
     }
 
+    /// Encodes the policy into a caller-supplied 28-byte `CRNMEM01` buffer (`0` heap allocs).
+    pub fn encode_into(&self, out: &mut [u8; ENCODED_POLICY_BYTES]) {
+        out[0..8].copy_from_slice(&MEMORY_PRESSURE_MAGIC);
+        out[8..10].copy_from_slice(&MEMORY_PRESSURE_VERSION.to_le_bytes());
+        out[10] = self.elevated_enter_pct;
+        out[11] = self.elevated_exit_pct;
+        out[12] = self.high_enter_pct;
+        out[13] = self.high_exit_pct;
+        out[14] = self.critical_enter_pct;
+        out[15] = self.critical_exit_pct;
+        out[16] = self.max_compressed_pool_pct;
+        out[17] = self.default_balloon_floor_pct;
+        out[18] = self.max_reclaim_actions;
+        out[19] = u8::from(self.allow_compression);
+        out[20..24].fill(0);
+        let crc = crc32_ieee(&out[0..24]);
+        out[24..28].copy_from_slice(&crc.to_le_bytes());
+    }
+
     /// Encodes the policy into a deterministic CRC32-authenticated `CRNMEM01` record.
     pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
         let mut buf = [0u8; ENCODED_POLICY_BYTES];
-        buf[0..8].copy_from_slice(&MEMORY_PRESSURE_MAGIC);
-        buf[8..10].copy_from_slice(&MEMORY_PRESSURE_VERSION.to_le_bytes());
-        buf[10] = self.elevated_enter_pct;
-        buf[11] = self.elevated_exit_pct;
-        buf[12] = self.high_enter_pct;
-        buf[13] = self.high_exit_pct;
-        buf[14] = self.critical_enter_pct;
-        buf[15] = self.critical_exit_pct;
-        buf[16] = self.max_compressed_pool_pct;
-        buf[17] = self.default_balloon_floor_pct;
-        buf[18] = self.max_reclaim_actions;
-        buf[19] = u8::from(self.allow_compression);
-        // bytes 20..24 reserved zero
-        let crc = crc32_ieee(&buf[0..24]);
-        buf[24..28].copy_from_slice(&crc.to_le_bytes());
+        self.encode_into(&mut buf);
         buf
     }
 
@@ -634,8 +642,257 @@ pub struct PressureReport {
     pub critical_unkillable_exhaustion: bool,
 }
 
+impl PressureReport {
+    /// Formats live pressure telemetry as compact JSON into `out` (`0` allocs once sized).
+    pub fn write_status_json_into(
+        &self,
+        state: &PressureState,
+        policy: &MemoryPressurePolicy,
+        snapshot: &MemorySnapshot,
+        model_arena_used_mib: u32,
+        guest_ram_used_mib: u32,
+        out: &mut String,
+    ) {
+        out.clear();
+        out.reserve(512);
+        out.push_str("{\"ok\":true,\"version\":");
+        push_u64_dec(out, u64::from(MEMORY_PRESSURE_VERSION));
+        out.push_str(",\"snapshot\":{\"total_ram_mib\":");
+        push_u64_dec(out, u64::from(snapshot.total_ram_mib));
+        out.push_str(",\"free_ram_mib\":");
+        push_u64_dec(out, u64::from(snapshot.free_ram_mib));
+        out.push_str(",\"free_pct_tenths\":");
+        push_u64_dec(out, u64::from(snapshot.free_pct_tenths()));
+        out.push_str(",\"model_arena_used_mib\":");
+        push_u64_dec(out, u64::from(model_arena_used_mib));
+        out.push_str(",\"guest_ram_used_mib\":");
+        push_u64_dec(out, u64::from(guest_ram_used_mib));
+        out.push_str("},\"state\":{\"tier\":\"");
+        out.push_str(state.tier().as_str());
+        out.push_str("\",\"transitions\":");
+        push_u64_dec(out, state.transitions());
+        out.push_str(",\"oom_terminations_planned\":");
+        push_u64_dec(out, state.oom_terminations_planned());
+        out.push_str(",\"unkillable_exhaustions\":");
+        push_u64_dec(out, state.unkillable_exhaustions());
+        out.push_str(",\"planned_actions\":");
+        push_u64_dec(out, self.action_count as u64);
+        out.push_str(",\"deficit_mib\":");
+        push_u64_dec(out, u64::from(self.deficit_mib));
+        out.push_str(",\"critical_unkillable_exhaustion\":");
+        push_bool_lit(out, self.critical_unkillable_exhaustion);
+        out.push_str("},\"policy\":{\"elevated_enter_pct\":");
+        push_u64_dec(out, u64::from(policy.elevated_enter_pct));
+        out.push_str(",\"elevated_exit_pct\":");
+        push_u64_dec(out, u64::from(policy.elevated_exit_pct));
+        out.push_str(",\"high_enter_pct\":");
+        push_u64_dec(out, u64::from(policy.high_enter_pct));
+        out.push_str(",\"high_exit_pct\":");
+        push_u64_dec(out, u64::from(policy.high_exit_pct));
+        out.push_str(",\"critical_enter_pct\":");
+        push_u64_dec(out, u64::from(policy.critical_enter_pct));
+        out.push_str(",\"critical_exit_pct\":");
+        push_u64_dec(out, u64::from(policy.critical_exit_pct));
+        out.push_str(",\"max_compressed_pool_pct\":");
+        push_u64_dec(out, u64::from(policy.max_compressed_pool_pct));
+        out.push_str(",\"default_balloon_floor_pct\":");
+        push_u64_dec(out, u64::from(policy.default_balloon_floor_pct));
+        out.push_str(",\"max_reclaim_actions\":");
+        push_u64_dec(out, u64::from(policy.max_reclaim_actions));
+        out.push_str(",\"allow_compression\":");
+        push_bool_lit(out, policy.allow_compression);
+        out.push_str("}}\n");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage1aCand {
+    tenant_id: TenantId,
+    clean: bool,
+    rss_mib: u32,
+    idx: usize,
+}
+
+impl Stage1aCand {
+    const EMPTY: Self = Self {
+        tenant_id: TenantId(0),
+        clean: false,
+        rss_mib: 0,
+        idx: 0,
+    };
+
+    #[inline]
+    fn key(self) -> (bool, u32, Reverse<usize>) {
+        (self.clean, self.rss_mib, Reverse(self.idx))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage2aCand {
+    tenant_id: TenantId,
+    prio: u8,
+    avail: u32,
+    floor: u32,
+    idx: usize,
+}
+
+impl Stage2aCand {
+    const EMPTY: Self = Self {
+        tenant_id: TenantId(0),
+        prio: 0,
+        avail: 0,
+        floor: 0,
+        idx: 0,
+    };
+
+    #[inline]
+    fn key(self) -> (u8, u32, Reverse<usize>) {
+        (self.prio, self.avail, Reverse(self.idx))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage2cCand {
+    tenant_id: TenantId,
+    prio: u8,
+    cold_mib: u32,
+    idx: usize,
+}
+
+impl Stage2cCand {
+    const EMPTY: Self = Self {
+        tenant_id: TenantId(0),
+        prio: 0,
+        cold_mib: 0,
+        idx: 0,
+    };
+
+    #[inline]
+    fn key(self) -> (u8, u32, Reverse<usize>) {
+        (self.prio, self.cold_mib, Reverse(self.idx))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage3Cand {
+    tenant_id: TenantId,
+    score: u32,
+    rss_mib: u32,
+    reason: VictimReason,
+    idx: usize,
+}
+
+impl Stage3Cand {
+    const EMPTY: Self = Self {
+        tenant_id: TenantId(0),
+        score: 0,
+        rss_mib: 0,
+        reason: VictimReason::EphemeralSandboxReclaim,
+        idx: 0,
+    };
+
+    #[inline]
+    fn key(self) -> (u32, Reverse<u32>, Reverse<usize>) {
+        (self.score, Reverse(self.tenant_id.0), Reverse(self.idx))
+    }
+}
+
+#[inline]
+fn find_min_slot<T: Copy, K: Ord>(buf: &[T], key_of: fn(T) -> K) -> (usize, K) {
+    let mut min_idx = 0usize;
+    let mut min_key = key_of(buf[0]);
+    for (i, &item) in buf.iter().enumerate().skip(1) {
+        let k = key_of(item);
+        if k < min_key {
+            min_idx = i;
+            min_key = k;
+        }
+    }
+    (min_idx, min_key)
+}
+
+#[derive(Clone, Copy)]
+struct TopKState<T: Copy, K: Ord + Copy> {
+    buf: [T; MAX_RECLAIM_ACTIONS],
+    len: usize,
+    bloom: u64,
+    min_idx: usize,
+    min_key: Option<K>,
+}
+
+impl<T: Copy, K: Ord + Copy> TopKState<T, K> {
+    const fn new(empty: T) -> Self {
+        Self {
+            buf: [empty; MAX_RECLAIM_ACTIONS],
+            len: 0,
+            bloom: 0,
+            min_idx: 0,
+            min_key: None,
+        }
+    }
+
+    #[inline]
+    fn push(
+        &mut self,
+        cap: usize,
+        cand: T,
+        cand_id: TenantId,
+        cand_key: K,
+        id_of: fn(T) -> TenantId,
+        key_of: fn(T) -> K,
+    ) {
+        if cap == 0 {
+            return;
+        }
+        if self.len == cap && self.min_key.is_some_and(|mk| cand_key <= mk) {
+            return;
+        }
+        let bit = 1u64 << (cand_id.0 & 63);
+        if (self.bloom & bit) != 0
+            && let Some(pos) = self.buf[..self.len]
+                .iter()
+                .position(|&x| id_of(x) == cand_id)
+        {
+            if cand_key <= key_of(self.buf[pos]) {
+                return;
+            }
+            self.buf[pos] = cand;
+            if self.len == cap {
+                let (mi, mk) = find_min_slot(&self.buf[..cap], key_of);
+                self.min_idx = mi;
+                self.min_key = Some(mk);
+            }
+            return;
+        }
+        self.bloom |= bit;
+        if self.len < cap {
+            let idx = self.len;
+            self.buf[idx] = cand;
+            self.len = idx + 1;
+            if self.min_key.is_none_or(|mk| cand_key < mk) {
+                self.min_idx = idx;
+                self.min_key = Some(cand_key);
+            }
+        } else {
+            let rep = self.min_idx;
+            self.buf[rep] = cand;
+            let (mi, mk) = find_min_slot(&self.buf[..cap], key_of);
+            self.min_idx = mi;
+            self.min_key = Some(mk);
+        }
+    }
+
+    #[inline]
+    fn sorted_desc(&mut self, key_of: fn(T) -> K) -> &[T] {
+        if self.len > 1 {
+            self.buf[..self.len].sort_unstable_by_key(|&a| Reverse(key_of(a)));
+        }
+        &self.buf[..self.len]
+    }
+}
+
 /// Evaluates memory pressure and emits a staged reclaim plan directly into `out_actions`
-/// with **zero heap allocations**.
+/// with **zero heap allocations** in a single `O(N)` pass over `tenants`.
 pub fn evaluate_pressure_into(
     policy: &MemoryPressurePolicy,
     state: &mut PressureState,
@@ -649,8 +906,6 @@ pub fn evaluate_pressure_into(
     let free_pct_tenths = snapshot.free_pct_tenths();
     state.update_tier(policy, free_pct_tenths);
     let tier = state.tier();
-
-    let headroom = compute_headroom(policy, snapshot, tenants);
 
     let target_pct = match tier {
         MemoryPressureTier::Nominal => 0,
@@ -666,6 +921,7 @@ pub fn evaluate_pressure_into(
     let deficit_mib = target_free_mib.saturating_sub(snapshot.free_ram_mib);
 
     if tier == MemoryPressureTier::Nominal || deficit_mib == 0 {
+        let headroom = compute_headroom(policy, snapshot, tenants);
         return Ok(PressureReport {
             tier,
             free_pct_tenths,
@@ -682,41 +938,174 @@ pub fn evaluate_pressure_into(
     let action_cap = out_actions
         .len()
         .min(usize::from(policy.max_reclaim_actions));
+
+    let mut c1a = TopKState::new(Stage1aCand::EMPTY);
+    let mut c2a = TopKState::new(Stage2aCand::EMPTY);
+    let mut c2c = TopKState::new(Stage2cCand::EMPTY);
+    let mut c3 = TopKState::new(Stage3Cand::EMPTY);
+
+    let need_stage2 = tier >= MemoryPressureTier::High;
+    let need_stage2c = need_stage2 && policy.allow_compression;
+    let need_stage3 = tier == MemoryPressureTier::CriticalOom;
+
+    let mut idle_prewarm_mib = 0u32;
+    let mut balloonable_mib = 0u32;
+    let mut raw_cold_mib = 0u32;
+
+    for (idx, t) in tenants.iter().enumerate() {
+        let prot = t.effective_protection();
+        if prot == OomProtection::NeverKill {
+            continue;
+        }
+
+        if t.role == TenantRole::IdlePrewarmContainer {
+            idle_prewarm_mib = idle_prewarm_mib.saturating_add(t.rss_mib);
+            if t.rss_mib > 0 {
+                let cand = Stage1aCand {
+                    tenant_id: t.tenant_id,
+                    clean: !t.has_unsaved_user_data,
+                    rss_mib: t.rss_mib,
+                    idx,
+                };
+                c1a.push(
+                    action_cap,
+                    cand,
+                    t.tenant_id,
+                    cand.key(),
+                    |c| c.tenant_id,
+                    Stage1aCand::key,
+                );
+            }
+            if need_stage2 {
+                let (avail, floor) = safe_balloon_reclaim(t, policy.default_balloon_floor_pct);
+                if avail > 0 {
+                    let cand = Stage2aCand {
+                        tenant_id: t.tenant_id,
+                        prio: balloon_priority(t.role),
+                        avail,
+                        floor,
+                        idx,
+                    };
+                    c2a.push(
+                        action_cap,
+                        cand,
+                        t.tenant_id,
+                        cand.key(),
+                        |c| c.tenant_id,
+                        Stage2aCand::key,
+                    );
+                }
+                if need_stage2c && t.cold_compressible_mib >= 2 {
+                    let cand = Stage2cCand {
+                        tenant_id: t.tenant_id,
+                        prio: balloon_priority(t.role),
+                        cold_mib: t.cold_compressible_mib,
+                        idx,
+                    };
+                    c2c.push(
+                        action_cap,
+                        cand,
+                        t.tenant_id,
+                        cand.key(),
+                        |c| c.tenant_id,
+                        Stage2cCand::key,
+                    );
+                }
+            }
+        } else if t.role != TenantRole::ActiveVrSession {
+            let (avail, floor) = safe_balloon_reclaim(t, policy.default_balloon_floor_pct);
+            balloonable_mib = balloonable_mib.saturating_add(avail);
+            raw_cold_mib = raw_cold_mib.saturating_add(t.cold_compressible_mib & !1u32);
+            if need_stage2 {
+                if avail > 0 {
+                    let cand = Stage2aCand {
+                        tenant_id: t.tenant_id,
+                        prio: balloon_priority(t.role),
+                        avail,
+                        floor,
+                        idx,
+                    };
+                    c2a.push(
+                        action_cap,
+                        cand,
+                        t.tenant_id,
+                        cand.key(),
+                        |c| c.tenant_id,
+                        Stage2aCand::key,
+                    );
+                }
+                if need_stage2c && t.cold_compressible_mib >= 2 {
+                    let cand = Stage2cCand {
+                        tenant_id: t.tenant_id,
+                        prio: balloon_priority(t.role),
+                        cold_mib: t.cold_compressible_mib,
+                        idx,
+                    };
+                    c2c.push(
+                        action_cap,
+                        cand,
+                        t.tenant_id,
+                        cand.key(),
+                        |c| c.tenant_id,
+                        Stage2cCand::key,
+                    );
+                }
+            }
+        }
+
+        if need_stage3
+            && t.rss_mib > 0
+            && let Some((score, reason)) = compute_oom_score(t, snapshot.total_ram_mib)
+        {
+            let cand = Stage3Cand {
+                tenant_id: t.tenant_id,
+                score,
+                rss_mib: t.rss_mib,
+                reason,
+                idx,
+            };
+            c3.push(
+                action_cap,
+                cand,
+                t.tenant_id,
+                cand.key(),
+                |c| c.tenant_id,
+                Stage3Cand::key,
+            );
+        }
+    }
+
+    let headroom = finalize_headroom(
+        policy,
+        snapshot,
+        idle_prewarm_mib,
+        balloonable_mib,
+        raw_cold_mib,
+    );
+
     let mut action_count = 0usize;
     let mut remaining_deficit = deficit_mib;
     let mut planned_non_destructive_mib = 0u32;
     let mut planned_victim_reclaim_mib = 0u32;
+    let mut dropped_ids = [TenantId(0); MAX_RECLAIM_ACTIONS];
+    let mut dropped_len = 0usize;
+    let mut dropped_bloom = 0u64;
 
     // Stage 1a: Drop idle prewarmed containers (largest RSS first, clean preferred over unsaved).
-    while remaining_deficit > 0 && action_count < action_cap {
-        let mut best: Option<(usize, u32, bool)> = None;
-        for (idx, t) in tenants.iter().enumerate() {
-            if t.role != TenantRole::IdlePrewarmContainer
-                || t.effective_protection() == OomProtection::NeverKill
-                || t.rss_mib == 0
-                || has_tenant_action(&out_actions[..action_count], t.tenant_id)
-            {
-                continue;
-            }
-            let clean = !t.has_unsaved_user_data;
-            let better = match best {
-                None => true,
-                Some((_, best_rss, best_clean)) => {
-                    (clean && !best_clean) || (clean == best_clean && t.rss_mib > best_rss)
-                }
-            };
-            if better {
-                best = Some((idx, t.rss_mib, clean));
-            }
+    for &cand in c1a.sorted_desc(Stage1aCand::key) {
+        if remaining_deficit == 0 || action_count >= action_cap {
+            break;
         }
-        let Some((idx, rss, _)) = best else { break };
         out_actions[action_count] = ReclaimAction::DropIdlePrewarm {
-            tenant_id: tenants[idx].tenant_id,
-            expected_reclaim_mib: rss,
+            tenant_id: cand.tenant_id,
+            expected_reclaim_mib: cand.rss_mib,
         };
+        dropped_ids[dropped_len] = cand.tenant_id;
+        dropped_len += 1;
+        dropped_bloom |= 1u64 << (cand.tenant_id.0 & 63);
         action_count += 1;
-        planned_non_destructive_mib = planned_non_destructive_mib.saturating_add(rss);
-        remaining_deficit = remaining_deficit.saturating_sub(rss);
+        planned_non_destructive_mib = planned_non_destructive_mib.saturating_add(cand.rss_mib);
+        remaining_deficit = remaining_deficit.saturating_sub(cand.rss_mib);
     }
 
     // Stage 1b: Trim clean read-ahead / asset caches.
@@ -731,40 +1120,21 @@ pub fn evaluate_pressure_into(
     }
 
     // Stage 2 (High & CriticalOom): Bounded ballooning, optional LLM cache trim, and cold-page compression.
-    if tier >= MemoryPressureTier::High {
-        // Stage 2a: Inflate guest balloons strictly respecting working-set floors.
-        while remaining_deficit > 0 && action_count < action_cap {
-            let mut best: Option<(usize, u8, u32, u32)> = None;
-            for (idx, t) in tenants.iter().enumerate() {
-                if t.effective_protection() == OomProtection::NeverKill
-                    || t.role == TenantRole::ActiveVrSession
-                    || has_tenant_action(&out_actions[..action_count], t.tenant_id)
-                {
-                    continue;
-                }
-                let (avail, floor) = safe_balloon_reclaim(t, policy.default_balloon_floor_pct);
-                if avail == 0 {
-                    continue;
-                }
-                let prio = balloon_priority(t.role);
-                let better = match best {
-                    None => true,
-                    Some((_, best_prio, best_avail, _)) => {
-                        prio > best_prio || (prio == best_prio && avail > best_avail)
-                    }
-                };
-                if better {
-                    best = Some((idx, prio, avail, floor));
-                }
-            }
-            let Some((idx, _, avail, floor)) = best else {
+    if need_stage2 && remaining_deficit > 0 && action_count < action_cap {
+        for &cand in c2a.sorted_desc(Stage2aCand::key) {
+            if remaining_deficit == 0 || action_count >= action_cap {
                 break;
-            };
-            let take = avail.min(remaining_deficit);
+            }
+            if (dropped_bloom & (1u64 << (cand.tenant_id.0 & 63))) != 0
+                && dropped_ids[..dropped_len].contains(&cand.tenant_id)
+            {
+                continue;
+            }
+            let take = cand.avail.min(remaining_deficit);
             out_actions[action_count] = ReclaimAction::InflateBalloon {
-                tenant_id: tenants[idx].tenant_id,
+                tenant_id: cand.tenant_id,
                 target_reclaim_mib: take,
-                floor_mib: floor,
+                floor_mib: cand.floor,
             };
             action_count += 1;
             planned_non_destructive_mib = planned_non_destructive_mib.saturating_add(take);
@@ -790,35 +1160,19 @@ pub fn evaluate_pressure_into(
             let mut pool_remaining_mib =
                 pool_cap_mib.saturating_sub(snapshot.compressed_pool_used_mib);
 
-            while remaining_deficit > 0 && pool_remaining_mib > 0 && action_count < action_cap {
-                let mut best: Option<(usize, u8, u32)> = None;
-                for (idx, t) in tenants.iter().enumerate() {
-                    if t.effective_protection() == OomProtection::NeverKill
-                        || t.role == TenantRole::ActiveVrSession
-                        || t.cold_compressible_mib < 2
-                        || has_compressed_or_dropped(&out_actions[..action_count], t.tenant_id)
-                    {
-                        continue;
-                    }
-                    let prio = balloon_priority(t.role);
-                    let better = match best {
-                        None => true,
-                        Some((_, best_prio, best_cold)) => {
-                            prio > best_prio
-                                || (prio == best_prio && t.cold_compressible_mib > best_cold)
-                        }
-                    };
-                    if better {
-                        best = Some((idx, prio, t.cold_compressible_mib));
-                    }
-                }
-                let Some((idx, _, cold_mib)) = best else {
+            for &cand in c2c.sorted_desc(Stage2cCand::key) {
+                if remaining_deficit == 0 || pool_remaining_mib == 0 || action_count >= action_cap {
                     break;
-                };
+                }
+                if (dropped_bloom & (1u64 << (cand.tenant_id.0 & 63))) != 0
+                    && dropped_ids[..dropped_len].contains(&cand.tenant_id)
+                {
+                    continue;
+                }
                 // Compressing `source_mib` consumes `source_mib / 2` in pool and frees `source_mib - source_mib / 2`.
                 let max_by_pool = pool_remaining_mib.saturating_mul(2);
                 let max_by_deficit = remaining_deficit.saturating_mul(2);
-                let mut source_mib = cold_mib.min(max_by_pool).min(max_by_deficit);
+                let mut source_mib = cand.cold_mib.min(max_by_pool).min(max_by_deficit);
                 // Ensure even MiB >= 2 so pool accounting is exact and conservative.
                 source_mib &= !1u32;
                 if source_mib < 2 {
@@ -827,7 +1181,7 @@ pub fn evaluate_pressure_into(
                 let pool_cost = source_mib / 2;
                 let net_freed = source_mib - pool_cost;
                 out_actions[action_count] = ReclaimAction::CompressColdPages {
-                    tenant_id: tenants[idx].tenant_id,
+                    tenant_id: cand.tenant_id,
                     source_mib,
                     expected_net_reclaim_mib: net_freed,
                 };
@@ -841,49 +1195,34 @@ pub fn evaluate_pressure_into(
 
     // Stage 3 (CriticalOom ONLY, strictly after non-destructive stages fail to close deficit):
     let mut critical_unkillable_exhaustion = false;
-    if tier == MemoryPressureTier::CriticalOom && remaining_deficit > 0 {
-        while remaining_deficit > 0 && action_count < action_cap {
-            let mut best: Option<(usize, u32, VictimReason)> = None;
-            for (idx, t) in tenants.iter().enumerate() {
-                if t.rss_mib == 0
-                    || has_dropped_or_terminated(&out_actions[..action_count], t.tenant_id)
-                {
-                    continue;
-                }
-                let Some((score, reason)) = compute_oom_score(t, snapshot.total_ram_mib) else {
-                    continue;
-                };
-                let better = match best {
-                    None => true,
-                    Some((best_idx, best_score, _)) => {
-                        score > best_score
-                            || (score == best_score
-                                && t.tenant_id.0 < tenants[best_idx].tenant_id.0)
-                    }
-                };
-                if better {
-                    best = Some((idx, score, reason));
-                }
-            }
-            let Some((idx, score, reason)) = best else {
+    if need_stage3 && remaining_deficit > 0 {
+        for &cand in c3.sorted_desc(Stage3Cand::key) {
+            if remaining_deficit == 0 || action_count >= action_cap {
                 break;
-            };
-            let reclaim = tenants[idx].rss_mib;
+            }
+            if (dropped_bloom & (1u64 << (cand.tenant_id.0 & 63))) != 0
+                && dropped_ids[..dropped_len].contains(&cand.tenant_id)
+            {
+                continue;
+            }
             out_actions[action_count] = ReclaimAction::TerminateVictim {
-                tenant_id: tenants[idx].tenant_id,
-                oom_score: score,
-                expected_reclaim_mib: reclaim,
-                reason,
+                tenant_id: cand.tenant_id,
+                oom_score: cand.score,
+                expected_reclaim_mib: cand.rss_mib,
+                reason: cand.reason,
             };
             action_count += 1;
             state.oom_terminations_planned = state.oom_terminations_planned.saturating_add(1);
-            planned_victim_reclaim_mib = planned_victim_reclaim_mib.saturating_add(reclaim);
-            remaining_deficit = remaining_deficit.saturating_sub(reclaim);
+            planned_victim_reclaim_mib = planned_victim_reclaim_mib.saturating_add(cand.rss_mib);
+            remaining_deficit = remaining_deficit.saturating_sub(cand.rss_mib);
         }
 
         if remaining_deficit > 0
-            && !any_remaining_killable_tenant(tenants, &out_actions[..action_count])
+            && (action_count >= action_cap
+                && any_remaining_killable_tenant(tenants, &out_actions[..action_count]))
         {
+            // Killable tenants still exist beyond action_cap, so do not mark unkillable exhaustion.
+        } else if remaining_deficit > 0 {
             critical_unkillable_exhaustion = true;
             state.unkillable_exhaustions = state.unkillable_exhaustions.saturating_add(1);
         }
@@ -983,6 +1322,22 @@ fn compute_headroom(
         }
     }
 
+    finalize_headroom(
+        policy,
+        snapshot,
+        idle_prewarm_mib,
+        balloonable_mib,
+        raw_cold_mib,
+    )
+}
+
+fn finalize_headroom(
+    policy: &MemoryPressurePolicy,
+    snapshot: &MemorySnapshot,
+    idle_prewarm_mib: u32,
+    balloonable_mib: u32,
+    raw_cold_mib: u32,
+) -> ReclaimHeadroom {
     let compressible_net_mib = if policy.allow_compression {
         let pool_cap_mib = pct_floor_mib(snapshot.total_ram_mib, policy.max_compressed_pool_pct);
         let pool_room = pool_cap_mib.saturating_sub(snapshot.compressed_pool_used_mib);
@@ -1027,27 +1382,6 @@ const fn balloon_priority(role: TenantRole) -> u8 {
         TenantRole::ForegroundApp => 1,
         _ => 0,
     }
-}
-
-fn has_tenant_action(actions: &[ReclaimAction], id: TenantId) -> bool {
-    actions.iter().any(|a| match *a {
-        ReclaimAction::DropIdlePrewarm { tenant_id, .. }
-        | ReclaimAction::InflateBalloon { tenant_id, .. }
-        | ReclaimAction::CompressColdPages { tenant_id, .. }
-        | ReclaimAction::TerminateVictim { tenant_id, .. } => tenant_id == id,
-        ReclaimAction::TrimCleanCache { .. } | ReclaimAction::TrimLlmOptionalCache { .. } => false,
-    })
-}
-
-fn has_compressed_or_dropped(actions: &[ReclaimAction], id: TenantId) -> bool {
-    actions.iter().any(|a| match *a {
-        ReclaimAction::DropIdlePrewarm { tenant_id, .. }
-        | ReclaimAction::CompressColdPages { tenant_id, .. }
-        | ReclaimAction::TerminateVictim { tenant_id, .. } => tenant_id == id,
-        ReclaimAction::TrimCleanCache { .. }
-        | ReclaimAction::TrimLlmOptionalCache { .. }
-        | ReclaimAction::InflateBalloon { .. } => false,
-    })
 }
 
 fn has_dropped_or_terminated(actions: &[ReclaimAction], id: TenantId) -> bool {
@@ -1103,6 +1437,37 @@ pub struct MemoryPressureSelftestReport {
     pub system_oom_immunity_verified: bool,
     /// Confirmed `CRNMEM01` encode/decode and bit-flip tamper rejection passed.
     pub codec_verified: bool,
+}
+
+impl MemoryPressureSelftestReport {
+    /// Formats this selftest report into caller-owned `out` without `format!` (`0` allocs once sized).
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(224);
+        out.push_str("{\"hysteresis_verified\":");
+        push_bool_lit(out, self.hysteresis_verified);
+        out.push_str(",\"staged_reclaim_verified\":");
+        push_bool_lit(out, self.staged_reclaim_verified);
+        out.push_str(",\"balloon_floor_verified\":");
+        push_bool_lit(out, self.balloon_floor_verified);
+        out.push_str(",\"system_oom_immunity_verified\":");
+        push_bool_lit(out, self.system_oom_immunity_verified);
+        out.push_str(",\"codec_verified\":");
+        push_bool_lit(out, self.codec_verified);
+        out.push('}');
+    }
+
+    /// Serializes this selftest report as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(224);
+        self.write_json_into(&mut out);
+        out
+    }
+}
+
+#[inline]
+fn push_bool_lit(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
 }
 
 /// Runs deterministic in-kernel self-verification of watermark hysteresis, staged reclaim,

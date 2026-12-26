@@ -9,7 +9,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
@@ -511,6 +511,7 @@ pub struct KvPrefixLedger {
     max_context_tokens: usize,
     active_key: Option<KvPrefixKey>,
     cached_tokens: Vec<u32>,
+    cached_head: usize,
     total_queries: u64,
     total_reused_tokens: u64,
     total_prefill_tokens: u64,
@@ -522,15 +523,25 @@ pub struct KvPrefixLedger {
 impl KvPrefixLedger {
     /// Creates an empty KV-prefix ledger bounded to `max_context_tokens`.
     pub fn new(max_context_tokens: usize) -> Result<Self, LlmPolicyError> {
+        Self::with_capacity(max_context_tokens, 0)
+    }
+
+    /// Creates an empty KV-prefix ledger bounded to `max_context_tokens` with pre-reserved capacity.
+    pub fn with_capacity(
+        max_context_tokens: usize,
+        initial_capacity: usize,
+    ) -> Result<Self, LlmPolicyError> {
         if max_context_tokens == 0 || max_context_tokens > MAX_KV_CONTEXT_TOKENS {
             return Err(LlmPolicyError::InvalidConfig(
                 "max_context_tokens must be in 1..=MAX_KV_CONTEXT_TOKENS",
             ));
         }
+        let capped_reserve = initial_capacity.min(max_context_tokens.saturating_mul(2));
         Ok(Self {
             max_context_tokens,
             active_key: None,
-            cached_tokens: Vec::new(),
+            cached_tokens: Vec::with_capacity(capped_reserve),
+            cached_head: 0,
             total_queries: 0,
             total_reused_tokens: 0,
             total_prefill_tokens: 0,
@@ -540,6 +551,26 @@ impl KvPrefixLedger {
         })
     }
 
+    /// Reserves capacity for at least `target_capacity` buffered tokens to prevent steady-state reallocs.
+    pub fn reserve(&mut self, target_capacity: usize) {
+        let desired = target_capacity.min(self.max_context_tokens.saturating_mul(2));
+        if self.cached_tokens.capacity() < desired {
+            self.cached_tokens
+                .reserve(desired.saturating_sub(self.cached_tokens.len()));
+        }
+    }
+
+    fn compact_if_needed(&mut self, incoming_len: usize) {
+        if self.cached_head > 0
+            && self.cached_tokens.len().saturating_add(incoming_len) > self.cached_tokens.capacity()
+        {
+            let active = self.cached_tokens.len() - self.cached_head;
+            self.cached_tokens.copy_within(self.cached_head.., 0);
+            self.cached_tokens.truncate(active);
+            self.cached_head = 0;
+        }
+    }
+
     /// Returns the currently active cache key, if populated.
     pub const fn active_key(&self) -> Option<&KvPrefixKey> {
         self.active_key.as_ref()
@@ -547,16 +578,17 @@ impl KvPrefixLedger {
 
     /// Returns the currently cached token slice.
     pub fn cached_tokens(&self) -> &[u32] {
-        &self.cached_tokens
+        &self.cached_tokens[self.cached_head..]
     }
 
     /// Explicitly invalidates all cached KV state (for example on model unload or CPU interlude).
     pub fn invalidate(&mut self) {
-        if self.active_key.is_some() || !self.cached_tokens.is_empty() {
+        if self.active_key.is_some() || self.cached_head < self.cached_tokens.len() {
             self.full_resets = self.full_resets.saturating_add(1);
         }
         self.active_key = None;
         self.cached_tokens.clear();
+        self.cached_head = 0;
     }
 
     /// Computes exact longest-common-prefix reuse against the cached KV state, forcing a full
@@ -612,23 +644,26 @@ impl KvPrefixLedger {
                     self.model_switches = self.model_switches.saturating_add(1);
                 }
                 self.cached_tokens.clear();
+                self.cached_head = 0;
+                self.cached_tokens.extend_from_slice(effective_prompt);
                 (0usize, true, reason)
             }
             None => {
-                let lcp = self
-                    .cached_tokens
+                let lcp = self.cached_tokens[self.cached_head..]
                     .iter()
                     .zip(effective_prompt.iter())
                     .take_while(|(a, b)| a == b)
                     .count();
+                self.cached_tokens.truncate(self.cached_head + lcp);
+                let suffix = &effective_prompt[lcp..];
+                self.compact_if_needed(suffix.len());
+                self.cached_tokens.extend_from_slice(suffix);
                 (lcp, false, KvInvalidationReason::None)
             }
         };
 
         let prefill_tokens = effective_prompt.len().saturating_sub(reused_tokens);
         self.active_key = Some(key);
-        self.cached_tokens.clear();
-        self.cached_tokens.extend_from_slice(effective_prompt);
         self.total_reused_tokens = self
             .total_reused_tokens
             .saturating_add(reused_tokens as u64);
@@ -642,7 +677,7 @@ impl KvPrefixLedger {
             evicted_tokens,
             full_reset,
             invalidation_reason,
-            resulting_cached_len: self.cached_tokens.len(),
+            resulting_cached_len: self.cached_tokens.len() - self.cached_head,
         })
     }
 
@@ -654,13 +689,26 @@ impl KvPrefixLedger {
                 "cannot append generated tokens to an uninitialized KV cache",
             ));
         }
-        self.cached_tokens.extend_from_slice(generated);
-        if self.cached_tokens.len() > self.max_context_tokens {
-            let overflow = self.cached_tokens.len() - self.max_context_tokens;
-            self.cached_tokens.drain(0..overflow);
+        let active_len = self.cached_tokens.len() - self.cached_head;
+        let new_total = active_len.saturating_add(generated.len());
+        if new_total > self.max_context_tokens {
+            let overflow = new_total - self.max_context_tokens;
+            if overflow >= active_len {
+                let tail_start = overflow - active_len;
+                self.cached_tokens.clear();
+                self.cached_head = 0;
+                self.cached_tokens
+                    .extend_from_slice(&generated[tail_start..]);
+            } else {
+                self.cached_head += overflow;
+                self.compact_if_needed(generated.len());
+                self.cached_tokens.extend_from_slice(generated);
+            }
             self.total_evicted_tokens = self.total_evicted_tokens.saturating_add(overflow as u64);
             Ok(overflow)
         } else {
+            self.compact_if_needed(generated.len());
+            self.cached_tokens.extend_from_slice(generated);
             Ok(0)
         }
     }
@@ -669,7 +717,7 @@ impl KvPrefixLedger {
     pub fn stats(&self) -> KvPrefixStats {
         KvPrefixStats {
             max_context_tokens: self.max_context_tokens,
-            cached_tokens: self.cached_tokens.len(),
+            cached_tokens: self.cached_tokens.len() - self.cached_head,
             total_queries: self.total_queries,
             total_reused_tokens: self.total_reused_tokens,
             total_prefill_tokens: self.total_prefill_tokens,
@@ -994,6 +1042,64 @@ pub struct LlmPolicySelftestReport {
     pub parity_fault_fail_closed_verified: bool,
 }
 
+impl ComputeSliceBudget {
+    /// Streams JSON budget telemetry into caller-owned `out` with zero temporary allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(256);
+        let _ = write!(
+            out,
+            "{{\"thermal_zone\":\"{}\",\"step_budget_us\":{},\"max_prefill_chunk\":{},\"cooling_pause_ms\":{},\"allow_speculative_draft\":{},\"expert_cache_target_mib\":{},\"preserve_model_weights\":{},\"preserve_venus_windows\":{}}}",
+            self.thermal_zone.as_str(),
+            self.step_budget_us,
+            self.max_prefill_chunk,
+            self.cooling_pause_ms,
+            self.allow_speculative_draft,
+            self.expert_cache_target_mib,
+            self.preserve_model_weights,
+            self.preserve_venus_windows,
+        );
+    }
+}
+
+impl KvReusePlan {
+    /// Streams JSON reuse plan telemetry into caller-owned `out` with zero temporary allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(192);
+        let _ = write!(
+            out,
+            "{{\"reused_tokens\":{},\"prefill_tokens\":{},\"evicted_tokens\":{},\"full_reset\":{},\"invalidation_reason\":\"{}\",\"resulting_cached_len\":{}}}",
+            self.reused_tokens,
+            self.prefill_tokens,
+            self.evicted_tokens,
+            self.full_reset,
+            self.invalidation_reason.as_str(),
+            self.resulting_cached_len,
+        );
+    }
+}
+
+impl LlmPolicySelftestReport {
+    /// Streams JSON selftest report telemetry into caller-owned `out` with zero temporary allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(320);
+        let _ = write!(
+            out,
+            "{{\"pacer_checks_passed\":{},\"max_graphics_step_budget_us\":{},\"thermal_hysteresis_verified\":{},\"kv_queries_verified\":{},\"kv_invalidations_verified\":{},\"speculative_rounds_verified\":{},\"peak_draft_depth_reached\":{},\"parity_fault_fail_closed_verified\":{}}}",
+            self.pacer_checks_passed,
+            self.max_graphics_step_budget_us,
+            self.thermal_hysteresis_verified,
+            self.kv_queries_verified,
+            self.kv_invalidations_verified,
+            self.speculative_rounds_verified,
+            self.peak_draft_depth_reached,
+            self.parity_fault_fail_closed_verified,
+        );
+    }
+}
+
 /// Executes a deterministic self-test of the thermal/Venus/VR co-existence pacer, KV-prefix
 /// reuse & invalidation ledger, and speculative-draft adaptive parity controller.
 pub fn run_selftest() -> Result<LlmPolicySelftestReport, LlmPolicyError> {
@@ -1164,10 +1270,13 @@ pub fn run_selftest() -> Result<LlmPolicySelftestReport, LlmPolicyError> {
     let mut peak_depth = spec.current_depth();
     for (idx, workers) in [1u16, 4, 8, 16, 32].into_iter().enumerate() {
         let d = spec.current_depth();
-        let tokens: Vec<u32> = (0..=u32::from(d))
-            .map(|t| 1000 + (idx as u32) * 16 + t)
-            .collect();
-        let sum = spec.verify_lossless_speculative_round(&tokens, &tokens, d, d, workers, 64)?;
+        let mut tokens = [0u32; MAX_DRAFT_DEPTH as usize + 1];
+        let count = usize::from(d) + 1;
+        for (t, slot) in tokens[..count].iter_mut().enumerate() {
+            *slot = 1000 + (idx as u32) * 16 + t as u32;
+        }
+        let slice = &tokens[..count];
+        let sum = spec.verify_lossless_speculative_round(slice, slice, d, d, workers, 64)?;
         peak_depth = peak_depth.max(sum.next_depth);
     }
     if peak_depth != MAX_DRAFT_DEPTH {

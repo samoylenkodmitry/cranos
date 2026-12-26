@@ -36,6 +36,11 @@ use cranos_runtime::warm_handoff::{
     PhysRange, WarmHandoffPlan, format_sha256_hex, plan_warm_handoff,
     reserve_regions_in_memory_map, validate_elf_image,
 };
+use cranos_runtime::xapian_hwid_hotpath::{
+    WarmHandoffArmedView, WarmHandoffDryRunView, WarmHandoffStatusView,
+    write_warm_handoff_armed_json, write_warm_handoff_dry_run_json,
+    write_warm_handoff_error_json, write_warm_handoff_status_json,
+};
 
 use crate::boot_slots::{self, WarmTarget};
 use crate::net::HttpClient;
@@ -457,42 +462,37 @@ pub fn status_json() -> String {
     let ready = captured && !iommu_busy && !iommu_quarantined && !dedicated_aps_busy && !pending;
     let has_pci_roots = ENTRY_PCI_TAG.load(Ordering::Relaxed) == cranos_boot_info::pci::ROOTS_V1;
 
-    format!(
-        concat!(
-            "{{\"supported\":{},\"ready\":{},\"active_slot\":\"{}\",\"has_v2\":{},",
-            "\"boot_info_phys\":{},\"memory_map_regions\":{},\"usable_ram_mib\":{},",
-            "\"acpi_rsdp_addr\":{},\"smbios_addr\":{},\"fb_phys_addr\":{},",
-            "\"fb_width\":{},\"fb_height\":{},\"fb_stride\":{},",
-            "\"kernel_phys_base\":{},\"kernel_size\":{},\"has_board_key\":{},",
-            "\"has_pci_roots\":{},\"esp_mounted\":{},\"online_cores\":{},\"physical_cores\":{},",
-            "\"iommu_busy\":{},\"iommu_quarantined\":{},\"dedicated_aps_busy\":{},",
-            "\"pending_warm_reboot\":{},\"cold_reboot_available\":true}}\n"
-        ),
-        captured,
-        ready,
-        boot_slots::active_slot_label(),
-        has_v2,
-        boot_info_phys,
-        map_len,
-        usable_bytes >> 20,
-        bi.acpi_rsdp_addr,
-        bi.smbios_addr,
-        bi.fb.phys_addr,
-        bi.fb.width,
-        bi.fb.height,
-        bi.fb.stride_pixels,
-        bi.kernel_phys_base,
-        bi.kernel_size,
-        store_key::has_board_key(),
-        has_pci_roots,
-        boot_slots::mounted(),
-        smp::online_cores(),
-        smp::physical_cores(),
-        iommu_busy,
-        iommu_quarantined,
-        dedicated_aps_busy,
-        pending,
-    )
+    let mut out = String::with_capacity(576);
+    write_warm_handoff_status_json(
+        &mut out,
+        &WarmHandoffStatusView {
+            supported: captured,
+            ready,
+            active_slot: boot_slots::active_slot_label(),
+            has_v2,
+            boot_info_phys,
+            memory_map_regions: map_len,
+            usable_ram_mib: usable_bytes >> 20,
+            acpi_rsdp_addr: bi.acpi_rsdp_addr,
+            smbios_addr: bi.smbios_addr,
+            fb_phys_addr: bi.fb.phys_addr,
+            fb_width: bi.fb.width,
+            fb_height: bi.fb.height,
+            fb_stride: bi.fb.stride_pixels,
+            kernel_phys_base: bi.kernel_phys_base,
+            kernel_size: bi.kernel_size,
+            has_board_key: store_key::has_board_key(),
+            has_pci_roots,
+            esp_mounted: boot_slots::mounted(),
+            online_cores: smp::online_cores(),
+            physical_cores: smp::physical_cores(),
+            iommu_busy,
+            iommu_quarantined,
+            dedicated_aps_busy,
+            pending_warm_reboot: pending,
+        },
+    );
+    out
 }
 
 /// Enqueues an asynchronous `POST /boot/warm-reboot` request on the serialized `boot_slots` worker.
@@ -501,7 +501,8 @@ pub fn start_http(client: HttpClient, req: WarmRebootRequest) {
         match handle_warm_reboot_later(req).await {
             Ok(body) => client.answer(&body),
             Err((status, err)) => {
-                let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", err.replace('"', "'"));
+                let mut body = String::with_capacity(28 + err.len());
+                write_warm_handoff_error_json(&mut body, &err);
                 client.answer_status(status, &body);
             }
         }
@@ -715,7 +716,11 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
             snap.boot_info,
             snap.esp_guid,
             snap.hibernate_location,
-            snap.boot_entries[..snap.boot_entries_len].to_vec(),
+            if req.dry_run {
+                Vec::new()
+            } else {
+                snap.boot_entries[..snap.boot_entries_len].to_vec()
+            },
         )
     };
 
@@ -741,23 +746,23 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
         let plan = plan_warm_handoff(&selection.elf_bytes, selection.expected_sha256, &constraints)
             .map_err(|e| ("422 Unprocessable Entity", format!("{e}")))?;
 
-        return Ok(format!(
-            concat!(
-                "{{\"ok\":true,\"dry_run\":true,\"target_slot\":\"{}\",\"sha256\":\"{}\",",
-                "\"entry_virt\":{},\"virt_base\":{},\"dest_phys_base\":{},\"image_size\":{},",
-                "\"segments\":{},\"copy_ops\":{},\"zero_ops\":{},\"bss_bytes\":{}}}\n"
-            ),
-            selection.target_label,
-            format_sha256_hex(&plan.sha256),
-            plan.entry_virt,
-            plan.virt_base,
-            plan.dest_phys_base,
-            plan.image_size,
-            plan.segments.len(),
-            plan.copy_ops.len(),
-            plan.zero_ops.len(),
-            plan.total_bss_bytes(),
-        ));
+        let mut resp = String::with_capacity(320);
+        write_warm_handoff_dry_run_json(
+            &mut resp,
+            &WarmHandoffDryRunView {
+                target_slot: selection.target_label,
+                sha256: &plan.sha256,
+                entry_virt: plan.entry_virt,
+                virt_base: plan.virt_base,
+                dest_phys_base: plan.dest_phys_base,
+                image_size: plan.image_size,
+                segments: plan.segments.len(),
+                copy_ops: plan.copy_ops.len(),
+                zero_ops: plan.zero_ops.len(),
+                bss_bytes: plan.total_bss_bytes(),
+            },
+        );
+        return Ok(resp);
     }
 
     // Live warm handoff preparation: allocate destination image + stack (RAII) and <4 GiB metadata/PTs.
@@ -985,21 +990,20 @@ async fn handle_warm_reboot_later(req: WarmRebootRequest) -> Result<String, (&'s
     }
 
     let sha256_hex = format_sha256_hex(&plan.sha256);
-    let resp = format!(
-        concat!(
-            "{{\"ok\":true,\"action\":\"warm_reboot\",\"dry_run\":false,\"target_slot\":\"{}\",",
-            "\"sha256\":\"{}\",\"entry_virt\":{},\"dest_phys_base\":{},\"image_size\":{},",
-            "\"copy_ops\":{},\"zero_ops\":{},\"bss_bytes\":{},\"handoff_delay_ms\":{}}}\n"
-        ),
-        selection.target_label,
-        sha256_hex,
-        plan.entry_virt,
-        plan.dest_phys_base,
-        plan.image_size,
-        plan.copy_ops.len(),
-        plan.zero_ops.len(),
-        plan.total_bss_bytes(),
-        HANDOFF_FLUSH_DELAY_NS / 1_000_000,
+    let mut resp = String::with_capacity(320);
+    write_warm_handoff_armed_json(
+        &mut resp,
+        &WarmHandoffArmedView {
+            target_slot: selection.target_label,
+            sha256_hex: &sha256_hex,
+            entry_virt: plan.entry_virt,
+            dest_phys_base: plan.dest_phys_base,
+            image_size: plan.image_size,
+            copy_ops: plan.copy_ops.len(),
+            zero_ops: plan.zero_ops.len(),
+            bss_bytes: plan.total_bss_bytes(),
+            handoff_delay_ms: HANDOFF_FLUSH_DELAY_NS / 1_000_000,
+        },
     );
 
     let prepared = PreparedWarmHandoff {

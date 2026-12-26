@@ -32,6 +32,10 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::kept_memory::Rules;
 use cranos_runtime::guest_memory::{GuestRamLayout, SLOTS};
 use cranos_runtime::linux_app::Entry;
+use cranos_runtime::storage_vfs_hotpath::{
+    SnapshotHostEntryView, SnapshotSavingView, find_chunk_frame_hpa, matches_cache_name,
+    write_snapshot_host_status_json,
+};
 use cranos_runtime::vm_snapshot::{
     DISK_SNAPSHOT_ALIGN, DeviceSnapshot, MemoryNeed, PlatformSnapshot, SegmentSnapshot, SnapshotChunkDesc,
     SnapshotCookie, SnapshotImage, SnapshotManifest, VcpuSnapshot, cache_name,
@@ -196,7 +200,7 @@ impl LiveVmSnapshot {
         if chunk_off + 12 > PAGE_2M as usize {
             return 0;
         }
-        let Some(&(_, hpa)) = self.chunk_frames.iter().find(|&&(idx, _)| idx == chunk_idx) else {
+        let Some(hpa) = find_chunk_frame_hpa(&self.chunk_frames, chunk_idx) else {
             return 0;
         };
         let header =
@@ -396,7 +400,7 @@ pub fn has_base_snapshot(_image: &str) -> bool {
 
 /// Returns the number of the home in the saved memory of a program. 0 comes from an older CranOS.
 pub fn saved_home_seq(app_key: &str) -> Option<u64> {
-    let Some(snap) = get_snapshot(&cache_name(app_key)) else {
+    let Some(snap) = get_snapshot_for_slot(app_key) else {
         return crate::vm_snapshot_store::home_seq(app_key);
     };
     Some(snap.manifest.platform.as_ref().map_or(0, |p| p.home_write_seq))
@@ -404,7 +408,7 @@ pub fn saved_home_seq(app_key: &str) -> Option<u64> {
 
 /// Returns the memory of a program or template from the RAM. The name alone proves nothing.
 fn in_ram(slot: &str, accept: impl Fn(&SnapshotManifest) -> bool) -> Option<Arc<LiveVmSnapshot>> {
-    let snap = get_snapshot(&cache_name(slot))?;
+    let snap = get_snapshot_for_slot(slot)?;
     if accept(&snap.manifest) {
         return Some(snap);
     }
@@ -470,7 +474,7 @@ pub fn tell_removed(slot: &str) {
         crate::svm::linux_base::request();
         return;
     }
-    if get_snapshot(&cache_name(slot)).is_none()
+    if get_snapshot_for_slot(slot).is_none()
         && let Some(label) = program_label(slot)
     {
         tell(format!("The disk was not large enough to keep {label}. It starts new next time."));
@@ -491,7 +495,7 @@ static BENCH_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// No person used this program since CranOS made its copy.
 pub fn is_prepared(slot: &str) -> bool {
-    match get_snapshot(&cache_name(slot)) {
+    match get_snapshot_for_slot(slot) {
         Some(snap) => snap.prepared.load(Ordering::Acquire),
         None => crate::vm_snapshot_store::is_prepared(slot),
     }
@@ -569,7 +573,7 @@ pub fn step() -> bool {
 /// Frees up to `need` bytes for a guest that starts now. The copies of the slots `own` belong to it and
 /// stay. A copy without its place on a disk stays too.
 pub async fn make_room(own: &[&str], need: usize) {
-    let _own: Vec<_> = own.iter().map(|slot| get_snapshot(&cache_name(slot))).collect();
+    let _own: Vec<_> = own.iter().map(|slot| get_snapshot_for_slot(slot)).collect();
     let limit = crate::cpu::now_nanos() + SAVE_WAIT_NS;
     while mem::free_guest_ram_bytes() < need
         && take_memory(Some(limit.saturating_sub(crate::cpu::now_nanos())))
@@ -586,7 +590,7 @@ pub fn saves_within(ns: u64) -> bool {
 
 /// The memory for the way of these copies from the disk into the RAM.
 pub fn bytes_on_disk(slot: &str) -> u64 {
-    match get_snapshot(&cache_name(slot)) {
+    match get_snapshot_for_slot(slot) {
         Some(_) => 0,
         None => crate::vm_snapshot_store::ram_bytes(slot).unwrap_or(0),
     }
@@ -594,7 +598,7 @@ pub fn bytes_on_disk(slot: &str) -> u64 {
 
 /// Returns true when the RAM or the disk has a copy of this program.
 pub fn has_copy(key: &str) -> bool {
-    get_snapshot(&cache_name(key)).is_some() || crate::vm_snapshot_store::has_slot(key)
+    get_snapshot_for_slot(key).is_some() || crate::vm_snapshot_store::has_slot(key)
 }
 
 /// Deletes the copies that need a graphics card without a worker. The programs cannot continue.
@@ -724,14 +728,29 @@ pub fn only_in_ram() -> Vec<String> {
 /// The name of the program for a person. A template of a container has none.
 pub fn program_label(key: &str) -> Option<String> {
     let catalog = crate::live_window::catalog();
-    let own = catalog.iter().filter(|entry| crate::session_end::memory_name(entry) == key);
-    let labels: Vec<&str> = own.map(|entry| entry.label.as_str()).collect();
-    (!labels.is_empty()).then(|| labels.join(", "))
+    let mut out = String::new();
+    for entry in catalog.iter() {
+        if crate::session_end::memory_name(entry) == key {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(&entry.label);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[allow(dead_code)]
 pub fn get_snapshot(name: &str) -> Option<Arc<LiveVmSnapshot>> {
     SNAPSHOTS.lock().iter().find(|s| s.name == name).cloned()
+}
+
+fn get_snapshot_for_slot(slot: &str) -> Option<Arc<LiveVmSnapshot>> {
+    SNAPSHOTS
+        .lock()
+        .iter()
+        .find(|s| matches_cache_name(&s.name, slot))
+        .cloned()
 }
 
 pub fn delete_snapshot(name: &str) -> bool {
@@ -749,50 +768,93 @@ pub fn clear_snapshots() -> usize {
 }
 
 pub fn status_json() -> String {
-    let list = SNAPSHOTS.lock();
-    let mut items = Vec::with_capacity(list.len());
-    for s in list.iter() {
-        let footprint_mib = s.chunk_frames.len() * 2;
-        let has_platform = s.manifest.platform.is_some();
-        let version = if has_platform { 2u32 } else { 1u32 };
-        let cookie_gpa = s.manifest.platform.as_ref().map_or(0u64, |p| p.cookie_gpa);
-        items.push(format!(
-            "{{\"name\":{:?},\"version\":{},\"has_platform\":{},\"cookie_gpa\":\"{:#x}\",\"ram_mib\":{},\"chunks\":{},\"footprint_mib\":{},\"manifest_bytes\":{},\"vcpus\":{},\"clones_spawned\":{},\"total_cow_faults\":{},\"created_ms\":{}}}",
-            s.name,
-            version,
-            has_platform,
-            cookie_gpa,
-            s.manifest.mem_mib,
-            s.chunk_frames.len(),
-            footprint_mib,
-            s.manifest_bytes,
-            s.manifest.vcpus.len(),
-            s.clones_spawned.load(Ordering::Relaxed),
-            s.total_cow_faults.load(Ordering::Relaxed),
-            s.created_ms,
-        ));
+    struct OwnedSnap {
+        name: String,
+        version: u32,
+        has_platform: bool,
+        cookie_gpa: u64,
+        ram_mib: u32,
+        chunks: usize,
+        manifest_bytes: usize,
+        vcpus: usize,
+        clones_spawned: u64,
+        total_cow_faults: u64,
+        created_ms: u64,
     }
-    drop(list);
+    let snaps_owned: Vec<OwnedSnap> = {
+        let list = SNAPSHOTS.lock();
+        let mut owned = Vec::with_capacity(list.len());
+        for s in list.iter() {
+            let has_platform = s.manifest.platform.is_some();
+            owned.push(OwnedSnap {
+                name: s.name.clone(),
+                version: if has_platform { 2 } else { 1 },
+                has_platform,
+                cookie_gpa: s.manifest.platform.as_ref().map_or(0, |p| p.cookie_gpa),
+                ram_mib: s.manifest.mem_mib,
+                chunks: s.chunk_frames.len(),
+                manifest_bytes: s.manifest_bytes,
+                vcpus: s.manifest.vcpus.len(),
+                clones_spawned: s.clones_spawned.load(Ordering::Relaxed),
+                total_cow_faults: s.total_cow_faults.load(Ordering::Relaxed),
+                created_ms: s.created_ms,
+            });
+        }
+        owned
+    };
     let store = crate::vm_snapshot_store::status_json();
-    let saving: Vec<_> = save::busy()
+    let prepare = crate::prepare::status_json();
+    let busy = save::busy();
+    let ram_only = only_in_ram();
+    let (used, sparse, kept) = mem::guest_memory_usage();
+    let free = mem::free_guest_ram_bytes();
+    let loading = crate::vm_snapshot_store::load_percent();
+
+    let views: Vec<SnapshotHostEntryView<'_>> = snaps_owned
         .iter()
-        .map(|copy| {
-            let save::Saving { label, done_mib, total_mib } = copy;
-            format!("{{\"label\":{label:?},\"done_mib\":{done_mib},\"total_mib\":{total_mib}}}")
+        .map(|s| SnapshotHostEntryView {
+            name: &s.name,
+            version: s.version,
+            has_platform: s.has_platform,
+            cookie_gpa: s.cookie_gpa,
+            ram_mib: s.ram_mib,
+            chunks: s.chunks,
+            manifest_bytes: s.manifest_bytes,
+            vcpus: s.vcpus,
+            clones_spawned: s.clones_spawned,
+            total_cow_faults: s.total_cow_faults,
+            created_ms: s.created_ms,
         })
         .collect();
-    let (used, sparse, kept) = mem::guest_memory_usage();
-    format!(
-        "{{\"count\":{},\"sparse_guest_ram_bytes\":{sparse},\"vm_arena_used_bytes\":{used},\"snapshot_bytes\":{kept},\"free_bytes\":{},\"snapshots\":[{}],\"saving\":[{}],\"loading_percent\":{},\"only_in_ram\":{:?},\"prepare\":{},\"store\":{}}}",
-        items.len(),
-        mem::free_guest_ram_bytes(),
-        items.join(","),
-        saving.join(","),
-        crate::vm_snapshot_store::load_percent().map_or("null".into(), |percent| percent.to_string()),
-        only_in_ram(),
-        crate::prepare::status_json(),
-        store,
-    )
+    let saving_views: Vec<SnapshotSavingView<'_>> = busy
+        .iter()
+        .map(|c| SnapshotSavingView {
+            label: &c.label,
+            done_mib: c.done_mib,
+            total_mib: c.total_mib,
+        })
+        .collect();
+
+    let est = 256
+        + views.len().saturating_mul(224)
+        + saving_views.len().saturating_mul(64)
+        + prepare.len()
+        + store.len();
+    let mut out = String::with_capacity(est);
+    write_snapshot_host_status_json(
+        &mut out,
+        sparse,
+        used,
+        kept,
+        free,
+        &views,
+        &saving_views,
+        loading,
+        &ram_only,
+        &prepare,
+        &store,
+    );
+    out
 }
 
 /// Captures the full architectural state of one running AMD SVM vCPU from its VMCB save area

@@ -1,8 +1,9 @@
+#![forbid(unsafe_code)]
 //! Immutable, page-aligned toolchain volumes. The caller pins the digest of the
 //! whole manifest, which fixes every file name, byte count and digest in order.
 //! The same reader serves the host extractor and the CranOS NVMe driver.
 use crate::worker::{WORKER_ABI_VERSION, WORKER_IMAGE_LIMIT, Workspace};
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{string::String, vec, vec::Vec};
 use core::future::Future;
 use sha2::{Digest, Sha256};
 
@@ -15,13 +16,25 @@ const INDEX_LIMIT: usize = 128 * 1024;
 type Result<T> = core::result::Result<T, &'static str>;
 pub type Id = [u8; 32];
 
+#[inline]
+fn hex_nibble(b: u8) -> core::result::Result<u8, &'static str> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err("invalid SHA-256"),
+    }
+}
+
 pub fn digest(text: &str) -> Result<Id> {
-    if text.len() != 64 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 {
         return Err("invalid SHA-256");
     }
+    let (pairs, _) = bytes.as_chunks::<2>();
     let mut out = [0; 32];
-    for (b, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
-        *b = u8::from_str_radix(core::str::from_utf8(pair).unwrap(), 16).unwrap();
+    for (dst, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *dst = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
     }
     Ok(out)
 }
@@ -64,11 +77,14 @@ fn safe_name(path: &str) -> bool {
 }
 
 impl Catalog {
-    pub fn find(&self, path: &str) -> Option<&Entry> {
+    fn find_index(&self, path: &str) -> Option<usize> {
         self.files
             .binary_search_by_key(&path, |e| e.path.as_str())
             .ok()
-            .map(|i| &self.files[i])
+    }
+
+    pub fn find(&self, path: &str) -> Option<&Entry> {
+        self.find_index(path).map(|i| &self.files[i])
     }
 
     fn parse(bytes: &[u8], total: usize) -> Result<Self> {
@@ -89,12 +105,28 @@ impl Catalog {
         {
             return Err("invalid compiler identity");
         }
-        if lines.next() != Some(&format!("target={TARGET}"))
-            || lines.next() != Some(&format!("abi={WORKER_ABI_VERSION:016x}"))
-        {
+        let target_ok = lines
+            .next()
+            .and_then(|l| l.strip_prefix("target="))
+            .is_some_and(|t| t == TARGET);
+        let mut abi_hex = [0u8; 16];
+        for (i, slot) in abi_hex.iter_mut().enumerate() {
+            let nib = ((WORKER_ABI_VERSION >> (60 - i * 4)) & 0xF) as u8;
+            *slot = if nib < 10 {
+                b'0' + nib
+            } else {
+                b'a' + (nib - 10)
+            };
+        }
+        let abi_ok = lines
+            .next()
+            .and_then(|l| l.strip_prefix("abi="))
+            .is_some_and(|a| a.as_bytes() == abi_hex);
+        if !target_ok || !abi_ok {
             return Err("incompatible target or worker ABI");
         }
-        let mut files: Vec<Entry> = Vec::new();
+        let line_hint = bytes.iter().filter(|&&b| b == b'\n').count().clamp(4, 1024);
+        let mut files: Vec<Entry> = Vec::with_capacity(line_hint);
         let mut offset = PAGE + align(bytes.len())?;
         for row in lines {
             let mut fields = row.splitn(3, ' ');
@@ -129,8 +161,12 @@ impl Catalog {
             commit: commit.into(),
             files,
         };
-        let spec_name = format!("{TARGET}.json");
-        let target = catalog.find(&spec_name).ok_or("missing target")?;
+        let mut spec_buf = [0u8; 64];
+        let spec_len = TARGET.len() + 5;
+        spec_buf[..TARGET.len()].copy_from_slice(TARGET.as_bytes());
+        spec_buf[TARGET.len()..spec_len].copy_from_slice(b".json");
+        let spec_name = core::str::from_utf8(&spec_buf[..spec_len]).unwrap();
+        let target = catalog.find(spec_name).ok_or("missing target")?;
         if target.hash != Id::from(Sha256::digest(SPEC)) || target.size != SPEC.len() {
             return Err("target specification mismatch");
         }
@@ -152,7 +188,28 @@ impl Catalog {
         }
         // Only the v1 layout is extractable. Each Rust archive has a
         // separate metadata file from the same cargo build.
-        let libs = format!("lib/rustlib/{TARGET}/lib/lib");
+        let mut libs_buf = [0u8; 64];
+        let libs_prefix = b"lib/rustlib/";
+        let libs_suffix = b"/lib/lib";
+        let libs_len = libs_prefix.len() + TARGET.len() + libs_suffix.len();
+        libs_buf[..libs_prefix.len()].copy_from_slice(libs_prefix);
+        libs_buf[libs_prefix.len()..libs_prefix.len() + TARGET.len()]
+            .copy_from_slice(TARGET.as_bytes());
+        libs_buf[libs_prefix.len() + TARGET.len()..libs_len].copy_from_slice(libs_suffix);
+        let libs = core::str::from_utf8(&libs_buf[..libs_len]).unwrap();
+
+        const REQUIRED_SYSROOT: [&str; 6] = [
+            "core",
+            "alloc",
+            "std",
+            "compiler_builtins",
+            "panic_abort",
+            "cranos_hosted",
+        ];
+        let mut sysroot_rlib_counts = [0u8; 6];
+        let mut pair_buf = [0u8; 256];
+        pair_buf[..libs_len].copy_from_slice(libs.as_bytes());
+
         for entry in &catalog.files {
             let path = entry.path.as_str();
             if matches!(
@@ -166,7 +223,7 @@ impl Catalog {
                 continue;
             }
             let name = path
-                .strip_prefix(&libs)
+                .strip_prefix(libs)
                 .ok_or("unexpected toolchain input")?;
             let (stem, ext) = name.rsplit_once('.').ok_or("invalid library name")?;
             let (lib, disambiguator) = stem.rsplit_once('-').ok_or("invalid library name")?;
@@ -179,31 +236,28 @@ impl Catalog {
             }
             let other = match ext {
                 "rmeta" => "rlib",
-                "rlib" => "rmeta",
+                "rlib" => {
+                    if let Some(pos) = REQUIRED_SYSROOT.iter().position(|&req| req == lib) {
+                        sysroot_rlib_counts[pos] = sysroot_rlib_counts[pos].saturating_add(1);
+                    }
+                    "rmeta"
+                }
                 _ => return Err("invalid library extension"),
             };
-            if catalog.find(&format!("{libs}{stem}.{other}")).is_none() {
+            let need_len = libs_len + stem.len() + 1 + other.len();
+            if need_len > pair_buf.len() {
+                return Err("incomplete library pair");
+            }
+            pair_buf[libs_len..libs_len + stem.len()].copy_from_slice(stem.as_bytes());
+            pair_buf[libs_len + stem.len()] = b'.';
+            pair_buf[libs_len + stem.len() + 1..need_len].copy_from_slice(other.as_bytes());
+            let pair_path = core::str::from_utf8(&pair_buf[..need_len]).unwrap();
+            if catalog.find(pair_path).is_none() {
                 return Err("incomplete library pair");
             }
         }
-        for name in [
-            "core",
-            "alloc",
-            "std",
-            "compiler_builtins",
-            "panic_abort",
-            "cranos_hosted",
-        ] {
-            let prefix = format!("lib/rustlib/{TARGET}/lib/lib{name}-");
-            if catalog
-                .files
-                .iter()
-                .filter(|f| f.path.starts_with(&prefix) && f.path.ends_with(".rlib"))
-                .count()
-                != 1
-            {
-                return Err("missing or ambiguous sysroot library");
-            }
+        if sysroot_rlib_counts.iter().any(|&c| c != 1) {
+            return Err("missing or ambiguous sysroot library");
         }
         Ok(catalog)
     }
@@ -236,13 +290,17 @@ impl Catalog {
             return Err("invalid toolchain selection");
         }
         let mut remaining = workspace.remaining_bytes();
-        let mut selected = alloc::collections::BTreeSet::new();
+        // Store sorted catalog indices so alphabetical load order matches without BTreeSet heap nodes
+        // and avoids a second binary_search per entry during loading.
+        let mut selected: Vec<usize> = Vec::with_capacity(paths.len());
         let mut exec_entry: Option<&Entry> = None;
         for name in paths {
-            let file = self.find(name).ok_or("unknown toolchain input")?;
-            if !selected.insert(name.as_str()) {
+            let idx = self.find_index(name).ok_or("unknown toolchain input")?;
+            let file = &self.files[idx];
+            if selected.contains(&idx) {
                 return Err("duplicate toolchain input");
             }
+            selected.push(idx);
             if executable == Some(name.as_str()) {
                 if file.size > WORKER_IMAGE_LIMIT {
                     return Err("toolchain executable exceeds worker image limit");
@@ -260,18 +318,19 @@ impl Catalog {
         if executable.is_some() && exec_entry.is_none() {
             return Err("missing toolchain executable grant");
         }
+        selected.sort_unstable();
         let exec_bytes = match exec_entry {
             Some(file) => Some(file.load(source, WORKER_IMAGE_LIMIT).await?),
             None => None,
         };
-        for name in selected {
-            if executable == Some(name) {
+        for idx in selected {
+            let file = &self.files[idx];
+            if executable == Some(file.path.as_str()) {
                 continue;
             }
-            let file = self.find(name).unwrap();
             let data = file.load(source, workspace.remaining_bytes()).await?;
             workspace
-                .insert_input(name, data)
+                .insert_input(&file.path, data)
                 .map_err(|_| "toolchain input grant failed")?;
         }
         Ok((workspace, exec_bytes))

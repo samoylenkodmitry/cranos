@@ -5,12 +5,17 @@ use alloc::{format, string::String, vec::Vec};
 
 use cranos_runtime::container_mount_policy::{
     AccessOp, BindMountRule, ContainerId, ContainerIsolationSpec, ContainerMountBroker,
-    ContainerVisibilityReport, MountAccess, MountPolicyError, PortalGrantId, PortalGrantRequest,
-    PortalLifetime, PortalScope, VisibleMountKind, VolumeId,
+    MountAccess, MountPolicyError, PortalGrantId, PortalGrantRequest, PortalLifetime, PortalScope,
+    VolumeId,
+};
+use cranos_runtime::kernel_services_hotpath::{
+    write_mount_check_allowed_json, write_mount_check_denied_json, write_mount_error_json,
+    write_mount_grant_portal_ok_json, write_mount_grant_spec_ok_json,
+    write_mount_revoke_exit_ok_json, write_mount_status_all_json, write_mount_status_single_json,
 };
 use serde_json::Value;
 
-use crate::{cpu, sync::SpinMutex, tools::json_escape};
+use crate::{cpu, sync::SpinMutex};
 
 static MOUNT_BROKER: SpinMutex<ContainerMountBroker> = SpinMutex::new(ContainerMountBroker::new());
 
@@ -19,10 +24,9 @@ fn now_ms() -> u64 {
 }
 
 fn error_json(status: &'static str, msg: &str) -> (&'static str, String) {
-    (
-        status,
-        format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(msg)),
-    )
+    let mut out = String::with_capacity(32 + msg.len());
+    write_mount_error_json(msg, &mut out);
+    (status, out)
 }
 
 fn parse_req_str<'a>(val: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -67,97 +71,27 @@ fn parse_bind_rule(item: &Value) -> Result<BindMountRule, String> {
     })
 }
 
-fn report_json(report: &ContainerVisibilityReport) -> String {
-    let group_json = match report.spec.shared_group {
-        Some(ref group) => format!("\"{}\"", json_escape(group)),
-        None => String::from("null"),
-    };
-    let hidden_count = report
-        .spec
-        .mounts
-        .iter()
-        .filter(|m| m.access == MountAccess::Hidden)
-        .count();
-    let mounts: Vec<String> = report
-        .visible_mounts
-        .iter()
-        .map(|m| {
-            let (kind, portal_id_json) = match m.kind {
-                VisibleMountKind::BindMount => ("bind", String::from("null")),
-                VisibleMountKind::Portal(id) => ("portal", format!("{}", id.as_u64())),
-            };
-            let scope_json = match m.scope {
-                Some(s) => format!("\"{}\"", s.as_str()),
-                None => String::from("null"),
-            };
-            format!(
-                "{{\"guest_path\":\"{}\",\"volume\":\"{}\",\"host_subpath\":\"{}\",\"access\":\"{}\",\"kind\":\"{}\",\"portal_id\":{},\"scope\":{},\"follow_symlinks\":{}}}",
-                json_escape(&m.guest_path),
-                json_escape(m.volume.as_str()),
-                json_escape(&m.host_subpath),
-                m.access.as_str(),
-                kind,
-                portal_id_json,
-                scope_json,
-                m.follow_symlinks_within_root,
-            )
-        })
-        .collect();
-    format!(
-        "{{\"container\":\"{}\",\"shared_group\":{},\"allow_network\":{},\"allow_gpu\":{},\"allow_audio\":{},\"allow_usb\":{},\"persist_home\":{},\"hidden_rule_count\":{},\"visible_mounts\":[{}]}}",
-        json_escape(report.spec.container_id.as_str()),
-        group_json,
-        report.spec.allow_network,
-        report.spec.allow_gpu,
-        report.spec.allow_audio,
-        report.spec.allow_usb,
-        report.spec.persist_home,
-        hidden_count,
-        mounts.join(","),
-    )
-}
-
 // Returns read-only JSON visibility for all containers or one `?container=<id>` filter.
 pub(crate) fn status_json(container_filter: Option<&str>) -> (&'static str, String) {
     let ts = now_ms();
     let broker = MOUNT_BROKER.lock();
-    let next_portal_id = broker.next_portal_id();
-    let audit_entries = broker.audit_log().len();
+    let mut scratch = Vec::with_capacity(16);
 
     if let Some(raw_id) = container_filter {
         let cid = match ContainerId::new(raw_id) {
             Ok(id) => id,
             Err(err) => return error_json("400 Bad Request", &format!("{err}")),
         };
-        return match broker.list_visible_mounts(&cid, ts) {
-            Ok(report) => (
-                "200 OK",
-                format!(
-                    "{{\"ok\":true,\"default_deny\":true,\"next_portal_id\":{},\"audit_entries\":{},\"container\":{}}}\n",
-                    next_portal_id,
-                    audit_entries,
-                    report_json(&report),
-                ),
-            ),
+        let mut out = String::with_capacity(384);
+        return match write_mount_status_single_json(&broker, &cid, ts, &mut scratch, &mut out) {
+            Ok(()) => ("200 OK", out),
             Err(err) => error_json("404 Not Found", &format!("{err}")),
         };
     }
 
-    let mut items = Vec::new();
-    for spec in broker.containers() {
-        if let Ok(report) = broker.list_visible_mounts(&spec.container_id, ts) {
-            items.push(report_json(&report));
-        }
-    }
-    (
-        "200 OK",
-        format!(
-            "{{\"ok\":true,\"default_deny\":true,\"next_portal_id\":{},\"audit_entries\":{},\"containers\":[{}]}}\n",
-            next_portal_id,
-            audit_entries,
-            items.join(","),
-        ),
-    )
+    let mut out = String::with_capacity(512);
+    write_mount_status_all_json(&broker, ts, &mut scratch, &mut out);
+    ("200 OK", out)
 }
 
 // Registers/updates a container isolation spec and/or issues a scoped portal grant.
@@ -245,14 +179,9 @@ pub(crate) fn grant_json(body: &str) -> (&'static str, String) {
     }
 
     if !has_portal_fields {
-        return (
-            "200 OK",
-            format!(
-                "{{\"ok\":true,\"container\":\"{}\",\"registered_mounts\":{}}}\n",
-                json_escape(cid.as_str()),
-                registered_mounts.unwrap_or(0),
-            ),
-        );
+        let mut out = String::with_capacity(64 + cid.as_str().len());
+        write_mount_grant_spec_ok_json(cid.as_str(), registered_mounts.unwrap_or(0), &mut out);
+        return ("200 OK", out);
     }
 
     let portal_req = (|| -> Result<PortalGrantRequest, String> {
@@ -295,20 +224,15 @@ pub(crate) fn grant_json(body: &str) -> (&'static str, String) {
     };
 
     match broker.grant_portal(req) {
-        Ok(grant) => (
-            "200 OK",
-            format!(
-                "{{\"ok\":true,\"container\":\"{}\",\"grant_id\":{},\"volume\":\"{}\",\"canonical_host_path\":\"{}\",\"guest_portal_path\":\"{}\",\"scope\":\"{}\",\"access\":\"{}\",\"created_ms\":{}}}\n",
-                json_escape(grant.container_id.as_str()),
-                grant.grant_id.as_u64(),
-                json_escape(grant.volume.as_str()),
-                json_escape(&grant.canonical_host_path),
-                json_escape(&grant.guest_portal_path),
-                grant.scope.as_str(),
-                grant.access.as_str(),
-                grant.created_ms,
-            ),
-        ),
+        Ok(grant) => {
+            let mut out = String::with_capacity(
+                192 + grant.container_id.as_str().len()
+                    + grant.canonical_host_path.len()
+                    + grant.guest_portal_path.len(),
+            );
+            write_mount_grant_portal_ok_json(&grant, &mut out);
+            ("200 OK", out)
+        }
         Err(err) => error_json("422 Unprocessable Entity", &format!("{err}")),
     }
 }
@@ -346,14 +270,11 @@ pub(crate) fn revoke_json(body: &str) -> (&'static str, String) {
             Err(err) => return error_json("400 Bad Request", &format!("{err}")),
         };
         return match broker.on_container_exit(&cid) {
-            Ok(count) => (
-                "200 OK",
-                format!(
-                    "{{\"ok\":true,\"container\":\"{}\",\"revoked_count\":{}}}\n",
-                    json_escape(cid.as_str()),
-                    count,
-                ),
-            ),
+            Ok(count) => {
+                let mut out = String::with_capacity(64 + cid.as_str().len());
+                write_mount_revoke_exit_ok_json(cid.as_str(), count, &mut out);
+                ("200 OK", out)
+            }
             Err(MountPolicyError::UnknownContainer) => {
                 error_json("404 Not Found", "unknown container")
             }
@@ -401,29 +322,19 @@ pub(crate) fn check_json(body: &str) -> (&'static str, String) {
     let mut broker = MOUNT_BROKER.lock();
     match broker.authorize_guest_path(&cid, guest_path, op, ts, symlink_target) {
         Ok(target) => {
-            let portal_json = match target.via_portal_id {
-                Some(id) => format!("{}", id.as_u64()),
-                None => String::from("null"),
-            };
-            (
-                "200 OK",
-                format!(
-                    "{{\"ok\":true,\"allowed\":true,\"container\":\"{}\",\"volume\":\"{}\",\"host_path\":\"{}\",\"guest_path\":\"{}\",\"access\":\"{}\",\"portal_id\":{}}}\n",
-                    json_escape(target.container_id.as_str()),
-                    json_escape(target.volume.as_str()),
-                    json_escape(&target.host_path),
-                    json_escape(&target.guest_path),
-                    target.effective_access.as_str(),
-                    portal_json,
-                ),
-            )
+            let mut out = String::with_capacity(
+                144 + target.container_id.as_str().len()
+                    + target.volume.as_str().len()
+                    + target.host_path.len()
+                    + target.guest_path.len(),
+            );
+            write_mount_check_allowed_json(&target, &mut out);
+            ("200 OK", out)
         }
-        Err(err) => (
-            "403 Forbidden",
-            format!(
-                "{{\"ok\":false,\"allowed\":false,\"error\":\"{}\"}}\n",
-                json_escape(&format!("{err}")),
-            ),
-        ),
+        Err(err) => {
+            let mut out = String::with_capacity(96);
+            write_mount_check_denied_json(&err, &mut out);
+            ("403 Forbidden", out)
+        }
     }
 }

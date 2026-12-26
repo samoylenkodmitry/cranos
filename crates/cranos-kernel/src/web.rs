@@ -6,9 +6,17 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use cranos_runtime::http_wire::url_decode_cow;
+use cranos_runtime::kernel_aux_hotpath::{
+    SearchResultView, contains_ascii_ignore_case, extract_html_attr_into, html_to_markdown_into,
+    strip_tags_plain_into, write_search_results_json_into, write_search_results_text_into,
+    write_url_encoded,
+};
 
 use crate::net::{self, AsyncTcpStream};
-use crate::openai::{JsonVal, json_escape_strict, parse_json};
+use crate::openai::{JsonVal, parse_json};
 use crate::tls;
 
 static mut SEARXNG_BASE_URL: Option<String> = None;
@@ -94,23 +102,31 @@ fn resolve_redirect(base: &ParsedUrl, location: &str) -> String {
     }
     let scheme = if base.https { "https" } else { "http" };
     if loc.starts_with("//") {
-        return format!("{}:{}", scheme, loc);
+        let mut out = String::with_capacity(scheme.len() + 1 + loc.len());
+        out.push_str(scheme);
+        out.push(':');
+        out.push_str(loc);
+        return out;
     }
     let default_port = if base.https { 443 } else { 80 };
-    let port_sfx = if base.port == default_port {
-        String::new()
+    let dir = if loc.starts_with('/') {
+        ""
     } else {
-        format!(":{}", base.port)
-    };
-    if loc.starts_with('/') {
-        format!("{}://{}{}{}", scheme, base.host, port_sfx, loc)
-    } else {
-        let dir = match base.path.rfind('/') {
+        match base.path.rfind('/') {
             Some(i) => &base.path[..=i],
             None => "/",
-        };
-        format!("{}://{}{}{}{}", scheme, base.host, port_sfx, dir, loc)
+        }
+    };
+    let mut out = String::with_capacity(scheme.len() + 10 + base.host.len() + dir.len() + loc.len());
+    out.push_str(scheme);
+    out.push_str("://");
+    out.push_str(&base.host);
+    if base.port != default_port {
+        let _ = write!(out, ":{}", base.port);
     }
+    out.push_str(dir);
+    out.push_str(loc);
+    out
 }
 
 /// Returns `true` once a raw HTTP/1.x response buffer holds the complete message body
@@ -127,7 +143,7 @@ pub(crate) fn http_response_complete(raw: &[u8]) -> bool {
             let kl = k.trim();
             let vv = v.trim();
             if kl.eq_ignore_ascii_case("transfer-encoding")
-                && vv.to_ascii_lowercase().contains("chunked")
+                && contains_ascii_ignore_case(vv, "chunked")
             {
                 chunked = true;
             } else if kl.eq_ignore_ascii_case("content-length") {
@@ -200,7 +216,7 @@ async fn http_plain_exchange_async(
 ) -> Result<Vec<u8>, String> {
     let mut stream = AsyncTcpStream::connect(ip, port, timeout_ms).await?;
     stream.write_all_async(req).await?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(max_bytes.min(16 * 1024));
     let mut buf = [0u8; 4096];
     let deadline = crate::cpu::now_nanos() + timeout_ms.saturating_mul(2) * 1_000_000;
     while out.len() < max_bytes && crate::cpu::now_nanos() < deadline {
@@ -234,7 +250,9 @@ pub async fn fetch_url_async(
         let ip = net::dns_resolve_async(&pu.host)
             .await
             .map_err(|e| format!("DNS resolve failed for {}: {}", pu.host, e))?;
-        let req = format!(
+        let mut req = String::with_capacity(224 + pu.path.len() + pu.host.len());
+        let _ = write!(
+            req,
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: CranOS/0.17 (+https://github.com/samoylenkodmitry/cranos)\r\nAccept: text/html,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
             pu.path, pu.host
         );
@@ -268,7 +286,7 @@ pub async fn fetch_url_async(
                 } else if kl.eq_ignore_ascii_case("content-type") {
                     content_type = String::from(vv);
                 } else if kl.eq_ignore_ascii_case("transfer-encoding")
-                    && vv.to_ascii_lowercase().contains("chunked")
+                    && contains_ascii_ignore_case(vv, "chunked")
                 {
                     chunked = true;
                 } else if kl.eq_ignore_ascii_case("content-length") {
@@ -314,321 +332,28 @@ pub fn fetch_url(url: &str, max_bytes: usize, timeout_ms: u64) -> Result<HttpRes
 /// Percent-encodes a query component per RFC 3986.
 pub fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push_str("%20");
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
+    write_url_encoded(&mut out, s);
     out
 }
 
 /// Percent-decodes a URL component.
 pub fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hs) = core::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(v) = u8::from_str_radix(hs, 16)
-        {
-            out.push(v);
-            i += 3;
-            continue;
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Decodes common HTML named and numeric character entities.
-pub fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi <= 10
-        {
-            let ent = &after[..semi];
-            let repl = match ent {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" | "#39" | "#x27" => Some('\''),
-                "nbsp" => Some(' '),
-                "ndash" => Some('-'),
-                "mdash" => Some('-'),
-                "hellip" => None,
-                e if e.starts_with("#x") || e.starts_with("#X") => {
-                    u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
-                }
-                e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if ent == "hellip" {
-                out.push_str("...");
-                rest = &after[semi + 1..];
-                continue;
-            }
-            if let Some(ch) = repl {
-                out.push(ch);
-                rest = &after[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn extract_attr(tag_inner: &str, attr_name: &str) -> Option<String> {
-    let lower = tag_inner.to_ascii_lowercase();
-    let needle_eq = format!("{}=", attr_name);
-    let mut off = 0usize;
-    while let Some(pos) = lower[off..].find(&needle_eq) {
-        let abs = off + pos;
-        let prev_ok = abs == 0
-            || matches!(
-                lower.as_bytes()[abs - 1],
-                b' ' | b'\t' | b'\n' | b'\r' | b'/'
-            );
-        if prev_ok {
-            let val_s = &tag_inner[abs + needle_eq.len()..];
-            let val_s = val_s.trim_start();
-            if let Some(stripped) = val_s.strip_prefix('"')
-                && let Some(end) = stripped.find('"')
-            {
-                return Some(decode_html_entities(&stripped[..end]));
-            }
-            if let Some(stripped) = val_s.strip_prefix('\'')
-                && let Some(end) = stripped.find('\'')
-            {
-                return Some(decode_html_entities(&stripped[..end]));
-            }
-            let end = val_s
-                .find(|c: char| c.is_ascii_whitespace() || c == '>')
-                .unwrap_or(val_s.len());
-            return Some(decode_html_entities(&val_s[..end]));
-        }
-        off = abs + needle_eq.len();
-    }
-    None
+    url_decode_cow(s).into_owned()
 }
 
 /// Converts raw HTML into compact, readable Markdown suitable for LLM context windows.
 pub fn html_to_markdown(html: &str, max_chars: usize) -> String {
-    let bytes = html.as_bytes();
     let mut out = String::with_capacity(max_chars.min(html.len()));
-    let mut i = 0usize;
-    let mut skip_tag: Option<&'static str> = None;
-    let mut in_pre = false;
-    let mut link_href: Option<String> = None;
-    let mut link_text = String::new();
-    let mut last_ws = true;
-    let mut nl_run = 0usize;
-
-    let push_nl = |out: &mut String, nl_run: &mut usize, last_ws: &mut bool, want: usize| {
-        while *nl_run < want && !out.is_empty() {
-            out.push('\n');
-            *nl_run += 1;
-        }
-        *last_ws = true;
-    };
-
-    while i < bytes.len() && out.len() < max_chars {
-        if bytes[i] == b'<' {
-            // HTML comment <!-- ... -->
-            if html[i..].starts_with("<!--") {
-                i = match html[i + 4..].find("-->") {
-                    Some(e) => i + 4 + e + 3,
-                    None => bytes.len(),
-                };
-                continue;
-            }
-            let Some(gt_rel) = html[i + 1..].find('>') else {
-                break;
-            };
-            let raw_tag = html[i + 1..i + 1 + gt_rel].trim();
-            i += gt_rel + 2;
-
-            let is_close = raw_tag.starts_with('/');
-            let tag_body = if is_close {
-                raw_tag[1..].trim_start()
-            } else {
-                raw_tag
-            };
-            let name_end = tag_body
-                .find(|c: char| c.is_ascii_whitespace() || c == '/')
-                .unwrap_or(tag_body.len());
-            let name = tag_body[..name_end].to_ascii_lowercase();
-
-            if let Some(sk) = skip_tag {
-                if is_close && name == sk {
-                    skip_tag = None;
-                }
-                continue;
-            }
-            if !is_close {
-                match name.as_str() {
-                    "script" => { skip_tag = Some("script"); continue; }
-                    "style" => { skip_tag = Some("style"); continue; }
-                    "noscript" => { skip_tag = Some("noscript"); continue; }
-                    "svg" => { skip_tag = Some("svg"); continue; }
-                    "template" => { skip_tag = Some("template"); continue; }
-                    "head" => { skip_tag = Some("head"); continue; }
-                    "nav" => { skip_tag = Some("nav"); continue; }
-                    "h1" => { push_nl(&mut out, &mut nl_run, &mut last_ws, 2); out.push_str("# "); nl_run = 0; last_ws = true; }
-                    "h2" => { push_nl(&mut out, &mut nl_run, &mut last_ws, 2); out.push_str("## "); nl_run = 0; last_ws = true; }
-                    "h3" | "h4" => { push_nl(&mut out, &mut nl_run, &mut last_ws, 2); out.push_str("### "); nl_run = 0; last_ws = true; }
-                    "p" | "div" | "section" | "article" | "tr" | "blockquote" => {
-                        push_nl(&mut out, &mut nl_run, &mut last_ws, 2);
-                    }
-                    "br" | "hr" => push_nl(&mut out, &mut nl_run, &mut last_ws, 1),
-                    "li" => {
-                        push_nl(&mut out, &mut nl_run, &mut last_ws, 1);
-                        out.push_str("- ");
-                        nl_run = 0;
-                        last_ws = true;
-                    }
-                    "td" | "th" => {
-                        if !last_ws {
-                            out.push_str(" | ");
-                            last_ws = true;
-                        }
-                    }
-                    "pre" => {
-                        push_nl(&mut out, &mut nl_run, &mut last_ws, 2);
-                        out.push_str("```\n");
-                        in_pre = true;
-                        nl_run = 1;
-                    }
-                    "code" if !in_pre => {
-                        out.push('`');
-                        last_ws = false;
-                        nl_run = 0;
-                    }
-                    "a" => {
-                        if let Some(href) = extract_attr(tag_body, "href")
-                            && (href.starts_with("http://") || href.starts_with("https://"))
-                        {
-                            link_href = Some(href);
-                            link_text.clear();
-                        }
-                    }
-                    _ => {}
-                }
-            } else {
-                match name.as_str() {
-                    "h1" | "h2" | "h3" | "h4" | "p" | "div" | "section" | "article" | "tr" => {
-                        push_nl(&mut out, &mut nl_run, &mut last_ws, 2);
-                    }
-                    "li" => push_nl(&mut out, &mut nl_run, &mut last_ws, 1),
-                    "pre" => {
-                        if !out.ends_with('\n') {
-                            out.push('\n');
-                        }
-                        out.push_str("```\n\n");
-                        in_pre = false;
-                        nl_run = 2;
-                        last_ws = true;
-                    }
-                    "code" if !in_pre => {
-                        out.push('`');
-                        last_ws = false;
-                        nl_run = 0;
-                    }
-                    "a" => {
-                        if let Some(href) = link_href.take() {
-                            let label = link_text.trim();
-                            if !label.is_empty() {
-                                out.push('[');
-                                out.push_str(label);
-                                out.push_str("](");
-                                out.push_str(&href);
-                                out.push(')');
-                                last_ws = false;
-                                nl_run = 0;
-                            }
-                            link_text.clear();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            continue;
-        }
-
-        let next_lt = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
-        if skip_tag.is_some() {
-            i = next_lt;
-            continue;
-        }
-        let decoded = decode_html_entities(&html[i..next_lt]);
-        i = next_lt;
-
-        if in_pre {
-            out.push_str(&decoded);
-            nl_run = if decoded.ends_with('\n') { 1 } else { 0 };
-            last_ws = decoded.ends_with(char::is_whitespace);
-        } else if link_href.is_some() {
-            for ch in decoded.chars() {
-                if ch.is_whitespace() {
-                    if !link_text.ends_with(' ') && !link_text.is_empty() {
-                        link_text.push(' ');
-                    }
-                } else {
-                    link_text.push(ch);
-                }
-            }
-        } else {
-            for ch in decoded.chars() {
-                if out.len() >= max_chars {
-                    break;
-                }
-                if ch.is_whitespace() {
-                    if !last_ws {
-                        out.push(' ');
-                        last_ws = true;
-                    }
-                } else {
-                    out.push(ch);
-                    last_ws = false;
-                    nl_run = 0;
-                }
-            }
-        }
-    }
-    let trimmed = out.trim();
-    String::from(trimmed)
+    let mut href_buf = String::new();
+    let mut text_buf = String::new();
+    html_to_markdown_into(html, max_chars, &mut out, &mut href_buf, &mut text_buf);
+    out
 }
 
 fn strip_tags_plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut in_tag = false;
-    for ch in s.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' {
-            in_tag = false;
-        } else if !in_tag {
-            out.push(ch);
-        }
-    }
-    decode_html_entities(&out)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    strip_tags_plain_into(s, &mut out);
+    out
 }
 
 fn parse_ddg_url(href: &str) -> String {
@@ -647,16 +372,16 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
     let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
     let resp = fetch_url_async(&url, 180 * 1024, 6000).await?;
     let html = String::from_utf8_lossy(&resp.body);
-    let lower = html.to_ascii_lowercase();
     if resp.status == 202
         || resp.status == 403
-        || lower.contains("anomaly-modal")
-        || lower.contains("bots use duckduckgo")
-        || lower.contains("verify you are human")
+        || contains_ascii_ignore_case(&html, "anomaly-modal")
+        || contains_ascii_ignore_case(&html, "bots use duckduckgo")
+        || contains_ascii_ignore_case(&html, "verify you are human")
     {
         return Err(String::from("DuckDuckGo returned an anti-bot challenge"));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(limit);
+    let mut href_buf = String::with_capacity(256);
     let mut cursor = html.as_ref();
     while out.len() < limit {
         let Some(pos) = cursor.find("class=\"result__a\"") else {
@@ -668,7 +393,9 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
             break;
         };
         let tag_inner = &after_start[1..gt];
-        let href = extract_attr(tag_inner, "href").unwrap_or_default();
+        if !extract_html_attr_into(tag_inner, "href", &mut href_buf) {
+            href_buf.clear();
+        }
         let after_gt = &after_start[gt + 1..];
         let Some(a_close) = after_gt.find("</a>") else {
             break;
@@ -694,10 +421,10 @@ async fn search_ddg_async(query: &str, limit: usize) -> Result<Vec<SearchResult>
         } else {
             String::new()
         };
-        if !title.is_empty() && !href.is_empty() {
+        if !title.is_empty() && !href_buf.is_empty() {
             out.push(SearchResult {
                 title,
-                url: parse_ddg_url(&href),
+                url: parse_ddg_url(&href_buf),
                 snippet,
                 source: "ddg",
             });
@@ -824,32 +551,49 @@ pub async fn web_search_async(
         return Err(String::from("empty search query"));
     }
     let lim = limit.clamp(1, 10);
-    match engine.as_deref().unwrap_or("auto").to_ascii_lowercase().as_str() {
-        "searxng" => {
-            let base = searxng_url().ok_or_else(|| String::from("no SearXNG URL configured"))?;
-            let r = search_searxng_async(&base, q, lim).await?;
-            Ok((r, String::from("searxng")))
+    let eng = engine.as_deref().unwrap_or("auto");
+    if eng.eq_ignore_ascii_case("searxng") {
+        let base = searxng_url().ok_or_else(|| String::from("no SearXNG URL configured"))?;
+        let r = search_searxng_async(&base, q, lim).await?;
+        return Ok((r, String::from("searxng")));
+    }
+    if eng.eq_ignore_ascii_case("ddg") || eng.eq_ignore_ascii_case("duckduckgo") {
+        return Ok((search_ddg_async(q, lim).await?, String::from("ddg")));
+    }
+    if eng.eq_ignore_ascii_case("wiki") || eng.eq_ignore_ascii_case("wikipedia") {
+        return Ok((
+            search_wikipedia_async(q, lim).await?,
+            String::from("wikipedia"),
+        ));
+    }
+    if eng.eq_ignore_ascii_case("gh") || eng.eq_ignore_ascii_case("github") {
+        return Ok((
+            search_github_repos_async(q, lim).await?,
+            String::from("github"),
+        ));
+    }
+    if let Some(base) = searxng_url()
+        && let Ok(r) = search_searxng_async(&base, q, lim).await
+        && !r.is_empty()
+    {
+        return Ok((r, String::from("searxng")));
+    }
+    let mut note = String::new();
+    match search_ddg_async(q, lim).await {
+        Ok(r) if !r.is_empty() => return Ok((r, String::from("ddg"))),
+        Ok(_) => note.push_str("ddg=0; "),
+        Err(e) => {
+            let _ = write!(note, "ddg={}; ", e);
         }
-        "ddg" | "duckduckgo" => Ok((search_ddg_async(q, lim).await?, String::from("ddg"))),
-        "wiki" | "wikipedia" => Ok((search_wikipedia_async(q, lim).await?, String::from("wikipedia"))),
-        "gh" | "github" => Ok((search_github_repos_async(q, lim).await?, String::from("github"))),
-        _ => {
-            if let Some(base) = searxng_url()
-                && let Ok(r) = search_searxng_async(&base, q, lim).await
-                && !r.is_empty()
-            {
-                return Ok((r, String::from("searxng")));
-            }
-            let mut note = String::new();
-            match search_ddg_async(q, lim).await {
-                Ok(r) if !r.is_empty() => return Ok((r, String::from("ddg"))),
-                Ok(_) => note.push_str("ddg=0; "),
-                Err(e) => note.push_str(&format!("ddg={}; ", e)),
-            }
-            match search_wikipedia_async(q, lim).await {
-                Ok(r) => Ok((r, format!("{}wikipedia", note))),
-                Err(e) => Err(format!("{}wikipedia={}", note, e)),
-            }
+    }
+    match search_wikipedia_async(q, lim).await {
+        Ok(r) => {
+            note.push_str("wikipedia");
+            Ok((r, note))
+        }
+        Err(e) => {
+            let _ = write!(note, "wikipedia={}", e);
+            Err(note)
         }
     }
 }
@@ -875,7 +619,7 @@ pub async fn web_fetch_markdown_async(
     let lim = max_chars.clamp(256, 32_768);
     let resp = fetch_url_async(&url, (lim * 8).clamp(32 * 1024, 384 * 1024), 7000).await?;
     let raw_text = String::from_utf8_lossy(&resp.body);
-    let is_html = resp.content_type.to_ascii_lowercase().contains("html")
+    let is_html = contains_ascii_ignore_case(&resp.content_type, "html")
         || raw_text.trim_start().starts_with("<!")
         || raw_text.trim_start().starts_with("<html");
     let body = if is_html {
@@ -893,44 +637,49 @@ pub fn web_fetch_markdown(url: &str, max_chars: usize) -> Result<(u16, String, S
 
 /// Formats search results concisely for LLM tool output.
 pub fn format_results_text(query: &str, note: &str, results: &[SearchResult]) -> String {
-    if results.is_empty() {
-        return format!("web_search('{}', {}): 0 results", query, note);
-    }
-    let mut out = format!(
-        "web_search('{}', {}, {} results):\n",
+    let cap = 64
+        + query.len()
+        + note.len()
+        + results
+            .iter()
+            .map(|r| r.title.len() + r.url.len() + r.snippet.len().min(240) + 32)
+            .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    write_search_results_text_into(
+        &mut out,
         query,
         note,
-        results.len()
+        results.len(),
+        results.iter().map(|r| SearchResultView {
+            title: &r.title,
+            url: &r.url,
+            snippet: &r.snippet,
+            source: r.source,
+        }),
     );
-    for (i, r) in results.iter().enumerate() {
-        out.push_str(&format!("{}. {} [{}]\n   {}\n", i + 1, r.title, r.source, r.url));
-        if !r.snippet.is_empty() {
-            let sn: String = r.snippet.chars().take(240).collect();
-            out.push_str(&format!("   {}\n", sn));
-        }
-    }
     out
 }
 
 /// Formats search results as JSON for `GET /search/web`.
 pub fn format_results_json(query: &str, note: &str, results: &[SearchResult]) -> String {
-    let mut out = format!(
-        "{{\"ok\":true,\"query\":\"{}\",\"backend\":\"{}\",\"results\":[",
-        json_escape_strict(query),
-        json_escape_strict(note),
+    let cap = 64
+        + query.len()
+        + note.len()
+        + results
+            .iter()
+            .map(|r| r.title.len() + r.url.len() + r.snippet.len() + r.source.len() + 64)
+            .sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    write_search_results_json_into(
+        &mut out,
+        query,
+        note,
+        results.iter().map(|r| SearchResultView {
+            title: &r.title,
+            url: &r.url,
+            snippet: &r.snippet,
+            source: r.source,
+        }),
     );
-    for (i, r) in results.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"title\":\"{}\",\"url\":\"{}\",\"snippet\":\"{}\",\"source\":\"{}\"}}",
-            json_escape_strict(&r.title),
-            json_escape_strict(&r.url),
-            json_escape_strict(&r.snippet),
-            r.source,
-        ));
-    }
-    out.push_str("]}\n");
     out
 }

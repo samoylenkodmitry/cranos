@@ -21,26 +21,26 @@ cranos-llm = { path = "../cranos-llm", default-features = false }
 cranos-runtime = { path = "../cranos-runtime" }
 cranos-shell = { path = "../cranos-shell" }
 cranos-window = { path = "../cranos-window" }
-cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e" }
-cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e", default-features = false, features = ["pure-crypto"] }
-cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e", default-features = false, features = ["pure-crypto"] }
-cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "d3c84ae7cb4a680557182b93023b620b6a2ad04e", default-features = false }
-crangram-ui = { git = "https://github.com/samoylenkodmitry/crangram.git", rev = "8fc5f6a7e8b8ad9f4dbe5e457f17d842cb651a2b" }
-cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers", "host-global-shortcuts"] }
-cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-foundation = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-render-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false, optional = true }
-cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false }
-cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false, optional = true }
-desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false, features = ["renderer-pixels"], optional = true }
+cranvr-common = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806" }
+cranvr-proto = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false, features = ["pure-crypto"] }
+cranvr-host-core = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false, features = ["pure-crypto"] }
+cranvr-menu-ui = { git = "https://github.com/samoylenkodmitry/cranvr.git", rev = "8f73d6208142f881165e21af4693806aed4d0806", default-features = false }
+crangram-ui = { git = "https://github.com/samoylenkodmitry/crangram.git", rev = "bb51ff71b65194ffab7b0ecf12edd84d0fb424c4" }
+cranpose = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false, features = ["renderer-pixels", "native-windows", "embedded-default-font", "host-timers", "host-global-shortcuts"] }
+cranpose-app-shell = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-audio = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-core = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-foundation = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-liquid = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-render-common = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-render-pixels = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-render-wgpu = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false, optional = true }
+cranpose-services = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-ui = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false }
+cranpose-ui-graphics = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false, optional = true }
+desktop-app = { git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false, features = ["renderer-pixels"], optional = true }
 getrandom = "0.4.4"
-naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "0bab8ad868d9e1ceb3caa37bf261d101ddd30b76", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
+naga = { package = "cranpose-naga", git = "https://github.com/samoylenkodmitry/Cranpose.git", rev = "dbf47a8465da18886e2454fd984f2641936337cf", default-features = false, features = ["wgsl-in", "spv-out"], optional = true }
 serde_json = "1"
 wgpu = { package = "cranpose-wgpu", version = "31.0.1", default-features = false, features = ["std", "custom"], optional = true }
 libm = "0.2"

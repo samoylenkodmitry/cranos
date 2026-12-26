@@ -11,23 +11,38 @@
 //!   [`MAX_SERVICE_RESTARTS`] crash-loop caps, permanent fail-closed [`ServiceRunState::Quarantined`]
 //!   on hardware/IOMMU quarantine, and zero automatic restarts after explicit stop.
 
+#![forbid(unsafe_code)]
+
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use core::fmt::Write as _;
 
 use crate::worker::EINVAL;
 
-/// Encodes arbitrary binary service IPC payload bytes as lowercase hexadecimal.
-pub fn encode_hex_bytes(bytes: &[u8]) -> String {
+/// Encodes arbitrary binary service IPC payload bytes as lowercase hexadecimal directly into `out`.
+pub fn encode_hex_bytes_into(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    out.clear();
+    let needed = bytes.len().saturating_mul(2);
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
+}
+
+/// Encodes arbitrary binary service IPC payload bytes as lowercase hexadecimal.
+pub fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    encode_hex_bytes_into(bytes, &mut out);
     out
 }
 
-/// Strictly decodes an even-length hexadecimal string into at most `max_bytes` raw bytes.
-pub fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Strictly decodes an even-length hexadecimal string into `out` up to `max_bytes` raw bytes,
+/// performing zero heap allocations when `out` has sufficient capacity.
+pub fn decode_hex_bytes_into(hex: &str, max_bytes: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
     let raw = hex.as_bytes();
     if !raw.len().is_multiple_of(2) {
         return Err(String::from("hex payload must have even length"));
@@ -38,15 +53,25 @@ pub fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Result<Vec<u8>, String> 
             "hex payload length {byte_len} exceeds {max_bytes}-byte limit"
         ));
     }
-    let mut out = Vec::with_capacity(byte_len);
-    for pair in raw.chunks_exact(2) {
-        let hi = decode_hex_nibble(pair[0])?;
-        let lo = decode_hex_nibble(pair[1])?;
+    if out.capacity() < byte_len {
+        out.reserve(byte_len);
+    }
+    for &[h, l] in raw.as_chunks::<2>().0 {
+        let hi = decode_hex_nibble(h)?;
+        let lo = decode_hex_nibble(l)?;
         out.push((hi << 4) | lo);
     }
+    Ok(())
+}
+
+/// Strictly decodes an even-length hexadecimal string into at most `max_bytes` raw bytes.
+pub fn decode_hex_bytes(hex: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    decode_hex_bytes_into(hex, max_bytes, &mut out)?;
     Ok(out)
 }
 
+#[inline]
 fn decode_hex_nibble(b: u8) -> Result<u8, String> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
@@ -78,6 +103,8 @@ pub const SERVICE_BACKOFF_BASE_NS: u64 = 100_000_000;
 /// Maximum backoff interval (1 s) for automatic crash restarts.
 pub const SERVICE_BACKOFF_MAX_NS: u64 = 1_000_000_000;
 
+const MAX_POOLED_PAYLOAD_BUFS: usize = SVC_MAX_PENDING_REQS + SVC_MAX_COMPLETED_REPLIES;
+
 /// Wire header for `DRV_OP_SVC_POLL_REQ` and `DRV_OP_SVC_REPLY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ServiceIpcHeader {
@@ -87,11 +114,20 @@ pub struct ServiceIpcHeader {
 }
 
 impl ServiceIpcHeader {
+    /// Writes the 16-byte wire header into `dst` if at least [`SVC_IPC_HDR_LEN`] bytes remain.
+    pub fn encode_into(self, dst: &mut [u8]) -> Option<usize> {
+        if dst.len() < SVC_IPC_HDR_LEN {
+            return None;
+        }
+        dst[0..8].copy_from_slice(&self.req_id.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.status.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        Some(SVC_IPC_HDR_LEN)
+    }
+
     pub fn encode(self) -> [u8; SVC_IPC_HDR_LEN] {
         let mut out = [0u8; SVC_IPC_HDR_LEN];
-        out[0..8].copy_from_slice(&self.req_id.to_le_bytes());
-        out[8..12].copy_from_slice(&self.status.to_le_bytes());
-        out[12..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        let _ = self.encode_into(&mut out);
         out
     }
 
@@ -143,6 +179,7 @@ pub struct ServiceChannel {
     pending: VecDeque<QueuedRequest>,
     in_flight: Option<InFlightRequest>,
     completed: VecDeque<ServiceReply>,
+    payload_pool: Vec<Vec<u8>>,
     requests_handled: u64,
 }
 
@@ -150,9 +187,10 @@ impl ServiceChannel {
     pub fn new(instance_id: u64) -> Self {
         Self {
             instance_id,
-            pending: VecDeque::new(),
+            pending: VecDeque::with_capacity(SVC_MAX_PENDING_REQS),
             in_flight: None,
-            completed: VecDeque::new(),
+            completed: VecDeque::with_capacity(SVC_MAX_COMPLETED_REPLIES),
+            payload_pool: Vec::new(),
             requests_handled: 0,
         }
     }
@@ -180,6 +218,44 @@ impl ServiceChannel {
 
     pub fn has_work(&self) -> bool {
         self.in_flight.is_some() || !self.pending.is_empty()
+    }
+
+    fn take_payload_buf(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut buf = self.payload_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(bytes);
+        buf
+    }
+
+    fn recycle_payload_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && self.payload_pool.len() < MAX_POOLED_PAYLOAD_BUFS {
+            buf.clear();
+            self.payload_pool.push(buf);
+        }
+    }
+
+    /// Enqueues a client request from a borrowed byte slice, reusing internal payload buffers for
+    /// zero steady-state heap allocations.
+    pub fn enqueue_request_slice(
+        &mut self,
+        req_id: u64,
+        payload: &[u8],
+    ) -> Result<(), &'static str> {
+        if req_id == 0 {
+            return Err("invalid zero service request id");
+        }
+        if payload.len() > SVC_MAX_PAYLOAD_LEN {
+            return Err("service request payload exceeds 4096-byte limit");
+        }
+        if self.pending.len() >= SVC_MAX_PENDING_REQS {
+            return Err("driver service request queue full");
+        }
+        let buf = self.take_payload_buf(payload);
+        self.pending.push_back(QueuedRequest {
+            req_id,
+            payload: buf,
+        });
+        Ok(())
     }
 
     /// Enqueues a client request for the running Ring-3 driver service.
@@ -218,7 +294,9 @@ impl ServiceChannel {
             return false;
         }
         if self.pending.front().is_some_and(|r| r.req_id == req_id) {
-            let _ = self.pending.pop_front();
+            if let Some(req) = self.pending.pop_front() {
+                self.recycle_payload_buf(req.payload);
+            }
             self.in_flight = Some(InFlightRequest {
                 req_id,
                 cancelled: false,
@@ -229,17 +307,13 @@ impl ServiceChannel {
         }
     }
 
-    /// Records a Ring-3 reply for the active in-flight request.
-    ///
-    /// If the matching in-flight request was previously cancelled by the caller, releases physical
-    /// in-flight ownership and discards the late reply with `Ok(())` without overwriting the
-    /// caller's terminal cancelled reply or crashing the healthy daemon. Forged, stale, duplicate,
-    /// or oversized replies fail closed with `EINVAL`.
-    pub fn submit_reply(
+    /// Records a Ring-3 reply from a borrowed byte slice, reusing internal reply buffers for zero
+    /// steady-state heap allocations.
+    pub fn submit_reply_slice(
         &mut self,
         req_id: u64,
         status: i32,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> Result<(), i64> {
         if req_id == 0 || payload.len() > SVC_MAX_PAYLOAD_LEN {
             return Err(EINVAL);
@@ -252,6 +326,40 @@ impl ServiceChannel {
         }
         self.in_flight = None;
         if active.cancelled {
+            return Ok(());
+        }
+        self.requests_handled = self.requests_handled.saturating_add(1);
+        let buf = self.take_payload_buf(payload);
+        self.push_completed(ServiceReply {
+            req_id,
+            instance_id: self.instance_id,
+            ok: status == 0,
+            status,
+            payload: buf,
+            error: None,
+        });
+        Ok(())
+    }
+
+    /// Records a Ring-3 reply for the active in-flight request.
+    ///
+    /// If the matching in-flight request was previously cancelled by the caller, releases physical
+    /// in-flight ownership and discards the late reply with `Ok(())` without overwriting the
+    /// caller's terminal cancelled reply or crashing the healthy daemon. Forged, stale, duplicate,
+    /// or oversized replies fail closed with `EINVAL`.
+    pub fn submit_reply(&mut self, req_id: u64, status: i32, payload: Vec<u8>) -> Result<(), i64> {
+        if req_id == 0 || payload.len() > SVC_MAX_PAYLOAD_LEN {
+            return Err(EINVAL);
+        }
+        let Some(active) = self.in_flight else {
+            return Err(EINVAL);
+        };
+        if active.req_id != req_id {
+            return Err(EINVAL);
+        }
+        self.in_flight = None;
+        if active.cancelled {
+            self.recycle_payload_buf(payload);
             return Ok(());
         }
         self.requests_handled = self.requests_handled.saturating_add(1);
@@ -272,7 +380,9 @@ impl ServiceChannel {
     /// premature teardown misclassification or healthy-daemon `EINVAL` crashes.
     pub fn cancel_request(&mut self, req_id: u64) -> bool {
         if let Some(pos) = self.pending.iter().position(|r| r.req_id == req_id) {
-            let _ = self.pending.remove(pos);
+            if let Some(removed) = self.pending.remove(pos) {
+                self.recycle_payload_buf(removed.payload);
+            }
             self.push_completed(ServiceReply {
                 req_id,
                 instance_id: self.instance_id,
@@ -301,11 +411,10 @@ impl ServiceChannel {
         false
     }
 
-    /// Aborts any uncancelled in-flight request and every queued request when the service exits,
-    /// crashes, stops, or is uninstalled so callers never hang waiting for a dead daemon. An
-    /// already-cancelled in-flight request is cleared without recording a second abort reply.
-    pub fn abort_all(&mut self, reason: &str) -> Vec<ServiceReply> {
-        let mut aborted = Vec::new();
+    /// Aborts uncancelled in-flight and queued requests into `out` when the service terminates,
+    /// reusing `out` capacity when provided.
+    pub fn abort_all_into(&mut self, reason: &str, out: &mut Vec<ServiceReply>) {
+        out.clear();
         if let Some(active) = self.in_flight.take()
             && !active.cancelled
         {
@@ -318,9 +427,10 @@ impl ServiceChannel {
                 error: Some(String::from(reason)),
             };
             self.push_completed(reply.clone());
-            aborted.push(reply);
+            out.push(reply);
         }
         while let Some(req) = self.pending.pop_front() {
+            self.recycle_payload_buf(req.payload);
             let reply = ServiceReply {
                 req_id: req.req_id,
                 instance_id: self.instance_id,
@@ -330,8 +440,16 @@ impl ServiceChannel {
                 error: Some(String::from(reason)),
             };
             self.push_completed(reply.clone());
-            aborted.push(reply);
+            out.push(reply);
         }
+    }
+
+    /// Aborts any uncancelled in-flight request and every queued request when the service exits,
+    /// crashes, stops, or is uninstalled so callers never hang waiting for a dead daemon. An
+    /// already-cancelled in-flight request is cleared without recording a second abort reply.
+    pub fn abort_all(&mut self, reason: &str) -> Vec<ServiceReply> {
+        let mut aborted = Vec::new();
+        self.abort_all_into(reason, &mut aborted);
         aborted
     }
 
@@ -344,7 +462,13 @@ impl ServiceChannel {
 
     /// Retrieves a completed reply without removing it (so repeated status polls stay idempotent).
     pub fn peek_reply(&self, req_id: u64) -> Option<&ServiceReply> {
-        self.completed.iter().find(|r| r.req_id == req_id)
+        self.completed.iter().rev().find(|r| r.req_id == req_id)
+    }
+
+    /// Moves all retained completed replies into `out` without allocating when `out` has capacity.
+    pub fn drain_completed_into(&mut self, out: &mut Vec<ServiceReply>) {
+        out.clear();
+        out.extend(self.completed.drain(..));
     }
 
     /// Transfers retained completed replies into an archive queue when tearing down an instance.
@@ -352,9 +476,37 @@ impl ServiceChannel {
         self.completed.drain(..).collect()
     }
 
+    /// Formats channel and supervisor policy state as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, policy: &ServiceRestartPolicy, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"instance_id\":{},\"state\":\"{}\",\"pending\":{},\"in_flight\":",
+            self.instance_id,
+            policy.state.as_str(),
+            self.pending.len(),
+        );
+        match self.in_flight {
+            Some(req) => {
+                let _ = write!(out, "{}", req.req_id);
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(
+            out,
+            ",\"completed\":{},\"requests_handled\":{},\"restarts\":{},\"faults\":{}}}",
+            self.completed.len(),
+            self.requests_handled,
+            policy.restarts,
+            policy.faults,
+        );
+    }
+
     fn push_completed(&mut self, reply: ServiceReply) {
         while self.completed.len() >= SVC_MAX_COMPLETED_REPLIES {
-            let _ = self.completed.pop_front();
+            if let Some(old) = self.completed.pop_front() {
+                self.recycle_payload_buf(old.payload);
+            }
         }
         self.completed.push_back(reply);
     }
@@ -466,9 +618,7 @@ impl ServiceRestartPolicy {
     /// Returns whether a scheduled backoff restart is now due.
     pub fn restart_due(&self, now_ns: u64) -> bool {
         self.state == ServiceRunState::Backoff
-            && self
-                .next_restart_ns
-                .is_some_and(|due| now_ns >= due)
+            && self.next_restart_ns.is_some_and(|due| now_ns >= due)
     }
 
     /// Transitions from `Backoff` to `Running` once the fresh Ring-3 instance has spawned.
@@ -478,7 +628,11 @@ impl ServiceRestartPolicy {
     }
 
     /// Handles a failed restart attempt (e.g. hardware unplugged or ESP read error).
-    pub fn on_restart_failed(&mut self, now_ns: u64, hardware_quarantined: bool) -> RestartDecision {
+    pub fn on_restart_failed(
+        &mut self,
+        now_ns: u64,
+        hardware_quarantined: bool,
+    ) -> RestartDecision {
         self.on_unexpected_exit(now_ns, hardware_quarantined)
     }
 }

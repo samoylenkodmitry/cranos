@@ -9,16 +9,20 @@
 //!   core to [`crate::vcpu_sched::PoolScheduler`] immediately, waking on completion or queuing
 //!   concurrent sibling vCPU callers without spinning on a lock.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::surface::Binding;
 use crate::vfs_bridge::{STATUS_EIO, STATUS_OK};
 
 /// Maximum queued storage RPC tickets waiting behind the active in-flight mailbox operation.
 pub const MAX_QUEUED_RPCS: usize = 32;
+
+const MAX_POOLED_RPC_BUFS: usize = MAX_QUEUED_RPCS + 8;
 
 /// The service ended before it got the request, so the next service can get it. Only CranOS sees this.
 pub const STATUS_NOT_SENT: i16 = i16::MIN;
@@ -29,7 +33,7 @@ const _: () = assert!(crate::mp_table::MAX_VM_VCPUS <= u8::BITS as usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RpcTicket(pub u64);
 
-/// The bits of a ticket below the number of its broker.
+// The bits of a ticket below the number of its broker.
 const TICKET_BITS: u32 = 56;
 
 impl RpcTicket {
@@ -63,6 +67,34 @@ pub enum Eject {
 pub const EJECT_STILL_SAVES: &str =
     "A slow disk still saves changes. Remove it after the storage service has stopped.";
 
+/// Formats a bounded user-safe eject error summary into `out` from untrusted service payload
+/// bytes without intermediate `from_utf8_lossy` / `format!` heap allocations.
+pub fn write_eject_error_into(payload: &[u8], out: &mut String) {
+    out.clear();
+    const PREFIX: &str = "Not every change is saved on: ";
+    let mut emitted = 0usize;
+    for chunk in payload.utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, ',' | ' ' | '_' | '-') {
+                if emitted == 0 {
+                    out.push_str(PREFIX);
+                }
+                out.push(ch);
+                emitted += 1;
+                if emitted >= 120 {
+                    return;
+                }
+            }
+        }
+        if !chunk.invalid().is_empty() {
+            continue;
+        }
+    }
+    if emitted == 0 {
+        out.push_str("A volume did not save every change.");
+    }
+}
+
 /// Reads the reply of the storage service to `OP_SYNC_UNMOUNT`. The payload names the volumes with
 /// an error. An older service sends no names. `runs`: the service has not ended. `received`: it
 /// took the eject. An eject that waits too long behind other requests never reaches the service.
@@ -83,16 +115,9 @@ pub fn eject_result(reply: Result<VfsMessage, i16>, runs: bool, received: bool) 
         return Eject::Ended(Ok(()));
     }
     // The service reads file systems that it does not trust, so its text is limited here.
-    let names: String = String::from_utf8_lossy(&reply.payload)
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | ' ' | '_' | '-'))
-        .take(120)
-        .collect();
-    Eject::Ended(Err(if names.is_empty() {
-        String::from("A volume did not save every change.")
-    } else {
-        format!("Not every change is saved on: {names}")
-    }))
+    let mut msg = String::with_capacity(64);
+    write_eject_error_into(&reply.payload, &mut msg);
+    Eject::Ended(Err(msg))
 }
 
 /// Low-level single-slot storage mailbox operations driven exclusively by [`StorageRpcBroker`].
@@ -129,6 +154,7 @@ pub struct StorageRpcBroker {
     in_flight: Option<InFlightTicket>,
     queue: VecDeque<QueuedRpc>,
     completed: Vec<(RpcTicket, Result<VfsMessage, i16>)>,
+    msg_pool: Vec<Vec<u8>>,
 }
 
 impl StorageRpcBroker {
@@ -144,7 +170,72 @@ impl StorageRpcBroker {
             in_flight: None,
             queue: VecDeque::new(),
             completed: Vec::new(),
+            msg_pool: Vec::new(),
         }
+    }
+
+    /// Pre-reserves queue, completion, and payload pool buffers to avoid runtime allocations.
+    pub fn with_capacity(broker: usize, queue_cap: usize, completed_cap: usize) -> Self {
+        Self {
+            next_ticket: (broker as u64) << TICKET_BITS | 1,
+            in_flight: None,
+            queue: VecDeque::with_capacity(queue_cap),
+            completed: Vec::with_capacity(completed_cap),
+            msg_pool: Vec::with_capacity(MAX_POOLED_RPC_BUFS),
+        }
+    }
+
+    fn take_payload_buf(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut buf = self.msg_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(bytes);
+        buf
+    }
+
+    fn recycle_payload_buf(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > 0 && self.msg_pool.len() < MAX_POOLED_RPC_BUFS {
+            buf.clear();
+            self.msg_pool.push(buf);
+        }
+    }
+
+    /// Recycles a caller-held [`VfsMessage`] payload buffer back into this broker's internal pool.
+    pub fn recycle_message(&mut self, msg: VfsMessage) {
+        self.recycle_payload_buf(msg.payload);
+    }
+
+    /// Enqueues a `VFS2` request from borrowed header fields and payload slice using pooled
+    /// internal storage for zero steady-state allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_slice(
+        &mut self,
+        generation: u64,
+        op: u16,
+        status: i16,
+        arg0: u64,
+        arg1: u32,
+        aux0: u32,
+        aux1: u32,
+        payload: &[u8],
+        deadline_ns: u64,
+    ) -> Result<RpcTicket, i16> {
+        if self.queue.len() >= MAX_QUEUED_RPCS {
+            return Err(STATUS_EIO);
+        }
+        let buf = self.take_payload_buf(payload);
+        self.enqueue(
+            generation,
+            op,
+            VfsMessage {
+                status,
+                arg0,
+                arg1,
+                aux0,
+                aux1,
+                payload: buf,
+            },
+            deadline_ns,
+        )
     }
 
     /// Enqueues a validated `VFS2` request for `generation` with absolute `deadline_ns`.
@@ -181,7 +272,11 @@ impl StorageRpcBroker {
     }
 
     fn finish(&mut self, ticket: RpcTicket, unclaimed: bool, result: Result<VfsMessage, i16>) {
-        if !unclaimed {
+        if unclaimed {
+            if let Ok(msg) = result {
+                self.recycle_payload_buf(msg.payload);
+            }
+        } else {
             self.completed.push((ticket, result));
         }
     }
@@ -202,6 +297,8 @@ impl StorageRpcBroker {
                 return false;
             };
             if now_ns >= next.deadline_ns {
+                let req_buf = next.request.payload;
+                self.recycle_payload_buf(req_buf);
                 self.finish(next.ticket, next.unclaimed, Err(STATUS_EIO));
                 continue;
             }
@@ -223,6 +320,25 @@ impl StorageRpcBroker {
         false
     }
 
+    /// Collects a completed reply into `out_msg`, recycling any previous `out_msg.payload` buffer
+    /// into this broker's internal pool for zero steady-state heap allocations.
+    pub fn take_completed_into(
+        &mut self,
+        ticket: RpcTicket,
+        out_msg: &mut VfsMessage,
+    ) -> Option<Result<(), i16>> {
+        let idx = self.completed.iter().position(|(t, _)| *t == ticket)?;
+        let (_, res) = self.completed.swap_remove(idx);
+        match res {
+            Ok(msg) => {
+                let prev = core::mem::replace(out_msg, msg);
+                self.recycle_payload_buf(prev.payload);
+                Some(Ok(()))
+            }
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// Takes the completed result for `ticket`, if resolved.
     pub fn take_completed(&mut self, ticket: RpcTicket) -> Option<Result<VfsMessage, i16>> {
         let idx = self.completed.iter().position(|(t, _)| *t == ticket)?;
@@ -235,11 +351,15 @@ impl StorageRpcBroker {
     /// the mailbox protocol and late-reply discard remain intact, and its result is discarded.
     pub fn cancel(&mut self, ticket: RpcTicket) {
         if let Some(idx) = self.completed.iter().position(|(t, _)| *t == ticket) {
-            let _ = self.completed.swap_remove(idx);
+            if let (_, Ok(msg)) = self.completed.swap_remove(idx) {
+                self.recycle_payload_buf(msg.payload);
+            }
             return;
         }
         if let Some(idx) = self.queue.iter().position(|q| q.ticket == ticket) {
-            self.queue.remove(idx);
+            if let Some(removed) = self.queue.remove(idx) {
+                self.recycle_payload_buf(removed.request.payload);
+            }
             return;
         }
         if let Some(cur) = self.in_flight.as_mut()
@@ -249,21 +369,24 @@ impl StorageRpcBroker {
         }
     }
 
-    /// Ends all queued tickets of the stopped `generation` with [`STATUS_NOT_SENT`]. Call it before the
-    /// end of the mailbox, because [`Self::advance`] gives the next queued ticket to the mailbox.
+    /// Ends all queued tickets of the stopped `generation` with [`STATUS_NOT_SENT`] in place
+    /// without reallocating the queue buffer. Call it before the end of the mailbox, because
+    /// [`Self::advance`] gives the next queued ticket to the mailbox.
     ///
     /// Any in-flight ticket for `generation` resolves on the next [`Self::advance`] once the
     /// underlying mailbox reports its aborted state.
     pub fn abort_generation(&mut self, generation: u64) {
-        let mut remaining = VecDeque::with_capacity(self.queue.len());
-        while let Some(item) = self.queue.pop_front() {
-            if item.generation == generation {
-                self.finish(item.ticket, item.unclaimed, Err(STATUS_NOT_SENT));
-            } else {
-                remaining.push_back(item);
+        let n = self.queue.len();
+        for _ in 0..n {
+            if let Some(item) = self.queue.pop_front() {
+                if item.generation == generation {
+                    self.recycle_payload_buf(item.request.payload);
+                    self.finish(item.ticket, item.unclaimed, Err(STATUS_NOT_SENT));
+                } else {
+                    self.queue.push_back(item);
+                }
             }
         }
-        self.queue = remaining;
     }
 
     /// Returns `true` while any request is in flight or queued.
@@ -274,6 +397,19 @@ impl StorageRpcBroker {
     /// Returns the number of unclaimed completed replies currently retained.
     pub fn completed_len(&self) -> usize {
         self.completed.len()
+    }
+
+    /// Formats broker queue/completion telemetry as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"in_flight\":{},\"queued\":{},\"completed\":{},\"pooled_bufs\":{}}}",
+            self.in_flight.is_some(),
+            self.queue.len(),
+            self.completed.len(),
+            self.msg_pool.len(),
+        );
     }
 }
 
@@ -338,25 +474,41 @@ pub enum DirectEnd {
 
 impl DirectEnd {
     pub const COUNT: usize = 7;
-    pub const NAMES: [&str; Self::COUNT] =
-        ["answered", "late", "core_needed", "stopped", "locked", "local", "disk"];
+    pub const NAMES: [&str; Self::COUNT] = [
+        "answered",
+        "late",
+        "core_needed",
+        "stopped",
+        "locked",
+        "local",
+        "disk",
+    ];
 }
 
 /// The wait of one request. It holds no lock and sends nothing.
 pub struct DirectWait {
     until_ns: u64,
-    /// The start of the time in which a core or the disk was needed without a break.
+    // The start of the time in which a core or the disk was needed without a break.
     needed_ns: Option<u64>,
 }
 
 impl DirectWait {
     pub const fn new(now_ns: u64) -> Self {
-        Self { until_ns: now_ns.saturating_add(DIRECT_WAIT_NS), needed_ns: None }
+        Self {
+            until_ns: now_ns.saturating_add(DIRECT_WAIT_NS),
+            needed_ns: None,
+        }
     }
 
     /// Returns the reason to end the wait. `core_needed`: a virtual processor waits for a core now.
     /// `disk_needed`: the service waits for its disk now.
-    pub fn end(&mut self, now_ns: u64, stopped: bool, core_needed: bool, disk_needed: bool) -> Option<DirectEnd> {
+    pub fn end(
+        &mut self,
+        now_ns: u64,
+        stopped: bool,
+        core_needed: bool,
+        disk_needed: bool,
+    ) -> Option<DirectEnd> {
         if stopped {
             return Some(DirectEnd::Stopped);
         }
@@ -416,11 +568,18 @@ pub enum FreezeVfsAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PooledVfsState {
     Idle,
-    /// The processor of the guest works on its own request. The desktop core has nothing to do.
+    // The processor of the guest works on its own request. The desktop core has nothing to do.
     Direct(PooledVfsReq),
     Submitted(PooledVfsReq),
-    InFlight { vcpu_id: u8, next_rip: u64 },
-    Completed { vcpu_id: u8, next_rip: u64, ret: u64 },
+    InFlight {
+        vcpu_id: u8,
+        next_rip: u64,
+    },
+    Completed {
+        vcpu_id: u8,
+        next_rip: u64,
+        ret: u64,
+    },
     Aborted,
 }
 
@@ -483,8 +642,11 @@ impl PooledVfsChannel {
 
     /// The desktop core waits for the answer to a request that the storage service already has.
     pub fn hand_over(&mut self) -> bool {
-        self.leave_direct(|req| PooledVfsState::InFlight { vcpu_id: req.vcpu_id, next_rip: req.next_rip })
-            .is_some()
+        self.leave_direct(|req| PooledVfsState::InFlight {
+            vcpu_id: req.vcpu_id,
+            next_rip: req.next_rip,
+        })
+        .is_some()
     }
 
     fn leave_direct(&mut self, next: impl FnOnce(PooledVfsReq) -> PooledVfsState) -> Option<()> {
@@ -509,7 +671,8 @@ impl PooledVfsChannel {
 
     /// The desktop core cannot work on this request now. [`Self::take_submitted`] returns it again.
     pub fn put_back(&mut self, req: PooledVfsReq) {
-        if matches!(self.state, PooledVfsState::InFlight { vcpu_id, .. } if vcpu_id == req.vcpu_id) {
+        if matches!(self.state, PooledVfsState::InFlight { vcpu_id, .. } if vcpu_id == req.vcpu_id)
+        {
             self.state = PooledVfsState::Submitted(req);
         }
     }
@@ -552,7 +715,9 @@ impl PooledVfsChannel {
                     wake_waiters_mask,
                 }
             }
-            PooledVfsState::Direct(req) | PooledVfsState::Submitted(req) if req.vcpu_id == vcpu_id => {
+            PooledVfsState::Direct(req) | PooledVfsState::Submitted(req)
+                if req.vcpu_id == vcpu_id =>
+            {
                 PooledVfsResume::StillWaiting
             }
             PooledVfsState::InFlight {
@@ -573,9 +738,9 @@ impl PooledVfsChannel {
         }
         match self.state {
             PooledVfsState::Idle => FreezeVfsAction::ReadyToSnapshot,
-            PooledVfsState::Direct(_) | PooledVfsState::Submitted(_) | PooledVfsState::InFlight { .. } => {
-                FreezeVfsAction::NeedDrain
-            }
+            PooledVfsState::Direct(_)
+            | PooledVfsState::Submitted(_)
+            | PooledVfsState::InFlight { .. } => FreezeVfsAction::NeedDrain,
             PooledVfsState::Completed {
                 vcpu_id,
                 next_rip,
@@ -623,6 +788,24 @@ impl PooledVfsChannel {
     /// Returns `true` when any sibling vCPU is waiting to retry submission.
     pub fn has_waiters(&self) -> bool {
         self.waiters_mask != 0
+    }
+
+    /// Formats pooled VFS channel state as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        let state = match self.state {
+            PooledVfsState::Idle => "idle",
+            PooledVfsState::Direct(_) => "direct",
+            PooledVfsState::Submitted(_) => "submitted",
+            PooledVfsState::InFlight { .. } => "in_flight",
+            PooledVfsState::Completed { .. } => "completed",
+            PooledVfsState::Aborted => "aborted",
+        };
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"state\":\"{}\",\"waiters_mask\":{}}}",
+            state, self.waiters_mask
+        );
     }
 }
 

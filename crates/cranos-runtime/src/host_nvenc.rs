@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bare-metal CranOS host-owned NVENC co-processor pool (`0xFFFF_FFFC..=0xFFFF_FFFF`).
 //!
 //! Drives the GPU-service micro-VM strictly as a stateless hardware NVENC silicon co-processor
@@ -24,11 +25,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::gpu_protocol::{
-    AllocHostSlotResp, BitstreamPool, Frame, FrameHeader, FrameRef, InlineWireFrame,
+    AllocHostSlotRespRef, BitstreamPool, Frame, FrameHeader, FrameRef, InlineWireFrame,
     MAX_HOST_NVENC_SLOT_BYTES, MAX_HOST_NVENC_SLOTS, MAX_PAYLOAD, NvencEncodeRespRef,
     NvencInitReq, Opcode, ServiceBackingRegions, WireStatus, drain_inline_frames_into,
     pack_nvenc_alloc_host_slot, pack_nvenc_encode_host_slot, pack_nvenc_free_host_slot,
-    pack_nvenc_init, pack_nvenc_read_chunk, pack_nvenc_shutdown, validate_host_slot_pfn_runs,
+    pack_nvenc_init, pack_nvenc_read_chunk, pack_nvenc_shutdown, validate_host_slot_pfn_chunks,
 };
 use crate::gpu_service::{
     HOST_NVENC_CHANNELS, host_nvenc_channel_gen, host_nvenc_channel_index,
@@ -60,6 +61,37 @@ pub struct HostSlotMapping {
     pub pitch_bytes: u32,
     pub mapped_size: u64,
     pub host_ranges: Vec<Range<u64>>,
+}
+
+/// Zero-allocation borrowed pixel mapping returned by [`HostNvencPool::begin_slot_write_ref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostSlotMappingRef<'a> {
+    pub service_generation: u64,
+    pub channel: usize,
+    pub slot_id: u32,
+    pub slot_generation: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch_bytes: u32,
+    pub mapped_size: u64,
+    pub host_ranges: &'a [Range<u64>],
+}
+
+impl HostSlotMappingRef<'_> {
+    /// Materializes an owned [`HostSlotMapping`], cloning the scatter-gather range slice.
+    pub fn to_owned(self) -> HostSlotMapping {
+        HostSlotMapping {
+            service_generation: self.service_generation,
+            channel: self.channel,
+            slot_id: self.slot_id,
+            slot_generation: self.slot_generation,
+            width: self.width,
+            height: self.height,
+            pitch_bytes: self.pitch_bytes,
+            mapped_size: self.mapped_size,
+            host_ranges: self.host_ranges.to_vec(),
+        }
+    }
 }
 
 /// Summary descriptor emitted when `OP_ALLOC_HOST_SLOT` completes.
@@ -565,16 +597,13 @@ impl HostNvencPool {
         Ok(())
     }
 
-    /// Acquires exclusive CPU write permission for one ready host slot and returns its validated
-    /// host-RAM physical span list.
-    ///
-    /// Rejects while the slot is currently being encoded, orphaned, freeing, already being
-    /// written, or while the channel/service is shutting down.
-    pub fn begin_slot_write(
+    /// Acquires exclusive CPU write permission for one ready host slot and returns a borrowed
+    /// [`HostSlotMappingRef`] without allocating or cloning host ranges.
+    pub fn begin_slot_write_ref(
         &mut self,
         channel: usize,
         slot_id: u32,
-    ) -> Result<HostSlotMapping, String> {
+    ) -> Result<HostSlotMappingRef<'_>, String> {
         if self.service_dead || self.draining {
             return Err(String::from("host NVENC pool is unavailable or draining"));
         }
@@ -609,7 +638,7 @@ impl HostNvencPool {
             ));
         }
         slot.writer_active = true;
-        Ok(HostSlotMapping {
+        Ok(HostSlotMappingRef {
             service_generation: self.service_generation,
             channel,
             slot_id,
@@ -618,8 +647,22 @@ impl HostNvencPool {
             height: slot.height,
             pitch_bytes: slot.pitch_bytes,
             mapped_size: slot.mapped_size,
-            host_ranges: slot.host_ranges.clone(),
+            host_ranges: &slot.host_ranges,
         })
+    }
+
+    /// Acquires exclusive CPU write permission for one ready host slot and returns its validated
+    /// host-RAM physical span list.
+    ///
+    /// Rejects while the slot is currently being encoded, orphaned, freeing, already being
+    /// written, or while the channel/service is shutting down.
+    pub fn begin_slot_write(
+        &mut self,
+        channel: usize,
+        slot_id: u32,
+    ) -> Result<HostSlotMapping, String> {
+        self.begin_slot_write_ref(channel, slot_id)
+            .map(HostSlotMappingRef::to_owned)
     }
 
     /// Releases CPU write permission acquired via [`Self::begin_slot_write`].
@@ -1207,14 +1250,14 @@ impl HostNvencPool {
             .backing
             .as_ref()
             .ok_or_else(|| String::from("GPU-service RAM backing not attached"))?;
-        let resp = AllocHostSlotResp::decode(payload)?;
+        let resp = AllocHostSlotRespRef::decode(payload)?;
         if self.seen_slot_generations.contains(&resp.slot_generation) {
             return Err(format!(
                 "ALLOC_HOST_SLOT reused duplicate slot_generation {}",
                 resp.slot_generation
             ));
         }
-        let host_ranges = validate_host_slot_pfn_runs(backing, expected_size, &resp)?;
+        let host_ranges = validate_host_slot_pfn_chunks(backing, expected_size, &resp)?;
         for range in &host_ranges {
             if let Some((_, existing)) = self.pinned_ranges.range(..range.end).next_back()
                 && existing.end > range.start
@@ -1407,6 +1450,21 @@ pub fn write_scatter_gather_rows(
     let mut span_idx = 0usize;
     let mut span_off = 0u64;
     let row_pad = dst_pitch - src_row_bytes;
+    if row_pad == 0 && src_stride == src_row_bytes {
+        // Packed linear surface: stream whole span chunks without per-scanline splitting.
+        let mut rem = &src[..total_dst];
+        while !rem.is_empty() {
+            let range = host_ranges
+                .get(span_idx)
+                .ok_or_else(|| String::from("host span list exhausted during write"))?;
+            let avail = (range.end - range.start) as usize;
+            let take = rem.len().min(avail);
+            write_span(range.start, &rem[..take]);
+            rem = &rem[take..];
+            span_idx += 1;
+        }
+        return Ok(());
+    }
     for y in 0..height {
         let row_start = y * src_stride;
         let mut row = &src[row_start..row_start + src_row_bytes];

@@ -1,7 +1,6 @@
 //! Opens the web and mail addresses that programs send. The person chooses the program for them in
 //! the same way as the program for a type of file.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,9 +8,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::guest_request::{AnswerGate, LinkRequest, link_page, must_ask};
 use cranos_runtime::intent::{IntentResolution, IntentTarget, MediaType, NativeHandler, resolve_media};
+use cranos_runtime::kernel_apps_bridge_hotpath::{
+    write_link_open_error_into, write_link_page_rel_into,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::program_types::opens_of;
-use cranos_runtime::system_config::container_key;
+use cranos_runtime::system_config::container_key_eq;
 use cranos_shell::controls::Action;
 use cranos_shell::link::{HEIGHT, LinkAnswers, LinkText, WIDTH};
 use cranpose::prelude::*;
@@ -54,13 +56,20 @@ pub fn resolve(media: MediaType) -> IntentResolution {
 
 fn installed(key: &str) -> Option<(usize, Entry)> {
     let catalog = live_window::catalog();
-    catalog.iter().enumerate().find(|(_, e)| container_key(e) == key).map(|(at, e)| (at, e.clone()))
+    catalog
+        .iter()
+        .enumerate()
+        .find(|(_, e)| container_key_eq(e, key))
+        .map(|(at, e)| (at, e.clone()))
 }
 
 fn has_network(target: &IntentTarget) -> bool {
     match target {
         IntentTarget::Native(_) => true,
-        IntentTarget::Container { key } => installed(key).is_some_and(|(_, entry)| entry.web),
+        IntentTarget::Container { key } => live_window::catalog()
+            .iter()
+            .find(|e| container_key_eq(e, key))
+            .is_some_and(|entry| entry.web),
     }
 }
 
@@ -156,7 +165,11 @@ fn start(shared: &Shared, question: &Question, waited: bool) {
             match opened {
                 Ok(None) => {}
                 Ok(Some(note)) => return say(shared, note),
-                Err(reason) => return say(shared, format!("{program} did not open the address: {reason}")),
+                Err(reason) => {
+                    let mut msg = String::with_capacity(program.len() + reason.len() + 26);
+                    write_link_open_error_into(&mut msg, program, &reason);
+                    return say(shared, msg);
+                }
             }
             live_window::raise_program(program);
             AppId::Guest
@@ -180,7 +193,8 @@ fn open_in_container(index: usize, entry: &Entry, image: Image, request: &LinkRe
         tools::start_guest_with_link(index, temporary, address.clone())
     } else {
         // An image from an older builder takes files and no links.
-        let rel = format!("open/link-{}.html", cranos_runtime::lifecycle::allocate_id());
+        let mut rel = String::with_capacity(36);
+        write_link_page_rel_into(&mut rel, cranos_runtime::lifecycle::allocate_id());
         let page = Vec::from(link_page(&request.link));
         match live_window::deliver_open_file_to_running(index, &rel, page) {
             Ok(_) => return Ok(()),

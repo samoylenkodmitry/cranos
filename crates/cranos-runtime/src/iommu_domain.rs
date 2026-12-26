@@ -166,14 +166,9 @@ pub const fn quiesce_pci_command(current: u16) -> u16 {
     (current & !PCI_CMD_BUS_MASTER) | PCI_CMD_INTX_DISABLE
 }
 
-/// Selects the FLR-capable primary GPU function(s) (`func == 0 && flr_supported`) from a physical
-/// multi-function GPU slot for guest PCIe passthrough.
-///
-/// AMD-Vi isolation must still cover every function in `slot_funcs` (including non-FLR sibling
-/// HDMI audio, USB-C xHCI, and UCSI functions), while guest PCI config exposure is restricted to
-/// the FLR-capable primary GPU function so guest kernel drivers cannot bind or enable DMA on
-/// sibling functions that PCIe FLR cannot reset.
-pub fn primary_flr_passthrough_funcs(slot_funcs: &[PciFuncInfo]) -> Result<Vec<PciFuncInfo>, String> {
+/// Selects the single FLR-capable primary GPU function (`func == 0 && flr_supported`) from a
+/// physical multi-function GPU slot without heap allocation on success.
+pub fn primary_flr_passthrough_func(slot_funcs: &[PciFuncInfo]) -> Result<PciFuncInfo, String> {
     let Some(primary) = slot_funcs.iter().copied().find(|f| f.func == 0) else {
         return Err(String::from(
             "host GPU slot has no primary function 0 for bare-metal passthrough",
@@ -185,7 +180,18 @@ pub fn primary_flr_passthrough_funcs(slot_funcs: &[PciFuncInfo]) -> Result<Vec<P
             primary.bus, primary.dev, primary.func
         ));
     }
-    Ok(alloc::vec![primary])
+    Ok(primary)
+}
+
+/// Selects the FLR-capable primary GPU function(s) (`func == 0 && flr_supported`) from a physical
+/// multi-function GPU slot for guest PCIe passthrough.
+///
+/// AMD-Vi isolation must still cover every function in `slot_funcs` (including non-FLR sibling
+/// HDMI audio, USB-C xHCI, and UCSI functions), while guest PCI config exposure is restricted to
+/// the FLR-capable primary GPU function so guest kernel drivers cannot bind or enable DMA on
+/// sibling functions that PCIe FLR cannot reset.
+pub fn primary_flr_passthrough_funcs(slot_funcs: &[PciFuncInfo]) -> Result<Vec<PciFuncInfo>, String> {
+    primary_flr_passthrough_func(slot_funcs).map(|primary| alloc::vec![primary])
 }
 
 /// Encodes a 256-bit AMD-Vi passthrough Device Table Entry.
@@ -1775,31 +1781,51 @@ enum DmarScopeMatch {
     Unresolvable,
 }
 
-fn match_dmar_scope(
-    scope: &DmarDeviceScope,
-    bus: u8,
-    dev: u8,
-    func: u8,
+/// Zero-allocation summary returned by [`select_vtd_drhd_from_raw_dmar`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DmarDrhdInfo {
+    pub index: usize,
+    pub flags: u8,
+    pub include_pci_all: bool,
+    pub size_bytes: u64,
+    pub segment: u16,
+    pub register_base: u64,
+    pub host_addr_width: u8,
+    pub intr_remap: bool,
+    pub x2apic_opt_out: bool,
+}
+
+fn match_dmar_scope_hops(
+    scope_type: u8,
+    start_bus: u8,
+    mut hops: impl ExactSizeIterator<Item = (u8, u8)>,
+    (bus, dev, func): (u8, u8, u8),
     read_bridge: &impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
 ) -> DmarScopeMatch {
-    match scope.scope_type {
+    let path_len = hops.len();
+    match scope_type {
         1 => {
-            if scope.path.is_empty() {
+            if path_len == 0 {
                 return DmarScopeMatch::Unresolvable;
             }
-            if scope.path.len() == 1 {
-                return if scope.start_bus == bus && scope.path[0] == (dev, func) {
+            if path_len == 1 {
+                let Some(first) = hops.next() else {
+                    return DmarScopeMatch::Unresolvable;
+                };
+                return if start_bus == bus && first == (dev, func) {
                     DmarScopeMatch::Matched
                 } else {
                     DmarScopeMatch::NotMatched
                 };
             }
-            // Multi-hop PCI endpoint behind one or more PCI-to-PCI bridges.
-            let mut cur_bus = scope.start_bus;
+            let mut cur_bus = start_bus;
             let mut window: Option<(u8, u8)> = None;
-            for &(bdev, bfunc) in &scope.path[..scope.path.len() - 1] {
+            for _ in 0..(path_len - 1) {
+                let Some((bdev, bfunc)) = hops.next() else {
+                    return DmarScopeMatch::Unresolvable;
+                };
                 let Some((sec, sub)) = read_bridge(cur_bus, bdev, bfunc) else {
-                    return if bus == 0 && scope.start_bus == 0 {
+                    return if bus == 0 && start_bus == 0 {
                         DmarScopeMatch::NotMatched
                     } else {
                         DmarScopeMatch::Unresolvable
@@ -1816,7 +1842,9 @@ fn match_dmar_scope(
                 window = Some((sec, sub));
                 cur_bus = sec;
             }
-            let (edev, efunc) = scope.path[scope.path.len() - 1];
+            let Some((edev, efunc)) = hops.next() else {
+                return DmarScopeMatch::Unresolvable;
+            };
             if (cur_bus, edev, efunc) == (bus, dev, func) {
                 DmarScopeMatch::Matched
             } else {
@@ -1824,18 +1852,16 @@ fn match_dmar_scope(
             }
         }
         2 => {
-            if scope.path.is_empty() {
+            if path_len == 0 {
                 return DmarScopeMatch::Unresolvable;
             }
-            // PCI Sub-hierarchy (Intel VT-d §8.3.1): walk PCI-to-PCI bridge hops in `path`;
-            // the final bridge covers all buses in `secondary..=subordinate`.
-            let mut cur_bus = scope.start_bus;
+            let mut cur_bus = start_bus;
             let mut window: Option<(u8, u8)> = None;
-            for &(bdev, bfunc) in &scope.path {
+            for (bdev, bfunc) in hops {
                 let Some((sec, sub)) = read_bridge(cur_bus, bdev, bfunc) else {
-                    return if bus == 0 && scope.start_bus != 0 {
+                    return if bus == 0 && start_bus != 0 {
                         DmarScopeMatch::NotMatched
-                    } else if scope.start_bus == bus || bus != 0 {
+                    } else if start_bus == bus || bus != 0 {
                         DmarScopeMatch::Unresolvable
                     } else {
                         DmarScopeMatch::NotMatched
@@ -1860,6 +1886,22 @@ fn match_dmar_scope(
         }
         _ => DmarScopeMatch::NotMatched,
     }
+}
+
+fn match_dmar_scope(
+    scope: &DmarDeviceScope,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    read_bridge: &impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
+) -> DmarScopeMatch {
+    match_dmar_scope_hops(
+        scope.scope_type,
+        scope.start_bus,
+        scope.path.iter().copied(),
+        (bus, dev, func),
+        read_bridge,
+    )
 }
 
 /// Returns whether any segment-0 firmware `RMRR` entry covers or conservatively overlaps `(bus, dev, func)`,
@@ -2012,8 +2054,10 @@ fn rd_le64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
-    let mut scopes = Vec::new();
+fn visit_dmar_scopes(
+    raw: &[u8],
+    mut visitor: impl FnMut(u8, u8, u8, &[[u8; 2]]) -> Result<(), String>,
+) -> Result<(), String> {
     let mut pos = 0usize;
     while pos < raw.len() {
         if pos + 6 > raw.len() {
@@ -2028,18 +2072,26 @@ fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
         }
         let enum_id = raw[pos + 4];
         let start_bus = raw[pos + 5];
-        let mut path = Vec::with_capacity((scope_len - 6) / 2);
-        let mut p = pos + 6;
-        while p + 2 <= pos + scope_len {
-            let dev = raw[p];
-            let func = raw[p + 1];
+        let pairs = raw[pos + 6..pos + scope_len].as_chunks::<2>().0;
+        for &[dev, func] in pairs {
             if dev >= 32 || func >= 8 {
                 return Err(format!(
                     "invalid Intel VT-d DMAR device scope path ({dev:#x}, {func:#x})"
                 ));
             }
+        }
+        visitor(scope_type, enum_id, start_bus, pairs)?;
+        pos += scope_len;
+    }
+    Ok(())
+}
+
+fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
+    let mut scopes = Vec::with_capacity((raw.len() / 8).clamp(1, 8));
+    visit_dmar_scopes(raw, |scope_type, enum_id, start_bus, pairs| {
+        let mut path = Vec::with_capacity(pairs.len());
+        for &[dev, func] in pairs {
             path.push((dev, func));
-            p += 2;
         }
         scopes.push(DmarDeviceScope {
             scope_type,
@@ -2047,13 +2099,12 @@ fn parse_dmar_scopes(raw: &[u8]) -> Result<Vec<DmarDeviceScope>, String> {
             start_bus,
             path,
         });
-        pos += scope_len;
-    }
+        Ok(())
+    })?;
     Ok(scopes)
 }
 
-/// Parses and validates an ACPI `DMAR` table (Intel VT-d Specification Chapter 8).
-pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
+fn validate_dmar_header(bytes: &[u8]) -> Result<(usize, u8, bool, bool), String> {
     if bytes.len() < 48 {
         return Err(format!("ACPI DMAR table truncated ({} B)", bytes.len()));
     }
@@ -2067,22 +2118,187 @@ pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
             bytes.len()
         ));
     }
-    let checksum = bytes[..declared_len]
-        .iter()
-        .fold(0u8, |acc, &b| acc.wrapping_add(b));
-    if checksum != 0 {
-        return Err(format!("ACPI DMAR checksum mismatch ({checksum:#04x})"));
+    let mut sum = 0u8;
+    for &b in &bytes[..declared_len] {
+        sum = sum.wrapping_add(b);
+    }
+    if sum != 0 {
+        return Err(format!("ACPI DMAR checksum mismatch ({sum:#04x})"));
     }
     let host_addr_width = bytes[36]
         .checked_add(1)
         .filter(|&w| (32..=64).contains(&w))
         .ok_or_else(|| format!("invalid ACPI DMAR host address width {}", bytes[36]))?;
     let flags = bytes[37];
-    let intr_remap = (flags & (1 << 0)) != 0;
-    let x2apic_opt_out = (flags & (1 << 1)) != 0;
+    Ok((
+        declared_len,
+        host_addr_width,
+        (flags & (1 << 0)) != 0,
+        (flags & (1 << 1)) != 0,
+    ))
+}
 
-    let mut drhds = Vec::new();
-    let mut rmrrs = Vec::new();
+/// Validates raw ACPI `DMAR` bytes and selects the unique segment-0 DRHD unit for `(bus, dev, func)`
+/// without any heap allocations for parsed units or scopes.
+pub fn select_vtd_drhd_from_raw_dmar(
+    bytes: &[u8],
+    bus: u8,
+    dev: u8,
+    func: u8,
+    read_bridge: impl Fn(u8, u8, u8) -> Option<(u8, u8)>,
+) -> Result<DmarDrhdInfo, String> {
+    let (declared_len, host_addr_width, intr_remap, x2apic_opt_out) = validate_dmar_header(bytes)?;
+    let mut drhd_count = 0usize;
+    let mut explicit: Option<DmarDrhdInfo> = None;
+    let mut catch_all: Option<DmarDrhdInfo> = None;
+    let mut dup_catch_all = false;
+    let mut dup_explicit = false;
+    let mut unresolvable = false;
+    let mut rmrr_conflict = false;
+
+    let mut off = 48usize;
+    while off < declared_len {
+        if off + 4 > declared_len {
+            return Err(format!("truncated ACPI DMAR remapping header at +{off}"));
+        }
+        let stype = rd_le16(bytes, off);
+        let slen = usize::from(rd_le16(bytes, off + 2));
+        if slen < 4 || off + slen > declared_len {
+            return Err(format!(
+                "invalid ACPI DMAR structure type={stype} len={slen} at +{off}"
+            ));
+        }
+        match stype {
+            DMAR_TYPE_DRHD => {
+                if slen < 16 {
+                    return Err(format!("truncated ACPI DMAR DRHD entry ({slen} B)"));
+                }
+                let dflags = bytes[off + 4];
+                let size_log2 = bytes[off + 5] & 0x0F;
+                let size_bytes = 4096u64 << u32::from(size_log2);
+                let segment = rd_le16(bytes, off + 6);
+                let register_base = rd_le64(bytes, off + 8);
+                if register_base == 0 || (register_base & 0xFFF) != 0 {
+                    return Err(format!(
+                        "invalid Intel VT-d DRHD register base {register_base:#x}"
+                    ));
+                }
+                let idx = drhd_count;
+                drhd_count += 1;
+                let include_pci_all = (dflags & 1) != 0;
+                let info = DmarDrhdInfo {
+                    index: idx,
+                    flags: dflags,
+                    include_pci_all,
+                    size_bytes,
+                    segment,
+                    register_base,
+                    host_addr_width,
+                    intr_remap,
+                    x2apic_opt_out,
+                };
+                if segment == 0 && include_pci_all {
+                    if catch_all.is_some() {
+                        dup_catch_all = true;
+                    } else {
+                        catch_all = Some(info);
+                    }
+                }
+                let mut matched = false;
+                visit_dmar_scopes(&bytes[off + 16..off + slen], |st, _eid, sb, pairs| {
+                    if segment == 0 && !include_pci_all {
+                        match match_dmar_scope_hops(
+                            st,
+                            sb,
+                            pairs.iter().map(|&[d, f]| (d, f)),
+                            (bus, dev, func),
+                            &read_bridge,
+                        ) {
+                            DmarScopeMatch::Matched => matched = true,
+                            DmarScopeMatch::NotMatched => {}
+                            DmarScopeMatch::Unresolvable => unresolvable = true,
+                        }
+                    }
+                    Ok(())
+                })?;
+                if segment == 0 && !include_pci_all && matched {
+                    if explicit.is_some() {
+                        dup_explicit = true;
+                    } else {
+                        explicit = Some(info);
+                    }
+                }
+            }
+            DMAR_TYPE_RMRR => {
+                if slen < 24 {
+                    return Err(format!("truncated ACPI DMAR RMRR entry ({slen} B)"));
+                }
+                let segment = rd_le16(bytes, off + 6);
+                let base_addr = rd_le64(bytes, off + 8);
+                let limit_addr = rd_le64(bytes, off + 16);
+                if limit_addr < base_addr {
+                    return Err(format!(
+                        "invalid Intel VT-d RMRR range {base_addr:#x}..{limit_addr:#x}"
+                    ));
+                }
+                visit_dmar_scopes(&bytes[off + 24..off + slen], |st, _eid, sb, pairs| {
+                    if segment == 0 && !rmrr_conflict {
+                        match match_dmar_scope_hops(
+                            st,
+                            sb,
+                            pairs.iter().map(|&[d, f]| (d, f)),
+                            (bus, dev, func),
+                            &read_bridge,
+                        ) {
+                            DmarScopeMatch::Matched | DmarScopeMatch::Unresolvable => {
+                                rmrr_conflict = true;
+                            }
+                            DmarScopeMatch::NotMatched => {}
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        off += slen;
+    }
+
+    if drhd_count == 0 {
+        return Err(String::from("ACPI DMAR contains no DRHD remapping units"));
+    }
+    if rmrr_conflict {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} is covered by a firmware Intel VT-d RMRR region"
+        ));
+    }
+    if dup_catch_all {
+        return Err(String::from(
+            "ambiguous Intel VT-d DMAR: multiple segment-0 INCLUDE_PCI_ALL DRHDs",
+        ));
+    }
+    if unresolvable {
+        return Err(format!(
+            "PCI {bus:02x}:{dev:02x}.{func} falls under a PCI bridge/sub-hierarchy DRHD scope unsupported for automatic selection"
+        ));
+    }
+    if dup_explicit {
+        return Err(format!(
+            "ambiguous Intel VT-d DRHD scope for PCI {bus:02x}:{dev:02x}.{func}"
+        ));
+    }
+    explicit.or(catch_all).ok_or_else(|| {
+        format!("no segment-0 Intel VT-d DRHD covers PCI {bus:02x}:{dev:02x}.{func}")
+    })
+}
+
+/// Parses and validates an ACPI `DMAR` table (Intel VT-d Specification Chapter 8).
+pub fn parse_dmar(bytes: &[u8]) -> Result<DmarTable, String> {
+    let (declared_len, host_addr_width, intr_remap, x2apic_opt_out) = validate_dmar_header(bytes)?;
+    let flags = bytes[37];
+
+    let mut drhds = Vec::with_capacity(2);
+    let mut rmrrs = Vec::with_capacity(2);
     let mut other_structures = 0usize;
     let mut off = 48usize;
     while off < declared_len {
@@ -2295,7 +2511,7 @@ impl<H: IommuHardware> IsolationSession<H> {
         Self::attach_domain(
             hw,
             GUEST_GPU_DOMID,
-            funcs,
+            &funcs,
             guest_hpa,
             guest_bytes,
             validate_guest_span,
@@ -2311,10 +2527,11 @@ impl<H: IommuHardware> IsolationSession<H> {
         dma_hpa: u64,
         dma_bytes: usize,
     ) -> Result<Self, String> {
+        let single = [func];
         Self::attach_domain(
             hw,
             DRIVER_PCI_DOMID,
-            alloc::vec![func],
+            &single,
             dma_hpa,
             dma_bytes,
             validate_driver_dma_span,
@@ -2326,10 +2543,11 @@ impl<H: IommuHardware> IsolationSession<H> {
     /// with ZERO mapped DMA pages so MSI writes (`0xFEE0_0000`) work under `PCI_CMD_BUS_MASTER`
     /// while any host RAM DMA attempt faults hardware-enforced in AMD-Vi.
     pub fn attach_driver_zero_dma(hw: H, func: PciFuncInfo) -> Result<Self, String> {
+        let single = [func];
         Self::attach_domain(
             hw,
             DRIVER_PCI_DOMID,
-            alloc::vec![func],
+            &single,
             0,
             0,
             validate_driver_zero_dma_span,
@@ -2340,7 +2558,7 @@ impl<H: IommuHardware> IsolationSession<H> {
     fn attach_domain(
         mut hw: H,
         domid: u16,
-        funcs: Vec<PciFuncInfo>,
+        funcs: &[PciFuncInfo],
         guest_hpa: u64,
         guest_bytes: usize,
         validate_span: fn(u64, usize) -> Result<usize, String>,
@@ -2360,9 +2578,9 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
 
         let mut saved_funcs = Vec::with_capacity(funcs.len());
-        for func in &funcs {
-            let saved_cmd = hw.read_pci_command(*func);
-            if !hw.quiesce_dma(*func) {
+        for &func in funcs {
+            let saved_cmd = hw.read_pci_command(func);
+            if !hw.quiesce_dma(func) {
                 for &(prev_func, prev_cmd) in &saved_funcs {
                     hw.write_pci_command(prev_func, prev_cmd);
                 }
@@ -2372,10 +2590,10 @@ impl<H: IommuHardware> IsolationSession<H> {
                     func.bus, func.dev, func.func
                 ));
             }
-            saved_funcs.push((*func, saved_cmd));
+            saved_funcs.push((func, saved_cmd));
         }
 
-        if let Err(err) = hw.program_and_enable(&funcs, guest_hpa, guest_bytes) {
+        if let Err(err) = hw.program_and_enable(funcs, guest_hpa, guest_bytes) {
             if hw.is_enabled() {
                 for &(func, _) in &saved_funcs {
                     hw.write_pci_command(func, PCI_CMD_INTX_DISABLE);
@@ -2527,7 +2745,12 @@ impl<H: IommuHardware> IsolationSession<H> {
         }
 
         // 2. Optionally run FLR on every FLR-capable slot function before switching DTEs back.
-        let mut flr_outcomes = Vec::new();
+        let flr_cap = if reset == TeardownReset::FlrSupportedFuncs {
+            self.funcs.iter().filter(|(f, _)| f.flr_supported).count()
+        } else {
+            0
+        };
+        let mut flr_outcomes = Vec::with_capacity(flr_cap);
         let mut flr_attempted = 0usize;
         let mut flr_ok = true;
         if reset == TeardownReset::FlrSupportedFuncs {

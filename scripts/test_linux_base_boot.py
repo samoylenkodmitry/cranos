@@ -3,13 +3,16 @@
 
 The first boot runs no application. The second has no RAM from the first. Each
 disk contains only one of the two launch scripts. Both write the same private
-path, so a shared writable guest or a stale mounted root fails this test.
+path, so a shared writable guest or a stale mounted root fails this test. The second boot also runs
+check_running.py, the check of a CranOS that runs on real hardware. Its other parts need a stored Windows and a
+graphics card.
 
 With --service the first program uses the graphics card. CranOS then starts the graphics service of
 gpu_service/build_software.py. The service takes two of the seven cores for guests. The stored Linux keeps its
 seven processors. Both programs keep the processors of their settings.
 """
 import argparse
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,7 +29,8 @@ from test_pooled_vfs_boot import NET_CFG, build_initrd, build_storage_initrd, st
 from test_rust_app import Desktop
 from test_work_day_boot import container_source
 
-sys.path.insert(0, str(Path(__file__).resolve().parent / "linux_app"))
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "linux_app"))
 from build import Image
 
 KEY = "base:@linux"
@@ -58,6 +62,12 @@ def make_program(tmp, name):
         write_xcalc_app(root, name, color, "540x580+285+60",
                         f"[[ $(</proc/self/status) =~ Cpus_allowed_list:[[:space:]]+0-{last_cpu}[[:space:]] ]]\n"
                         f"test ! -e /tmp/clone-owner\necho {name} >/tmp/clone-owner")
+    if name == "second":
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "test_unsaved.c", "-lX11",
+                        "-o", tmp / "test_unsaved"], check=True)
+        image.binary(tmp / "test_unsaved", "usr/bin/test_unsaved")
+        image.write("apps/asks.sh", "cd /tmp\nexec /usr/bin/test_unsaved asks\n")
+        image.write("apps/asks.x11", "")
     path = tmp / f"{name}.img"
     with path.open("wb") as out:
         out.truncate((3072 if name == "wine" else 512) << 20)
@@ -107,6 +117,16 @@ def check_cores(log):
     print("PASS a service with two cores changes no start", flush=True)
 
 
+def check_running(port, tmp, *words):
+    """Run the check of a running CranOS. Return its exit code and its output."""
+    done = subprocess.run([sys.executable, Path(__file__).with_name("check_running.py"), "--host", "127.0.0.1",
+                           "--port", str(port), "--folder", tmp / "running", "--linux",
+                           "Calculator second", "--starts", "1", "--version", "emulator", *words], text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, timeout=300, env={**os.environ, "CRANOS_TOKEN": ""})
+    print(done.stdout, flush=True)
+    return done.returncode, done.stdout
+
+
 def exercise(tmp, args, stored):
     proc, port, log = start_qemu(tmp, tmp / "esp.img", tmp / "data.img", cpus=8,
                                  memory_mib=12288 if args.service else 8192)
@@ -139,11 +159,31 @@ def exercise(tmp, args, stored):
         trace = log.read_text(errors="replace")
         assert "[linux-base] preparing" not in trace and "[linux-base] ready from storage" in trace, trace[-2000:]
         assert trace.count(f"forked '{KEY}'") == 2 + int(args.wine)
+        for surface in surfaces(desktop.get("/vm/window")):
+            desktop.post("/desktop", dict(action="close", app="guest", surface_id=surface))
+        wait_for("end of the programs", lambda: not surfaces(desktop.get("/vm/window")))
+        # The close kept the memory of the program. The check must not continue it, because its end deletes it.
+        code, text = check_running(port, tmp, "--need", "linux")
+        assert code == 1 and "for a person" in text, "the check used the kept memory of a person"
+        name = "app:second/second"
+        assert name in {copy["name"] for copy in desktop.get("/vm/snapshots")["snapshots"]}, "the memory is gone"
+        desktop.client.delete("/vm/snapshots", {"name": name})
+        code, text = check_running(port, tmp, "--need", "linux")
+        assert code == 0, "the check of a running CranOS failed"
+        # This program keeps its window while it has a text. The check must press the button of CranOS.
+        code, text = check_running(port, tmp, "--linux", "Program with a question", "--need", "linux")
+        assert code == 0, "the check did not end a program that asks about its text"
+        desktop.client.delete("/vm/snapshots", {})
+        code, text = check_running(port, tmp)
+        assert code == 1 and "FAIL stored systems" in text, "a CranOS without its stored Linux passed"
+        print("PASS check_running.py, also beside a kept program, with a program that asks, and without the stored Linux", flush=True)
         print("PASS independent containers after power-off, zero new Linux boots", flush=True)
     finally:
         proc.terminate()
         proc.wait(timeout=20)
         shutil.copyfile(log, args.capture / ("cold.log" if stored else "prepare.log"))
+        if (tmp / "running").exists():
+            shutil.copytree(tmp / "running", args.capture / "running", dirs_exist_ok=True)
 
 
 def main():
@@ -170,7 +210,8 @@ def main():
             card = "+render=venus" if args.service else ""
             rows = [f"first first+vcpus=6{card} Calculator first", "second second+ram=1024+vcpus=2 Calculator second",
                     "wine wine Wine Notepad"]
-            (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in rows[:len(catalog)]))
+            rows = rows[:len(catalog)] + ["second asks Program with a question"] * (len(catalog) > 1)
+            (tmp / "LINUX.CFG").write_text("".join(row + "\n" for row in rows))
             build_image(str(args.efi), str(tmp / "esp.img"), None, net_cfg=NET_CFG, extra_esp_files=[
                 (name, str(tmp / name)) for name in ("LINUX.CFG", "CRANOSBL.CPO", "STORAGE.CPO")])
 

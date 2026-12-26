@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Sizing, validation, and chunked zero-write planning for creating `/cranos/snapshots.img`.
 //!
 //! CranOS writes saved program memory directly to the file's physical NVMe extents past the
@@ -5,9 +6,9 @@
 //! holes or `fallocate` unwritten extents), sized safely for the disk's free space, and published
 //! atomically from a sibling temporary file so a power cut never leaves a torn store behind.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::vm_snapshot::SnapshotStoreIndex;
 
@@ -74,27 +75,38 @@ pub enum StoreInitError {
 }
 
 impl StoreInitError {
-    /// Returns a clear, plain-language explanation suitable for desktop notices and Settings.
-    pub fn user_message(&self) -> String {
+    /// Writes a plain-language explanation into `out` without extra intermediate allocations.
+    pub fn write_user_message_into(&self, out: &mut String) {
+        out.clear();
         match self {
-            Self::InsufficientSpace { free_bytes, needed_free_bytes } => format!(
-                "Not enough free space to save program memory ({} free; need at least {} free). Programs will start fresh after a restart.",
-                format_size_human(*free_bytes),
-                format_size_human(*needed_free_bytes),
-            ),
-            Self::DiskFull => String::from(
+            Self::InsufficientSpace { free_bytes, needed_free_bytes } => {
+                out.reserve(160);
+                out.push_str("Not enough free space to save program memory (");
+                append_size_human(*free_bytes, out);
+                out.push_str(" free; need at least ");
+                append_size_human(*needed_free_bytes, out);
+                out.push_str(" free). Programs will start fresh after a restart.");
+            }
+            Self::DiskFull => out.push_str(
                 "The disk ran out of space while preparing saved program memory. Free some space and try again.",
             ),
-            Self::ReadOnly { reason } => reason.clone(),
-            Self::UnsupportedExisting { reason } => reason.clone(),
-            Self::NoWritableDisk => String::from(
+            Self::ReadOnly { reason }
+            | Self::UnsupportedExisting { reason }
+            | Self::ServiceUnavailable { reason } => out.push_str(reason),
+            Self::NoWritableDisk => out.push_str(
                 "No writable NVMe Linux disk was found to save program memory. Programs will start fresh after a restart.",
             ),
-            Self::ServiceUnavailable { reason } => reason.clone(),
-            Self::IoFailed { .. } => String::from(
+            Self::IoFailed { .. } => out.push_str(
                 "CranOS could not prepare the saved-memory file on disk. Programs will start fresh after a restart.",
             ),
         }
+    }
+
+    /// Returns a clear, plain-language explanation suitable for desktop notices and Settings.
+    pub fn user_message(&self) -> String {
+        let mut out = String::new();
+        self.write_user_message_into(&mut out);
+        out
     }
 }
 
@@ -124,25 +136,40 @@ impl StoreInitPhase {
         }
     }
 
-    /// Plain-language progress or status text shared by Settings and Diagnostics.
-    pub fn detail(&self) -> String {
+    /// Writes plain-language progress or status text into `out`, reusing existing capacity.
+    pub fn write_detail_into(&self, out: &mut String) {
+        out.clear();
         match self {
-            Self::Idle => String::from("Created automatically when you close a program"),
+            Self::Idle => out.push_str("Created automatically when you close a program"),
             Self::Creating { done_bytes, total_bytes, paused } => {
                 let pct = self.percent().unwrap_or(0);
                 let verb = if *paused { "Paused while a program starts" } else { "Preparing file" };
-                let done = if *done_bytes == 0 {
-                    String::from("0 MB")
+                out.reserve(64);
+                out.push_str(verb);
+                out.push_str(" (");
+                if *done_bytes == 0 {
+                    out.push_str("0 MB");
                 } else {
-                    format_size_human(*done_bytes)
-                };
-                format!("{verb} ({done} of {}, {pct}%)", format_size_human(*total_bytes))
+                    append_size_human(*done_bytes, out);
+                }
+                out.push_str(" of ");
+                append_size_human(*total_bytes, out);
+                let _ = write!(out, ", {pct}%)");
             }
             Self::Ready { capacity_bytes } => {
-                format!("{} on disk", format_size_human(*capacity_bytes))
+                out.reserve(24);
+                append_size_human(*capacity_bytes, out);
+                out.push_str(" on disk");
             }
-            Self::Unavailable { message } => message.clone(),
+            Self::Unavailable { message } => out.push_str(message),
         }
+    }
+
+    /// Plain-language progress or status text shared by Settings and Diagnostics.
+    pub fn detail(&self) -> String {
+        let mut out = String::new();
+        self.write_detail_into(&mut out);
+        out
     }
 }
 
@@ -233,7 +260,13 @@ impl CreatePacer {
         session_ending: bool,
         now_ns: u64,
     ) -> CreateActivity {
-        self.guests.retain(|t| guests.iter().any(|g| g.id == t.id));
+        if guests.is_empty() {
+            if !self.guests.is_empty() {
+                self.guests.clear();
+            }
+        } else {
+            self.guests.retain(|t| guests.iter().any(|g| g.id == t.id));
+        }
         let mut any_starting = false;
         for g in guests {
             if let Some(tracked) = self.guests.iter_mut().find(|t| t.id == g.id) {
@@ -317,8 +350,7 @@ impl CreatePacer {
     }
 }
 
-/// Formats a byte count for plain-language user messages (`"64 MB"`, `"1.5 GB"`, etc.).
-pub fn format_size_human(bytes: u64) -> String {
+fn append_size_human(bytes: u64, out: &mut String) {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     if bytes >= GIB {
@@ -326,14 +358,27 @@ pub fn format_size_human(bytes: u64) -> String {
         let whole = tenths / 10;
         let frac = tenths % 10;
         if frac == 0 {
-            format!("{whole} GB")
+            let _ = write!(out, "{whole} GB");
         } else {
-            format!("{whole}.{frac} GB")
+            let _ = write!(out, "{whole}.{frac} GB");
         }
     } else {
         let mib = bytes.div_ceil(MIB).max(1);
-        format!("{mib} MB")
+        let _ = write!(out, "{mib} MB");
     }
+}
+
+/// Formats a byte count into `out` without extra heap allocations when reusing `out`.
+pub fn format_size_human_into(bytes: u64, out: &mut String) {
+    out.clear();
+    append_size_human(bytes, out);
+}
+
+/// Formats a byte count for plain-language user messages (`"64 MB"`, `"1.5 GB"`, etc.).
+pub fn format_size_human(bytes: u64) -> String {
+    let mut out = String::with_capacity(16);
+    append_size_human(bytes, &mut out);
+    out
 }
 
 /// Computes the safety free-space reserve to leave untouched on a partition of `total_bytes`.
@@ -410,12 +455,11 @@ pub fn validate_existing_store(
     }
     let aligned = size_bytes & !(SLOT_ALIGN - 1);
     if aligned < MIN_STORE_BYTES {
-        return Err(StoreInitError::UnsupportedExisting {
-            reason: format!(
-                "The existing /cranos/snapshots.img ({}) is smaller than 64 MB, so CranOS left it untouched.",
-                format_size_human(size_bytes),
-            ),
-        });
+        let mut reason = String::with_capacity(96);
+        reason.push_str("The existing /cranos/snapshots.img (");
+        append_size_human(size_bytes, &mut reason);
+        reason.push_str(") is smaller than 64 MB, so CranOS left it untouched.");
+        return Err(StoreInitError::UnsupportedExisting { reason });
     }
     Ok(aligned)
 }

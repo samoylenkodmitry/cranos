@@ -22,7 +22,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, VecDeque},
     format,
     string::String,
     vec,
@@ -44,7 +44,6 @@ pub const MAX_DEPS_PER_PACKAGE: usize = 512;
 /// Maximum feature definitions accepted on a single package manifest.
 pub const MAX_FEATURES_PER_PACKAGE: usize = 512;
 
-const MAX_FEATURE_PROPAGATION_ITERS: usize = 64;
 const CACHE_KEY_DOMAIN: &[u8] = b"CRANOS-CARGO-UNIT-V1\0";
 
 /// Fail-closed error returned while parsing manifests/lockfiles or planning a [`BuildGraph`].
@@ -703,11 +702,21 @@ impl<'a> Lockfile<'a> {
     pub fn parse(src: &'a str) -> Result<Self, CargoGraphError> {
         let mut iter = parse_lock_packages_iter(src)?;
         let version = iter.format_version();
-        let mut packages = Vec::new();
+        let est_pkgs = (src.len() / 160).clamp(8, MAX_LOCK_PACKAGES);
+        let mut packages = Vec::with_capacity(est_pkgs);
 
         for pkg_res in &mut iter {
             let view = pkg_res?;
             let mut deps = Vec::new();
+            if !view.deps_inner.is_empty() {
+                let est_deps = view
+                    .deps_inner
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count()
+                    .max(1);
+                deps.reserve(est_deps.min(MAX_DEPS_PER_PACKAGE));
+            }
             for dep_res in view.iter_deps() {
                 if deps.len() >= MAX_DEPS_PER_PACKAGE {
                     return Err(CargoGraphError::LimitExceeded {
@@ -812,8 +821,151 @@ impl Default for WorkspaceDefaults {
     }
 }
 
-/// Parses `[workspace.package]` defaults (`version`, `edition`) from a workspace root `Cargo.toml`.
-pub fn parse_workspace_defaults(src: &str) -> Result<WorkspaceDefaults, CargoGraphError> {
+/// Reusable scratch storage for single-pass TOML manifest and workspace-defaults parsing
+/// ([`parse_workspace_defaults_into`], [`Manifest::parse_into`], [`Manifest::parse_with_scratch`]).
+#[derive(Clone, Debug, Default)]
+pub struct CargoTomlScratch {
+    cur_section: String,
+    key_buf: String,
+    val_buf: String,
+    inline_key: String,
+    str_pool: Vec<String>,
+    dep_pool: Vec<ManifestDep>,
+    bin_pool: Vec<BinTarget>,
+    vec_pool: Vec<Vec<String>>,
+}
+
+impl CargoTomlScratch {
+    /// Creates empty reusable TOML parser scratch buffers.
+    pub const fn new() -> Self {
+        Self {
+            cur_section: String::new(),
+            key_buf: String::new(),
+            val_buf: String::new(),
+            inline_key: String::new(),
+            str_pool: Vec::new(),
+            dep_pool: Vec::new(),
+            bin_pool: Vec::new(),
+            vec_pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn take_string(&mut self) -> String {
+        if let Some(mut s) = self.str_pool.pop() {
+            s.clear();
+            s
+        } else {
+            String::new()
+        }
+    }
+
+    #[inline]
+    fn recycle_string(&mut self, mut s: String) {
+        if self.str_pool.len() < 256 && s.capacity() > 0 {
+            s.clear();
+            self.str_pool.push(s);
+        }
+    }
+
+    #[inline]
+    fn take_vec_string(&mut self) -> Vec<String> {
+        self.vec_pool.pop().unwrap_or_default()
+    }
+
+    fn recycle_vec_string(&mut self, mut v: Vec<String>) {
+        for s in v.drain(..) {
+            self.recycle_string(s);
+        }
+        if self.vec_pool.len() < 128 && v.capacity() > 0 {
+            self.vec_pool.push(v);
+        }
+    }
+
+    fn take_dep(&mut self, alias: &str) -> ManifestDep {
+        if let Some(mut dep) = self.dep_pool.pop() {
+            dep.alias.clear();
+            dep.alias.push_str(alias);
+            dep.package.clear();
+            dep.package.push_str(alias);
+            if let Some(v) = dep.version.take() {
+                self.recycle_string(v);
+            }
+            if let Some(p) = dep.path.take() {
+                self.recycle_string(p);
+            }
+            for s in dep.features.drain(..) {
+                self.recycle_string(s);
+            }
+            dep.default_features = true;
+            dep.optional = false;
+            dep
+        } else {
+            ManifestDep {
+                alias: String::from(alias),
+                package: String::from(alias),
+                version: None,
+                path: None,
+                features: Vec::new(),
+                default_features: true,
+                optional: false,
+            }
+        }
+    }
+
+    fn recycle_dep(&mut self, mut dep: ManifestDep) {
+        dep.alias.clear();
+        dep.package.clear();
+        if let Some(v) = dep.version.take() {
+            self.recycle_string(v);
+        }
+        if let Some(p) = dep.path.take() {
+            self.recycle_string(p);
+        }
+        for s in dep.features.drain(..) {
+            self.recycle_string(s);
+        }
+        if self.dep_pool.len() < 128 {
+            self.dep_pool.push(dep);
+        }
+    }
+
+    fn take_bin(&mut self) -> BinTarget {
+        if let Some(mut bin) = self.bin_pool.pop() {
+            bin.name.clear();
+            bin.path.clear();
+            for s in bin.required_features.drain(..) {
+                self.recycle_string(s);
+            }
+            bin
+        } else {
+            BinTarget {
+                name: String::new(),
+                path: String::new(),
+                required_features: Vec::new(),
+            }
+        }
+    }
+
+    fn recycle_bin(&mut self, mut bin: BinTarget) {
+        bin.name.clear();
+        bin.path.clear();
+        for s in bin.required_features.drain(..) {
+            self.recycle_string(s);
+        }
+        if self.bin_pool.len() < 32 {
+            self.bin_pool.push(bin);
+        }
+    }
+}
+
+/// Parses `[workspace.package]` defaults (`version`, `edition`) from a workspace root `Cargo.toml`
+/// directly into `out` using `scratch`, performing zero steady-state heap allocations once warmed.
+pub fn parse_workspace_defaults_into(
+    src: &str,
+    out: &mut WorkspaceDefaults,
+    scratch: &mut CargoTomlScratch,
+) -> Result<(), CargoGraphError> {
     if src.len() > MAX_MANIFEST_BYTES {
         return Err(CargoGraphError::InputTooLarge {
             kind: "Cargo.toml",
@@ -821,21 +973,31 @@ pub fn parse_workspace_defaults(src: &str) -> Result<WorkspaceDefaults, CargoGra
             max: MAX_MANIFEST_BYTES,
         });
     }
-    let mut defaults = WorkspaceDefaults::default();
-    let stmts = parse_toml_statements(src)?;
-    for stmt in stmts {
-        if stmt.section == "workspace.package" {
-            match stmt.key.as_str() {
-                "version" => {
-                    defaults.version = expect_toml_string(&stmt.value, stmt.line, "version")?;
-                }
-                "edition" => {
-                    defaults.edition = expect_toml_string(&stmt.value, stmt.line, "edition")?;
-                }
-                _ => {}
+    out.version.clear();
+    out.version.push_str("0.0.0");
+    out.edition.clear();
+    out.edition.push_str("2021");
+
+    parse_toml_stream(src, scratch, |section, _bin_idx, key, cur, line, sc| {
+        if section == "workspace.package" {
+            match key {
+                "version" => cur.read_string_into(&mut out.version, line, "version")?,
+                "edition" => cur.read_string_into(&mut out.edition, line, "edition")?,
+                _ => cur.skip_validate_value()?,
             }
+        } else {
+            let _ = sc;
+            cur.skip_validate_value()?;
         }
-    }
+        Ok(())
+    })
+}
+
+/// Parses `[workspace.package]` defaults (`version`, `edition`) from a workspace root `Cargo.toml`.
+pub fn parse_workspace_defaults(src: &str) -> Result<WorkspaceDefaults, CargoGraphError> {
+    let mut defaults = WorkspaceDefaults::default();
+    let mut scratch = CargoTomlScratch::new();
+    parse_workspace_defaults_into(src, &mut defaults, &mut scratch)?;
     Ok(defaults)
 }
 
@@ -927,6 +1089,22 @@ pub struct Manifest {
     pub features: BTreeMap<String, Vec<String>>,
 }
 
+impl Default for Manifest {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            version: String::new(),
+            edition: String::new(),
+            build_script: BuildScriptConfig::Auto,
+            lib: None,
+            bins: Vec::new(),
+            dependencies: Vec::new(),
+            build_dependencies: Vec::new(),
+            features: BTreeMap::new(),
+        }
+    }
+}
+
 impl Manifest {
     /// Parses a `Cargo.toml` manifest using optional [`WorkspaceDefaults`] for `.workspace = true`
     /// inherited fields.
@@ -934,6 +1112,28 @@ impl Manifest {
         src: &str,
         workspace: Option<&WorkspaceDefaults>,
     ) -> Result<Self, CargoGraphError> {
+        let mut scratch = CargoTomlScratch::new();
+        Self::parse_with_scratch(src, workspace, &mut scratch)
+    }
+
+    /// Parses a `Cargo.toml` manifest reusing single-pass scratch buffers in `scratch`.
+    pub fn parse_with_scratch(
+        src: &str,
+        workspace: Option<&WorkspaceDefaults>,
+        scratch: &mut CargoTomlScratch,
+    ) -> Result<Self, CargoGraphError> {
+        let mut out = Self::default();
+        out.parse_into(src, workspace, scratch)?;
+        Ok(out)
+    }
+
+    /// Parses `src` into `self` reusing existing buffer capacities in `self` and `scratch`.
+    pub fn parse_into(
+        &mut self,
+        src: &str,
+        workspace: Option<&WorkspaceDefaults>,
+        scratch: &mut CargoTomlScratch,
+    ) -> Result<(), CargoGraphError> {
         if src.len() > MAX_MANIFEST_BYTES {
             return Err(CargoGraphError::InputTooLarge {
                 kind: "Cargo.toml",
@@ -941,161 +1141,219 @@ impl Manifest {
                 max: MAX_MANIFEST_BYTES,
             });
         }
-        let stmts = parse_toml_statements(src)?;
 
-        let mut name: Option<String> = None;
-        let mut version: Option<String> = None;
-        let mut edition: Option<String> = None;
-        let mut build_script = BuildScriptConfig::Auto;
-        let mut lib: Option<LibTarget> = None;
-        let mut bins: Vec<BinTarget> = Vec::new();
-        let mut deps_map: BTreeMap<String, ManifestDep> = BTreeMap::new();
-        let mut build_deps_map: BTreeMap<String, ManifestDep> = BTreeMap::new();
-        let mut features: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        self.name.clear();
+        self.version.clear();
+        self.edition.clear();
+        self.build_script = BuildScriptConfig::Auto;
+        if let Some(lib) = self.lib.as_mut() {
+            if let Some(n) = lib.name.take() {
+                scratch.recycle_string(n);
+            }
+            lib.path.clear();
+            lib.proc_macro = false;
+            for ct in lib.crate_types.drain(..) {
+                scratch.recycle_string(ct);
+            }
+        }
+        let mut has_lib = false;
+        let mut has_name = false;
+        let mut has_version = false;
+        let mut has_edition = false;
 
-        for stmt in stmts {
-            let section = stmt.section.as_str();
+        for bin in self.bins.drain(..) {
+            scratch.recycle_bin(bin);
+        }
+        for dep in self.dependencies.drain(..) {
+            scratch.recycle_dep(dep);
+        }
+        for dep in self.build_dependencies.drain(..) {
+            scratch.recycle_dep(dep);
+        }
+        let prev_features = core::mem::take(&mut self.features);
+        for (k, v) in prev_features {
+            scratch.recycle_string(k);
+            scratch.recycle_vec_string(v);
+        }
+
+        parse_toml_stream(src, scratch, |section, bin_index, key, cur, line, sc| {
             if section == "package" {
-                match stmt.key.as_str() {
-                    "name" => name = Some(expect_toml_string(&stmt.value, stmt.line, "name")?),
+                match key {
+                    "name" => {
+                        cur.read_string_into(&mut self.name, line, "name")?;
+                        has_name = true;
+                    }
                     "version" => {
-                        version = Some(expect_toml_string(&stmt.value, stmt.line, "version")?);
+                        cur.read_string_into(&mut self.version, line, "version")?;
+                        has_version = true;
                     }
                     "version.workspace" => {
-                        if expect_toml_bool(&stmt.value, stmt.line, "version.workspace")? {
-                            let ws = workspace.cloned().unwrap_or_default();
-                            version = Some(ws.version);
+                        if cur.read_bool(line, "version.workspace")? {
+                            self.version.clear();
+                            if let Some(ws) = workspace {
+                                self.version.push_str(&ws.version);
+                            } else {
+                                self.version.push_str("0.0.0");
+                            }
+                            has_version = true;
                         }
                     }
                     "edition" => {
-                        edition = Some(expect_toml_string(&stmt.value, stmt.line, "edition")?);
+                        cur.read_string_into(&mut self.edition, line, "edition")?;
+                        has_edition = true;
                     }
                     "edition.workspace" => {
-                        if expect_toml_bool(&stmt.value, stmt.line, "edition.workspace")? {
-                            let ws = workspace.cloned().unwrap_or_default();
-                            edition = Some(ws.edition);
+                        if cur.read_bool(line, "edition.workspace")? {
+                            self.edition.clear();
+                            if let Some(ws) = workspace {
+                                self.edition.push_str(&ws.edition);
+                            } else {
+                                self.edition.push_str("2021");
+                            }
+                            has_edition = true;
                         }
                     }
-                    "build" => match &stmt.value {
-                        TomlValue::Bool(false) => build_script = BuildScriptConfig::Disabled,
-                        TomlValue::Bool(true) => build_script = BuildScriptConfig::Auto,
-                        TomlValue::Str(p) => {
-                            if p.is_empty() {
-                                return Err(CargoGraphError::InvalidField {
-                                    line: stmt.line,
-                                    field: "build",
-                                    message: "build script path must be non-empty",
-                                });
-                            }
-                            build_script = BuildScriptConfig::Path(p.clone());
-                        }
-                        _ => {
-                            return Err(CargoGraphError::InvalidField {
-                                line: stmt.line,
-                                field: "build",
-                                message: "expected string path or boolean",
-                            });
-                        }
-                    },
-                    _ => {}
+                    "build" => {
+                        self.build_script = cur.read_build_script(line, sc)?;
+                    }
+                    _ => cur.skip_validate_value()?,
                 }
             } else if section == "lib" {
-                let target = lib.get_or_insert_with(LibTarget::default);
-                match stmt.key.as_str() {
+                if !has_lib {
+                    has_lib = true;
+                    let target = self.lib.get_or_insert_with(LibTarget::default);
+                    target.path.clear();
+                    target.path.push_str("src/lib.rs");
+                }
+                let target = self.lib.as_mut().unwrap();
+                match key {
                     "name" => {
-                        target.name = Some(expect_toml_string(&stmt.value, stmt.line, "lib.name")?);
+                        let mut s = target.name.take().unwrap_or_else(|| sc.take_string());
+                        cur.read_string_into(&mut s, line, "lib.name")?;
+                        target.name = Some(s);
                     }
-                    "path" => {
-                        target.path = expect_toml_string(&stmt.value, stmt.line, "lib.path")?;
-                    }
+                    "path" => cur.read_string_into(&mut target.path, line, "lib.path")?,
                     "proc-macro" | "proc_macro" => {
-                        target.proc_macro =
-                            expect_toml_bool(&stmt.value, stmt.line, "lib.proc-macro")?;
+                        target.proc_macro = cur.read_bool(line, "lib.proc-macro")?;
                     }
                     "crate-type" | "crate_type" => {
-                        target.crate_types =
-                            expect_toml_string_array(&stmt.value, stmt.line, "lib.crate-type")?;
+                        cur.read_string_array_into(
+                            &mut target.crate_types,
+                            &mut sc.str_pool,
+                            line,
+                            "lib.crate-type",
+                        )?;
                     }
-                    _ => {}
+                    _ => cur.skip_validate_value()?,
                 }
-            } else if let Some(bin_idx) = stmt.bin_index {
-                while bins.len() <= bin_idx {
-                    bins.push(BinTarget {
-                        name: String::new(),
-                        path: String::new(),
-                        required_features: Vec::new(),
-                    });
+            } else if let Some(bin_idx) = bin_index {
+                while self.bins.len() <= bin_idx {
+                    self.bins.push(sc.take_bin());
                 }
-                let bin = &mut bins[bin_idx];
-                match stmt.key.as_str() {
-                    "name" => bin.name = expect_toml_string(&stmt.value, stmt.line, "bin.name")?,
-                    "path" => bin.path = expect_toml_string(&stmt.value, stmt.line, "bin.path")?,
+                let bin = &mut self.bins[bin_idx];
+                match key {
+                    "name" => cur.read_string_into(&mut bin.name, line, "bin.name")?,
+                    "path" => cur.read_string_into(&mut bin.path, line, "bin.path")?,
                     "required-features" => {
-                        bin.required_features = expect_toml_string_array(
-                            &stmt.value,
-                            stmt.line,
+                        cur.read_string_array_into(
+                            &mut bin.required_features,
+                            &mut sc.str_pool,
+                            line,
                             "bin.required-features",
                         )?;
                     }
-                    _ => {}
+                    _ => cur.skip_validate_value()?,
                 }
             } else if section == "dependencies" || section == "build-dependencies" {
-                let target_map = if section == "dependencies" {
-                    &mut deps_map
+                let target_vec = if section == "dependencies" {
+                    &mut self.dependencies
                 } else {
-                    &mut build_deps_map
+                    &mut self.build_dependencies
                 };
-                if let Some((alias, subkey)) = stmt.key.split_once('.') {
-                    let entry = ensure_dep_entry(target_map, alias)?;
-                    apply_dep_field(entry, subkey, &stmt.value, stmt.line)?;
+                if let Some((alias, subkey)) = key.split_once('.') {
+                    let entry = ensure_dep_entry_vec(target_vec, alias, sc)?;
+                    cur.apply_dep_field_direct(entry, subkey, line, sc)?;
                 } else {
-                    let dep = parse_manifest_dep(&stmt.key, &stmt.value, stmt.line)?;
-                    if target_map.len() >= MAX_DEPS_PER_PACKAGE
-                        && !target_map.contains_key(&dep.alias)
+                    let dep = cur.read_manifest_dep(key, line, sc)?;
+                    match target_vec.binary_search_by(|d| d.alias.as_str().cmp(dep.alias.as_str()))
                     {
-                        return Err(CargoGraphError::LimitExceeded {
-                            kind: "manifest dependencies",
-                            limit: MAX_DEPS_PER_PACKAGE,
-                        });
+                        Ok(pos) => {
+                            let old = core::mem::replace(&mut target_vec[pos], dep);
+                            sc.recycle_dep(old);
+                        }
+                        Err(pos) => {
+                            if target_vec.len() >= MAX_DEPS_PER_PACKAGE {
+                                sc.recycle_dep(dep);
+                                return Err(CargoGraphError::LimitExceeded {
+                                    kind: "manifest dependencies",
+                                    limit: MAX_DEPS_PER_PACKAGE,
+                                });
+                            }
+                            target_vec.insert(pos, dep);
+                        }
                     }
-                    target_map.insert(dep.alias.clone(), dep);
                 }
             } else if let Some(alias) = section.strip_prefix("dependencies.") {
-                let entry = ensure_dep_entry(&mut deps_map, alias)?;
-                apply_dep_field(entry, &stmt.key, &stmt.value, stmt.line)?;
+                let entry = ensure_dep_entry_vec(&mut self.dependencies, alias, sc)?;
+                cur.apply_dep_field_direct(entry, key, line, sc)?;
             } else if let Some(alias) = section.strip_prefix("build-dependencies.") {
-                let entry = ensure_dep_entry(&mut build_deps_map, alias)?;
-                apply_dep_field(entry, &stmt.key, &stmt.value, stmt.line)?;
+                let entry = ensure_dep_entry_vec(&mut self.build_dependencies, alias, sc)?;
+                cur.apply_dep_field_direct(entry, key, line, sc)?;
             } else if section == "features" {
-                if features.len() >= MAX_FEATURES_PER_PACKAGE && !features.contains_key(&stmt.key) {
+                if self.features.len() >= MAX_FEATURES_PER_PACKAGE
+                    && !self.features.contains_key(key)
+                {
                     return Err(CargoGraphError::LimitExceeded {
                         kind: "manifest features",
                         limit: MAX_FEATURES_PER_PACKAGE,
                     });
                 }
-                let items = expect_toml_string_array(&stmt.value, stmt.line, "features")?;
-                features.insert(stmt.key, items);
+                let mut items = sc.take_vec_string();
+                cur.read_string_array_into(&mut items, &mut sc.str_pool, line, "features")?;
+                let mut k = sc.take_string();
+                k.push_str(key);
+                if let Some(old_vec) = self.features.insert(k, items) {
+                    sc.recycle_vec_string(old_vec);
+                }
+            } else {
+                cur.skip_validate_value()?;
             }
-        }
-
-        let pkg_name = name.ok_or(CargoGraphError::MissingField {
-            section: "package",
-            field: "name",
+            Ok(())
         })?;
-        if pkg_name.is_empty() {
+
+        if !has_lib && let Some(lib) = self.lib.take() {
+            if let Some(n) = lib.name {
+                scratch.recycle_string(n);
+            }
+            scratch.recycle_string(lib.path);
+            scratch.recycle_vec_string(lib.crate_types);
+        }
+        if !has_name {
+            return Err(CargoGraphError::MissingField {
+                section: "package",
+                field: "name",
+            });
+        }
+        if self.name.is_empty() {
             return Err(CargoGraphError::InvalidField {
                 line: 1,
                 field: "name",
                 message: "package name must be non-empty",
             });
         }
-        let pkg_version = version.unwrap_or_else(|| {
-            workspace
-                .map(|w| w.version.clone())
-                .unwrap_or_else(|| String::from("0.0.0"))
-        });
-        let pkg_edition = edition.unwrap_or_else(|| String::from("2021"));
-        if !matches!(pkg_edition.as_str(), "2015" | "2018" | "2021" | "2024") {
+        if !has_version {
+            self.version.clear();
+            if let Some(ws) = workspace {
+                self.version.push_str(&ws.version);
+            } else {
+                self.version.push_str("0.0.0");
+            }
+        }
+        if !has_edition {
+            self.edition.clear();
+            self.edition.push_str("2021");
+        }
+        if !matches!(self.edition.as_str(), "2015" | "2018" | "2021" | "2024") {
             return Err(CargoGraphError::InvalidField {
                 line: 1,
                 field: "edition",
@@ -1103,7 +1361,7 @@ impl Manifest {
             });
         }
 
-        for bin in &mut bins {
+        for bin in &mut self.bins {
             if bin.name.is_empty() {
                 return Err(CargoGraphError::MissingField {
                     section: "bin",
@@ -1111,25 +1369,17 @@ impl Manifest {
                 });
             }
             if bin.path.is_empty() {
-                bin.path = if bin.name == pkg_name {
-                    String::from("src/main.rs")
+                if bin.name == self.name {
+                    bin.path.push_str("src/main.rs");
                 } else {
-                    format!("src/bin/{}.rs", bin.name)
-                };
+                    bin.path.push_str("src/bin/");
+                    bin.path.push_str(&bin.name);
+                    bin.path.push_str(".rs");
+                }
             }
         }
 
-        Ok(Self {
-            name: pkg_name,
-            version: pkg_version,
-            edition: pkg_edition,
-            build_script,
-            lib,
-            bins,
-            dependencies: deps_map.into_values().collect(),
-            build_dependencies: build_deps_map.into_values().collect(),
-            features,
-        })
+        Ok(())
     }
 
     /// Returns `true` when this package compiles as a host procedural macro crate.
@@ -1254,19 +1504,50 @@ pub struct BuildUnit {
 }
 
 impl BuildUnit {
+    /// Writes the 64-character lowercase hex SHA-256 cache key directly into `out` with zero
+    /// allocations.
+    pub fn write_cache_key_hex(&self, out: &mut String) {
+        hex_encode_into(&self.cache_key, out);
+    }
+
     /// Returns the unit's 64-character lowercase hex SHA-256 cache key.
     pub fn cache_key_hex(&self) -> String {
-        hex_encode(&self.cache_key)
+        let mut out = String::with_capacity(64);
+        self.write_cache_key_hex(&mut out);
+        out
+    }
+
+    /// Writes the deterministic output artifact filename directly into `out` with zero
+    /// intermediate heap allocations.
+    pub fn write_artifact_filename(&self, out: &mut String) {
+        match self.kind {
+            UnitKind::Lib => {
+                out.push_str("lib");
+                out.push_str(&self.crate_name);
+                out.push('-');
+                hex_encode_into(&self.cache_key[..8], out);
+                out.push_str(".rlib");
+            }
+            UnitKind::ProcMacro => {
+                out.push_str("lib");
+                out.push_str(&self.crate_name);
+                out.push('-');
+                hex_encode_into(&self.cache_key[..8], out);
+                out.push_str(".so");
+            }
+            UnitKind::BuildScript | UnitKind::Bin => {
+                out.push_str(&self.crate_name);
+                out.push('-');
+                hex_encode_into(&self.cache_key[..8], out);
+            }
+        }
     }
 
     /// Returns the deterministic output artifact filename for this compilation unit.
     pub fn artifact_filename(&self) -> String {
-        let short = hex_encode(&self.cache_key[..8]);
-        match self.kind {
-            UnitKind::Lib => format!("lib{}-{short}.rlib", self.crate_name),
-            UnitKind::ProcMacro => format!("lib{}-{short}.so", self.crate_name),
-            UnitKind::BuildScript | UnitKind::Bin => format!("{}-{short}", self.crate_name),
-        }
+        let mut out = String::with_capacity(self.crate_name.len() + 26);
+        self.write_artifact_filename(&mut out);
+        out
     }
 }
 
@@ -1281,6 +1562,1391 @@ pub struct RustcInvocation {
     pub output_path: String,
     /// Exact ordered `rustc` CLI argument vector.
     pub args: Vec<String>,
+}
+
+/// Reusable scratch space for zero-allocation `rustc` CLI argument vector construction via
+/// [`BuildGraph::rustc_invocation_into`].
+#[derive(Clone, Debug, Default)]
+pub struct RustcInvocationScratch {
+    arg_pool: Vec<String>,
+}
+
+impl RustcInvocationScratch {
+    /// Creates an empty reusable invocation scratch pool.
+    pub const fn new() -> Self {
+        Self {
+            arg_pool: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn take_str(&mut self) -> String {
+        if let Some(mut s) = self.arg_pool.pop() {
+            s.clear();
+            s
+        } else {
+            String::with_capacity(96)
+        }
+    }
+
+    #[inline]
+    fn recycle_one(&mut self, mut s: String) {
+        if self.arg_pool.len() < 256 {
+            s.clear();
+            self.arg_pool.push(s);
+        }
+    }
+}
+
+/// Compact summary of one planned compilation unit recorded in [`CargoPlanScratch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlannedCargoUnit {
+    /// Dense canonical unit ID (`0..unit_count`).
+    pub id: UnitId,
+    /// Package index inside the [`Lockfile`].
+    pub lock_idx: usize,
+    /// Host vs target compilation plane.
+    pub target: CompileTarget,
+    /// Compilation artifact role.
+    pub kind: UnitKind,
+    /// Parallel execution wave depth (`0` = leaves).
+    pub wave: usize,
+    /// Content-addressed SHA-256 build cache key.
+    pub cache_key: [u8; 32],
+}
+
+/// Zero-allocation summary returned by [`CargoPlanScratch::plan_into_scratch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CargoPlanSummary {
+    /// Root compilation unit ID.
+    pub root_unit: UnitId,
+    /// Total planned compilation units.
+    pub unit_count: usize,
+    /// Total parallel execution waves.
+    pub wave_count: usize,
+    /// Deterministic SHA-256 digest over `(unit_id, wave, cache_key)` across all units.
+    pub plan_sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HashSlot {
+    hash: u32,
+    index_plus_1: u32,
+}
+
+impl HashSlot {
+    const EMPTY: Self = Self {
+        hash: 0,
+        index_plus_1: 0,
+    };
+}
+
+#[derive(Clone, Debug, Default)]
+struct StringArena {
+    text: String,
+    spans: Vec<(u32, u32)>,
+    slots: Vec<HashSlot>,
+}
+
+impl StringArena {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+        if self.slots.len() < 64 {
+            self.slots.resize(64, HashSlot::EMPTY);
+        } else {
+            self.slots.fill(HashSlot::EMPTY);
+        }
+    }
+
+    #[inline]
+    fn get(&self, sym: u32) -> &str {
+        let (start, end) = self.spans[sym as usize];
+        &self.text[start as usize..end as usize]
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        let h = fnv1a_32_str(s.as_bytes());
+        let mask = self.slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot.index_plus_1 == 0 {
+                break;
+            }
+            let idx = (slot.index_plus_1 - 1) as usize;
+            if slot.hash == h && self.get(idx as u32) == s {
+                return idx as u32;
+            }
+            pos = (pos + 1) & mask;
+        }
+
+        let start = self.text.len() as u32;
+        self.text.push_str(s);
+        let end = self.text.len() as u32;
+        let idx = self.spans.len() as u32;
+        self.spans.push((start, end));
+
+        if (self.spans.len() + 1) * 2 > self.slots.len() {
+            let new_cap = (self.slots.len() * 2).max(64);
+            self.slots.clear();
+            self.slots.resize(new_cap, HashSlot::EMPTY);
+            let nmask = new_cap - 1;
+            for (i, &(st, en)) in self.spans.iter().enumerate() {
+                let ih = fnv1a_32_str(&self.text.as_bytes()[st as usize..en as usize]);
+                let mut ipos = (ih as usize) & nmask;
+                while self.slots[ipos].index_plus_1 != 0 {
+                    ipos = (ipos + 1) & nmask;
+                }
+                self.slots[ipos] = HashSlot {
+                    hash: ih,
+                    index_plus_1: (i + 1) as u32,
+                };
+            }
+        } else {
+            self.slots[pos] = HashSlot {
+                hash: h,
+                index_plus_1: idx + 1,
+            };
+        }
+        idx
+    }
+}
+
+#[inline]
+fn fnv1a_32_str(bytes: &[u8]) -> u32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+#[inline]
+fn hash_name_ver(name: &[u8], version: &[u8]) -> u32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in name {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xFF;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in version {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+#[inline]
+fn hash_work_node(
+    lock_idx: usize,
+    target: CompileTarget,
+    kind: UnitKind,
+    crate_name: &str,
+    source_path: &str,
+) -> u32 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (lock_idx as u64);
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    h ^= ((target as u8) as u64) << 8 | (kind as u8) as u64;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in crate_name.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= 0xFE;
+    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    for &b in source_path.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h >> 32) as u32) ^ (h as u32)
+}
+
+#[derive(Clone, Debug)]
+struct CargoWorkNode {
+    lock_idx: usize,
+    man_idx: usize,
+    target: CompileTarget,
+    kind: UnitKind,
+    crate_name_sym: u32,
+    source_path_sym: u32,
+    features: Vec<u32>,
+    features_sorted: Vec<u32>,
+    enabled_opts: Vec<u32>,
+    strong_feats: Vec<(u32, u32)>,
+    weak_feats: Vec<(u32, u32)>,
+    dep_nodes: Vec<u32>,
+    extern_deps: Vec<(u32, u32)>,
+    build_script: Option<u32>,
+    feat_cursor: usize,
+    strong_cursor: usize,
+    weak_cursor: usize,
+    in_work: bool,
+    explicit_dep_syms: Vec<u32>,
+    explicit_dep_computed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct WorkNodeInit<'a> {
+    lock_idx: usize,
+    man_idx: usize,
+    target: CompileTarget,
+    kind: UnitKind,
+    crate_name_sym: u32,
+    source_path: &'a str,
+}
+
+impl CargoWorkNode {
+    fn new(spec: WorkNodeInit<'_>, source_path_sym: u32, dep_len: usize) -> Self {
+        let mut dep_nodes = Vec::new();
+        dep_nodes.resize(dep_len, u32::MAX);
+        Self {
+            lock_idx: spec.lock_idx,
+            man_idx: spec.man_idx,
+            target: spec.target,
+            kind: spec.kind,
+            crate_name_sym: spec.crate_name_sym,
+            source_path_sym,
+            features: Vec::new(),
+            features_sorted: Vec::new(),
+            enabled_opts: Vec::new(),
+            strong_feats: Vec::new(),
+            weak_feats: Vec::new(),
+            dep_nodes,
+            extern_deps: Vec::new(),
+            build_script: None,
+            feat_cursor: 0,
+            strong_cursor: 0,
+            weak_cursor: 0,
+            in_work: false,
+            explicit_dep_syms: Vec::new(),
+            explicit_dep_computed: false,
+        }
+    }
+
+    fn reset(&mut self, spec: WorkNodeInit<'_>, source_path_sym: u32, dep_len: usize) {
+        self.lock_idx = spec.lock_idx;
+        self.man_idx = spec.man_idx;
+        self.target = spec.target;
+        self.kind = spec.kind;
+        self.crate_name_sym = spec.crate_name_sym;
+        self.source_path_sym = source_path_sym;
+        self.features.clear();
+        self.features_sorted.clear();
+        self.enabled_opts.clear();
+        self.strong_feats.clear();
+        self.weak_feats.clear();
+        self.dep_nodes.clear();
+        self.dep_nodes.resize(dep_len, u32::MAX);
+        self.extern_deps.clear();
+        self.build_script = None;
+        self.feat_cursor = 0;
+        self.strong_cursor = 0;
+        self.weak_cursor = 0;
+        self.in_work = false;
+        self.explicit_dep_syms.clear();
+        self.explicit_dep_computed = false;
+    }
+
+    #[inline]
+    fn add_feature(&mut self, sym: u32) -> bool {
+        if self.features_sorted.is_empty() && self.features.len() < 24 {
+            if self.features.contains(&sym) {
+                return false;
+            }
+            self.features.push(sym);
+            return true;
+        }
+        if self.features_sorted.is_empty() {
+            self.features_sorted.extend_from_slice(&self.features);
+            self.features_sorted.sort_unstable();
+        }
+        match self.features_sorted.binary_search(&sym) {
+            Ok(_) => false,
+            Err(pos) => {
+                self.features_sorted.insert(pos, sym);
+                self.features.push(sym);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn add_opt(&mut self, alias_sym: u32) -> bool {
+        if self.enabled_opts.contains(&alias_sym) {
+            false
+        } else {
+            self.enabled_opts.push(alias_sym);
+            true
+        }
+    }
+
+    #[inline]
+    fn is_opt_active(&self, alias_sym: u32) -> bool {
+        self.enabled_opts.contains(&alias_sym)
+    }
+
+    #[inline]
+    fn add_strong_feat(&mut self, alias_sym: u32, sub_sym: u32) -> bool {
+        let pair = (alias_sym, sub_sym);
+        if self.strong_feats.contains(&pair) {
+            false
+        } else {
+            self.strong_feats.push(pair);
+            true
+        }
+    }
+
+    #[inline]
+    fn add_weak_feat(&mut self, alias_sym: u32, sub_sym: u32) -> bool {
+        let pair = (alias_sym, sub_sym);
+        if self.weak_feats.contains(&pair) {
+            false
+        } else {
+            self.weak_feats.push(pair);
+            true
+        }
+    }
+
+    fn set_extern_dep(&mut self, alias_sym: u32, dst_node: u32) {
+        for (cur_alias, cur_dst) in &mut self.extern_deps {
+            if *cur_alias == alias_sym {
+                *cur_dst = dst_node;
+                return;
+            }
+        }
+        self.extern_deps.push((alias_sym, dst_node));
+    }
+}
+
+/// Reusable scratch storage for offline [`BuildGraph`] planning and steady-state zero-allocation
+/// dependency/feature unification, wave scheduling, and cache-key synthesis via
+/// [`CargoPlanScratch::plan_into_scratch`].
+#[derive(Clone, Debug)]
+pub struct CargoPlanScratch {
+    arena: StringArena,
+    man_slots: Vec<HashSlot>,
+    node_slots: Vec<HashSlot>,
+    nodes: Vec<CargoWorkNode>,
+    node_count: usize,
+    work_queue: VecDeque<u32>,
+    tmp_str: String,
+    ordered_nodes: Vec<u32>,
+    node_to_unit: Vec<UnitId>,
+    dep_items: Vec<(bool, u32, UnitId)>,
+    dep_starts: Vec<usize>,
+    dep_lens: Vec<usize>,
+    in_degree: Vec<usize>,
+    rdep_counts: Vec<usize>,
+    rdep_starts: Vec<usize>,
+    rdep_cursor: Vec<usize>,
+    rdep_targets: Vec<UnitId>,
+    current_wave: Vec<UnitId>,
+    next_wave: Vec<UnitId>,
+    wave_units: Vec<UnitId>,
+    wave_ranges: Vec<(u32, u32)>,
+    unit_waves: Vec<usize>,
+    unit_keys: Vec<[u8; 32]>,
+    feat_sort: Vec<u32>,
+    planned_units: Vec<PlannedCargoUnit>,
+    key_index: Vec<([u8; 32], UnitId)>,
+    root_unit: UnitId,
+}
+
+impl Default for CargoPlanScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn enqueue_work_node(nodes: &mut [CargoWorkNode], work_queue: &mut VecDeque<u32>, node_id: u32) {
+    let n = &mut nodes[node_id as usize];
+    if !n.in_work {
+        n.in_work = true;
+        work_queue.push_back(node_id);
+    }
+}
+
+impl CargoPlanScratch {
+    /// Creates an empty reusable cargo planner scratch workspace.
+    pub const fn new() -> Self {
+        Self {
+            arena: StringArena {
+                text: String::new(),
+                spans: Vec::new(),
+                slots: Vec::new(),
+            },
+            man_slots: Vec::new(),
+            node_slots: Vec::new(),
+            nodes: Vec::new(),
+            node_count: 0,
+            work_queue: VecDeque::new(),
+            tmp_str: String::new(),
+            ordered_nodes: Vec::new(),
+            node_to_unit: Vec::new(),
+            dep_items: Vec::new(),
+            dep_starts: Vec::new(),
+            dep_lens: Vec::new(),
+            in_degree: Vec::new(),
+            rdep_counts: Vec::new(),
+            rdep_starts: Vec::new(),
+            rdep_cursor: Vec::new(),
+            rdep_targets: Vec::new(),
+            current_wave: Vec::new(),
+            next_wave: Vec::new(),
+            wave_units: Vec::new(),
+            wave_ranges: Vec::new(),
+            unit_waves: Vec::new(),
+            unit_keys: Vec::new(),
+            feat_sort: Vec::new(),
+            planned_units: Vec::new(),
+            key_index: Vec::new(),
+            root_unit: UnitId(0),
+        }
+    }
+
+    /// Returns planned compilation units in canonical dense [`UnitId`] order.
+    pub fn planned_units(&self) -> &[PlannedCargoUnit] {
+        &self.planned_units
+    }
+
+    /// Returns the [`UnitId`]s scheduled in topological wave `wave` with zero allocations.
+    pub fn wave_slice(&self, wave: usize) -> Option<&[UnitId]> {
+        let &(start, end) = self.wave_ranges.get(wave)?;
+        self.wave_units.get(start as usize..end as usize)
+    }
+
+    /// Looks up a planned unit by 32-byte cache key with zero heap allocations.
+    pub fn find_unit_by_key(&self, key: &[u8; 32]) -> Option<UnitId> {
+        let pos = self.key_index.binary_search_by_key(key, |&(k, _)| k).ok()?;
+        Some(self.key_index[pos].1)
+    }
+
+    /// Returns reverse dependents for `unit_id` with zero heap allocations.
+    pub fn reverse_deps(&self, unit_id: UnitId) -> &[UnitId] {
+        let idx = unit_id.index();
+        if idx >= self.rdep_starts.len() {
+            return &[];
+        }
+        let st = self.rdep_starts[idx];
+        let len = self.rdep_counts[idx];
+        &self.rdep_targets[st..st + len]
+    }
+
+    /// Computes the topological rebuild cone for `changed_packages` directly into `out` with zero
+    /// steady-state heap allocations once `out` has capacity.
+    pub fn dirty_cone_into(
+        &self,
+        lockfile: &Lockfile<'_>,
+        changed_packages: &[(&str, &str)],
+        out: &mut Vec<UnitId>,
+    ) {
+        out.clear();
+        let n = self.planned_units.len();
+        if n == 0 || changed_packages.is_empty() {
+            return;
+        }
+        if n <= MAX_GRAPH_UNITS {
+            let mut bits = [0u64; MAX_GRAPH_UNITS / 64];
+            let lock_pkgs = lockfile.packages();
+            for u in &self.planned_units {
+                let pkg = &lock_pkgs[u.lock_idx];
+                if changed_packages
+                    .iter()
+                    .any(|&(name, ver)| pkg.name == name && (ver.is_empty() || pkg.version == ver))
+                {
+                    let idx = u.id.index();
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            for &uid in &self.wave_units {
+                let idx = uid.index();
+                if (bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    out.push(uid);
+                    for &dep_on_me in self.reverse_deps(uid) {
+                        let d = dep_on_me.index();
+                        bits[d >> 6] |= 1u64 << (d & 63);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolves, waves, and computes content-addressed SHA-256 cache keys across the full
+    /// build graph inside reusable `self` storage with zero steady-state heap allocations.
+    pub fn plan_into_scratch(
+        &mut self,
+        lockfile: &Lockfile<'_>,
+        packages: &[PackageSourceInput],
+        config: &BuildPlanConfig,
+    ) -> Result<CargoPlanSummary, CargoGraphError> {
+        self.plan_core(lockfile, packages, config)?;
+        let n = self.node_count;
+        self.planned_units.clear();
+        let mut ph = Sha256::new();
+        ph.update(b"CRANOS-CARGO-PLAN-V1\0");
+        ph.update((n as u64).to_le_bytes());
+        for (i, &work_idx_u32) in self.ordered_nodes.iter().enumerate() {
+            let uid = UnitId(i as u32);
+            let node = &self.nodes[work_idx_u32 as usize];
+            let wave = self.unit_waves[i];
+            let key = self.unit_keys[i];
+            self.planned_units.push(PlannedCargoUnit {
+                id: uid,
+                lock_idx: node.lock_idx,
+                target: node.target,
+                kind: node.kind,
+                wave,
+                cache_key: key,
+            });
+            ph.update(uid.0.to_le_bytes());
+            ph.update((wave as u64).to_le_bytes());
+            ph.update(key);
+        }
+        Ok(CargoPlanSummary {
+            root_unit: self.root_unit,
+            unit_count: n,
+            wave_count: self.wave_ranges.len(),
+            plan_sha256: ph.finalize().into(),
+        })
+    }
+
+    fn reset_index_and_nodes(&mut self, packages: &[PackageSourceInput]) {
+        self.arena.clear();
+        self.node_count = 0;
+        self.work_queue.clear();
+
+        let man_cap = (packages.len().max(1) * 2).next_power_of_two().max(16);
+        self.man_slots.clear();
+        self.man_slots.resize(man_cap, HashSlot::EMPTY);
+        let mmask = man_cap - 1;
+        for (idx, pkg_in) in packages.iter().enumerate() {
+            let h = hash_name_ver(
+                pkg_in.manifest.name.as_bytes(),
+                pkg_in.manifest.version.as_bytes(),
+            );
+            let mut pos = (h as usize) & mmask;
+            loop {
+                let slot = self.man_slots[pos];
+                if slot.index_plus_1 == 0 {
+                    self.man_slots[pos] = HashSlot {
+                        hash: h,
+                        index_plus_1: (idx + 1) as u32,
+                    };
+                    break;
+                }
+                let prev = (slot.index_plus_1 - 1) as usize;
+                let pm = &packages[prev].manifest;
+                if slot.hash == h
+                    && pm.name == pkg_in.manifest.name
+                    && pm.version == pkg_in.manifest.version
+                {
+                    self.man_slots[pos].index_plus_1 = (idx + 1) as u32;
+                    break;
+                }
+                pos = (pos + 1) & mmask;
+            }
+        }
+
+        let node_cap = (packages.len().max(1) * 4).next_power_of_two().max(32);
+        self.node_slots.clear();
+        self.node_slots.resize(node_cap, HashSlot::EMPTY);
+    }
+
+    #[inline]
+    fn find_manifest_idx(
+        &self,
+        packages: &[PackageSourceInput],
+        name: &str,
+        version: &str,
+    ) -> Option<usize> {
+        let mask = self.man_slots.len().checked_sub(1)?;
+        let h = hash_name_ver(name.as_bytes(), version.as_bytes());
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = self.man_slots[pos];
+            if slot.index_plus_1 == 0 {
+                return None;
+            }
+            let idx = (slot.index_plus_1 - 1) as usize;
+            let m = &packages[idx].manifest;
+            if slot.hash == h && m.name == name && m.version == version {
+                return Some(idx);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn ensure_node(
+        &mut self,
+        packages: &[PackageSourceInput],
+        spec: WorkNodeInit<'_>,
+    ) -> Result<u32, CargoGraphError> {
+        let crate_name = self.arena.get(spec.crate_name_sym);
+        let h = hash_work_node(
+            spec.lock_idx,
+            spec.target,
+            spec.kind,
+            crate_name,
+            spec.source_path,
+        );
+        let mask = self.node_slots.len() - 1;
+        let mut pos = (h as usize) & mask;
+        loop {
+            let slot = self.node_slots[pos];
+            if slot.index_plus_1 == 0 {
+                break;
+            }
+            let idx = (slot.index_plus_1 - 1) as usize;
+            let n = &self.nodes[idx];
+            if slot.hash == h
+                && n.lock_idx == spec.lock_idx
+                && n.target == spec.target
+                && n.kind == spec.kind
+                && self.arena.get(n.crate_name_sym) == crate_name
+                && self.arena.get(n.source_path_sym) == spec.source_path
+            {
+                return Ok(idx as u32);
+            }
+            pos = (pos + 1) & mask;
+        }
+
+        if self.node_count >= MAX_GRAPH_UNITS {
+            return Err(CargoGraphError::LimitExceeded {
+                kind: "build graph units",
+                limit: MAX_GRAPH_UNITS,
+            });
+        }
+
+        let source_path_sym = self.arena.intern(spec.source_path);
+        let dep_len = if spec.kind == UnitKind::BuildScript {
+            packages[spec.man_idx].manifest.build_dependencies.len()
+        } else {
+            packages[spec.man_idx].manifest.dependencies.len()
+        };
+
+        let idx = self.node_count;
+        if idx < self.nodes.len() {
+            self.nodes[idx].reset(spec, source_path_sym, dep_len);
+        } else {
+            self.nodes
+                .push(CargoWorkNode::new(spec, source_path_sym, dep_len));
+        }
+        self.node_count += 1;
+        self.enqueue(idx as u32);
+
+        if (self.node_count + 1) * 2 > self.node_slots.len() {
+            let new_cap = (self.node_slots.len() * 2).max(32);
+            self.node_slots.clear();
+            self.node_slots.resize(new_cap, HashSlot::EMPTY);
+            let nmask = new_cap - 1;
+            for i in 0..self.node_count {
+                let n = &self.nodes[i];
+                let nh = hash_work_node(
+                    n.lock_idx,
+                    n.target,
+                    n.kind,
+                    self.arena.get(n.crate_name_sym),
+                    self.arena.get(n.source_path_sym),
+                );
+                let mut npos = (nh as usize) & nmask;
+                while self.node_slots[npos].index_plus_1 != 0 {
+                    npos = (npos + 1) & nmask;
+                }
+                self.node_slots[npos] = HashSlot {
+                    hash: nh,
+                    index_plus_1: (i + 1) as u32,
+                };
+            }
+        } else {
+            self.node_slots[pos] = HashSlot {
+                hash: h,
+                index_plus_1: (idx + 1) as u32,
+            };
+        }
+
+        Ok(idx as u32)
+    }
+
+    #[inline]
+    fn enqueue(&mut self, node_id: u32) {
+        enqueue_work_node(&mut self.nodes, &mut self.work_queue, node_id);
+    }
+
+    #[inline]
+    fn intern_crate_name(&mut self, name: &str) -> u32 {
+        if !name.as_bytes().contains(&b'-') {
+            self.arena.intern(name)
+        } else {
+            normalize_crate_name_into(name, &mut self.tmp_str);
+            self.arena.intern(&self.tmp_str)
+        }
+    }
+
+    fn validate_node_feature(
+        &mut self,
+        node_id: u32,
+        manifest: &Manifest,
+        feat: &str,
+    ) -> Result<(), CargoGraphError> {
+        if manifest.features.contains_key(feat) {
+            return Ok(());
+        }
+        let is_opt = manifest
+            .dependencies
+            .iter()
+            .any(|d| d.optional && d.alias == feat);
+        if !is_opt {
+            return Err(CargoGraphError::UnknownFeature {
+                package: manifest.name.clone(),
+                feature: String::from(feat),
+            });
+        }
+        if !self.nodes[node_id as usize].explicit_dep_computed {
+            for rules in manifest.features.values() {
+                for rule in rules {
+                    if let Some(alias) = rule.strip_prefix("dep:") {
+                        let sym = self.arena.intern(alias);
+                        let list = &mut self.nodes[node_id as usize].explicit_dep_syms;
+                        if let Err(pos) = list.binary_search(&sym) {
+                            list.insert(pos, sym);
+                        }
+                    }
+                }
+            }
+            self.nodes[node_id as usize].explicit_dep_computed = true;
+        }
+        let feat_sym = self.arena.intern(feat);
+        if self.nodes[node_id as usize]
+            .explicit_dep_syms
+            .binary_search(&feat_sym)
+            .is_ok()
+        {
+            return Err(CargoGraphError::UnknownFeature {
+                package: manifest.name.clone(),
+                feature: String::from(feat),
+            });
+        }
+        Ok(())
+    }
+
+    fn add_feature_to_node(&mut self, node_id: u32, feat: &str) {
+        let sym = self.arena.intern(feat);
+        if self.nodes[node_id as usize].add_feature(sym) {
+            self.enqueue(node_id);
+        }
+    }
+
+    fn activate_dep_at(
+        &mut self,
+        lockfile: &Lockfile<'_>,
+        packages: &[PackageSourceInput],
+        node_id: u32,
+        dep_idx: usize,
+        dep: &ManifestDep,
+    ) -> Result<u32, CargoGraphError> {
+        let parent_lock_idx = self.nodes[node_id as usize].lock_idx;
+        let parent_kind = self.nodes[node_id as usize].kind;
+        let parent_target = self.nodes[node_id as usize].target;
+        let lock_pkg = &lockfile.packages()[parent_lock_idx];
+
+        let dep_lock_idx = resolve_locked_dependency(lockfile, lock_pkg, dep)?;
+        let dep_lock = &lockfile.packages()[dep_lock_idx];
+        let dep_man_idx = self
+            .find_manifest_idx(packages, dep_lock.name, dep_lock.version)
+            .ok_or_else(|| CargoGraphError::MissingManifest {
+                name: String::from(dep_lock.name),
+                version: String::from(dep_lock.version),
+            })?;
+        let dep_manifest = &packages[dep_man_idx].manifest;
+
+        let (dep_target, dep_kind) = if dep_manifest.is_proc_macro() {
+            (CompileTarget::Host, UnitKind::ProcMacro)
+        } else if parent_kind == UnitKind::BuildScript || parent_target == CompileTarget::Host {
+            (CompileTarget::Host, UnitKind::Lib)
+        } else {
+            (CompileTarget::Target, UnitKind::Lib)
+        };
+
+        let dep_crate_sym = match dep_manifest.lib.as_ref().and_then(|l| l.name.as_deref()) {
+            Some(explicit) => self.arena.intern(explicit),
+            None => self.intern_crate_name(&dep_manifest.name),
+        };
+        let dst_node = self.ensure_node(
+            packages,
+            WorkNodeInit {
+                lock_idx: dep_lock_idx,
+                man_idx: dep_man_idx,
+                target: dep_target,
+                kind: dep_kind,
+                crate_name_sym: dep_crate_sym,
+                source_path: dep_manifest.lib_path(),
+            },
+        )?;
+        self.nodes[node_id as usize].dep_nodes[dep_idx] = dst_node;
+        let extern_sym = self.intern_crate_name(&dep.alias);
+        self.nodes[node_id as usize].set_extern_dep(extern_sym, dst_node);
+
+        if dep.default_features && dep_manifest.features.contains_key("default") {
+            self.add_feature_to_node(dst_node, "default");
+        }
+        for f in &dep.features {
+            validate_feature_exists(dep_manifest, f)?;
+            self.add_feature_to_node(dst_node, f);
+        }
+
+        let alias_sym = self.arena.intern(&dep.alias);
+        let strong_len = self.nodes[node_id as usize].strong_feats.len();
+        for si in 0..strong_len {
+            let (al, sub) = self.nodes[node_id as usize].strong_feats[si];
+            if al == alias_sym {
+                validate_feature_exists(dep_manifest, self.arena.get(sub))?;
+                if self.nodes[dst_node as usize].add_feature(sub) {
+                    self.enqueue(dst_node);
+                }
+            }
+        }
+        let weak_len = self.nodes[node_id as usize].weak_feats.len();
+        for wi in 0..weak_len {
+            let (al, sub) = self.nodes[node_id as usize].weak_feats[wi];
+            if al == alias_sym {
+                validate_feature_exists(dep_manifest, self.arena.get(sub))?;
+                if self.nodes[dst_node as usize].add_feature(sub) {
+                    self.enqueue(dst_node);
+                }
+            }
+        }
+        Ok(dst_node)
+    }
+
+    fn plan_core(
+        &mut self,
+        lockfile: &Lockfile<'_>,
+        packages: &[PackageSourceInput],
+        config: &BuildPlanConfig,
+    ) -> Result<(), CargoGraphError> {
+        self.reset_index_and_nodes(packages);
+
+        let root_lock_idx = lockfile.find_package(
+            config.root_package.as_str(),
+            config.root_version.as_deref(),
+            None,
+        )?;
+        let root_lock = &lockfile.packages()[root_lock_idx];
+        let root_man_idx = self
+            .find_manifest_idx(packages, root_lock.name, root_lock.version)
+            .ok_or_else(|| CargoGraphError::MissingManifest {
+                name: String::from(root_lock.name),
+                version: String::from(root_lock.version),
+            })?;
+        let root_manifest = &packages[root_man_idx].manifest;
+
+        let (root_kind, root_crate_sym, root_source_path, root_target, root_bin_idx) =
+            if let Some(bin_name) = &config.root_bin {
+                let (b_idx, bin) = root_manifest
+                    .bins
+                    .iter()
+                    .enumerate()
+                    .find(|(_, b)| &b.name == bin_name)
+                    .ok_or_else(|| CargoGraphError::UnknownBinTarget {
+                        package: root_manifest.name.clone(),
+                        bin: bin_name.clone(),
+                    })?;
+                (
+                    UnitKind::Bin,
+                    self.intern_crate_name(&bin.name),
+                    bin.path.as_str(),
+                    CompileTarget::Target,
+                    Some(b_idx),
+                )
+            } else if root_manifest.is_proc_macro() {
+                let crate_sym = match root_manifest.lib.as_ref().and_then(|l| l.name.as_deref()) {
+                    Some(explicit) => self.arena.intern(explicit),
+                    None => self.intern_crate_name(&root_manifest.name),
+                };
+                (
+                    UnitKind::ProcMacro,
+                    crate_sym,
+                    root_manifest.lib_path(),
+                    CompileTarget::Host,
+                    None,
+                )
+            } else {
+                let crate_sym = match root_manifest.lib.as_ref().and_then(|l| l.name.as_deref()) {
+                    Some(explicit) => self.arena.intern(explicit),
+                    None => self.intern_crate_name(&root_manifest.name),
+                };
+                (
+                    UnitKind::Lib,
+                    crate_sym,
+                    root_manifest.lib_path(),
+                    CompileTarget::Target,
+                    None,
+                )
+            };
+
+        let root_node = self.ensure_node(
+            packages,
+            WorkNodeInit {
+                lock_idx: root_lock_idx,
+                man_idx: root_man_idx,
+                target: root_target,
+                kind: root_kind,
+                crate_name_sym: root_crate_sym,
+                source_path: root_source_path,
+            },
+        )?;
+        if config.use_default_features && root_manifest.features.contains_key("default") {
+            self.add_feature_to_node(root_node, "default");
+        }
+        for feat in &config.root_features {
+            self.validate_node_feature(root_node, root_manifest, feat)?;
+            self.add_feature_to_node(root_node, feat);
+        }
+        if let Some(b_idx) = root_bin_idx {
+            for feat in &root_manifest.bins[b_idx].required_features {
+                self.validate_node_feature(root_node, root_manifest, feat)?;
+                self.add_feature_to_node(root_node, feat);
+            }
+        }
+
+        // Worklist Resolver-2 host/target reachability + incremental feature propagation.
+        while let Some(node_id) = self.work_queue.pop_front() {
+            self.nodes[node_id as usize].in_work = false;
+            let (man_idx, lock_idx, kind) = {
+                let n = &self.nodes[node_id as usize];
+                (n.man_idx, n.lock_idx, n.kind)
+            };
+            let pkg_input = &packages[man_idx];
+            let manifest = &pkg_input.manifest;
+
+            if kind != UnitKind::BuildScript {
+                while self.nodes[node_id as usize].feat_cursor
+                    < self.nodes[node_id as usize].features.len()
+                {
+                    let cur = self.nodes[node_id as usize].feat_cursor;
+                    let feat_sym = self.nodes[node_id as usize].features[cur];
+                    self.nodes[node_id as usize].feat_cursor = cur + 1;
+                    let feat_str = self.arena.get(feat_sym);
+                    if let Some((_k, rules)) = manifest.features.get_key_value(feat_str) {
+                        for rule in rules {
+                            if let Some(dep_alias) = rule.strip_prefix("dep:") {
+                                ensure_normal_dep_exists(manifest, dep_alias)?;
+                                let al_sym = self.arena.intern(dep_alias);
+                                self.nodes[node_id as usize].add_opt(al_sym);
+                            } else if let Some((dep_alias, sub_feat)) = rule.split_once("?/") {
+                                ensure_normal_dep_exists(manifest, dep_alias)?;
+                                let al_sym = self.arena.intern(dep_alias);
+                                let sub_sym = self.arena.intern(sub_feat);
+                                self.nodes[node_id as usize].add_weak_feat(al_sym, sub_sym);
+                            } else if let Some((dep_alias, sub_feat)) = rule.split_once('/') {
+                                ensure_normal_dep_exists(manifest, dep_alias)?;
+                                let al_sym = self.arena.intern(dep_alias);
+                                let sub_sym = self.arena.intern(sub_feat);
+                                self.nodes[node_id as usize].add_opt(al_sym);
+                                self.nodes[node_id as usize].add_strong_feat(al_sym, sub_sym);
+                            } else {
+                                self.validate_node_feature(node_id, manifest, rule)?;
+                                let rule_sym = self.arena.intern(rule);
+                                self.nodes[node_id as usize].add_feature(rule_sym);
+                            }
+                        }
+                    } else if manifest
+                        .dependencies
+                        .iter()
+                        .any(|d| d.optional && d.alias == feat_str)
+                    {
+                        self.nodes[node_id as usize].add_opt(feat_sym);
+                    } else {
+                        return Err(CargoGraphError::UnknownFeature {
+                            package: manifest.name.clone(),
+                            feature: String::from(feat_str),
+                        });
+                    }
+                }
+
+                if self.nodes[node_id as usize].build_script.is_none()
+                    && let Some(script_path) = resolve_build_script_path_str(pkg_input)
+                {
+                    let crate_name_sym = self.arena.intern("build_script_build");
+                    let bs_node = self.ensure_node(
+                        packages,
+                        WorkNodeInit {
+                            lock_idx,
+                            man_idx,
+                            target: CompileTarget::Host,
+                            kind: UnitKind::BuildScript,
+                            crate_name_sym,
+                            source_path: script_path,
+                        },
+                    )?;
+                    self.nodes[node_id as usize].build_script = Some(bs_node);
+                }
+            }
+
+            let dep_list = if kind == UnitKind::BuildScript {
+                &manifest.build_dependencies
+            } else {
+                &manifest.dependencies
+            };
+            for (dep_idx, dep) in dep_list.iter().enumerate() {
+                if self.nodes[node_id as usize].dep_nodes[dep_idx] != u32::MAX {
+                    continue;
+                }
+                if dep.optional {
+                    let al_sym = self.arena.intern(&dep.alias);
+                    if !self.nodes[node_id as usize].is_opt_active(al_sym) {
+                        continue;
+                    }
+                }
+                self.activate_dep_at(lockfile, packages, node_id, dep_idx, dep)?;
+            }
+
+            let strong_start = self.nodes[node_id as usize].strong_cursor;
+            let strong_end = self.nodes[node_id as usize].strong_feats.len();
+            if strong_start < strong_end {
+                for si in strong_start..strong_end {
+                    let (al_sym, sub_sym) = self.nodes[node_id as usize].strong_feats[si];
+                    self.forward_feat_to_active_dep(packages, node_id, dep_list, al_sym, sub_sym)?;
+                }
+                self.nodes[node_id as usize].strong_cursor = strong_end;
+            }
+            let weak_start = self.nodes[node_id as usize].weak_cursor;
+            let weak_end = self.nodes[node_id as usize].weak_feats.len();
+            if weak_start < weak_end {
+                for wi in weak_start..weak_end {
+                    let (al_sym, sub_sym) = self.nodes[node_id as usize].weak_feats[wi];
+                    self.forward_feat_to_active_dep(packages, node_id, dep_list, al_sym, sub_sym)?;
+                }
+                self.nodes[node_id as usize].weak_cursor = weak_end;
+            }
+        }
+
+        let n = self.node_count;
+        self.ordered_nodes.clear();
+        for i in 0..n {
+            self.ordered_nodes.push(i as u32);
+        }
+        let lock_pkgs = lockfile.packages();
+        let nodes_ref = &self.nodes;
+        let arena_ref = &self.arena;
+        self.ordered_nodes.sort_unstable_by(|&a, &b| {
+            let na = &nodes_ref[a as usize];
+            let nb = &nodes_ref[b as usize];
+            let pa = &lock_pkgs[na.lock_idx];
+            let pb = &lock_pkgs[nb.lock_idx];
+            pa.name
+                .cmp(pb.name)
+                .then_with(|| pa.version.cmp(pb.version))
+                .then_with(|| na.target.cmp(&nb.target))
+                .then_with(|| na.kind.cmp(&nb.kind))
+                .then_with(|| {
+                    arena_ref
+                        .get(na.crate_name_sym)
+                        .cmp(arena_ref.get(nb.crate_name_sym))
+                })
+                .then_with(|| {
+                    arena_ref
+                        .get(na.source_path_sym)
+                        .cmp(arena_ref.get(nb.source_path_sym))
+                })
+        });
+
+        self.node_to_unit.clear();
+        self.node_to_unit.resize(n, UnitId(0));
+        for (unit_idx, &work_idx) in self.ordered_nodes.iter().enumerate() {
+            self.node_to_unit[work_idx as usize] = UnitId(unit_idx as u32);
+        }
+        self.root_unit = self.node_to_unit[root_node as usize];
+
+        self.dep_items.clear();
+        self.dep_starts.clear();
+        self.dep_lens.clear();
+        self.in_degree.clear();
+        self.rdep_counts.clear();
+        self.rdep_counts.resize(n, 0);
+
+        for &work_idx in &self.ordered_nodes {
+            let node = &self.nodes[work_idx as usize];
+            let start = self.dep_items.len();
+            self.dep_starts.push(start);
+            if let Some(bs_work) = node.build_script {
+                self.dep_items
+                    .push((true, u32::MAX, self.node_to_unit[bs_work as usize]));
+            }
+            for &(alias_sym, dst_work) in &node.extern_deps {
+                self.dep_items
+                    .push((false, alias_sym, self.node_to_unit[dst_work as usize]));
+            }
+            let end = self.dep_items.len();
+            self.dep_lens.push(end - start);
+            self.dep_items[start..end].sort_unstable_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| {
+                        let ea = if a.1 == u32::MAX {
+                            ""
+                        } else {
+                            self.arena.get(a.1)
+                        };
+                        let eb = if b.1 == u32::MAX {
+                            ""
+                        } else {
+                            self.arena.get(b.1)
+                        };
+                        ea.cmp(eb)
+                    })
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+
+            let mut deg = 0usize;
+            for k in start..end {
+                let dep_id = self.dep_items[k].2;
+                let seen_before = self.dep_items[start..k].iter().any(|x| x.2 == dep_id);
+                if !seen_before {
+                    deg += 1;
+                    self.rdep_counts[dep_id.index()] += 1;
+                }
+            }
+            self.in_degree.push(deg);
+        }
+
+        self.rdep_starts.clear();
+        let mut total_rdeps = 0usize;
+        for &c in &self.rdep_counts {
+            self.rdep_starts.push(total_rdeps);
+            total_rdeps += c;
+        }
+        self.rdep_cursor.clear();
+        self.rdep_cursor.extend_from_slice(&self.rdep_starts);
+        self.rdep_targets.clear();
+        self.rdep_targets.resize(total_rdeps, UnitId(0));
+        for i in 0..n {
+            let st = self.dep_starts[i];
+            let en = st + self.dep_lens[i];
+            let uid = UnitId(i as u32);
+            for k in st..en {
+                let dep_id = self.dep_items[k].2;
+                let dup = self.dep_items[st..k].iter().any(|x| x.2 == dep_id);
+                if !dup {
+                    let pos = self.rdep_cursor[dep_id.index()];
+                    self.rdep_cursor[dep_id.index()] = pos + 1;
+                    self.rdep_targets[pos] = uid;
+                }
+            }
+        }
+
+        self.current_wave.clear();
+        for i in 0..n {
+            if self.in_degree[i] == 0 {
+                self.current_wave.push(UnitId(i as u32));
+            }
+        }
+        if self.current_wave.capacity() < n {
+            let need = n - self.current_wave.capacity();
+            self.current_wave.reserve(need);
+        }
+        if self.next_wave.capacity() < n {
+            let need = n - self.next_wave.capacity();
+            self.next_wave.reserve(need);
+        }
+        self.wave_units.clear();
+        self.wave_ranges.clear();
+        self.unit_waves.clear();
+        self.unit_waves.resize(n, 0);
+        let mut wave_idx = 0usize;
+
+        while !self.current_wave.is_empty() {
+            self.current_wave.sort_unstable();
+            let start = self.wave_units.len() as u32;
+            self.next_wave.clear();
+            for wi in 0..self.current_wave.len() {
+                let uid = self.current_wave[wi];
+                self.unit_waves[uid.index()] = wave_idx;
+                self.wave_units.push(uid);
+                let rst = self.rdep_starts[uid.index()];
+                let rlen = self.rdep_counts[uid.index()];
+                for ri in rst..rst + rlen {
+                    let dependent = self.rdep_targets[ri];
+                    let deg = &mut self.in_degree[dependent.index()];
+                    *deg -= 1;
+                    if *deg == 0 {
+                        self.next_wave.push(dependent);
+                    }
+                }
+            }
+            let end = self.wave_units.len() as u32;
+            self.wave_ranges.push((start, end));
+            core::mem::swap(&mut self.current_wave, &mut self.next_wave);
+            wave_idx += 1;
+        }
+
+        if self.wave_units.len() < n {
+            let cycle = self.extract_cycle_labels(lockfile);
+            return Err(CargoGraphError::DependencyCycle { cycle });
+        }
+
+        self.unit_keys.clear();
+        self.unit_keys.resize(n, [0u8; 32]);
+        for wi in 0..self.wave_units.len() {
+            let uid = self.wave_units[wi];
+            let idx = uid.index();
+            let work_idx = self.ordered_nodes[idx] as usize;
+            let node = &self.nodes[work_idx];
+            let lock_pkg = &lock_pkgs[node.lock_idx];
+            let pkg_in = &packages[node.man_idx];
+            let manifest = &pkg_in.manifest;
+            let target_triple = match node.target {
+                CompileTarget::Host => config.host_triple.as_str(),
+                CompileTarget::Target => config.target_triple.as_str(),
+            };
+
+            self.feat_sort.clear();
+            self.feat_sort.extend_from_slice(&node.features);
+            self.feat_sort
+                .sort_unstable_by(|&a, &b| self.arena.get(a).cmp(self.arena.get(b)));
+
+            let mut hasher = Sha256::new();
+            hasher.update(CACHE_KEY_DOMAIN);
+            hasher.update(config.rustc_fingerprint);
+            hash_len_str(&mut hasher, target_triple);
+            hash_len_str(&mut hasher, node.target.as_str());
+            hash_len_str(&mut hasher, node.kind.as_str());
+            hash_len_str(&mut hasher, lock_pkg.name);
+            hash_len_str(&mut hasher, lock_pkg.version);
+            hash_len_str(&mut hasher, self.arena.get(node.crate_name_sym));
+            hash_len_str(&mut hasher, self.arena.get(node.source_path_sym));
+            hash_len_str(&mut hasher, &manifest.edition);
+            hash_len_str(&mut hasher, &config.opt_level);
+            hasher.update([u8::from(
+                node.target == CompileTarget::Target && config.panic_abort,
+            )]);
+            if node.target == CompileTarget::Target && node.kind == UnitKind::Bin {
+                hash_len_str(&mut hasher, config.linker.as_deref().unwrap_or(""));
+            }
+            hasher.update(pkg_in.source_tree_sha256);
+            hash_len_str(&mut hasher, lock_pkg.checksum.unwrap_or(""));
+
+            hasher.update((self.feat_sort.len() as u64).to_le_bytes());
+            for &fsym in &self.feat_sort {
+                hash_len_str(&mut hasher, self.arena.get(fsym));
+            }
+
+            let dst_st = self.dep_starts[idx];
+            let dst_en = dst_st + self.dep_lens[idx];
+            hasher.update(((dst_en - dst_st) as u64).to_le_bytes());
+            for &(is_bs, al_sym, dep_uid) in &self.dep_items[dst_st..dst_en] {
+                hasher.update([u8::from(is_bs)]);
+                let ext_name = if al_sym == u32::MAX {
+                    ""
+                } else {
+                    self.arena.get(al_sym)
+                };
+                hash_len_str(&mut hasher, ext_name);
+                hasher.update(self.unit_keys[dep_uid.index()]);
+            }
+
+            self.unit_keys[idx] = hasher.finalize().into();
+        }
+
+        self.key_index.clear();
+        for i in 0..n {
+            self.key_index.push((self.unit_keys[i], UnitId(i as u32)));
+        }
+        self.key_index
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        Ok(())
+    }
+
+    fn forward_feat_to_active_dep(
+        &mut self,
+        packages: &[PackageSourceInput],
+        node_id: u32,
+        dep_list: &[ManifestDep],
+        alias_sym: u32,
+        sub_sym: u32,
+    ) -> Result<(), CargoGraphError> {
+        let alias = self.arena.get(alias_sym);
+        let sub = self.arena.get(sub_sym);
+        for (dep_idx, dep) in dep_list.iter().enumerate() {
+            if dep.alias == alias {
+                let dst_node = self.nodes[node_id as usize].dep_nodes[dep_idx];
+                if dst_node != u32::MAX {
+                    let dst_man_idx = self.nodes[dst_node as usize].man_idx;
+                    let dep_manifest = &packages[dst_man_idx].manifest;
+                    validate_feature_exists(dep_manifest, sub)?;
+                    if self.nodes[dst_node as usize].add_feature(sub_sym) {
+                        enqueue_work_node(&mut self.nodes, &mut self.work_queue, dst_node);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_cycle_labels(&self, lockfile: &Lockfile<'_>) -> Vec<String> {
+        let n = self.node_count;
+        let mut color = vec![0u8; n];
+        let mut stack = Vec::new();
+        let lock_pkgs = lockfile.packages();
+        for start in 0..n {
+            if self.in_degree[start] == 0 || color[start] != 0 {
+                continue;
+            }
+            if let Some(cycle_ids) = self.dfs_find_cycle(start, &mut color, &mut stack) {
+                return cycle_ids
+                    .into_iter()
+                    .map(|id| {
+                        let node = &self.nodes[self.ordered_nodes[id] as usize];
+                        let pkg = &lock_pkgs[node.lock_idx];
+                        format!(
+                            "{} {} ({}, {})",
+                            pkg.name,
+                            pkg.version,
+                            node.target.as_str(),
+                            node.kind.as_str()
+                        )
+                    })
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    fn dfs_find_cycle(
+        &self,
+        u: usize,
+        color: &mut [u8],
+        stack: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        color[u] = 1;
+        stack.push(u);
+        let st = self.dep_starts[u];
+        let en = st + self.dep_lens[u];
+        for k in st..en {
+            let v = self.dep_items[k].2.index();
+            if self.in_degree[v] == 0 {
+                continue;
+            }
+            if color[v] == 1 {
+                let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+                let mut cycle = stack[pos..].to_vec();
+                cycle.push(v);
+                return Some(cycle);
+            }
+            if color[v] == 0
+                && let Some(found) = self.dfs_find_cycle(v, color, stack)
+            {
+                return Some(found);
+            }
+        }
+        stack.pop();
+        color[u] = 2;
+        None
+    }
 }
 
 /// Planned, topologically waved, content-addressed offline build graph.
@@ -1305,386 +2971,56 @@ impl BuildGraph {
         packages: &[PackageSourceInput],
         config: &BuildPlanConfig,
     ) -> Result<Self, CargoGraphError> {
-        // Index supplied manifests by `(name, version)` -> index into `packages`.
-        let mut manifest_index: BTreeMap<(&str, &str), usize> = BTreeMap::new();
-        for (idx, pkg_in) in packages.iter().enumerate() {
-            manifest_index.insert(
-                (
-                    pkg_in.manifest.name.as_str(),
-                    pkg_in.manifest.version.as_str(),
-                ),
-                idx,
-            );
-        }
+        let mut scratch = CargoPlanScratch::new();
+        Self::plan_with_scratch(lockfile, packages, config, &mut scratch)
+    }
 
-        let root_lock_idx = lockfile.find_package(
-            config.root_package.as_str(),
-            config.root_version.as_deref(),
-            None,
-        )?;
-        let root_lock = &lockfile.packages()[root_lock_idx];
-        let root_man_idx = *manifest_index
-            .get(&(root_lock.name, root_lock.version))
-            .ok_or_else(|| CargoGraphError::MissingManifest {
-                name: String::from(root_lock.name),
-                version: String::from(root_lock.version),
-            })?;
-        let root_manifest = &packages[root_man_idx].manifest;
+    /// Plans a complete [`BuildGraph`] reusing planner buffers in `scratch`.
+    pub fn plan_with_scratch(
+        lockfile: &Lockfile<'_>,
+        packages: &[PackageSourceInput],
+        config: &BuildPlanConfig,
+        scratch: &mut CargoPlanScratch,
+    ) -> Result<Self, CargoGraphError> {
+        scratch.plan_core(lockfile, packages, config)?;
 
-        let (root_kind, root_crate_name, root_source_path, root_target, bin_required_feats) =
-            if let Some(bin_name) = &config.root_bin {
-                let bin = root_manifest
-                    .bins
-                    .iter()
-                    .find(|b| &b.name == bin_name)
-                    .ok_or_else(|| CargoGraphError::UnknownBinTarget {
-                        package: root_manifest.name.clone(),
-                        bin: bin_name.clone(),
-                    })?;
-                (
-                    UnitKind::Bin,
-                    normalize_crate_name(&bin.name),
-                    bin.path.clone(),
-                    CompileTarget::Target,
-                    bin.required_features.clone(),
-                )
-            } else if root_manifest.is_proc_macro() {
-                (
-                    UnitKind::ProcMacro,
-                    root_manifest.lib_crate_name(),
-                    String::from(root_manifest.lib_path()),
-                    CompileTarget::Host,
-                    Vec::new(),
-                )
-            } else {
-                (
-                    UnitKind::Lib,
-                    root_manifest.lib_crate_name(),
-                    String::from(root_manifest.lib_path()),
-                    CompileTarget::Target,
-                    Vec::new(),
-                )
-            };
+        let n = scratch.node_count;
+        let lock_pkgs = lockfile.packages();
+        let mut units = Vec::with_capacity(n);
+        let mut rdeps = Vec::with_capacity(n);
 
-        let root_key = NodeKey {
-            lock_idx: root_lock_idx,
-            target: root_target,
-            kind: root_kind,
-            crate_name: root_crate_name,
-            source_path: root_source_path,
-        };
-
-        let mut nodes: BTreeMap<NodeKey, NodeWorkState> = BTreeMap::new();
-        {
-            let root_state = NodeWorkState::new(root_man_idx);
-            nodes.insert(root_key.clone(), root_state);
-            let st = nodes.get_mut(&root_key).unwrap();
-            if config.use_default_features && root_manifest.features.contains_key("default") {
-                st.features.insert(String::from("default"));
-            }
-            for feat in &config.root_features {
-                validate_feature_exists(root_manifest, feat)?;
-                st.features.insert(feat.clone());
-            }
-            for feat in &bin_required_feats {
-                validate_feature_exists(root_manifest, feat)?;
-                st.features.insert(feat.clone());
-            }
-        }
-
-        // Fixed-point Resolver-2 host/target reachability + feature unification loop.
-        for _iter in 0..MAX_FEATURE_PROPAGATION_ITERS {
-            let mut changed = false;
-            let keys: Vec<NodeKey> = nodes.keys().cloned().collect();
-
-            for key in keys {
-                let man_idx = nodes[&key].manifest_idx;
-                let pkg_input = &packages[man_idx];
-                let manifest = &pkg_input.manifest;
-                let lock_pkg = &lockfile.packages()[key.lock_idx];
-
-                // 1. Expand local feature expressions on non-build-script units.
-                let mut strong_dep_feats: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-                if key.kind != UnitKind::BuildScript {
-                    loop {
-                        let current_feats: Vec<String> =
-                            nodes[&key].features.iter().cloned().collect();
-                        let mut local_added = false;
-                        for feat in current_feats {
-                            if let Some(rules) = manifest.features.get(&feat) {
-                                for rule in rules {
-                                    if let Some(dep_alias) = rule.strip_prefix("dep:") {
-                                        ensure_normal_dep_exists(manifest, dep_alias)?;
-                                        if nodes
-                                            .get_mut(&key)
-                                            .unwrap()
-                                            .enabled_optional_deps
-                                            .insert(String::from(dep_alias))
-                                        {
-                                            changed = true;
-                                            local_added = true;
-                                        }
-                                    } else if let Some((dep_alias, sub_feat)) =
-                                        rule.split_once("?/")
-                                    {
-                                        ensure_normal_dep_exists(manifest, dep_alias)?;
-                                        if nodes
-                                            .get_mut(&key)
-                                            .unwrap()
-                                            .weak_dep_features
-                                            .entry(String::from(dep_alias))
-                                            .or_default()
-                                            .insert(String::from(sub_feat))
-                                        {
-                                            changed = true;
-                                        }
-                                    } else if let Some((dep_alias, sub_feat)) = rule.split_once('/')
-                                    {
-                                        ensure_normal_dep_exists(manifest, dep_alias)?;
-                                        if nodes
-                                            .get_mut(&key)
-                                            .unwrap()
-                                            .enabled_optional_deps
-                                            .insert(String::from(dep_alias))
-                                        {
-                                            changed = true;
-                                            local_added = true;
-                                        }
-                                        strong_dep_feats
-                                            .entry(String::from(dep_alias))
-                                            .or_default()
-                                            .insert(String::from(sub_feat));
-                                    } else {
-                                        validate_feature_exists(manifest, rule)?;
-                                        if nodes
-                                            .get_mut(&key)
-                                            .unwrap()
-                                            .features
-                                            .insert(rule.clone())
-                                        {
-                                            changed = true;
-                                            local_added = true;
-                                        }
-                                    }
-                                }
-                            } else if manifest
-                                .dependencies
-                                .iter()
-                                .any(|d| d.optional && d.alias == feat)
-                            {
-                                // Implicit Cargo feature matching an optional dependency name.
-                                if nodes
-                                    .get_mut(&key)
-                                    .unwrap()
-                                    .enabled_optional_deps
-                                    .insert(feat)
-                                {
-                                    changed = true;
-                                    local_added = true;
-                                }
-                            } else {
-                                return Err(CargoGraphError::UnknownFeature {
-                                    package: manifest.name.clone(),
-                                    feature: feat,
-                                });
-                            }
-                        }
-                        if !local_added {
-                            break;
-                        }
-                    }
-
-                    // 2. Attach host `build.rs` unit if package has a build script.
-                    if let Some(script_path) = resolve_build_script_path(pkg_input) {
-                        let bs_key = NodeKey {
-                            lock_idx: key.lock_idx,
-                            target: CompileTarget::Host,
-                            kind: UnitKind::BuildScript,
-                            crate_name: String::from("build_script_build"),
-                            source_path: script_path,
-                        };
-                        if !nodes.contains_key(&bs_key) {
-                            if nodes.len() >= MAX_GRAPH_UNITS {
-                                return Err(CargoGraphError::LimitExceeded {
-                                    kind: "build graph units",
-                                    limit: MAX_GRAPH_UNITS,
-                                });
-                            }
-                            nodes.insert(bs_key.clone(), NodeWorkState::new(man_idx));
-                            changed = true;
-                        }
-                        if nodes.get_mut(&key).unwrap().build_script.as_ref() != Some(&bs_key) {
-                            nodes.get_mut(&key).unwrap().build_script = Some(bs_key);
-                            changed = true;
-                        }
-                    }
-                }
-
-                // 3. Resolve outgoing dependencies (build-dependencies for BuildScript, normal
-                //    dependencies for Lib / ProcMacro / Bin).
-                let dep_list = if key.kind == UnitKind::BuildScript {
-                    &manifest.build_dependencies
-                } else {
-                    &manifest.dependencies
-                };
-                let enabled_opt = nodes[&key].enabled_optional_deps.clone();
-                let weak_map = nodes[&key].weak_dep_features.clone();
-
-                for dep in dep_list {
-                    if dep.optional && !enabled_opt.contains(&dep.alias) {
-                        continue;
-                    }
-                    let dep_lock_idx = resolve_locked_dependency(lockfile, lock_pkg, dep)?;
-                    let dep_lock = &lockfile.packages()[dep_lock_idx];
-                    let dep_man_idx = *manifest_index
-                        .get(&(dep_lock.name, dep_lock.version))
-                        .ok_or_else(|| CargoGraphError::MissingManifest {
-                            name: String::from(dep_lock.name),
-                            version: String::from(dep_lock.version),
-                        })?;
-                    let dep_manifest = &packages[dep_man_idx].manifest;
-
-                    let (dep_target, dep_kind) = if dep_manifest.is_proc_macro() {
-                        (CompileTarget::Host, UnitKind::ProcMacro)
-                    } else if key.kind == UnitKind::BuildScript || key.target == CompileTarget::Host
-                    {
-                        (CompileTarget::Host, UnitKind::Lib)
-                    } else {
-                        (CompileTarget::Target, UnitKind::Lib)
-                    };
-
-                    let dep_key = NodeKey {
-                        lock_idx: dep_lock_idx,
-                        target: dep_target,
-                        kind: dep_kind,
-                        crate_name: dep_manifest.lib_crate_name(),
-                        source_path: String::from(dep_manifest.lib_path()),
-                    };
-                    if !nodes.contains_key(&dep_key) {
-                        if nodes.len() >= MAX_GRAPH_UNITS {
-                            return Err(CargoGraphError::LimitExceeded {
-                                kind: "build graph units",
-                                limit: MAX_GRAPH_UNITS,
-                            });
-                        }
-                        nodes.insert(dep_key.clone(), NodeWorkState::new(dep_man_idx));
-                        changed = true;
-                    }
-
-                    let extern_alias = normalize_crate_name(&dep.alias);
-                    let edge_changed = nodes
-                        .get_mut(&key)
-                        .unwrap()
-                        .extern_deps
-                        .insert(extern_alias, dep_key.clone())
-                        .as_ref()
-                        != Some(&dep_key);
-                    if edge_changed {
-                        changed = true;
-                    }
-
-                    // Propagate dependency features (default + explicit + strong + weak).
-                    let dep_state = nodes.get_mut(&dep_key).unwrap();
-                    if dep.default_features
-                        && dep_manifest.features.contains_key("default")
-                        && dep_state.features.insert(String::from("default"))
-                    {
-                        changed = true;
-                    }
-                    for f in &dep.features {
-                        validate_feature_exists(dep_manifest, f)?;
-                        if dep_state.features.insert(f.clone()) {
-                            changed = true;
-                        }
-                    }
-                    if let Some(strongs) = strong_dep_feats.get(&dep.alias) {
-                        for f in strongs {
-                            validate_feature_exists(dep_manifest, f)?;
-                            if dep_state.features.insert(f.clone()) {
-                                changed = true;
-                            }
-                        }
-                    }
-                    if let Some(weaks) = weak_map.get(&dep.alias) {
-                        for f in weaks {
-                            validate_feature_exists(dep_manifest, f)?;
-                            if dep_state.features.insert(f.clone()) {
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !changed {
-                break;
-            }
-        }
-
-        // Assign canonical dense UnitIds sorted by `(pkg.name, pkg.version, target, kind, crate_name)`.
-        let mut ordered_keys: Vec<NodeKey> = nodes.keys().cloned().collect();
-        ordered_keys.sort_by(|a, b| {
-            let pa = &lockfile.packages()[a.lock_idx];
-            let pb = &lockfile.packages()[b.lock_idx];
-            pa.name
-                .cmp(pb.name)
-                .then_with(|| pa.version.cmp(pb.version))
-                .then_with(|| a.target.cmp(&b.target))
-                .then_with(|| a.kind.cmp(&b.kind))
-                .then_with(|| a.crate_name.cmp(&b.crate_name))
-        });
-
-        let mut key_to_id: BTreeMap<NodeKey, UnitId> = BTreeMap::new();
-        for (i, k) in ordered_keys.iter().enumerate() {
-            key_to_id.insert(k.clone(), UnitId(i as u32));
-        }
-
-        let unit_count = ordered_keys.len();
-        let mut units: Vec<BuildUnit> = Vec::with_capacity(unit_count);
-        let mut rdeps: Vec<Vec<UnitId>> = vec![Vec::new(); unit_count];
-        let mut in_degree: Vec<usize> = vec![0usize; unit_count];
-
-        for (i, key) in ordered_keys.iter().enumerate() {
+        for (i, &work_idx_u32) in scratch.ordered_nodes.iter().enumerate() {
             let uid = UnitId(i as u32);
-            let st = &nodes[key];
-            let lock_pkg = &lockfile.packages()[key.lock_idx];
-            let manifest = &packages[st.manifest_idx].manifest;
+            let node = &scratch.nodes[work_idx_u32 as usize];
+            let lock_pkg = &lock_pkgs[node.lock_idx];
+            let manifest = &packages[node.man_idx].manifest;
 
-            let mut deps: Vec<UnitDep> = Vec::new();
-            let mut seen_prereq: BTreeSet<UnitId> = BTreeSet::new();
-
-            if let Some(bs_key) = &st.build_script {
-                let bs_id = key_to_id[bs_key];
-                deps.push(UnitDep {
-                    extern_name: String::new(),
-                    unit_id: bs_id,
-                    is_build_script: true,
-                });
-                if seen_prereq.insert(bs_id) {
-                    in_degree[i] += 1;
-                    rdeps[bs_id.index()].push(uid);
-                }
+            scratch.feat_sort.clear();
+            scratch.feat_sort.extend_from_slice(&node.features);
+            scratch
+                .feat_sort
+                .sort_unstable_by(|&a, &b| scratch.arena.get(a).cmp(scratch.arena.get(b)));
+            let mut features = Vec::with_capacity(scratch.feat_sort.len());
+            for &fsym in &scratch.feat_sort {
+                features.push(String::from(scratch.arena.get(fsym)));
             }
-            for (extern_name, dep_key) in &st.extern_deps {
-                let dep_id = key_to_id[dep_key];
-                deps.push(UnitDep {
-                    extern_name: extern_name.clone(),
-                    unit_id: dep_id,
-                    is_build_script: false,
-                });
-                if seen_prereq.insert(dep_id) {
-                    in_degree[i] += 1;
-                    rdeps[dep_id.index()].push(uid);
-                }
-            }
-            deps.sort_by(|a, b| {
-                a.is_build_script
-                    .cmp(&b.is_build_script)
-                    .then_with(|| a.extern_name.cmp(&b.extern_name))
-                    .then_with(|| a.unit_id.cmp(&b.unit_id))
-            });
 
-            let target_triple = match key.target {
+            let dst_st = scratch.dep_starts[i];
+            let dst_en = dst_st + scratch.dep_lens[i];
+            let mut deps = Vec::with_capacity(dst_en - dst_st);
+            for &(is_bs, al_sym, dep_uid) in &scratch.dep_items[dst_st..dst_en] {
+                deps.push(UnitDep {
+                    extern_name: if al_sym == u32::MAX {
+                        String::new()
+                    } else {
+                        String::from(scratch.arena.get(al_sym))
+                    },
+                    unit_id: dep_uid,
+                    is_build_script: is_bs,
+                });
+            }
+
+            let target_triple = match node.target {
                 CompileTarget::Host => config.host_triple.clone(),
                 CompileTarget::Target => config.target_triple.clone(),
             };
@@ -1692,85 +3028,33 @@ impl BuildGraph {
             units.push(BuildUnit {
                 id: uid,
                 package: PackageId::new(lock_pkg.name, lock_pkg.version),
-                crate_name: key.crate_name.clone(),
-                source_path: key.source_path.clone(),
+                crate_name: String::from(scratch.arena.get(node.crate_name_sym)),
+                source_path: String::from(scratch.arena.get(node.source_path_sym)),
                 edition: manifest.edition.clone(),
-                target: key.target,
+                target: node.target,
                 target_triple,
-                kind: key.kind,
-                features: st.features.iter().cloned().collect(),
+                kind: node.kind,
+                features,
                 deps,
-                cache_key: [0u8; 32],
-                wave: 0,
+                cache_key: scratch.unit_keys[i],
+                wave: scratch.unit_waves[i],
             });
+
+            let rst = scratch.rdep_starts[i];
+            let rlen = scratch.rdep_counts[i];
+            rdeps.push(scratch.rdep_targets[rst..rst + rlen].to_vec());
         }
-        for rev in &mut rdeps {
-            rev.sort_unstable();
-            rev.dedup();
-        }
-
-        // Kahn topological wave scheduling with deterministic ascending UnitId ordering.
-        let mut current_wave: Vec<UnitId> = (0..unit_count)
-            .filter(|&i| in_degree[i] == 0)
-            .map(|i| UnitId(i as u32))
-            .collect();
-        let mut wave_units: Vec<UnitId> = Vec::with_capacity(unit_count);
-        let mut wave_ranges: Vec<(u32, u32)> = Vec::new();
-        let mut wave_idx = 0usize;
-
-        while !current_wave.is_empty() {
-            current_wave.sort_unstable();
-            let start = wave_units.len() as u32;
-            let mut next_wave: Vec<UnitId> = Vec::new();
-            for &uid in &current_wave {
-                units[uid.index()].wave = wave_idx;
-                wave_units.push(uid);
-                for &dependent in &rdeps[uid.index()] {
-                    let deg = &mut in_degree[dependent.index()];
-                    *deg -= 1;
-                    if *deg == 0 {
-                        next_wave.push(dependent);
-                    }
-                }
-            }
-            let end = wave_units.len() as u32;
-            wave_ranges.push((start, end));
-            current_wave = next_wave;
-            wave_idx += 1;
-        }
-
-        if wave_units.len() < unit_count {
-            let cycle = extract_exact_cycle(&units, &in_degree);
-            return Err(CargoGraphError::DependencyCycle { cycle });
-        }
-
-        // Compute content-addressed SHA-256 cache keys strictly in topological wave order.
-        for &uid in &wave_units {
-            let idx = uid.index();
-            let key = &ordered_keys[idx];
-            let st = &nodes[key];
-            let lock_pkg = &lockfile.packages()[key.lock_idx];
-            let src_sha = packages[st.manifest_idx].source_tree_sha256;
-            let digest = compute_unit_cache_key(&units, idx, src_sha, lock_pkg.checksum, config);
-            units[idx].cache_key = digest;
-        }
-
-        let mut key_index: Vec<([u8; 32], UnitId)> =
-            units.iter().map(|u| (u.cache_key, u.id)).collect();
-        key_index.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        let root_unit = key_to_id[&root_key];
 
         Ok(Self {
-            root_unit,
+            root_unit: scratch.root_unit,
             opt_level: config.opt_level.clone(),
             linker: config.linker.clone(),
             panic_abort: config.panic_abort,
             units,
             rdeps,
-            wave_units,
-            wave_ranges,
-            key_index,
+            wave_units: scratch.wave_units.clone(),
+            wave_ranges: scratch.wave_ranges.clone(),
+            key_index: scratch.key_index.clone(),
         })
     }
 
@@ -1817,83 +3101,154 @@ impl BuildGraph {
     }
 
     /// Computes the exact minimal set of [`UnitId`]s (in topological wave order) that must rebuild
-    /// when any `(package_name, package_version)` in `changed_packages` changes.
-    pub fn dirty_cone(&self, changed_packages: &[(&str, &str)]) -> Vec<UnitId> {
-        let mut dirty = vec![false; self.units.len()];
-        let mut stack: Vec<UnitId> = Vec::new();
+    /// when any `(package_name, package_version)` in `changed_packages` changes directly into
+    /// `out`, using a stack bitset and single forward pass with zero allocations once `out` has
+    /// capacity.
+    pub fn dirty_cone_into(&self, changed_packages: &[(&str, &str)], out: &mut Vec<UnitId>) {
+        out.clear();
+        let n = self.units.len();
+        if n == 0 || changed_packages.is_empty() {
+            return;
+        }
+        if n <= MAX_GRAPH_UNITS {
+            let mut bits = [0u64; MAX_GRAPH_UNITS / 64];
+            for unit in &self.units {
+                if changed_packages.iter().any(|&(name, ver)| {
+                    unit.package.name == name && (ver.is_empty() || unit.package.version == ver)
+                }) {
+                    let idx = unit.id.index();
+                    bits[idx >> 6] |= 1u64 << (idx & 63);
+                }
+            }
+            for &uid in &self.wave_units {
+                let idx = uid.index();
+                if (bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                    out.push(uid);
+                    for &dep_on_me in &self.rdeps[idx] {
+                        let d = dep_on_me.index();
+                        bits[d >> 6] |= 1u64 << (d & 63);
+                    }
+                }
+            }
+            return;
+        }
+        let mut dirty = vec![false; n];
         for unit in &self.units {
-            if changed_packages.iter().any(|&(n, v)| {
-                unit.package.name == n && (v.is_empty() || unit.package.version == v)
+            if changed_packages.iter().any(|&(name, ver)| {
+                unit.package.name == name && (ver.is_empty() || unit.package.version == ver)
             }) {
                 dirty[unit.id.index()] = true;
-                stack.push(unit.id);
             }
         }
-        while let Some(uid) = stack.pop() {
-            for &dep_on_me in &self.rdeps[uid.index()] {
-                if !dirty[dep_on_me.index()] {
+        for &uid in &self.wave_units {
+            if dirty[uid.index()] {
+                out.push(uid);
+                for &dep_on_me in &self.rdeps[uid.index()] {
                     dirty[dep_on_me.index()] = true;
-                    stack.push(dep_on_me);
                 }
             }
         }
-        self.wave_units
-            .iter()
-            .copied()
-            .filter(|uid| dirty[uid.index()])
-            .collect()
+    }
+
+    /// Computes the exact minimal set of [`UnitId`]s (in topological wave order) that must rebuild
+    /// when any `(package_name, package_version)` in `changed_packages` changes.
+    pub fn dirty_cone(&self, changed_packages: &[(&str, &str)]) -> Vec<UnitId> {
+        let mut out = Vec::new();
+        self.dirty_cone_into(changed_packages, &mut out);
+        out
+    }
+
+    /// Populates `out` with the exact topological wave list of units whose cache keys are absent
+    /// from `previous`, with zero heap allocations once `out` has capacity.
+    pub fn cache_misses_against_into(&self, previous: &BuildGraph, out: &mut Vec<UnitId>) {
+        out.clear();
+        for &uid in &self.wave_units {
+            if previous
+                .find_unit_by_key(&self.units[uid.index()].cache_key)
+                .is_none()
+            {
+                out.push(uid);
+            }
+        }
     }
 
     /// Compares this graph against a previously built `previous` graph and returns the exact
     /// topological wave list of units whose content-addressed SHA-256 cache keys are absent from
     /// `previous` (cache misses).
     pub fn cache_misses_against(&self, previous: &BuildGraph) -> Vec<UnitId> {
-        self.wave_units
-            .iter()
-            .copied()
-            .filter(|&uid| {
-                previous
-                    .find_unit_by_key(&self.units[uid.index()].cache_key)
-                    .is_none()
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.cache_misses_against_into(previous, &mut out);
+        out
     }
 
-    /// Synthesizes a concrete deterministic `rustc` invocation for `unit_id` writing outputs into
-    /// `artifact_dir`.
-    pub fn rustc_invocation(&self, unit_id: UnitId, artifact_dir: &str) -> Option<RustcInvocation> {
+    /// Synthesizes a deterministic `rustc` invocation for `unit_id` directly into `out` reusing
+    /// pooled argument strings via `scratch` with zero steady-state heap allocations.
+    pub fn rustc_invocation_into(
+        &self,
+        unit_id: UnitId,
+        artifact_dir: &str,
+        out: &mut RustcInvocation,
+        scratch: &mut RustcInvocationScratch,
+    ) -> Option<()> {
         let unit = self.unit(unit_id)?;
         let dir = artifact_dir.trim_end_matches('/');
-        let output_path = format!("{dir}/{}", unit.artifact_filename());
 
-        let mut args = Vec::with_capacity(16 + unit.features.len() * 2 + unit.deps.len() * 2);
-        args.push(String::from("--crate-name"));
-        args.push(unit.crate_name.clone());
-        args.push(format!("--edition={}", unit.edition));
-        args.push(unit.source_path.clone());
-        args.push(String::from("--crate-type"));
-        args.push(String::from(unit.kind.rustc_crate_type()));
-        args.push(String::from("--target"));
-        args.push(unit.target_triple.clone());
-        args.push(String::from("-C"));
-        args.push(format!("opt-level={}", self.opt_level));
+        out.unit_id = unit_id;
+        out.target = unit.target;
+        out.output_path.clear();
+        out.output_path.push_str(dir);
+        out.output_path.push('/');
+        unit.write_artifact_filename(&mut out.output_path);
+
+        let mut arg_idx = 0usize;
+
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, "--crate-name");
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, &unit.crate_name);
+        push_arg_kv(
+            &mut out.args,
+            &mut arg_idx,
+            scratch,
+            "--edition=",
+            &unit.edition,
+        );
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, &unit.source_path);
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, "--crate-type");
+        push_arg_str(
+            &mut out.args,
+            &mut arg_idx,
+            scratch,
+            unit.kind.rustc_crate_type(),
+        );
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, "--target");
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, &unit.target_triple);
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, "-C");
+        push_arg_kv(
+            &mut out.args,
+            &mut arg_idx,
+            scratch,
+            "opt-level=",
+            &self.opt_level,
+        );
 
         if unit.target == CompileTarget::Target {
             if self.panic_abort {
-                args.push(String::from("-C"));
-                args.push(String::from("panic=abort"));
+                push_arg_str(&mut out.args, &mut arg_idx, scratch, "-C");
+                push_arg_str(&mut out.args, &mut arg_idx, scratch, "panic=abort");
             }
             if unit.kind == UnitKind::Bin
                 && let Some(linker) = &self.linker
             {
-                args.push(String::from("-C"));
-                args.push(format!("linker={linker}"));
+                push_arg_str(&mut out.args, &mut arg_idx, scratch, "-C");
+                push_arg_kv(&mut out.args, &mut arg_idx, scratch, "linker=", linker);
             }
         }
 
         for feat in &unit.features {
-            args.push(String::from("--cfg"));
-            args.push(format!("feature=\"{feat}\""));
+            push_arg_str(&mut out.args, &mut arg_idx, scratch, "--cfg");
+            let s = next_arg_slot(&mut out.args, &mut arg_idx, scratch);
+            s.push_str("feature=\"");
+            s.push_str(feat);
+            s.push('"');
         }
 
         for dep in &unit.deps {
@@ -1901,70 +3256,106 @@ impl BuildGraph {
                 continue;
             }
             let dep_unit = &self.units[dep.unit_id.index()];
-            let dep_path = format!("{dir}/{}", dep_unit.artifact_filename());
-            args.push(String::from("--extern"));
-            args.push(format!("{}={dep_path}", dep.extern_name));
+            push_arg_str(&mut out.args, &mut arg_idx, scratch, "--extern");
+            let s = next_arg_slot(&mut out.args, &mut arg_idx, scratch);
+            s.push_str(&dep.extern_name);
+            s.push('=');
+            s.push_str(dir);
+            s.push('/');
+            dep_unit.write_artifact_filename(s);
         }
 
-        args.push(String::from("-o"));
-        args.push(output_path.clone());
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, "-o");
+        push_arg_str(&mut out.args, &mut arg_idx, scratch, &out.output_path);
 
-        Some(RustcInvocation {
+        while out.args.len() > arg_idx {
+            if let Some(extra) = out.args.pop() {
+                scratch.recycle_one(extra);
+            }
+        }
+        Some(())
+    }
+
+    /// Synthesizes a concrete deterministic `rustc` invocation for `unit_id` writing outputs into
+    /// `artifact_dir`.
+    pub fn rustc_invocation(&self, unit_id: UnitId, artifact_dir: &str) -> Option<RustcInvocation> {
+        let unit = self.unit(unit_id)?;
+        let mut out = RustcInvocation {
             unit_id,
             target: unit.target,
-            output_path,
-            args,
-        })
+            output_path: String::new(),
+            args: Vec::with_capacity(16 + unit.features.len() * 2 + unit.deps.len() * 2),
+        };
+        let mut scratch = RustcInvocationScratch::new();
+        self.rustc_invocation_into(unit_id, artifact_dir, &mut out, &mut scratch)?;
+        Some(out)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct NodeKey {
-    lock_idx: usize,
-    target: CompileTarget,
-    kind: UnitKind,
-    crate_name: String,
-    source_path: String,
+#[inline]
+fn next_arg_slot<'a>(
+    args: &'a mut Vec<String>,
+    idx: &mut usize,
+    scratch: &mut RustcInvocationScratch,
+) -> &'a mut String {
+    let pos = *idx;
+    *idx += 1;
+    if pos < args.len() {
+        args[pos].clear();
+    } else {
+        args.push(scratch.take_str());
+    }
+    &mut args[pos]
 }
 
-#[derive(Clone, Debug)]
-struct NodeWorkState {
-    manifest_idx: usize,
-    features: BTreeSet<String>,
-    enabled_optional_deps: BTreeSet<String>,
-    weak_dep_features: BTreeMap<String, BTreeSet<String>>,
-    extern_deps: BTreeMap<String, NodeKey>,
-    build_script: Option<NodeKey>,
+#[inline]
+fn push_arg_str(
+    args: &mut Vec<String>,
+    idx: &mut usize,
+    scratch: &mut RustcInvocationScratch,
+    val: &str,
+) {
+    let s = next_arg_slot(args, idx, scratch);
+    s.push_str(val);
 }
 
-impl NodeWorkState {
-    fn new(manifest_idx: usize) -> Self {
-        Self {
-            manifest_idx,
-            features: BTreeSet::new(),
-            enabled_optional_deps: BTreeSet::new(),
-            weak_dep_features: BTreeMap::new(),
-            extern_deps: BTreeMap::new(),
-            build_script: None,
-        }
+#[inline]
+fn push_arg_kv(
+    args: &mut Vec<String>,
+    idx: &mut usize,
+    scratch: &mut RustcInvocationScratch,
+    prefix: &str,
+    val: &str,
+) {
+    let s = next_arg_slot(args, idx, scratch);
+    s.push_str(prefix);
+    s.push_str(val);
+}
+
+fn normalize_crate_name_into(name: &str, out: &mut String) {
+    out.clear();
+    if out.capacity() < name.len() {
+        out.reserve(name.len() - out.capacity());
+    }
+    for &b in name.as_bytes() {
+        out.push(if b == b'-' { '_' } else { b as char });
     }
 }
 
 fn normalize_crate_name(name: &str) -> String {
-    name.replace('-', "_")
+    if !name.as_bytes().contains(&b'-') {
+        return String::from(name);
+    }
+    let mut out = String::with_capacity(name.len());
+    normalize_crate_name_into(name, &mut out);
+    out
 }
 
-fn resolve_build_script_path(pkg: &PackageSourceInput) -> Option<String> {
+fn resolve_build_script_path_str(pkg: &PackageSourceInput) -> Option<&str> {
     match &pkg.manifest.build_script {
         BuildScriptConfig::Disabled => None,
-        BuildScriptConfig::Path(p) => Some(p.clone()),
-        BuildScriptConfig::Auto => {
-            if pkg.has_default_build_rs {
-                Some(String::from("build.rs"))
-            } else {
-                None
-            }
-        }
+        BuildScriptConfig::Path(p) => Some(p.as_str()),
+        BuildScriptConfig::Auto => pkg.has_default_build_rs.then_some("build.rs"),
     }
 }
 
@@ -2009,138 +3400,50 @@ fn resolve_locked_dependency(
     parent_lock: &LockPackage<'_>,
     dep: &ManifestDep,
 ) -> Result<usize, CargoGraphError> {
-    let matching: Vec<&LockDepRef<'_>> = parent_lock
-        .dependencies
-        .iter()
-        .filter(|d| d.name == dep.package)
-        .collect();
-    if matching.len() == 1 {
-        let d = matching[0];
+    let mut count = 0usize;
+    let mut first_match: Option<LockDepRef<'_>> = None;
+    let mut narrowed_count = 0usize;
+    let mut narrowed_match: Option<LockDepRef<'_>> = None;
+    let clean_req = dep
+        .version
+        .as_deref()
+        .map(|v| v.trim_start_matches(['^', '~', '=', ' ']));
+
+    for d in &parent_lock.dependencies {
+        if d.name == dep.package {
+            count += 1;
+            if count == 1 {
+                first_match = Some(*d);
+            }
+            if let Some(req) = clean_req
+                && d.version.is_some_and(|v| v == req || v.starts_with(req))
+            {
+                narrowed_count += 1;
+                if narrowed_count == 1 {
+                    narrowed_match = Some(*d);
+                }
+            }
+        }
+    }
+
+    if count == 1
+        && let Some(d) = first_match
+    {
         return lockfile.find_package(d.name, d.version, d.source);
     }
-    if matching.len() > 1 {
-        if let Some(req) = &dep.version {
-            let clean_req = req.trim_start_matches(['^', '~', '=', ' ']);
-            let mut narrowed = matching.iter().filter(|d| {
-                d.version
-                    .is_some_and(|v| v == clean_req || v.starts_with(clean_req))
-            });
-            if let Some(first) = narrowed.next()
-                && narrowed.next().is_none()
-            {
-                return lockfile.find_package(first.name, first.version, first.source);
-            }
+    if count > 1 {
+        if narrowed_count == 1
+            && let Some(first) = narrowed_match
+        {
+            return lockfile.find_package(first.name, first.version, first.source);
         }
         return Err(CargoGraphError::AmbiguousLockPackage {
             name: dep.package.clone(),
-            candidates: matching.len(),
+            candidates: count,
         });
     }
     // Fallback: when a lockfile entry omits a dep or uses a single unique version in lockfile.
     lockfile.find_package(dep.package.as_str(), None, None)
-}
-
-fn extract_exact_cycle(units: &[BuildUnit], in_degree: &[usize]) -> Vec<String> {
-    let n = units.len();
-    let mut color = vec![0u8; n];
-    let mut stack: Vec<usize> = Vec::new();
-
-    for start in 0..n {
-        if in_degree[start] == 0 || color[start] != 0 {
-            continue;
-        }
-        if let Some(cycle_ids) = dfs_find_cycle(start, units, in_degree, &mut color, &mut stack) {
-            return cycle_ids
-                .into_iter()
-                .map(|id| {
-                    let u = &units[id];
-                    format!(
-                        "{} {} ({}, {})",
-                        u.package.name,
-                        u.package.version,
-                        u.target.as_str(),
-                        u.kind.as_str()
-                    )
-                })
-                .collect();
-        }
-    }
-    Vec::new()
-}
-
-fn dfs_find_cycle(
-    u: usize,
-    units: &[BuildUnit],
-    in_degree: &[usize],
-    color: &mut [u8],
-    stack: &mut Vec<usize>,
-) -> Option<Vec<usize>> {
-    color[u] = 1;
-    stack.push(u);
-    for dep in &units[u].deps {
-        let v = dep.unit_id.index();
-        if in_degree[v] == 0 {
-            continue;
-        }
-        if color[v] == 1 {
-            let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
-            let mut cycle = stack[pos..].to_vec();
-            cycle.push(v);
-            return Some(cycle);
-        }
-        if color[v] == 0
-            && let Some(found) = dfs_find_cycle(v, units, in_degree, color, stack)
-        {
-            return Some(found);
-        }
-    }
-    stack.pop();
-    color[u] = 2;
-    None
-}
-
-fn compute_unit_cache_key(
-    units: &[BuildUnit],
-    unit_idx: usize,
-    source_tree_sha256: [u8; 32],
-    lock_checksum: Option<&str>,
-    config: &BuildPlanConfig,
-) -> [u8; 32] {
-    let unit = &units[unit_idx];
-    let mut hasher = Sha256::new();
-    hasher.update(CACHE_KEY_DOMAIN);
-    hasher.update(config.rustc_fingerprint);
-    hash_len_str(&mut hasher, &unit.target_triple);
-    hash_len_str(&mut hasher, unit.target.as_str());
-    hash_len_str(&mut hasher, unit.kind.as_str());
-    hash_len_str(&mut hasher, &unit.package.name);
-    hash_len_str(&mut hasher, &unit.package.version);
-    hash_len_str(&mut hasher, &unit.crate_name);
-    hash_len_str(&mut hasher, &unit.source_path);
-    hash_len_str(&mut hasher, &unit.edition);
-    hash_len_str(&mut hasher, &config.opt_level);
-    hasher.update([u8::from(
-        unit.target == CompileTarget::Target && config.panic_abort,
-    )]);
-    if unit.target == CompileTarget::Target && unit.kind == UnitKind::Bin {
-        hash_len_str(&mut hasher, config.linker.as_deref().unwrap_or(""));
-    }
-    hasher.update(source_tree_sha256);
-    hash_len_str(&mut hasher, lock_checksum.unwrap_or(""));
-
-    hasher.update((unit.features.len() as u64).to_le_bytes());
-    for feat in &unit.features {
-        hash_len_str(&mut hasher, feat);
-    }
-
-    hasher.update((unit.deps.len() as u64).to_le_bytes());
-    for dep in &unit.deps {
-        hasher.update([u8::from(dep.is_build_script)]);
-        hash_len_str(&mut hasher, &dep.extern_name);
-        hasher.update(units[dep.unit_id.index()].cache_key);
-    }
-
-    hasher.finalize().into()
 }
 
 fn hash_len_str(hasher: &mut Sha256, s: &str) {
@@ -2148,14 +3451,26 @@ fn hash_len_str(hasher: &mut Sha256, s: &str) {
     hasher.update(s.as_bytes());
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+fn hex_encode_into(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut buf = [0u8; 64];
+    let mut pos = 0usize;
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        if pos + 2 > buf.len() {
+            if let Ok(s) = core::str::from_utf8(&buf[..pos]) {
+                out.push_str(s);
+            }
+            pos = 0;
+        }
+        buf[pos] = HEX[(b >> 4) as usize];
+        buf[pos + 1] = HEX[(b & 0x0f) as usize];
+        pos += 2;
     }
-    out
+    if pos > 0
+        && let Ok(s) = core::str::from_utf8(&buf[..pos])
+    {
+        out.push_str(s);
+    }
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -2188,14 +3503,14 @@ fn parse_lock_dep_spec(raw: &str, line: usize) -> Result<LockDepRef<'_>, CargoGr
 
 fn find_line_end(src: &str, start: usize) -> usize {
     let bytes = src.as_bytes();
-    let mut i = start;
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    if i > start && bytes[i - 1] == b'\r' {
-        i - 1
+    let end = match bytes[start..].iter().position(|&b| b == b'\n') {
+        Some(rel) => start + rel,
+        None => bytes.len(),
+    };
+    if end > start && bytes[end - 1] == b'\r' {
+        end - 1
     } else {
-        i
+        end
     }
 }
 
@@ -2213,6 +3528,9 @@ fn advance_past_newline(src: &str, line_end: usize) -> usize {
 
 fn strip_comment_outside_strings(line: &str) -> &str {
     let bytes = line.as_bytes();
+    if !bytes.contains(&b'#') {
+        return line;
+    }
     let mut in_double = false;
     let mut in_single = false;
     let mut i = 0usize;
@@ -2276,6 +3594,12 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
 fn split_key_value_offsets(src: &str, line_start: usize, line_end: usize) -> Option<(&str, usize)> {
     let slice = &src[line_start..line_end];
     let bytes = slice.as_bytes();
+    if !bytes.contains(&b'"') && !bytes.contains(&b'\'') {
+        return bytes
+            .iter()
+            .position(|&b| b == b'=')
+            .map(|i| (slice[..i].trim(), line_start + i + 1));
+    }
     let mut in_double = false;
     let mut in_single = false;
     let mut i = 0usize;
@@ -2450,27 +3774,45 @@ fn scan_bracketed_array_slice(
     })
 }
 
-#[derive(Clone, Debug)]
-enum TomlValue {
-    Str(String),
-    Bool(bool),
-    Int,
-    Array(Vec<TomlValue>),
-    InlineTable(BTreeMap<String, TomlValue>),
+fn parse_toml_stream(
+    src: &str,
+    scratch: &mut CargoTomlScratch,
+    on_kv: impl FnMut(
+        &str,
+        Option<usize>,
+        &str,
+        &mut TomlCursor<'_>,
+        usize,
+        &mut CargoTomlScratch,
+    ) -> Result<(), CargoGraphError>,
+) -> Result<(), CargoGraphError> {
+    let mut section_buf = core::mem::take(&mut scratch.cur_section);
+    section_buf.clear();
+    let mut key_buf = core::mem::take(&mut scratch.key_buf);
+    key_buf.clear();
+
+    let res = parse_toml_stream_inner(src, scratch, &mut section_buf, &mut key_buf, on_kv);
+
+    scratch.cur_section = section_buf;
+    scratch.key_buf = key_buf;
+    res
 }
 
-#[derive(Clone, Debug)]
-struct TomlStatement {
-    section: String,
-    bin_index: Option<usize>,
-    key: String,
-    value: TomlValue,
-    line: usize,
-}
-
-fn parse_toml_statements(src: &str) -> Result<Vec<TomlStatement>, CargoGraphError> {
-    let mut out = Vec::new();
-    let mut cur_section = String::new();
+fn parse_toml_stream_inner(
+    src: &str,
+    scratch: &mut CargoTomlScratch,
+    section_buf: &mut String,
+    key_buf: &mut String,
+    mut on_kv: impl FnMut(
+        &str,
+        Option<usize>,
+        &str,
+        &mut TomlCursor<'_>,
+        usize,
+        &mut CargoTomlScratch,
+    ) -> Result<(), CargoGraphError>,
+) -> Result<(), CargoGraphError> {
+    let mut cur_borrowed_section: Option<&str> = Some("");
     let mut cur_bin_index: Option<usize> = None;
     let mut next_bin_index = 0usize;
 
@@ -2501,7 +3843,7 @@ fn parse_toml_statements(src: &str) -> Result<Vec<TomlStatement>, CargoGraphErro
                     message: "empty [[array-table]] header",
                 });
             }
-            cur_section = String::from(header);
+            cur_borrowed_section = Some(header);
             if header == "bin" {
                 cur_bin_index = Some(next_bin_index);
                 next_bin_index += 1;
@@ -2526,7 +3868,19 @@ fn parse_toml_statements(src: &str) -> Result<Vec<TomlStatement>, CargoGraphErro
                     message: "empty [table] header",
                 });
             }
-            cur_section = normalize_section_header(header, line)?;
+            let h_bytes = header.as_bytes();
+            if !h_bytes
+                .iter()
+                .any(|&b| b == b'"' || b == b'\'' || b.is_ascii_whitespace())
+                && !h_bytes.starts_with(b".")
+                && !h_bytes.ends_with(b".")
+                && !header.contains("..")
+            {
+                cur_borrowed_section = Some(header);
+            } else {
+                normalize_section_header_into(header, line, section_buf)?;
+                cur_borrowed_section = None;
+            }
             cur_bin_index = None;
             pos = advance_past_newline(src, line_end);
             line += 1;
@@ -2539,26 +3893,59 @@ fn parse_toml_statements(src: &str) -> Result<Vec<TomlStatement>, CargoGraphErro
                 message: "expected key = value assignment",
             });
         };
-        let key = parse_toml_key(raw_key, line)?;
-        let (value, next_pos, next_line) = parse_toml_value(src, val_offset, line)?;
-        out.push(TomlStatement {
-            section: cur_section.clone(),
-            bin_index: cur_bin_index,
-            key,
-            value,
+        let key_slice = match parse_toml_key_borrowed(raw_key, line, key_buf)? {
+            Some(borrowed) => borrowed,
+            None => key_buf.as_str(),
+        };
+        let bytes = src.as_bytes();
+        let mut vpos = val_offset;
+        while vpos < bytes.len() && (bytes[vpos] == b' ' || bytes[vpos] == b'\t') {
+            vpos += 1;
+        }
+        if vpos >= bytes.len()
+            || bytes[vpos] == b'\n'
+            || bytes[vpos] == b'\r'
+            || bytes[vpos] == b'#'
+        {
+            return Err(CargoGraphError::ParseError {
+                line,
+                message: "missing value after '='",
+            });
+        }
+
+        let mut cur = TomlCursor {
+            src,
+            pos: vpos,
             line,
-        });
-        pos = next_pos;
-        line = next_line;
+            depth: 0,
+        };
+        let sec_slice = cur_borrowed_section.unwrap_or(section_buf.as_str());
+        on_kv(sec_slice, cur_bin_index, key_slice, &mut cur, line, scratch)?;
+
+        let end_line = find_line_end(src, cur.pos);
+        let trailing = strip_comment_outside_strings(&src[cur.pos..end_line]).trim();
+        if !trailing.is_empty() {
+            return Err(CargoGraphError::ParseError {
+                line: cur.line,
+                message: "unexpected trailing tokens after TOML value",
+            });
+        }
+        pos = advance_past_newline(src, end_line);
+        line = cur.line + 1;
     }
 
-    Ok(out)
+    Ok(())
 }
 
-fn normalize_section_header(header: &str, line: usize) -> Result<String, CargoGraphError> {
-    let mut parts = Vec::new();
+fn normalize_section_header_into(
+    header: &str,
+    line: usize,
+    out: &mut String,
+) -> Result<(), CargoGraphError> {
+    out.clear();
     let bytes = header.as_bytes();
     let mut i = 0usize;
+    let mut parts = 0usize;
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -2566,7 +3953,11 @@ fn normalize_section_header(header: &str, line: usize) -> Result<String, CargoGr
         if i >= bytes.len() {
             break;
         }
-        let seg = if bytes[i] == b'"' || bytes[i] == b'\'' {
+        if parts > 0 {
+            out.push('.');
+        }
+        let seg_start = out.len();
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
             let q = bytes[i];
             let start = i;
             i += 1;
@@ -2584,21 +3975,21 @@ fn normalize_section_header(header: &str, line: usize) -> Result<String, CargoGr
                 });
             }
             i += 1;
-            unescape_toml_string(&header[start..i], line)?
+            scan_unescape_toml_string(&header[start..i], line, Some(out))?;
         } else {
             let start = i;
             while i < bytes.len() && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
-            String::from(&header[start..i])
-        };
-        if seg.is_empty() {
+            out.push_str(&header[start..i]);
+        }
+        if out.len() == seg_start {
             return Err(CargoGraphError::ParseError {
                 line,
                 message: "empty segment in [table] header",
             });
         }
-        parts.push(seg);
+        parts += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -2612,16 +4003,20 @@ fn normalize_section_header(header: &str, line: usize) -> Result<String, CargoGr
             i += 1;
         }
     }
-    if parts.is_empty() {
+    if parts == 0 {
         return Err(CargoGraphError::ParseError {
             line,
             message: "empty [table] header",
         });
     }
-    Ok(parts.join("."))
+    Ok(())
 }
 
-fn parse_toml_key(raw: &str, line: usize) -> Result<String, CargoGraphError> {
+fn parse_toml_key_borrowed<'a>(
+    raw: &'a str,
+    line: usize,
+    scratch_buf: &mut String,
+) -> Result<Option<&'a str>, CargoGraphError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CargoGraphError::ParseError {
@@ -2630,55 +4025,21 @@ fn parse_toml_key(raw: &str, line: usize) -> Result<String, CargoGraphError> {
         });
     }
     if trimmed.starts_with('"') || trimmed.starts_with('\'') {
-        return unescape_toml_string(trimmed, line);
+        scratch_buf.clear();
+        scan_unescape_toml_string(trimmed, line, Some(scratch_buf))?;
+        return Ok(None);
     }
     if trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
     {
-        Ok(String::from(trimmed))
+        Ok(Some(trimmed))
     } else {
         Err(CargoGraphError::ParseError {
             line,
             message: "invalid bare TOML key characters",
         })
     }
-}
-
-fn parse_toml_value(
-    src: &str,
-    start: usize,
-    start_line: usize,
-) -> Result<(TomlValue, usize, usize), CargoGraphError> {
-    let bytes = src.as_bytes();
-    let mut pos = start;
-    while pos < bytes.len() && (bytes[pos] == b' ' || bytes[pos] == b'\t') {
-        pos += 1;
-    }
-    if pos >= bytes.len() || bytes[pos] == b'\n' || bytes[pos] == b'\r' || bytes[pos] == b'#' {
-        return Err(CargoGraphError::ParseError {
-            line: start_line,
-            message: "missing value after '='",
-        });
-    }
-
-    let mut cur = TomlCursor {
-        src,
-        pos,
-        line: start_line,
-        depth: 0,
-    };
-    let val = cur.parse_value()?;
-    let line_end = find_line_end(src, cur.pos);
-    let trailing = strip_comment_outside_strings(&src[cur.pos..line_end]).trim();
-    if !trailing.is_empty() {
-        return Err(CargoGraphError::ParseError {
-            line: cur.line,
-            message: "unexpected trailing tokens after TOML value",
-        });
-    }
-    let next_pos = advance_past_newline(src, line_end);
-    Ok((val, next_pos, cur.line + 1))
 }
 
 struct TomlCursor<'a> {
@@ -2708,32 +4069,7 @@ impl<'a> TomlCursor<'a> {
         }
     }
 
-    fn parse_value(&mut self) -> Result<TomlValue, CargoGraphError> {
-        self.depth += 1;
-        if self.depth > 16 {
-            return Err(CargoGraphError::ParseError {
-                line: self.line,
-                message: "TOML nesting depth exceeded",
-            });
-        }
-        let bytes = self.src.as_bytes();
-        if self.pos >= bytes.len() {
-            return Err(CargoGraphError::ParseError {
-                line: self.line,
-                message: "unexpected EOF while parsing TOML value",
-            });
-        }
-        let res = match bytes[self.pos] {
-            b'"' | b'\'' => self.parse_string().map(TomlValue::Str),
-            b'[' => self.parse_array().map(TomlValue::Array),
-            b'{' => self.parse_inline_table().map(TomlValue::InlineTable),
-            _ => self.parse_scalar(),
-        };
-        self.depth -= 1;
-        res
-    }
-
-    fn parse_string(&mut self) -> Result<String, CargoGraphError> {
+    fn scan_string_literal(&mut self, out: Option<&mut String>) -> Result<(), CargoGraphError> {
         let bytes = self.src.as_bytes();
         let start = self.pos;
         let quote = bytes[self.pos];
@@ -2758,7 +4094,7 @@ impl<'a> TomlCursor<'a> {
             }
             if b == quote {
                 self.pos += 1;
-                return unescape_toml_string(&self.src[start..self.pos], self.line);
+                return scan_unescape_toml_string(&self.src[start..self.pos], self.line, out);
             }
             self.pos += 1;
         }
@@ -2768,10 +4104,58 @@ impl<'a> TomlCursor<'a> {
         })
     }
 
-    fn parse_array(&mut self) -> Result<Vec<TomlValue>, CargoGraphError> {
+    fn scan_scalar_bool_or_int(&mut self) -> Result<Option<bool>, CargoGraphError> {
+        let bytes = self.src.as_bytes();
+        let start = self.pos;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
+            if b.is_ascii_whitespace() || b == b',' || b == b']' || b == b'}' || b == b'#' {
+                break;
+            }
+            self.pos += 1;
+        }
+        let tok = &self.src[start..self.pos];
+        match tok {
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            _ => {
+                parse_toml_i64(tok, self.line)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn skip_validate_value(&mut self) -> Result<(), CargoGraphError> {
+        self.depth += 1;
+        if self.depth > 16 {
+            self.depth -= 1;
+            return Err(CargoGraphError::ParseError {
+                line: self.line,
+                message: "TOML nesting depth exceeded",
+            });
+        }
+        let bytes = self.src.as_bytes();
+        if self.pos >= bytes.len() {
+            self.depth -= 1;
+            return Err(CargoGraphError::ParseError {
+                line: self.line,
+                message: "unexpected EOF while parsing TOML value",
+            });
+        }
+        let res = match bytes[self.pos] {
+            b'"' | b'\'' => self.scan_string_literal(None),
+            b'[' => self.skip_validate_array(),
+            b'{' => self.skip_validate_inline_table_only(),
+            _ => self.scan_scalar_bool_or_int().map(|_| ()),
+        };
+        self.depth -= 1;
+        res
+    }
+
+    fn skip_validate_array(&mut self) -> Result<(), CargoGraphError> {
         let start_line = self.line;
-        self.pos += 1; // skip '['
-        let mut items = Vec::new();
+        self.pos += 1;
+        let mut count = 0usize;
         loop {
             self.skip_ws_and_comments(true);
             let bytes = self.src.as_bytes();
@@ -2783,15 +4167,16 @@ impl<'a> TomlCursor<'a> {
             }
             if bytes[self.pos] == b']' {
                 self.pos += 1;
-                return Ok(items);
+                return Ok(());
             }
-            if items.len() >= MAX_FEATURES_PER_PACKAGE {
+            if count >= MAX_FEATURES_PER_PACKAGE {
                 return Err(CargoGraphError::LimitExceeded {
                     kind: "TOML array elements",
                     limit: MAX_FEATURES_PER_PACKAGE,
                 });
             }
-            items.push(self.parse_value()?);
+            count += 1;
+            self.skip_validate_value()?;
             self.skip_ws_and_comments(true);
             let bytes = self.src.as_bytes();
             if self.pos >= bytes.len() {
@@ -2804,7 +4189,7 @@ impl<'a> TomlCursor<'a> {
                 self.pos += 1;
             } else if bytes[self.pos] == b']' {
                 self.pos += 1;
-                return Ok(items);
+                return Ok(());
             } else {
                 return Err(CargoGraphError::ParseError {
                     line: self.line,
@@ -2814,10 +4199,9 @@ impl<'a> TomlCursor<'a> {
         }
     }
 
-    fn parse_inline_table(&mut self) -> Result<BTreeMap<String, TomlValue>, CargoGraphError> {
+    fn skip_validate_inline_table_only(&mut self) -> Result<(), CargoGraphError> {
         let start_line = self.line;
-        self.pos += 1; // skip '{'
-        let mut map = BTreeMap::new();
+        self.pos += 1;
         loop {
             self.skip_ws_and_comments(true);
             let bytes = self.src.as_bytes();
@@ -2829,10 +4213,10 @@ impl<'a> TomlCursor<'a> {
             }
             if bytes[self.pos] == b'}' {
                 self.pos += 1;
-                return Ok(map);
+                return Ok(());
             }
-            let key = if bytes[self.pos] == b'"' || bytes[self.pos] == b'\'' {
-                self.parse_string()?
+            if bytes[self.pos] == b'"' || bytes[self.pos] == b'\'' {
+                self.scan_string_literal(None)?;
             } else {
                 let kstart = self.pos;
                 while self.pos < bytes.len()
@@ -2849,8 +4233,7 @@ impl<'a> TomlCursor<'a> {
                         message: "expected key inside inline table",
                     });
                 }
-                String::from(&self.src[kstart..self.pos])
-            };
+            }
             self.skip_ws_and_comments(false);
             if self.pos >= self.src.len() || self.src.as_bytes()[self.pos] != b'=' {
                 return Err(CargoGraphError::ParseError {
@@ -2860,8 +4243,7 @@ impl<'a> TomlCursor<'a> {
             }
             self.pos += 1;
             self.skip_ws_and_comments(false);
-            let val = self.parse_value()?;
-            map.insert(key, val);
+            self.skip_validate_value()?;
             self.skip_ws_and_comments(true);
             let bytes = self.src.as_bytes();
             if self.pos >= bytes.len() {
@@ -2874,7 +4256,7 @@ impl<'a> TomlCursor<'a> {
                 self.pos += 1;
             } else if bytes[self.pos] == b'}' {
                 self.pos += 1;
-                return Ok(map);
+                return Ok(());
             } else {
                 return Err(CargoGraphError::ParseError {
                     line: self.line,
@@ -2884,34 +4266,428 @@ impl<'a> TomlCursor<'a> {
         }
     }
 
-    fn parse_scalar(&mut self) -> Result<TomlValue, CargoGraphError> {
-        let bytes = self.src.as_bytes();
-        let start = self.pos;
-        while self.pos < bytes.len() {
-            let b = bytes[self.pos];
-            if b.is_ascii_whitespace() || b == b',' || b == b']' || b == b'}' || b == b'#' {
-                break;
+    fn read_inline_dep_table(
+        &mut self,
+        dep: &mut ManifestDep,
+        stmt_line: usize,
+        sc: &mut CargoTomlScratch,
+    ) -> Result<(), CargoGraphError> {
+        let start_line = self.line;
+        self.pos += 1;
+        loop {
+            self.skip_ws_and_comments(true);
+            let bytes = self.src.as_bytes();
+            if self.pos >= bytes.len() {
+                return Err(CargoGraphError::ParseError {
+                    line: start_line,
+                    message: "unclosed '{' inline table",
+                });
+            }
+            if bytes[self.pos] == b'}' {
+                self.pos += 1;
+                return Ok(());
+            }
+            let key_range = if bytes[self.pos] == b'"' || bytes[self.pos] == b'\'' {
+                sc.inline_key.clear();
+                self.scan_string_literal(Some(&mut sc.inline_key))?;
+                None
+            } else {
+                let kstart = self.pos;
+                while self.pos < bytes.len()
+                    && (bytes[self.pos].is_ascii_alphanumeric()
+                        || bytes[self.pos] == b'_'
+                        || bytes[self.pos] == b'-'
+                        || bytes[self.pos] == b'.')
+                {
+                    self.pos += 1;
+                }
+                if self.pos == kstart {
+                    return Err(CargoGraphError::ParseError {
+                        line: self.line,
+                        message: "expected key inside inline table",
+                    });
+                }
+                Some(kstart..self.pos)
+            };
+            self.skip_ws_and_comments(false);
+            if self.pos >= self.src.len() || self.src.as_bytes()[self.pos] != b'=' {
+                return Err(CargoGraphError::ParseError {
+                    line: self.line,
+                    message: "expected '=' after inline table key",
+                });
             }
             self.pos += 1;
+            self.skip_ws_and_comments(false);
+            match key_range {
+                Some(r) => self.apply_dep_field_direct(dep, &self.src[r], stmt_line, sc)?,
+                None => {
+                    let ik = core::mem::take(&mut sc.inline_key);
+                    let res = self.apply_dep_field_direct(dep, ik.as_str(), stmt_line, sc);
+                    sc.inline_key = ik;
+                    res?;
+                }
+            }
+            self.skip_ws_and_comments(true);
+            let bytes = self.src.as_bytes();
+            if self.pos >= bytes.len() {
+                return Err(CargoGraphError::ParseError {
+                    line: start_line,
+                    message: "unclosed '{' inline table",
+                });
+            }
+            if bytes[self.pos] == b',' {
+                self.pos += 1;
+            } else if bytes[self.pos] == b'}' {
+                self.pos += 1;
+                return Ok(());
+            } else {
+                return Err(CargoGraphError::ParseError {
+                    line: self.line,
+                    message: "expected ',' or '}' in inline table",
+                });
+            }
         }
-        let tok = &self.src[start..self.pos];
-        match tok {
-            "true" => Ok(TomlValue::Bool(true)),
-            "false" => Ok(TomlValue::Bool(false)),
+    }
+
+    fn read_string_into(
+        &mut self,
+        out: &mut String,
+        line: usize,
+        field: &'static str,
+    ) -> Result<(), CargoGraphError> {
+        let bytes = self.src.as_bytes();
+        if self.pos < bytes.len() && matches!(bytes[self.pos], b'"' | b'\'') {
+            out.clear();
+            self.scan_string_literal(Some(out))
+        } else {
+            self.skip_validate_value()?;
+            Err(CargoGraphError::InvalidField {
+                line,
+                field,
+                message: "expected string value",
+            })
+        }
+    }
+
+    fn read_bool(&mut self, line: usize, field: &'static str) -> Result<bool, CargoGraphError> {
+        let bytes = self.src.as_bytes();
+        if self.pos < bytes.len()
+            && !matches!(bytes[self.pos], b'"' | b'\'' | b'[' | b'{')
+            && let Some(b) = self.scan_scalar_bool_or_int()?
+        {
+            return Ok(b);
+        }
+        if self.pos < bytes.len() && matches!(bytes[self.pos], b'"' | b'\'' | b'[' | b'{') {
+            self.skip_validate_value()?;
+        }
+        Err(CargoGraphError::InvalidField {
+            line,
+            field,
+            message: "expected boolean value",
+        })
+    }
+
+    fn read_string_array_into(
+        &mut self,
+        out: &mut Vec<String>,
+        pool: &mut Vec<String>,
+        stmt_line: usize,
+        field: &'static str,
+    ) -> Result<(), CargoGraphError> {
+        for mut s in out.drain(..) {
+            if pool.len() < 256 && s.capacity() > 0 {
+                s.clear();
+                pool.push(s);
+            }
+        }
+        let bytes = self.src.as_bytes();
+        if self.pos >= bytes.len() || bytes[self.pos] != b'[' {
+            self.skip_validate_value()?;
+            return Err(CargoGraphError::InvalidField {
+                line: stmt_line,
+                field,
+                message: "expected array of strings",
+            });
+        }
+        let start_line = self.line;
+        self.depth += 1;
+        if self.depth > 16 {
+            self.depth -= 1;
+            return Err(CargoGraphError::ParseError {
+                line: self.line,
+                message: "TOML nesting depth exceeded",
+            });
+        }
+        self.pos += 1;
+        let mut count = 0usize;
+        let mut non_string = false;
+        loop {
+            self.skip_ws_and_comments(true);
+            let bytes = self.src.as_bytes();
+            if self.pos >= bytes.len() {
+                self.depth -= 1;
+                return Err(CargoGraphError::ParseError {
+                    line: start_line,
+                    message: "unclosed '[' array",
+                });
+            }
+            if bytes[self.pos] == b']' {
+                self.pos += 1;
+                self.depth -= 1;
+                if non_string {
+                    return Err(CargoGraphError::InvalidField {
+                        line: stmt_line,
+                        field,
+                        message: "expected string value",
+                    });
+                }
+                return Ok(());
+            }
+            if count >= MAX_FEATURES_PER_PACKAGE {
+                self.depth -= 1;
+                return Err(CargoGraphError::LimitExceeded {
+                    kind: "TOML array elements",
+                    limit: MAX_FEATURES_PER_PACKAGE,
+                });
+            }
+            count += 1;
+            if matches!(bytes[self.pos], b'"' | b'\'') {
+                let mut s = if let Some(mut p) = pool.pop() {
+                    p.clear();
+                    p
+                } else {
+                    String::new()
+                };
+                self.scan_string_literal(Some(&mut s))?;
+                out.push(s);
+            } else {
+                non_string = true;
+                self.skip_validate_value()?;
+            }
+            self.skip_ws_and_comments(true);
+            let bytes = self.src.as_bytes();
+            if self.pos >= bytes.len() {
+                self.depth -= 1;
+                return Err(CargoGraphError::ParseError {
+                    line: start_line,
+                    message: "unclosed '[' array",
+                });
+            }
+            if bytes[self.pos] == b',' {
+                self.pos += 1;
+            } else if bytes[self.pos] == b']' {
+                self.pos += 1;
+                self.depth -= 1;
+                if non_string {
+                    return Err(CargoGraphError::InvalidField {
+                        line: stmt_line,
+                        field,
+                        message: "expected string value",
+                    });
+                }
+                return Ok(());
+            } else {
+                self.depth -= 1;
+                return Err(CargoGraphError::ParseError {
+                    line: self.line,
+                    message: "expected ',' or ']' in TOML array",
+                });
+            }
+        }
+    }
+
+    fn read_build_script(
+        &mut self,
+        line: usize,
+        sc: &mut CargoTomlScratch,
+    ) -> Result<BuildScriptConfig, CargoGraphError> {
+        let bytes = self.src.as_bytes();
+        if self.pos >= bytes.len() {
+            return Err(CargoGraphError::ParseError {
+                line: self.line,
+                message: "unexpected EOF while parsing TOML value",
+            });
+        }
+        match bytes[self.pos] {
+            b'"' | b'\'' => {
+                sc.val_buf.clear();
+                self.scan_string_literal(Some(&mut sc.val_buf))?;
+                if sc.val_buf.is_empty() {
+                    return Err(CargoGraphError::InvalidField {
+                        line,
+                        field: "build",
+                        message: "build script path must be non-empty",
+                    });
+                }
+                let mut s = sc.take_string();
+                s.push_str(&sc.val_buf);
+                Ok(BuildScriptConfig::Path(s))
+            }
+            b'[' | b'{' => {
+                self.skip_validate_value()?;
+                Err(CargoGraphError::InvalidField {
+                    line,
+                    field: "build",
+                    message: "expected string path or boolean",
+                })
+            }
             _ => {
-                let clean: String = tok.chars().filter(|&c| c != '_').collect();
-                clean.parse::<i64>().map(|_| TomlValue::Int).map_err(|_| {
-                    CargoGraphError::ParseError {
+                if let Some(b) = self.scan_scalar_bool_or_int()? {
+                    Ok(if b {
+                        BuildScriptConfig::Auto
+                    } else {
+                        BuildScriptConfig::Disabled
+                    })
+                } else {
+                    Err(CargoGraphError::InvalidField {
+                        line,
+                        field: "build",
+                        message: "expected string path or boolean",
+                    })
+                }
+            }
+        }
+    }
+
+    fn read_manifest_dep(
+        &mut self,
+        alias: &str,
+        stmt_line: usize,
+        sc: &mut CargoTomlScratch,
+    ) -> Result<ManifestDep, CargoGraphError> {
+        let mut dep = sc.take_dep(alias);
+        let bytes = self.src.as_bytes();
+        if self.pos >= bytes.len() {
+            sc.recycle_dep(dep);
+            return Err(CargoGraphError::ParseError {
+                line: self.line,
+                message: "unexpected EOF while parsing TOML value",
+            });
+        }
+        match bytes[self.pos] {
+            b'"' | b'\'' => {
+                let mut v = sc.take_string();
+                if let Err(e) = self.scan_string_literal(Some(&mut v)) {
+                    sc.recycle_string(v);
+                    sc.recycle_dep(dep);
+                    return Err(e);
+                }
+                dep.version = Some(v);
+                Ok(dep)
+            }
+            b'{' => {
+                self.depth += 1;
+                if self.depth > 16 {
+                    self.depth -= 1;
+                    sc.recycle_dep(dep);
+                    return Err(CargoGraphError::ParseError {
                         line: self.line,
-                        message: "unsupported or malformed TOML scalar value",
-                    }
+                        message: "TOML nesting depth exceeded",
+                    });
+                }
+                let res = self.read_inline_dep_table(&mut dep, stmt_line, sc);
+                self.depth -= 1;
+                if let Err(e) = res {
+                    sc.recycle_dep(dep);
+                    return Err(e);
+                }
+                Ok(dep)
+            }
+            _ => {
+                self.skip_validate_value()?;
+                sc.recycle_dep(dep);
+                Err(CargoGraphError::InvalidField {
+                    line: stmt_line,
+                    field: "dependency",
+                    message: "expected version string or inline table",
                 })
             }
         }
     }
+
+    fn apply_dep_field_direct(
+        &mut self,
+        dep: &mut ManifestDep,
+        key: &str,
+        line: usize,
+        sc: &mut CargoTomlScratch,
+    ) -> Result<(), CargoGraphError> {
+        match key {
+            "package" => self.read_string_into(&mut dep.package, line, "package"),
+            "version" => {
+                let mut s = dep.version.take().unwrap_or_else(|| sc.take_string());
+                let res = self.read_string_into(&mut s, line, "version");
+                if res.is_err() {
+                    sc.recycle_string(s);
+                } else {
+                    dep.version = Some(s);
+                }
+                res
+            }
+            "path" => {
+                let mut s = dep.path.take().unwrap_or_else(|| sc.take_string());
+                let res = self.read_string_into(&mut s, line, "path");
+                if res.is_err() {
+                    sc.recycle_string(s);
+                } else {
+                    dep.path = Some(s);
+                }
+                res
+            }
+            "features" => {
+                self.read_string_array_into(&mut dep.features, &mut sc.str_pool, line, "features")
+            }
+            "default-features" | "default_features" => {
+                dep.default_features = self.read_bool(line, "default-features")?;
+                Ok(())
+            }
+            "optional" => {
+                dep.optional = self.read_bool(line, "optional")?;
+                Ok(())
+            }
+            _ => self.skip_validate_value(),
+        }
+    }
 }
 
-fn unescape_toml_string(quoted: &str, line: usize) -> Result<String, CargoGraphError> {
+fn parse_toml_i64(tok: &str, line: usize) -> Result<i64, CargoGraphError> {
+    if !tok.as_bytes().contains(&b'_') {
+        return tok.parse::<i64>().map_err(|_| CargoGraphError::ParseError {
+            line,
+            message: "unsupported or malformed TOML scalar value",
+        });
+    }
+    let mut stack = [0u8; 64];
+    let mut len = 0usize;
+    if tok.len() <= stack.len() {
+        for &b in tok.as_bytes() {
+            if b != b'_' {
+                stack[len] = b;
+                len += 1;
+            }
+        }
+        return core::str::from_utf8(&stack[..len])
+            .ok()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(CargoGraphError::ParseError {
+                line,
+                message: "unsupported or malformed TOML scalar value",
+            });
+    }
+    let clean: String = tok.chars().filter(|&c| c != '_').collect();
+    clean
+        .parse::<i64>()
+        .map_err(|_| CargoGraphError::ParseError {
+            line,
+            message: "unsupported or malformed TOML scalar value",
+        })
+}
+
+fn scan_unescape_toml_string(
+    quoted: &str,
+    line: usize,
+    mut out: Option<&mut String>,
+) -> Result<(), CargoGraphError> {
     let bytes = quoted.as_bytes();
     if bytes.len() < 2 {
         return Err(CargoGraphError::ParseError {
@@ -2927,14 +4703,23 @@ fn unescape_toml_string(quoted: &str, line: usize) -> Result<String, CargoGraphE
         });
     }
     let inner = &quoted[1..quoted.len() - 1];
-    if quote == b'\'' {
-        return Ok(String::from(inner));
+    if quote == b'\'' || !inner.as_bytes().contains(&b'\\') {
+        if let Some(dst) = out {
+            dst.push_str(inner);
+        }
+        return Ok(());
     }
-    let mut out = String::with_capacity(inner.len());
+    if let Some(ref mut dst) = out
+        && dst.capacity() < dst.len() + inner.len()
+    {
+        dst.reserve(inner.len());
+    }
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            if let Some(dst) = out.as_deref_mut() {
+                dst.push(c);
+            }
             continue;
         }
         let Some(esc) = chars.next() else {
@@ -2943,14 +4728,14 @@ fn unescape_toml_string(quoted: &str, line: usize) -> Result<String, CargoGraphE
                 message: "trailing backslash escape",
             });
         };
-        match esc {
-            '"' => out.push('"'),
-            '\\' => out.push('\\'),
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            'b' => out.push('\u{0008}'),
-            'f' => out.push('\u{000C}'),
+        let resolved = match esc {
+            '"' => '"',
+            '\\' => '\\',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'b' => '\u{0008}',
+            'f' => '\u{000C}',
             'u' => {
                 let mut code = 0u32;
                 for _ in 0..4 {
@@ -2962,11 +4747,10 @@ fn unescape_toml_string(quoted: &str, line: usize) -> Result<String, CargoGraphE
                     )?;
                     code = (code << 4) | digit;
                 }
-                let ch = char::from_u32(code).ok_or(CargoGraphError::ParseError {
+                char::from_u32(code).ok_or(CargoGraphError::ParseError {
                     line,
                     message: "invalid Unicode scalar value in \\uXXXX escape",
-                })?;
-                out.push(ch);
+                })?
             }
             _ => {
                 return Err(CargoGraphError::ParseError {
@@ -2974,139 +4758,31 @@ fn unescape_toml_string(quoted: &str, line: usize) -> Result<String, CargoGraphE
                     message: "unsupported escape sequence in TOML string",
                 });
             }
+        };
+        if let Some(dst) = out.as_deref_mut() {
+            dst.push(resolved);
         }
-    }
-    Ok(out)
-}
-
-fn expect_toml_string(
-    val: &TomlValue,
-    line: usize,
-    field: &'static str,
-) -> Result<String, CargoGraphError> {
-    match val {
-        TomlValue::Str(s) => Ok(s.clone()),
-        _ => Err(CargoGraphError::InvalidField {
-            line,
-            field,
-            message: "expected string value",
-        }),
-    }
-}
-
-fn expect_toml_bool(
-    val: &TomlValue,
-    line: usize,
-    field: &'static str,
-) -> Result<bool, CargoGraphError> {
-    match val {
-        TomlValue::Bool(b) => Ok(*b),
-        _ => Err(CargoGraphError::InvalidField {
-            line,
-            field,
-            message: "expected boolean value",
-        }),
-    }
-}
-
-fn expect_toml_string_array(
-    val: &TomlValue,
-    line: usize,
-    field: &'static str,
-) -> Result<Vec<String>, CargoGraphError> {
-    match val {
-        TomlValue::Array(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(expect_toml_string(item, line, field)?);
-            }
-            Ok(out)
-        }
-        _ => Err(CargoGraphError::InvalidField {
-            line,
-            field,
-            message: "expected array of strings",
-        }),
-    }
-}
-
-fn ensure_dep_entry<'m>(
-    map: &'m mut BTreeMap<String, ManifestDep>,
-    alias: &str,
-) -> Result<&'m mut ManifestDep, CargoGraphError> {
-    if !map.contains_key(alias) {
-        if map.len() >= MAX_DEPS_PER_PACKAGE {
-            return Err(CargoGraphError::LimitExceeded {
-                kind: "manifest dependencies",
-                limit: MAX_DEPS_PER_PACKAGE,
-            });
-        }
-        map.insert(
-            String::from(alias),
-            ManifestDep {
-                alias: String::from(alias),
-                package: String::from(alias),
-                version: None,
-                path: None,
-                features: Vec::new(),
-                default_features: true,
-                optional: false,
-            },
-        );
-    }
-    Ok(map.get_mut(alias).unwrap())
-}
-
-fn parse_manifest_dep(
-    alias: &str,
-    val: &TomlValue,
-    line: usize,
-) -> Result<ManifestDep, CargoGraphError> {
-    let mut dep = ManifestDep {
-        alias: String::from(alias),
-        package: String::from(alias),
-        version: None,
-        path: None,
-        features: Vec::new(),
-        default_features: true,
-        optional: false,
-    };
-    match val {
-        TomlValue::Str(ver) => {
-            dep.version = Some(ver.clone());
-            Ok(dep)
-        }
-        TomlValue::InlineTable(tbl) => {
-            for (k, v) in tbl {
-                apply_dep_field(&mut dep, k.as_str(), v, line)?;
-            }
-            Ok(dep)
-        }
-        _ => Err(CargoGraphError::InvalidField {
-            line,
-            field: "dependency",
-            message: "expected version string or inline table",
-        }),
-    }
-}
-
-fn apply_dep_field(
-    dep: &mut ManifestDep,
-    key: &str,
-    val: &TomlValue,
-    line: usize,
-) -> Result<(), CargoGraphError> {
-    match key {
-        "package" => dep.package = expect_toml_string(val, line, "package")?,
-        "version" => dep.version = Some(expect_toml_string(val, line, "version")?),
-        "path" => dep.path = Some(expect_toml_string(val, line, "path")?),
-        "features" => dep.features = expect_toml_string_array(val, line, "features")?,
-        "default-features" | "default_features" => {
-            dep.default_features = expect_toml_bool(val, line, "default-features")?;
-        }
-        "optional" => dep.optional = expect_toml_bool(val, line, "optional")?,
-        "git" | "rev" | "branch" | "tag" | "registry" | "workspace" => {}
-        _ => {}
     }
     Ok(())
+}
+
+fn ensure_dep_entry_vec<'m>(
+    vec: &'m mut Vec<ManifestDep>,
+    alias: &str,
+    sc: &mut CargoTomlScratch,
+) -> Result<&'m mut ManifestDep, CargoGraphError> {
+    match vec.binary_search_by(|d| d.alias.as_str().cmp(alias)) {
+        Ok(pos) => Ok(&mut vec[pos]),
+        Err(pos) => {
+            if vec.len() >= MAX_DEPS_PER_PACKAGE {
+                return Err(CargoGraphError::LimitExceeded {
+                    kind: "manifest dependencies",
+                    limit: MAX_DEPS_PER_PACKAGE,
+                });
+            }
+            let dep = sc.take_dep(alias);
+            vec.insert(pos, dep);
+            Ok(&mut vec[pos])
+        }
+    }
 }

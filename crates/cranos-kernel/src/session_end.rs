@@ -7,9 +7,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cranos_runtime::focus_contract::HostWindowId;
+use cranos_runtime::gpu_audio_session_hotpath::{
+    write_session_error_json_into, write_session_remote_answer_json_into,
+};
 use cranos_runtime::linux_app::Entry;
 use cranos_runtime::session_end::{
-    Area, Disks, Goal, Origin, Outcome, Program, SessionEnd, Step, View, Way,
+    Area, Disks, Goal, Origin, Outcome, Program, ProgramRef, SessionEnd, Step, View, Way,
 };
 use cranos_runtime::silence::Why;
 use cranos_runtime::surface::Binding;
@@ -32,6 +35,7 @@ static QUITS: SpinMutex<Vec<Quit>> = SpinMutex::new(Vec::new());
 static SHOW: SpinMutex<Option<u64>> = SpinMutex::new(None);
 /// The surfaces of the programs that start fresh the next time.
 static FRESH: SpinMutex<Vec<u64>> = SpinMutex::new(Vec::new());
+static STEPS_SCRATCH: SpinMutex<Vec<Step>> = SpinMutex::new(Vec::new());
 
 /// The answer to a remote caller leaves the computer before the network stops.
 const ANSWER_NS: u64 = 300_000_000;
@@ -79,7 +83,7 @@ pub fn panel_was_read() -> bool {
 
 /// The number of the programs that still hold a restart or a shutdown.
 pub fn open_programs() -> usize {
-    STATE.lock().waiting_for().len()
+    STATE.lock().waiting_names().count()
 }
 
 /// A restart or a shutdown, without the ends of single programs.
@@ -268,20 +272,42 @@ pub fn poll_quits() {
     }
     let running = programs(false);
     let (mut steps, mut ends_of_one, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut quit_steps = Vec::new();
+    let mut matched_refs: Vec<ProgramRef<'_>> = Vec::with_capacity(4);
     QUITS.lock().retain_mut(|quit| {
-        let program: Vec<Program> = match quit.one_of {
-            Some((guest, launch)) => one_of(quit.id, guest, launch).into_iter().collect(),
-            None => running.iter().filter(|p| p.id == quit.id).cloned().collect(),
-        };
-        let mut next = quit.end.update(now_nanos(), program, Disks::Clean);
+        let now = now_nanos();
+        match quit.one_of {
+            Some((guest, launch)) => {
+                if let Some(one) = one_of(quit.id, guest, launch) {
+                    let single = [ProgramRef::from(&one)];
+                    quit.end
+                        .update_refs_into(now, &single, &Disks::Clean, &mut quit_steps);
+                } else {
+                    quit.end
+                        .update_refs_into(now, &[], &Disks::Clean, &mut quit_steps);
+                }
+            }
+            None => {
+                matched_refs.clear();
+                for p in &running {
+                    if p.id == quit.id {
+                        matched_refs.push(ProgramRef::from(p));
+                    }
+                }
+                quit.end
+                    .update_refs_into(now, &matched_refs, &Disks::Clean, &mut quit_steps);
+            }
+        }
         if core::mem::take(&mut quit.force) {
             quit.end.anyway(now_nanos());
         }
-        let ended = next.contains(&Step::Finish(Goal::Quit));
-        next.retain(|step| *step != Step::Finish(Goal::Quit));
+        let ended = quit_steps.contains(&Step::Finish(Goal::Quit));
+        quit_steps.retain(|step| *step != Step::Finish(Goal::Quit));
         match quit.one_of {
-            Some((guest, launch)) => ends_of_one.extend(next.into_iter().map(|step| (guest, launch, step))),
-            None => steps.extend(next),
+            Some((guest, launch)) => {
+                ends_of_one.extend(quit_steps.drain(..).map(|step| (guest, launch, step)));
+            }
+            None => steps.extend(quit_steps.drain(..)),
         }
         if ended {
             starts.extend(quit.relaunch);
@@ -290,7 +316,7 @@ pub fn poll_quits() {
         }
         !ended && quit.end.is_active()
     });
-    run(steps);
+    run(&steps);
     for (guest, launch, step) in ends_of_one {
         end_one_of(guest, launch, step);
     }
@@ -319,7 +345,7 @@ fn end_one_of(guest: Binding, launch: u32, step: Step) {
             let left = zygote_bridge::programs_of(&live_window::catalog(), guest);
             let is_last = left.iter().any(|program| program.0 == launch) && left.len() == 1;
             if is_last {
-                run(alloc::vec![Step::End(guest.surface)]);
+                run(&[Step::End(guest.surface)]);
             } else {
                 zygote_bridge::end_launch(guest, launch);
             }
@@ -390,8 +416,11 @@ pub fn cancel(panel: u64) {
         stays(panel);
         return;
     }
-    let steps = STATE.lock().cancel();
-    run(steps);
+    let mut steps = core::mem::take(&mut *STEPS_SCRATCH.lock());
+    STATE.lock().cancel_into(&mut steps);
+    run(&steps);
+    steps.clear();
+    *STEPS_SCRATCH.lock() = steps;
     leave();
 }
 
@@ -442,11 +471,15 @@ pub fn poll(rests_ns: u64) -> Option<Goal> {
         Disks::InUse
     };
     let now = now_nanos();
-    let mut state = STATE.lock();
-    state.used(now.saturating_sub(rests_ns));
-    let steps = state.update(now, programs, disks);
-    drop(state);
-    run(steps);
+    let mut steps = core::mem::take(&mut *STEPS_SCRATCH.lock());
+    {
+        let mut state = STATE.lock();
+        state.used(now.saturating_sub(rests_ns));
+        state.update_into(now, &programs, disks, &mut steps);
+    }
+    run(&steps);
+    steps.clear();
+    *STEPS_SCRATCH.lock() = steps;
     leave();
     let answered = now_nanos() >= BEGAN_NS.load(Ordering::Acquire) + ANSWER_NS;
     FINISH.lock().take_if(|_| answered)
@@ -472,8 +505,8 @@ fn leave() {
     }
 }
 
-fn run(steps: Vec<Step>) {
-    for step in steps {
+fn run(steps: &[Step]) {
+    for &step in steps {
         crate::kprintln!("[session] {step:?}");
         match step {
             Step::Ask(WINDOWS) => {
@@ -628,25 +661,9 @@ fn shared_name(guest: Binding) -> Option<String> {
 
 /// The answer to `GET /reboot`.
 pub fn status_json() -> String {
-    let state = STATE.lock();
-    let view = state.view(now_nanos());
-    let (outcome, names) = match state.outcome() {
-        Outcome::None => ("none", state.waiting_for()),
-        Outcome::Cancelled => ("cancelled", Vec::new()),
-        Outcome::OutOfTime(names) => ("out_of_time", names.clone()),
-    };
-    let lines = view.as_ref().map_or_else(Vec::new, |view| view.lines.clone());
-    format!(
-        "{}\n",
-        serde_json::json!({
-            "ok": true,
-            "active": state.is_active(),
-            "outcome": outcome,
-            "waiting_for": names,
-            "lines": lines,
-            "gives_up_in_s": state.gives_up_ns(now_nanos()).map(|left| left.div_ceil(1_000_000_000)),
-        })
-    )
+    let mut out = String::with_capacity(256);
+    STATE.lock().write_status_json_into(now_nanos(), &mut out);
+    out
 }
 
 /// Works on `POST /reboot` and `POST /poweroff` and returns the answer. Nobody sits at the computer, so
@@ -663,20 +680,23 @@ pub fn remote(wish: RemoteEnd) -> String {
     };
     match begun {
         Ok(()) => remote_answer(goal, names),
-        Err(why) => format!("{}\n", serde_json::json!({"ok": false, "error": why})),
+        Err(why) => {
+            let mut out = String::with_capacity(32 + why.len());
+            write_session_error_json_into(&mut out, why);
+            out
+        }
     }
 }
 
 /// `names`: the programs that end first. `GET /reboot` tells how it goes.
 pub fn remote_answer(goal: Goal, names: Vec<String>) -> String {
-    let key = if goal == Goal::PowerOff { "powering_off" } else { "rebooting" };
-    let mut answer = serde_json::json!({"ok": true, (key): names.is_empty()});
-    if let Goal::Restart { entry: Some(id) } = goal {
-        answer["boot_next"] = format!("{id:04X}").into();
-    }
-    if !names.is_empty() {
-        answer["waiting_for"] = names.into();
-        answer["status"] = "GET /reboot".into();
-    }
-    format!("{answer}\n")
+    let cap = 64 + names.iter().map(|n| n.len() + 4).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    write_session_remote_answer_json_into(
+        &mut out,
+        goal,
+        names.is_empty(),
+        names.iter().map(String::as_str),
+    );
+    out
 }

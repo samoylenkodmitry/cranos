@@ -268,7 +268,9 @@ fn finish_nvme_setup(mut ctrl: NvmeController) -> Result<NvmeController, &'stati
     ctrl.admin_q.submit_and_wait(identify, 3_000)?;
     (ctrl.serial, ctrl.model) = controller::identity(ctrl.admin_reply());
     let id_bytes = ctrl.admin_reply();
-    let firmware = String::from(core::str::from_utf8(&id_bytes[64..72]).unwrap_or("").trim());
+    let firmware = String::from(cranos_runtime::storage_fs_hotpath::trim_nvme_ascii(
+        &id_bytes[64..72],
+    ));
     let mdts = id_bytes[77];
     let max_xfer_bytes = if mdts > 0 {
         (4096usize << (mdts.min(8) as usize)).min(512 * 1024)
@@ -507,15 +509,6 @@ pub fn gpt_partitions() -> Vec<GptPartition> {
     parts
 }
 
-fn le_u128_lo(bytes: &[u8]) -> u64 {
-    if bytes.len() < 8 {
-        return 0;
-    }
-    u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ])
-}
-
 /// Health and error-log snapshot for one NVMe controller, shared by sync and async triage paths.
 pub struct ControllerHealth {
     index: usize,
@@ -527,6 +520,21 @@ pub struct ControllerHealth {
     unavailable_state: Option<(&'static str, bool)>,
     smart: Option<[u8; 512]>,
     error_log: Option<Vec<u8>>,
+}
+
+impl ControllerHealth {
+    fn as_ref(&self) -> cranos_runtime::storage_fs_hotpath::NvmeControllerHealthRef<'_> {
+        cranos_runtime::storage_fs_hotpath::NvmeControllerHealthRef {
+            index: self.index,
+            pci_loc: self.pci_loc,
+            model: &self.model,
+            firmware: &self.firmware,
+            serial: &self.serial,
+            unavailable_state: self.unavailable_state,
+            smart: self.smart.as_ref(),
+            error_log: self.error_log.as_deref(),
+        }
+    }
 }
 
 /// Reads one controller-level NVMe Admin `Get Log Page` directly into `dst` without heap
@@ -735,127 +743,47 @@ pub fn gpt_report() -> String {
 
 /// Formats the NVMe SMART & Storage Audit section from a pre-fetched health snapshot and GPT text.
 pub fn format_smart_and_gpt(entries: &[ControllerHealth], gpt: &str) -> String {
+    use cranos_runtime::storage_fs_hotpath::write_nvme_smart_and_gpt_into;
+
     if entries.is_empty() {
         return String::from("no NVMe controllers present");
     }
     let disk_count = unsafe { (*(&raw const NVME_DISKS)).len() };
-    let mut out = format!("NVMe SMART & Storage Audit ({} ctrl / {} ns):\n", entries.len(), disk_count);
+    let mut refs = Vec::with_capacity(entries.len());
     for c in entries {
-        if let Some((state, _)) = c.unavailable_state {
-            out.push_str(&format!("  [nvme{}] '{}' sn='{}' state={state}\n", c.index, c.model, c.serial));
-            continue;
-        }
-        out.push_str(&format!(
-            "  [nvme{}] {:02x}:{:02x}.{} '{}' fw='{}' sn='{}'\n",
-            c.index, c.pci_loc.0, c.pci_loc.1, c.pci_loc.2, c.model, c.firmware, c.serial
-        ));
-        if let Some(b) = &c.smart {
-            let crit = b[0];
-            let temp_k = u16::from_le_bytes([b[1], b[2]]);
-            let temp_c = (temp_k as i32) - 273;
-            let spare = b[3];
-            let spare_th = b[4];
-            let used_pct = b[5];
-            // NVMe Data Units = 512,000 bytes per unit -> GiB = units * 512000 / 1073741824
-            let read_gib = (le_u128_lo(&b[32..48]) as u128 * 512_000) / (1024 * 1024 * 1024);
-            let write_gib = (le_u128_lo(&b[48..64]) as u128 * 512_000) / (1024 * 1024 * 1024);
-            let power_cycles = le_u128_lo(&b[112..128]);
-            let power_hrs = le_u128_lo(&b[128..144]);
-            let unsafe_sd = le_u128_lo(&b[144..160]);
-            let media_err = le_u128_lo(&b[160..176]);
-            let err_logs = le_u128_lo(&b[176..192]);
-            out.push_str(&format!(
-                "    SMART: crit={:#x} temp={}C spare={}% (thr {}%) wear={}% | read={}GiB written={}GiB | hrs={} cyc={} unsafe={} media_err={} err_log={}\n",
-                crit, temp_c, spare, spare_th, used_pct, read_gib, write_gib, power_hrs, power_cycles, unsafe_sd, media_err, err_logs
-            ));
-        } else {
-            out.push_str("    SMART: unavailable\n");
-        }
+        refs.push(c.as_ref());
     }
-    out.push_str(gpt);
+    let mut out = String::with_capacity(96 + entries.len() * 256 + gpt.len());
+    write_nvme_smart_and_gpt_into(&refs, disk_count, gpt, &mut out);
     out
 }
 
 /// Formats concise prioritized SMART triage alerts from a pre-fetched health snapshot.
 pub fn format_smart_alerts(entries: &[ControllerHealth]) -> Vec<String> {
+    use cranos_runtime::storage_fs_hotpath::write_nvme_smart_alert_into;
+
     let mut alerts = Vec::with_capacity(entries.len());
     for c in entries {
-        if let Some((state, ready)) = c.unavailable_state {
-            let level = if ready { "WARN" } else { "CRITICAL" };
-            alerts.push(format!("[{level}] nvme{} '{}': state={state}, no SMART log", c.index, c.model));
-            continue;
-        }
-        let Some(b) = &c.smart else {
-            alerts.push(format!("[WARN] nvme{} '{}': SMART log unavailable", c.index, c.model));
-            continue;
-        };
-        let crit = b[0];
-        let temp_c = (u16::from_le_bytes([b[1], b[2]]) as i32) - 273;
-        let spare = b[3];
-        let spare_th = b[4];
-        let wear = b[5];
-        let media_err = le_u128_lo(&b[160..176]);
-        let err_logs = le_u128_lo(&b[176..192]);
-        if crit != 0 || media_err > 0 || (spare_th > 0 && spare <= spare_th) {
-            alerts.push(format!(
-                "[CRITICAL] nvme{} '{}': crit={:#x} media_err={} err_log={} spare={}% (thr {}%) wear={}% temp={}C",
-                c.index, c.model, crit, media_err, err_logs, spare, spare_th, wear, temp_c
-            ));
-        } else if err_logs > 0 || temp_c >= 70 || wear >= 80 {
-            alerts.push(format!(
-                "[WARN] nvme{} '{}': err_log={} wear={}% temp={}C spare={}%",
-                c.index, c.model, err_logs, wear, temp_c, spare
-            ));
-        } else {
-            alerts.push(format!(
-                "[OK] nvme{} '{}': healthy (temp={}C spare={}% wear={}% media_err=0)",
-                c.index, c.model, temp_c, spare, wear
-            ));
-        }
+        let mut line = String::with_capacity(112 + c.model.len());
+        write_nvme_smart_alert_into(&c.as_ref(), &mut line);
+        alerts.push(line);
     }
     alerts
 }
 
 /// Formats NVMe Admin Log Page `0x01` (Error Information Log) from a pre-fetched health snapshot.
 pub fn format_error_log(entries: &[ControllerHealth]) -> String {
+    use cranos_runtime::storage_fs_hotpath::write_nvme_error_log_into;
+
     if entries.is_empty() {
         return String::from("no NVMe controllers present");
     }
-    let mut out = String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
+    let mut refs = Vec::with_capacity(entries.len());
     for c in entries {
-        if c.unavailable_state.is_some() {
-            continue;
-        }
-        out.push_str(&format!("  [nvme{}] '{}':\n", c.index, c.model));
-        let Some(raw) = &c.error_log else {
-            out.push_str("    error log page 0x01 unavailable\n");
-            continue;
-        };
-        let mut shown = 0usize;
-        for idx in 0..16usize {
-            let e = &raw[idx * 64..(idx + 1) * 64];
-            let err_cnt = le_u128_lo(&e[0..8]);
-            if err_cnt == 0 {
-                continue;
-            }
-            let sqid = u16::from_le_bytes([e[8], e[9]]);
-            let cmdid = u16::from_le_bytes([e[10], e[11]]);
-            let status = u16::from_le_bytes([e[12], e[13]]) >> 1; // strip phase bit
-            let sc = status & 0xFF;
-            let sct = (status >> 8) & 0x7;
-            let param_loc = u16::from_le_bytes([e[14], e[15]]);
-            let lba = le_u128_lo(&e[16..24]);
-            let nsid = u32::from_le_bytes([e[24], e[25], e[26], e[27]]);
-            out.push_str(&format!(
-                "    #{} cnt={} ns={} lba={:#x} ({}) sct={} sc={:#04x} sq={} cid={} loc={:#x}\n",
-                idx, err_cnt, nsid, lba, lba, sct, sc, sqid, cmdid, param_loc
-            ));
-            shown += 1;
-        }
-        if shown == 0 {
-            out.push_str("    0 logged error entries\n");
-        }
+        refs.push(c.as_ref());
     }
+    let mut out = String::with_capacity(64 + entries.len() * 192);
+    write_nvme_error_log_into(&refs, &mut out);
     out
 }
 
@@ -873,12 +801,17 @@ pub fn smart_and_gpt_report() -> String {
 /// Reads NVMe Admin Log Page `0x01` (Error Information Log) across one or all controllers,
 /// decoding exact failing LBAs, command IDs, namespaces, and NVMe status codes.
 pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
-    if unsafe { (*(&raw const NVME_CTRLS)).is_empty() } {
-        return String::from("no NVMe controllers present");
-    }
-    let mut entries = Vec::new();
+    use core::fmt::Write as _;
+    use cranos_runtime::storage_fs_hotpath::write_nvme_error_log_entries_into;
+
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
+        if ctrls.is_empty() {
+            return String::from("no NVMe controllers present");
+        }
+        let mut out = String::with_capacity(64 + ctrls.len() * 192);
+        out.push_str("NVMe Error Information Log (Admin Log Page 0x01):\n");
+        let mut raw = [0u8; 1024];
         for (ci, c) in ctrls.iter_mut().enumerate() {
             if let Some(f) = ctrl_filter
                 && f != ci
@@ -888,23 +821,15 @@ pub fn error_log_report(ctrl_filter: Option<usize>) -> String {
             if c.prepare_sync_admin().is_err() {
                 continue;
             }
-            let error_log = read_sync_admin_log(c, 0x01, 1024);
-            entries.push(ControllerHealth {
-                index: ci,
-                pci_loc: c.pci_loc,
-                model: c.model.clone(),
-                firmware: c.firmware.clone(),
-                serial: c.serial.clone(),
-                unavailable_state: None,
-                smart: None,
-                error_log,
-            });
+            let _ = writeln!(out, "  [nvme{}] '{}':", ci, c.model);
+            if read_sync_admin_log_into(c, 0x01, &mut raw) {
+                write_nvme_error_log_entries_into(&raw, &mut out);
+            } else {
+                out.push_str("    error log page 0x01 unavailable\n");
+            }
         }
+        out
     }
-    if entries.is_empty() {
-        return String::from("NVMe Error Information Log (Admin Log Page 0x01):\n");
-    }
-    format_error_log(&entries)
 }
 
 /// Triggers an NVMe Admin `Device Self-Test` command (`0x14`, Short=1 or Extended=2).
@@ -929,12 +854,17 @@ pub fn run_device_self_test(ctrl_idx: usize, extended: bool) -> Result<String, &
 
 /// Reads NVMe Admin Log Page `0x06` (Device Self-Test Log) for one or all controllers.
 pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
-    let mut out = String::from("NVMe Device Self-Test Log (Admin Log Page 0x06):\n");
+    use core::fmt::Write as _;
+    use cranos_runtime::storage_fs_hotpath::write_nvme_self_test_log_body_into;
+
     unsafe {
         let ctrls = &mut *(&raw mut NVME_CTRLS);
         if ctrls.is_empty() {
             return String::from("no NVMe controllers present");
         }
+        let mut out = String::with_capacity(64 + ctrls.len() * 192);
+        out.push_str("NVMe Device Self-Test Log (Admin Log Page 0x06):\n");
+        let mut b = [0u8; 564];
         for (ci, c) in ctrls.iter_mut().enumerate() {
             if let Some(f) = ctrl_filter
                 && f != ci
@@ -945,63 +875,13 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
             if c.prepare_sync_admin().is_err() {
                 continue;
             }
-            out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
-            let mut b = [0u8; 564];
+            let _ = writeln!(out, "  [nvme{}] '{}':", ci, c.model);
             if !read_sync_admin_log_into(c, 0x06, &mut b) {
                 out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
                 continue;
             }
-            let cur_op = b[0] & 0x0F;
-            let cur_pct = b[1] & 0x7F;
-            let op_s = match cur_op {
-                0 => "idle",
-                1 => "short-running",
-                2 => "extended-running",
-                _ => "other",
-            };
-            out.push_str(&format!("    current: {} ({}%)\n", op_s, cur_pct));
-            let mut recs = 0usize;
-            for r in 0..8usize {
-                let off = 4 + r * 28;
-                let st = b[off];
-                let res = st & 0x0F;
-                if res == 0x0F {
-                    continue; // unused slot
-                }
-                let code = (st >> 4) & 0x0F;
-                let seg = b[off + 1];
-                let valid = b[off + 2];
-                let poh = le_u128_lo(&b[off + 4..off + 12]);
-                let flba = le_u128_lo(&b[off + 16..off + 24]);
-                let res_s = match res {
-                    0 => "PASS",
-                    1 => "ABORTED",
-                    2 => "ABORTED-RESET",
-                    3 => "ABORTED-NS-REMOVED",
-                    4 => "FAIL-UNKNOWN-SEG",
-                    5 => "FAIL-KNOWN-SEG",
-                    6 => "FAIL-ABORT-OTHER",
-                    7 => "FAIL-SEGMENT",
-                    _ => "OTHER",
-                };
-                out.push_str(&format!(
-                    "    rec#{}: type={} result={} seg={} poh={}h",
-                    r,
-                    if code == 1 { "short" } else if code == 2 { "extended" } else { "vendor" },
-                    res_s,
-                    seg,
-                    poh
-                ));
-                if (valid & 0x02) != 0 {
-                    out.push_str(&format!(" fail_lba={:#x}", flba));
-                }
-                out.push('\n');
-                recs += 1;
-            }
-            if recs == 0 {
-                out.push_str("    no completed self-test records yet\n");
-            }
+            write_nvme_self_test_log_body_into(&b, &mut out);
         }
+        out
     }
-    out
 }

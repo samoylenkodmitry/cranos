@@ -9,9 +9,8 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use cranos_boot_info::{KERNEL_VIRT_BASE, MemoryKind, MemoryRegion};
 use sha2::{Digest, Sha256};
@@ -86,6 +85,15 @@ impl PhysRange {
 pub enum ElfKind {
     Exec,
     Pie,
+}
+
+impl ElfKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Pie => "pie",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,13 +210,94 @@ pub struct WarmHandoffPlan {
     pub zero_ops: Vec<ZeroOp>,
 }
 
+impl Default for WarmHandoffPlan {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl WarmHandoffPlan {
+    /// Creates an empty reusable plan buffer for [`plan_warm_handoff_into`].
+    pub fn empty() -> Self {
+        Self {
+            elf_kind: ElfKind::Exec,
+            sha256: [0u8; 32],
+            entry_virt: 0,
+            virt_base: 0,
+            virt_end: 0,
+            dest_phys_base: 0,
+            dest_phys_end: 0,
+            image_size: 0,
+            segments: Vec::new(),
+            copy_ops: Vec::new(),
+            zero_ops: Vec::new(),
+        }
+    }
+
     pub fn total_copy_bytes(&self) -> u64 {
-        self.copy_ops.iter().fold(0u64, |acc, op| acc.saturating_add(op.len))
+        self.copy_ops
+            .iter()
+            .fold(0u64, |acc, op| acc.saturating_add(op.len))
     }
 
     pub fn total_bss_bytes(&self) -> u64 {
-        self.zero_ops.iter().fold(0u64, |acc, op| acc.saturating_add(op.len))
+        self.zero_ops
+            .iter()
+            .fold(0u64, |acc, op| acc.saturating_add(op.len))
+    }
+
+    /// Formats the relocation plan summary as compact JSON directly into `out` with zero heap
+    /// allocations when `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"elf_kind\":\"{}\",\"sha256\":\"",
+            self.elf_kind.as_str(),
+        );
+        write_sha256_hex_into(&self.sha256, out);
+        let _ = write!(
+            out,
+            "\",\"entry_virt\":{},\"dest_phys_base\":{},\"dest_phys_end\":{},\"image_size\":{},\"segments\":{},\"copy_ops\":{},\"zero_ops\":{},\"copy_bytes\":{},\"bss_bytes\":{}}}",
+            self.entry_virt,
+            self.dest_phys_base,
+            self.dest_phys_end,
+            self.image_size,
+            self.segments.len(),
+            self.copy_ops.len(),
+            self.zero_ops.len(),
+            self.total_copy_bytes(),
+            self.total_bss_bytes(),
+        );
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation steady-state [`plan_warm_handoff_into`] and
+/// [`reserve_regions_in_memory_map_into`].
+#[derive(Clone, Debug, Default)]
+pub struct WarmHandoffScratch {
+    acpi_hazards: Vec<PhysRange>,
+    reserved_hazards: Vec<PhysRange>,
+    raw_usable: Vec<(u64, u64)>,
+    usable_intervals: Vec<PhysRange>,
+    forbidden: Vec<PhysRange>,
+    blocks: Vec<(u64, u64)>,
+    norm_ranges: Vec<(u64, u64)>,
+    merged_ranges: Vec<(u64, u64)>,
+}
+
+impl WarmHandoffScratch {
+    pub const fn new() -> Self {
+        Self {
+            acpi_hazards: Vec::new(),
+            reserved_hazards: Vec::new(),
+            raw_usable: Vec::new(),
+            usable_intervals: Vec::new(),
+            forbidden: Vec::new(),
+            blocks: Vec::new(),
+            norm_ranges: Vec::new(),
+            merged_ranges: Vec::new(),
+        }
     }
 }
 
@@ -361,19 +450,36 @@ pub enum WarmHandoffError {
     },
 }
 
+struct Sha256HexFmt<'a>(&'a [u8; 32]);
+
+impl fmt::Display for Sha256HexFmt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 64];
+        for (i, &b) in self.0.iter().enumerate() {
+            buf[i * 2] = HEX[(b >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
+        }
+        f.write_str(core::str::from_utf8(&buf).unwrap_or(""))
+    }
+}
+
 impl fmt::Display for WarmHandoffError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DigestMismatch { expected, actual } => write!(
                 f,
                 "kernel ELF SHA-256 mismatch (expected {}, got {})",
-                format_sha256_hex(expected),
-                format_sha256_hex(actual)
+                Sha256HexFmt(expected),
+                Sha256HexFmt(actual)
             ),
             Self::ElfTooSmall { len } => write!(f, "kernel ELF too small ({len} bytes)"),
             Self::InvalidElfMagic => write!(f, "invalid ELF magic"),
             Self::UnsupportedElfClassOrEndian { class, data } => {
-                write!(f, "unsupported ELF class={class} data={data} (want ELF64 LE)")
+                write!(
+                    f,
+                    "unsupported ELF class={class} data={data} (want ELF64 LE)"
+                )
             }
             Self::UnsupportedElfVersion {
                 ident_version,
@@ -383,7 +489,10 @@ impl fmt::Display for WarmHandoffError {
                 "unsupported ELF version ident={ident_version} hdr={header_version}"
             ),
             Self::UnsupportedElfType { e_type } => {
-                write!(f, "unsupported ELF e_type={e_type} (want ET_EXEC or ET_DYN)")
+                write!(
+                    f,
+                    "unsupported ELF e_type={e_type} (want ET_EXEC or ET_DYN)"
+                )
             }
             Self::UnsupportedElfMachine { e_machine } => {
                 write!(f, "unsupported ELF e_machine={e_machine} (want x86_64=62)")
@@ -418,7 +527,10 @@ impl fmt::Display for WarmHandoffError {
                 "PT_LOAD[{index}] file range {offset:#x}+{filesz:#x} exceeds ELF size {elf_len:#x}"
             ),
             Self::SegmentWriteExecuteViolation { index } => {
-                write!(f, "PT_LOAD[{index}] sets both PF_W and PF_X (W^X violation)")
+                write!(
+                    f,
+                    "PT_LOAD[{index}] sets both PF_W and PF_X (W^X violation)"
+                )
             }
             Self::SegmentAddressOverflow { index } => {
                 write!(f, "PT_LOAD[{index}] address + size overflow")
@@ -435,7 +547,10 @@ impl fmt::Display for WarmHandoffError {
                 "PT_LOAD[{index}] page offset mismatch (vaddr={vaddr:#x}, paddr={paddr:#x})"
             ),
             Self::SegmentInconsistentPaddrSpace { index, paddr } => {
-                write!(f, "PT_LOAD[{index}] inconsistent p_paddr space ({paddr:#x})")
+                write!(
+                    f,
+                    "PT_LOAD[{index}] inconsistent p_paddr space ({paddr:#x})"
+                )
             }
             Self::NonCanonicalAddress { addr } => {
                 write!(f, "non-canonical x86-64 virtual address {addr:#x}")
@@ -444,10 +559,16 @@ impl fmt::Display for WarmHandoffError {
                 write!(f, "kernel image size {size:#x} exceeds limit {max:#x}")
             }
             Self::OverlappingVirtualSegments { first, second } => {
-                write!(f, "overlapping virtual PT_LOAD segments [{first}] and [{second}]")
+                write!(
+                    f,
+                    "overlapping virtual PT_LOAD segments [{first}] and [{second}]"
+                )
             }
             Self::OverlappingPhysicalSegments { first, second } => {
-                write!(f, "overlapping physical PT_LOAD segments [{first}] and [{second}]")
+                write!(
+                    f,
+                    "overlapping physical PT_LOAD segments [{first}] and [{second}]"
+                )
             }
             Self::ConflictingVirtualPageMapping {
                 first,
@@ -463,7 +584,10 @@ impl fmt::Display for WarmHandoffError {
             ),
             Self::InvalidConstraint { reason } => write!(f, "invalid handoff constraint: {reason}"),
             Self::DestinationBelowMinPhys { paddr, min_phys } => {
-                write!(f, "destination {paddr:#x} is below minimum physical base {min_phys:#x}")
+                write!(
+                    f,
+                    "destination {paddr:#x} is below minimum physical base {min_phys:#x}"
+                )
             }
             Self::CollidesWithTrampoline {
                 segment,
@@ -573,21 +697,29 @@ pub fn parse_sha256_hex(hex: &str) -> Option<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     let bytes = trimmed.as_bytes();
-    for i in 0..32 {
+    for (i, slot) in out.iter_mut().enumerate() {
         let hi = hex_nibble(bytes[i * 2])?;
         let lo = hex_nibble(bytes[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
+        *slot = (hi << 4) | lo;
     }
     Some(out)
 }
 
-pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
+/// Appends lowercase 64-character hexadecimal SHA-256 into `out` without allocating when `out`
+/// has capacity.
+pub fn write_sha256_hex_into(digest: &[u8; 32], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+    let mut buf = [0u8; 64];
+    for (i, &b) in digest.iter().enumerate() {
+        buf[i * 2] = HEX[(b >> 4) as usize];
+        buf[i * 2 + 1] = HEX[(b & 0x0F) as usize];
     }
+    out.push_str(core::str::from_utf8(&buf).unwrap_or(""));
+}
+
+pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    write_sha256_hex_into(digest, &mut out);
     out
 }
 
@@ -636,12 +768,29 @@ struct RawSegment {
     flags: SegmentFlags,
 }
 
+impl RawSegment {
+    const ZERO: Self = Self {
+        index: 0,
+        file_offset: 0,
+        filesz: 0,
+        memsz: 0,
+        vaddr: 0,
+        paddr: 0,
+        align: 0,
+        flags: SegmentFlags {
+            read: false,
+            write: false,
+            execute: false,
+        },
+    };
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PaddrMode {
-    /// Higher-half `p_paddr` (standard `cranos-kernel` `linker.ld` layout) or PIE (`ET_DYN`):
-    /// physical placement is relative to a chosen `dest_phys_base`.
+    // Higher-half `p_paddr` (standard `cranos-kernel` `linker.ld` layout) or PIE (`ET_DYN`):
+    // physical placement is relative to a chosen `dest_phys_base`.
     Relocatable,
-    /// Explicit physical `p_paddr` below `MAX_PHYS_ADDR`.
+    // Explicit physical `p_paddr` below `MAX_PHYS_ADDR`.
     ExplicitPhysical,
 }
 
@@ -654,7 +803,8 @@ struct ParsedElf {
     paddr_mode: PaddrMode,
     min_raw_paddr_aligned: u64,
     max_raw_paddr_aligned: u64,
-    segments: Vec<RawSegment>,
+    segment_count: usize,
+    segments: [RawSegment; MAX_LOAD_SEGMENTS],
 }
 
 fn parse_and_verify_elf(
@@ -722,13 +872,14 @@ fn parse_and_verify_elf(
             phentsize: e_phentsize,
             phnum: e_phnum,
         })?;
-    let table_end = e_phoff
-        .checked_add(table_bytes)
-        .ok_or(WarmHandoffError::InvalidProgramHeaderTable {
-            phoff: e_phoff,
-            phentsize: e_phentsize,
-            phnum: e_phnum,
-        })?;
+    let table_end =
+        e_phoff
+            .checked_add(table_bytes)
+            .ok_or(WarmHandoffError::InvalidProgramHeaderTable {
+                phoff: e_phoff,
+                phentsize: e_phentsize,
+                phnum: e_phnum,
+            })?;
     if table_end > elf.len() as u64 {
         return Err(WarmHandoffError::InvalidProgramHeaderTable {
             phoff: e_phoff,
@@ -737,7 +888,8 @@ fn parse_and_verify_elf(
         });
     }
 
-    let mut raw_segments = Vec::new();
+    let mut raw_segments = [RawSegment::ZERO; MAX_LOAD_SEGMENTS];
+    let mut load_count = 0usize;
     for i in 0..usize::from(e_phnum) {
         let ph = (e_phoff as usize) + i * usize::from(e_phentsize);
         let p_type = rd_u32(elf, ph).ok_or(WarmHandoffError::InvalidProgramHeaderTable {
@@ -776,14 +928,15 @@ fn parse_and_verify_elf(
             continue;
         }
         if p_filesz > 0 {
-            let file_end = p_offset.checked_add(p_filesz).ok_or(
-                WarmHandoffError::SegmentOutOfBounds {
-                    index: i,
-                    offset: p_offset,
-                    filesz: p_filesz,
-                    elf_len: elf.len(),
-                },
-            )?;
+            let file_end =
+                p_offset
+                    .checked_add(p_filesz)
+                    .ok_or(WarmHandoffError::SegmentOutOfBounds {
+                        index: i,
+                        offset: p_offset,
+                        filesz: p_filesz,
+                        elf_len: elf.len(),
+                    })?;
             if file_end > elf.len() as u64 {
                 return Err(WarmHandoffError::SegmentOutOfBounds {
                     index: i,
@@ -800,7 +953,14 @@ fn parse_and_verify_elf(
             .checked_add(p_memsz)
             .ok_or(WarmHandoffError::SegmentAddressOverflow { index: i })?;
 
-        raw_segments.push(RawSegment {
+        let new_count = load_count + 1;
+        if new_count > MAX_LOAD_SEGMENTS {
+            return Err(WarmHandoffError::TooManyLoadSegments {
+                count: new_count,
+                max: MAX_LOAD_SEGMENTS,
+            });
+        }
+        raw_segments[load_count] = RawSegment {
             index: i,
             file_offset: p_offset,
             filesz: p_filesz,
@@ -813,23 +973,19 @@ fn parse_and_verify_elf(
                 write: (p_flags & PF_W) != 0,
                 execute: (p_flags & PF_X) != 0,
             },
-        });
+        };
+        load_count = new_count;
     }
 
-    if raw_segments.is_empty() {
+    if load_count == 0 {
         return Err(WarmHandoffError::NoLoadSegments);
     }
-    if raw_segments.len() > MAX_LOAD_SEGMENTS {
-        return Err(WarmHandoffError::TooManyLoadSegments {
-            count: raw_segments.len(),
-            max: MAX_LOAD_SEGMENTS,
-        });
-    }
+    let segs = &mut raw_segments[..load_count];
 
     // Resolve virtual base (applying `pie_virt_base` for low-linked ET_DYN PIE images).
     let pie_shift = if elf_kind == ElfKind::Pie {
-        let all_low = raw_segments.iter().all(|s| s.vaddr < LOW_CANONICAL_LIMIT);
-        let all_high = raw_segments.iter().all(|s| s.vaddr >= HIGHER_HALF_MIN);
+        let all_low = segs.iter().all(|s| s.vaddr < LOW_CANONICAL_LIMIT);
+        let all_high = segs.iter().all(|s| s.vaddr >= HIGHER_HALF_MIN);
         if all_low {
             if !is_canonical(pie_virt_base) || (pie_virt_base & (PAGE_SIZE - 1)) != 0 {
                 return Err(WarmHandoffError::InvalidConstraint {
@@ -841,7 +997,7 @@ fn parse_and_verify_elf(
             0
         } else {
             return Err(WarmHandoffError::NonCanonicalAddress {
-                addr: raw_segments[0].vaddr,
+                addr: segs[0].vaddr,
             });
         }
     } else {
@@ -857,7 +1013,7 @@ fn parse_and_verify_elf(
 
     let mut min_vaddr = u64::MAX;
     let mut max_vend = 0u64;
-    for seg in &mut raw_segments {
+    for seg in segs.iter_mut() {
         let vaddr = seg
             .vaddr
             .checked_add(pie_shift)
@@ -882,10 +1038,10 @@ fn parse_and_verify_elf(
     }
 
     // Verify all virtual segment spans are pairwise disjoint.
-    for i in 0..raw_segments.len() {
-        let a = raw_segments[i];
+    for i in 0..segs.len() {
+        let a = segs[i];
         let a_end = a.vaddr + a.memsz;
-        for b in &raw_segments[i + 1..] {
+        for b in &segs[i + 1..] {
             let b_end = b.vaddr + b.memsz;
             if a.vaddr < b_end && b.vaddr < a_end {
                 return Err(WarmHandoffError::OverlappingVirtualSegments {
@@ -897,11 +1053,8 @@ fn parse_and_verify_elf(
     }
 
     // Verify e_entry lies inside the file-backed bytes of an executable PT_LOAD segment.
-    let entry_ok = raw_segments.iter().any(|s| {
-        s.flags.execute
-            && s.filesz > 0
-            && entry_virt >= s.vaddr
-            && entry_virt < s.vaddr + s.filesz
+    let entry_ok = segs.iter().any(|s| {
+        s.flags.execute && s.filesz > 0 && entry_virt >= s.vaddr && entry_virt < s.vaddr + s.filesz
     });
     if !entry_ok {
         return Err(WarmHandoffError::EntryOutsideExecutableSegment { entry_virt });
@@ -909,7 +1062,7 @@ fn parse_and_verify_elf(
 
     let virt_base = page_down(min_vaddr);
     let virt_end = page_up(max_vend).ok_or(WarmHandoffError::SegmentAddressOverflow {
-        index: raw_segments[0].index,
+        index: segs[0].index,
     })?;
     let virt_span = virt_end - virt_base;
     if virt_span == 0 || virt_span > MAX_IMAGE_MEMSZ {
@@ -923,8 +1076,8 @@ fn parse_and_verify_elf(
     let paddr_mode = if elf_kind == ElfKind::Pie {
         PaddrMode::Relocatable
     } else {
-        let first_high = raw_segments[0].paddr >= HIGHER_HALF_MIN;
-        for seg in &raw_segments {
+        let first_high = segs[0].paddr >= HIGHER_HALF_MIN;
+        for seg in segs.iter() {
             let seg_high = seg.paddr >= HIGHER_HALF_MIN;
             let seg_low_phys = seg
                 .paddr
@@ -953,7 +1106,7 @@ fn parse_and_verify_elf(
 
     let mut min_raw_paddr = u64::MAX;
     let mut max_raw_pend = 0u64;
-    for seg in &raw_segments {
+    for seg in segs.iter() {
         if (seg.vaddr & (PAGE_SIZE - 1)) != (seg.paddr & (PAGE_SIZE - 1)) {
             return Err(WarmHandoffError::SegmentPageOffsetMismatch {
                 index: seg.index,
@@ -965,11 +1118,10 @@ fn parse_and_verify_elf(
         max_raw_pend = max_raw_pend.max(seg.paddr + seg.memsz);
     }
     let min_raw_paddr_aligned = page_down(min_raw_paddr);
-    let max_raw_paddr_aligned = page_up(max_raw_pend).ok_or(
-        WarmHandoffError::SegmentAddressOverflow {
-            index: raw_segments[0].index,
-        },
-    )?;
+    let max_raw_paddr_aligned =
+        page_up(max_raw_pend).ok_or(WarmHandoffError::SegmentAddressOverflow {
+            index: segs[0].index,
+        })?;
     let phys_span = max_raw_paddr_aligned - min_raw_paddr_aligned;
     if phys_span == 0 || phys_span > MAX_IMAGE_MEMSZ {
         return Err(WarmHandoffError::ImageTooLarge {
@@ -987,23 +1139,24 @@ fn parse_and_verify_elf(
         paddr_mode,
         min_raw_paddr_aligned,
         max_raw_paddr_aligned,
+        segment_count: load_count,
         segments: raw_segments,
     })
 }
 
-/// Validates a target ELF image and its expected SHA-256 without requiring memory-map placement yet.
+/// Validates a target ELF image and its expected SHA-256 without requiring memory-map placement
+/// or allocating on the heap.
 pub fn validate_elf_image(
     elf: &[u8],
     expected_sha256: [u8; 32],
 ) -> Result<ValidatedElfSummary, WarmHandoffError> {
     let parsed = parse_and_verify_elf(elf, expected_sha256, KERNEL_VIRT_BASE)?;
+    let segs = &parsed.segments[..parsed.segment_count];
     let image_size = parsed.max_raw_paddr_aligned - parsed.min_raw_paddr_aligned;
-    let total_filesz = parsed
-        .segments
+    let total_filesz = segs
         .iter()
         .fold(0u64, |acc, s| acc.saturating_add(s.filesz));
-    let total_bss_bytes = parsed
-        .segments
+    let total_bss_bytes = segs
         .iter()
         .fold(0u64, |acc, s| acc.saturating_add(s.memsz - s.filesz));
     Ok(ValidatedElfSummary {
@@ -1013,20 +1166,23 @@ pub fn validate_elf_image(
         virt_base: parsed.virt_base,
         virt_end: parsed.virt_end,
         image_size,
-        segment_count: parsed.segments.len(),
+        segment_count: parsed.segment_count,
         total_filesz,
         total_bss_bytes,
     })
 }
 
-/// Validates a target kernel ELF against expected SHA-256 and physical memory constraints,
-/// producing an overlap-safe relocation copy + BSS zero plan.
-pub fn plan_warm_handoff(
+/// Validates a target kernel ELF and writes the overlap-safe relocation copy + BSS zero plan into
+/// `plan` using reusable `scratch` buffers with zero steady-state heap allocations.
+pub fn plan_warm_handoff_into(
     elf: &[u8],
     expected_sha256: [u8; 32],
     constraints: &HandoffConstraints<'_>,
-) -> Result<WarmHandoffPlan, WarmHandoffError> {
+    scratch: &mut WarmHandoffScratch,
+    plan: &mut WarmHandoffPlan,
+) -> Result<(), WarmHandoffError> {
     let parsed = parse_and_verify_elf(elf, expected_sha256, constraints.pie_virt_base)?;
+    let parsed_segs = &parsed.segments[..parsed.segment_count];
 
     if constraints.trampoline.is_empty() || constraints.trampoline.end().is_none() {
         return Err(WarmHandoffError::InvalidConstraint {
@@ -1038,7 +1194,11 @@ pub fn plan_warm_handoff(
             reason: "boot_info range must be non-empty and non-overflowing",
         });
     }
-    if constraints.source_phys_base.checked_add(elf.len() as u64).is_none() {
+    if constraints
+        .source_phys_base
+        .checked_add(elf.len() as u64)
+        .is_none()
+    {
         return Err(WarmHandoffError::InvalidConstraint {
             reason: "source_phys_base + elf.len() overflows",
         });
@@ -1056,30 +1216,41 @@ pub fn plan_warm_handoff(
         }
     }
 
-    let trampoline_aligned = constraints
-        .trampoline
-        .page_aligned()
-        .ok_or(WarmHandoffError::InvalidConstraint {
-            reason: "trampoline page alignment overflow",
-        })?;
-    let boot_info_aligned = constraints
-        .boot_info
-        .page_aligned()
-        .ok_or(WarmHandoffError::InvalidConstraint {
-            reason: "boot_info page alignment overflow",
-        })?;
+    let trampoline_aligned =
+        constraints
+            .trampoline
+            .page_aligned()
+            .ok_or(WarmHandoffError::InvalidConstraint {
+                reason: "trampoline page alignment overflow",
+            })?;
+    let boot_info_aligned =
+        constraints
+            .boot_info
+            .page_aligned()
+            .ok_or(WarmHandoffError::InvalidConstraint {
+                reason: "boot_info page alignment overflow",
+            })?;
     let framebuffer_aligned = match constraints.framebuffer {
-        Some(fb) if !fb.is_empty() => {
-            Some(fb.page_aligned().ok_or(WarmHandoffError::InvalidConstraint {
+        Some(fb) if !fb.is_empty() => Some(fb.page_aligned().ok_or(
+            WarmHandoffError::InvalidConstraint {
                 reason: "framebuffer page alignment overflow",
-            })?)
-        }
+            },
+        )?),
         _ => None,
     };
 
-    let acpi_hazards = collect_acpi_hazards(constraints)?;
-    let reserved_hazards = collect_aligned_ranges(constraints.reserved_ranges, "reserved range overflow")?;
-    let usable_intervals = collect_usable_intervals(constraints.memory_map, constraints.min_dest_phys);
+    collect_acpi_hazards_into(constraints, &mut scratch.acpi_hazards)?;
+    collect_aligned_ranges_into(
+        constraints.reserved_ranges,
+        "reserved range overflow",
+        &mut scratch.reserved_hazards,
+    )?;
+    collect_usable_intervals_into(
+        constraints.memory_map,
+        constraints.min_dest_phys,
+        &mut scratch.raw_usable,
+        &mut scratch.usable_intervals,
+    );
 
     let image_span = parsed.max_raw_paddr_aligned - parsed.min_raw_paddr_aligned;
     let source_range = PhysRange::new(constraints.source_phys_base, elf.len() as u64)
@@ -1093,22 +1264,39 @@ pub fn plan_warm_handoff(
         (PaddrMode::ExplicitPhysical, None) => None,
         (_, Some(explicit)) => Some(explicit),
         (PaddrMode::Relocatable, None) => {
-            let mut forbidden = Vec::with_capacity(
-                3 + acpi_hazards.len() + reserved_hazards.len(),
-            );
-            forbidden.push(trampoline_aligned);
-            forbidden.push(boot_info_aligned);
-            if let Some(fb) = framebuffer_aligned {
-                forbidden.push(fb);
+            scratch.forbidden.clear();
+            let needed = 3 + scratch.acpi_hazards.len() + scratch.reserved_hazards.len();
+            if scratch.forbidden.capacity() < needed {
+                scratch.forbidden.reserve(needed);
             }
-            forbidden.extend_from_slice(&acpi_hazards);
-            forbidden.extend_from_slice(&reserved_hazards);
+            scratch.forbidden.push(trampoline_aligned);
+            scratch.forbidden.push(boot_info_aligned);
+            if let Some(fb) = framebuffer_aligned {
+                scratch.forbidden.push(fb);
+            }
+            scratch.forbidden.extend_from_slice(&scratch.acpi_hazards);
+            scratch
+                .forbidden
+                .extend_from_slice(&scratch.reserved_hazards);
 
             // Prefer a physical window completely disjoint from the source ELF buffer.
-            let mut forbidden_with_source = forbidden.clone();
-            forbidden_with_source.push(source_range);
-            let picked = find_free_window(&usable_intervals, &forbidden_with_source, image_span)
-                .or_else(|| find_free_window(&usable_intervals, &forbidden, image_span))
+            scratch.forbidden.push(source_range);
+            let picked_clean = find_free_window_into(
+                &scratch.usable_intervals,
+                &scratch.forbidden,
+                &mut scratch.blocks,
+                image_span,
+            );
+            scratch.forbidden.pop();
+            let picked = picked_clean
+                .or_else(|| {
+                    find_free_window_into(
+                        &scratch.usable_intervals,
+                        &scratch.forbidden,
+                        &mut scratch.blocks,
+                        image_span,
+                    )
+                })
                 .ok_or(WarmHandoffError::NoUsableDestination {
                     required_size: image_span,
                 })?;
@@ -1116,10 +1304,13 @@ pub fn plan_warm_handoff(
         }
     };
 
-    let mut segments = Vec::with_capacity(parsed.segments.len());
+    plan.segments.clear();
+    if plan.segments.capacity() < parsed_segs.len() {
+        plan.segments.reserve(parsed_segs.len());
+    }
     let mut dest_min = u64::MAX;
     let mut dest_max = 0u64;
-    for raw in &parsed.segments {
+    for raw in parsed_segs {
         let paddr = match resolved_base {
             Some(base) => base
                 .checked_add(raw.paddr - parsed.min_raw_paddr_aligned)
@@ -1141,7 +1332,7 @@ pub fn plan_warm_handoff(
         }
         dest_min = dest_min.min(paddr);
         dest_max = dest_max.max(pend);
-        segments.push(PlannedSegment {
+        plan.segments.push(PlannedSegment {
             index: raw.index,
             file_offset: raw.file_offset,
             filesz: raw.filesz,
@@ -1155,18 +1346,18 @@ pub fn plan_warm_handoff(
 
     // Verify all destination physical segment spans are pairwise disjoint AND check
     // 4 KiB virtual-to-physical page consistency if two segments share a virtual page.
-    for i in 0..segments.len() {
-        let a = segments[i];
-        let a_phys = a.phys_range().ok_or(WarmHandoffError::SegmentAddressOverflow {
-            index: a.index,
-        })?;
+    for i in 0..plan.segments.len() {
+        let a = plan.segments[i];
+        let a_phys = a
+            .phys_range()
+            .ok_or(WarmHandoffError::SegmentAddressOverflow { index: a.index })?;
         let a_vpage_start = page_down(a.vaddr);
         let a_vpage_end = page_up(a.vaddr + a.memsz)
             .ok_or(WarmHandoffError::SegmentAddressOverflow { index: a.index })?;
-        for b in &segments[i + 1..] {
-            let b_phys = b.phys_range().ok_or(WarmHandoffError::SegmentAddressOverflow {
-                index: b.index,
-            })?;
+        for &b in &plan.segments[i + 1..] {
+            let b_phys = b
+                .phys_range()
+                .ok_or(WarmHandoffError::SegmentAddressOverflow { index: b.index })?;
             if a_phys.overlaps(b_phys) {
                 return Err(WarmHandoffError::OverlappingPhysicalSegments {
                     first: a.index,
@@ -1192,7 +1383,7 @@ pub fn plan_warm_handoff(
     }
 
     // Check every segment's page-aligned physical range against hazards BEFORE generic usable RAM.
-    for seg in &segments {
+    for seg in &plan.segments {
         let dest_pages = seg
             .phys_page_range()
             .ok_or(WarmHandoffError::SegmentAddressOverflow { index: seg.index })?;
@@ -1220,7 +1411,7 @@ pub fn plan_warm_handoff(
                 framebuffer: fb,
             });
         }
-        for &acpi in &acpi_hazards {
+        for &acpi in &scratch.acpi_hazards {
             if dest_pages.overlaps(acpi) {
                 return Err(WarmHandoffError::CollidesWithAcpi {
                     segment: seg.index,
@@ -1229,7 +1420,7 @@ pub fn plan_warm_handoff(
                 });
             }
         }
-        for &reserved in &reserved_hazards {
+        for &reserved in &scratch.reserved_hazards {
             if dest_pages.overlaps(reserved) {
                 return Err(WarmHandoffError::CollidesWithReserved {
                     segment: seg.index,
@@ -1244,7 +1435,7 @@ pub fn plan_warm_handoff(
                 min_phys: constraints.min_dest_phys,
             });
         }
-        if !is_covered_by_intervals(dest_pages, &usable_intervals) {
+        if !is_covered_by_intervals(dest_pages, &scratch.usable_intervals) {
             return Err(WarmHandoffError::OutsideUsableRam {
                 segment: seg.index,
                 dest: dest_pages,
@@ -1252,52 +1443,73 @@ pub fn plan_warm_handoff(
         }
     }
 
-    let copy_ops = build_overlap_safe_copy_ops(&segments, constraints.source_phys_base)?;
-    let mut zero_ops = Vec::new();
-    for seg in &segments {
+    build_overlap_safe_copy_ops_into(
+        &plan.segments,
+        constraints.source_phys_base,
+        &mut plan.copy_ops,
+    )?;
+    plan.zero_ops.clear();
+    for seg in &plan.segments {
         if seg.memsz > seg.filesz {
-            zero_ops.push(ZeroOp {
+            plan.zero_ops.push(ZeroOp {
                 segment_index: seg.index,
                 dst_phys: seg.paddr + seg.filesz,
                 len: seg.memsz - seg.filesz,
             });
         }
     }
-    zero_ops.sort_by_key(|op| op.dst_phys);
+    plan.zero_ops.sort_unstable_by_key(|op| op.dst_phys);
 
     let dest_phys_base = page_down(dest_min);
     let dest_phys_end = page_up(dest_max).ok_or(WarmHandoffError::SegmentAddressOverflow {
-        index: segments[0].index,
+        index: plan.segments[0].index,
     })?;
 
-    Ok(WarmHandoffPlan {
-        elf_kind: parsed.elf_kind,
-        sha256: parsed.sha256,
-        entry_virt: parsed.entry_virt,
-        virt_base: parsed.virt_base,
-        virt_end: parsed.virt_end,
-        dest_phys_base,
-        dest_phys_end,
-        image_size: dest_phys_end - dest_phys_base,
-        segments,
-        copy_ops,
-        zero_ops,
-    })
+    plan.elf_kind = parsed.elf_kind;
+    plan.sha256 = parsed.sha256;
+    plan.entry_virt = parsed.entry_virt;
+    plan.virt_base = parsed.virt_base;
+    plan.virt_end = parsed.virt_end;
+    plan.dest_phys_base = dest_phys_base;
+    plan.dest_phys_end = dest_phys_end;
+    plan.image_size = dest_phys_end - dest_phys_base;
+    Ok(())
 }
 
-fn build_overlap_safe_copy_ops(
+// Validates a target kernel ELF against expected SHA-256 and physical memory constraints,
+// producing an overlap-safe relocation copy + BSS zero plan.
+pub fn plan_warm_handoff(
+    elf: &[u8],
+    expected_sha256: [u8; 32],
+    constraints: &HandoffConstraints<'_>,
+) -> Result<WarmHandoffPlan, WarmHandoffError> {
+    let mut scratch = WarmHandoffScratch::new();
+    let mut plan = WarmHandoffPlan::empty();
+    plan_warm_handoff_into(elf, expected_sha256, constraints, &mut scratch, &mut plan)?;
+    Ok(plan)
+}
+
+fn build_overlap_safe_copy_ops_into(
     segments: &[PlannedSegment],
     source_phys_base: u64,
-) -> Result<Vec<CopyOp>, WarmHandoffError> {
-    let active: Vec<&PlannedSegment> = segments.iter().filter(|s| s.filesz > 0).collect();
-    let n = active.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
+    out: &mut Vec<CopyOp>,
+) -> Result<(), WarmHandoffError> {
+    out.clear();
+    let mut active_indices = [0usize; MAX_LOAD_SEGMENTS];
+    let mut srcs = [PhysRange::new(0, 0); MAX_LOAD_SEGMENTS];
+    let mut dsts = [PhysRange::new(0, 0); MAX_LOAD_SEGMENTS];
+    let mut n = 0usize;
 
-    let mut srcs = Vec::with_capacity(n);
-    let mut dsts = Vec::with_capacity(n);
-    for seg in &active {
+    for (seg_pos, seg) in segments.iter().enumerate() {
+        if seg.filesz == 0 {
+            continue;
+        }
+        if n >= MAX_LOAD_SEGMENTS {
+            return Err(WarmHandoffError::TooManyLoadSegments {
+                count: n + 1,
+                max: MAX_LOAD_SEGMENTS,
+            });
+        }
         let src_start = source_phys_base
             .checked_add(seg.file_offset)
             .ok_or(WarmHandoffError::SegmentAddressOverflow { index: seg.index })?;
@@ -1305,45 +1517,54 @@ fn build_overlap_safe_copy_ops(
         if src.end().is_none() {
             return Err(WarmHandoffError::SegmentAddressOverflow { index: seg.index });
         }
-        let dst = PhysRange::new(seg.paddr, seg.filesz);
-        srcs.push(src);
-        dsts.push(dst);
+        active_indices[n] = seg_pos;
+        srcs[n] = src;
+        dsts[n] = PhysRange::new(seg.paddr, seg.filesz);
+        n += 1;
+    }
+    if n == 0 {
+        return Ok(());
     }
 
-    // Dependency graph: edge `u -> v` means copy `u` must finish before copy `v` starts
+    // Dependency graph bitmask: bit `v` in `adj[u]` means copy `u` must finish before `v` starts
     // because `dst[v]` overlaps `src[u]` (writing `v` first would overwrite `u`'s source bytes).
-    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut in_degree = vec![0usize; n];
+    let mut adj = [0u32; MAX_LOAD_SEGMENTS];
+    let mut in_degree = [0u8; MAX_LOAD_SEGMENTS];
     for u in 0..n {
         for v in 0..n {
             if u != v && dsts[v].overlaps(srcs[u]) {
-                edges[u].push(v);
+                adj[u] |= 1u32 << v;
                 in_degree[v] += 1;
             }
         }
     }
 
-    // Deterministic Kahn topological sort (always pick lowest ready index).
-    let mut ready = vec![false; n];
-    let mut emitted = vec![false; n];
-    for i in 0..n {
-        if in_degree[i] == 0 {
-            ready[i] = true;
+    // Deterministic Kahn topological sort via bitmask scan (always pick lowest ready index).
+    let mut ready_mask = 0u32;
+    let mut emitted_mask = 0u32;
+    for (i, &deg) in in_degree[..n].iter().enumerate() {
+        if deg == 0 {
+            ready_mask |= 1u32 << i;
         }
     }
 
-    let mut ops = Vec::with_capacity(n);
+    if out.capacity() < n {
+        out.reserve(n);
+    }
     for _ in 0..n {
-        let Some(u) = (0..n).find(|&i| ready[i] && !emitted[i]) else {
+        let pending_ready = ready_mask & !emitted_mask;
+        if pending_ready == 0 {
             let cycle_segments: Vec<usize> = (0..n)
-                .filter(|&i| !emitted[i])
-                .map(|i| active[i].index)
+                .filter(|&i| (emitted_mask & (1u32 << i)) == 0)
+                .map(|i| segments[active_indices[i]].index)
                 .collect();
             return Err(WarmHandoffError::RelocationCycle {
                 segments: cycle_segments,
             });
-        };
-        emitted[u] = true;
+        }
+        let u = pending_ready.trailing_zeros() as usize;
+        emitted_mask |= 1u32 << u;
+        let seg = segments[active_indices[u]];
         let src = srcs[u];
         let dst = dsts[u];
         let direction = if dst.start > src.start && dst.start < src.start + src.len {
@@ -1351,29 +1572,36 @@ fn build_overlap_safe_copy_ops(
         } else {
             CopyDirection::Forward
         };
-        ops.push(CopyOp {
-            segment_index: active[u].index,
+        out.push(CopyOp {
+            segment_index: seg.index,
             src_phys: src.start,
             dst_phys: dst.start,
             len: src.len,
             direction,
         });
-        for &v in &edges[u] {
+        let mut neighbors = adj[u];
+        while neighbors != 0 {
+            let v = neighbors.trailing_zeros() as usize;
+            neighbors &= neighbors - 1;
             in_degree[v] -= 1;
             if in_degree[v] == 0 {
-                ready[v] = true;
+                ready_mask |= 1u32 << v;
             }
         }
     }
 
-    Ok(ops)
+    Ok(())
 }
 
-fn collect_aligned_ranges(
+fn collect_aligned_ranges_into(
     ranges: &[PhysRange],
     err_reason: &'static str,
-) -> Result<Vec<PhysRange>, WarmHandoffError> {
-    let mut out = Vec::new();
+    out: &mut Vec<PhysRange>,
+) -> Result<(), WarmHandoffError> {
+    out.clear();
+    if out.capacity() < ranges.len() {
+        out.reserve(ranges.len());
+    }
     for &r in ranges {
         if r.is_empty() {
             continue;
@@ -1383,13 +1611,14 @@ fn collect_aligned_ranges(
             .ok_or(WarmHandoffError::InvalidConstraint { reason: err_reason })?;
         out.push(aligned);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn collect_acpi_hazards(
+fn collect_acpi_hazards_into(
     constraints: &HandoffConstraints<'_>,
-) -> Result<Vec<PhysRange>, WarmHandoffError> {
-    let mut out = collect_aligned_ranges(constraints.acpi_ranges, "acpi range overflow")?;
+    out: &mut Vec<PhysRange>,
+) -> Result<(), WarmHandoffError> {
+    collect_aligned_ranges_into(constraints.acpi_ranges, "acpi range overflow", out)?;
     if constraints.acpi_rsdp_phys != 0 {
         let rsdp_page = PhysRange::new(page_down(constraints.acpi_rsdp_phys), PAGE_SIZE);
         if rsdp_page.end().is_none() {
@@ -1409,11 +1638,16 @@ fn collect_acpi_hazards(
             out.push(aligned);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
-fn collect_usable_intervals(memory_map: &[MemoryRegion], min_phys: u64) -> Vec<PhysRange> {
-    let mut raw: Vec<(u64, u64)> = Vec::new();
+fn collect_usable_intervals_into(
+    memory_map: &[MemoryRegion],
+    min_phys: u64,
+    raw: &mut Vec<(u64, u64)>,
+    merged: &mut Vec<PhysRange>,
+) {
+    raw.clear();
     for r in memory_map {
         if r.kind != MemoryKind::Usable || r.note != 0 || r.len == 0 {
             continue;
@@ -1430,9 +1664,9 @@ fn collect_usable_intervals(memory_map: &[MemoryRegion], min_phys: u64) -> Vec<P
             raw.push((clamped_start, clamped_end));
         }
     }
-    raw.sort_by_key(|&(s, _)| s);
-    let mut merged: Vec<PhysRange> = Vec::new();
-    for (s, e) in raw {
+    raw.sort_unstable_by_key(|&(s, _)| s);
+    merged.clear();
+    for &(s, e) in raw.iter() {
         if let Some(last) = merged.last_mut() {
             let last_end = last.start + last.len;
             if s <= last_end {
@@ -1443,7 +1677,6 @@ fn collect_usable_intervals(memory_map: &[MemoryRegion], min_phys: u64) -> Vec<P
         }
         merged.push(PhysRange::new(s, e - s));
     }
-    merged
 }
 
 fn is_covered_by_intervals(target: PhysRange, intervals: &[PhysRange]) -> bool {
@@ -1458,29 +1691,30 @@ fn is_covered_by_intervals(target: PhysRange, intervals: &[PhysRange]) -> bool {
         .any(|iv| iv.start <= target.start && target_end <= iv.start + iv.len)
 }
 
-fn find_free_window(
+fn find_free_window_into(
     usable: &[PhysRange],
     forbidden: &[PhysRange],
+    blocks: &mut Vec<(u64, u64)>,
     required_len: u64,
 ) -> Option<u64> {
     if required_len == 0 {
         return None;
     }
-    let mut blocks: Vec<(u64, u64)> = forbidden
-        .iter()
-        .filter_map(|r| {
-            if r.is_empty() {
-                return None;
-            }
-            Some((r.start, r.end()?))
-        })
-        .collect();
-    blocks.sort_by_key(|&(s, _)| s);
+    blocks.clear();
+    for r in forbidden {
+        if r.is_empty() {
+            continue;
+        }
+        if let Some(end) = r.end() {
+            blocks.push((r.start, end));
+        }
+    }
+    blocks.sort_unstable_by_key(|&(s, _)| s);
 
     for iv in usable {
         let iv_end = iv.start + iv.len;
         let mut cursor = iv.start;
-        for &(bs, be) in &blocks {
+        for &(bs, be) in blocks.iter() {
             if be <= cursor {
                 continue;
             }
@@ -1503,41 +1737,51 @@ fn find_free_window(
 }
 
 /// Splits `MemoryKind::Usable` regions in `base_map` so every range in `claimed_kernel_ranges`
-/// becomes `MemoryKind::Kernel` (`note = 0`) in the outgoing handoff memory map, ensuring the
-/// next kernel's `mem::init()` never allocates over its own image, page tables, stack, or
-/// `BootInfoV2` copy.
-pub fn reserve_regions_in_memory_map(
+/// becomes `MemoryKind::Kernel` (`note = 0`) in `out`, reusing `scratch` and `out` for zero
+/// steady-state heap allocations.
+pub fn reserve_regions_in_memory_map_into(
     base_map: &[MemoryRegion],
     claimed_kernel_ranges: &[PhysRange],
     max_regions: usize,
-) -> Result<Vec<MemoryRegion>, WarmHandoffError> {
-    let mut normalized = Vec::new();
+    scratch: &mut WarmHandoffScratch,
+    out: &mut Vec<MemoryRegion>,
+) -> Result<(), WarmHandoffError> {
+    scratch.norm_ranges.clear();
     for &r in claimed_kernel_ranges {
         if r.is_empty() {
             continue;
         }
-        let aligned = r.page_aligned().ok_or(WarmHandoffError::InvalidConstraint {
-            reason: "claimed kernel range overflow",
-        })?;
-        normalized.push((aligned.start, aligned.start + aligned.len));
+        let aligned = r
+            .page_aligned()
+            .ok_or(WarmHandoffError::InvalidConstraint {
+                reason: "claimed kernel range overflow",
+            })?;
+        scratch
+            .norm_ranges
+            .push((aligned.start, aligned.start + aligned.len));
     }
-    normalized.sort_by_key(|&(s, _)| s);
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (s, e) in normalized {
-        if let Some(last) = merged.last_mut()
+    scratch.norm_ranges.sort_unstable_by_key(|&(s, _)| s);
+    scratch.merged_ranges.clear();
+    for &(s, e) in &scratch.norm_ranges {
+        if let Some(last) = scratch.merged_ranges.last_mut()
             && s <= last.1
         {
             last.1 = last.1.max(e);
             continue;
         }
-        merged.push((s, e));
+        scratch.merged_ranges.push((s, e));
     }
 
     // Verify every claimed range is completely covered by clean `MemoryKind::Usable` regions.
-    let usable = collect_usable_intervals(base_map, 0);
-    for &(s, e) in &merged {
+    collect_usable_intervals_into(
+        base_map,
+        0,
+        &mut scratch.raw_usable,
+        &mut scratch.usable_intervals,
+    );
+    for &(s, e) in &scratch.merged_ranges {
         let target = PhysRange::new(s, e - s);
-        if !is_covered_by_intervals(target, &usable) {
+        if !is_covered_by_intervals(target, &scratch.usable_intervals) {
             return Err(WarmHandoffError::OutsideUsableRam {
                 segment: 0,
                 dest: target,
@@ -1545,7 +1789,11 @@ pub fn reserve_regions_in_memory_map(
         }
     }
 
-    let mut out = Vec::with_capacity(base_map.len() + merged.len() * 2);
+    out.clear();
+    let est = base_map.len() + scratch.merged_ranges.len() * 2;
+    if out.capacity() < est {
+        out.reserve(est);
+    }
     for &region in base_map {
         if region.kind != MemoryKind::Usable || region.note != 0 || region.len == 0 {
             out.push(region);
@@ -1557,7 +1805,7 @@ pub fn reserve_regions_in_memory_map(
             continue;
         };
         let mut cursor = reg_start;
-        for &(cs, ce) in &merged {
+        for &(cs, ce) in &scratch.merged_ranges {
             if ce <= cursor {
                 continue;
             }
@@ -1600,12 +1848,33 @@ pub fn reserve_regions_in_memory_map(
             max: max_regions,
         });
     }
+    Ok(())
+}
+
+// Splits `MemoryKind::Usable` regions in `base_map` so every range in `claimed_kernel_ranges`
+// becomes `MemoryKind::Kernel` (`note = 0`) in the outgoing handoff memory map, ensuring the
+// next kernel's `mem::init()` never allocates over its own image, page tables, stack, or
+// `BootInfoV2` copy.
+pub fn reserve_regions_in_memory_map(
+    base_map: &[MemoryRegion],
+    claimed_kernel_ranges: &[PhysRange],
+    max_regions: usize,
+) -> Result<Vec<MemoryRegion>, WarmHandoffError> {
+    let mut scratch = WarmHandoffScratch::new();
+    let mut out = Vec::new();
+    reserve_regions_in_memory_map_into(
+        base_map,
+        claimed_kernel_ranges,
+        max_regions,
+        &mut scratch,
+        &mut out,
+    )?;
     Ok(out)
 }
 
-/// Pure safe simulator of the trampoline's `copy_ops` and `zero_ops` against a flat RAM buffer
-/// starting at physical address `ram_base`, honoring each `CopyOp`'s exact `Forward`/`Backward`
-/// byte-copy order so host tests can verify overlap-safe relocations bit-for-bit.
+// Pure safe simulator of the trampoline's `copy_ops` and `zero_ops` against a flat RAM buffer
+// starting at physical address `ram_base`, honoring each `CopyOp`'s exact `Forward`/`Backward`
+// byte-copy order so host tests can verify overlap-safe relocations bit-for-bit.
 pub fn simulate_relocation(
     ram: &mut [u8],
     ram_base: u64,

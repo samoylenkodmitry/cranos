@@ -3,12 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
+use crate::notices::push_u64_dec;
 
 /// Binary magic header identifying persisted display text & accessibility configs (`CRNTXT01`).
 pub const DISPLAY_TEXT_MAGIC: [u8; 8] = *b"CRNTXT01";
@@ -170,6 +169,9 @@ impl ScriptMask {
 /// Classifies any Unicode scalar value into its fallback [`ScriptClass`] in `O(1)` time.
 pub const fn classify_codepoint(ch: char) -> ScriptClass {
     let cp = ch as u32;
+    if cp < 0x80 {
+        return ScriptClass::Latin;
+    }
     match cp {
         0x0370..=0x03FF | 0x1F00..=0x1FFF => ScriptClass::Greek,
         0x0400..=0x052F | 0x2DE0..=0x2DFF | 0xA640..=0xA69F => ScriptClass::Cyrillic,
@@ -292,7 +294,9 @@ impl FontFamilyName {
 
     /// ASCII case-insensitive comparison against another family name.
     pub fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
-        self.as_str().eq_ignore_ascii_case(other.as_str())
+        self.len == other.len
+            && self.bytes[..self.len as usize]
+                .eq_ignore_ascii_case(&other.bytes[..other.len as usize])
     }
 }
 
@@ -399,12 +403,34 @@ pub struct FontResolution {
     pub is_tofu: bool,
 }
 
+const SCRIPT_BUCKET_COUNT: usize = 8;
+const RESOLVE_CACHE_LEN: usize = ROLE_COUNT * SCRIPT_BUCKET_COUNT;
+
+const CACHE_EMPTY: u8 = 0;
+const CACHE_PRIMARY: u8 = 1;
+const CACHE_FALLBACK: u8 = 2;
+const CACHE_SYSTEM: u8 = 3;
+const CACHE_MISSING: u8 = 4;
+
+#[derive(Clone, Copy, Debug)]
+struct CachedResolution {
+    tag: u8,
+    slot: u8,
+}
+
+const EMPTY_CACHED_RESOLUTION: CachedResolution = CachedResolution {
+    tag: CACHE_EMPTY,
+    slot: 0,
+};
+
 /// Deterministic, fixed-capacity multi-script font fallback engine (`0` hot-path allocations).
 #[derive(Clone, Copy, Debug)]
 pub struct FallbackResolver {
     faces: [FontFaceMeta; MAX_FONT_FACES],
     used: [bool; MAX_FONT_FACES],
+    active_len: usize,
     preferred_families: [FontFamilyName; ROLE_COUNT],
+    cache: [CachedResolution; RESOLVE_CACHE_LEN],
     resolutions_total: u64,
     fallback_resolutions: u64,
     system_fallback_resolutions: u64,
@@ -431,7 +457,9 @@ impl FallbackResolver {
         Self {
             faces: [placeholder; MAX_FONT_FACES],
             used: [false; MAX_FONT_FACES],
+            active_len: 0,
             preferred_families: default_role_families(),
+            cache: [EMPTY_CACHED_RESOLUTION; RESOLVE_CACHE_LEN],
             resolutions_total: 0,
             fallback_resolutions: 0,
             system_fallback_resolutions: 0,
@@ -541,7 +569,12 @@ impl FallbackResolver {
         r.faces[6] = emoji;
         r.used[7] = true;
         r.faces[7] = sys_fb;
+        r.active_len = 8;
         r
+    }
+
+    fn invalidate_cache(&mut self) {
+        self.cache = [EMPTY_CACHED_RESOLUTION; RESOLVE_CACHE_LEN];
     }
 
     /// Registers or replaces a font face by [`FontFaceMeta::id`].
@@ -549,9 +582,10 @@ impl FallbackResolver {
         if face.family.as_str().is_empty() {
             return Err("font face family name must not be empty");
         }
-        for idx in 0..MAX_FONT_FACES {
+        for idx in 0..self.active_len {
             if self.used[idx] && self.faces[idx].id == face.id {
                 self.faces[idx] = face;
+                self.invalidate_cache();
                 return Ok(());
             }
         }
@@ -559,6 +593,10 @@ impl FallbackResolver {
             if !self.used[idx] {
                 self.used[idx] = true;
                 self.faces[idx] = face;
+                if idx + 1 > self.active_len {
+                    self.active_len = idx + 1;
+                }
+                self.invalidate_cache();
                 return Ok(());
             }
         }
@@ -568,6 +606,8 @@ impl FallbackResolver {
     /// Sets or updates the preferred family name associated with `role`.
     pub fn set_role_preference(&mut self, role: FontRole, family: FontFamilyName) {
         self.preferred_families[role.index()] = family;
+        let base = role.index() * SCRIPT_BUCKET_COUNT;
+        self.cache[base..base + SCRIPT_BUCKET_COUNT].fill(EMPTY_CACHED_RESOLUTION);
     }
 
     /// Returns the preferred family name for `role`.
@@ -579,138 +619,176 @@ impl FallbackResolver {
     pub fn resolve_codepoint_face(&mut self, role: FontRole, ch: char) -> FontResolution {
         self.resolutions_total += 1;
         let script = classify_codepoint(ch);
+        let cache_key = role.index() * SCRIPT_BUCKET_COUNT + (script as usize);
+        let cached = self.cache[cache_key];
+        if cached.tag != CACHE_EMPTY {
+            return self.build_cached_resolution(role, script, cached, ch);
+        }
+        self.resolve_codepoint_uncached(role, script, cache_key, ch)
+    }
+
+    #[inline]
+    fn build_cached_resolution(
+        &mut self,
+        role: FontRole,
+        script: ScriptClass,
+        cached: CachedResolution,
+        ch: char,
+    ) -> FontResolution {
+        match cached.tag {
+            CACHE_PRIMARY => {
+                let f = self.faces[cached.slot as usize];
+                FontResolution {
+                    script,
+                    requested_role: role,
+                    face_id: Some(f.id),
+                    family: f.family,
+                    tier: ResolutionTier::PrimaryRole,
+                    used_fallback: false,
+                    is_color_emoji: f.is_color_emoji,
+                    is_tofu: false,
+                }
+            }
+            CACHE_FALLBACK => {
+                self.fallback_resolutions += 1;
+                let f = self.faces[cached.slot as usize];
+                FontResolution {
+                    script,
+                    requested_role: role,
+                    face_id: Some(f.id),
+                    family: f.family,
+                    tier: ResolutionTier::FallbackChain,
+                    used_fallback: true,
+                    is_color_emoji: f.is_color_emoji,
+                    is_tofu: false,
+                }
+            }
+            CACHE_SYSTEM => {
+                self.fallback_resolutions += 1;
+                self.system_fallback_resolutions += 1;
+                let f = self.faces[cached.slot as usize];
+                FontResolution {
+                    script,
+                    requested_role: role,
+                    face_id: Some(f.id),
+                    family: f.family,
+                    tier: ResolutionTier::SystemFallback,
+                    used_fallback: true,
+                    is_color_emoji: f.is_color_emoji,
+                    is_tofu: false,
+                }
+            }
+            _ => {
+                self.tofu_events += 1;
+                self.last_missing_codepoint = Some(ch as u32);
+                FontResolution {
+                    script,
+                    requested_role: role,
+                    face_id: None,
+                    family: FontFamilyName::new(""),
+                    tier: ResolutionTier::MissingTofu,
+                    used_fallback: true,
+                    is_color_emoji: false,
+                    is_tofu: true,
+                }
+            }
+        }
+    }
+
+    fn resolve_codepoint_uncached(
+        &mut self,
+        role: FontRole,
+        script: ScriptClass,
+        cache_key: usize,
+        ch: char,
+    ) -> FontResolution {
         let pref = &self.preferred_families[role.index()];
+        let mut best_primary: Option<(usize, FontFaceMeta, bool)> = None;
+        let mut best_fallback: Option<(usize, FontFaceMeta)> = None;
+        let mut best_sys: Option<(usize, FontFaceMeta)> = None;
 
-        // 1. Primary role match (honoring explicit preferred family first).
-        let mut best_primary: Option<FontFaceMeta> = None;
-        let mut best_primary_pref = false;
-        for idx in 0..MAX_FONT_FACES {
+        for idx in 0..self.active_len {
             if !self.used[idx] {
                 continue;
             }
             let f = self.faces[idx];
-            if !f.enabled
-                || f.is_system_fallback
-                || f.role != role
-                || !f.script_mask.contains(script)
-            {
+            if !f.enabled {
                 continue;
             }
-            let is_pref = f.family.eq_ignore_ascii_case(pref);
-            let better = match best_primary {
-                None => true,
-                Some(cur) => {
-                    (is_pref && !best_primary_pref)
-                        || (is_pref == best_primary_pref
-                            && (f.priority > cur.priority
-                                || (f.priority == cur.priority && f.id.0 < cur.id.0)))
+            if f.is_system_fallback {
+                if best_primary.is_none() && best_fallback.is_none() && f.covers_script(script) {
+                    let better = match best_sys {
+                        None => true,
+                        Some((_, cur)) => {
+                            f.priority > cur.priority
+                                || (f.priority == cur.priority && f.id.0 < cur.id.0)
+                        }
+                    };
+                    if better {
+                        best_sys = Some((idx, f));
+                    }
                 }
-            };
-            if better {
-                best_primary = Some(f);
-                best_primary_pref = is_pref;
+                continue;
             }
-        }
-        if let Some(f) = best_primary {
-            return FontResolution {
-                script,
-                requested_role: role,
-                face_id: Some(f.id),
-                family: f.family,
-                tier: ResolutionTier::PrimaryRole,
-                used_fallback: false,
-                is_color_emoji: f.is_color_emoji,
-                is_tofu: false,
-            };
+
+            if f.role == role && f.script_mask.contains(script) {
+                let is_pref = f.family.eq_ignore_ascii_case(pref);
+                let better = match best_primary {
+                    None => true,
+                    Some((_, cur, cur_pref)) => {
+                        (is_pref && !cur_pref)
+                            || (is_pref == cur_pref
+                                && (f.priority > cur.priority
+                                    || (f.priority == cur.priority && f.id.0 < cur.id.0)))
+                    }
+                };
+                if better {
+                    best_primary = Some((idx, f, is_pref));
+                }
+            }
+
+            if best_primary.is_none() && f.covers_script(script) {
+                let better = match best_fallback {
+                    None => true,
+                    Some((_, cur)) => {
+                        f.priority > cur.priority
+                            || (f.priority == cur.priority && f.id.0 < cur.id.0)
+                    }
+                };
+                if better {
+                    best_fallback = Some((idx, f));
+                }
+            }
         }
 
-        // 2. Non-system secondary/cross-role fallback chain.
-        let mut best_fallback: Option<FontFaceMeta> = None;
-        for idx in 0..MAX_FONT_FACES {
-            if !self.used[idx] {
-                continue;
+        let entry = if let Some((slot, _, _)) = best_primary {
+            CachedResolution {
+                tag: CACHE_PRIMARY,
+                slot: slot as u8,
             }
-            let f = self.faces[idx];
-            if !f.enabled || f.is_system_fallback || !f.covers_script(script) {
-                continue;
+        } else if let Some((slot, _)) = best_fallback {
+            CachedResolution {
+                tag: CACHE_FALLBACK,
+                slot: slot as u8,
             }
-            let better = match best_fallback {
-                None => true,
-                Some(cur) => {
-                    f.priority > cur.priority || (f.priority == cur.priority && f.id.0 < cur.id.0)
-                }
-            };
-            if better {
-                best_fallback = Some(f);
+        } else if let Some((slot, _)) = best_sys {
+            CachedResolution {
+                tag: CACHE_SYSTEM,
+                slot: slot as u8,
             }
-        }
-        if let Some(f) = best_fallback {
-            self.fallback_resolutions += 1;
-            return FontResolution {
-                script,
-                requested_role: role,
-                face_id: Some(f.id),
-                family: f.family,
-                tier: ResolutionTier::FallbackChain,
-                used_fallback: true,
-                is_color_emoji: f.is_color_emoji,
-                is_tofu: false,
-            };
-        }
-
-        // 3. Explicit SystemFallback face covering this script.
-        let mut best_sys: Option<FontFaceMeta> = None;
-        for idx in 0..MAX_FONT_FACES {
-            if !self.used[idx] {
-                continue;
+        } else {
+            CachedResolution {
+                tag: CACHE_MISSING,
+                slot: 0,
             }
-            let f = self.faces[idx];
-            if !f.enabled || !f.is_system_fallback || !f.covers_script(script) {
-                continue;
-            }
-            let better = match best_sys {
-                None => true,
-                Some(cur) => {
-                    f.priority > cur.priority || (f.priority == cur.priority && f.id.0 < cur.id.0)
-                }
-            };
-            if better {
-                best_sys = Some(f);
-            }
-        }
-        if let Some(f) = best_sys {
-            self.fallback_resolutions += 1;
-            self.system_fallback_resolutions += 1;
-            return FontResolution {
-                script,
-                requested_role: role,
-                face_id: Some(f.id),
-                family: f.family,
-                tier: ResolutionTier::SystemFallback,
-                used_fallback: true,
-                is_color_emoji: f.is_color_emoji,
-                is_tofu: false,
-            };
-        }
-
-        // 4. Fail-closed tofu accounting when zero enabled faces declare coverage for `script`.
-        self.tofu_events += 1;
-        self.last_missing_codepoint = Some(ch as u32);
-        FontResolution {
-            script,
-            requested_role: role,
-            face_id: None,
-            family: FontFamilyName::new(""),
-            tier: ResolutionTier::MissingTofu,
-            used_fallback: true,
-            is_color_emoji: false,
-            is_tofu: true,
-        }
+        };
+        self.cache[cache_key] = entry;
+        self.build_cached_resolution(role, script, entry, ch)
     }
 
     /// Count of registered active or disabled faces.
     pub fn face_count(&self) -> usize {
-        self.used.iter().filter(|&&u| u).count()
+        self.used[..self.active_len].iter().filter(|&&u| u).count()
     }
 
     /// Total glyph fallback queries processed.
@@ -1301,205 +1379,48 @@ impl Default for DisplayTextPolicyConfig {
 }
 
 impl DisplayTextPolicyConfig {
+    /// Encodes this configuration into caller-owned `out` (`0` heap allocations once sized).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        encode_parts_into(&self.role_families, self.accessibility, &self.monitors, out)
+    }
+
     /// Encodes this configuration as a CRC32-authenticated `CRNTXT01` binary payload.
     pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        if self.monitors.len() > MAX_MONITOR_PROFILES {
-            return Err("too many monitor text profiles");
-        }
-        for fam in &self.role_families {
-            if fam.as_str().is_empty() {
-                return Err("role family name must not be empty");
-            }
-        }
-        for (idx, m) in self.monitors.iter().enumerate() {
-            if m.connector.as_str().is_empty() {
-                return Err("monitor connector name must not be empty");
-            }
-            if self.monitors[..idx]
-                .iter()
-                .any(|prev| prev.connector == m.connector)
-            {
-                return Err("duplicate monitor connector in config");
-            }
-        }
-
-        let acc = self.accessibility.sanitized();
         let mut out = Vec::with_capacity(
             32 + ROLE_COUNT * (1 + MAX_FAMILY_NAME_LEN)
                 + self.monitors.len() * MONITOR_RECORD_BYTES,
         );
-        out.extend_from_slice(&DISPLAY_TEXT_MAGIC);
-        out.push(DISPLAY_TEXT_VERSION);
-        out.push(0);
-
-        out.extend_from_slice(&acc.text_scale_pct.to_le_bytes());
-        let a11y_flags = u8::from(acc.high_contrast)
-            | (u8::from(acc.reduce_motion) << 1)
-            | (u8::from(acc.reduce_transparency) << 2)
-            | (u8::from(acc.bold_ui_text) << 3);
-        out.push(a11y_flags);
-        out.extend_from_slice(&acc.letter_spacing_milli_em.to_le_bytes());
-        out.push(acc.focus_ring_px);
-
-        for fam in &self.role_families {
-            out.push(fam.len);
-            out.extend_from_slice(&fam.bytes);
-        }
-
-        out.push(self.monitors.len() as u8);
-        for raw_mon in &self.monitors {
-            let m = raw_mon.sanitized();
-            out.push(m.connector.len);
-            out.extend_from_slice(&m.connector.bytes);
-            out.extend_from_slice(&m.scale_pct.to_le_bytes());
-            out.push(m.physical_subpixel as u8);
-            out.push(match m.override_subpixel {
-                None => 0xFF,
-                Some(s) => s as u8,
-            });
-            out.push(m.orientation as u8);
-            out.push(m.display_kind as u8);
-            out.extend_from_slice(&m.native_dpi.to_le_bytes());
-        }
-
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        self.encode_into(&mut out)?;
         Ok(out)
+    }
+
+    /// Decodes a `CRNTXT01` payload into `self`, reusing `self.monitors` capacity when sized.
+    pub fn decode_into(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let (accessibility, role_families, mon_recs) = decode_config_header_and_roles(bytes)?;
+        let mon_count = mon_recs.len() / MONITOR_RECORD_BYTES;
+        self.monitors.clear();
+        for idx in 0..mon_count {
+            let rec = &mon_recs[idx * MONITOR_RECORD_BYTES..(idx + 1) * MONITOR_RECORD_BYTES];
+            let profile = parse_monitor_record(rec)?;
+            if self
+                .monitors
+                .iter()
+                .any(|m| m.connector == profile.connector)
+            {
+                return Err("duplicate monitor connector");
+            }
+            self.monitors.push(profile);
+        }
+        self.role_families = role_families;
+        self.accessibility = accessibility;
+        Ok(())
     }
 
     /// Decodes a `CRNTXT01` payload fail-closed on invalid magic, bounds, tags, padding, or CRC32.
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
-        // Header(10) + a11y(6) + 4 role_families(4*33) + mon_count(1) + crc(4) = 153 min.
-        let min_len = 10 + 6 + ROLE_COUNT * (1 + MAX_FAMILY_NAME_LEN) + 1 + 4;
-        if bytes.len() < min_len || bytes.len() > 2048 {
-            return Err("invalid display text policy length");
-        }
-        if bytes[..8] != DISPLAY_TEXT_MAGIC {
-            return Err("invalid display text policy magic");
-        }
-        if bytes[8] != DISPLAY_TEXT_VERSION {
-            return Err("unsupported display text policy version");
-        }
-        if bytes[9] != 0 {
-            return Err("non-zero reserved display text policy byte");
-        }
-
-        let body = &bytes[..bytes.len() - 4];
-        let want_crc = u32::from_le_bytes([
-            bytes[bytes.len() - 4],
-            bytes[bytes.len() - 3],
-            bytes[bytes.len() - 2],
-            bytes[bytes.len() - 1],
-        ]);
-        if crc32_ieee(body) != want_crc {
-            return Err("display text policy CRC32 mismatch");
-        }
-
-        let text_scale_pct = u16::from_le_bytes([body[10], body[11]]);
-        if !(MIN_TEXT_SCALE_PCT..=MAX_TEXT_SCALE_PCT).contains(&text_scale_pct) {
-            return Err("accessibility text scale out of bounds");
-        }
-        let a11y_flags = body[12];
-        if (a11y_flags & !0x0F) != 0 {
-            return Err("corrupt accessibility flags byte");
-        }
-        let letter_spacing_milli_em = u16::from_le_bytes([body[13], body[14]]);
-        if letter_spacing_milli_em > 250 {
-            return Err("letter spacing out of bounds");
-        }
-        let focus_ring_px = body[15];
-        if !(1..=8).contains(&focus_ring_px) {
-            return Err("focus ring width out of bounds");
-        }
-        let accessibility = AccessibilityProfile {
-            text_scale_pct,
-            high_contrast: (a11y_flags & 0x01) != 0,
-            reduce_motion: (a11y_flags & 0x02) != 0,
-            reduce_transparency: (a11y_flags & 0x04) != 0,
-            bold_ui_text: (a11y_flags & 0x08) != 0,
-            letter_spacing_milli_em,
-            focus_ring_px,
-        };
-
-        let mut cursor = 16usize;
-        let mut role_families = default_role_families();
-        for fam_slot in &mut role_families {
-            let len = body[cursor] as usize;
-            cursor += 1;
-            if !(1..=MAX_FAMILY_NAME_LEN).contains(&len) {
-                return Err("corrupt font family length");
-            }
-            let raw = &body[cursor..cursor + MAX_FAMILY_NAME_LEN];
-            cursor += MAX_FAMILY_NAME_LEN;
-            if raw[len..].iter().any(|&b| b != 0) {
-                return Err("non-zero font family padding");
-            }
-            let s =
-                core::str::from_utf8(&raw[..len]).map_err(|_| "invalid UTF-8 in font family")?;
-            *fam_slot = FontFamilyName::parse(s)?;
-        }
-
-        let mon_count = body[cursor] as usize;
-        cursor += 1;
-        if mon_count > MAX_MONITOR_PROFILES {
-            return Err("monitor profile count exceeds maximum");
-        }
-        if body.len() != cursor + mon_count * MONITOR_RECORD_BYTES {
-            return Err("display text policy trailing byte mismatch");
-        }
-
-        let mut monitors = Vec::with_capacity(mon_count);
-        for _ in 0..mon_count {
-            let rec = &body[cursor..cursor + MONITOR_RECORD_BYTES];
-            cursor += MONITOR_RECORD_BYTES;
-            let clen = rec[0] as usize;
-            if !(1..=MAX_CONNECTOR_NAME_LEN).contains(&clen) {
-                return Err("corrupt monitor connector length");
-            }
-            let raw_conn = &rec[1..1 + MAX_CONNECTOR_NAME_LEN];
-            if raw_conn[clen..].iter().any(|&b| b != 0) {
-                return Err("non-zero connector name padding");
-            }
-            let cname = core::str::from_utf8(&raw_conn[..clen])
-                .map_err(|_| "invalid UTF-8 in connector name")?;
-            let connector = ConnectorName::parse(cname)?;
-            if monitors
-                .iter()
-                .any(|m: &MonitorTextProfile| m.connector == connector)
-            {
-                return Err("duplicate monitor connector");
-            }
-            let scale_pct = u16::from_le_bytes([rec[33], rec[34]]);
-            if !(MIN_MONITOR_SCALE_PCT..=MAX_MONITOR_SCALE_PCT).contains(&scale_pct) {
-                return Err("monitor scale percentage out of bounds");
-            }
-            let physical_subpixel = SubpixelLayout::from_u8(rec[35])?;
-            let override_subpixel = match rec[36] {
-                0xFF => None,
-                tag => Some(SubpixelLayout::from_u8(tag)?),
-            };
-            let orientation = MonitorOrientation::from_u8(rec[37])?;
-            let display_kind = DisplayKind::from_u8(rec[38])?;
-            let native_dpi = u16::from_le_bytes([rec[39], rec[40]]);
-            if !(72..=600).contains(&native_dpi) {
-                return Err("monitor native DPI out of bounds");
-            }
-            monitors.push(MonitorTextProfile {
-                connector,
-                scale_pct,
-                physical_subpixel,
-                override_subpixel,
-                orientation,
-                display_kind,
-                native_dpi,
-            });
-        }
-
-        Ok(Self {
-            role_families,
-            accessibility,
-            monitors,
-        })
+        let mut out = Self::default();
+        out.decode_into(bytes)?;
+        Ok(out)
     }
 
     /// Decodes persisted bytes or falls back cleanly to safe defaults alongside the error cause.
@@ -1509,6 +1430,197 @@ impl DisplayTextPolicyConfig {
             Err(err) => (Self::default(), Some(err)),
         }
     }
+}
+
+fn encode_parts_into(
+    role_families: &[FontFamilyName; ROLE_COUNT],
+    accessibility: AccessibilityProfile,
+    monitors: &[MonitorTextProfile],
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if monitors.len() > MAX_MONITOR_PROFILES {
+        return Err("too many monitor text profiles");
+    }
+    for fam in role_families {
+        if fam.as_str().is_empty() {
+            return Err("role family name must not be empty");
+        }
+    }
+    for (idx, m) in monitors.iter().enumerate() {
+        if m.connector.as_str().is_empty() {
+            return Err("monitor connector name must not be empty");
+        }
+        if monitors[..idx]
+            .iter()
+            .any(|prev| prev.connector == m.connector)
+        {
+            return Err("duplicate monitor connector in config");
+        }
+    }
+
+    out.clear();
+    let acc = accessibility.sanitized();
+    let needed =
+        16 + ROLE_COUNT * (1 + MAX_FAMILY_NAME_LEN) + 1 + monitors.len() * MONITOR_RECORD_BYTES + 4;
+    out.reserve(needed);
+    out.extend_from_slice(&DISPLAY_TEXT_MAGIC);
+    out.push(DISPLAY_TEXT_VERSION);
+    out.push(0);
+
+    out.extend_from_slice(&acc.text_scale_pct.to_le_bytes());
+    let a11y_flags = u8::from(acc.high_contrast)
+        | (u8::from(acc.reduce_motion) << 1)
+        | (u8::from(acc.reduce_transparency) << 2)
+        | (u8::from(acc.bold_ui_text) << 3);
+    out.push(a11y_flags);
+    out.extend_from_slice(&acc.letter_spacing_milli_em.to_le_bytes());
+    out.push(acc.focus_ring_px);
+
+    for fam in role_families {
+        out.push(fam.len);
+        out.extend_from_slice(&fam.bytes);
+    }
+
+    out.push(monitors.len() as u8);
+    for raw_mon in monitors {
+        let m = raw_mon.sanitized();
+        out.push(m.connector.len);
+        out.extend_from_slice(&m.connector.bytes);
+        out.extend_from_slice(&m.scale_pct.to_le_bytes());
+        out.push(m.physical_subpixel as u8);
+        out.push(match m.override_subpixel {
+            None => 0xFF,
+            Some(s) => s as u8,
+        });
+        out.push(m.orientation as u8);
+        out.push(m.display_kind as u8);
+        out.extend_from_slice(&m.native_dpi.to_le_bytes());
+    }
+
+    let crc = crc32_ieee(out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+fn decode_config_header_and_roles(
+    bytes: &[u8],
+) -> Result<(AccessibilityProfile, [FontFamilyName; ROLE_COUNT], &[u8]), &'static str> {
+    // Header(10) + a11y(6) + 4 role_families(4*33) + mon_count(1) + crc(4) = 153 min.
+    let min_len = 10 + 6 + ROLE_COUNT * (1 + MAX_FAMILY_NAME_LEN) + 1 + 4;
+    if bytes.len() < min_len || bytes.len() > 2048 {
+        return Err("invalid display text policy length");
+    }
+    if bytes[..8] != DISPLAY_TEXT_MAGIC {
+        return Err("invalid display text policy magic");
+    }
+    if bytes[8] != DISPLAY_TEXT_VERSION {
+        return Err("unsupported display text policy version");
+    }
+    if bytes[9] != 0 {
+        return Err("non-zero reserved display text policy byte");
+    }
+
+    let body = &bytes[..bytes.len() - 4];
+    let want_crc = u32::from_le_bytes([
+        bytes[bytes.len() - 4],
+        bytes[bytes.len() - 3],
+        bytes[bytes.len() - 2],
+        bytes[bytes.len() - 1],
+    ]);
+    if crc32_ieee(body) != want_crc {
+        return Err("display text policy CRC32 mismatch");
+    }
+
+    let text_scale_pct = u16::from_le_bytes([body[10], body[11]]);
+    if !(MIN_TEXT_SCALE_PCT..=MAX_TEXT_SCALE_PCT).contains(&text_scale_pct) {
+        return Err("accessibility text scale out of bounds");
+    }
+    let a11y_flags = body[12];
+    if (a11y_flags & !0x0F) != 0 {
+        return Err("corrupt accessibility flags byte");
+    }
+    let letter_spacing_milli_em = u16::from_le_bytes([body[13], body[14]]);
+    if letter_spacing_milli_em > 250 {
+        return Err("letter spacing out of bounds");
+    }
+    let focus_ring_px = body[15];
+    if !(1..=8).contains(&focus_ring_px) {
+        return Err("focus ring width out of bounds");
+    }
+    let accessibility = AccessibilityProfile {
+        text_scale_pct,
+        high_contrast: (a11y_flags & 0x01) != 0,
+        reduce_motion: (a11y_flags & 0x02) != 0,
+        reduce_transparency: (a11y_flags & 0x04) != 0,
+        bold_ui_text: (a11y_flags & 0x08) != 0,
+        letter_spacing_milli_em,
+        focus_ring_px,
+    };
+
+    let mut cursor = 16usize;
+    let mut role_families = default_role_families();
+    for fam_slot in &mut role_families {
+        let len = body[cursor] as usize;
+        cursor += 1;
+        if !(1..=MAX_FAMILY_NAME_LEN).contains(&len) {
+            return Err("corrupt font family length");
+        }
+        let raw = &body[cursor..cursor + MAX_FAMILY_NAME_LEN];
+        cursor += MAX_FAMILY_NAME_LEN;
+        if raw[len..].iter().any(|&b| b != 0) {
+            return Err("non-zero font family padding");
+        }
+        let s = core::str::from_utf8(&raw[..len]).map_err(|_| "invalid UTF-8 in font family")?;
+        *fam_slot = FontFamilyName::parse(s)?;
+    }
+
+    let mon_count = body[cursor] as usize;
+    cursor += 1;
+    if mon_count > MAX_MONITOR_PROFILES {
+        return Err("monitor profile count exceeds maximum");
+    }
+    if body.len() != cursor + mon_count * MONITOR_RECORD_BYTES {
+        return Err("display text policy trailing byte mismatch");
+    }
+    Ok((accessibility, role_families, &body[cursor..]))
+}
+
+fn parse_monitor_record(rec: &[u8]) -> Result<MonitorTextProfile, &'static str> {
+    let clen = rec[0] as usize;
+    if !(1..=MAX_CONNECTOR_NAME_LEN).contains(&clen) {
+        return Err("corrupt monitor connector length");
+    }
+    let raw_conn = &rec[1..1 + MAX_CONNECTOR_NAME_LEN];
+    if raw_conn[clen..].iter().any(|&b| b != 0) {
+        return Err("non-zero connector name padding");
+    }
+    let cname =
+        core::str::from_utf8(&raw_conn[..clen]).map_err(|_| "invalid UTF-8 in connector name")?;
+    let connector = ConnectorName::parse(cname)?;
+    let scale_pct = u16::from_le_bytes([rec[33], rec[34]]);
+    if !(MIN_MONITOR_SCALE_PCT..=MAX_MONITOR_SCALE_PCT).contains(&scale_pct) {
+        return Err("monitor scale percentage out of bounds");
+    }
+    let physical_subpixel = SubpixelLayout::from_u8(rec[35])?;
+    let override_subpixel = match rec[36] {
+        0xFF => None,
+        tag => Some(SubpixelLayout::from_u8(tag)?),
+    };
+    let orientation = MonitorOrientation::from_u8(rec[37])?;
+    let display_kind = DisplayKind::from_u8(rec[38])?;
+    let native_dpi = u16::from_le_bytes([rec[39], rec[40]]);
+    if !(72..=600).contains(&native_dpi) {
+        return Err("monitor native DPI out of bounds");
+    }
+    Ok(MonitorTextProfile {
+        connector,
+        scale_pct,
+        physical_subpixel,
+        override_subpixel,
+        orientation,
+        display_kind,
+        native_dpi,
+    })
 }
 
 /// Complete, allocation-free hot-path orchestrator for display scaling, font fallback, and
@@ -1558,18 +1670,73 @@ impl DisplayTextPolicyEngine {
         Ok(engine)
     }
 
+    /// Exports current configuration into caller-owned `out` without reallocating when sized.
+    pub fn export_config_into(&self, out: &mut DisplayTextPolicyConfig) {
+        for role in FontRole::ALL {
+            out.role_families[role.index()] = self.resolver.role_preference(role);
+        }
+        out.accessibility = self.accessibility;
+        out.monitors.clear();
+        for m in self.monitors.iter().flatten() {
+            out.monitors.push(*m);
+        }
+    }
+
     /// Exports current configuration into a [`DisplayTextPolicyConfig`] for `CRNTXT01` storage.
     pub fn export_config(&self) -> DisplayTextPolicyConfig {
+        let mut cfg = DisplayTextPolicyConfig::default();
+        self.export_config_into(&mut cfg);
+        cfg
+    }
+
+    /// Encodes the active configuration directly into caller-owned `out` (`0` extra allocations).
+    pub fn encode_config_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
         let mut role_families = default_role_families();
         for role in FontRole::ALL {
             role_families[role.index()] = self.resolver.role_preference(role);
         }
-        let monitors: Vec<MonitorTextProfile> = self.monitors.iter().flatten().copied().collect();
-        DisplayTextPolicyConfig {
-            role_families,
-            accessibility: self.accessibility,
-            monitors,
+        let mut monitors = [MonitorTextProfile {
+            connector: ConnectorName::new(""),
+            scale_pct: 100,
+            physical_subpixel: SubpixelLayout::RgbHorizontal,
+            override_subpixel: None,
+            orientation: MonitorOrientation::Normal0,
+            display_kind: DisplayKind::DesktopMonitor,
+            native_dpi: 141,
+        }; MAX_MONITOR_PROFILES];
+        let mut count = 0usize;
+        for m in self.monitors.iter().flatten() {
+            monitors[count] = *m;
+            count += 1;
         }
+        encode_parts_into(&role_families, self.accessibility, &monitors[..count], out)
+    }
+
+    /// Applies a persisted `CRNTXT01` frame atomically with zero heap allocations.
+    pub fn apply_codec(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let (accessibility, role_families, mon_recs) = decode_config_header_and_roles(bytes)?;
+        let mon_count = mon_recs.len() / MONITOR_RECORD_BYTES;
+        let mut parsed: [Option<MonitorTextProfile>; MAX_MONITOR_PROFILES] =
+            [None; MAX_MONITOR_PROFILES];
+        for idx in 0..mon_count {
+            let rec = &mon_recs[idx * MONITOR_RECORD_BYTES..(idx + 1) * MONITOR_RECORD_BYTES];
+            let profile = parse_monitor_record(rec)?;
+            if parsed[..idx]
+                .iter()
+                .flatten()
+                .any(|m| m.connector == profile.connector)
+            {
+                return Err("duplicate monitor connector");
+            }
+            parsed[idx] = Some(profile);
+        }
+        self.accessibility = accessibility;
+        for role in FontRole::ALL {
+            self.resolver
+                .set_role_preference(role, role_families[role.index()]);
+        }
+        self.monitors = parsed;
+        Ok(())
     }
 
     /// Immutable reference to the font fallback resolver.
@@ -1655,37 +1822,53 @@ impl DisplayTextPolicyEngine {
         resolve_surface_policy(self.accessibility)
     }
 
-    /// Serializes live policy telemetry JSON (used by `GET /desktop/text/policy`).
-    pub fn status_json(&self) -> String {
+    /// Writes live policy telemetry JSON into `out` (`0` allocations once `out` has capacity).
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
         let surface = self.surface_policy();
         let a11y = self.accessibility;
-        let mut out = String::with_capacity(1024);
-        let _ = write!(
-            out,
-            "{{\"text_scale_pct\":{},\"high_contrast\":{},\"reduce_motion\":{},\"reduce_transparency\":{},\"bold_ui_text\":{},\"letter_spacing_milli_em\":{},\"focus_ring_px\":{},\"surface\":{{\"translucent_glass\":{},\"blur_radius_px\":{},\"alpha_pct\":{},\"animation_scale_pct\":{}}},\"resolver\":{{\"face_count\":{},\"resolutions_total\":{},\"fallback_resolutions\":{},\"system_fallback_resolutions\":{},\"tofu_events\":{}}},\"role_families\":{{",
-            a11y.text_scale_pct,
-            a11y.high_contrast,
-            a11y.reduce_motion,
-            a11y.reduce_transparency,
-            a11y.bold_ui_text,
-            a11y.letter_spacing_milli_em,
-            surface.focus_ring_px,
-            surface.use_translucent_glass,
-            surface.backdrop_blur_radius_px,
-            surface.background_alpha_pct,
-            surface.animation_duration_scale_pct,
-            self.resolver.face_count(),
-            self.resolver.resolutions_total(),
-            self.resolver.fallback_resolutions(),
-            self.resolver.system_fallback_resolutions(),
-            self.resolver.tofu_events(),
-        );
+        out.reserve(1024);
+        out.push_str("{\"text_scale_pct\":");
+        push_u64_dec(out, u64::from(a11y.text_scale_pct));
+        out.push_str(",\"high_contrast\":");
+        push_bool(out, a11y.high_contrast);
+        out.push_str(",\"reduce_motion\":");
+        push_bool(out, a11y.reduce_motion);
+        out.push_str(",\"reduce_transparency\":");
+        push_bool(out, a11y.reduce_transparency);
+        out.push_str(",\"bold_ui_text\":");
+        push_bool(out, a11y.bold_ui_text);
+        out.push_str(",\"letter_spacing_milli_em\":");
+        push_u64_dec(out, u64::from(a11y.letter_spacing_milli_em));
+        out.push_str(",\"focus_ring_px\":");
+        push_u64_dec(out, u64::from(surface.focus_ring_px));
+        out.push_str(",\"surface\":{\"translucent_glass\":");
+        push_bool(out, surface.use_translucent_glass);
+        out.push_str(",\"blur_radius_px\":");
+        push_u64_dec(out, u64::from(surface.backdrop_blur_radius_px));
+        out.push_str(",\"alpha_pct\":");
+        push_u64_dec(out, u64::from(surface.background_alpha_pct));
+        out.push_str(",\"animation_scale_pct\":");
+        push_u64_dec(out, u64::from(surface.animation_duration_scale_pct));
+        out.push_str("},\"resolver\":{\"face_count\":");
+        push_u64_dec(out, self.resolver.face_count() as u64);
+        out.push_str(",\"resolutions_total\":");
+        push_u64_dec(out, self.resolver.resolutions_total());
+        out.push_str(",\"fallback_resolutions\":");
+        push_u64_dec(out, self.resolver.fallback_resolutions());
+        out.push_str(",\"system_fallback_resolutions\":");
+        push_u64_dec(out, self.resolver.system_fallback_resolutions());
+        out.push_str(",\"tofu_events\":");
+        push_u64_dec(out, self.resolver.tofu_events());
+        out.push_str("},\"role_families\":{");
         for (idx, role) in FontRole::ALL.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let _ = write!(out, "\"{}\":", role.as_str());
-            push_json_str(&mut out, self.resolver.role_preference(*role).as_str());
+            out.push('"');
+            out.push_str(role.as_str());
+            out.push_str("\":");
+            push_json_str(out, self.resolver.role_preference(*role).as_str());
         }
         out.push_str("},\"monitors\":[");
         let mut first = true;
@@ -1694,19 +1877,29 @@ impl DisplayTextPolicyEngine {
                 out.push(',');
             }
             first = false;
-            let _ = write!(
-                out,
-                "{{\"connector\":\"{}\",\"scale_pct\":{},\"physical_subpixel\":\"{}\",\"effective_subpixel\":\"{}\",\"orientation\":\"{}\",\"display_kind\":\"{}\",\"native_dpi\":{}}}",
-                m.connector.as_str(),
-                m.scale_pct,
-                m.physical_subpixel.as_str(),
-                m.effective_subpixel().as_str(),
-                m.orientation.as_str(),
-                m.display_kind.as_str(),
-                m.native_dpi
-            );
+            out.push_str("{\"connector\":\"");
+            out.push_str(m.connector.as_str());
+            out.push_str("\",\"scale_pct\":");
+            push_u64_dec(out, u64::from(m.scale_pct));
+            out.push_str(",\"physical_subpixel\":\"");
+            out.push_str(m.physical_subpixel.as_str());
+            out.push_str("\",\"effective_subpixel\":\"");
+            out.push_str(m.effective_subpixel().as_str());
+            out.push_str("\",\"orientation\":\"");
+            out.push_str(m.orientation.as_str());
+            out.push_str("\",\"display_kind\":\"");
+            out.push_str(m.display_kind.as_str());
+            out.push_str("\",\"native_dpi\":");
+            push_u64_dec(out, u64::from(m.native_dpi));
+            out.push('}');
         }
         out.push_str("]}\n");
+    }
+
+    /// Serializes live policy telemetry JSON (used by `GET /desktop/text/policy`).
+    pub fn status_json(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        self.write_status_json_into(&mut out);
         out
     }
 }
@@ -1762,21 +1955,39 @@ pub fn run_selftest() -> (bool, String) {
     );
     let wcag_ok = !low.passes_aaa && low.resolved_fg == SrgbColor::WHITE;
 
-    let cfg = engine.export_config();
-    let encoded = cfg.encode().unwrap_or_default();
-    let crc_ok = DisplayTextPolicyConfig::decode(&encoded).is_ok();
-    let mut tampered = encoded;
-    if let Some(b) = tampered.last_mut() {
+    let mut encoded = Vec::with_capacity(256);
+    let enc_ok = engine.encode_config_into(&mut encoded).is_ok();
+    let crc_ok = enc_ok && DisplayTextPolicyConfig::decode(&encoded).is_ok();
+    if let Some(b) = encoded.last_mut() {
         *b ^= 0x3C;
     }
-    let reject_ok = DisplayTextPolicyConfig::decode(&tampered).is_err();
+    let reject_ok = enc_ok && DisplayTextPolicyConfig::decode(&encoded).is_err();
 
     let passed = fallback_ok && tofu_free && dpi_ok && wcag_ok && crc_ok && reject_ok;
-    let json = format!(
-        "{{\"ok\":{passed},\"passed\":{passed},\"fallback_ok\":{fallback_ok},\"tofu_events\":{},\"dpi_ok\":{dpi_ok},\"wcag_ok\":{wcag_ok},\"crntxt01_ok\":{crc_ok},\"corrupt_rejected\":{reject_ok}}}\n",
-        engine.resolver().tofu_events()
-    );
+    let mut json = String::with_capacity(192);
+    json.push_str("{\"ok\":");
+    push_bool(&mut json, passed);
+    json.push_str(",\"passed\":");
+    push_bool(&mut json, passed);
+    json.push_str(",\"fallback_ok\":");
+    push_bool(&mut json, fallback_ok);
+    json.push_str(",\"tofu_events\":");
+    push_u64_dec(&mut json, engine.resolver().tofu_events());
+    json.push_str(",\"dpi_ok\":");
+    push_bool(&mut json, dpi_ok);
+    json.push_str(",\"wcag_ok\":");
+    push_bool(&mut json, wcag_ok);
+    json.push_str(",\"crntxt01_ok\":");
+    push_bool(&mut json, crc_ok);
+    json.push_str(",\"corrupt_rejected\":");
+    push_bool(&mut json, reject_ok);
+    json.push_str("}\n");
     (passed, json)
+}
+
+#[inline]
+fn push_bool(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
 }
 
 const fn default_role_families() -> [FontFamilyName; ROLE_COUNT] {

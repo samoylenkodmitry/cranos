@@ -635,14 +635,12 @@ impl WorkspaceGraph {
         self.resolve_with_scratch(request, &mut scratch)
     }
 
-    fn resolve_core<'a>(
+    fn resolve_core_into<'a>(
         &'a self,
         request: &BuildRequest,
         scratch: &mut ResolveScratch,
-    ) -> Result<([Option<&'a PackageSpec>; MAX_WORKSPACE_PACKAGES], usize), BuildGraphError> {
-        const NONE_SPEC: Option<&PackageSpec> = None;
-        let mut specs_buf: [Option<&'a PackageSpec>; MAX_WORKSPACE_PACKAGES] =
-            [NONE_SPEC; MAX_WORKSPACE_PACKAGES];
+        specs_buf: &mut [Option<&'a PackageSpec>; MAX_WORKSPACE_PACKAGES],
+    ) -> Result<usize, BuildGraphError> {
         let mut pkg_count = 0usize;
         for spec in self.packages.values() {
             if pkg_count >= MAX_WORKSPACE_PACKAGES {
@@ -845,7 +843,7 @@ impl WorkspaceGraph {
         }
 
         scratch.detect_cycles(specs)?;
-        Ok((specs_buf, pkg_count))
+        Ok(pkg_count)
     }
 
     /// Resolves `request` using reusable `scratch` storage to avoid repeated per-node tree and
@@ -855,7 +853,10 @@ impl WorkspaceGraph {
         request: &BuildRequest,
         scratch: &mut ResolveScratch,
     ) -> Result<ResolvedBuildGraph, BuildGraphError> {
-        let (specs_buf, pkg_count) = self.resolve_core(request, scratch)?;
+        const NONE_SPEC: Option<&PackageSpec> = None;
+        let mut specs_buf: [Option<&PackageSpec>; MAX_WORKSPACE_PACKAGES] =
+            [NONE_SPEC; MAX_WORKSPACE_PACKAGES];
+        let pkg_count = self.resolve_core_into(request, scratch, &mut specs_buf)?;
         let specs = &specs_buf[..pkg_count];
         let root_node = &scratch.nodes[0];
         let root_key = scratch.materialize_unit_key(root_node, specs);
@@ -949,14 +950,41 @@ impl WorkspaceGraph {
         request: &BuildRequest,
         scratch: &mut ResolveScratch,
     ) -> Result<(), BuildGraphError> {
-        let _ = self.resolve_core(request, scratch)?;
+        const NONE_SPEC: Option<&PackageSpec> = None;
+        let mut specs_buf: [Option<&PackageSpec>; MAX_WORKSPACE_PACKAGES] =
+            [NONE_SPEC; MAX_WORKSPACE_PACKAGES];
+        let _ = self.resolve_core_into(request, scratch, &mut specs_buf)?;
         Ok(())
+    }
+
+    /// Resolves the dependency DAG and plans execution waves with content-addressed fingerprints
+    /// in a single workspace scan and zero steady-state heap allocations once warmed.
+    pub fn resolve_and_plan_into(
+        &self,
+        request: &BuildRequest,
+        resolve: &mut ResolveScratch,
+        plan: &mut PlanScratch,
+        env: &BuildEnvironment,
+        cache: Option<&IncrementalArtifactCache>,
+        build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+    ) -> Result<PlannedWaveSummary, BuildGraphError> {
+        const NONE_SPEC: Option<&PackageSpec> = None;
+        let mut specs_buf: [Option<&PackageSpec>; MAX_WORKSPACE_PACKAGES] =
+            [NONE_SPEC; MAX_WORKSPACE_PACKAGES];
+        let pkg_count = self.resolve_core_into(request, resolve, &mut specs_buf)?;
+        plan.plan_from_specs(
+            &specs_buf[..pkg_count],
+            resolve,
+            env,
+            cache,
+            build_script_outputs,
+        )
     }
 
     fn validate_all_packages(
         &self,
         specs: &[Option<&PackageSpec>],
-        scratch: &ResolveScratch,
+        scratch: &mut ResolveScratch,
     ) -> Result<(), BuildGraphError> {
         for &slot in specs {
             let spec = slot.expect("bounded package index");
@@ -976,6 +1004,10 @@ impl WorkspaceGraph {
                     validate_feature_target(target, req_f)?;
                 }
             }
+
+            let has_opt_dep = spec.dependencies.iter().any(|d| d.optional);
+            let mut explicit_deps_cached = false;
+            scratch.sort_buf.clear();
 
             // Validate every declared feature expression strictly fail-closed.
             for items in spec.features.values() {
@@ -1001,13 +1033,38 @@ impl WorkspaceGraph {
                             })?;
                         let target = specs[target_idx as usize].expect("bounded package index");
                         validate_feature_target(target, sub_feat)?;
-                    } else if !spec.features.contains_key(item)
-                        && !has_implicit_optional_feature(spec, item)
-                    {
-                        return Err(BuildGraphError::UnknownFeature {
-                            package: spec.id.name.clone(),
-                            feature: item.clone(),
-                        });
+                    } else if !spec.features.contains_key(item) {
+                        let is_opt = has_opt_dep
+                            && spec
+                                .dependencies
+                                .iter()
+                                .any(|d| d.optional && d.dep_name == *item);
+                        if !is_opt {
+                            return Err(BuildGraphError::UnknownFeature {
+                                package: spec.id.name.clone(),
+                                feature: item.clone(),
+                            });
+                        }
+                        if !explicit_deps_cached {
+                            for dep_items in spec.features.values() {
+                                for rule in dep_items {
+                                    if let Some(alias) = rule.strip_prefix("dep:") {
+                                        let sym = scratch.arena.intern(alias);
+                                        if let Err(pos) = scratch.sort_buf.binary_search(&sym) {
+                                            scratch.sort_buf.insert(pos, sym);
+                                        }
+                                    }
+                                }
+                            }
+                            explicit_deps_cached = true;
+                        }
+                        let sym = scratch.arena.intern(item);
+                        if scratch.sort_buf.binary_search(&sym).is_ok() {
+                            return Err(BuildGraphError::UnknownFeature {
+                                package: spec.id.name.clone(),
+                                feature: item.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -1153,6 +1210,7 @@ struct ResolveNode {
     opt_cursor: usize,
     feat_cursor: usize,
     features: Vec<u32>,
+    features_sorted: Vec<u32>,
     opt_deps: Vec<u32>,
     edges: Vec<(u32, u32)>,
     pending_weak: Vec<(u32, u32)>,
@@ -1169,6 +1227,7 @@ impl ResolveNode {
             opt_cursor: 0,
             feat_cursor: 0,
             features: Vec::new(),
+            features_sorted: Vec::new(),
             opt_deps: Vec::new(),
             edges: Vec::new(),
             pending_weak: Vec::new(),
@@ -1184,9 +1243,33 @@ impl ResolveNode {
         self.opt_cursor = 0;
         self.feat_cursor = 0;
         self.features.clear();
+        self.features_sorted.clear();
         self.opt_deps.clear();
         self.edges.clear();
         self.pending_weak.clear();
+    }
+
+    #[inline]
+    fn insert_feature(&mut self, sym: u32) -> bool {
+        if self.features_sorted.is_empty() && self.features.len() < 24 {
+            if self.features.contains(&sym) {
+                return false;
+            }
+            self.features.push(sym);
+            return true;
+        }
+        if self.features_sorted.is_empty() {
+            self.features_sorted.extend_from_slice(&self.features);
+            self.features_sorted.sort_unstable();
+        }
+        match self.features_sorted.binary_search(&sym) {
+            Ok(_) => false,
+            Err(pos) => {
+                self.features_sorted.insert(pos, sym);
+                self.features.push(sym);
+                true
+            }
+        }
     }
 }
 
@@ -1367,9 +1450,7 @@ impl ResolveScratch {
 
     #[inline]
     fn queue_feature_sym(&mut self, unit_idx: u32, sym: u32) {
-        let feats = &mut self.nodes[unit_idx as usize].features;
-        if !feats.contains(&sym) {
-            feats.push(sym);
+        if self.nodes[unit_idx as usize].insert_feature(sym) {
             self.enqueue(unit_idx);
         }
     }
@@ -1636,7 +1717,23 @@ impl PlanScratch {
             specs_buf[pkg_count] = Some(spec);
             pkg_count += 1;
         }
-        let specs = &specs_buf[..pkg_count];
+        self.plan_from_specs(
+            &specs_buf[..pkg_count],
+            resolve,
+            env,
+            cache,
+            build_script_outputs,
+        )
+    }
+
+    fn plan_from_specs(
+        &mut self,
+        specs: &[Option<&PackageSpec>],
+        resolve: &ResolveScratch,
+        env: &BuildEnvironment,
+        cache: Option<&IncrementalArtifactCache>,
+        build_script_outputs: &BTreeMap<PackageId, SandboxBuildDirectives>,
+    ) -> Result<PlannedWaveSummary, BuildGraphError> {
         let n = resolve.node_count;
         if n == 0 {
             self.planned_units.clear();
@@ -1784,7 +1881,7 @@ impl PlanScratch {
             };
             let triple = env.triple_for(node.plane);
             let rustflags = env.rustflags_for(node.plane);
-            let bs_sha = if !node.is_build_script {
+            let bs_sha = if !node.is_build_script && !build_script_outputs.is_empty() {
                 build_script_outputs
                     .get(&spec.id)
                     .map(SandboxBuildDirectives::canonical_sha256)
@@ -1794,36 +1891,40 @@ impl PlanScratch {
 
             self.feat_sort.clear();
             self.feat_sort.extend_from_slice(&node.features);
-            self.feat_sort
-                .sort_by(|&a, &b| resolve.arena.get(a).cmp(resolve.arena.get(b)));
+            if self.feat_sort.len() > 1 {
+                self.feat_sort
+                    .sort_by(|&a, &b| resolve.arena.get(a).cmp(resolve.arena.get(b)));
+            }
 
             self.dep_sort.clear();
             self.dep_sort.extend_from_slice(&node.edges);
-            let fps_slice = &self.fingerprints;
-            let nodes_slice = &resolve.nodes;
-            self.dep_sort.sort_by(|&(al_a, dst_a), &(al_b, dst_b)| {
-                let da = &nodes_slice[dst_a as usize];
-                let db = &nodes_slice[dst_b as usize];
-                let pa = specs[da.pkg_idx as usize]
-                    .expect("bounded package index")
-                    .id
-                    .name
-                    .as_str();
-                let pb = specs[db.pkg_idx as usize]
-                    .expect("bounded package index")
-                    .id
-                    .name
-                    .as_str();
-                cmp_dep_label_parts(
-                    resolve.arena.get(al_a),
-                    pa,
-                    da.plane.as_str(),
-                    resolve.arena.get(al_b),
-                    pb,
-                    db.plane.as_str(),
-                )
-                .then_with(|| fps_slice[dst_a as usize].cmp(&fps_slice[dst_b as usize]))
-            });
+            if self.dep_sort.len() > 1 {
+                let fps_slice = &self.fingerprints;
+                let nodes_slice = &resolve.nodes;
+                self.dep_sort.sort_by(|&(al_a, dst_a), &(al_b, dst_b)| {
+                    let da = &nodes_slice[dst_a as usize];
+                    let db = &nodes_slice[dst_b as usize];
+                    let pa = specs[da.pkg_idx as usize]
+                        .expect("bounded package index")
+                        .id
+                        .name
+                        .as_str();
+                    let pb = specs[db.pkg_idx as usize]
+                        .expect("bounded package index")
+                        .id
+                        .name
+                        .as_str();
+                    cmp_dep_label_parts(
+                        resolve.arena.get(al_a),
+                        pa,
+                        da.plane.as_str(),
+                        resolve.arena.get(al_b),
+                        pb,
+                        db.plane.as_str(),
+                    )
+                    .then_with(|| fps_slice[dst_a as usize].cmp(&fps_slice[dst_b as usize]))
+                });
+            }
 
             let mut h = Sha256::new();
             hash_unit_header(
@@ -1930,7 +2031,8 @@ pub fn plan_execution_waves(
 
     let units: Vec<(&BuildUnitKey, &ResolvedUnit)> = graph.units.iter().collect();
     let mut in_deg = vec![0usize; n];
-    let mut rev_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut rev_counts = vec![0usize; n];
+    let mut dep_edges = Vec::with_capacity(n * 2);
     let mut waves_of = vec![0usize; n];
     let mut queue = VecDeque::with_capacity(n);
 
@@ -1945,8 +2047,23 @@ pub fn plan_execution_waves(
                     "unresolved dependency in wave scheduler",
                 )]));
             };
-            rev_edges[dep_idx].push(i);
+            rev_counts[dep_idx] += 1;
+            dep_edges.push((dep_idx, i));
         }
+    }
+
+    let mut rev_starts = Vec::with_capacity(n);
+    let mut total_rev = 0usize;
+    for &c in &rev_counts {
+        rev_starts.push(total_rev);
+        total_rev += c;
+    }
+    let mut rev_cursor = rev_starts.clone();
+    let mut rev_targets = vec![0usize; total_rev];
+    for (dep_idx, consumer) in dep_edges {
+        let pos = rev_cursor[dep_idx];
+        rev_cursor[dep_idx] = pos + 1;
+        rev_targets[pos] = consumer;
     }
 
     let mut processed = 0usize;
@@ -1954,7 +2071,9 @@ pub fn plan_execution_waves(
     while let Some(u) = queue.pop_front() {
         processed += 1;
         let next_wave = waves_of[u] + 1;
-        for &consumer in &rev_edges[u] {
+        let st = rev_starts[u];
+        let en = st + rev_counts[u];
+        for &consumer in &rev_targets[st..en] {
             if next_wave > waves_of[consumer] {
                 waves_of[consumer] = next_wave;
             }
@@ -1973,18 +2092,35 @@ pub fn plan_execution_waves(
         )]));
     }
 
-    let mut wave_buckets = vec![Vec::new(); max_wave + 1];
+    let wave_count = max_wave + 1;
+    let mut wave_counts = vec![0usize; wave_count];
+    for &w in &waves_of {
+        wave_counts[w] += 1;
+    }
+    let mut wave_offsets = Vec::with_capacity(wave_count);
+    let mut off = 0usize;
+    for &c in &wave_counts {
+        wave_offsets.push(off);
+        off += c;
+    }
+    let mut order_indices = vec![0usize; n];
+    let mut bucket_cursor = wave_offsets.clone();
     for (i, &w) in waves_of.iter().enumerate() {
-        wave_buckets[w].push(i);
+        let pos = bucket_cursor[w];
+        bucket_cursor[w] = pos + 1;
+        order_indices[pos] = i;
     }
 
     let mut fingerprints = vec![ArtifactFingerprint([0; 32]); n];
-    let mut waves = Vec::with_capacity(max_wave + 1);
+    let mut waves = Vec::with_capacity(wave_count);
     let mut build_order = Vec::with_capacity(n);
     let mut cache_hits = 0usize;
     let mut rebuilds = 0usize;
 
-    for (wave_idx, mut bucket) in wave_buckets.into_iter().enumerate() {
+    for wave_idx in 0..wave_count {
+        let st = wave_offsets[wave_idx];
+        let en = st + wave_counts[wave_idx];
+        let bucket = &mut order_indices[st..en];
         bucket.sort_by(|&ia, &ib| {
             let ka = units[ia].0;
             let kb = units[ib].0;
@@ -1996,11 +2132,11 @@ pub fn plan_execution_waves(
         });
 
         let mut planned_units = Vec::with_capacity(bucket.len());
-        for idx in bucket {
+        for &idx in &*bucket {
             let (key, unit) = units[idx];
             let triple = env.triple_for(key.plane);
             let rustflags = env.rustflags_for(key.plane);
-            let bs_sha = if !key.is_build_script {
+            let bs_sha = if !key.is_build_script && !build_script_outputs.is_empty() {
                 build_script_outputs
                     .get(&key.package)
                     .map(SandboxBuildDirectives::canonical_sha256)
@@ -2173,6 +2309,25 @@ impl IncrementalArtifactCache {
             return Err(BuildGraphError::CacheCapacityExceeded(String::from(
                 "single artifact exceeds cache byte capacity",
             )));
+        }
+
+        let old_len = self
+            .entries
+            .get(&fp)
+            .map_or(0, |s| s.artifact.payload.len());
+        let adjusted_bytes = self.total_bytes.saturating_sub(old_len);
+        let need_evict = (old_len == 0 && self.entries.len() >= self.max_entries)
+            || adjusted_bytes.saturating_add(payload.len()) > self.max_total_bytes;
+
+        if !need_evict && let Some(slot) = self.entries.get_mut(&fp) {
+            self.seq_clock += 1;
+            let seq = self.seq_clock;
+            self.total_bytes = adjusted_bytes.saturating_add(payload.len());
+            slot.artifact.artifact_sha256 = expected_sha256;
+            slot.artifact.payload = payload;
+            slot.last_touch_seq = seq;
+            self.lru_queue.push_back((seq, fp));
+            return Ok(());
         }
 
         if let Some(old) = self.entries.remove(&fp) {

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Effect-agnostic compositor scoped backdrop primitive, capability grants,
 //! size-classed VRAM scratch budgeting, and protected-surface redaction contract.
 //!
@@ -155,7 +156,10 @@ pub enum BackdropRejectReason {
     /// Cumulative sampling margin exceeded [`MAX_CUMULATIVE_MARGIN_PX`] or the client grant cap.
     SamplingMarginExceeded { requested_px: u32, max_px: u32 },
     /// Uniform parameter block exceeded [`MAX_UNIFORM_BYTES`] (256 B).
-    UniformBlockTooLarge { requested_bytes: usize, max_bytes: usize },
+    UniformBlockTooLarge {
+        requested_bytes: usize,
+        max_bytes: usize,
+    },
     /// Effect requested CPU readback of the scoped backdrop texture.
     ReadbackDenied,
     /// Effect requested storage buffer or storage texture writes.
@@ -171,7 +175,10 @@ pub enum BackdropRejectReason {
     /// Surface or scratch dimensions were zero or overflowed footprint arithmetic.
     InvalidScratchExtent,
     /// Charged scratch size exceeded the per-surface or client grant cap.
-    PerSurfaceScratchCapExceeded { requested_bytes: u64, cap_bytes: u64 },
+    PerSurfaceScratchCapExceeded {
+        requested_bytes: u64,
+        cap_bytes: u64,
+    },
     /// Charged scratch size exceeded the cumulative global VRAM scratch cap.
     GlobalScratchCapExceeded {
         requested_bytes: u64,
@@ -206,21 +213,59 @@ pub struct BackdropEffectSpec {
 }
 
 impl BackdropEffectSpec {
+    /// Builds the standard 2-pass separable box-frost pass list without heap allocation.
+    pub const fn box_frost_passes(radius_px: u32) -> [BackdropPassSpec; 2] {
+        [
+            BackdropPassSpec {
+                shader_digest: TRUSTED_FROST_BOX_DIGEST,
+                sampling_margin_px: radius_px,
+                scale_shift: 0,
+            },
+            BackdropPassSpec {
+                shader_digest: TRUSTED_FROST_BOX_DIGEST ^ 1,
+                sampling_margin_px: 0,
+                scale_shift: 0,
+            },
+        ]
+    }
+
     /// Builds a standard 2-pass separable box-frost backdrop effect of `radius` pixels.
     pub fn box_frost(radius_px: u32) -> Self {
         Self {
-            passes: alloc::vec![
-                BackdropPassSpec {
-                    shader_digest: TRUSTED_FROST_BOX_DIGEST,
-                    sampling_margin_px: radius_px,
-                    scale_shift: 0,
-                },
-                BackdropPassSpec {
-                    shader_digest: TRUSTED_FROST_BOX_DIGEST ^ 1,
-                    sampling_margin_px: 0,
-                    scale_shift: 0,
-                },
-            ],
+            passes: Self::box_frost_passes(radius_px).to_vec(),
+            uniform_bytes: 32,
+            flags: BackdropEffectFlags::READ_ONLY,
+            protected_fallback_rgba: None,
+        }
+    }
+
+    /// Returns a zero-allocation borrowed view of this backdrop descriptor.
+    #[inline]
+    pub fn as_ref(&self) -> BackdropEffectRef<'_> {
+        BackdropEffectRef {
+            passes: &self.passes,
+            uniform_bytes: self.uniform_bytes,
+            flags: self.flags,
+            protected_fallback_rgba: self.protected_fallback_rgba,
+        }
+    }
+}
+
+/// Zero-allocation borrowed backdrop effect descriptor matching [`BackdropEffectSpec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackdropEffectRef<'a> {
+    pub passes: &'a [BackdropPassSpec],
+    pub uniform_bytes: usize,
+    pub flags: BackdropEffectFlags,
+    pub protected_fallback_rgba: Option<[u8; 4]>,
+}
+
+impl<'a> BackdropEffectRef<'a> {
+    /// Builds a borrowed 2-pass separable box-frost descriptor backed by `passes`.
+    #[inline]
+    pub const fn box_frost(passes: &'a [BackdropPassSpec; 2]) -> Self {
+        Self {
+            passes,
             uniform_bytes: 32,
             flags: BackdropEffectFlags::READ_ONLY,
             protected_fallback_rgba: None,
@@ -323,8 +368,7 @@ impl ValidatedBackdropEffect {
         let padded_h = u64::from(height).checked_add(u64::from(margin).checked_mul(2)?)?;
         let mut max_a = 0u64;
         let mut max_b = 0u64;
-        for idx in 0..self.pass_count() {
-            let pass = self.passes[idx]?;
+        for pass in self.passes.iter().take(self.pass_count()).flatten() {
             let shift = u32::from(pass.scale_shift);
             let pw = padded_w.div_ceil(1u64 << shift).max(1);
             let ph = padded_h.div_ceil(1u64 << shift).max(1);
@@ -345,9 +389,9 @@ impl ValidatedBackdropEffect {
     }
 }
 
-/// Validates `spec` against both static security ceilings and `grant` (fail-closed).
-pub fn validate_backdrop_effect(
-    spec: &BackdropEffectSpec,
+/// Validates a borrowed [`BackdropEffectRef`] against static ceilings and `grant` fail-closed.
+pub fn validate_backdrop_effect_ref(
+    spec: BackdropEffectRef<'_>,
     grant: BackdropGrant,
 ) -> Result<ValidatedBackdropEffect, BackdropRejectReason> {
     if let Some(violation) = spec.flags.first_violation() {
@@ -407,6 +451,14 @@ pub fn validate_backdrop_effect(
     })
 }
 
+/// Validates `spec` against both static security ceilings and `grant` (fail-closed).
+pub fn validate_backdrop_effect(
+    spec: &BackdropEffectSpec,
+    grant: BackdropGrant,
+) -> Result<ValidatedBackdropEffect, BackdropRejectReason> {
+    validate_backdrop_effect_ref(spec.as_ref(), grant)
+}
+
 /// Registry of per-app scoped backdrop capability grants.
 #[derive(Clone, Debug, Default)]
 pub struct BackdropGrantTable {
@@ -439,6 +491,7 @@ impl BackdropGrantTable {
         self.grants.len() != before
     }
 
+    #[inline]
     pub fn get(&self, client_id: BackdropClientId) -> Option<BackdropGrant> {
         self.grants
             .iter()
@@ -446,6 +499,7 @@ impl BackdropGrantTable {
             .find(|g| g.client_id == client_id)
     }
 
+    #[inline]
     pub fn is_granted(&self, client_id: BackdropClientId) -> bool {
         self.get(client_id).is_some()
     }
@@ -458,17 +512,27 @@ impl BackdropGrantTable {
         &self.grants
     }
 
+    /// Validates a borrowed `spec` for `client_id` fail-closed without heap allocation.
+    #[inline]
+    pub fn validate_for_client_ref(
+        &self,
+        client_id: BackdropClientId,
+        spec: BackdropEffectRef<'_>,
+    ) -> Result<(ValidatedBackdropEffect, BackdropGrant), BackdropRejectReason> {
+        let grant = self
+            .get(client_id)
+            .ok_or(BackdropRejectReason::CapabilityNotGranted)?;
+        let validated = validate_backdrop_effect_ref(spec, grant)?;
+        Ok((validated, grant))
+    }
+
     /// Validates `spec` for `client_id` fail-closed: ungranted clients are always rejected.
     pub fn validate_for_client(
         &self,
         client_id: BackdropClientId,
         spec: &BackdropEffectSpec,
     ) -> Result<(ValidatedBackdropEffect, BackdropGrant), BackdropRejectReason> {
-        let grant = self
-            .get(client_id)
-            .ok_or(BackdropRejectReason::CapabilityNotGranted)?;
-        let validated = validate_backdrop_effect(spec, grant)?;
-        Ok((validated, grant))
+        self.validate_for_client_ref(client_id, spec.as_ref())
     }
 }
 
@@ -588,14 +652,11 @@ impl BackdropScratchPool {
         )
     }
 
-    /// Reserves a size-classed scratch slice for `(client_id, window_id)` fail-closed.
-    pub fn acquire(
+    fn validate_scratch_request(
         &mut self,
-        client_id: BackdropClientId,
-        window_id: HostWindowId,
         requested_bytes: u64,
         client_cap_bytes: u64,
-    ) -> Result<BackdropScratchLease, BackdropRejectReason> {
+    ) -> Result<(ScratchSizeClass, u64), BackdropRejectReason> {
         if requested_bytes == 0 {
             self.denied_allocs += 1;
             return Err(BackdropRejectReason::InvalidScratchExtent);
@@ -630,28 +691,81 @@ impl BackdropScratchPool {
                 cap_bytes: self.global_cap_bytes,
             });
         }
+        Ok((class, charged))
+    }
+
+    fn alloc_lease_id(&mut self) -> u64 {
         let lease_id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.wrapping_add(1).max(1);
-        self.live.push(ScratchAllocation {
-            lease_id,
-            client_id,
-            window_id,
-            class,
-            charged_bytes: charged,
-        });
-        self.used_bytes = self.used_bytes.saturating_add(charged);
-        self.class_used_slots[ci] += 1;
+        lease_id
+    }
+
+    fn commit_allocation(
+        &mut self,
+        alloc: ScratchAllocation,
+        replace_idx: Option<usize>,
+    ) -> BackdropScratchLease {
+        match replace_idx {
+            Some(idx) => {
+                self.live[idx] = alloc;
+                self.total_reclaims += 1;
+            }
+            None => self.live.push(alloc),
+        }
+        self.used_bytes = self.used_bytes.saturating_add(alloc.charged_bytes);
+        self.class_used_slots[alloc.class.index()] += 1;
         if self.used_bytes > self.peak_used_bytes {
             self.peak_used_bytes = self.used_bytes;
         }
         self.total_allocs += 1;
-        Ok(BackdropScratchLease {
-            lease_id,
-            client_id,
-            window_id,
-            class,
-            charged_bytes: charged,
-        })
+        BackdropScratchLease {
+            lease_id: alloc.lease_id,
+            client_id: alloc.client_id,
+            window_id: alloc.window_id,
+            class: alloc.class,
+            charged_bytes: alloc.charged_bytes,
+        }
+    }
+
+    fn reclaim_matching(&mut self, mut matches: impl FnMut(&ScratchAllocation) -> bool) -> u64 {
+        let mut freed = 0u64;
+        let mut i = 0;
+        while i < self.live.len() {
+            if matches(&self.live[i]) {
+                let removed = self.live.swap_remove(i);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.charged_bytes);
+                self.class_used_slots[removed.class.index()] =
+                    self.class_used_slots[removed.class.index()].saturating_sub(1);
+                freed = freed.saturating_add(removed.charged_bytes);
+                self.total_reclaims += 1;
+            } else {
+                i += 1;
+            }
+        }
+        freed
+    }
+
+    /// Reserves a size-classed scratch slice for `(client_id, window_id)` fail-closed.
+    pub fn acquire(
+        &mut self,
+        client_id: BackdropClientId,
+        window_id: HostWindowId,
+        requested_bytes: u64,
+        client_cap_bytes: u64,
+    ) -> Result<BackdropScratchLease, BackdropRejectReason> {
+        let (class, charged_bytes) =
+            self.validate_scratch_request(requested_bytes, client_cap_bytes)?;
+        let lease_id = self.alloc_lease_id();
+        Ok(self.commit_allocation(
+            ScratchAllocation {
+                lease_id,
+                client_id,
+                window_id,
+                class,
+                charged_bytes,
+            },
+            None,
+        ))
     }
 
     /// Atomically replaces any prior scratch reservation owned by `window_id` with a new
@@ -664,8 +778,7 @@ impl BackdropScratchPool {
         requested_bytes: u64,
         client_cap_bytes: u64,
     ) -> Result<BackdropScratchLease, BackdropRejectReason> {
-        // Compute effective credit if this window already holds a reservation so resizing
-        // in place does not fail solely from double-counting its own old slot.
+        // Credit an existing reservation first so in-place resize never double-counts its old slot.
         let existing_idx = self.live.iter().position(|a| a.window_id == window_id);
         let existing = existing_idx.map(|i| self.live[i]);
         if let Some(old) = existing {
@@ -673,13 +786,19 @@ impl BackdropScratchPool {
             self.class_used_slots[old.class.index()] =
                 self.class_used_slots[old.class.index()].saturating_sub(1);
         }
-        match self.acquire(client_id, window_id, requested_bytes, client_cap_bytes) {
-            Ok(lease) => {
-                if let Some(idx) = existing_idx {
-                    self.live.swap_remove(idx);
-                    self.total_reclaims += 1;
-                }
-                Ok(lease)
+        match self.validate_scratch_request(requested_bytes, client_cap_bytes) {
+            Ok((class, charged_bytes)) => {
+                let lease_id = self.alloc_lease_id();
+                Ok(self.commit_allocation(
+                    ScratchAllocation {
+                        lease_id,
+                        client_id,
+                        window_id,
+                        class,
+                        charged_bytes,
+                    },
+                    existing_idx,
+                ))
             }
             Err(err) => {
                 if let Some(old) = existing {
@@ -706,40 +825,13 @@ impl BackdropScratchPool {
 
     /// Reclaims every scratch allocation held by `window_id`, returning reclaimed bytes.
     pub fn reclaim_window(&mut self, window_id: HostWindowId) -> u64 {
-        let mut freed = 0u64;
-        let mut i = 0;
-        while i < self.live.len() {
-            if self.live[i].window_id == window_id {
-                let removed = self.live.swap_remove(i);
-                self.used_bytes = self.used_bytes.saturating_sub(removed.charged_bytes);
-                self.class_used_slots[removed.class.index()] =
-                    self.class_used_slots[removed.class.index()].saturating_sub(1);
-                freed = freed.saturating_add(removed.charged_bytes);
-                self.total_reclaims += 1;
-            } else {
-                i += 1;
-            }
-        }
-        freed
+        self.reclaim_matching(|a| a.window_id == window_id)
     }
 
     /// Reclaims 100% of VRAM scratch allocations owned by `client_id` (e.g. on client crash,
     /// exit, or capability revocation), returning the exact reclaimed byte count.
     pub fn reclaim_client(&mut self, client_id: BackdropClientId) -> u64 {
-        let mut freed = 0u64;
-        let mut i = 0;
-        while i < self.live.len() {
-            if self.live[i].client_id == client_id {
-                let removed = self.live.swap_remove(i);
-                self.used_bytes = self.used_bytes.saturating_sub(removed.charged_bytes);
-                self.class_used_slots[removed.class.index()] =
-                    self.class_used_slots[removed.class.index()].saturating_sub(1);
-                freed = freed.saturating_add(removed.charged_bytes);
-                self.total_reclaims += 1;
-            } else {
-                i += 1;
-            }
-        }
+        let freed = self.reclaim_matching(|a| a.client_id == client_id);
         if freed > 0 {
             self.client_death_reclaims += 1;
         }

@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -15,6 +14,8 @@ use crate::block_volume::crc32_ieee;
 pub const TIME_SYNC_MAGIC: [u8; 8] = *b"CRNTIM01";
 /// Binary wire format version for [`TimeSyncConfig`].
 pub const TIME_SYNC_VERSION: u8 = 1;
+/// Exact binary byte length of an encoded `CRNTIM01` payload.
+pub const TIME_SYNC_ENCODED_LEN: usize = 73;
 
 /// Safe baseline build-time anti-rollback floor (`2025-01-01T00:00:00Z`).
 pub const DEFAULT_BUILD_TIME_FLOOR_SEC: i64 = 1_735_689_600;
@@ -686,53 +687,63 @@ pub struct TimeSyncConfig {
 }
 
 impl TimeSyncConfig {
-    /// Encodes the time policy as a CRC32-authenticated `CRNTIM01` binary payload.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Encodes the time policy into a fixed 73-byte `CRNTIM01` stack array (`0` heap allocations).
+    pub fn encode_array(&self) -> [u8; TIME_SYNC_ENCODED_LEN] {
         let p = self.policy.sanitized();
         let drift = clamp_i32(self.rtc_drift_ppm, -MAX_SLEW_PPM, MAX_SLEW_PPM);
         let guest = self.default_guest_mode.sanitized();
 
-        let mut out = Vec::with_capacity(80);
-        out.extend_from_slice(&TIME_SYNC_MAGIC);
-        out.push(TIME_SYNC_VERSION);
-        out.push(0);
+        let mut out = [0u8; TIME_SYNC_ENCODED_LEN];
+        out[0..8].copy_from_slice(&TIME_SYNC_MAGIC);
+        out[8] = TIME_SYNC_VERSION;
+        out[9] = 0;
 
-        out.extend_from_slice(&p.build_time_floor_sec.to_le_bytes());
-        out.extend_from_slice(&p.max_sane_unix_sec.to_le_bytes());
-        out.extend_from_slice(&p.slew_threshold_ms.to_le_bytes());
-        out.extend_from_slice(&p.large_step_threshold_ms.to_le_bytes());
-        out.extend_from_slice(&p.max_rtt_ms.to_le_bytes());
-        out.extend_from_slice(&p.max_sample_age_ms.to_le_bytes());
-        out.push(p.min_quorum_for_large_step);
-        let flags = u8::from(p.allow_backward_step_on_quorum)
+        out[10..18].copy_from_slice(&p.build_time_floor_sec.to_le_bytes());
+        out[18..26].copy_from_slice(&p.max_sane_unix_sec.to_le_bytes());
+        out[26..34].copy_from_slice(&p.slew_threshold_ms.to_le_bytes());
+        out[34..42].copy_from_slice(&p.large_step_threshold_ms.to_le_bytes());
+        out[42..46].copy_from_slice(&p.max_rtt_ms.to_le_bytes());
+        out[46..54].copy_from_slice(&p.max_sample_age_ms.to_le_bytes());
+        out[54] = p.min_quorum_for_large_step;
+        out[55] = u8::from(p.allow_backward_step_on_quorum)
             | (u8::from(p.allow_single_peer_override) << 1)
             | (u8::from(p.airgap_block_ntp) << 2);
-        out.push(flags);
 
-        out.extend_from_slice(&drift.to_le_bytes());
+        out[56..60].copy_from_slice(&drift.to_le_bytes());
 
         match guest {
             GuestClockMode::FollowHostSmoothSlew {
                 max_catchup_rate_ppm,
                 max_single_step_ms,
             } => {
-                out.push(0);
-                out.extend_from_slice(&max_catchup_rate_ppm.to_le_bytes());
-                out.extend_from_slice(&max_single_step_ms.to_le_bytes());
+                out[60] = 0;
+                out[61..65].copy_from_slice(&max_catchup_rate_ppm.to_le_bytes());
+                out[65..69].copy_from_slice(&max_single_step_ms.to_le_bytes());
             }
             GuestClockMode::ImmediateHostSync => {
-                out.push(1);
-                out.extend_from_slice(&0u64.to_le_bytes());
+                out[60] = 1;
             }
             GuestClockMode::FrozenDeterministic { fixed_unix_sec } => {
-                out.push(2);
-                out.extend_from_slice(&fixed_unix_sec.to_le_bytes());
+                out[60] = 2;
+                out[61..69].copy_from_slice(&fixed_unix_sec.to_le_bytes());
             }
         }
 
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let crc = crc32_ieee(&out[..69]);
+        out[69..73].copy_from_slice(&crc.to_le_bytes());
         out
+    }
+
+    /// Encodes `CRNTIM01` into caller-owned `out` (`out.clear()` first) with `0` steady-state allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let encoded = self.encode_array();
+        out.clear();
+        out.extend_from_slice(&encoded);
+    }
+
+    /// Encodes the time policy as a CRC32-authenticated `CRNTIM01` binary payload.
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_array().to_vec()
     }
 
     /// Decodes a `CRNTIM01` payload fail-closed on invalid headers, bounds, tags, or CRC32.
@@ -851,15 +862,18 @@ impl TimeSyncConfig {
     }
 }
 
-/// Complete allocation-free status summary serialized cleanly for `GET /time/sync/policy`.
-pub fn status_json(
+/// Writes the complete status summary into caller-owned `out` (`out.clear()` first) with zero
+/// heap allocations when `out` has capacity.
+pub fn write_status_json_into(
     arbiter: &TimeSyncArbiter,
     holdover: &RtcHoldover,
     guest_mode: GuestClockMode,
-) -> String {
+    out: &mut String,
+) {
     let p = arbiter.policy();
     let t = arbiter.telemetry();
-    let mut out = String::with_capacity(512);
+    out.clear();
+    out.reserve(640);
     let _ = writeln!(
         out,
         "{{\"build_time_floor_sec\":{},\"max_sane_unix_sec\":{},\"slew_threshold_ms\":{},\"large_step_threshold_ms\":{},\"max_rtt_ms\":{},\"min_quorum_for_large_step\":{},\"allow_backward_step_on_quorum\":{},\"allow_single_peer_override\":{},\"airgap_block_ntp\":{},\"peer_count\":{},\"rtc_drift_ppm\":{},\"rtc_learned_samples\":{},\"default_guest_mode\":\"{}\",\"telemetry\":{{\"rejected_kod\":{},\"rejected_high_rtt\":{},\"rejected_rollback\":{},\"rejected_far_future\":{},\"rejected_uncorroborated\":{},\"slew_decisions\":{},\"step_decisions\":{}}}}}",
@@ -884,12 +898,22 @@ pub fn status_json(
         t.slew_decisions,
         t.step_decisions,
     );
+}
+
+/// Complete allocation-free status summary serialized cleanly for `GET /time/sync/policy`.
+pub fn status_json(
+    arbiter: &TimeSyncArbiter,
+    holdover: &RtcHoldover,
+    guest_mode: GuestClockMode,
+) -> String {
+    let mut out = String::with_capacity(640);
+    write_status_json_into(arbiter, holdover, guest_mode, &mut out);
     out
 }
 
-/// Runs a deterministic in-kernel selftest verifying anti-rollback, median outlier rejection,
-/// smooth slew, RTC drift holdover, guest snapshot catch-up, and `CRNTIM01` tamper rejection.
-pub fn run_selftest() -> (bool, String) {
+/// Runs the deterministic time-sync selftest and writes JSON directly into caller-owned `out`
+/// (`out.clear()` first) with zero heap allocations when `out` has capacity.
+pub fn run_selftest_into(out: &mut String) -> bool {
     let host_now_ms = 1_767_225_600_000i64; // 2026-01-01T00:00:00Z
     let mut arbiter = TimeSyncArbiter::new(TimeSyncPolicy::default());
 
@@ -944,17 +968,26 @@ pub fn run_selftest() -> (bool, String) {
     let guest_ok = !step.jumped && step.catchup_active && step.new_mono_ns == 105_000_000;
 
     let cfg = TimeSyncConfig::default();
-    let mut enc = cfg.encode();
+    let mut enc = cfg.encode_array();
     let crc_ok = TimeSyncConfig::decode(&enc).is_ok();
-    if let Some(last) = enc.last_mut() {
-        *last ^= 0x5A;
-    }
+    enc[TIME_SYNC_ENCODED_LEN - 1] ^= 0x5A;
     let tamper_rejected = TimeSyncConfig::decode(&enc).is_err();
 
     let passed = quorum_ok && rollback_blocked && guest_ok && crc_ok && tamper_rejected;
-    let json = format!(
-        "{{\"ok\":{passed},\"passed\":{passed},\"quorum_ok\":{quorum_ok},\"rollback_blocked\":{rollback_blocked},\"guest_ok\":{guest_ok},\"crntim01_ok\":{crc_ok},\"corrupt_rejected\":{tamper_rejected}}}\n"
+    out.clear();
+    out.reserve(640);
+    let _ = writeln!(
+        out,
+        "{{\"ok\":{passed},\"passed\":{passed},\"quorum_ok\":{quorum_ok},\"rollback_blocked\":{rollback_blocked},\"guest_ok\":{guest_ok},\"crntim01_ok\":{crc_ok},\"corrupt_rejected\":{tamper_rejected}}}"
     );
+    passed
+}
+
+/// Runs a deterministic in-kernel selftest verifying anti-rollback, median outlier rejection,
+/// smooth slew, RTC drift holdover, guest snapshot catch-up, and `CRNTIM01` tamper rejection.
+pub fn run_selftest() -> (bool, String) {
+    let mut json = String::with_capacity(192);
+    let passed = run_selftest_into(&mut json);
     (passed, json)
 }
 

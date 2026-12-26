@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::string::String;
 use core::fmt;
 
 use crate::block_volume::crc32_ieee;
+use crate::notices::push_u64_dec;
 
 /// Maximum logical CPUs represented in bitmask-backed topology plans.
 pub const MAX_LOGICAL_CPUS: usize = 64;
@@ -224,6 +226,11 @@ pub struct CpuTopology {
     primary_thread_mask: u64,
     perf_primary_mask: u64,
     eff_primary_mask: u64,
+    primary_ccx_perf_mask: u64,
+    primary_die_other_ccx_perf_mask: u64,
+    other_die_perf_mask: u64,
+    core0_smt_secondary_mask: u64,
+    non_core0_smt_secondary_mask: u64,
 }
 
 impl CpuTopology {
@@ -374,6 +381,27 @@ impl CpuTopology {
             core0_family_mask |= 1u64 << sib;
         }
 
+        let mut primary_ccx_perf_mask = 0u64;
+        let mut primary_die_other_ccx_perf_mask = 0u64;
+        let mut other_die_perf_mask = 0u64;
+        for (idx, maybe_cpu) in cpus.iter().enumerate() {
+            let Some(cpu) = *maybe_cpu else { continue };
+            if cpu.is_smt_secondary || cpu.kind != CoreKind::Performance {
+                continue;
+            }
+            let bit = 1u64 << idx;
+            if cpu.cache_domain == core0.cache_domain {
+                primary_ccx_perf_mask |= bit;
+            } else if cpu.die_id == core0.die_id {
+                primary_die_other_ccx_perf_mask |= bit;
+            } else {
+                other_die_perf_mask |= bit;
+            }
+        }
+        let smt_secondary_mask = all_mask & !primary_thread_mask;
+        let core0_smt_secondary_mask = core0_family_mask & !1u64;
+        let non_core0_smt_secondary_mask = smt_secondary_mask & !core0_smt_secondary_mask;
+
         Ok(Self {
             cpus,
             logical_count: entries.len() as u8,
@@ -390,6 +418,11 @@ impl CpuTopology {
             primary_thread_mask,
             perf_primary_mask,
             eff_primary_mask,
+            primary_ccx_perf_mask,
+            primary_die_other_ccx_perf_mask,
+            other_die_perf_mask,
+            core0_smt_secondary_mask,
+            non_core0_smt_secondary_mask,
         })
     }
 
@@ -622,18 +655,6 @@ impl CpuTopology {
         configured_floor.max(1).min(self.perf_core_count.max(1))
     }
 
-    fn physical_core_mask(&self, physical_core_id: u8) -> u64 {
-        let mut mask = 0u64;
-        for (idx, maybe_cpu) in self.cpus.iter().enumerate() {
-            if let Some(cpu) = *maybe_cpu
-                && cpu.physical_core_id == physical_core_id
-            {
-                mask |= 1u64 << idx;
-            }
-        }
-        mask
-    }
-
     fn expand_reserved_siblings(&self, mask: u64) -> u64 {
         let mut expanded = mask & self.all_mask;
         let mut bits = expanded;
@@ -695,6 +716,18 @@ impl PlacementPlan {
     /// Ordered slice of selected logical CPU IDs.
     pub fn cpus(&self) -> &[u8] {
         &self.selected[..usize::from(self.count)]
+    }
+
+    /// Writes selected logical CPU IDs as a compact JSON integer array into `out` (`0` allocs once sized).
+    pub fn write_json_array_into(&self, out: &mut String) {
+        out.push('[');
+        for (idx, &cpu_id) in self.cpus().iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_u64_dec(out, u64::from(cpu_id));
+        }
+        out.push(']');
     }
 }
 
@@ -809,20 +842,25 @@ impl CpuTopologyPolicy {
         }
     }
 
+    /// Encodes the policy into a caller-supplied 24-byte `CRNCPU01` buffer (`0` heap allocs).
+    pub fn encode_into(&self, out: &mut [u8; ENCODED_POLICY_BYTES]) {
+        out[0..8].copy_from_slice(&CPU_TOPOLOGY_POLICY_MAGIC);
+        out[8..10].copy_from_slice(&CPU_TOPOLOGY_POLICY_VERSION.to_le_bytes());
+        out[10] = self.acoustic_mode.to_u8();
+        out[11] = self.min_interactive_reserve;
+        out[12..14].copy_from_slice(&self.burst_dwell_ms.to_le_bytes());
+        out[14] = self.max_fan_pct_quiet;
+        out[15] = self.critical_c;
+        out[16] = u8::from(self.smt_for_simd);
+        out[17..20].fill(0);
+        let crc = crc32_ieee(&out[0..20]);
+        out[20..24].copy_from_slice(&crc.to_le_bytes());
+    }
+
     /// Encodes the policy into a deterministic CRC32-authenticated `CRNCPU01` record.
     pub fn encode(&self) -> [u8; ENCODED_POLICY_BYTES] {
         let mut buf = [0u8; ENCODED_POLICY_BYTES];
-        buf[0..8].copy_from_slice(&CPU_TOPOLOGY_POLICY_MAGIC);
-        buf[8..10].copy_from_slice(&CPU_TOPOLOGY_POLICY_VERSION.to_le_bytes());
-        buf[10] = self.acoustic_mode.to_u8();
-        buf[11] = self.min_interactive_reserve;
-        buf[12..14].copy_from_slice(&self.burst_dwell_ms.to_le_bytes());
-        buf[14] = self.max_fan_pct_quiet;
-        buf[15] = self.critical_c;
-        buf[16] = u8::from(self.smt_for_simd);
-        // bytes 17..20 reserved zero
-        let crc = crc32_ieee(&buf[0..20]);
-        buf[20..24].copy_from_slice(&crc.to_le_bytes());
+        self.encode_into(&mut buf);
         buf
     }
 
@@ -990,172 +1028,83 @@ impl CorePoolArbiter {
             .topology
             .expand_reserved_siblings(self.reserved_mask | req.reserved_mask);
 
+        let t = &self.topology;
         match req.class {
             WorkloadClass::DesktopCore0 => {
                 builder.push(0);
             }
             WorkloadClass::RealtimeVrAudio => {
-                let blocked = effective_reserved | self.topology.core0_family_mask;
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.cache_domain == self.topology.primary_cache_domain
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.die_id == self.topology.primary_die
-                        && cpu.cache_domain != self.topology.primary_cache_domain
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.die_id != self.topology.primary_die
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary && cpu.kind == CoreKind::Efficiency
-                });
+                let unblocked = !(effective_reserved | t.core0_family_mask);
+                builder.append_mask(desired, t.primary_ccx_perf_mask & unblocked);
+                builder.append_mask(desired, t.primary_die_other_ccx_perf_mask & unblocked);
+                builder.append_mask(desired, t.other_die_perf_mask & unblocked);
+                builder.append_mask(desired, t.eff_primary_mask & unblocked);
                 if builder.count == 0 {
                     // Single-core fallback keeps audio/VR functional on 1-vCPU QEMU.
                     builder.push(0);
                 }
             }
             WorkloadClass::LlmSimdWorker => {
-                let blocked = effective_reserved;
-                let primary_ccx_free = self.count_matching(blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.cache_domain == self.topology.primary_cache_domain
-                });
-                let primary_die_free = self.count_matching(blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.die_id == self.topology.primary_die
-                });
+                let unblocked = !effective_reserved;
+                let primary_ccx_mask = t.primary_ccx_perf_mask & unblocked;
+                let primary_die_other_mask = t.primary_die_other_ccx_perf_mask & unblocked;
+                let primary_ccx_free = primary_ccx_mask.count_ones() as usize;
+                let primary_die_free =
+                    primary_ccx_free + (primary_die_other_mask.count_ones() as usize);
 
-                if (blocked & 1) == 0 {
+                if (effective_reserved & 1) == 0 {
                     builder.push(0);
                 }
                 if desired <= primary_ccx_free {
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.cache_domain == self.topology.primary_cache_domain
-                    });
+                    builder.append_mask(desired, primary_ccx_mask);
                 } else if desired <= primary_die_free {
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.cache_domain == self.topology.primary_cache_domain
-                    });
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.die_id == self.topology.primary_die
-                            && cpu.cache_domain != self.topology.primary_cache_domain
-                    });
+                    builder.append_mask(desired, primary_ccx_mask);
+                    builder.append_mask(desired, primary_die_other_mask);
                 } else {
                     // Fill primary CCX, rest of primary CCD, remaining CCDs (grouped by CCX),
                     // then Efficiency physical cores — strictly physical cores first!
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.cache_domain == self.topology.primary_cache_domain
-                    });
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.die_id == self.topology.primary_die
-                            && cpu.cache_domain != self.topology.primary_cache_domain
-                    });
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.die_id != self.topology.primary_die
-                    });
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        !cpu.is_smt_secondary && cpu.kind == CoreKind::Efficiency
-                    });
+                    builder.append_mask(desired, primary_ccx_mask);
+                    builder.append_mask(desired, primary_die_other_mask);
+                    builder.append_mask(desired, t.other_die_perf_mask & unblocked);
+                    builder.append_mask(desired, t.eff_primary_mask & unblocked);
                 }
 
                 // Never use SMT siblings for AVX2/FMA SIMD unless both caller and policy opt in.
                 if builder.count < desired && req.allow_smt_overflow && self.policy.smt_for_simd {
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        cpu.is_smt_secondary
-                            && cpu.physical_core_id != self.topology.core0_physical_id
-                    });
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        cpu.is_smt_secondary
-                            && cpu.physical_core_id == self.topology.core0_physical_id
-                    });
+                    builder.append_mask(desired, t.non_core0_smt_secondary_mask & unblocked);
+                    builder.append_mask(desired, t.core0_smt_secondary_mask & unblocked);
                 }
             }
             WorkloadClass::ForegroundContainer => {
-                let blocked = effective_reserved | self.topology.core0_family_mask;
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.die_id != self.topology.primary_die
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.die_id == self.topology.primary_die
-                        && cpu.cache_domain != self.topology.primary_cache_domain
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary
-                        && cpu.kind == CoreKind::Performance
-                        && cpu.cache_domain == self.topology.primary_cache_domain
-                });
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary && cpu.kind == CoreKind::Efficiency
-                });
+                let unblocked = !(effective_reserved | t.core0_family_mask);
+                builder.append_mask(desired, t.other_die_perf_mask & unblocked);
+                builder.append_mask(desired, t.primary_die_other_ccx_perf_mask & unblocked);
+                builder.append_mask(desired, t.primary_ccx_perf_mask & unblocked);
+                builder.append_mask(desired, t.eff_primary_mask & unblocked);
                 if builder.count < desired && req.allow_smt_overflow {
-                    self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                        cpu.is_smt_secondary
-                    });
+                    builder.append_mask(desired, t.non_core0_smt_secondary_mask & unblocked);
+                    builder.append_mask(desired, t.core0_smt_secondary_mask & unblocked);
                 }
             }
             WorkloadClass::BackgroundBuildOrPack => {
-                let blocked = effective_reserved | self.topology.core0_family_mask;
+                let unblocked = !(effective_reserved | t.core0_family_mask);
                 // 1. Always prefer Efficiency cores first on hybrid CPUs (does not consume P-core floor).
-                self.append_filtered(&mut builder, desired, blocked, |cpu| {
-                    !cpu.is_smt_secondary && cpu.kind == CoreKind::Efficiency
-                });
+                builder.append_mask(desired, t.eff_primary_mask & unblocked);
 
                 // 2. Remaining capacity may use Performance cores away from Core 0's CCX/CCD,
                 // strictly bounded so >= min_interactive_reserve primary P-cores stay free!
-                let floor = usize::from(
-                    self.topology
-                        .effective_interactive_floor(self.policy.min_interactive_reserve),
-                );
+                let floor =
+                    usize::from(t.effective_interactive_floor(self.policy.min_interactive_reserve));
                 let free_perf = usize::from(self.free_perf_primary_count(effective_reserved));
                 let perf_budget = free_perf.saturating_sub(floor);
                 let limit_with_perf = desired.min(builder.count.saturating_add(perf_budget));
 
-                if builder.count < limit_with_perf {
-                    self.append_filtered(&mut builder, limit_with_perf, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.die_id != self.topology.primary_die
-                    });
-                }
-                if builder.count < limit_with_perf {
-                    self.append_filtered(&mut builder, limit_with_perf, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.die_id == self.topology.primary_die
-                            && cpu.cache_domain != self.topology.primary_cache_domain
-                    });
-                }
-                if builder.count < limit_with_perf {
-                    self.append_filtered(&mut builder, limit_with_perf, blocked, |cpu| {
-                        !cpu.is_smt_secondary
-                            && cpu.kind == CoreKind::Performance
-                            && cpu.cache_domain == self.topology.primary_cache_domain
-                    });
-                }
+                builder.append_mask(limit_with_perf, t.other_die_perf_mask & unblocked);
+                builder.append_mask(
+                    limit_with_perf,
+                    t.primary_die_other_ccx_perf_mask & unblocked,
+                );
+                builder.append_mask(limit_with_perf, t.primary_ccx_perf_mask & unblocked);
             }
         }
 
@@ -1163,50 +1112,65 @@ impl CorePoolArbiter {
     }
 
     fn free_perf_primary_count(&self, reserved_mask: u64) -> u8 {
-        let mut free = 0u8;
-        for (idx, maybe_cpu) in self.topology.cpus.iter().enumerate() {
-            let Some(cpu) = *maybe_cpu else { continue };
-            if cpu.is_smt_secondary || cpu.kind != CoreKind::Performance {
-                continue;
-            }
-            let family_mask = self.topology.physical_core_mask(cpu.physical_core_id);
-            if (reserved_mask & family_mask) == 0 && (reserved_mask & (1u64 << idx)) == 0 {
-                free = free.saturating_add(1);
-            }
-        }
-        free
+        let expanded = self.topology.expand_reserved_siblings(reserved_mask);
+        (self.topology.perf_primary_mask & !expanded).count_ones() as u8
     }
 
-    fn count_matching(&self, blocked_mask: u64, pred: impl Fn(LogicalCpu) -> bool) -> usize {
-        let mut count = 0usize;
-        for (idx, maybe_cpu) in self.topology.cpus.iter().enumerate() {
-            let Some(cpu) = *maybe_cpu else { continue };
-            if (blocked_mask & (1u64 << idx)) == 0 && pred(cpu) {
-                count += 1;
-            }
+    /// Formats live arbiter placement plans and acoustic envelope as JSON into `out` (`0` allocs once sized).
+    pub fn write_status_json_into(&self, extra_reserved_mask: u64, out: &mut String) {
+        out.clear();
+        let envelope = self.policy.acoustic_envelope();
+        let workers = self.topology.physical_core_count().min(64);
+        let llm = self.plan_placement(PlacementRequest {
+            class: WorkloadClass::LlmSimdWorker,
+            desired_workers: workers,
+            reserved_mask: extra_reserved_mask,
+            allow_smt_overflow: false,
+        });
+        let vr = self.plan_placement(PlacementRequest {
+            class: WorkloadClass::RealtimeVrAudio,
+            desired_workers: 2,
+            reserved_mask: extra_reserved_mask,
+            allow_smt_overflow: false,
+        });
+        let bg = self.plan_placement(PlacementRequest {
+            class: WorkloadClass::BackgroundBuildOrPack,
+            desired_workers: workers,
+            reserved_mask: extra_reserved_mask,
+            allow_smt_overflow: false,
+        });
+        out.reserve(512);
+        out.push_str("{\"ok\":true,\"version\":");
+        push_u64_dec(out, u64::from(CPU_TOPOLOGY_POLICY_VERSION));
+        out.push_str(",\"phys_cores\":");
+        push_u64_dec(out, u64::from(self.topology.physical_core_count()));
+        out.push_str(",\"perf_cores\":");
+        push_u64_dec(out, u64::from(self.topology.perf_core_count()));
+        out.push_str(",\"eff_cores\":");
+        push_u64_dec(out, u64::from(self.topology.eff_core_count()));
+        out.push_str(",\"acoustic_mode\":\"");
+        out.push_str(self.policy.acoustic_mode.as_str());
+        out.push_str("\",\"package_ppt_watts\":");
+        push_u64_dec(out, u64::from(envelope.package_ppt_watts));
+        out.push_str(",\"llm_simd_workers\":");
+        if let Ok(ref plan) = llm {
+            plan.write_json_array_into(out);
+        } else {
+            out.push_str("[]");
         }
-        count
-    }
-
-    fn append_filtered(
-        &self,
-        builder: &mut PlanBuilder<'_>,
-        limit: usize,
-        blocked_mask: u64,
-        pred: impl Fn(LogicalCpu) -> bool,
-    ) {
-        if builder.count >= limit {
-            return;
+        out.push_str(",\"realtime_vr_audio\":");
+        if let Ok(ref plan) = vr {
+            plan.write_json_array_into(out);
+        } else {
+            out.push_str("[]");
         }
-        for (idx, maybe_cpu) in self.topology.cpus.iter().enumerate() {
-            if builder.count >= limit {
-                break;
-            }
-            let Some(cpu) = *maybe_cpu else { continue };
-            if (blocked_mask & (1u64 << idx)) == 0 && pred(cpu) {
-                builder.push(cpu.logical_id);
-            }
+        out.push_str(",\"background_build_or_pack\":");
+        if let Ok(ref plan) = bg {
+            plan.write_json_array_into(out);
+        } else {
+            out.push_str("[]");
         }
+        out.push_str("}\n");
     }
 }
 
@@ -1219,7 +1183,7 @@ struct PlanBuilder<'a> {
     phys_mask: u64,
     smt_siblings_used: u8,
     domain_mask: u32,
-    die_seen: [bool; 256],
+    die_seen: [u64; 4],
     dies_spanned: u8,
     used_efficiency_cores: u8,
     smt_free: bool,
@@ -1237,11 +1201,20 @@ impl<'a> PlanBuilder<'a> {
             phys_mask: 0,
             smt_siblings_used: 0,
             domain_mask: 0,
-            die_seen: [false; 256],
+            die_seen: [0; 4],
             dies_spanned: 0,
             used_efficiency_cores: 0,
             smt_free: true,
             isolated_from_core0_ccx: true,
+        }
+    }
+
+    #[inline]
+    fn append_mask(&mut self, limit: usize, mut mask: u64) {
+        while self.count < limit && mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.push(idx as u8);
         }
     }
 
@@ -1279,8 +1252,10 @@ impl<'a> PlanBuilder<'a> {
         }
         self.domain_mask |= 1u32 << cpu.cache_domain.0;
         let die_idx = usize::from(cpu.die_id.0);
-        if !self.die_seen[die_idx] {
-            self.die_seen[die_idx] = true;
+        let word = die_idx >> 6;
+        let dbit = 1u64 << (die_idx & 63);
+        if (self.die_seen[word] & dbit) == 0 {
+            self.die_seen[word] |= dbit;
             self.dies_spanned = self.dies_spanned.saturating_add(1);
         }
     }
@@ -1556,6 +1531,56 @@ pub struct CpuTopologySelftestReport {
     pub critical_override_verified: bool,
     /// Whether `CRNCPU01` encode/decode and bit-flip tamper rejection passed.
     pub codec_verified: bool,
+}
+
+impl CpuTopologySelftestReport {
+    /// Serializes this report into caller-owned `out` without `format!` allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(288);
+        out.push_str("{\"ryzen_llm_physical_workers\":");
+        push_u64_dec(out, u64::from(self.ryzen_llm_physical_workers));
+        out.push_str(",\"ryzen_llm_smt_free\":");
+        out.push_str(if self.ryzen_llm_smt_free {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"ryzen_bg_isolated_from_core0_ccx\":");
+        out.push_str(if self.ryzen_bg_isolated_from_core0_ccx {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"intel_bg_efficiency_cores\":");
+        push_u64_dec(out, u64::from(self.intel_bg_efficiency_cores));
+        out.push_str(",\"core0_denials\":");
+        push_u64_dec(out, self.core0_denials);
+        out.push_str(",\"floor_denials\":");
+        push_u64_dec(out, self.floor_denials);
+        out.push_str(",\"burst_filter_verified\":");
+        out.push_str(if self.burst_filter_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"critical_override_verified\":");
+        out.push_str(if self.critical_override_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_verified\":");
+        out.push_str(if self.codec_verified { "true" } else { "false" });
+        out.push('}');
+    }
+
+    /// Serializes this report into compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(288);
+        self.write_json_into(&mut out);
+        out
+    }
 }
 
 /// Runs deterministic in-kernel self-verification of topology placement, Core 0 protection,

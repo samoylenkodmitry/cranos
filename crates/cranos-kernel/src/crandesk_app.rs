@@ -32,6 +32,10 @@ use cranos_runtime::crandesk_wire::{
     encode_pong, encode_probe, encode_reliable_input, encode_request_keyframe,
     encode_viewport_size, make_preamble, parse_android_shell_launch_output, validate_preamble,
 };
+use cranos_runtime::kernel_apps_bridge_hotpath::{
+    write_crandesk_detail_into, write_crandesk_host_port_into, write_crandesk_hud_line_into,
+    write_crandesk_lan_subtitle_into, write_crandesk_peer_label_into,
+};
 use cranos_runtime::net_iface::{IfaceId, UdpDatagram, UdpSubId};
 use cranos_shell::controls::Action;
 use cranpose::text::{FontWeight, TextUnit};
@@ -153,7 +157,8 @@ struct CranDeskState {
     pending_actions: VecDeque<PendingAction>,
     pending_inputs: VecDeque<(InputAction, bool)>,
     pending_tcp_tx: VecDeque<Vec<u8>>,
-    pending_udp_tx: VecDeque<Vec<u8>>,
+    pending_udp_tx: Vec<Vec<u8>>,
+    udp_rx_scratch: Vec<UdpDatagram>,
     session: Option<ViewerSession>,
     connect_fut: Option<ConnectFut>,
     media_port_cursor: u16,
@@ -176,7 +181,8 @@ impl CranDeskState {
             pending_actions: VecDeque::new(),
             pending_inputs: VecDeque::new(),
             pending_tcp_tx: VecDeque::new(),
-            pending_udp_tx: VecDeque::new(),
+            pending_udp_tx: Vec::new(),
+            udp_rx_scratch: Vec::new(),
             session: None,
             connect_fut: None,
             media_port_cursor: 0,
@@ -341,18 +347,15 @@ fn execute_scan() {
 }
 
 fn tear_down_session(status_msg: Option<String>) {
-    let (old_sub, old_peer, bye_tcp) = {
+    let old_sub = {
         let mut st = STATE.lock();
         st.connect_fut = None;
         st.pending_inputs.clear();
         st.pending_tcp_tx.clear();
         st.pending_udp_tx.clear();
-        let mut bye_frame: Option<Vec<u8>> = None;
         let mut old_sub = None;
-        let mut old_peer = None;
         if let Some(mut sess) = st.session.take() {
             old_sub = sess.media_udp_sub.take();
-            old_peer = Some(sess.peer_ip);
             if let SessionPhase::Active {
                 ref mut stream,
                 ref mut tcp_tx,
@@ -365,16 +368,14 @@ fn tear_down_session(status_msg: Option<String>) {
                 if let Ok(framed) = tcp_tx.seal(&mut pbuf) {
                     let _ = stream.try_write_nonblocking(framed);
                     let _ = stream.poll_tx();
-                    bye_frame = Some(framed.to_vec());
                 }
             }
         }
         if let Some(msg) = status_msg {
             st.status = msg;
         }
-        (old_sub, old_peer, bye_frame)
+        old_sub
     };
-    let _ = (old_peer, bye_tcp);
     if let Some(sub) = old_sub {
         let _ = net::unsubscribe_udp(sub);
     }
@@ -491,21 +492,29 @@ fn execute_launch_usb_android() {
     }
 }
 
-fn enqueue_sealed_control(tcp_tx: &mut TcpTx, out_queue: &mut VecDeque<Vec<u8>>, payload: &[u8]) {
-    let mut pbuf = PacketBuf::new();
+fn enqueue_sealed_control(
+    pbuf: &mut PacketBuf,
+    tcp_tx: &mut TcpTx,
+    out_queue: &mut VecDeque<Vec<u8>>,
+    payload: &[u8],
+) {
     let body = pbuf.begin(KIND_CONTROL);
     body.extend_from_slice(payload);
-    if let Ok(framed) = tcp_tx.seal(&mut pbuf) {
+    if let Ok(framed) = tcp_tx.seal(pbuf) {
         out_queue.push_back(framed.to_vec());
     }
 }
 
-fn enqueue_sealed_datagram(udp_tx: &UdpTx, out_queue: &mut VecDeque<Vec<u8>>, payload: &[u8]) {
-    let mut pbuf = PacketBuf::new();
+fn enqueue_sealed_datagram(
+    pbuf: &mut PacketBuf,
+    udp_tx: &UdpTx,
+    out_queue: &mut Vec<Vec<u8>>,
+    payload: &[u8],
+) {
     let body = pbuf.begin(KIND_DATAGRAM);
     body.extend_from_slice(payload);
-    if udp_tx.seal(&mut pbuf).is_ok() {
-        out_queue.push_back(pbuf.datagram().to_vec());
+    if udp_tx.seal(pbuf).is_ok() {
+        out_queue.push(pbuf.datagram().to_vec());
     }
 }
 
@@ -578,7 +587,7 @@ pub fn poll() {
 }
 
 fn poll_discovery() {
-    let sub_id = {
+    let (sub_id, mut incoming) = {
         let mut st = STATE.lock();
         if st.udp_sub.is_none() {
             match net::subscribe_udp(CRANDESK_PORT, true) {
@@ -586,15 +595,16 @@ fn poll_discovery() {
                 Err(_) => return,
             }
         }
-        match st.udp_sub {
-            Some(id) => id,
-            None => return,
-        }
+        let Some(id) = st.udp_sub else {
+            return;
+        };
+        (id, core::mem::take(&mut st.udp_rx_scratch))
     };
 
-    let mut incoming: Vec<UdpDatagram> = Vec::new();
+    incoming.clear();
     net::drain_udp(sub_id, &mut incoming);
     if incoming.is_empty() {
+        STATE.lock().udp_rx_scratch = incoming;
         return;
     }
 
@@ -608,7 +618,7 @@ fn poll_discovery() {
         let mut st = STATE.lock();
         let scan_nonce = st.scan_nonce;
         let gossip_nonce = st.gossip_nonce;
-        for pkt in incoming {
+        for pkt in incoming.drain(..) {
             if pkt.payload.len() < 15 || pkt.payload[0..4] != MAGIC {
                 continue;
             }
@@ -706,6 +716,7 @@ fn poll_discovery() {
                 _ => {}
             }
         }
+        st.udp_rx_scratch = incoming;
     }
 
     for (iface, dst_ip, dst_mac, dst_port, payload) in replies {
@@ -753,6 +764,7 @@ fn poll_session() {
         mut pending_tcp,
         mut pending_udp,
         mut pending_inputs,
+        mut udp_rx_scratch,
         win_w,
         win_h,
     ) = {
@@ -765,16 +777,17 @@ fn poll_session() {
             core::mem::take(&mut st.pending_tcp_tx),
             core::mem::take(&mut st.pending_udp_tx),
             core::mem::take(&mut st.pending_inputs),
+            core::mem::take(&mut st.udp_rx_scratch),
             st.window_w,
             st.window_h,
         )
     };
 
-    let identity = ensure_identity();
     let now = cpu::now_nanos();
     let mut ui_dirty = false;
     let mut new_status: Option<String> = None;
     let mut fatal_err: Option<String> = None;
+    let mut pbuf = PacketBuf::new();
 
     match &mut sess.phase {
         SessionPhase::Connecting => {}
@@ -887,6 +900,7 @@ fn poll_session() {
                                                     Some(String::from("X25519 agreement failed"))
                                             }
                                             Ok(shared) => {
+                                                let identity = ensure_identity();
                                                 let mut ch = secure::derive(
                                                     Role::Client,
                                                     &shared,
@@ -895,7 +909,6 @@ fn poll_session() {
                                                 // Flight 3: Sealed ClientAuth.
                                                 let sig =
                                                     secure::sign_as_client(&identity, &transcript);
-                                                let mut pbuf = PacketBuf::new();
                                                 let ab = pbuf.begin(KIND_HANDSHAKE);
                                                 ab.extend_from_slice(&identity.public_key());
                                                 ab.extend_from_slice(&sig);
@@ -924,6 +937,7 @@ fn poll_session() {
                                                     &nonce,
                                                 );
                                                 enqueue_sealed_control(
+                                                    &mut pbuf,
                                                     &mut ch.tcp_tx,
                                                     &mut pending_tcp,
                                                     &hello,
@@ -986,20 +1000,25 @@ fn poll_session() {
                 }
             }
 
-            // Parse complete sealed TCP control frames.
-            while fatal_err.is_none() && rx_buf.len() >= 4 {
-                let frame_len =
-                    u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]) as usize;
+            // Parse complete sealed TCP control frames in place with a single trailing consume.
+            let mut cursor = 0usize;
+            while fatal_err.is_none() && rx_buf.len().saturating_sub(cursor) >= 4 {
+                let frame_len = u32::from_le_bytes([
+                    rx_buf[cursor],
+                    rx_buf[cursor + 1],
+                    rx_buf[cursor + 2],
+                    rx_buf[cursor + 3],
+                ]) as usize;
                 if frame_len == 0 || frame_len > MAX_CONTROL_LEN {
                     fatal_err = Some(String::from("invalid control packet length"));
                     break;
                 }
-                if rx_buf.len() < 4 + frame_len {
+                if rx_buf.len().saturating_sub(cursor + 4) < frame_len {
                     break;
                 }
-                let mut record = rx_buf[4..4 + frame_len].to_vec();
-                rx_buf.drain(..4 + frame_len);
-                match tcp_rx.open(&mut record) {
+                let record = &mut rx_buf[cursor + 4..cursor + 4 + frame_len];
+                cursor += 4 + frame_len;
+                match tcp_rx.open(record) {
                     Err(_) => {
                         fatal_err = Some(String::from("control channel decrypt error"));
                         break;
@@ -1042,18 +1061,25 @@ fn poll_session() {
                                     // Immediately probe host UDP endpoint and request keyframe + viewport size.
                                     sess.probe_seq = sess.probe_seq.wrapping_add(1);
                                     let probe = encode_probe(sess.probe_seq, 0, now);
-                                    enqueue_sealed_datagram(udp_tx, &mut pending_udp, &probe);
+                                    enqueue_sealed_datagram(
+                                        &mut pbuf,
+                                        udp_tx,
+                                        &mut pending_udp,
+                                        &probe,
+                                    );
                                     sess.last_probe_ns = now;
                                     let vw = (win_w.round() as u32).clamp(320, 1920);
                                     let vh = ((win_h - HEADER_H - VIEWER_HEADER_H).round() as u32)
                                         .clamp(200, 1200);
                                     sess.last_viewport_sent = (vw, vh);
                                     enqueue_sealed_control(
+                                        &mut pbuf,
                                         tcp_tx,
                                         &mut pending_tcp,
                                         &encode_viewport_size(vw, vh),
                                     );
                                     enqueue_sealed_control(
+                                        &mut pbuf,
                                         tcp_tx,
                                         &mut pending_tcp,
                                         &encode_request_keyframe(),
@@ -1073,7 +1099,12 @@ fn poll_session() {
                                 }
                                 HostControlEvent::Ping { seq, t0_ns } => {
                                     let pong = encode_pong(seq, t0_ns, now, cpu::now_nanos());
-                                    enqueue_sealed_control(tcp_tx, &mut pending_tcp, &pong);
+                                    enqueue_sealed_control(
+                                        &mut pbuf,
+                                        tcp_tx,
+                                        &mut pending_tcp,
+                                        &pong,
+                                    );
                                 }
                                 HostControlEvent::Bye => {
                                     fatal_err = Some(String::from("Host ended session"));
@@ -1085,13 +1116,18 @@ fn poll_session() {
                     }
                 }
             }
+            if cursor >= rx_buf.len() {
+                rx_buf.clear();
+            } else if cursor > 0 {
+                rx_buf.drain(..cursor);
+            }
 
             if fatal_err.is_none() && *ready {
                 // Periodically probe host UDP path so host knows our UDP port & tracks RTT.
                 if now.saturating_sub(sess.last_probe_ns) >= PROBE_INTERVAL_NS {
                     sess.probe_seq = sess.probe_seq.wrapping_add(1);
                     let probe = encode_probe(sess.probe_seq, 0, now);
-                    enqueue_sealed_datagram(udp_tx, &mut pending_udp, &probe);
+                    enqueue_sealed_datagram(&mut pbuf, udp_tx, &mut pending_udp, &probe);
                     sess.last_probe_ns = now;
                 }
 
@@ -1103,6 +1139,7 @@ fn poll_session() {
                 if cur_vp != sess.last_viewport_sent {
                     sess.last_viewport_sent = cur_vp;
                     enqueue_sealed_control(
+                        &mut pbuf,
                         tcp_tx,
                         &mut pending_tcp,
                         &encode_viewport_size(cur_vp.0, cur_vp.1),
@@ -1114,20 +1151,20 @@ fn poll_session() {
                 while let Some((action, reliable)) = pending_inputs.pop_front() {
                     sess.input_seq = sess.input_seq.wrapping_add(1);
                     let udp_in = encode_input_datagram(sess.input_seq, now, &action);
-                    enqueue_sealed_datagram(udp_tx, &mut pending_udp, &udp_in);
+                    enqueue_sealed_datagram(&mut pbuf, udp_tx, &mut pending_udp, &udp_in);
                     if reliable {
                         let tcp_in = encode_reliable_input(sess.input_seq, now, &action);
-                        enqueue_sealed_control(tcp_tx, &mut pending_tcp, &tcp_in);
+                        enqueue_sealed_control(&mut pbuf, tcp_tx, &mut pending_tcp, &tcp_in);
                     }
                 }
 
                 // Drain incoming sealed UDP media datagrams (Tiles, Cursor, ProbeAck).
                 if let Some(sub) = sess.media_udp_sub {
-                    let mut datagrams = Vec::new();
-                    net::drain_udp(sub, &mut datagrams);
+                    udp_rx_scratch.clear();
+                    net::drain_udp(sub, &mut udp_rx_scratch);
                     let mut saw_frame_end = false;
                     let mut tile_error = false;
-                    for mut dg in datagrams {
+                    for mut dg in udp_rx_scratch.drain(..) {
                         let Ok(content) = udp_rx.open(&mut dg.payload) else {
                             continue;
                         };
@@ -1168,7 +1205,7 @@ fn poll_session() {
                     }
                     if tile_error {
                         let fb_pkt = encode_feedback(0, true, 1);
-                        enqueue_sealed_datagram(udp_tx, &mut pending_udp, &fb_pkt);
+                        enqueue_sealed_datagram(&mut pbuf, udp_tx, &mut pending_udp, &fb_pkt);
                     }
                     if sess.bitmap_dirty
                         && sess.tiles.width > 0
@@ -1204,17 +1241,17 @@ fn poll_session() {
         }
     }
 
-    // Flush sealed UDP datagrams outside STATE lock.
+    // Flush sealed UDP datagrams outside STATE lock directly from pending_udp.
     if !pending_udp.is_empty() && fatal_err.is_none() {
-        let batch: Vec<Vec<u8>> = pending_udp.drain(..).collect();
         let _ = net::udp_send_batch(
             None,
             sess.peer_ip,
             None,
             sess.media_udp_port,
             sess.peer_port,
-            &batch,
+            &pending_udp,
         );
+        pending_udp.clear();
     }
 
     if let Some(err) = fatal_err {
@@ -1226,6 +1263,7 @@ fn poll_session() {
         st.pending_inputs.clear();
         st.pending_tcp_tx.clear();
         st.pending_udp_tx.clear();
+        st.udp_rx_scratch = udp_rx_scratch;
         bump_rev();
         return;
     }
@@ -1238,6 +1276,7 @@ fn poll_session() {
         st.session = Some(sess);
         st.pending_tcp_tx = pending_tcp;
         st.pending_udp_tx = pending_udp;
+        st.udp_rx_scratch = udp_rx_scratch;
         // Preserve any new inputs queued during this poll while placing leftovers back.
         for item in pending_inputs.into_iter().rev() {
             st.pending_inputs.push_front(item);
@@ -1406,8 +1445,11 @@ struct ViewerSnapshot {
 
 fn mount() {
     let _rev = REVISION.load(Ordering::Acquire);
-    let (open, sharing, peers, status, answered, win_w, win_h, viewer) = {
+    let (sharing, peers, status, answered, win_w, win_h, viewer) = {
         let st = STATE.lock();
+        if !st.window_open {
+            return;
+        }
         let viewer = st.session.as_ref().map(|s| ViewerSnapshot {
             host_name: s.host_name.clone(),
             ip: s.peer_ip,
@@ -1423,23 +1465,32 @@ fn mount() {
             fps: s.fps,
             rtt_us: s.rtt_us,
         });
+        let peers = if viewer.is_none() {
+            st.peers.clone()
+        } else {
+            Vec::new()
+        };
+        let status = if viewer.as_ref().is_none_or(|v| v.bitmap.is_none()) {
+            st.status.clone()
+        } else {
+            String::new()
+        };
         (
-            st.window_open,
             st.sharing,
-            st.peers.clone(),
-            st.status.clone(),
+            peers,
+            status,
             st.last_queries_answered,
             st.window_w,
             st.window_h,
             viewer,
         )
     };
-    if !open {
-        return;
-    }
 
-    let ip = net::ip_string();
-    let usb_adb_attached = crate::xhci::adb_info();
+    let (ip, usb_adb_attached) = if viewer.is_none() {
+        (net::ip_string(), crate::xhci::adb_info())
+    } else {
+        (String::new(), None)
+    };
     let card_bg = Color::rgba(0.11, 0.125, 0.16, 1.0);
     let green = Color::rgba(0.16, 0.72, 0.42, 1.0);
     let blue = Color::rgba(0.20, 0.48, 0.92, 1.0);
@@ -1452,11 +1503,16 @@ fn mount() {
         let focus = remember(FocusRequester::new).with(Clone::clone);
         let has_viewer = viewer.is_some();
         let detail = match &viewer {
-            Some(v) => format!(
-                "{}  ({}.{}.{}.{}:{})",
-                v.host_name, v.ip[0], v.ip[1], v.ip[2], v.ip[3], v.port
-            ),
-            None => format!("{ip}:{CRANDESK_PORT}"),
+            Some(v) => {
+                let mut s = String::with_capacity(v.host_name.len() + 28);
+                write_crandesk_detail_into(&mut s, &v.host_name, v.ip, v.port);
+                s
+            }
+            None => {
+                let mut s = String::with_capacity(ip.len() + 8);
+                write_crandesk_host_port_into(&mut s, &ip, CRANDESK_PORT);
+                s
+            }
         };
         let win = AppWindow {
             id: String::from("crandesk"),
@@ -1494,14 +1550,8 @@ fn mount() {
                     let canvas_h = (win_h - HEADER_H - VIEWER_HEADER_H).max(180.0);
                     let fw = if v.frame_w > 0 { v.frame_w } else { v.display_w };
                     let fh = if v.frame_h > 0 { v.frame_h } else { v.display_h };
-                    let rtt_text = match v.rtt_us {
-                        Some(us) => format!("{:.1} ms", us as f32 / 1000.0),
-                        None => String::from("-- ms"),
-                    };
-                    let hud_line = format!(
-                        "{}  •  {}x{}  •  {} fps  •  RTT {}  •  Tiles",
-                        v.host_name, fw, fh, v.fps, rtt_text
-                    );
+                    let mut hud_line = String::with_capacity(v.host_name.len() + 64);
+                    write_crandesk_hud_line_into(&mut hud_line, &v.host_name, fw, fh, v.fps, v.rtt_us);
                     let bmp_outer = v.bitmap.clone();
                     let waiting = bmp_outer.is_none();
                     let cur_vis = v.cursor_visible;
@@ -1809,10 +1859,15 @@ fn mount() {
                                                         Modifier::empty(),
                                                         style(18.0, Color::WHITE, true),
                                                     );
+                                                    let mut lan_sub = String::with_capacity(ip.len() + 48);
+                                                    write_crandesk_lan_subtitle_into(
+                                                        &mut lan_sub,
+                                                        &ip,
+                                                        CRANDESK_PORT,
+                                                        answered,
+                                                    );
                                                     Text(
-                                                        format!(
-                                                            "Direct LAN  •  {ip}:{CRANDESK_PORT}  •  {answered} queries"
-                                                        ),
+                                                        lan_sub,
                                                         Modifier::empty(),
                                                         style(12.0, muted, false),
                                                     );
@@ -1902,15 +1957,14 @@ fn mount() {
                                 let p_port = peer.port;
                                 let p_name = peer.name.clone();
                                 let badge = peer.path_kind.label();
-                                let label = format!(
-                                    "[{}]  {}  ({}.{}.{}.{}:{})",
+                                let mut label =
+                                    String::with_capacity(badge.len() + peer.name.len() + 32);
+                                write_crandesk_peer_label_into(
+                                    &mut label,
                                     badge,
-                                    peer.name,
-                                    peer.ip[0],
-                                    peer.ip[1],
-                                    peer.ip[2],
-                                    peer.ip[3],
-                                    peer.port
+                                    &peer.name,
+                                    peer.ip,
+                                    peer.port,
                                 );
                                 Box(
                                     Modifier::empty()

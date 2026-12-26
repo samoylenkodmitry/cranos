@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
+use cranos_runtime::gpu_audio_session_hotpath::{EspCrnpPackView, write_shader_verify_json_into};
 use cranos_runtime::shader_handles::{
     CrnpStageKey, crnp_header, encode_crnp_v2_pack, encode_crnv_bytes_for_sm, fnv1a64,
 };
@@ -16,7 +17,7 @@ use cranos_runtime::shader_pack_store::{
     promote_candidate_tx, restore_store_from, rollback_sm_tx, sha256_bytes, stage_candidate_tx,
     verify_reproducible_pack_builds,
 };
-use cranos_runtime::wgsl_pipeline::{ShaderStage, json_escape};
+use cranos_runtime::wgsl_pipeline::ShaderStage;
 
 use crate::fat32;
 use crate::kprintln;
@@ -108,13 +109,16 @@ pub fn restore() {
 /// Returns compact JSON describing the multi-SM shader pack matrix and provenance store state.
 pub fn status_json() -> String {
     let st = STORE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    st.store.to_status_json(
+    let mut out = String::with_capacity(1024);
+    st.store.write_status_json(
         st.active_bank,
         st.unreadable_banks,
         st.corrupt_banks,
         st.store_unavailable.as_deref(),
         &st.warnings,
-    )
+        &mut out,
+    );
+    out
 }
 
 #[derive(Default)]
@@ -284,13 +288,13 @@ pub fn verify_self_check_json() -> Result<String, String> {
 
     let mut esp_banks_present = 0usize;
     let mut esp_banks_valid = 0usize;
-    let esp_pack_info = {
+    let esp_pack = {
         let _io_guard = STORE_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for path in SHADER_STORE_BANKS {
             match Fat32ShaderStoreIo.read_bank(path) {
                 Ok(Some(bytes)) => {
                     esp_banks_present += 1;
-                    ShaderPackStore::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+                    ShaderPackStore::decode_ref(&bytes).map_err(|e| format!("{path}: {e}"))?;
                     esp_banks_valid += 1;
                 }
                 Ok(None) => {}
@@ -306,10 +310,13 @@ pub fn verify_self_check_json() -> Result<String, String> {
                 Some(hdr) => {
                     let pin_ok = PINNED_COMPILER_ID == 0
                         || (hdr.version == 2 && hdr.compiler_id == PINNED_COMPILER_ID);
-                    format!(
-                        "{{\"present\":true,\"version\":{},\"sm\":{},\"entries\":{},\"compiler_id\":\"{:#018x}\",\"pin_aligned\":{}}}",
-                        hdr.version, hdr.sm, hdr.entry_count, hdr.compiler_id, pin_ok
-                    )
+                    Some(EspCrnpPackView {
+                        version: hdr.version,
+                        sm: hdr.sm,
+                        entries: hdr.entry_count as u32,
+                        compiler_id: hdr.compiler_id,
+                        pin_aligned: pin_ok,
+                    })
                 }
                 None => {
                     return Err(String::from(
@@ -317,27 +324,20 @@ pub fn verify_self_check_json() -> Result<String, String> {
                     ));
                 }
             },
-            Err(_) => String::from("{\"present\":false}"),
+            Err(_) => None,
         }
     };
 
     run_in_memory_matrix_self_check()?;
 
     let store_json = status_json();
-    let trimmed = store_json.trim_end();
-    Ok(format!(
-        "{{\"ok\":true,\"reproducibility_self_check\":true,\"rollback_self_check\":true,\"multi_sm_isolation\":true,\"esp_banks_present\":{},\"esp_banks_valid\":{},\"esp_pack\":{},\"store\":{}}}\n",
+    let mut out = String::with_capacity(256 + store_json.len());
+    write_shader_verify_json_into(
+        &mut out,
         esp_banks_present,
         esp_banks_valid,
-        esp_pack_info,
-        json_escape_or_raw_object(trimmed),
-    ))
-}
-
-fn json_escape_or_raw_object(s: &str) -> String {
-    if s.starts_with('{') && s.ends_with('}') {
-        String::from(s)
-    } else {
-        format!("\"{}\"", json_escape(s))
-    }
+        esp_pack,
+        &store_json,
+    );
+    Ok(out)
 }

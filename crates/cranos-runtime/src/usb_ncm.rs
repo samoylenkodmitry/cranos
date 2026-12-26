@@ -1,6 +1,8 @@
 //! Pure `no_std` USB CDC-NCM 1.0 descriptor parser, NTB16 framer/deframer, and scoped L2 Ethernet
 //! bridge state for wired USB VR headset networking (for example Meta Quest 3 `2833:5018`).
 
+#![forbid(unsafe_code)]
+
 use crate::surface::Binding;
 use alloc::{collections::VecDeque, vec::Vec};
 
@@ -208,7 +210,8 @@ pub fn parse_ncm_config(cfg: &[u8]) -> Option<NcmConfig> {
             if let Some(ref mut c) = cur {
                 let ep = cfg[pos + 2];
                 let attrs = cfg[pos + 3];
-                let mps = (u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF).clamp(64, 1024);
+                let mps =
+                    (u16::from_le_bytes([cfg[pos + 4], cfg[pos + 5]]) & 0x7FF).clamp(64, 1024);
                 if (attrs & 0x03) == 2 {
                     if (ep & 0x80) != 0 && c.in_ep == 0 {
                         c.in_ep = ep;
@@ -343,7 +346,10 @@ pub fn encode_ntb16(
         return None;
     }
 
-    dst[..ndp_end].fill(0);
+    if ndp_idx > NTH16_LEN {
+        dst[NTH16_LEN..ndp_idx].fill(0);
+    }
+    dst[ndp_end - 4..ndp_end].fill(0);
 
     let mut cursor = ndp_end;
     for (i, frame) in frames.iter().enumerate() {
@@ -484,6 +490,8 @@ pub struct UsbNetStats {
     pub rx_errors: u64,
 }
 
+const MAX_RECYCLED_BUFS: usize = 64;
+
 /// Single-owner L2 Ethernet frame bridge between the host xHCI USB CDC-NCM driver and one scoped
 /// VR guest (`usb0` TAP interface).
 #[derive(Default)]
@@ -496,6 +504,7 @@ pub struct UsbNetBridge {
     mac: [u8; 6],
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
+    free_bufs: Vec<Vec<u8>>,
     rx_frames: u64,
     tx_frames: u64,
     rx_dropped: u64,
@@ -516,6 +525,7 @@ impl UsbNetBridge {
             mac: [0; 6],
             rx_queue: VecDeque::new(),
             tx_queue: VecDeque::new(),
+            free_bufs: Vec::new(),
             rx_frames: 0,
             tx_frames: 0,
             rx_dropped: 0,
@@ -526,14 +536,39 @@ impl UsbNetBridge {
         }
     }
 
+    fn alloc_frame_buf(&mut self, frame: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .free_bufs
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(MAX_ETH_FRAME));
+        buf.clear();
+        buf.extend_from_slice(frame);
+        buf
+    }
+
+    fn recycle_buf(&mut self, mut buf: Vec<u8>) {
+        if self.free_bufs.len() < MAX_RECYCLED_BUFS && buf.capacity() >= MAX_ETH_FRAME {
+            buf.clear();
+            self.free_bufs.push(buf);
+        }
+    }
+
+    fn drain_queues(&mut self) {
+        while let Some(buf) = self.rx_queue.pop_front() {
+            self.recycle_buf(buf);
+        }
+        while let Some(buf) = self.tx_queue.pop_front() {
+            self.recycle_buf(buf);
+        }
+    }
+
     /// Marks the physical USB CDC-NCM link up after xHCI binding completes.
     pub fn attach_device(&mut self, vendor: u16, product: u16, mac: [u8; 6]) {
         self.link_up = true;
         self.vendor = vendor;
         self.product = product;
         self.mac = mac;
-        self.rx_queue.clear();
-        self.tx_queue.clear();
+        self.drain_queues();
     }
 
     /// Marks the physical USB CDC-NCM link down after xHCI hotplug detach.
@@ -542,8 +577,7 @@ impl UsbNetBridge {
         self.vendor = 0;
         self.product = 0;
         self.mac = [0; 6];
-        self.rx_queue.clear();
-        self.tx_queue.clear();
+        self.drain_queues();
     }
 
     /// Grants exclusive USB CDC-NCM bridge ownership to `owner`. Returns `false` if already leased.
@@ -552,8 +586,7 @@ impl UsbNetBridge {
             return false;
         }
         self.owner = Some(owner);
-        self.rx_queue.clear();
-        self.tx_queue.clear();
+        self.drain_queues();
         self.tx_peak_queued = 0;
         true
     }
@@ -562,8 +595,7 @@ impl UsbNetBridge {
     pub fn release_lease(&mut self, owner: Binding) {
         if self.owner == Some(owner) {
             self.owner = None;
-            self.rx_queue.clear();
-            self.tx_queue.clear();
+            self.drain_queues();
         }
     }
 
@@ -591,14 +623,33 @@ impl UsbNetBridge {
     pub fn set_host_active(&mut self, active: bool) {
         self.host_active = active;
         if !active && self.owner.is_none() {
-            self.rx_queue.clear();
-            self.tx_queue.clear();
+            self.drain_queues();
         }
     }
 
     /// Returns the attached USB gadget MAC address (or all zeroes when detached).
     pub const fn device_mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    /// Pops one inbound USB CDC-NCM Ethernet frame into caller-owned `dst` for the bare-metal
+    /// host when unleased (`Some(0)` when empty or oversized, `None` when leased/inactive).
+    pub fn host_recv_into(&mut self, dst: &mut [u8]) -> Option<usize> {
+        if self.owner.is_some() || !self.host_active {
+            return None;
+        }
+        let Some(frame) = self.rx_queue.pop_front() else {
+            return Some(0);
+        };
+        let len = if frame.len() <= dst.len() {
+            dst[..frame.len()].copy_from_slice(&frame);
+            frame.len()
+        } else {
+            self.rx_dropped = self.rx_dropped.saturating_add(1);
+            0
+        };
+        self.recycle_buf(frame);
+        Some(len)
     }
 
     /// Pops one inbound USB CDC-NCM Ethernet frame for the bare-metal host when no guest lease is held.
@@ -609,8 +660,8 @@ impl UsbNetBridge {
         self.rx_queue.pop_front()
     }
 
-    /// Transfer frames from the IPv6 stack without copying their payloads.
-    /// Backpressure leaves unsent frames with the stack for its next poll.
+    // Transfer frames from the IPv6 stack without copying their payloads.
+    // Backpressure leaves unsent frames with the stack for its next poll.
     pub(crate) fn accept_host_frames(&mut self, frames: &mut VecDeque<Vec<u8>>) {
         if self.owner.is_some() || !self.host_active || !self.link_up {
             return;
@@ -637,7 +688,8 @@ impl UsbNetBridge {
             self.tx_queue_drops = self.tx_queue_drops.saturating_add(1);
             return false;
         }
-        self.tx_queue.push_back(frame.to_vec());
+        let buf = self.alloc_frame_buf(frame);
+        self.tx_queue.push_back(buf);
         if self.tx_queue.len() > self.tx_peak_queued {
             self.tx_peak_queued = self.tx_queue.len();
         }
@@ -657,7 +709,8 @@ impl UsbNetBridge {
             self.rx_dropped = self.rx_dropped.saturating_add(1);
             return;
         }
-        self.rx_queue.push_back(frame.to_vec());
+        let buf = self.alloc_frame_buf(frame);
+        self.rx_queue.push_back(buf);
         self.rx_frames = self.rx_frames.saturating_add(1);
     }
 
@@ -675,12 +728,15 @@ impl UsbNetBridge {
         let Some(frame) = self.rx_queue.pop_front() else {
             return Some(0);
         };
-        if frame.len() > dst.len() {
+        let out = if frame.len() > dst.len() {
             self.rx_dropped = self.rx_dropped.saturating_add(1);
-            return Some(0);
-        }
-        dst[..frame.len()].copy_from_slice(&frame);
-        Some(frame.len())
+            0
+        } else {
+            dst[..frame.len()].copy_from_slice(&frame);
+            frame.len()
+        };
+        self.recycle_buf(frame);
+        Some(out)
     }
 
     /// Enqueues an outbound Ethernet frame from VR guest `id` toward USB CDC-NCM Bulk-OUT.
@@ -698,7 +754,8 @@ impl UsbNetBridge {
             self.tx_queue_drops = self.tx_queue_drops.saturating_add(1);
             return Some(0);
         }
-        self.tx_queue.push_back(frame.to_vec());
+        let buf = self.alloc_frame_buf(frame);
+        self.tx_queue.push_back(buf);
         if self.tx_queue.len() > self.tx_peak_queued {
             self.tx_peak_queued = self.tx_queue.len();
         }
@@ -706,10 +763,32 @@ impl UsbNetBridge {
         Some(frame.len())
     }
 
+    /// Pops the next outbound Ethernet frame into `dst` and recycles the internal frame buffer.
+    pub fn pop_for_usb_into(&mut self, dst: &mut [u8]) -> Option<usize> {
+        if !self.link_up {
+            while let Some(buf) = self.tx_queue.pop_front() {
+                self.recycle_buf(buf);
+            }
+            return None;
+        }
+        let frame = self.tx_queue.pop_front()?;
+        let len = if frame.len() <= dst.len() {
+            dst[..frame.len()].copy_from_slice(&frame);
+            frame.len()
+        } else {
+            self.tx_dropped = self.tx_dropped.saturating_add(1);
+            0
+        };
+        self.recycle_buf(frame);
+        (len > 0).then_some(len)
+    }
+
     /// Pops the next outbound Ethernet frame for the host xHCI Bulk-OUT pump.
     pub fn pop_for_usb(&mut self) -> Option<Vec<u8>> {
         if !self.link_up {
-            self.tx_queue.clear();
+            while let Some(buf) = self.tx_queue.pop_front() {
+                self.recycle_buf(buf);
+            }
             return None;
         }
         self.tx_queue.pop_front()
@@ -725,7 +804,9 @@ impl UsbNetBridge {
         dst: &mut [u8],
     ) -> Option<usize> {
         if !self.link_up {
-            self.tx_queue.clear();
+            while let Some(buf) = self.tx_queue.pop_front() {
+                self.recycle_buf(buf);
+            }
             return None;
         }
         if self.tx_queue.is_empty() {
@@ -743,22 +824,35 @@ impl UsbNetBridge {
         };
         let ndp_idx = align_up(NTH16_LEN, usize::from(params.out_ndp_alignment.max(4)))?;
 
+        // Linear upper-bound pass on frame count before checking exact padding alignment.
         let limit = self.tx_queue.len().min(max_dgs);
+        let mut upper_k = 0usize;
+        let mut raw_sum = 0usize;
+        for (i, frame) in self.tx_queue.iter().take(limit).enumerate() {
+            let flen = frame.len();
+            if !(MIN_ETH_FRAME..=MAX_ETH_FRAME).contains(&flen) {
+                break;
+            }
+            let Some(ndp_len) = 8usize.checked_add((i + 2) * 4) else {
+                break;
+            };
+            let Some(sum) = raw_sum.checked_add(flen) else {
+                break;
+            };
+            if ndp_idx.checked_add(ndp_len)?.checked_add(sum)? > max_len {
+                break;
+            }
+            raw_sum = sum;
+            upper_k = i + 1;
+        }
+
         let mut best_k = 0usize;
-        for k in 1..=limit {
-            let Some(ndp_len) = 8usize.checked_add((k + 1) * 4) else {
-                break;
-            };
-            let Some(mut cursor) = ndp_idx.checked_add(ndp_len) else {
-                break;
-            };
+        for k in (1..=upper_k).rev() {
+            let ndp_len = 8 + (k + 1) * 4;
+            let mut cursor = ndp_idx + ndp_len;
             let mut fits = cursor <= max_len;
             if fits {
                 for frame in self.tx_queue.iter().take(k) {
-                    if frame.len() < MIN_ETH_FRAME || frame.len() > MAX_ETH_FRAME {
-                        fits = false;
-                        break;
-                    }
                     let Some(start) =
                         align_payload(cursor, params.out_divisor, params.out_payload_remainder)
                     else {
@@ -778,13 +872,14 @@ impl UsbNetBridge {
             }
             if fits {
                 best_k = k;
-            } else {
                 break;
             }
         }
 
         if best_k == 0 {
-            let _ = self.tx_queue.pop_front();
+            if let Some(bad) = self.tx_queue.pop_front() {
+                self.recycle_buf(bad);
+            }
             self.tx_dropped = self.tx_dropped.saturating_add(1);
             return None;
         }
@@ -795,7 +890,9 @@ impl UsbNetBridge {
         }
         let len = encode_ntb16(&refs[..best_k], seq, params, out_mps, dst)?;
         for _ in 0..best_k {
-            let _ = self.tx_queue.pop_front();
+            if let Some(buf) = self.tx_queue.pop_front() {
+                self.recycle_buf(buf);
+            }
         }
         Some(len)
     }

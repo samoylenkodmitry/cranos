@@ -9,6 +9,10 @@ use core::arch::asm;
 use core::arch::x86_64::__cpuid_count;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use cranos_runtime::kernel_services_hotpath::{
+    Ring0GpuReportEntry, Ring0NvidiaRegs, X86AsmScratch, assemble_x86_64_into,
+    write_ring0_gpu_report_into,
+};
 use cranos_runtime::process::is_device_range;
 
 use crate::cpu;
@@ -486,7 +490,7 @@ pub fn gpu_devices() -> Vec<GpuDeviceInfo> {
 }
 
 pub fn primary_gpu_bars() -> Option<(u64, u64, u64)> {
-    let gpus = gpu_devices();
+    let gpus = unsafe { &*(&raw const GPU_DEVICES) };
     let g = gpus
         .iter()
         .find(|g| g.vendor == 0x10DE)
@@ -495,98 +499,62 @@ pub fn primary_gpu_bars() -> Option<(u64, u64, u64)> {
 }
 
 pub fn gpu_report() -> String {
-    let gpus = gpu_devices();
+    let gpus = unsafe { &*(&raw const GPU_DEVICES) };
     if gpus.is_empty() {
         return String::from("no PCI display/GPU devices detected");
     }
-    let mut out = format!("GPUs ({}):\n", gpus.len());
-    for g in &gpus {
-        let vendor_name = match g.vendor {
-            0x10DE => "NVIDIA",
-            0x1002 => "AMD",
-            0x8086 => "Intel",
-            0x1234 => "QEMU Bochs VGA",
-            _ => "Unknown",
-        };
-        out.push_str(&format!(
-            "  {:02x}:{:02x}.{} {} {:04x}:{:04x} BAR0={:#x} (uc={}) BAR1={:#x} BAR3={:#x}\n",
-            g.bus,
-            g.dev,
-            g.func,
-            vendor_name,
-            g.vendor,
-            g.device,
-            g.bar0,
-            g.bar0_mapped_uc,
-            g.bar1,
-            g.bar3
-        ));
+    let image = crate::svm::GRAPHICS_IMAGE;
+    let mut fw_lists: Vec<Option<Vec<String>>> = Vec::with_capacity(gpus.len());
+    let mut nv_regs: Vec<Option<Ring0NvidiaRegs>> = Vec::with_capacity(gpus.len());
+    for g in gpus {
         if g.vendor == 0x10DE && g.bar0 != 0 && g.bar0_mapped_uc {
-            let boot0 = safe_mmio_read32(g.bar0);
-            let pmc_en = safe_mmio_read32(g.bar0 + 0x0200);
-            let therm = safe_mmio_read32(g.bar0 + 0x0002_0400);
-            let pfb_cstatus = safe_mmio_read32(g.bar0 + 0x0010_020C);
-            let pfb_local = safe_mmio_read32(g.bar0 + 0x0010_0CE0);
-            let pmu_ctl = safe_mmio_read32(g.bar0 + 0x0010_A100);
-            let gsp_ctl = safe_mmio_read32(g.bar0 + 0x0011_0100);
-            let sec2_ctl = safe_mmio_read32(g.bar0 + 0x0084_0100);
-            let fecs_ctl = safe_mmio_read32(g.bar0 + 0x0040_9100);
-            if let Ok(b0) = boot0 {
-                let chip_id = (b0 >> 20) & 0x1FF;
-                let rev = b0 & 0xFF;
-                let chip_name = match chip_id {
-                    0x162 => "TU102 (Turing)",
-                    0x164 => "TU104 (Turing)",
-                    0x166 => "TU106 (Turing)",
-                    0x167 => "TU116 (Turing)",
-                    0x168 => "TU117 (Turing)",
-                    0x172 => "GA102 (Ampere)",
-                    0x174 => "GA104 (Ampere)",
-                    0x176 => "GA106 (Ampere)",
-                    0x192 => "AD102 (Ada)",
-                    _ => "NVIDIA GPU",
-                };
-                out.push_str(&format!(
-                    "    NV_PMC_BOOT_0={:#010x} ({} chip={:#x} rev={:#x}) PMC_ENABLE={:#010x}\n",
-                    b0,
-                    chip_name,
-                    chip_id,
-                    rev,
-                    pmc_en.unwrap_or(0)
-                ));
-            }
-            if let Ok(th) = therm {
-                let lo = th & 0xFF;
-                let hi = (th >> 8) & 0xFF;
-                let temp_c = if (20..=115).contains(&lo) { lo } else { hi };
-                let cstatus = pfb_cstatus.unwrap_or(0);
-                // On Turing+, NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE encodes VRAM size = (mag << scale) MiB
-                let local_r = pfb_local.unwrap_or(0);
-                let l_scale = local_r & 0xF;
-                let l_mag = (local_r >> 4) & 0x3F;
-                let vram_mib = if l_mag > 0 && l_scale <= 16 {
-                    (l_mag as u64) << (l_scale as u64)
-                } else {
-                    (cstatus >> 20) as u64
-                };
-                out.push_str(&format!(
-                    "    NV_THERM={:#010x} ({} C) | VRAM~{} MiB (PFB_CSTATUS={:#010x} LOCAL_MEM={:#010x})\n",
-                    th, temp_c, vram_mib, cstatus, local_r
-                ));
-            }
-            out.push_str(&format!(
-                "    Falcons CPUCTL: PMU={:#010x} GSP={:#010x} SEC2={:#010x} FECS={:#010x}\n",
-                pmu_ctl.unwrap_or(0),
-                gsp_ctl.unwrap_or(0),
-                sec2_ctl.unwrap_or(0),
-                fecs_ctl.unwrap_or(0)
+            let boot0 = safe_mmio_read32(g.bar0).ok();
+            let pmc_en = safe_mmio_read32(g.bar0 + 0x0200).unwrap_or(0);
+            let therm = safe_mmio_read32(g.bar0 + 0x0002_0400).ok();
+            let pfb_cstatus = safe_mmio_read32(g.bar0 + 0x0010_020C).unwrap_or(0);
+            let pfb_local = safe_mmio_read32(g.bar0 + 0x0010_0CE0).unwrap_or(0);
+            let pmu_ctl = safe_mmio_read32(g.bar0 + 0x0010_A100).unwrap_or(0);
+            let gsp_ctl = safe_mmio_read32(g.bar0 + 0x0011_0100).unwrap_or(0);
+            let sec2_ctl = safe_mmio_read32(g.bar0 + 0x0084_0100).unwrap_or(0);
+            let fecs_ctl = safe_mmio_read32(g.bar0 + 0x0040_9100).unwrap_or(0);
+            nv_regs.push(Some(Ring0NvidiaRegs {
+                boot0,
+                pmc_en,
+                therm,
+                pfb_cstatus,
+                pfb_local,
+                pmu_ctl,
+                gsp_ctl,
+                sec2_ctl,
+                fecs_ctl,
+            }));
+            fw_lists.push(crate::ext4::container_folder(
+                image,
+                "usr/lib/firmware/nvidia",
             ));
-            let image = crate::svm::GRAPHICS_IMAGE;
-            if let Some(versions) = crate::ext4::container_folder(image, "usr/lib/firmware/nvidia") {
-                out.push_str(&format!("    Firmware in {image}: [{}]\n", versions.join(", ")));
-            }
+        } else {
+            nv_regs.push(None);
+            fw_lists.push(None);
         }
     }
+    let mut entries = Vec::with_capacity(gpus.len());
+    for ((g, nv), fw) in gpus.iter().zip(nv_regs.iter()).zip(fw_lists.iter()) {
+        entries.push(Ring0GpuReportEntry {
+            bus: g.bus,
+            dev: g.dev,
+            func: g.func,
+            vendor: g.vendor,
+            device: g.device,
+            bar0: g.bar0,
+            bar1: g.bar1,
+            bar3: g.bar3,
+            bar0_mapped_uc: g.bar0_mapped_uc,
+            nvidia: *nv,
+            firmware: fw.as_deref().map(|v| (image, v)),
+        });
+    }
+    let mut out = String::with_capacity(128 + gpus.len() * 320);
+    write_ring0_gpu_report_into(&entries, &mut out);
     out
 }
 
@@ -594,387 +562,10 @@ pub fn gpu_report() -> String {
 // Built-in Ring-0 x86_64 Mini-Assembler & Hex Machine-Code Executor
 // ============================================================================
 
-fn parse_reg64(s: &str) -> Option<(u8, bool)> {
-    // Returns (reg_num 0..15, is_64bit)
-    match s.trim().to_ascii_lowercase().as_str() {
-        "rax" => Some((0, true)),
-        "rcx" => Some((1, true)),
-        "rdx" => Some((2, true)),
-        "rbx" => Some((3, true)),
-        "rsp" => Some((4, true)),
-        "rbp" => Some((5, true)),
-        "rsi" => Some((6, true)),
-        "rdi" => Some((7, true)),
-        "r8" => Some((8, true)),
-        "r9" => Some((9, true)),
-        "r10" => Some((10, true)),
-        "r11" => Some((11, true)),
-        "r12" => Some((12, true)),
-        "r13" => Some((13, true)),
-        "r14" => Some((14, true)),
-        "r15" => Some((15, true)),
-        "eax" => Some((0, false)),
-        "ecx" => Some((1, false)),
-        "edx" => Some((2, false)),
-        "ebx" => Some((3, false)),
-        "esp" => Some((4, false)),
-        "ebp" => Some((5, false)),
-        "esi" => Some((6, false)),
-        "edi" => Some((7, false)),
-        "r8d" => Some((8, false)),
-        "r9d" => Some((9, false)),
-        "r10d" => Some((10, false)),
-        "r11d" => Some((11, false)),
-        "r12d" => Some((12, false)),
-        "r13d" => Some((13, false)),
-        "r14d" => Some((14, false)),
-        "r15d" => Some((15, false)),
-        _ => None,
-    }
-}
-
-fn parse_imm_u64(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(neg) = t.strip_prefix('-') {
-        let v = parse_imm_u64(neg)?;
-        return Some(v.wrapping_neg());
-    }
-    if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(&h.replace('_', ""), 16).ok()
-    } else if let Some(b) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        u64::from_str_radix(&b.replace('_', ""), 2).ok()
-    } else {
-        t.replace('_', "").parse::<u64>().ok()
-    }
-}
-
-fn parse_mem_reg(s: &str) -> Option<u8> {
-    let t = s.trim();
-    let inner = t.strip_prefix('[')?.strip_suffix(']')?.trim();
-    let (r, is64) = parse_reg64(inner)?;
-    if is64 { Some(r) } else { None }
-}
-
-fn emit_rex(out: &mut Vec<u8>, w: bool, r: u8, b: u8) {
-    let byte = 0x40
-        | if w { 0x08 } else { 0 }
-        | if r >= 8 { 0x04 } else { 0 }
-        | if b >= 8 { 0x01 } else { 0 };
-    if byte != 0x40 {
-        out.push(byte);
-    }
-}
-
-fn emit_modrm_mem(out: &mut Vec<u8>, reg: u8, base: u8) {
-    let r = reg & 7;
-    let b = base & 7;
-    if b == 5 {
-        // [rbp] / [r13] requires disp8=0
-        out.push(0x40 | (r << 3) | b);
-        out.push(0);
-    } else if b == 4 {
-        // [rsp] / [r12] requires SIB 0x24
-        out.push((r << 3) | 4);
-        out.push(0x24);
-    } else {
-        out.push((r << 3) | b);
-    }
-}
-
-fn try_parse_pure_hex(src: &str) -> Option<Vec<u8>> {
-    let trimmed = src.trim();
-    let body = trimmed
-        .strip_prefix("hex:")
-        .or_else(|| trimmed.strip_prefix("HEX:"))
-        .unwrap_or(trimmed)
-        .trim();
-    let is_bracketed = body.starts_with('[') && body.ends_with(']');
-    let inner = if is_bracketed {
-        &body[1..body.len() - 1]
-    } else {
-        body
-    };
-    let mut bytes = Vec::new();
-    for tok in inner.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
-        let t = tok.trim_matches(|c| c == '"' || c == '\'');
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-            if hex.is_empty() || hex.len() > 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-        } else if is_bracketed && t.bytes().all(|b| b.is_ascii_digit()) {
-            let v: u16 = t.parse().ok()?;
-            if v > 255 {
-                return None;
-            }
-            bytes.push(v as u8);
-        } else if t.len() == 2 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-            bytes.push(u8::from_str_radix(t, 16).ok()?);
-        } else {
-            return None;
-        }
-    }
-    if bytes.is_empty() { None } else { Some(bytes) }
-}
-
 pub fn assemble_x86_64(source: &str) -> Result<Vec<u8>, String> {
-    if let Some(mut raw) = try_parse_pure_hex(source) {
-        // Ensure bare-metal snippets without a trailing `ret` return cleanly instead of running into zeros.
-        if raw.last().copied() != Some(0xC3) {
-            raw.push(0xC3);
-        }
-        return Ok(raw);
-    }
-    let mut out = Vec::new();
-    let mut labels: Vec<(String, usize)> = Vec::new();
-    let mut fixups: Vec<(usize, String)> = Vec::new();
-
-    for (line_no, raw_line) in source.lines().enumerate() {
-        let no_comment = raw_line
-            .split("//")
-            .next()
-            .unwrap_or("")
-            .split('#')
-            .next()
-            .unwrap_or("");
-        // Allow `;` to separate multiple instructions on one line (e.g. `rdtsc; shl rdx, 32; or rax, rdx; ret`).
-        for stmt in no_comment.split(';') {
-            let line = stmt.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let line = if let Some((lbl, rest)) = line.split_once(':') {
-                labels.push((String::from(lbl.trim()), out.len()));
-                rest.trim()
-            } else {
-                line
-            };
-            if line.is_empty() {
-                continue;
-            }
-
-            let (op_raw, args_raw) = match line.find(|c: char| c.is_ascii_whitespace()) {
-                Some(i) => (&line[..i], line[i..].trim()),
-                None => (line, ""),
-            };
-            let op = op_raw.to_ascii_lowercase();
-            let args: Vec<&str> = if args_raw.is_empty() {
-                Vec::new()
-            } else {
-                args_raw.split(',').map(str::trim).collect()
-            };
-
-            match op.as_str() {
-                "nop" => out.push(0x90),
-                "ret" | "retn" => out.push(0xC3),
-                "ud2" => out.extend_from_slice(&[0x0F, 0x0B]),
-                "cli" => out.push(0xFA),
-                "sti" => out.push(0xFB),
-                "hlt" => out.push(0xF4),
-                "cqo" => out.extend_from_slice(&[0x48, 0x99]),
-                "cdq" => out.push(0x99),
-                "rdtsc" => out.extend_from_slice(&[0x0F, 0x31]),
-                "rdtscp" => out.extend_from_slice(&[0x0F, 0x01, 0xF9]),
-                "rdmsr" => out.extend_from_slice(&[0x0F, 0x32]),
-                "wrmsr" => out.extend_from_slice(&[0x0F, 0x30]),
-                "cpuid" => out.extend_from_slice(&[0x0F, 0xA2]),
-                "endbr64" => out.extend_from_slice(&[0xF3, 0x0F, 0x1E, 0xFA]),
-                "mfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF0]),
-                "lfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xE8]),
-                "sfence" => out.extend_from_slice(&[0x0F, 0xAE, 0xF8]),
-                "pause" => out.extend_from_slice(&[0xF3, 0x90]),
-                "int" if args.len() == 1 => {
-                    let v = parse_imm_u64(args[0])
-                        .ok_or_else(|| format!("line {}: bad int vector '{}'", line_no + 1, args[0]))?;
-                    out.push(0xCD);
-                    out.push(v as u8);
-                }
-                "div" | "idiv" if args.len() == 1 => {
-                    let (r, w) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad {} reg", line_no + 1, op))?;
-                    let ext = if op == "div" { 6u8 } else { 7u8 };
-                    emit_rex(&mut out, w, 0, r);
-                    out.push(0xF7);
-                    out.push(0xC0 | (ext << 3) | (r & 7));
-                }
-                "db" => {
-                    for a in &args {
-                        let v = parse_imm_u64(a)
-                            .ok_or_else(|| format!("line {}: bad db byte '{}'", line_no + 1, a))?;
-                        out.push(v as u8);
-                    }
-                }
-                "push" if args.len() == 1 => {
-                    let (r, _) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad push reg", line_no + 1))?;
-                    if r >= 8 {
-                        out.push(0x41);
-                    }
-                    out.push(0x50 + (r & 7));
-                }
-                "pop" if args.len() == 1 => {
-                    let (r, _) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad pop reg", line_no + 1))?;
-                    if r >= 8 {
-                        out.push(0x41);
-                    }
-                    out.push(0x58 + (r & 7));
-                }
-                "inc" | "dec" | "neg" | "not" if args.len() == 1 => {
-                    let (r, w) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad reg", line_no + 1))?;
-                    emit_rex(&mut out, w, 0, r);
-                    match op.as_str() {
-                        "inc" => {
-                            out.push(0xFF);
-                            out.push(0xC0 | (r & 7));
-                        }
-                        "dec" => {
-                            out.push(0xFF);
-                            out.push(0xC8 | (r & 7));
-                        }
-                        "not" => {
-                            out.push(0xF7);
-                            out.push(0xD0 | (r & 7));
-                        }
-                        "neg" => {
-                            out.push(0xF7);
-                            out.push(0xD8 | (r & 7));
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                "mov" if args.len() == 2 => {
-                    if let (Some((dst, dw)), Some((src, _))) =
-                        (parse_reg64(args[0]), parse_reg64(args[1]))
-                    {
-                        emit_rex(&mut out, dw, src, dst);
-                        out.push(0x89);
-                        out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
-                    } else if let (Some((dst, dw)), Some(imm)) =
-                        (parse_reg64(args[0]), parse_imm_u64(args[1]))
-                    {
-                        if dw {
-                            emit_rex(&mut out, true, 0, dst);
-                            out.push(0xB8 + (dst & 7));
-                            out.extend_from_slice(&imm.to_le_bytes());
-                        } else {
-                            emit_rex(&mut out, false, 0, dst);
-                            out.push(0xB8 + (dst & 7));
-                            out.extend_from_slice(&(imm as u32).to_le_bytes());
-                        }
-                    } else if let (Some((dst, dw)), Some(base)) =
-                        (parse_reg64(args[0]), parse_mem_reg(args[1]))
-                    {
-                        emit_rex(&mut out, dw, dst, base);
-                        out.push(0x8B);
-                        emit_modrm_mem(&mut out, dst, base);
-                    } else if let (Some(base), Some((src, sw))) =
-                        (parse_mem_reg(args[0]), parse_reg64(args[1]))
-                    {
-                        emit_rex(&mut out, sw, src, base);
-                        out.push(0x89);
-                        emit_modrm_mem(&mut out, src, base);
-                    } else {
-                        return Err(format!("line {}: unsupported mov '{}'", line_no + 1, line));
-                    }
-                }
-                "add" | "sub" | "xor" | "and" | "or" | "cmp" if args.len() == 2 => {
-                    let (dst, dw) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad dst reg", line_no + 1))?;
-                    if let Some((src, _)) = parse_reg64(args[1]) {
-                        let opcode = match op.as_str() {
-                            "add" => 0x01,
-                            "or" => 0x09,
-                            "and" => 0x21,
-                            "sub" => 0x29,
-                            "xor" => 0x31,
-                            "cmp" => 0x39,
-                            _ => unreachable!(),
-                        };
-                        emit_rex(&mut out, dw, src, dst);
-                        out.push(opcode);
-                        out.push(0xC0 | ((src & 7) << 3) | (dst & 7));
-                    } else if let Some(imm) = parse_imm_u64(args[1]) {
-                        let ext = match op.as_str() {
-                            "add" => 0u8,
-                            "or" => 1,
-                            "and" => 4,
-                            "sub" => 5,
-                            "xor" => 6,
-                            "cmp" => 7,
-                            _ => unreachable!(),
-                        };
-                        emit_rex(&mut out, dw, 0, dst);
-                        out.push(0x81);
-                        out.push(0xC0 | (ext << 3) | (dst & 7));
-                        out.extend_from_slice(&(imm as i32).to_le_bytes());
-                    } else {
-                        return Err(format!("line {}: bad operand '{}'", line_no + 1, args[1]));
-                    }
-                }
-                "imul" if args.len() == 2 => {
-                    let (dst, dw) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad imul dst", line_no + 1))?;
-                    let (src, _) = parse_reg64(args[1])
-                        .ok_or_else(|| format!("line {}: bad imul src", line_no + 1))?;
-                    emit_rex(&mut out, dw, dst, src);
-                    out.extend_from_slice(&[0x0F, 0xAF]);
-                    out.push(0xC0 | ((dst & 7) << 3) | (src & 7));
-                }
-                "shl" | "shr" if args.len() == 2 => {
-                    let (dst, dw) = parse_reg64(args[0])
-                        .ok_or_else(|| format!("line {}: bad shift dst", line_no + 1))?;
-                    let imm = parse_imm_u64(args[1])
-                        .ok_or_else(|| format!("line {}: bad shift imm", line_no + 1))?;
-                    let ext = if op == "shl" { 4u8 } else { 5u8 };
-                    emit_rex(&mut out, dw, 0, dst);
-                    out.push(0xC1);
-                    out.push(0xC0 | (ext << 3) | (dst & 7));
-                    out.push(imm as u8);
-                }
-                "jmp" | "je" | "jz" | "jne" | "jnz" | "jl" | "jle" | "jg" | "jge"
-                    if args.len() == 1 =>
-                {
-                    match op.as_str() {
-                        "jmp" => out.push(0xE9),
-                        "je" | "jz" => out.extend_from_slice(&[0x0F, 0x84]),
-                        "jne" | "jnz" => out.extend_from_slice(&[0x0F, 0x85]),
-                        "jl" => out.extend_from_slice(&[0x0F, 0x8C]),
-                        "jge" => out.extend_from_slice(&[0x0F, 0x8D]),
-                        "jle" => out.extend_from_slice(&[0x0F, 0x8E]),
-                        "jg" => out.extend_from_slice(&[0x0F, 0x8F]),
-                        _ => unreachable!(),
-                    }
-                    let patch_at = out.len();
-                    out.extend_from_slice(&0i32.to_le_bytes());
-                    fixups.push((patch_at, String::from(args[0])));
-                }
-                _ => {
-                    return Err(format!("line {}: unsupported instruction '{}'", line_no + 1, line));
-                }
-            }
-        }
-    }
-
-    for (patch_at, target) in fixups {
-        let Some((_, dest)) = labels.iter().find(|(n, _)| n == &target) else {
-            return Err(format!("undefined label '{}'", target));
-        };
-        let rel = (*dest as isize) - ((patch_at + 4) as isize);
-        let bytes = (rel as i32).to_le_bytes();
-        out[patch_at..patch_at + 4].copy_from_slice(&bytes);
-    }
-
-    if out.is_empty() {
-        return Err(String::from("empty assembly program"));
-    }
-    if out.last().copied() != Some(0xC3) {
-        out.push(0xC3);
-    }
+    let mut out = Vec::with_capacity(64);
+    let mut scratch = X86AsmScratch::new();
+    assemble_x86_64_into(source, &mut out, &mut scratch)?;
     Ok(out)
 }
 

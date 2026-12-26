@@ -40,11 +40,11 @@ def tsc_khz(tmp):
     return int(subprocess.run([tmp / "rate"], capture_output=True, text=True, check=True).stdout)
 
 
-def start_disk(tmp):
+def start_disk(tmp, program="late.c"):
     root = tmp / "root"
     for name in ("dev", "image", "proc", "sys", "work"):
         (root / name).mkdir(parents=True)
-    subprocess.run(["cc", "-static", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "late.c", "-o", root / "init"], check=True)
+    subprocess.run(["cc", "-static", "-O2", "-Wall", "-Wextra", "-Werror", HERE / program, "-o", root / "init"], check=True)
     names = "\n".join([".", *sorted(str(path.relative_to(root)) for path in root.rglob("*"))]) + "\n"
     archive = tmp / "start.cpio"
     with archive.open("wb") as out:

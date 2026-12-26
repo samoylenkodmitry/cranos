@@ -9,17 +9,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
+use cranos_runtime::xapian_hwid_hotpath::{
+    ELF_STORE_MAX_BYTES, ELF_STORE_MAX_ELF_BYTES, ELF_STORE_MAX_MODULES, encode_elf_store_into,
+    valid_elf_module_name, verify_elf_store_header, write_elf_store_list_json,
+};
+
 use crate::elf_loader;
 use crate::fat32;
-use crate::persist;
 
 const STORE_PATH: &str = "/esp/CRANOS.MOD";
-const MAGIC: &[u8; 8] = b"CRNM0001";
-const MAX_MODULES: usize = 16;
-const MAX_ELF_BYTES: usize = 64 * 1024;
-const MAX_STORE_BYTES: usize = 512 * 1024;
 
-#[derive(Clone)]
 struct VerifiedModule {
     name: String,
     elf: Vec<u8>,
@@ -27,55 +26,8 @@ struct VerifiedModule {
 
 static REGISTRY: Mutex<Option<Vec<VerifiedModule>>> = Mutex::new(None);
 
-fn valid_name(name: &str) -> Result<&str, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.len() > 48 {
-        return Err(String::from("module name must be 1..=48 bytes"));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return Err(String::from("module name contains unsupported characters"));
-    }
-    Ok(trimmed)
-}
-
-fn encode(mods: &[VerifiedModule]) -> Result<Vec<u8>, String> {
-    let mut payload = Vec::new();
-    for m in mods {
-        let nb = m.name.as_bytes();
-        payload.extend_from_slice(&(nb.len() as u32).to_le_bytes());
-        payload.extend_from_slice(nb);
-        payload.extend_from_slice(&(m.elf.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&m.elf);
-    }
-    let total = 16 + payload.len();
-    if total > MAX_STORE_BYTES {
-        return Err(String::from("CRANOS.MOD exceeds 512 KiB ESP limit"));
-    }
-    let crc = persist::crc32_ieee(&payload);
-    let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(&(mods.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
-}
-
 fn decode(raw: &[u8]) -> Result<Vec<VerifiedModule>, String> {
-    if raw.len() < 16 || &raw[0..8] != MAGIC {
-        return Err(String::from("invalid CRANOS.MOD header"));
-    }
-    let want_crc = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-    let count = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-    let payload = &raw[16..];
-    if persist::crc32_ieee(payload) != want_crc {
-        return Err(String::from("CRANOS.MOD CRC32 mismatch"));
-    }
-    if count > MAX_MODULES {
-        return Err(String::from("CRANOS.MOD exceeds module count cap"));
-    }
+    let (count, payload) = verify_elf_store_header(raw).map_err(String::from)?;
     let mut pos = 0usize;
     let mut mods = Vec::with_capacity(count);
     let rd32 = |p: &mut usize| -> Result<usize, String> {
@@ -89,9 +41,9 @@ fn decode(raw: &[u8]) -> Result<Vec<VerifiedModule>, String> {
         pos += nlen;
         let name = core::str::from_utf8(nb)
             .map_err(|_| String::from("invalid UTF-8 module name"))?;
-        let name = String::from(valid_name(name)?);
+        let name = String::from(valid_elf_module_name(name).map_err(String::from)?);
         let elen = rd32(&mut pos)?;
-        if elen > MAX_ELF_BYTES {
+        if elen > ELF_STORE_MAX_ELF_BYTES {
             return Err(String::from("stored ELF exceeds size cap"));
         }
         let elf = payload.get(pos..pos + elen).ok_or("truncated ELF bytes")?.to_vec();
@@ -104,7 +56,7 @@ fn decode(raw: &[u8]) -> Result<Vec<VerifiedModule>, String> {
 
 fn ensure_loaded(slot: &mut Option<Vec<VerifiedModule>>) -> &mut Vec<VerifiedModule> {
     slot.get_or_insert_with(|| {
-        fat32::read_file(STORE_PATH, MAX_STORE_BYTES)
+        fat32::read_file(STORE_PATH, ELF_STORE_MAX_BYTES)
             .ok()
             .and_then(|raw| decode(&raw).ok())
             .unwrap_or_default()
@@ -119,9 +71,9 @@ pub fn install_verified(
     a1: u64,
     expect_rax: Option<u64>,
 ) -> Result<String, String> {
-    let name = valid_name(name)?;
-    if elf.len() > MAX_ELF_BYTES {
-        return Err(format!("ELF exceeds {} KiB cap", MAX_ELF_BYTES >> 10));
+    let name = valid_elf_module_name(name).map_err(String::from)?;
+    if elf.len() > ELF_STORE_MAX_ELF_BYTES {
+        return Err(format!("ELF exceeds {} KiB cap", ELF_STORE_MAX_ELF_BYTES >> 10));
     }
     let run = elf_loader::exec_elf64(elf, a0, a1, 0, 0, 250)
         .map_err(|e| format!("ring-3 verification rejected module: {e:?}"))?;
@@ -132,35 +84,50 @@ pub fn install_verified(
     }
     let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
     let mods = ensure_loaded(&mut guard);
-    let mut next = mods.clone();
-    if let Some(existing) = next.iter_mut().find(|m| m.name == name) {
-        existing.elf = elf.to_vec();
+    let existing_idx = mods.iter().position(|m| m.name == name);
+    if existing_idx.is_none() && mods.len() >= ELF_STORE_MAX_MODULES {
+        return Err(format!("module registry full (max {ELF_STORE_MAX_MODULES})"));
+    }
+    let mut views: [(&str, &[u8]); ELF_STORE_MAX_MODULES] = [("", &[]); ELF_STORE_MAX_MODULES];
+    let mut count = 0usize;
+    for (idx, m) in mods.iter().enumerate() {
+        let bytes = if existing_idx == Some(idx) {
+            elf
+        } else {
+            m.elf.as_slice()
+        };
+        views[count] = (m.name.as_str(), bytes);
+        count += 1;
+    }
+    if existing_idx.is_none() {
+        views[count] = (name, elf);
+        count += 1;
+    }
+    let mut blob = Vec::new();
+    encode_elf_store_into(views[..count].iter().copied(), &mut blob).map_err(String::from)?;
+    fat32::write_file_safe(STORE_PATH, &blob).map_err(|e| format!("ESP persist failed: {e}"))?;
+    if let Some(idx) = existing_idx {
+        mods[idx].elf.clear();
+        mods[idx].elf.extend_from_slice(elf);
     } else {
-        if next.len() >= MAX_MODULES {
-            return Err(format!("module registry full (max {MAX_MODULES})"));
-        }
-        next.push(VerifiedModule {
+        mods.push(VerifiedModule {
             name: String::from(name),
             elf: elf.to_vec(),
         });
     }
-    let blob = encode(&next)?;
-    fat32::write_file_safe(STORE_PATH, &blob).map_err(|e| format!("ESP persist failed: {e}"))?;
-    let count = next.len();
-    *mods = next;
     Ok(format!(
         "{{\"ok\":true,\"name\":\"{}\",\"bytes\":{},\"verified_rax\":{},\"modules\":{},\"store_bytes\":{}}}\n",
         name,
         elf.len(),
         run.rax,
-        count,
+        mods.len(),
         blob.len(),
     ))
 }
 
 /// Runs a previously verified persisted Ring-3 `W^X` ELF64 module by name.
 pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
-    let name = valid_name(name)?;
+    let name = valid_elf_module_name(name).map_err(String::from)?;
     let elf = {
         let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
         let mods = ensure_loaded(&mut guard);
@@ -179,20 +146,25 @@ pub fn run_module(name: &str, a0: u64, a1: u64) -> Result<String, String> {
 
 /// Removes a persisted Ring-3 ELF64 module and commits the updated `/esp/CRANOS.MOD`.
 pub fn remove_module(name: &str) -> Result<String, String> {
-    let name = valid_name(name)?;
+    let name = valid_elf_module_name(name).map_err(String::from)?;
     let mut guard = REGISTRY.lock().map_err(|_| String::from("registry lock poisoned"))?;
     let mods = ensure_loaded(&mut guard);
-    let mut next = mods.clone();
-    let before = next.len();
-    next.retain(|m| m.name != name);
-    if next.len() == before {
+    if !mods.iter().any(|m| m.name == name) {
         return Err(format!("module '{name}' not found"));
     }
-    let blob = encode(&next)?;
+    let mut views: [(&str, &[u8]); ELF_STORE_MAX_MODULES] = [("", &[]); ELF_STORE_MAX_MODULES];
+    let mut count = 0usize;
+    for m in mods.iter() {
+        if m.name != name {
+            views[count] = (m.name.as_str(), m.elf.as_slice());
+            count += 1;
+        }
+    }
+    let mut blob = Vec::new();
+    encode_elf_store_into(views[..count].iter().copied(), &mut blob).map_err(String::from)?;
     fat32::write_file_safe(STORE_PATH, &blob).map_err(|e| format!("ESP persist failed: {e}"))?;
-    let count = next.len();
-    *mods = next;
-    Ok(format!("{{\"ok\":true,\"removed\":\"{}\",\"modules\":{}}}\n", name, count))
+    mods.retain(|m| m.name != name);
+    Ok(format!("{{\"ok\":true,\"removed\":\"{}\",\"modules\":{}}}\n", name, mods.len()))
 }
 
 /// Returns JSON listing persisted verified Ring-3 ELF64 modules loaded from `/esp/CRANOS.MOD`.
@@ -201,9 +173,10 @@ pub fn list_json() -> String {
         return String::from("{\"modules\":[]}\n");
     };
     let mods = ensure_loaded(&mut guard);
-    let items: Vec<String> = mods
-        .iter()
-        .map(|m| format!("{{\"name\":\"{}\",\"bytes\":{}}}", m.name, m.elf.len()))
-        .collect();
-    format!("{{\"count\":{},\"modules\":[{}]}}\n", mods.len(), items.join(","))
+    let mut out = String::with_capacity(32 + mods.len() * 48);
+    write_elf_store_list_json(
+        &mut out,
+        mods.iter().map(|m| (m.name.as_str(), m.elf.len())),
+    );
+    out
 }

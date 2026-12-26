@@ -1,14 +1,15 @@
 //! What the settings and the launcher show of the disks. The look at the disks runs beside the desktop.
-use alloc::format;
 use alloc::rc::Rc;
+use alloc::string::String;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use cranos_runtime::storage_fs_hotpath::write_found_programs_toast_into;
 
 use crate::read_later::{Look, read_later};
 use crate::sync::SpinMutex;
 use crate::system_config::{self, StorageSnapshot};
 use crate::ui::UiShared;
-use crate::ui_kit::counted;
 use crate::vr_games::{self, DiscoveredVrGame};
 use crate::{app_registry, cpu, desktop, fat32, lock_screen, system_ui};
 
@@ -53,7 +54,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         let mut s = shared.borrow_mut();
         s.storage_snapshot = storage;
         if TELL.swap(false, Ordering::Relaxed) {
-            s.desktop.show_toast(format!("Found {}", counted(programs, "program", "programs")), cpu::now_nanos());
+            let mut msg = String::with_capacity(24);
+            write_found_programs_toast_into(programs, &mut msg);
+            s.desktop.show_toast(msg, cpu::now_nanos());
         }
         if !NO_PROGRAM.load(Ordering::Relaxed) {
             s.desktop.notices.list.answered(system_ui::INSTALLER);

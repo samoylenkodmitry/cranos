@@ -6,10 +6,11 @@
 //! aging LFU frequencies, and dynamic shrink/reclaim/regrowth transitions without unsafe code
 //! so host integration tests verify the exact production eviction and slab-addressing logic.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::vram_layout::{CacheLimit, PartClass, SlabRange, divide_parts, resolve_slab_slot_va};
+use crate::vram_layout::{
+    CacheLimit, PartClass, SlabRange, divide_parts_into, resolve_slab_slot_va,
+};
 
 /// Maximum transformer layers tracked by the expert cache directory.
 pub const MAX_CACHE_LAYERS: usize = 40;
@@ -123,7 +124,26 @@ impl CacheBucketState {
     /// Resolves the GPU virtual address of slot `si`, returning `None` if out of slab bounds.
     #[inline]
     pub fn try_slot_va(&self, si: usize) -> Option<u64> {
-        resolve_slab_slot_va(&self.slab_ranges, self.stride, si)
+        let ranges = self.slab_ranges.as_slice();
+        if let [only] = ranges {
+            return (si >= only.slot_start && si < only.slot_start.saturating_add(only.slot_count))
+                .then(|| only.va + ((si - only.slot_start) as u64) * (self.stride as u64));
+        }
+        if self.slots_per_slab > 0
+            && let Some(r) = ranges.get(si / self.slots_per_slab)
+            && si >= r.slot_start
+            && si < r.slot_start.saturating_add(r.slot_count)
+        {
+            return Some(r.va + ((si - r.slot_start) as u64) * (self.stride as u64));
+        }
+        let pos = ranges.partition_point(|r| r.slot_start <= si);
+        if pos > 0 {
+            let r = ranges[pos - 1];
+            if si >= r.slot_start && si < r.slot_start.saturating_add(r.slot_count) {
+                return Some(r.va + ((si - r.slot_start) as u64) * (self.stride as u64));
+            }
+        }
+        resolve_slab_slot_va(ranges, self.stride, si)
     }
 
     /// Resolves the GPU virtual address of an active slot `si`.
@@ -272,22 +292,88 @@ impl ExpertCacheDirectory {
         (slots, bytes >> 20)
     }
 
-    /// Applies an in-place limit without releasing backing slabs (native GSP mode).
-    pub fn set_limit_in_place(&mut self, limit: CacheLimit) -> (usize, u64) {
-        let classes: Vec<PartClass> = self
-            .buckets
+    fn compute_limit_counts(
+        buckets: &[CacheBucketState],
+        limit: CacheLimit,
+        use_max_slots: bool,
+        stack_out: &mut [usize; MAX_CACHE_LAYERS],
+        heap_out: &mut Vec<usize>,
+    ) -> bool {
+        if buckets.len() <= MAX_CACHE_LAYERS {
+            let n = buckets.len();
+            let mut classes = [PartClass {
+                parts: 0,
+                part_bytes: 0,
+            }; MAX_CACHE_LAYERS];
+            for (dst, b) in classes[..n].iter_mut().zip(buckets) {
+                dst.parts = if use_max_slots {
+                    b.max_slots
+                } else {
+                    b.slots.len()
+                };
+                dst.part_bytes = b.stride;
+            }
+            match limit {
+                CacheLimit::All => {
+                    for (dst, c) in stack_out[..n].iter_mut().zip(&classes[..n]) {
+                        *dst = c.parts;
+                    }
+                }
+                CacheLimit::MaxMib(0) => stack_out[..n].fill(0),
+                CacheLimit::MaxMib(mib) => {
+                    divide_parts_slice(
+                        mib.saturating_mul(1 << 20),
+                        &classes[..n],
+                        &mut stack_out[..n],
+                    );
+                }
+            }
+            return true;
+        }
+        let classes: Vec<PartClass> = buckets
             .iter()
             .map(|b| PartClass {
-                parts: b.slots.len(),
+                parts: if use_max_slots {
+                    b.max_slots
+                } else {
+                    b.slots.len()
+                },
                 part_bytes: b.stride,
             })
             .collect();
-        let counts = match limit {
-            CacheLimit::All => classes.iter().map(|c| c.parts).collect(),
-            CacheLimit::MaxMib(0) => vec![0; classes.len()],
-            CacheLimit::MaxMib(mib) => divide_parts(mib.saturating_mul(1 << 20), &classes),
+        match limit {
+            CacheLimit::All => {
+                heap_out.clear();
+                heap_out.extend(classes.iter().map(|c| c.parts));
+            }
+            CacheLimit::MaxMib(0) => {
+                heap_out.clear();
+                heap_out.resize(classes.len(), 0);
+            }
+            CacheLimit::MaxMib(mib) => {
+                divide_parts_into(mib.saturating_mul(1 << 20), &classes, heap_out);
+            }
+        }
+        false
+    }
+
+    /// Applies an in-place limit without releasing backing slabs (native GSP mode).
+    pub fn set_limit_in_place(&mut self, limit: CacheLimit) -> (usize, u64) {
+        let mut stack_counts = [0usize; MAX_CACHE_LAYERS];
+        let mut heap_counts = Vec::new();
+        let use_stack = Self::compute_limit_counts(
+            &self.buckets,
+            limit,
+            false,
+            &mut stack_counts,
+            &mut heap_counts,
+        );
+        let counts = if use_stack {
+            &stack_counts[..self.buckets.len()]
+        } else {
+            &heap_counts[..]
         };
-        for (b, count) in self.buckets.iter_mut().zip(counts) {
+        for (b, &count) in self.buckets.iter_mut().zip(counts) {
             let keep = count.min(b.slots.len());
             for ent in &mut b.slots[keep..] {
                 if ent.layer != u8::MAX {
@@ -311,22 +397,23 @@ impl ExpertCacheDirectory {
         limit: CacheLimit,
         backend: &mut impl ExpertSlabBackend,
     ) -> (usize, u64) {
-        let classes: Vec<PartClass> = self
-            .buckets
-            .iter()
-            .map(|b| PartClass {
-                parts: b.max_slots,
-                part_bytes: b.stride,
-            })
-            .collect();
-        let target_counts = match limit {
-            CacheLimit::All => classes.iter().map(|c| c.parts).collect(),
-            CacheLimit::MaxMib(0) => vec![0; classes.len()],
-            CacheLimit::MaxMib(mib) => divide_parts(mib.saturating_mul(1 << 20), &classes),
+        let mut stack_counts = [0usize; MAX_CACHE_LAYERS];
+        let mut heap_counts = Vec::new();
+        let use_stack = Self::compute_limit_counts(
+            &self.buckets,
+            limit,
+            true,
+            &mut stack_counts,
+            &mut heap_counts,
+        );
+        let target_counts = if use_stack {
+            &stack_counts[..self.buckets.len()]
+        } else {
+            &heap_counts[..]
         };
 
         let mut need_reclaim = false;
-        for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
+        for (b, &want) in self.buckets.iter_mut().zip(target_counts) {
             let keep = want.min(b.slots.len());
             for ent in &mut b.slots[keep..] {
                 if ent.layer != u8::MAX {
@@ -338,7 +425,7 @@ impl ExpertCacheDirectory {
             if b.in_use == 0 || b.clock_hand >= b.in_use {
                 b.clock_hand = 0;
             }
-            if b.slabs.iter().any(|s| s.slot_start >= keep) {
+            if b.slabs.last().is_some_and(|s| s.slot_start >= keep) {
                 need_reclaim = true;
             }
         }
@@ -367,7 +454,7 @@ impl ExpertCacheDirectory {
         }
 
         if !reclaim_failed {
-            for (b, &want) in self.buckets.iter_mut().zip(&target_counts) {
+            for (b, &want) in self.buckets.iter_mut().zip(target_counts) {
                 let per_slab = b.slots_per_slab.max(1);
                 while b.slots.len() < want {
                     let start = b.slots.len();
@@ -477,5 +564,22 @@ impl ExpertCacheDirectory {
             }
         }
         Ok(())
+    }
+}
+
+fn divide_parts_slice(budget: u64, classes: &[PartClass], out: &mut [usize]) {
+    let all = |class: &PartClass| class.parts as u128 * class.part_bytes as u128;
+    let total = classes.iter().map(all).sum::<u128>().max(1);
+    let mut rest = budget;
+    for (dst, class) in out.iter_mut().zip(classes) {
+        let share = u128::from(budget) * all(class) / total;
+        let count = (share / class.part_bytes.max(1) as u128).min(class.parts as u128) as usize;
+        rest -= count as u64 * class.part_bytes as u64;
+        *dst = count;
+    }
+    for (count, class) in out.iter_mut().zip(classes) {
+        let more = (rest / class.part_bytes.max(1) as u64).min((class.parts - *count) as u64);
+        *count += more as usize;
+        rest -= more * class.part_bytes as u64;
     }
 }

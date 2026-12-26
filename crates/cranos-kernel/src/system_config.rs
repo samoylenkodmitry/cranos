@@ -7,11 +7,15 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
+use cranos_runtime::app_config_bridge_hotpath::{
+    ConfigDiskRow, ConfigImageRow, ConfigStatusView, ConfigVolumeRow, write_system_config_json,
+};
 use cranos_runtime::app_model::{
-    AddedToContainer, AppRecord, ContainerProfile, add_app_to_container,
-    reconcile_promoted_container_config,
+    AddedToContainer, AppRecord, ContainerProfile, ContainerTarget, add_app_to_container,
+    joins_container, reconcile_promoted_container_config,
 };
 use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
@@ -28,7 +32,7 @@ use cranos_runtime::render::Backend;
 use cranos_runtime::storage_service::{FsKind, PartitionOwner};
 use cranos_runtime::system_config::{
     BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
-    VrRuntimePref, codec_as_str, container_key, parse_codec,
+    VrRuntimePref, container_key, parse_codec,
 };
 use cranos_runtime::time_zone::{ClockStyle, TimeConfig, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
@@ -164,6 +168,8 @@ pub enum ConfigChange {
 static KNOWN: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `CONFIG.gpu_mode` for hot startup/model-load policy checks.
 static GPU_MODE_PREF: AtomicU8 = AtomicU8::new(GpuModePreference::Auto.to_u8());
+/// Lock-free mirror of `CONFIG.vr.floor_offset_mm` for per-frame VR pose hot paths.
+static VR_FLOOR_OFFSET_MM: AtomicI32 = AtomicI32::new(0);
 
 /// Restores `/esp/CRANCFG.DAT` if present; falls back cleanly to defaults when missing or corrupt.
 pub fn restore() {
@@ -188,11 +194,16 @@ pub fn restore() {
                 cfg.boot_apps.len(),
                 cfg.unknown.len()
             );
-            *CONFIG.lock() = cfg.clone();
-            GPU_MODE_PREF.store(cfg.gpu_mode.to_u8(), Ordering::Release);
-            vr_host::sync_from_system_config(&cfg.vr);
-            crate::audio::sync_from_system_config(cfg.audio);
-            cranos_shell::theme::set_look(cfg.look);
+            let vr = cfg.vr;
+            let audio = cfg.audio;
+            let look = cfg.look;
+            let gpu_mode = cfg.gpu_mode;
+            *CONFIG.lock() = cfg;
+            GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
+            VR_FLOOR_OFFSET_MM.store(i32::from(vr.floor_offset_mm), Ordering::Release);
+            vr_host::sync_from_system_config(&vr);
+            crate::audio::sync_from_system_config(audio);
+            cranos_shell::theme::set_look(look);
             crate::keyboard::start();
         }
         Err(err) => {
@@ -201,7 +212,12 @@ pub fn restore() {
                 STORE_PATH,
                 err
             );
-            *CONFIG.lock() = SystemConfig::default();
+            let defaults = SystemConfig::default();
+            let gpu_mode = defaults.gpu_mode;
+            let floor_mm = defaults.vr.floor_offset_mm;
+            *CONFIG.lock() = defaults;
+            GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
+            VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
         }
     }
 }
@@ -251,17 +267,40 @@ pub fn profiles() -> Vec<ContainerProfile> {
     CONFIG.lock().profiles.clone()
 }
 
+pub fn joins_container_app(app: &AppRecord, target: &ContainerTarget, added: bool) -> bool {
+    joins_container(&CONFIG.lock().apps, app, target, added)
+}
+
 pub fn apply_vr_floor(raw_y: f32) -> f32 {
-    CONFIG.lock().vr.apply_floor_offset(raw_y)
+    if raw_y.is_finite() {
+        raw_y + f32::from(VR_FLOOR_OFFSET_MM.load(Ordering::Acquire) as i16) / 1000.0
+    } else {
+        raw_y
+    }
 }
 
 fn persist_config(next: SystemConfig) -> Result<SystemConfig, String> {
     let bytes = next.encode().map_err(String::from)?;
     fat32::save(STORE_PATH, &bytes)
         .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
+    let gpu_mode = next.gpu_mode;
+    let floor_mm = next.vr.floor_offset_mm;
     *CONFIG.lock() = next.clone();
-    GPU_MODE_PREF.store(next.gpu_mode.to_u8(), Ordering::Release);
+    GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
+    VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
     Ok(next)
+}
+
+fn persist_config_in_place(next: SystemConfig) -> Result<(), String> {
+    let bytes = next.encode().map_err(String::from)?;
+    fat32::save(STORE_PATH, &bytes)
+        .map_err(|e| format!("the boot disk did not take the settings file ({e})"))?;
+    let gpu_mode = next.gpu_mode;
+    let floor_mm = next.vr.floor_offset_mm;
+    *CONFIG.lock() = next;
+    GPU_MODE_PREF.store(gpu_mode.to_u8(), Ordering::Release);
+    VR_FLOOR_OFFSET_MM.store(i32::from(floor_mm), Ordering::Release);
+    Ok(())
 }
 
 pub fn update_and_save<F>(mutate: F) -> Result<SystemConfig, String>
@@ -332,11 +371,21 @@ pub fn apply_change(change: ConfigChange) -> Result<SystemConfig, String> {
 /// Takes a first guess as if the person had chosen it. A settings file that CranOS could not read stays
 /// as it is, so the guess then counts until the end of this run.
 pub fn guess(set: impl FnOnce(&mut SystemConfig)) {
-    set(&mut CONFIG.lock());
-    if KNOWN.load(Ordering::Relaxed)
-        && let Err(error) = persist_config(snapshot())
-    {
-        kprintln!("[config] CranOS cannot keep its first guess: {error}");
+    let encoded = {
+        let mut cfg = CONFIG.lock();
+        set(&mut cfg);
+        GPU_MODE_PREF.store(cfg.gpu_mode.to_u8(), Ordering::Release);
+        VR_FLOOR_OFFSET_MM.store(i32::from(cfg.vr.floor_offset_mm), Ordering::Release);
+        KNOWN.load(Ordering::Relaxed).then(|| cfg.encode().map_err(String::from))
+    };
+    if let Some(res) = encoded {
+        let saved = res.and_then(|bytes| {
+            fat32::save(STORE_PATH, &bytes)
+                .map_err(|e| format!("the boot disk did not take the settings file ({e})"))
+        });
+        if let Err(error) = saved {
+            kprintln!("[config] CranOS cannot keep its first guess: {error}");
+        }
     }
 }
 
@@ -348,8 +397,7 @@ pub fn save_audio_config(audio_cfg: cranos_runtime::audio::AudioConfig) -> Resul
         return Ok(());
     }
     next.audio = audio_cfg;
-    persist_config(next)?;
-    Ok(())
+    persist_config_in_place(next)
 }
 
 /// Persists updated VR stream preferences triggered from the in-headset CranVR menu or `/vr/stream`.
@@ -359,30 +407,46 @@ pub fn save_vr_stream(stream: StreamPreferences) -> Result<(), String> {
         return Ok(());
     }
     next.vr.stream = stream;
-    persist_config(next)?;
-    Ok(())
+    persist_config_in_place(next)
 }
 
 /// The home folders and the volumes of this computer. A container reads them and writes nothing.
 fn share_folders() -> Vec<ContainerMount> {
-    let mut shares: Vec<(String, String)> = Vec::new();
-    let mut homes = 0;
-    for volume in 0..ext4::volume_count() {
-        for entry in ext4::list_dir(&format!("vol{volume}:/home")).unwrap_or_default() {
-            if entry.is_dir && !entry.name.starts_with('.') && entry.name != "lost+found" && homes < 4 {
-                homes += 1;
-                let alias = if homes == 1 { "home".into() } else { format!("home{homes}") };
-                shares.push((alias, format!("/vol{volume}/home/{}", entry.name)));
+    let ext4_vols = ext4::volume_count();
+    let ntfs_vols = crate::ntfs::volume_count();
+    let mut mounts = Vec::with_capacity(ext4_vols + ntfs_vols + 5);
+    let mut push_valid = |alias: String, host_path: String| {
+        let mount = ContainerMount { alias, host_path, mode: MountMode::ReadOnly };
+        // The catalog has no form for some names, for example a name with a space.
+        if mount.validate().is_ok() {
+            mounts.push(mount);
+        }
+    };
+    let mut homes = 0usize;
+    let mut dir_path = String::with_capacity(16);
+    for volume in 0..ext4_vols {
+        dir_path.clear();
+        let _ = write!(dir_path, "vol{volume}:/home");
+        if let Ok(entries) = ext4::list_dir(&dir_path) {
+            for entry in entries {
+                if entry.is_dir
+                    && !entry.name.starts_with('.')
+                    && entry.name != "lost+found"
+                    && homes < 4
+                {
+                    homes += 1;
+                    let alias = if homes == 1 { String::from("home") } else { format!("home{homes}") };
+                    push_valid(alias, format!("/vol{volume}/home/{}", entry.name));
+                }
             }
         }
-        shares.push((format!("vol{volume}"), format!("/vol{volume}")));
+        push_valid(format!("vol{volume}"), format!("/vol{volume}"));
     }
-    shares.extend((0..crate::ntfs::volume_count()).map(|i| (format!("ntfs{i}"), format!("/ntfs{i}"))));
-    shares.push(("esp".into(), "/esp".into()));
-    let mode = MountMode::ReadOnly;
-    let mounts = shares.into_iter().map(|(alias, host_path)| ContainerMount { alias, host_path, mode });
-    // The catalog has no form for some names, for example a name with a space.
-    mounts.filter(|mount| mount.validate().is_ok()).collect()
+    for i in 0..ntfs_vols {
+        push_valid(format!("ntfs{i}"), format!("/ntfs{i}"));
+    }
+    push_valid(String::from("esp"), String::from("/esp"));
+    mounts
 }
 
 /// Scans live NVMe namespaces, verified GPT/raw/file-backed `CRANVOL1` home volumes,
@@ -552,7 +616,7 @@ pub fn register_installed_in_container(
     label: &str,
 ) -> Result<AddedToContainer, String> {
     let catalog = live_window::catalog();
-    let saved = snapshot();
+    let mut saved = snapshot();
     let mut next: Vec<Entry> = catalog.to_vec();
     let added = add_app_to_container(&mut next, &saved, target, program, label)?;
     if added.catalog_changed {
@@ -565,8 +629,7 @@ pub fn register_installed_in_container(
         }
         live_window::save_catalog_edit(next, None)?;
     }
-    let mut probe_cfg = snapshot();
-    if reconcile_promoted_container_config(&mut probe_cfg, &target.id, &added) {
+    if reconcile_promoted_container_config(&mut saved, &target.id, &added) {
         let old_id = target.id.clone();
         let added_for_cfg = added.clone();
         update_and_save(move |cfg| {
@@ -598,225 +661,78 @@ pub fn remove_container_entry(index: usize) -> Result<(), String> {
 
 /// The answer to `GET /config` and to each change of the settings.
 pub async fn status_reply() -> Result<String, String> {
-    Ok(format!("{}\n", status_json().await))
+    let mut out = status_json().await;
+    out.push('\n');
+    Ok(out)
 }
 
 async fn status_json() -> String {
     // A silent disk gives no homes and no images. The desktop goes on during the looks.
     let sizes = fat32::sizes_later().await;
     let images = look_later(ext4::discover_container_images).await;
-    let storage = look_later(|| storage_snapshot(images.clone(), sizes.clone())).await;
+    let mut storage = look_later(|| storage_snapshot(Vec::new(), sizes.clone())).await;
+    storage.discovered_images = images;
     let cfg = snapshot();
     let catalog = live_window::catalog();
+    let dock_apps = cfg.dock.programs();
+    let active_layouts = crate::keyboard::layouts();
+    let found_zone = crate::local_time::found_zone();
 
-    let disks_json: Vec<serde_json::Value> = storage
-        .disks
-        .iter()
-        .map(|d| {
-            serde_json::json!({
-                "disk": d.disk_idx,
-                "model": d.model,
-                "nsid": d.nsid,
-                "sector_size": d.sector_size,
-                "size_mib": d.size_mib,
-                "pci": format!("{:02x}:{:02x}.{}", d.pci_loc.0, d.pci_loc.1, d.pci_loc.2),
-            })
-        })
-        .collect();
-
-    let volumes_json: Vec<serde_json::Value> = storage
-        .volumes
-        .iter()
-        .map(|v| {
-            serde_json::json!({
-                "id": v.id_hex,
-                "disk": v.disk_idx,
-                "kind": v.kind,
-                "gpt_part": v.gpt_part,
-                "file_path": v.file_path,
-                "location": v.location,
-                "short_name": v.short_name,
-                "size_mib": v.size_mib,
-                "duplicate": v.duplicate,
-                "bound_apps": v.bound_apps,
-            })
-        })
-        .collect();
-
-    let images_json: Vec<serde_json::Value> = storage
-        .discovered_images
-        .iter()
-        .map(|img| {
-            serde_json::json!({
-                "image": img.image,
-                "path": img.path,
-                "size_mib": img.size_mib,
-                "programs": img.programs,
-                "has_home": img.has_home,
-                "has_audio": img.has_audio,
-                "has_vfs_ro": img.has_vfs_ro,
-                "has_venus_core": img.has_venus_core,
-                "has_vr_audio": img.has_vr_audio,
-            })
-        })
-        .collect();
-
-    let catalog_json: Vec<serde_json::Value> = catalog
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let key = container_key(entry);
-            let default_mode = if cfg.default_temporary(entry) {
-                "temporary"
-            } else {
-                "saved"
-            };
-            serde_json::json!({
-                "index": index,
-                "key": key,
-                "label": entry.label,
-                "image": entry.image(),
-                "program": entry.program(),
-                "has_home": entry.has_persistent_home(),
-                "home_id": entry.home.map(|id| id.to_hex()),
-                "home_dir": entry.home_dir,
-                "default_persistence": default_mode,
-                "override": cfg.container_persistence(&key).map(|p| p.as_str()),
-                "boot_on_start": cfg.boot_on_start(&BootApp::Container(key.clone())),
-                "web": entry.web,
-                "audio": entry.audio,
-                "vfs_ro": entry.vfs_ro,
-                "allow_grants": entry.allow_grants,
-                "clipboard_policy": entry.clipboard_policy.as_str(),
-                "keep_memory": entry.keep_memory,
-                "share_group": entry.share_group,
-                "mounts": entry.mounts.iter().map(|m| serde_json::json!({
-                    "alias": m.alias,
-                    "host_path": m.host_path,
-                    "mode": m.mode.as_str(),
-                })).collect::<Vec<_>>(),
-                "render": match entry.render {
-                    Some(Backend::Venus) => Some("venus"),
-                    Some(Backend::DirectGpu) => Some("direct"),
-                    Some(Backend::Hardware) => Some("gpu"),
-                    Some(Backend::Reference) => Some("cpu"),
-                    None => None,
-                },
-                "nvenc": entry.nvenc,
-                "vrbus": entry.vrbus,
-                "openvr": match entry.openvr {
-                    Some(OpenVrRuntime::OpenComposite) => Some("opencomposite"),
-                    Some(OpenVrRuntime::SteamVr) => Some("steamvr"),
-                    None => None,
-                },
-                "memory_mib": entry.memory_mib,
-                "vcpus": entry.vcpus,
-            })
-        })
-        .collect();
-
-    let prefs_json: Vec<serde_json::Value> = cfg
-        .containers
-        .iter()
-        .map(|c| {
-            let in_catalog = catalog.iter().any(|e| container_key(e) == c.key);
-            serde_json::json!({
-                "key": c.key,
-                "persistence": c.persistence.as_str(),
-                "in_catalog": in_catalog,
-            })
-        })
-        .collect();
-
-    let writable_json: Vec<serde_json::Value> = storage
-        .writable_volumes
-        .iter()
-        .map(|w| {
-            serde_json::json!({
-                "mount": w.mount,
-                "label": w.label,
-                "disk": w.disk_idx,
-                "part": w.part_num,
-                "free_mib": w.free_bytes >> 20,
-                "total_mib": w.total_bytes >> 20,
-            })
-        })
-        .collect();
-
-    let intents_json: Vec<serde_json::Value> = cfg
-        .intents
-        .iter()
-        .map(|b| {
-            serde_json::json!({
-                "media": b.media.mime(),
-                "verb": b.verb.as_str(),
-                "target": b.target.encode().unwrap_or_default(),
-            })
-        })
-        .collect();
-    let boot_apps_json: Vec<String> = cfg
-        .boot_apps
-        .iter()
-        .filter_map(|app| app.encode().ok())
-        .collect();
-    serde_json::json!({
-        "store_path": STORE_PATH,
-        "cranos_storage": {
-            "captures_root": storage.captures_root,
-            "screenshots_dir": storage.captures_root.as_ref().map(|r| format!("{r}/Pictures/Screenshots")),
-            "recordings_dir": storage.captures_root.as_ref().map(|r| format!("{r}/Videos/Recordings")),
-            "esp_free_mib": storage.esp_free_mib,
-            "esp_total_mib": storage.esp_total_mib,
-            "writable_volumes": writable_json,
+    let est_cap = 1536
+        + catalog.len() * 384
+        + storage.discovered_images.len() * 192
+        + storage.disks.len() * 128
+        + storage.volumes.len() * 192;
+    let mut out = String::with_capacity(est_cap);
+    let mut scratch = String::with_capacity(96);
+    write_system_config_json(
+        &mut out,
+        &mut scratch,
+        ConfigStatusView {
+            store_path: STORE_PATH,
+            cfg: &cfg,
+            dock_apps: &dock_apps,
+            catalog: &catalog,
+            found_zone,
+            active_layouts: &active_layouts,
+            captures_root: storage.captures_root.as_deref(),
+            esp_free_mib: storage.esp_free_mib,
+            esp_total_mib: storage.esp_total_mib,
+            writable_volumes: &storage.writable_volumes,
+            discovered_images: storage.discovered_images.iter().map(|img| ConfigImageRow {
+                image: &img.image,
+                path: &img.path,
+                size_mib: img.size_mib,
+                programs: &img.programs,
+                has_home: img.has_home,
+                has_audio: img.has_audio,
+                has_vfs_ro: img.has_vfs_ro,
+                has_venus_core: img.has_venus_core,
+                has_vr_audio: img.has_vr_audio,
+            }),
+            disks: storage.disks.iter().map(|d| ConfigDiskRow {
+                disk_idx: d.disk_idx,
+                model: &d.model,
+                nsid: d.nsid,
+                sector_size: d.sector_size,
+                size_mib: d.size_mib,
+                pci_loc: d.pci_loc,
+            }),
+            volumes: storage.volumes.iter().map(|v| ConfigVolumeRow {
+                id_hex: &v.id_hex,
+                kind: v.kind,
+                disk_idx: v.disk_idx,
+                gpt_part: v.gpt_part,
+                file_path: v.file_path.as_deref(),
+                location: &v.location,
+                short_name: &v.short_name,
+                size_mib: v.size_mib,
+                duplicate: v.duplicate,
+                bound_apps: &v.bound_apps,
+            }),
         },
-        "vr": {
-            "runtime": cfg.vr.runtime.as_str(),
-            "runtime_label": cfg.vr.runtime.label(),
-            "fps": cfg.vr.stream.refresh_hz,
-            "scale_pct": cfg.vr.stream.scale_pct,
-            "bitrate_mbps": cfg.vr.stream.bitrate_mbps,
-            "codec": codec_as_str(cfg.vr.stream.preferred_codec),
-            "predict_poses": cfg.vr.stream.predict_poses,
-            "floor_offset_mm": cfg.vr.floor_offset_mm,
-        },
-        "audio": {
-            "volume_pct": cfg.audio.volume_pct,
-            "muted": cfg.audio.muted,
-            "output_sink": cfg.audio.output_sink.as_str(),
-            "speakers_volume_pct": cfg.audio.speakers_volume_pct,
-            "speakers_muted": cfg.audio.speakers_muted,
-            "headset_volume_pct": cfg.audio.headset_volume_pct,
-            "headset_muted": cfg.audio.headset_muted,
-            "mic_enabled": cfg.audio.mic_enabled,
-            "mic_source": cfg.audio.mic_source.as_str(),
-        },
-        "desktop": {
-            "appearance": cfg.look.appearance.as_str(),
-            "accent": cfg.look.accent.as_str(),
-        },
-        "gpu": {
-            "mode": cfg.gpu_mode.as_str(),
-        },
-        "dock": cfg.dock.programs().iter().filter_map(|app| app.encode().ok()).collect::<Vec<_>>(),
-        "time": {
-            "zone": cfg.time.zone.map(Zone::name),
-            "found": crate::local_time::found_zone().map(Zone::name),
-            "clock": cfg.time.clock.as_str(),
-            "network": cfg.time.network,
-        },
-        "keyboard": {
-            "chosen": crate::keyboard::ids(&cfg.keyboard_layouts),
-            "layouts": crate::keyboard::ids(&crate::keyboard::layouts()),
-        },
-        "boot_apps": boot_apps_json,
-        "container_prefs": prefs_json,
-        "intents": intents_json,
-        "catalog": catalog_json,
-        "discovered_images": images_json,
-        "disks": disks_json,
-        "volumes": volumes_json,
-    })
-    .to_string()
+    );
+    out
 }
 
 /// Applies a validated JSON update to `/esp/CRANCFG.DAT` and syncs live VR runtime state.

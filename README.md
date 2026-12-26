@@ -95,7 +95,7 @@ The AMD tests ran on a Ryzen 9 3950X with 64 GiB of RAM and an RTX 2070 Mobile w
 | Guide | Scope |
 | :--- | :--- |
 | **[System Architecture (`docs/architecture.md`)](docs/architecture.md)** | Full-stack diagrams, GPU arbitration, Zygote container lifecycle, SVM + VT-x hypervisor, VFS/storage boundary, CranVR, Track F |
-| **[Boot Timing (`docs/boot-timing.md`)](docs/boot-timing.md)** · **[Kernel A/B Updates (`docs/kernel-updates.md`)](docs/kernel-updates.md)** | `CRANTSC2` boot stages, PCI/TSC telemetry, `Recovery A / Stable / Candidate B` (`CRANST01`) rollback |
+| **[Boot Timing (`docs/boot-timing.md`)](docs/boot-timing.md)** · **[Kernel A/B Updates (`docs/kernel-updates.md`)](docs/kernel-updates.md)** · **[Running Check (`docs/running-check.md`)](docs/running-check.md)** | `CRANTSC2` boot stages, PCI/TSC telemetry, `Recovery A / Stable / Candidate B` (`CRANST01`) rollback |
 | **[Linux Containers (`docs/linux-window.md`)](docs/linux-window.md)** · **[Homes (`docs/linux-homes.md`)](docs/linux-homes.md)** · **[Windows (`docs/windows.md`)](docs/windows.md)** | Arch/AUR/Chrome/Steam packaging (`arch_pkg.py`), `home_mark` caching, encrypted `base:@windows` |
 | **[Venus GPU Guests (`docs/venus-guest.md`)](docs/venus-guest.md)** · **[Guest Kernel (`docs/guest-kernel.md`)](docs/guest-kernel.md)** | `gpu-service` Venus Vulkan + Wine/DXVK + KMS path and embedded guest kernel builds |
 | **[Native Processes (`docs/processes.md`)](docs/processes.md)** · **[Rust Apps (`docs/rust-apps.md`)](docs/rust-apps.md)** · **[Scheduling (`docs/scheduling.md`)](docs/scheduling.md)** | Ring-3 `W^X+NX` apps, `rust_app` live sandbox/undo (`CRAPP`/`CRDAT`), presentation scheduling |

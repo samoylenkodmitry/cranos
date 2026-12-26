@@ -18,6 +18,9 @@ use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
 use cranos_runtime::program_note::{self, ProgramNote};
+use cranos_runtime::storage_vfs_hotpath::{
+    translate_extent_slices_into, write_snapshot_store_status_json,
+};
 use cranos_runtime::store_keys::Id;
 use cranos_runtime::vm_snapshot::{
     SNAPSHOT_STORE_INDEX_BYTES, SnapshotManifest, SnapshotPrefetch, SnapshotStoreIndex,
@@ -136,31 +139,9 @@ impl Drop for IndexTurn {
 
 impl StoreBacking {
     fn translate_slices(&self, offset: u64, len: usize) -> Option<Vec<(u64, usize)>> {
-        let end = offset.checked_add(len as u64)?;
-        if end > self.capacity {
-            return None;
-        }
-        let mut out = Vec::new();
-        let mut cur = offset;
-        let mut rem = len;
-        let extents = &self.claim.extents;
-        let mut idx = extents.partition_point(|e| e.log_start.saturating_add(e.len) <= cur);
-        while rem > 0 {
-            let ext = extents.get(idx)?;
-            if cur < ext.log_start || cur >= ext.log_start.saturating_add(ext.len) {
-                return None;
-            }
-            let in_ext = cur - ext.log_start;
-            let avail = (ext.len - in_ext) as usize;
-            let take = rem.min(avail);
-            out.push((ext.phys_start.checked_add(in_ext)?, take));
-            cur = cur.checked_add(take as u64)?;
-            rem -= take;
-            if in_ext + (take as u64) == ext.len {
-                idx += 1;
-            }
-        }
-        Some(out)
+        let mut out = Vec::with_capacity(1);
+        translate_extent_slices_into(&self.claim.extents, self.capacity, offset, len, &mut out)
+            .then_some(out)
     }
 
     fn read(&self, offset: u64, len: usize) -> Result<nvme::Job, &'static str> {
@@ -410,10 +391,18 @@ pub fn step_prefetch() -> Option<String> {
         }
     }
     let load = current.as_mut()?;
-    let app_key = load.app_key.clone();
+    let mut key_buf = [0u8; 128];
+    let key_bytes = load.app_key.as_bytes();
+    let key_heap = (key_bytes.len() > key_buf.len()).then(|| load.app_key.clone());
+    let key_ref: &str = if let Some(ref heap) = key_heap {
+        heap.as_str()
+    } else {
+        key_buf[..key_bytes.len()].copy_from_slice(key_bytes);
+        core::str::from_utf8(&key_buf[..key_bytes.len()]).unwrap_or("")
+    };
     // Skip old manifests before the load gets RAM. A start checks the current image.
     let ended = load.step(false, &|manifest| {
-        manifest.platform.as_ref().is_some_and(|p| p.app_key == app_key && p.image.has_identity())
+        manifest.platform.as_ref().is_some_and(|p| p.app_key == key_ref && p.image.has_identity())
     });
     match ended {
         Ok(true) => {}
@@ -429,6 +418,7 @@ pub fn step_prefetch() -> Option<String> {
     drop(current);
     let total_ms = crate::cpu::now_nanos().saturating_sub(state.started_ns) / 1_000_000;
     let (mib, most) = (state.mib().1, state.most());
+    let app_key = state.app_key.clone();
     let snap = state.finish()?;
     PREFETCH_BYTES_USED.fetch_add(mib << 20, Ordering::Relaxed);
     crate::kprintln!(
@@ -753,29 +743,13 @@ pub fn home_seq(app_key: &str) -> Option<u64> {
 /// JSON summary of persisted slots in `vol0:/cranos/snapshots.img` for `/vm/snapshots`.
 pub fn status_json() -> String {
     let wipes = wipe::is_due();
-    let open = close::open_copies().map_or_else(|| String::from("null"), |count| format!("{count}"));
+    let open = close::open_copies();
     let mut guard = STORE.lock();
     let Some(store) = ensure_store_open(&mut guard) else {
         return create::unmounted_status_json();
     };
-    let mut items = Vec::with_capacity(store.index.slots.len());
-    for s in &store.index.slots {
-        items.push(format!(
-            "{{\"app_key\":{:?},\"prepared\":{},\"mib\":{},\"chunks\":{},\"vcpus\":{},\"image_size\":{},\"home_write_seq\":{},\"generation\":{}}}",
-            s.app_key,
-            store.index.is_prepared(&s.app_key),
-            s.byte_len >> 20,
-            s.chunk_count,
-            s.vcpu_count,
-            s.image_size,
-            s.home_write_seq,
-            s.generation,
-        ));
-    }
-    format!(
-        "{{\"mounted\":true,\"capacity_mib\":{},\"seq\":{},\"wipes\":{wipes},\"open_copies\":{open},\"slots\":[{}]}}",
-        store.capacity >> 20,
-        store.index.seq,
-        items.join(",")
-    )
+    let est = 128 + store.index.slots.len().saturating_mul(160);
+    let mut out = String::with_capacity(est);
+    write_snapshot_store_status_json(&mut out, store.capacity, &store.index, wipes, open);
+    out
 }

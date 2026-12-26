@@ -14,10 +14,16 @@
 //!   and `TSC` pools, invalidates texture/sampler caches, binds pipeline state, runs a
 //!   hardware `64x64` `RGBA8` `CLEAR_SURFACE`, and verifies every pixel over DMA readback.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use cranos_runtime::gpu_audio_session_hotpath::{
+    ClearProbeView, TriangleProbeView, TuringClearPitchDesc, TuringPipelineDesc, WgslProbeView,
+    encode_shader_stage_blob_into, encode_turing_clear_color_pitch_into,
+    encode_turing_pipeline_state_into, write_nvgpu_3d_clear_probe_json_into,
+    write_nvgpu_3d_triangle_probe_json_into, write_nvgpu_3d_wgsl_probe_json_into,
+};
 
 use crate::nvgpu_3d_shaders;
 use crate::nvgpu_exec::{self, ComputeState, nvm_hdr};
@@ -769,14 +775,19 @@ pub fn upload_shader_stage(
     hdr: &[u32; 32],
     code: &[u8],
 ) -> Result<(), String> {
+    const STACK_STAGE_BYTES: usize = 4096;
     let padded_code = (code.len() + 127) & !127;
-    let mut blob = Vec::with_capacity(128 + padded_code);
-    for w in hdr {
-        blob.extend_from_slice(&w.to_le_bytes());
+    let total = 128 + padded_code;
+    if total <= STACK_STAGE_BYTES {
+        let mut stack_blob = [0u8; STACK_STAGE_BYTES];
+        let written = encode_shader_stage_blob_into(hdr, code, &mut stack_blob)
+            .expect("stack shader stage fits within 4096 bytes");
+        return st.upload_bytes_to_vram(dst_va, &stack_blob[..written]);
     }
-    blob.extend_from_slice(code);
-    blob.resize(128 + padded_code, 0);
-    st.upload_bytes_to_vram(dst_va, &blob)
+    let mut blob = vec![0u8; total];
+    let written = encode_shader_stage_blob_into(hdr, code, &mut blob)
+        .expect("heap shader stage fits exact length");
+    st.upload_bytes_to_vram(dst_va, &blob[..written])
 }
 
 /// Emits shared GR-channel `0xC5C0` + `0xC597` shader local memory state matching Mesa NVK
@@ -1070,27 +1081,22 @@ pub fn clear_color_target_pitch(
     extra_setup: Option<&[u32]>,
 ) -> Result<u32, String> {
     st.ensure_turing_3d()?;
-    let mut pb = Vec::with_capacity(64);
-    if let Some(setup) = extra_setup {
-        pb.extend_from_slice(setup);
+    let setup = extra_setup.unwrap_or(&[]);
+    let desc = TuringClearPitchDesc {
+        dst_va,
+        width,
+        height,
+        pitch_bytes,
+        rgba,
+    };
+    let mut stack_pb = [0u32; 128];
+    if let Some(len) = encode_turing_clear_color_pitch_into(desc, setup, &mut stack_pb) {
+        return st.submit_gr_sync(&stack_pb[..len], 2000, "turing_3d_clear");
     }
-    emit_bind_color_target_pitch(&mut pb, dst_va, width, height, pitch_bytes);
-    pb.extend_from_slice(&[
-        nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_SET_COLOR_CLEAR_VALUE_0, 4),
-        rgba[0].to_bits(),
-        rgba[1].to_bits(),
-        rgba[2].to_bits(),
-        rgba[3].to_bits(),
-        nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
-        (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5), // R|G|B|A, MRT 0
-        nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
-        0,
-        nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
-        0,
-    ]);
-    st.submit_gr_sync(&pb, 2000, "turing_3d_clear")
+    let mut pb = vec![0u32; setup.len() + 28];
+    let len = encode_turing_clear_color_pitch_into(desc, setup, &mut pb)
+        .expect("heap clear pushbuffer fits exact length");
+    st.submit_gr_sync(&pb[..len], 2000, "turing_3d_clear")
 }
 
 /// Full RGBA8 clear on a fixed driver allocation. Never send partial data
@@ -1107,15 +1113,24 @@ pub fn clear_guest_texture(width: u32, height: u32, color: [u8; 4], pixels: &mut
             return Err(String::from("copy engine busy"));
         }
         let va = st.guest_target_va;
-        let mut setup = Vec::with_capacity(64);
-        GraphicsPipelineState {
-            width, height, alpha_blend: false, depth_test: false, depth_write: false, msaa_mode: 0,
-        }.emit_pushbuffer(&mut setup);
+        let mut setup = [0u32; 32];
+        let setup_len = encode_turing_pipeline_state_into(
+            TuringPipelineDesc {
+                width,
+                height,
+                alpha_blend: false,
+                depth_test: false,
+                depth_write: false,
+                msaa_mode: 0,
+            },
+            &mut setup,
+        )
+        .expect("pipeline state fits in 32 words");
         let rgba = color.map(|v| f32::from(v) / 255.0);
-        clear_color_target_pitch(st, va, width, height, width * 4, rgba, Some(&setup))?;
+        clear_color_target_pitch(st, va, width, height, width * 4, rgba, Some(&setup[..setup_len]))?;
         st.download_bytes_from_vram(va, pixels)
     });
-    result.is_ok() && pixels.chunks_exact(4).all(|p| p == color)
+    result.is_ok() && pixels.as_chunks::<4>().0.iter().all(|p| *p == color)
 }
 
 /// End-to-end hardware test inside `GOP_VRAM_RESERVE` (`0 MiB` LLM cost):
@@ -1192,16 +1207,25 @@ pub fn run_clear_and_tex_probe() -> Result<String, String> {
 
     let mut mismatches = 0usize;
     let first = [readback[0], readback[1], readback[2], readback[3]];
-    for px in readback.chunks_exact(4) {
-        if px != want {
+    for px in readback.as_chunks::<4>().0 {
+        if *px != want {
             mismatches += 1;
         }
     }
-    let exact = mismatches == 0;
-    Ok(format!(
-        "{{\"ok\":{},\"class\":\"0xC597\",\"size\":\"{}x{}\",\"tic_entries\":2,\"tsc_entries\":2,\"sem\":{},\"first_rgba\":[{},{},{},{}],\"want_rgba\":[{},{},{},{}],\"mismatches\":{},\"llm_vram_mib\":0}}\n",
-        exact, W, H, sem, first[0], first[1], first[2], first[3], want[0], want[1], want[2], want[3], mismatches
-    ))
+    let mut out = String::with_capacity(192);
+    write_nvgpu_3d_clear_probe_json_into(
+        &mut out,
+        &ClearProbeView {
+            ok: mismatches == 0,
+            width: W,
+            height: H,
+            sem,
+            first_rgba: first,
+            want_rgba: want,
+            mismatches,
+        },
+    );
+    Ok(out)
 }
 
 fn px_at(buf: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
@@ -1286,9 +1310,9 @@ pub fn run_triangle_probe() -> Result<String, String> {
         st.upload_bytes_to_vram(vb_va, &vb_bytes)?;
         st.upload_bytes_to_vram(ubo_va, &ubo_bytes)?;
 
-        // Pass 1: `TRI_VS` (`gl_VertexIndex`) + `TRI_FS` (staged syncs isolate any fault immediately).
-        let mut pb_ctx = Vec::with_capacity(128);
-        emit_init_3d_context(&mut pb_ctx);
+        // Pass 1: `TRI_VS` (`gl_VertexIndex`) + `TRI_FS` (reuse one pushbuffer across staged syncs).
+        let mut pb = Vec::with_capacity(256);
+        emit_init_3d_context(&mut pb);
         GraphicsPipelineState {
             width: W,
             height: H,
@@ -1297,9 +1321,9 @@ pub fn run_triangle_probe() -> Result<String, String> {
             depth_write: false,
             msaa_mode: 0,
         }
-        .emit_pushbuffer(&mut pb_ctx);
-        emit_bind_color_target_pitch(&mut pb_ctx, rt1_va, W, H, PITCH);
-        pb_ctx.extend_from_slice(&[
+        .emit_pushbuffer(&mut pb);
+        emit_bind_color_target_pitch(&mut pb, rt1_va, W, H, PITCH);
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_SET_CLEAR_SURFACE_CONTROL, 1),
             0,
             nvm_hdr(SUBC_3D, NVC597_SET_COLOR_CLEAR_VALUE_0, 4),
@@ -1311,71 +1335,71 @@ pub fn run_triangle_probe() -> Result<String, String> {
             0x3C,
         ]);
         // Submit verified baseline 3D context + clear in a single batch.
-        st.submit_gr_sync(&pb_ctx, 2000, "turing_3d_tri_ctx")?;
+        st.submit_gr_sync(&pb, 2000, "turing_3d_tri_ctx")?;
 
-        let mut pb_bind = Vec::with_capacity(40);
-        pb_bind.extend_from_slice(&[
+        pb.clear();
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
             INV_SHADER_ALL,
         ]);
         emit_bind_shader_stage(
-            &mut pb_bind,
+            &mut pb,
             SHADER_TYPE_VERTEX,
             BIND_GROUP_VERTEX,
             vs_tri_va,
             nvgpu_3d_shaders::TRI_VS_NUM_GPRS,
         );
         emit_bind_shader_stage(
-            &mut pb_bind,
+            &mut pb,
             SHADER_TYPE_PIXEL,
             BIND_GROUP_PIXEL,
             fs_tri_va,
             nvgpu_3d_shaders::TRI_FS_NUM_GPRS,
         );
-        st.submit_gr_sync(&pb_bind, 2000, "turing_3d_tri_bind")?;
+        st.submit_gr_sync(&pb, 2000, "turing_3d_tri_bind")?;
 
-        let mut pb_draw = Vec::with_capacity(24);
-        emit_draw_arrays(&mut pb_draw, BEGIN_OP_TRIANGLES, 0, 3);
-        pb_draw.extend_from_slice(&[
+        pb.clear();
+        emit_draw_arrays(&mut pb, BEGIN_OP_TRIANGLES, 0, 3);
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
             0,
             nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
             0,
         ]);
-        let s1 = st.submit_gr_sync(&pb_draw, 2000, "turing_3d_tri_vid_draw")?;
+        let s1 = st.submit_gr_sync(&pb, 2000, "turing_3d_tri_vid_draw")?;
         st.download_bytes_from_vram(rt1_va, &mut rt1)?;
 
         // Pass 2: `VB_UBO_VS` (vertex stream 0 + `cbuf[2]` UBO) + `TRI_FS`.
-        let mut pb2 = Vec::with_capacity(128);
-        emit_bind_color_target_pitch(&mut pb2, rt2_va, W, H, PITCH);
-        pb2.extend_from_slice(&[
+        pb.clear();
+        emit_bind_color_target_pitch(&mut pb, rt2_va, W, H, PITCH);
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_CLEAR_SURFACE, 1),
             0x3C,
             nvm_hdr(SUBC_3D, NVC597_INVALIDATE_SHADER_CACHES_NO_WFI, 1),
             INV_SHADER_ALL,
         ]);
-        emit_bind_vertex_stream(&mut pb2, 0, vb_va, vb_bytes.len() as u32, 24);
-        pb2.extend_from_slice(&[
+        emit_bind_vertex_stream(&mut pb, 0, vb_va, vb_bytes.len() as u32, 24);
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_SET_VERTEX_ATTRIBUTE_A_0, 2),
             encode_vertex_attr(0, 0, ATTR_FMT_R32_G32, ATTR_NUM_FLOAT),
             encode_vertex_attr(0, 8, ATTR_FMT_R32_G32_B32_A32, ATTR_NUM_FLOAT),
         ]);
-        emit_bind_cbuf(&mut pb2, BIND_GROUP_VERTEX, 2, ubo_va, 256);
+        emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 2, ubo_va, 256);
         emit_bind_shader_stage(
-            &mut pb2,
+            &mut pb,
             SHADER_TYPE_VERTEX,
             BIND_GROUP_VERTEX,
             vs_vb_va,
             nvgpu_3d_shaders::VB_UBO_VS_NUM_GPRS,
         );
-        emit_draw_arrays(&mut pb2, BEGIN_OP_TRIANGLES, 0, 3);
-        pb2.extend_from_slice(&[
+        emit_draw_arrays(&mut pb, BEGIN_OP_TRIANGLES, 0, 3);
+        pb.extend_from_slice(&[
             nvm_hdr(SUBC_3D, NVC597_FLUSH_PENDING_WRITES, 1),
             0,
             nvm_hdr(SUBC_3D, NVC597_WAIT_FOR_IDLE, 1),
             0,
         ]);
-        let s2 = st.submit_gr_sync(&pb2, 2000, "turing_3d_tri_vb_ubo")?;
+        let s2 = st.submit_gr_sync(&pb, 2000, "turing_3d_tri_vb_ubo")?;
         st.download_bytes_from_vram(rt2_va, &mut rt2)?;
         Ok((s1, s2))
     })?;
@@ -1385,10 +1409,12 @@ pub fn run_triangle_probe() -> Result<String, String> {
     let near_r = px_at(&rt1, W, 12, 54);
     let near_g = px_at(&rt1, W, 52, 54);
     let near_b = px_at(&rt1, W, 32, 12);
-    let shaded_px = rt1.chunks_exact(4).filter(|p| *p != bg_u8).count();
+    let shaded_px = rt1.as_chunks::<4>().0.iter().filter(|p| **p != bg_u8).count();
     let vb_diffs = rt1
-        .chunks_exact(4)
-        .zip(rt2.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rt2.as_chunks::<4>().0.iter())
         .filter(|(a, b)| a != b)
         .count();
     let ok = corner == bg_u8
@@ -1400,21 +1426,25 @@ pub fn run_triangle_probe() -> Result<String, String> {
         && near_b[2] > near_b[0]
         && near_b[2] > near_b[1]
         && vb_diffs == 0;
-    Ok(format!(
-        "{{\"ok\":{},\"class\":\"0xC597\",\"compiler\":\"mesa-nak-26.0.1\",\"sm\":75,\"size\":\"{}x{}\",\"sem_vid\":{},\"sem_vb_ubo\":{},\"shaded_px\":{},\"vb_ubo_diffs\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"near_r\":[{},{},{},{}],\"near_g\":[{},{},{},{}],\"near_b\":[{},{},{},{}],\"llm_vram_mib\":0}}\n",
-        ok,
-        W,
-        H,
-        sem1,
-        sem2,
-        shaded_px,
-        vb_diffs,
-        corner[0], corner[1], corner[2], corner[3],
-        center[0], center[1], center[2], center[3],
-        near_r[0], near_r[1], near_r[2], near_r[3],
-        near_g[0], near_g[1], near_g[2], near_g[3],
-        near_b[0], near_b[1], near_b[2], near_b[3],
-    ))
+    let mut out = String::with_capacity(320);
+    write_nvgpu_3d_triangle_probe_json_into(
+        &mut out,
+        &TriangleProbeView {
+            ok,
+            width: W,
+            height: H,
+            sem_vid: sem1,
+            sem_vb_ubo: sem2,
+            shaded_px,
+            vb_ubo_diffs: vb_diffs,
+            corner,
+            center,
+            near_r,
+            near_g,
+            near_b,
+        },
+    );
+    Ok(out)
 }
 
 /// Runs Cranpose's verbatim production `runtime_shader_prelude.wgsl::fullscreen_vs` and
@@ -1556,23 +1586,37 @@ pub fn run_cranpose_wgsl_probe() -> Result<String, String> {
     let c_br = px_at(&dst_px, W, 63, 63);
     let left = px_at(&dst_px, W, 20, 32);
     let right = px_at(&dst_px, W, 44, 32);
-    let masked_px = dst_px.chunks_exact(4).filter(|p| *p == [0, 0, 0, 0]).count();
-    let opaque_px = dst_px.chunks_exact(4).filter(|p| p[3] == 255).count();
+    let masked_px = dst_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| **p == [0, 0, 0, 0])
+        .count();
+    let opaque_px = dst_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|p| p[3] == 255)
+        .count();
     let ok = c_tl == [0, 0, 0, 0]
         && c_br == [0, 0, 0, 0]
         && left == orange
         && right == cyan
         && masked_px > 200
         && opaque_px > 3400;
-    Ok(format!(
-        "{{\"ok\":{},\"shader\":\"cranpose/rounded_alpha_mask.wgsl\",\"indexed\":true,\"txq_and_bindless_tmu\":true,\"sem\":{},\"opaque_px\":{},\"masked_px\":{},\"corner_tl\":[{},{},{},{}],\"corner_br\":[{},{},{},{}],\"left\":[{},{},{},{}],\"right\":[{},{},{},{}],\"llm_vram_mib\":0}}\n",
-        ok,
-        sem,
-        opaque_px,
-        masked_px,
-        c_tl[0], c_tl[1], c_tl[2], c_tl[3],
-        c_br[0], c_br[1], c_br[2], c_br[3],
-        left[0], left[1], left[2], left[3],
-        right[0], right[1], right[2], right[3],
-    ))
+    let mut out = String::with_capacity(320);
+    write_nvgpu_3d_wgsl_probe_json_into(
+        &mut out,
+        &WgslProbeView {
+            ok,
+            sem,
+            opaque_px,
+            masked_px,
+            corner_tl: c_tl,
+            corner_br: c_br,
+            left,
+            right,
+        },
+    );
+    Ok(out)
 }

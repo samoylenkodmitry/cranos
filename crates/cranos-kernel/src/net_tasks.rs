@@ -7,13 +7,19 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::task::Poll;
 
+use cranos_runtime::kernel_apps_bridge_hotpath::{
+    write_json_error_joined_loose_into, write_json_error_strict_into, write_ntp_endpoint_into,
+    write_ntp_host_into, write_web_fetch_json_into,
+};
 use cranos_runtime::net_tasks::{BoundedTaskQueue, NetTaskSlot};
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::sntp::{self, Judge, NtpTarget, SntpSample, SntpSchedule, Verdict};
+use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranos_runtime::user_message::NetFailure;
 
 use crate::{
-    app_installer, cpu, desktop, fat32, kprintln, local_time, net, openai, system_config, tools,
-    ui::UiShared, ui_kit, web,
+    app_installer, cpu, desktop, fat32, kprintln, local_time, net, system_config, ui::UiShared,
+    ui_kit, web,
 };
 
 const MAX_CONCURRENT_HTTP_JOBS: usize = 8;
@@ -250,8 +256,22 @@ impl NetTasks {
                         let ms = cpu::now_nanos().saturating_sub(started_ns) / 1_000_000;
                         let mut s = shared.borrow_mut();
                         s.web.status = match code {
-                            200..300 => format!("Loaded in {ms} ms"),
-                            _ => format!("The site answered with the error {code}"),
+                            200..300 => {
+                                let mut buf = String::with_capacity(28);
+                                buf.push_str("Loaded in ");
+                                push_u64_dec(&mut buf, ms);
+                                buf.push_str(" ms");
+                                buf
+                            }
+                            _ => {
+                                let mut buf = String::with_capacity(44);
+                                write_prefixed_u64_into(
+                                    &mut buf,
+                                    "The site answered with the error ",
+                                    u64::from(code),
+                                );
+                                buf
+                            }
                         };
                         s.web.page_url = final_url;
                         s.web.page_text = md;
@@ -300,84 +320,90 @@ impl NetTasks {
         self.http_jobs
             .retain_keys(|&(conn_idx, token)| net::http_conn_waiting(conn_idx, token));
 
-        for ((conn_idx, token), outcome) in self.http_jobs.poll_all() {
-            match outcome {
-                HttpJobOutcome::Json(result) => {
-                    let body = result.unwrap_or_else(|why| format!("{{\"ok\":false,\"error\":{why:?}}}\n"));
-                    net::finish_http_response_for(conn_idx, token, "200 OK", "application/json", body.as_bytes());
-                }
-                HttpJobOutcome::WebSearch { query, result } => {
-                    let (status, body) = match result {
-                        Ok((results, note)) => {
-                            ("200 OK", web::format_results_json(&query, &note, &results))
-                        }
-                        Err(e) => (
-                            "502 Bad Gateway",
-                            format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                openai::json_escape_strict(&e)
-                            ),
-                        ),
-                    };
-                    net::finish_http_response_for(
-                        conn_idx,
-                        token,
-                        status,
-                        "application/json",
-                        body.as_bytes(),
-                    );
-                }
-                HttpJobOutcome::WebFetch { result } => {
-                    let (status, body) = match result {
-                        Ok((code, final_url, md)) => (
-                            "200 OK",
-                            format!(
-                                "{{\"ok\":true,\"status\":{},\"url\":\"{}\",\"content\":\"{}\"}}\n",
-                                code,
-                                openai::json_escape_strict(&final_url),
-                                openai::json_escape_strict(&md),
-                            ),
-                        ),
-                        Err(e) => (
-                            "502 Bad Gateway",
-                            format!(
-                                "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                                openai::json_escape_strict(&e)
-                            ),
-                        ),
-                    };
-                    net::finish_http_response_for(
-                        conn_idx,
-                        token,
-                        status,
-                        "application/json",
-                        body.as_bytes(),
-                    );
-                }
-                HttpJobOutcome::AppSearch {
-                    query,
-                    hits,
-                    errors,
-                } => {
-                    if hits.is_empty() && !errors.is_empty() {
-                        let msg = errors.join("; ");
-                        let body = format!(
-                            "{{\"ok\":false,\"error\":\"{}\"}}\n",
-                            tools::json_escape(&msg)
-                        );
-                        net::finish_http_response_for(
-                            conn_idx,
-                            token,
-                            "502 Bad Gateway",
-                            "application/json",
-                            body.as_bytes(),
-                        );
-                    } else {
-                        app_installer::answer_search(net::HttpClient { conn_idx, token }, query, hits, errors);
+        self.http_jobs.poll_each(|(conn_idx, token), outcome| match outcome {
+            HttpJobOutcome::Json(result) => {
+                let body = match result {
+                    Ok(body) => body,
+                    Err(why) => {
+                        let mut buf = String::with_capacity(28 + why.len());
+                        write_json_error_strict_into(&mut buf, &why);
+                        buf
                     }
+                };
+                net::finish_http_response_for(
+                    conn_idx,
+                    token,
+                    "200 OK",
+                    "application/json",
+                    body.as_bytes(),
+                );
+            }
+            HttpJobOutcome::WebSearch { query, result } => {
+                let (status, body) = match result {
+                    Ok((results, note)) => {
+                        ("200 OK", web::format_results_json(&query, &note, &results))
+                    }
+                    Err(e) => {
+                        let mut buf = String::with_capacity(28 + e.len());
+                        write_json_error_strict_into(&mut buf, &e);
+                        ("502 Bad Gateway", buf)
+                    }
+                };
+                net::finish_http_response_for(
+                    conn_idx,
+                    token,
+                    status,
+                    "application/json",
+                    body.as_bytes(),
+                );
+            }
+            HttpJobOutcome::WebFetch { result } => {
+                let (status, body) = match result {
+                    Ok((code, final_url, md)) => {
+                        let mut buf = String::with_capacity(48 + final_url.len() + md.len());
+                        write_web_fetch_json_into(&mut buf, code, &final_url, &md);
+                        ("200 OK", buf)
+                    }
+                    Err(e) => {
+                        let mut buf = String::with_capacity(28 + e.len());
+                        write_json_error_strict_into(&mut buf, &e);
+                        ("502 Bad Gateway", buf)
+                    }
+                };
+                net::finish_http_response_for(
+                    conn_idx,
+                    token,
+                    status,
+                    "application/json",
+                    body.as_bytes(),
+                );
+            }
+            HttpJobOutcome::AppSearch {
+                query,
+                hits,
+                errors,
+            } => {
+                if hits.is_empty() && !errors.is_empty() {
+                    let est: usize = errors.iter().map(|e| e.len() + 2).sum();
+                    let mut body = String::with_capacity(28 + est);
+                    write_json_error_joined_loose_into(&mut body, &errors);
+                    net::finish_http_response_for(
+                        conn_idx,
+                        token,
+                        "502 Bad Gateway",
+                        "application/json",
+                        body.as_bytes(),
+                    );
+                } else {
+                    app_installer::answer_search(
+                        net::HttpClient { conn_idx, token },
+                        query,
+                        hits,
+                        errors,
+                    );
                 }
             }
-        }
+        });
         local_time::follow_hardware_clock();
         self.poll_sntp(shared);
     }
@@ -453,19 +479,15 @@ impl NetTasks {
 }
 
 fn format_ntp_endpoint(ip: [u8; 4], port: u16) -> String {
-    if port == sntp::DEFAULT_PORT {
-        format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])
-    } else {
-        format!("{}.{}.{}.{}:{port}", ip[0], ip[1], ip[2], ip[3])
-    }
+    let mut out = String::with_capacity(22);
+    write_ntp_endpoint_into(&mut out, ip, port, sntp::DEFAULT_PORT);
+    out
 }
 
 fn format_ntp_host(host: &str, port: u16) -> String {
-    if port == sntp::DEFAULT_PORT {
-        String::from(host)
-    } else {
-        format!("{host}:{port}")
-    }
+    let mut out = String::with_capacity(host.len() + 6);
+    write_ntp_host_into(&mut out, host, port, sntp::DEFAULT_PORT);
+    out
 }
 
 /// The server of the local network, then the public ones.

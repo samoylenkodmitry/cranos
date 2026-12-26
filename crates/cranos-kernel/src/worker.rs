@@ -4,17 +4,17 @@
 //! adding `INT 0x81` host syscalls, dynamic anonymous `mmap`/`munmap`, `FS_BASE` TLS,
 //! scoped workspace file I/O, bounded recursive child spawning, and leak-free drop cancellation.
 
-use alloc::{
-    boxed::Box,
-    format,
-    string::{String, ToString},
-    vec,
-    vec::Vec,
-};
+use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
 use core::arch::asm;
+use core::fmt::Write as _;
 
 use cranos_runtime::driver_sdk::GrantTable;
 use cranos_runtime::driver_service::ServiceChannel;
+use cranos_runtime::kernel_aux_hotpath::{
+    WorkerCompletedView, WorkerStatsView, encode_environ_into, format_cwd_stack,
+    write_worker_completed_status_json_into, write_worker_error_status_json_into,
+    write_worker_stats_json_into,
+};
 use cranos_runtime::process::BASE;
 use cranos_runtime::service_ipc::{SERVICE_IPC_HEADER_LEN, SERVICE_IPC_MAX_FRAME};
 use cranos_runtime::worker::{
@@ -37,6 +37,9 @@ use crate::{cpu, sandbox, smp};
 
 const EXIT_TRAMPOLINE_VA: u64 = BASE + PAGE as u64;
 const MAX_IO_CHUNK: usize = 1024 * 1024;
+const IO_SCRATCH_RETAIN_CAP: usize = 64 * 1024;
+const STACK_READ_BUF_LEN: usize = 4096;
+const STACK_RANDOM_BUF_LEN: usize = 256;
 const MAX_SPAWN_REQ_BYTES: usize = 64 * 1024;
 const DEFAULT_TIME_BUDGET_NS: u64 = 15_000_000_000;
 const WORKER_SLICE_MS: u64 = 5;
@@ -142,6 +145,7 @@ pub struct HeadlessProcess {
     stdin_cursor: usize,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    io_scratch: Vec<u8>,
     next_mmap_va: u64,
     memory_limit: usize,
     budget: ExecutionBudget,
@@ -248,6 +252,7 @@ impl HeadlessProcess {
             stdin_cursor: 0,
             stdout: Vec::new(),
             stderr: Vec::new(),
+            io_scratch: Vec::new(),
             next_mmap_va: WORKER_MMAP_BASE,
             memory_limit: cfg.memory_limit,
             budget: ExecutionBudget::BoundedNs(cfg.time_budget_ns),
@@ -451,8 +456,16 @@ impl HeadlessProcess {
             return Err(ENAMETOOLONG);
         }
         let raw = self.space.read_user(ptr, len).ok_or(EFAULT)?;
-        let text = core::str::from_utf8(&raw).map_err(|_| EINVAL)?;
-        Ok(text.to_string())
+        String::from_utf8(raw).map_err(|_| EINVAL)
+    }
+
+    #[inline]
+    fn trim_io_scratch(&mut self) {
+        if self.io_scratch.capacity() > IO_SCRATCH_RETAIN_CAP {
+            self.io_scratch = Vec::new();
+        } else {
+            self.io_scratch.clear();
+        }
     }
 
     fn read_scoped_path(&self, ptr: u64, len: u64) -> Result<String, i64> {
@@ -485,23 +498,26 @@ impl HeadlessProcess {
                     let needed = SPAWN_REPLY_HEADER
                         .saturating_add(child_out.stdout.len())
                         .saturating_add(child_out.stderr.len());
-                    let mut buf = vec![0u8; completed.out_cap.min(needed)];
-                    match encode_spawn_reply(
+                    let buf_len = completed.out_cap.min(needed);
+                    self.io_scratch.resize(buf_len, 0);
+                    let res = match encode_spawn_reply(
                         child_out.exit_code,
                         child_out.fault_vector.unwrap_or(0) as u32,
                         &child_out.stdout,
                         &child_out.stderr,
-                        &mut buf,
+                        &mut self.io_scratch,
                     ) {
                         Ok(n) => {
-                            if self.space.write_user(completed.out_ptr, &buf[..n]) {
+                            if self.space.write_user(completed.out_ptr, &self.io_scratch[..n]) {
                                 n as i64
                             } else {
                                 EFAULT
                             }
                         }
                         Err(e) => e,
-                    }
+                    };
+                    self.trim_io_scratch();
+                    res
                 };
                 self.context.set_syscall_return(reply);
             }
@@ -621,16 +637,32 @@ impl HeadlessProcess {
                     }
                     FD_STDOUT | FD_STDERR => EBADF,
                     fd => {
-                        let mut tmp = vec![0u8; cap];
-                        match self.fds.read(workspace, fd, &mut tmp) {
-                            Ok(n) => {
-                                if self.space.write_user(a1, &tmp[..n]) {
-                                    n as i64
-                                } else {
-                                    EFAULT
+                        if cap <= STACK_READ_BUF_LEN {
+                            let mut tmp = [0u8; STACK_READ_BUF_LEN];
+                            match self.fds.read(workspace, fd, &mut tmp[..cap]) {
+                                Ok(n) => {
+                                    if self.space.write_user(a1, &tmp[..n]) {
+                                        n as i64
+                                    } else {
+                                        EFAULT
+                                    }
                                 }
+                                Err(e) => e,
                             }
-                            Err(e) => e,
+                        } else {
+                            self.io_scratch.resize(cap, 0);
+                            let res = match self.fds.read(workspace, fd, &mut self.io_scratch) {
+                                Ok(n) => {
+                                    if self.space.write_user(a1, &self.io_scratch[..n]) {
+                                        n as i64
+                                    } else {
+                                        EFAULT
+                                    }
+                                }
+                                Err(e) => e,
+                            };
+                            self.trim_io_scratch();
+                            res
                         }
                     }
                 }
@@ -811,12 +843,13 @@ impl HeadlessProcess {
                 }
             }
             SYS_GETCWD => {
-                let cwd_wire = if self.cwd.is_empty() {
-                    String::from("/")
+                let mut stack_buf = [0u8; 256];
+                if let Some(cwd_wire) = format_cwd_stack(&self.cwd, &mut stack_buf) {
+                    write_sized_reply(&mut self.space, cwd_wire, a0, a1)
                 } else {
-                    format!("/{}", self.cwd)
-                };
-                write_sized_reply(&mut self.space, cwd_wire.as_bytes(), a0, a1)
+                    let cwd_wire = format!("/{}", self.cwd);
+                    write_sized_reply(&mut self.space, cwd_wire.as_bytes(), a0, a1)
+                }
             }
             SYS_CHDIR => match self.read_scoped_path(a0, a1) {
                 Ok(path) => {
@@ -832,14 +865,15 @@ impl HeadlessProcess {
                 Err(e) => e,
             },
             SYS_ENVIRON => {
-                let mut buf = Vec::new();
-                for (k, v) in &self.env {
-                    buf.extend_from_slice(k.as_bytes());
-                    buf.push(b'=');
-                    buf.extend_from_slice(v.as_bytes());
-                    buf.push(0);
-                }
-                write_sized_reply(&mut self.space, &buf, a0, a1)
+                let total: usize = self.env.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+                self.io_scratch.reserve(total);
+                encode_environ_into(
+                    self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                    &mut self.io_scratch,
+                );
+                let res = write_sized_reply(&mut self.space, &self.io_scratch, a0, a1);
+                self.trim_io_scratch();
+                res
             }
             SYS_RANDOM => {
                 let len = match usize::try_from(a1) {
@@ -849,11 +883,22 @@ impl HeadlessProcess {
                         return None;
                     }
                 };
-                let mut buf = vec![0u8; len];
-                match crate::pal::fill_random(&mut buf) {
-                    Err(_) => EAGAIN,
-                    Ok(()) if self.space.write_user(a0, &buf) => len as i64,
-                    Ok(()) => EFAULT,
+                if len <= STACK_RANDOM_BUF_LEN {
+                    let mut buf = [0u8; STACK_RANDOM_BUF_LEN];
+                    match crate::pal::fill_random(&mut buf[..len]) {
+                        Err(_) => EAGAIN,
+                        Ok(()) if self.space.write_user(a0, &buf[..len]) => len as i64,
+                        Ok(()) => EFAULT,
+                    }
+                } else {
+                    self.io_scratch.resize(len, 0);
+                    let res = match crate::pal::fill_random(&mut self.io_scratch) {
+                        Err(_) => EAGAIN,
+                        Ok(()) if self.space.write_user(a0, &self.io_scratch) => len as i64,
+                        Ok(()) => EFAULT,
+                    };
+                    self.trim_io_scratch();
+                    res
                 }
             }
             SYS_READDIR => match self.read_scoped_path(a0, a1) {
@@ -1072,14 +1117,17 @@ pub fn poll_worker() -> bool {
 
 pub fn stats_json() -> String {
     let slot = worker_slot();
-    format!(
-        "{{\"busy\":{},\"running_id\":{},\"allocated_bytes\":{},\"page_allocs\":{}}}\n",
-        slot.busy(),
-        slot.running_id()
-            .map_or_else(|| String::from("null"), |id| format!("{id}")),
-        process::allocated(),
-        process::page_alloc_count()
-    )
+    let mut out = String::with_capacity(96);
+    write_worker_stats_json_into(
+        &mut out,
+        &WorkerStatsView {
+            busy: slot.busy(),
+            running_id: slot.running_id(),
+            allocated_bytes: process::allocated(),
+            page_allocs: process::page_alloc_count(),
+        },
+    );
+    out
 }
 
 async fn read_worker_elf(elf_name: &str) -> Result<Vec<u8>, String> {
@@ -1319,66 +1367,68 @@ pub fn cancel_json(id: u64) -> String {
 
 pub fn status_json(id: u64) -> String {
     let slot = worker_slot();
+    let allocated = process::allocated();
     let Some(ticket) = slot.lookup(id) else {
-        return format!(
-            "{{\"ok\":false,\"error\":\"unknown worker id\",\"allocated_bytes\":{}}}\n",
-            process::allocated()
+        let mut out = String::with_capacity(96);
+        let _ = write!(
+            out,
+            "{{\"ok\":false,\"error\":\"unknown worker id\",\"allocated_bytes\":{allocated}}}\n"
         );
+        return out;
     };
     let Some(report) = ticket.result() else {
-        return format!(
-            "{{\"ok\":true,\"id\":{},\"running\":true,\"polls\":{},\"longest_us\":{},\"allocated_bytes\":{}}}\n",
-            id,
+        let mut out = String::with_capacity(128);
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"id\":{id},\"running\":true,\"polls\":{},\"longest_us\":{},\"allocated_bytes\":{allocated}}}\n",
             slot.polls,
-            slot.longest_ns / 1000,
-            process::allocated()
+            slot.longest_ns / 1000
         );
-    };
-    let esc = crate::tools::json_escape;
-    let files_json: Vec<String> = report
-        .workspace_files
-        .iter()
-        .map(|(p, n)| format!("[\"{}\",{}]", esc(p), n))
-        .collect();
-    let child_json = match report.child_preview.as_deref() {
-        Some(s) => format!("\"{}\"", esc(s)),
-        None => String::from("null"),
+        return out;
     };
     if let Some(err) = report.error.as_deref() {
-        return format!(
-            "{{\"ok\":false,\"id\":{},\"running\":false,\"cancelled\":false,\"error\":\"{}\",\"allocated_bytes\":{}}}\n",
-            id,
-            esc(err),
-            process::allocated()
-        );
+        let mut out = String::with_capacity(128 + err.len());
+        write_worker_error_status_json_into(&mut out, id, err, allocated);
+        return out;
     }
     if report.cancelled {
-        return format!(
-            "{{\"ok\":true,\"id\":{},\"running\":false,\"cancelled\":true,\"allocated_bytes\":{}}}\n",
-            id,
-            process::allocated()
+        let mut out = String::with_capacity(96);
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"id\":{id},\"running\":false,\"cancelled\":true,\"allocated_bytes\":{allocated}}}\n"
         );
+        return out;
     }
-    let out = report.outcome.as_ref().expect("completed worker outcome");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let fault = out
-        .fault_vector
-        .map_or_else(|| String::from("null"), |v| format!("{v}"));
-    format!(
-        "{{\"ok\":true,\"id\":{},\"running\":false,\"cancelled\":false,\"exit_code\":{},\"fault_vector\":{},\"fault_rip\":{},\"stdout\":\"{}\",\"stderr\":\"{}\",\"cpu_ns\":{},\"slices\":{},\"syscalls\":{},\"peak_bytes\":{},\"workspace_files\":[{}],\"child_preview\":{},\"allocated_bytes\":{}}}\n",
-        id,
-        out.exit_code,
-        fault,
-        out.fault_rip,
-        esc(&stdout),
-        esc(&stderr),
-        out.cpu_ns,
-        out.slices,
-        out.syscalls,
-        out.peak_bytes,
-        files_json.join(","),
-        child_json,
-        process::allocated()
-    )
+    let out_res = report.outcome.as_ref().expect("completed worker outcome");
+    let files_cap: usize = report
+        .workspace_files
+        .iter()
+        .map(|(p, _)| p.len() + 16)
+        .sum();
+    let child_cap = report.child_preview.as_deref().map_or(4, |s| s.len() + 8);
+    let mut out = String::with_capacity(
+        256 + out_res.stdout.len() + out_res.stderr.len() + files_cap + child_cap,
+    );
+    write_worker_completed_status_json_into(
+        &mut out,
+        &WorkerCompletedView {
+            id,
+            exit_code: out_res.exit_code,
+            fault_vector: out_res.fault_vector,
+            fault_rip: out_res.fault_rip,
+            stdout: &out_res.stdout,
+            stderr: &out_res.stderr,
+            cpu_ns: out_res.cpu_ns,
+            slices: out_res.slices,
+            syscalls: out_res.syscalls,
+            peak_bytes: out_res.peak_bytes,
+            child_preview: report.child_preview.as_deref(),
+            allocated_bytes: allocated,
+        },
+        report
+            .workspace_files
+            .iter()
+            .map(|(p, n)| (p.as_str(), *n)),
+    );
+    out
 }

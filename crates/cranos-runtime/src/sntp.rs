@@ -3,9 +3,11 @@
 //! Hardware RTC stays untouched in UTC. A good answer sets [`crate::unix_clock::UnixClock`].
 //! [`NetworkClock`] keeps the facts about that answer.
 
-use alloc::format;
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// Standard UDP port for SNTP / NTP servers.
 pub const DEFAULT_PORT: u16 = 123;
@@ -76,9 +78,9 @@ pub enum SntpError {
     ImplausibleTime,
 }
 
-/// A time server that differs more than this from the present time needs a second one that agrees.
+// A time server that differs more than this from the present time needs a second one that agrees.
 const FAR_NS: u64 = 3_600 * 1_000_000_000;
-/// Two good servers differ less than this.
+// Two good servers differ less than this.
 const AGREE_NS: u64 = 5 * 1_000_000_000;
 
 /// The result of one answer. See [`Judge`].
@@ -95,22 +97,40 @@ pub enum Verdict {
 /// one wrong server must not move it far. A computer with an empty battery needs two servers.
 #[derive(Clone, Debug)]
 pub struct Judge {
-    /// The present time, as the Unix time at the boot in nanoseconds.
+    // The present time, as the Unix time at the boot in nanoseconds.
     present: Option<i64>,
     built: i64,
-    /// The person named one server only, so its second answer counts.
+    // The person named one server only, so its second answer counts.
     one_server: bool,
-    /// The servers with far answers, and the Unix time at the boot after each one.
+    // The servers with far answers, and the Unix time at the boot after each one.
     far: Vec<(Address, i64)>,
 }
 
-/// IPv4 address and port of a server.
+// IPv4 address and port of a server.
 type Address = ([u8; 4], u16);
 
 impl Judge {
     /// `present` is the Unix time at the boot in nanoseconds. `built` is the Unix time of the build.
     pub const fn new(present: Option<i64>, built: i64, one_server: bool) -> Self {
-        Self { present, built, one_server, far: Vec::new() }
+        Self {
+            present,
+            built,
+            one_server,
+            far: Vec::new(),
+        }
+    }
+
+    /// Reinitializes this judge cleanly while retaining its internal `far` vector capacity.
+    pub fn reset(&mut self, present: Option<i64>, built: i64, one_server: bool) {
+        self.present = present;
+        self.built = built;
+        self.one_server = one_server;
+        self.far.clear();
+    }
+
+    /// Number of unconfirmed distant answers currently recorded.
+    pub fn far_len(&self) -> usize {
+        self.far.len()
     }
 
     pub fn hear(&mut self, server: Address, sample: &SntpSample) -> Verdict {
@@ -118,7 +138,9 @@ impl Judge {
             return Verdict::Old;
         }
         let at_boot = sample.unix_ns.saturating_sub_unsigned(sample.mono_ns);
-        let near = self.present.is_some_and(|present| present.abs_diff(at_boot) <= FAR_NS);
+        let near = self
+            .present
+            .is_some_and(|present| present.abs_diff(at_boot) <= FAR_NS);
         let agrees = |(other, time): &(Address, i64)| {
             (self.one_server || *other != server) && time.abs_diff(at_boot) <= AGREE_NS
         };
@@ -130,15 +152,50 @@ impl Judge {
     }
 }
 
+/// Formats the settings time-source line directly into `out` without intermediate allocations.
+pub fn write_source_text_into(on: bool, servers: bool, answer: Option<&str>, out: &mut String) {
+    out.clear();
+    match (on && servers, answer) {
+        (true, Some(at)) => {
+            let _ = write!(out, "Time from the network, last at {at}");
+        }
+        (true, None) => out.push_str("Time from the clock of the computer, no answer yet"),
+        (false, Some(at)) => {
+            let _ = write!(
+                out,
+                "CranOS asks no time server. The last answer came at {at}."
+            );
+        }
+        (false, None) if on => out.push_str(
+            "Time from the clock of the computer. The file NET.CFG turns the time servers off.",
+        ),
+        (false, None) => out.push_str("Time from the clock of the computer"),
+    }
+}
+
 /// The line of the settings about the source of the time. `answer` is the local time of the last good
 /// answer. `servers` is false when `net.cfg` turns the time servers off.
 pub fn source_text(on: bool, servers: bool, answer: Option<&str>) -> String {
-    match (on && servers, answer) {
-        (true, Some(at)) => format!("Time from the network, last at {at}"),
-        (true, None) => String::from("Time from the clock of the computer, no answer yet"),
-        (false, Some(at)) => format!("CranOS asks no time server. The last answer came at {at}."),
-        (false, None) if on => String::from("Time from the clock of the computer. The file NET.CFG turns the time servers off."),
-        (false, None) => String::from("Time from the clock of the computer"),
+    let mut out = String::with_capacity(64);
+    write_source_text_into(on, servers, answer, &mut out);
+    out
+}
+
+/// Borrowed zero-allocation view of one parsed `/EFI/cranos/net.cfg` NTP endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NtpTargetRef<'a> {
+    Disabled,
+    Ip([u8; 4], u16),
+    Host(&'a str, u16),
+}
+
+impl NtpTargetRef<'_> {
+    pub fn to_owned(self) -> NtpTarget {
+        match self {
+            Self::Disabled => NtpTarget::Disabled,
+            Self::Ip(ip, port) => NtpTarget::Ip(ip, port),
+            Self::Host(host, port) => NtpTarget::Host(String::from(host), port),
+        }
     }
 }
 
@@ -150,6 +207,18 @@ pub enum NtpTarget {
     Host(String, u16),
 }
 
+/// Writes a 48-byte RFC 4330 SNTPv4 client request packet into `dst`, returning [`PACKET_LEN`].
+pub fn build_request_into(orig_secs: u32, orig_frac: u32, dst: &mut [u8]) -> Option<usize> {
+    if dst.len() < PACKET_LEN {
+        return None;
+    }
+    dst[..PACKET_LEN].fill(0);
+    dst[0] = (4 << 3) | 3; // LI = 0, VN = 4, Mode = 3 (client)
+    dst[40..44].copy_from_slice(&orig_secs.to_be_bytes());
+    dst[44..48].copy_from_slice(&orig_frac.to_be_bytes());
+    Some(PACKET_LEN)
+}
+
 /// Builds a 48-byte RFC 4330 SNTPv4 client request packet (LI=0, VN=4, Mode=3).
 ///
 /// The 64-bit `(orig_secs, orig_frac)` nonce is written into the Transmit Timestamp field
@@ -157,9 +226,7 @@ pub enum NtpTarget {
 /// Timestamp field (bytes 24..32).
 pub fn build_request(orig_secs: u32, orig_frac: u32) -> [u8; PACKET_LEN] {
     let mut pkt = [0u8; PACKET_LEN];
-    pkt[0] = (4 << 3) | 3; // LI = 0, VN = 4, Mode = 3 (client)
-    pkt[40..44].copy_from_slice(&orig_secs.to_be_bytes());
-    pkt[44..48].copy_from_slice(&orig_frac.to_be_bytes());
+    let _ = build_request_into(orig_secs, orig_frac, &mut pkt);
     pkt
 }
 
@@ -318,8 +385,8 @@ pub const fn is_valid_unicast_ipv4(ip: [u8; 4]) -> bool {
     ip[0] != 0 && ip[0] != 127 && ip[0] < 224
 }
 
-/// Parses an NTP server endpoint (`off`, `<ipv4>[:port]`, or `<hostname>[:port]`).
-pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
+/// Parses an NTP server endpoint into a zero-copy borrowed [`NtpTargetRef`].
+pub fn parse_ntp_endpoint_ref(spec: &str) -> Result<NtpTargetRef<'_>, &'static str> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("empty NTP server");
@@ -329,7 +396,7 @@ pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
         || trimmed.eq_ignore_ascii_case("disabled")
         || trimmed == "0"
     {
-        return Ok(NtpTarget::Disabled);
+        return Ok(NtpTargetRef::Disabled);
     }
 
     let (host, port) = match trimmed.split_once(':') {
@@ -353,31 +420,51 @@ pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
         if !is_valid_unicast_ipv4(ip) {
             return Err("invalid NTP IPv4 address");
         }
-        return Ok(NtpTarget::Ip(ip, port));
+        return Ok(NtpTargetRef::Ip(ip, port));
     }
     if valid_hostname(host) {
-        return Ok(NtpTarget::Host(String::from(host), port));
+        return Ok(NtpTargetRef::Host(host, port));
     }
     Err("invalid NTP server host")
+}
+
+/// Parses an NTP server endpoint (`off`, `<ipv4>[:port]`, or `<hostname>[:port]`).
+pub fn parse_ntp_endpoint(spec: &str) -> Result<NtpTarget, &'static str> {
+    parse_ntp_endpoint_ref(spec).map(NtpTargetRef::to_owned)
+}
+
+/// Parses all `ntp=...` directives from `/EFI/cranos/net.cfg` into `out` as borrowed targets
+/// without allocating on the heap when `out` has capacity.
+pub fn parse_net_cfg_ntp_refs_into<'a>(
+    cfg_text: &'a str,
+    out: &mut Vec<NtpTargetRef<'a>>,
+) -> Option<Result<(), &'static str>> {
+    out.clear();
+    let mut saw_ntp = false;
+    for part in cfg_text.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.eq_ignore_ascii_case("ntp")
+        {
+            saw_ntp = true;
+            match parse_ntp_endpoint_ref(v) {
+                Ok(NtpTargetRef::Disabled) => out.clear(),
+                Ok(server) => out.push(server),
+                Err(why) => return Some(Err(why)),
+            }
+        }
+    }
+    saw_ntp.then_some(Ok(()))
 }
 
 /// Reads the servers of each `ntp=...` in `/EFI/cranos/net.cfg`. The word `off` removes the servers
 /// before it. The result is `None` without any entry and an empty list for no time server.
 pub fn parse_net_cfg_ntp(cfg_text: &str) -> Option<Result<Vec<NtpTarget>, &'static str>> {
-    let mut found: Option<Vec<NtpTarget>> = None;
-    for part in cfg_text.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
-        if let Some((k, v)) = part.split_once('=')
-            && k.eq_ignore_ascii_case("ntp")
-        {
-            let servers = found.get_or_insert_default();
-            match parse_ntp_endpoint(v) {
-                Ok(NtpTarget::Disabled) => servers.clear(),
-                Ok(server) => servers.push(server),
-                Err(why) => return Some(Err(why)),
-            }
-        }
+    let mut refs = Vec::new();
+    match parse_net_cfg_ntp_refs_into(cfg_text, &mut refs) {
+        None => None,
+        Some(Err(why)) => Some(Err(why)),
+        Some(Ok(())) => Some(Ok(refs.into_iter().map(NtpTargetRef::to_owned).collect())),
     }
-    found.map(Ok)
 }
 
 /// The last good answer of a time server.
@@ -404,11 +491,42 @@ impl NetworkClock {
         }
     }
 
+    /// Applies a validated SNTP sample from `server`, reusing `self.server` capacity for zero
+    /// steady-state heap allocations.
+    pub fn apply_sample_str(&mut self, sample: SntpSample, server: &str) {
+        self.sample = Some(sample);
+        self.syncs = self.syncs.saturating_add(1);
+        self.server.clear();
+        self.server.push_str(server);
+    }
+
     /// Applies a validated SNTP sample from `server`.
     pub fn apply_sample(&mut self, sample: SntpSample, server: String) {
         self.sample = Some(sample);
         self.syncs = self.syncs.saturating_add(1);
         self.server = server;
+    }
+
+    /// Formats clock sync state as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"synced\":{},\"syncs\":{},\"server\":\"{}\"",
+            self.sample.is_some(),
+            self.syncs,
+            self.server.as_str()
+        );
+        if let Some(s) = self.sample {
+            let _ = write!(
+                out,
+                ",\"stratum\":{},\"delay_ns\":{},\"unix_secs\":{}",
+                s.stratum,
+                s.delay_ns,
+                s.unix_secs()
+            );
+        }
+        out.push('}');
     }
 
     /// Returns the most recently accepted sample, if any.
@@ -516,5 +634,15 @@ impl SntpSchedule {
             .saturating_sub(1)
             .min(FAILURE_BACKOFF_NS.len() - 1);
         self.next_due_ns = Some(now_mono_ns.saturating_add(FAILURE_BACKOFF_NS[idx]));
+    }
+
+    /// Formats schedule state as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"in_flight\":{},\"synced_once\":{},\"online\":{},\"failures\":{}}}",
+            self.in_flight, self.synced_once, self.was_online, self.consecutive_failures
+        );
     }
 }

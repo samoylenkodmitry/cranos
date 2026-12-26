@@ -1,5 +1,6 @@
 // A program with unsaved work for the restart test. It keeps the typed text in memory and saves it
 // only when something asks it to end. With the argument "refuse" it never ends on a request. With
+// "asks" it stays open as long as it has a text, like an editor that shows a question. With
 // "memory 6144" it fills this number of MiB after its window opens. A yellow block shows that it
 // reads its keys.
 //
@@ -101,7 +102,7 @@ static int end_session(void) {
 }
 
 int main(int argc, char **argv) {
-    int refuse = argc > 1 && !strcmp(argv[1], "refuse");
+    int refuse = argc > 1 && !strcmp(argv[1], "refuse"), asks = argc > 1 && !strcmp(argv[1], "asks");
     if (!access("started", F_OK))
         return report("new", NULL), 3;
     if (!save("started", "1", 1, 1)) {
@@ -168,7 +169,7 @@ int main(int argc, char **argv) {
                 draw = 1;
             }
         }
-        if (asked && !refuse)
+        if (asked && !refuse && !(asks && len))
             return save("work", text, len, 0) ? 0 : 6;
         if (draw) {
             // One block for each typed character and one for each saved file. The test counts them.

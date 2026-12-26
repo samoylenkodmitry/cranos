@@ -5,7 +5,11 @@
 //! lays out an isolated guest physical address space (low identity + higher-half kernel + guarded
 //! 1 MiB stack + synthetic GOP framebuffer + `BootInfo`), and evaluates exit verdicts cleanly.
 
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::mem::{offset_of, size_of};
 
 use cranos_boot_info::slots::MAX_IMAGE;
@@ -78,6 +82,29 @@ struct LoadSegment {
     flags: u32,
 }
 
+impl LoadSegment {
+    const ZERO: Self = Self {
+        offset: 0,
+        vaddr: 0,
+        filesz: 0,
+        memsz: 0,
+        flags: 0,
+    };
+}
+
+/// Zero-allocation validated layout summary produced by [`validate_candidate_kernel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KernelGuestSummary {
+    pub virt_base: u64,
+    pub image_size: usize,
+    pub entry_va: u64,
+    pub mem_mib: usize,
+    pub usable_start_gpa: u64,
+    pub usable_bytes: u64,
+    pub segment_count: usize,
+    pub sha256: [u8; 32],
+}
+
 /// Validated load & memory layout plan for a candidate CranOS kernel ELF64 image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelGuestPlan {
@@ -95,15 +122,46 @@ pub struct KernelGuestPlan {
     segments: Vec<LoadSegment>,
 }
 
+impl KernelGuestPlan {
+    /// Creates a reusable empty plan container for [`plan_candidate_kernel_into`].
+    pub const fn empty() -> Self {
+        Self {
+            virt_base: 0,
+            image_size: 0,
+            entry_va: 0,
+            stack_top_va: KERNEL_STACK_TOP - 8,
+            boot_info_gpa: BOOT_INFO_GPA,
+            pml4_gpa: PML4_GPA,
+            kernel_phys_gpa: KERNEL_PHYS_GPA,
+            mem_mib: MIN_GUEST_MEM_MIB,
+            usable_start_gpa: 0,
+            usable_bytes: 0,
+            sha256: [0u8; 32],
+            segments: Vec::new(),
+        }
+    }
+
+    /// Formats plan geometry as compact JSON directly into `out` without allocating when `out`
+    /// has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"virt_base\":{},\"image_size\":{},\"mem_mib\":{},\"segments\":{},\"usable_bytes\":{}}}",
+            self.virt_base,
+            self.image_size,
+            self.mem_mib,
+            self.segments.len(),
+            self.usable_bytes
+        );
+    }
+}
+
 /// Deterministic pass/fail classification of a disposable CranOS candidate-kernel guest run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandidateGuestVerdict {
-    Passed {
-        marker_seen: bool,
-    },
-    Failed {
-        reason: &'static str,
-    },
+    Passed { marker_seen: bool },
+    Failed { reason: &'static str },
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -145,9 +203,12 @@ fn write_u64_le(ram: &mut [u8], gpa: u64, v: u64) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates a higher-half x86-64 CranOS candidate kernel ELF and computes its disposable guest
-/// memory layout without allocating guest RAM yet.
-pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str> {
+const STACK_SEGMENT_CAP: usize = 32;
+
+fn parse_candidate_segments(
+    elf: &[u8],
+    mut emit_overflow: Option<&mut Vec<LoadSegment>>,
+) -> Result<(KernelGuestSummary, [LoadSegment; STACK_SEGMENT_CAP]), &'static str> {
     if elf.len() < 64 {
         return Err("candidate kernel ELF too small");
     }
@@ -183,7 +244,11 @@ pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str
         return Err("truncated ELF program headers");
     }
 
-    let mut segments = Vec::new();
+    let mut stack_segs = [LoadSegment::ZERO; STACK_SEGMENT_CAP];
+    let mut seg_count = 0usize;
+    if let Some(ref mut v) = emit_overflow {
+        v.clear();
+    }
     let mut min_va = u64::MAX;
     let mut max_va = 0u64;
     let mut entry_exec = false;
@@ -223,27 +288,38 @@ pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str
         }
         min_va = min_va.min(p_vaddr);
         max_va = max_va.max(seg_end);
-        segments.push(LoadSegment {
+        let seg = LoadSegment {
             offset: usize::try_from(p_offset).map_err(|_| "segment offset overflow")?,
             vaddr: p_vaddr,
             filesz: usize::try_from(p_filesz).map_err(|_| "segment filesz overflow")?,
             memsz: usize::try_from(p_memsz).map_err(|_| "segment memsz overflow")?,
             flags: p_flags,
-        });
+        };
+        if let Some(ref mut vec_out) = emit_overflow {
+            vec_out.push(seg);
+        } else if seg_count < STACK_SEGMENT_CAP {
+            stack_segs[seg_count] = seg;
+        } else {
+            return Err("candidate kernel exceeds stack segment check limit");
+        }
+        seg_count += 1;
     }
 
-    if segments.is_empty() {
+    if seg_count == 0 {
         return Err("candidate kernel ELF has no PT_LOAD segments");
     }
     if !entry_exec {
         return Err("candidate kernel entry point is outside executable PT_LOAD segments");
     }
 
-    // Reject overlapping PT_LOAD virtual ranges so higher-half layout stays unambiguous.
-    for i in 0..segments.len() {
-        let a_start = segments[i].vaddr;
-        let a_end = a_start + segments[i].memsz as u64;
-        for b in &segments[i + 1..] {
+    let check_slice: &[LoadSegment] = match emit_overflow {
+        Some(ref v) => v.as_slice(),
+        None => &stack_segs[..seg_count],
+    };
+    for i in 0..check_slice.len() {
+        let a_start = check_slice[i].vaddr;
+        let a_end = a_start + check_slice[i].memsz as u64;
+        for b in &check_slice[i + 1..] {
             let b_start = b.vaddr;
             let b_end = b_start + b.memsz as u64;
             if a_start < b_end && b_start < a_end {
@@ -270,8 +346,8 @@ pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str
     let required_bytes = usable_start_gpa
         .checked_add(MIN_USABLE_RAM_BYTES)
         .ok_or("guest RAM size overflow")?;
-    let required_mib = usize::try_from(required_bytes.div_ceil(1 << 20))
-        .map_err(|_| "guest RAM MiB overflow")?;
+    let required_mib =
+        usize::try_from(required_bytes.div_ceil(1 << 20)).map_err(|_| "guest RAM MiB overflow")?;
     let mem_mib = required_mib.max(MIN_GUEST_MEM_MIB).next_multiple_of(2);
     if mem_mib > MAX_GUEST_MEM_MIB {
         return Err("candidate kernel exceeds disposable test guest RAM budget");
@@ -284,20 +360,55 @@ pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str
     let mut sha256 = [0u8; 32];
     sha256.copy_from_slice(&hasher.finalize());
 
-    Ok(KernelGuestPlan {
-        virt_base,
-        image_size,
-        entry_va,
-        stack_top_va: KERNEL_STACK_TOP - 8,
-        boot_info_gpa: BOOT_INFO_GPA,
-        pml4_gpa: PML4_GPA,
-        kernel_phys_gpa: KERNEL_PHYS_GPA,
-        mem_mib,
-        usable_start_gpa,
-        usable_bytes,
-        sha256,
-        segments,
-    })
+    Ok((
+        KernelGuestSummary {
+            virt_base,
+            image_size,
+            entry_va,
+            mem_mib,
+            usable_start_gpa,
+            usable_bytes,
+            segment_count: seg_count,
+            sha256,
+        },
+        stack_segs,
+    ))
+}
+
+/// Validates a higher-half x86-64 CranOS candidate kernel ELF on the stack with zero heap
+/// allocations.
+pub fn validate_candidate_kernel(elf: &[u8]) -> Result<KernelGuestSummary, &'static str> {
+    let (summary, _) = parse_candidate_segments(elf, None)?;
+    Ok(summary)
+}
+
+/// Validates a higher-half x86-64 CranOS candidate kernel ELF into `out`, reusing `out.segments`
+/// capacity for zero steady-state heap allocations.
+pub fn plan_candidate_kernel_into(
+    elf: &[u8],
+    out: &mut KernelGuestPlan,
+) -> Result<(), &'static str> {
+    let (summary, _) = parse_candidate_segments(elf, Some(&mut out.segments))?;
+    out.virt_base = summary.virt_base;
+    out.image_size = summary.image_size;
+    out.entry_va = summary.entry_va;
+    out.stack_top_va = KERNEL_STACK_TOP - 8;
+    out.boot_info_gpa = BOOT_INFO_GPA;
+    out.pml4_gpa = PML4_GPA;
+    out.kernel_phys_gpa = KERNEL_PHYS_GPA;
+    out.mem_mib = summary.mem_mib;
+    out.usable_start_gpa = summary.usable_start_gpa;
+    out.usable_bytes = summary.usable_bytes;
+    out.sha256 = summary.sha256;
+    Ok(())
+}
+
+/// Validates a higher-half x86-64 CranOS candidate kernel ELF and computes its disposable guest
+/// memory layout without allocating guest RAM yet.
+pub fn plan_candidate_kernel(elf: &[u8]) -> Result<KernelGuestPlan, &'static str> {
+    let mut plan = KernelGuestPlan::empty();
+    plan_candidate_kernel_into(elf, &mut plan)?;
+    Ok(plan)
 }
 
 struct PtPool {
@@ -328,23 +439,42 @@ impl PtPool {
     }
 }
 
-fn map_4k(
+fn map_4k_range(
     ram: &mut [u8],
     pool: &mut PtPool,
     pml4_gpa: u64,
-    va: u64,
-    pa: u64,
+    mut va: u64,
+    mut pa: u64,
+    mut pages: u64,
     flags: u64,
 ) -> Result<(), &'static str> {
-    let i4 = ((va >> 39) & 0x1FF) as u64;
-    let i3 = ((va >> 30) & 0x1FF) as u64;
-    let i2 = ((va >> 21) & 0x1FF) as u64;
-    let i1 = ((va >> 12) & 0x1FF) as u64;
+    while pages > 0 {
+        let i4 = (va >> 39) & 0x1FF;
+        let i3 = (va >> 30) & 0x1FF;
+        let i2 = (va >> 21) & 0x1FF;
+        let i1 = (va >> 12) & 0x1FF;
+        let pdpt_gpa = ensure_table(ram, pool, pml4_gpa + i4 * 8)?;
+        let pd_gpa = ensure_table(ram, pool, pdpt_gpa + i3 * 8)?;
+        let pt_gpa = ensure_table(ram, pool, pd_gpa + i2 * 8)?;
 
-    let pdpt_gpa = ensure_table(ram, pool, pml4_gpa + i4 * 8)?;
-    let pd_gpa = ensure_table(ram, pool, pdpt_gpa + i3 * 8)?;
-    let pt_gpa = ensure_table(ram, pool, pd_gpa + i2 * 8)?;
-    write_u64_le(ram, pt_gpa + i1 * 8, (pa & PTE_ADDR_MASK) | flags)
+        let slots_in_pt = 512 - i1;
+        let count = pages.min(slots_in_pt) as usize;
+        let pt_start = usize::try_from(pt_gpa + i1 * 8).map_err(|_| "PTE GPA overflow")?;
+        let pt_end = pt_start + count * 8;
+        let pt_slice = ram
+            .get_mut(pt_start..pt_end)
+            .ok_or("guest PTE range out of bounds")?;
+        let (slots, _) = pt_slice.as_chunks_mut::<8>();
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            let cur_pa = pa + (idx as u64) * PAGE_SIZE;
+            *slot = ((cur_pa & PTE_ADDR_MASK) | flags).to_le_bytes();
+        }
+        let adv = (count as u64) * PAGE_SIZE;
+        va += adv;
+        pa += adv;
+        pages -= count as u64;
+    }
+    Ok(())
 }
 
 fn ensure_table(ram: &mut [u8], pool: &mut PtPool, entry_gpa: u64) -> Result<u64, &'static str> {
@@ -370,7 +500,11 @@ fn write_memory_region(
 ) -> Result<(), &'static str> {
     write_u64_le(ram, gpa + offset_of!(MemoryRegion, start) as u64, start)?;
     write_u64_le(ram, gpa + offset_of!(MemoryRegion, len) as u64, len)?;
-    write_u32_le(ram, gpa + offset_of!(MemoryRegion, kind) as u64, kind as u32)?;
+    write_u32_le(
+        ram,
+        gpa + offset_of!(MemoryRegion, kind) as u64,
+        kind as u32,
+    )?;
     write_u32_le(ram, gpa + offset_of!(MemoryRegion, note) as u64, 0)?;
     Ok(())
 }
@@ -385,7 +519,7 @@ pub fn populate_guest_memory(
     elf: &[u8],
     guest_ram: &mut [u8],
 ) -> Result<(), &'static str> {
-    let required_bytes = (plan.mem_mib as usize) << 20;
+    let required_bytes = plan.mem_mib << 20;
     if guest_ram.len() < required_bytes {
         return Err("disposable guest RAM buffer smaller than plan");
     }
@@ -394,7 +528,11 @@ pub fn populate_guest_memory(
     let pml4_idx = PML4_GPA as usize;
     guest_ram[pml4_idx..pml4_idx + 4096].fill(0);
     guest_ram[PDPT_LOW_GPA as usize..PDPT_LOW_GPA as usize + 4096].fill(0);
-    write_u64_le(guest_ram, PML4_GPA, PDPT_LOW_GPA | PTE_PRESENT | PTE_WRITABLE)?;
+    write_u64_le(
+        guest_ram,
+        PML4_GPA,
+        PDPT_LOW_GPA | PTE_PRESENT | PTE_WRITABLE,
+    )?;
     let chunks_2m = required_bytes >> 21;
     let pd_count = chunks_2m.div_ceil(512);
     for pd_i in 0..pd_count {
@@ -418,28 +556,24 @@ pub fn populate_guest_memory(
     // 2. Higher-half 4 KiB kernel image and guarded 1 MiB stack mappings under PML4[511].
     let mut pool = PtPool::new();
     let kernel_pages = (plan.image_size as u64) / PAGE_SIZE;
-    for p in 0..kernel_pages {
-        let off = p * PAGE_SIZE;
-        map_4k(
-            guest_ram,
-            &mut pool,
-            PML4_GPA,
-            plan.virt_base + off,
-            plan.kernel_phys_gpa + off,
-            PTE_PRESENT | PTE_WRITABLE,
-        )?;
-    }
-    for p in 0..KERNEL_STACK_PAGES {
-        let off = p * PAGE_SIZE;
-        map_4k(
-            guest_ram,
-            &mut pool,
-            PML4_GPA,
-            KERNEL_STACK_BOTTOM + off,
-            STACK_PHYS_GPA + off,
-            PTE_PRESENT | PTE_WRITABLE,
-        )?;
-    }
+    map_4k_range(
+        guest_ram,
+        &mut pool,
+        PML4_GPA,
+        plan.virt_base,
+        plan.kernel_phys_gpa,
+        kernel_pages,
+        PTE_PRESENT | PTE_WRITABLE,
+    )?;
+    map_4k_range(
+        guest_ram,
+        &mut pool,
+        PML4_GPA,
+        KERNEL_STACK_BOTTOM,
+        STACK_PHYS_GPA,
+        KERNEL_STACK_PAGES,
+        PTE_PRESENT | PTE_WRITABLE,
+    )?;
 
     // 3. Copy validated PT_LOAD segments (guest RAM is pre-zeroed; zero full kernel span first).
     let k_start = plan.kernel_phys_gpa as usize;
@@ -486,7 +620,11 @@ pub fn populate_guest_memory(
 
     let bi = BOOT_INFO_GPA;
     guest_ram[bi as usize..bi as usize + size_of::<BootInfo>()].fill(0);
-    write_u64_le(guest_ram, bi + offset_of!(BootInfo, magic) as u64, BOOT_INFO_MAGIC)?;
+    write_u64_le(
+        guest_ram,
+        bi + offset_of!(BootInfo, magic) as u64,
+        BOOT_INFO_MAGIC,
+    )?;
     let fb_off = bi + offset_of!(BootInfo, fb) as u64;
     write_u64_le(
         guest_ram,

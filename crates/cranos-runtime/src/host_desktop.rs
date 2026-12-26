@@ -16,8 +16,11 @@
 //!   windows cannot leak pixels into a lifted panel; live guest surfaces supply their own
 //!   isolated pixels directly.
 
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::focus_contract::HostWindowId;
 use crate::surface::Binding;
@@ -101,6 +104,29 @@ pub struct WindowDescriptor {
     pub isolated_surface: bool,
 }
 
+/// Borrowed descriptor for zero-allocation [`HostDesktopPolicy::sync_windows_refs`] ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowDescriptorRef<'a> {
+    pub identity: WindowIdentity,
+    pub title: &'a str,
+    pub owner: &'a str,
+    pub bounds: DisplayRectPx,
+    pub isolated_surface: bool,
+}
+
+impl<'a> From<&'a WindowDescriptor> for WindowDescriptorRef<'a> {
+    #[inline]
+    fn from(desc: &'a WindowDescriptor) -> Self {
+        Self {
+            identity: desc.identity,
+            title: desc.title.as_str(),
+            owner: desc.owner.as_str(),
+            bounds: desc.bounds,
+            isolated_surface: desc.isolated_surface,
+        }
+    }
+}
+
 /// Published window entry with its generation-checked `window_id` and occlusion status.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackedWindow {
@@ -128,10 +154,23 @@ pub const BTN_MASK: u8 = BTN_LEFT | BTN_RIGHT | BTN_MIDDLE;
 /// Concrete host input actions emitted by [`HostDesktopPolicy`] for the kernel input queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostInputAction {
-    MouseAbs { x: u16, y: u16 },
-    MouseButton { button: u8, pressed: bool },
-    MouseWheel { delta: i8 },
-    Modifiers { shift: bool, ctrl: bool, alt: bool, meta: bool },
+    MouseAbs {
+        x: u16,
+        y: u16,
+    },
+    MouseButton {
+        button: u8,
+        pressed: bool,
+    },
+    MouseWheel {
+        delta: i8,
+    },
+    Modifiers {
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+        meta: bool,
+    },
     WindowPointerMotion {
         window_id: u32,
         identity: WindowIdentity,
@@ -229,9 +268,18 @@ impl CatalogItem {
         }
     }
 
+    /// Writes a generation-checked binding subject (`binding:<instance>:<surface>`) directly into
+    /// `out` without allocating when `out` has capacity.
+    pub fn write_binding_subject_into(binding: Binding, out: &mut String) {
+        out.clear();
+        let _ = write!(out, "binding:{}:{}", binding.instance, binding.surface);
+    }
+
     /// Formats a generation-checked binding subject (`binding:<instance>:<surface>`).
     pub fn format_binding_subject(binding: Binding) -> String {
-        alloc::format!("binding:{}:{}", binding.instance, binding.surface)
+        let mut out = String::with_capacity(32);
+        Self::write_binding_subject_into(binding, &mut out);
+        out
     }
 
     /// Parses a generation-checked binding subject (`binding:<instance>:<surface>`).
@@ -256,8 +304,12 @@ impl CatalogItem {
     ) -> Result<ContainerCommand, BridgeStatus> {
         match action {
             "cranos.open" => {
-                let idx_str = subject.strip_prefix("linux:").ok_or(BridgeStatus::Invalid)?;
-                let idx = idx_str.parse::<usize>().map_err(|_| BridgeStatus::Invalid)?;
+                let idx_str = subject
+                    .strip_prefix("linux:")
+                    .ok_or(BridgeStatus::Invalid)?;
+                let idx = idx_str
+                    .parse::<usize>()
+                    .map_err(|_| BridgeStatus::Invalid)?;
                 let mut found = false;
                 let mut saved_available = false;
                 for item in catalog {
@@ -279,11 +331,15 @@ impl CatalogItem {
                 Ok(ContainerCommand::LaunchSaved(idx))
             }
             "cranos.open_temp" => {
-                let idx_str = subject.strip_prefix("linux:").ok_or(BridgeStatus::Invalid)?;
-                let idx = idx_str.parse::<usize>().map_err(|_| BridgeStatus::Invalid)?;
-                let exists = catalog
-                    .iter()
-                    .any(|item| item.id == subject && matches!(item.kind, CatalogKind::Container { .. }));
+                let idx_str = subject
+                    .strip_prefix("linux:")
+                    .ok_or(BridgeStatus::Invalid)?;
+                let idx = idx_str
+                    .parse::<usize>()
+                    .map_err(|_| BridgeStatus::Invalid)?;
+                let exists = catalog.iter().any(|item| {
+                    item.id == subject && matches!(item.kind, CatalogKind::Container { .. })
+                });
                 if !exists {
                     return Err(BridgeStatus::Invalid);
                 }
@@ -341,9 +397,9 @@ impl CatalogItem {
     }
 }
 
-/// Horizontal/vertical stabilization radius in `0..=32767` normalized screen units while a VR
-/// pointer button is held before entering drag mode (~28 px on a 1920x1080 display). Absorbs
-/// 6DoF controller trigger-squeeze recoil so clicks are not cancelled by touch/drag slop.
+// Horizontal/vertical stabilization radius in `0..=32767` normalized screen units while a VR
+// pointer button is held before entering drag mode (~28 px on a 1920x1080 display). Absorbs
+// 6DoF controller trigger-squeeze recoil so clicks are not cancelled by touch/drag slop.
 const PRESS_STABILIZE_X: u16 = 480;
 const PRESS_STABILIZE_Y: u16 = 850;
 
@@ -361,6 +417,7 @@ pub struct HostDesktopPolicy {
     next_window_id: u32,
     layout_gen: u64,
     windows: Vec<TrackedWindow>,
+    scratch_windows: Vec<TrackedWindow>,
 }
 
 impl Default for HostDesktopPolicy {
@@ -383,6 +440,7 @@ impl HostDesktopPolicy {
             next_window_id: 0,
             layout_gen: 1,
             windows: Vec::new(),
+            scratch_windows: Vec::new(),
         }
     }
 
@@ -394,30 +452,57 @@ impl HostDesktopPolicy {
         self.active_grant_id
     }
 
-    /// Grants host desktop session access under a fresh monotonic grant ID.
-    /// Any previously held buttons or modifiers from an earlier session are released first.
-    pub fn grant(&mut self) -> (u64, Vec<HostInputAction>) {
-        let releases = self.release_all_inputs();
+    /// Grants host desktop session access under a fresh monotonic grant ID, writing any prior
+    /// held-input release actions into `out` without heap allocation when `out` has capacity.
+    pub fn grant_into(&mut self, out: &mut Vec<HostInputAction>) -> u64 {
+        out.clear();
+        self.release_all_inputs_into(out);
         self.next_grant_id = self.next_grant_id.wrapping_add(1).max(1);
         let id = self.next_grant_id;
         self.active_grant_id = Some(id);
+        id
+    }
+
+    /// Grants host desktop session access under a fresh monotonic grant ID.
+    /// Any previously held buttons or modifiers from an earlier session are released first.
+    pub fn grant(&mut self) -> (u64, Vec<HostInputAction>) {
+        let mut releases = Vec::new();
+        let id = self.grant_into(&mut releases);
         (id, releases)
+    }
+
+    /// Revokes the active grant and writes release actions into `out` without allocating when `out`
+    /// has capacity.
+    pub fn revoke_into(&mut self, out: &mut Vec<HostInputAction>) {
+        self.active_grant_id = None;
+        out.clear();
+        self.release_all_inputs_into(out);
     }
 
     /// Revokes the active grant and returns input release actions for all held buttons and
     /// modifier keys.
     pub fn revoke(&mut self) -> Vec<HostInputAction> {
-        self.active_grant_id = None;
-        self.release_all_inputs()
+        let mut releases = Vec::new();
+        self.revoke_into(&mut releases);
+        releases
+    }
+
+    /// Revokes only if `grant_id` matches the active grant, appending any release actions to `out`.
+    pub fn revoke_matching_into(&mut self, grant_id: u64, out: &mut Vec<HostInputAction>) -> bool {
+        if self.active_grant_id == Some(grant_id) {
+            self.revoke_into(out);
+            true
+        } else {
+            out.clear();
+            false
+        }
     }
 
     /// Revokes only if `grant_id` matches the active grant.
     pub fn revoke_matching(&mut self, grant_id: u64) -> (bool, Vec<HostInputAction>) {
-        if self.active_grant_id == Some(grant_id) {
-            (true, self.revoke())
-        } else {
-            (false, Vec::new())
-        }
+        let mut releases = Vec::new();
+        let matched = self.revoke_matching_into(grant_id, &mut releases);
+        (matched, releases)
     }
 
     pub fn is_grant_valid(&self, grant_id: u64) -> bool {
@@ -428,57 +513,81 @@ impl HostDesktopPolicy {
         self.active_grant_id.is_some()
     }
 
+    /// Updates the visible window table from borrowed front-to-back descriptors in place,
+    /// reusing existing `String` and `Vec` capacities for zero steady-state allocations.
+    pub fn sync_windows_refs(&mut self, front_to_back: &[WindowDescriptorRef<'_>]) {
+        self.sync_windows_iter(front_to_back.len(), |i| front_to_back[i]);
+    }
+
     /// Updates the visible window table from front-to-back descriptors (`front_to_back[0]` is
     /// topmost). Preserves existing `window_id` for matching [`WindowIdentity`], allocates fresh
     /// monotonic IDs for newly opened windows, and retires closed windows so stale IDs fail.
     pub fn sync_windows(&mut self, front_to_back: &[WindowDescriptor]) {
-        let mut next = Vec::with_capacity(front_to_back.len());
-        for (idx, desc) in front_to_back.iter().enumerate() {
-            let existing_id = self
-                .windows
+        self.sync_windows_iter(front_to_back.len(), |i| {
+            WindowDescriptorRef::from(&front_to_back[i])
+        });
+    }
+
+    fn sync_windows_iter<'a>(
+        &mut self,
+        count: usize,
+        get: impl Fn(usize) -> WindowDescriptorRef<'a>,
+    ) {
+        // Move old frame into `scratch_windows` so `self.windows` reuses prior String capacities.
+        core::mem::swap(&mut self.windows, &mut self.scratch_windows);
+        if self.windows.capacity() < count {
+            self.windows.reserve(count - self.windows.len());
+        }
+
+        let old = &self.scratch_windows;
+        let next = &mut self.windows;
+        for idx in 0..count {
+            let desc = get(idx);
+            let existing_id = old
                 .iter()
                 .find(|w| w.identity == desc.identity)
                 .map(|w| w.window_id);
-            let window_id = existing_id.unwrap_or_else(|| self.alloc_window_id());
-            let occluded = front_to_back[..idx]
-                .iter()
-                .any(|above| above.bounds.intersects(desc.bounds));
-            next.push(TrackedWindow {
-                window_id,
-                identity: desc.identity,
-                title: desc.title.clone(),
-                owner: desc.owner.clone(),
-                bounds: desc.bounds,
-                isolated_surface: desc.isolated_surface,
-                occluded,
-            });
+            let window_id = existing_id
+                .unwrap_or_else(|| alloc_window_id_against(&mut self.next_window_id, old));
+            let occluded = (0..idx).any(|above| get(above).bounds.intersects(desc.bounds));
+            if let Some(slot) = next.get_mut(idx) {
+                slot.window_id = window_id;
+                slot.identity = desc.identity;
+                slot.title.clear();
+                slot.title.push_str(desc.title);
+                slot.owner.clear();
+                slot.owner.push_str(desc.owner);
+                slot.bounds = desc.bounds;
+                slot.isolated_surface = desc.isolated_surface;
+                slot.occluded = occluded;
+            } else {
+                next.push(TrackedWindow {
+                    window_id,
+                    identity: desc.identity,
+                    title: String::from(desc.title),
+                    owner: String::from(desc.owner),
+                    bounds: desc.bounds,
+                    isolated_surface: desc.isolated_surface,
+                    occluded,
+                });
+            }
         }
-        let changed = next.len() != self.windows.len()
-            || next.iter().zip(self.windows.iter()).any(|(a, b)| {
+        next.truncate(count);
+
+        let changed = next.len() != old.len()
+            || next.iter().zip(old.iter()).any(|(a, b)| {
                 a.window_id != b.window_id
                     || a.identity != b.identity
                     || a.bounds != b.bounds
                     || a.occluded != b.occluded
             });
-        self.windows = next;
         if let Some((wid, _, _)) = self.held_window_pointer
-            && !self.windows.iter().any(|w| w.window_id == wid)
+            && !next.iter().any(|w| w.window_id == wid)
         {
             self.held_window_pointer = None;
         }
         if changed {
             self.layout_gen = self.layout_gen.wrapping_add(1).max(1);
-        }
-    }
-
-    fn alloc_window_id(&mut self) -> u32 {
-        loop {
-            self.next_window_id = self.next_window_id.wrapping_add(1);
-            if self.next_window_id != 0
-                && !self.windows.iter().any(|w| w.window_id == self.next_window_id)
-            {
-                return self.next_window_id;
-            }
         }
     }
 
@@ -493,11 +602,10 @@ impl HostDesktopPolicy {
         self.windows.iter().find(|w| w.window_id == window_id)
     }
 
-    /// Validates a targeted VR window-local pointer event against the live window's identity,
-    /// current bounds, and `expected_layout_gen` so stale clicks after a move, remap, or close
-    /// fail with [`BridgeStatus::StaleWindow`], emitting only edge-driven button transitions.
+    /// Validates a targeted VR window-local pointer event and writes emitted input actions into
+    /// `out` without allocating when `out` has capacity.
     #[allow(clippy::too_many_arguments)]
-    pub fn inject_window_pointer(
+    pub fn inject_window_pointer_into(
         &mut self,
         grant_id: u64,
         window_id: u32,
@@ -506,7 +614,8 @@ impl HostDesktopPolicy {
         local_v: f32,
         buttons: u8,
         scroll_y: f32,
-    ) -> Result<Vec<HostInputAction>, BridgeStatus> {
+        out: &mut Vec<HostInputAction>,
+    ) -> Result<(), BridgeStatus> {
         if !self.is_grant_valid(grant_id) {
             return Err(BridgeStatus::Denied);
         }
@@ -540,13 +649,13 @@ impl HostDesktopPolicy {
             0
         };
 
-        let mut actions = Vec::new();
+        out.clear();
         if let Some((prev_wid, prev_id, _)) = self.held_window_pointer
             && (prev_wid != window_id || prev_id != identity)
         {
-            actions.extend(self.release_held_window_pointer());
+            self.release_held_window_pointer_into(out);
         }
-        actions.push(HostInputAction::WindowPointerMotion {
+        out.push(HostInputAction::WindowPointerMotion {
             window_id,
             identity,
             local_x,
@@ -559,7 +668,7 @@ impl HostDesktopPolicy {
         for bit in 0..3u8 {
             let flag = 1u8 << bit;
             if changed & flag != 0 {
-                actions.push(HostInputAction::WindowPointerButton {
+                out.push(HostInputAction::WindowPointerButton {
                     window_id,
                     identity,
                     local_x,
@@ -576,13 +685,62 @@ impl HostDesktopPolicy {
         };
 
         if scroll_delta != 0 {
-            actions.push(HostInputAction::WindowPointerWheel {
+            out.push(HostInputAction::WindowPointerWheel {
                 window_id,
                 identity,
                 scroll_delta,
             });
         }
+        Ok(())
+    }
+
+    /// Validates a targeted VR window-local pointer event against the live window's identity,
+    /// current bounds, and `expected_layout_gen` so stale clicks after a move, remap, or close
+    /// fail with [`BridgeStatus::StaleWindow`], emitting only edge-driven button transitions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_window_pointer(
+        &mut self,
+        grant_id: u64,
+        window_id: u32,
+        expected_layout_gen: u64,
+        local_u: f32,
+        local_v: f32,
+        buttons: u8,
+        scroll_y: f32,
+    ) -> Result<Vec<HostInputAction>, BridgeStatus> {
+        let mut actions = Vec::new();
+        self.inject_window_pointer_into(
+            grant_id,
+            window_id,
+            expected_layout_gen,
+            local_u,
+            local_v,
+            buttons,
+            scroll_y,
+            &mut actions,
+        )?;
         Ok(actions)
+    }
+
+    /// Releases any held targeted-window pointer buttons for `window_id` into `out` without
+    /// allocating when `out` has capacity.
+    pub fn release_window_pointer_into(
+        &mut self,
+        grant_id: u64,
+        window_id: u32,
+        out: &mut Vec<HostInputAction>,
+    ) -> Result<(), BridgeStatus> {
+        if !self.is_grant_valid(grant_id) {
+            return Err(BridgeStatus::Denied);
+        }
+        out.clear();
+        if self
+            .held_window_pointer
+            .is_some_and(|(wid, _, _)| wid == window_id)
+        {
+            self.release_held_window_pointer_into(out);
+        }
+        Ok(())
     }
 
     /// Releases any held targeted-window pointer buttons for `window_id` (e.g. when a VR ray
@@ -592,17 +750,110 @@ impl HostDesktopPolicy {
         grant_id: u64,
         window_id: u32,
     ) -> Result<Vec<HostInputAction>, BridgeStatus> {
+        let mut actions = Vec::new();
+        self.release_window_pointer_into(grant_id, window_id, &mut actions)?;
+        Ok(actions)
+    }
+
+    /// Translates one normalized VR pointer update into `out` without allocating when `out` has
+    /// capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_mouse_into(
+        &mut self,
+        grant_id: u64,
+        hit: bool,
+        u: f32,
+        v: f32,
+        buttons: u8,
+        scroll_y: f32,
+        out: &mut Vec<HostInputAction>,
+    ) -> Result<(), BridgeStatus> {
         if !self.is_grant_valid(grant_id) {
             return Err(BridgeStatus::Denied);
         }
-        if self
-            .held_window_pointer
-            .is_some_and(|(wid, _, _)| wid == window_id)
-        {
-            Ok(self.release_held_window_pointer())
-        } else {
-            Ok(Vec::new())
+        if hit && (!u.is_finite() || !v.is_finite()) {
+            return Err(BridgeStatus::Invalid);
         }
+        out.clear();
+        self.release_held_window_pointer_into(out);
+        if !hit {
+            self.release_mouse_buttons_into(out);
+            return Ok(());
+        }
+        let x = (u.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
+        let y = (v.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
+
+        let masked = buttons & BTN_MASK;
+        let was_held = self.held_buttons;
+        let changed = was_held ^ masked;
+
+        let emit_button_changes = |dst: &mut Vec<HostInputAction>| {
+            for bit in 0..3u8 {
+                let flag = 1u8 << bit;
+                if changed & flag != 0 {
+                    dst.push(HostInputAction::MouseButton {
+                        button: bit,
+                        pressed: masked & flag != 0,
+                    });
+                }
+            }
+        };
+
+        if was_held == 0 && masked != 0 {
+            // Fresh button press: move to press location, pin anchor, then press.
+            out.push(HostInputAction::MouseAbs { x, y });
+            self.last_abs = Some((x, y));
+            self.press_anchor = Some((x, y));
+            self.drag_unlocked = false;
+            emit_button_changes(out);
+        } else if was_held != 0 && masked != 0 {
+            // Button held: absorb trigger-squeeze ray recoil inside stabilization radius;
+            // unlock smooth 1:1 dragging as soon as the pointer moves past it.
+            if !self.drag_unlocked
+                && let Some((ax, ay)) = self.press_anchor
+                && (x.abs_diff(ax) > PRESS_STABILIZE_X || y.abs_diff(ay) > PRESS_STABILIZE_Y)
+            {
+                self.drag_unlocked = true;
+            }
+            if self.drag_unlocked {
+                out.push(HostInputAction::MouseAbs { x, y });
+                self.last_abs = Some((x, y));
+            }
+            emit_button_changes(out);
+        } else if was_held != 0 && masked == 0 {
+            // Final release: if still within click stabilization, release at the pinned
+            // press anchor first so clicks never cancel on recoil, then move to `(x, y)`.
+            if self.drag_unlocked {
+                out.push(HostInputAction::MouseAbs { x, y });
+                self.last_abs = Some((x, y));
+                emit_button_changes(out);
+            } else {
+                emit_button_changes(out);
+                if self.last_abs != Some((x, y)) {
+                    out.push(HostInputAction::MouseAbs { x, y });
+                    self.last_abs = Some((x, y));
+                }
+            }
+            self.press_anchor = None;
+            self.drag_unlocked = false;
+        } else {
+            out.push(HostInputAction::MouseAbs { x, y });
+            self.last_abs = Some((x, y));
+        }
+        self.held_buttons = masked;
+
+        if scroll_y.is_finite() && scroll_y != 0.0 {
+            let notched = (scroll_y * 3.0).clamp(-16.0, 16.0);
+            let delta = if notched > 0.0 {
+                (notched + 0.5).max(1.0) as i8
+            } else {
+                (notched - 0.5).min(-1.0) as i8
+            };
+            if delta != 0 {
+                out.push(HostInputAction::MouseWheel { delta });
+            }
+        }
+        Ok(())
     }
 
     /// Translates one normalized VR pointer update into safe host input actions.
@@ -616,90 +867,8 @@ impl HostDesktopPolicy {
         buttons: u8,
         scroll_y: f32,
     ) -> Result<Vec<HostInputAction>, BridgeStatus> {
-        if !self.is_grant_valid(grant_id) {
-            return Err(BridgeStatus::Denied);
-        }
-        if hit && (!u.is_finite() || !v.is_finite()) {
-            return Err(BridgeStatus::Invalid);
-        }
-        let mut actions = self.release_held_window_pointer();
-        if !hit {
-            actions.extend(self.release_mouse_buttons());
-            return Ok(actions);
-        }
-        let x = (u.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
-        let y = (v.clamp(0.0, 1.0) * 32767.0 + 0.5) as u16;
-
-        let masked = buttons & BTN_MASK;
-        let was_held = self.held_buttons;
-        let changed = was_held ^ masked;
-
-        let emit_button_changes = |out: &mut Vec<HostInputAction>| {
-            for bit in 0..3u8 {
-                let flag = 1u8 << bit;
-                if changed & flag != 0 {
-                    out.push(HostInputAction::MouseButton {
-                        button: bit,
-                        pressed: masked & flag != 0,
-                    });
-                }
-            }
-        };
-
-        if was_held == 0 && masked != 0 {
-            // Fresh button press: move to press location, pin anchor, then press.
-            actions.push(HostInputAction::MouseAbs { x, y });
-            self.last_abs = Some((x, y));
-            self.press_anchor = Some((x, y));
-            self.drag_unlocked = false;
-            emit_button_changes(&mut actions);
-        } else if was_held != 0 && masked != 0 {
-            // Button held: absorb trigger-squeeze ray recoil inside stabilization radius;
-            // unlock smooth 1:1 dragging as soon as the pointer moves past it.
-            if !self.drag_unlocked
-                && let Some((ax, ay)) = self.press_anchor
-                && (x.abs_diff(ax) > PRESS_STABILIZE_X || y.abs_diff(ay) > PRESS_STABILIZE_Y)
-            {
-                self.drag_unlocked = true;
-            }
-            if self.drag_unlocked {
-                actions.push(HostInputAction::MouseAbs { x, y });
-                self.last_abs = Some((x, y));
-            }
-            emit_button_changes(&mut actions);
-        } else if was_held != 0 && masked == 0 {
-            // Final release: if still within click stabilization, release at the pinned
-            // press anchor first so clicks never cancel on recoil, then move to `(x, y)`.
-            if self.drag_unlocked {
-                actions.push(HostInputAction::MouseAbs { x, y });
-                self.last_abs = Some((x, y));
-                emit_button_changes(&mut actions);
-            } else {
-                emit_button_changes(&mut actions);
-                if self.last_abs != Some((x, y)) {
-                    actions.push(HostInputAction::MouseAbs { x, y });
-                    self.last_abs = Some((x, y));
-                }
-            }
-            self.press_anchor = None;
-            self.drag_unlocked = false;
-        } else {
-            actions.push(HostInputAction::MouseAbs { x, y });
-            self.last_abs = Some((x, y));
-        }
-        self.held_buttons = masked;
-
-        if scroll_y.is_finite() && scroll_y != 0.0 {
-            let notched = (scroll_y * 3.0).clamp(-16.0, 16.0);
-            let delta = if notched > 0.0 {
-                (notched + 0.5).max(1.0) as i8
-            } else {
-                (notched - 0.5).min(-1.0) as i8
-            };
-            if delta != 0 {
-                actions.push(HostInputAction::MouseWheel { delta });
-            }
-        }
+        let mut actions = Vec::new();
+        self.inject_mouse_into(grant_id, hit, u, v, buttons, scroll_y, &mut actions)?;
         Ok(actions)
     }
 
@@ -724,22 +893,51 @@ impl HostDesktopPolicy {
         }))
     }
 
-    pub fn release_inputs(&mut self, grant_id: u64) -> Result<Vec<HostInputAction>, BridgeStatus> {
+    /// Releases all held mouse buttons and modifier keys for `grant_id` into `out` without
+    /// allocating when `out` has capacity.
+    pub fn release_inputs_into(
+        &mut self,
+        grant_id: u64,
+        out: &mut Vec<HostInputAction>,
+    ) -> Result<(), BridgeStatus> {
         if !self.is_grant_valid(grant_id) {
             return Err(BridgeStatus::Denied);
         }
-        Ok(self.release_all_inputs())
+        out.clear();
+        self.release_all_inputs_into(out);
+        Ok(())
     }
 
-    fn release_mouse_buttons(&mut self) -> Vec<HostInputAction> {
+    pub fn release_inputs(&mut self, grant_id: u64) -> Result<Vec<HostInputAction>, BridgeStatus> {
         let mut actions = Vec::new();
+        self.release_inputs_into(grant_id, &mut actions)?;
+        Ok(actions)
+    }
+
+    /// Writes compact JSON diagnostics describing the current policy state into `out` without
+    /// heap allocation when `out` has capacity.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"granted\":{},\"grant_id\":{},\"layout_gen\":{},\"windows\":{},\"held_buttons\":{},\"held_modifiers\":{}}}",
+            self.active_grant_id.is_some(),
+            self.active_grant_id.unwrap_or(0),
+            self.layout_gen,
+            self.windows.len(),
+            self.held_buttons,
+            self.held_modifiers,
+        );
+    }
+
+    fn release_mouse_buttons_into(&mut self, out: &mut Vec<HostInputAction>) {
         let held = self.held_buttons;
         self.press_anchor = None;
         self.drag_unlocked = false;
         if held != 0 {
             for bit in 0..3u8 {
                 if held & (1u8 << bit) != 0 {
-                    actions.push(HostInputAction::MouseButton {
+                    out.push(HostInputAction::MouseButton {
                         button: bit,
                         pressed: false,
                     });
@@ -747,15 +945,13 @@ impl HostDesktopPolicy {
             }
             self.held_buttons = 0;
         }
-        actions
     }
 
-    fn release_held_window_pointer(&mut self) -> Vec<HostInputAction> {
-        let mut actions = Vec::new();
+    fn release_held_window_pointer_into(&mut self, out: &mut Vec<HostInputAction>) {
         if let Some((window_id, identity, held)) = self.held_window_pointer.take() {
             for bit in 0..3u8 {
                 if held & (1u8 << bit) != 0 {
-                    actions.push(HostInputAction::WindowPointerButton {
+                    out.push(HostInputAction::WindowPointerButton {
                         window_id,
                         identity,
                         local_x: 0,
@@ -766,23 +962,31 @@ impl HostDesktopPolicy {
                 }
             }
         }
-        actions
     }
 
-    fn release_all_inputs(&mut self) -> Vec<HostInputAction> {
+    fn release_all_inputs_into(&mut self, out: &mut Vec<HostInputAction>) {
         self.last_abs = None;
-        let mut actions = self.release_mouse_buttons();
-        actions.extend(self.release_held_window_pointer());
+        self.release_mouse_buttons_into(out);
+        self.release_held_window_pointer_into(out);
         if self.held_modifiers != 0 {
             self.held_modifiers = 0;
-            actions.push(HostInputAction::Modifiers {
+            out.push(HostInputAction::Modifiers {
                 shift: false,
                 ctrl: false,
                 alt: false,
                 meta: false,
             });
         }
-        actions
+    }
+}
+
+fn alloc_window_id_against(next_id: &mut u32, existing: &[TrackedWindow]) -> u32 {
+    loop {
+        *next_id = next_id.wrapping_add(1);
+        let cand = *next_id;
+        if cand != 0 && !existing.iter().any(|w| w.window_id == cand) {
+            return cand;
+        }
     }
 }
 
@@ -804,8 +1008,14 @@ pub fn copy_packed_rect(
     if src.len() < src_px {
         return Err(BridgeStatus::Invalid);
     }
-    let rx_end = rect.x.checked_add(rect.width).ok_or(BridgeStatus::Invalid)?;
-    let ry_end = rect.y.checked_add(rect.height).ok_or(BridgeStatus::Invalid)?;
+    let rx_end = rect
+        .x
+        .checked_add(rect.width)
+        .ok_or(BridgeStatus::Invalid)?;
+    let ry_end = rect
+        .y
+        .checked_add(rect.height)
+        .ok_or(BridgeStatus::Invalid)?;
     if rx_end > src_w || ry_end > src_h {
         return Err(BridgeStatus::Invalid);
     }
@@ -825,9 +1035,9 @@ pub fn copy_packed_rect(
         let src_start = (rect.y as usize + row) * (src_w as usize) + (rect.x as usize);
         let src_row = &src[src_start..src_start + rect.width as usize];
         let dst_start = row * row_bytes;
-        for (col, &px) in src_row.iter().enumerate() {
-            let off = dst_start + col * 4;
-            dst[off..off + 4].copy_from_slice(&px.to_le_bytes());
+        let (dst_chunks, _) = dst[dst_start..dst_start + row_bytes].as_chunks_mut::<4>();
+        for (dst_px, &px) in dst_chunks.iter_mut().zip(src_row.iter()) {
+            *dst_px = px.to_le_bytes();
         }
     }
     Ok(total_bytes)

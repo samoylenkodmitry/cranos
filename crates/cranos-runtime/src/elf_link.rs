@@ -18,6 +18,7 @@
 use crate::elf_archive::{ARCHIVE_MAGIC, Archive, ArchiveError, MemberKind, THIN_ARCHIVE_MAGIC};
 use alloc::{collections::VecDeque, format, string::String, vec, vec::Vec};
 use core::cmp::Ordering;
+use core::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -84,6 +85,7 @@ const R_X86_64_GOTPCRELX: u32 = 41;
 const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
 const PAGE_SIZE: u64 = 4096;
+const HUGE_2MIB: u64 = 2 << 20;
 const SANDBOX_CODE_VA: u64 = 0x80_0000_1010;
 const SANDBOX_CODE_LIMIT: u64 = 0x80_0001_1000;
 const SANDBOX_DATA_VA: u64 = 0x80_0001_2000;
@@ -188,15 +190,22 @@ impl LinkOutput {
         self.stats.output_sha256
     }
 
-    /// Lowercase 64-character hexadecimal SHA-256 digest of the emitted ELF64 image.
-    pub fn sha256_hex(&self) -> String {
+    /// Appends the lowercase 64-character hexadecimal SHA-256 digest into `out`.
+    pub fn write_sha256_hex_into(&self, out: &mut String) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut buf = [0u8; 64];
         for (i, &byte) in self.stats.output_sha256.iter().enumerate() {
             buf[i * 2] = HEX[(byte >> 4) as usize];
             buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
         }
-        String::from(core::str::from_utf8(&buf).unwrap_or(""))
+        out.push_str(core::str::from_utf8(&buf).unwrap_or(""));
+    }
+
+    /// Lowercase 64-character hexadecimal SHA-256 digest of the emitted ELF64 image.
+    pub fn sha256_hex(&self) -> String {
+        let mut out = String::with_capacity(64);
+        self.write_sha256_hex_into(&mut out);
+        out
     }
 }
 
@@ -218,12 +227,17 @@ fn rd_i64(b: &[u8], off: usize) -> Option<i64> {
 }
 
 #[inline]
-fn read_cstr(tab: &[u8], off: usize) -> &str {
+fn read_cstr_bytes(tab: &[u8], off: usize) -> &[u8] {
     let Some(tail) = tab.get(off..) else {
-        return "";
+        return &[];
     };
     let end = tail.iter().position(|&c| c == 0).unwrap_or(tail.len());
-    core::str::from_utf8(&tail[..end]).unwrap_or("")
+    &tail[..end]
+}
+
+#[inline]
+fn read_cstr(tab: &[u8], off: usize) -> &str {
+    core::str::from_utf8(read_cstr_bytes(tab, off)).unwrap_or("")
 }
 
 #[inline]
@@ -242,11 +256,9 @@ fn align_up(val: u64, align: u64) -> Option<u64> {
     }
 }
 
-// Fast, deterministic, safe 64-bit string hash (always non-zero so 0 serves as empty slot sentinel).
 #[inline]
-fn hash_str(s: &str) -> u64 {
+fn hash_bytes(bytes: &[u8]) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
-    let bytes = s.as_bytes();
     let mut h = (bytes.len() as u64).wrapping_mul(K) ^ 0x9e37_79b9_7f4a_7c15;
     let (chunks, rem) = bytes.as_chunks::<8>();
     for chunk in chunks {
@@ -264,47 +276,112 @@ fn hash_str(s: &str) -> u64 {
     h | 1
 }
 
-#[inline]
-fn hash_got_key(key: &GotKey<'_>) -> u64 {
-    match *key {
-        GotKey::Global(name) => hash_str(name),
-        GotKey::Local { obj, sym } => {
-            let mut h = ((obj as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
-                ^ ((sym as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
-            h ^= h >> 33;
-            h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-            h ^= h >> 33;
-            h | 1
+// Lifetime-free span indexing into `inputs[input_idx].bytes[off..off+len]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ByteSpan {
+    input_idx: u32,
+    off: u32,
+    len: u32,
+}
+
+impl ByteSpan {
+    const EMPTY: Self = Self {
+        input_idx: u32::MAX,
+        off: 0,
+        len: 0,
+    };
+
+    #[inline]
+    const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn from_bounds(input_idx: u32, off: usize, len: usize) -> Option<Self> {
+        if len == 0 {
+            return Some(Self::EMPTY);
         }
+        Some(Self {
+            input_idx,
+            off: u32::try_from(off).ok()?,
+            len: u32::try_from(len).ok()?,
+        })
+    }
+
+    #[inline]
+    fn from_subslice(input_idx: u32, parent: &[u8], child: &[u8]) -> Option<Self> {
+        if child.is_empty() {
+            return Some(Self::EMPTY);
+        }
+        let p0 = parent.as_ptr().addr();
+        let c0 = child.as_ptr().addr();
+        let off = c0.checked_sub(p0)?;
+        let end = off.checked_add(child.len())?;
+        if end <= parent.len() {
+            Self::from_bounds(input_idx, off, child.len())
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn bytes<'a>(self, inputs: &[LinkInput<'a>]) -> &'a [u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        let start = self.off as usize;
+        &inputs[self.input_idx as usize].bytes[start..start + self.len as usize]
+    }
+
+    #[inline]
+    fn as_str<'a>(self, inputs: &[LinkInput<'a>]) -> &'a str {
+        core::str::from_utf8(self.bytes(inputs)).unwrap_or("")
     }
 }
 
 #[derive(Clone, Copy)]
-struct StrSlot<'a, V: Copy> {
+struct SpanSlot<V: Copy> {
     hash: u64,
-    key: &'a str,
+    span: ByteSpan,
     val: V,
 }
 
-// Open-addressed flat hash table for `&'a str` keys with zero B-tree node allocations.
-struct FlatStrMap<'a, V: Copy + Default> {
-    slots: Vec<StrSlot<'a, V>>,
+// Open-addressed flat hash table storing lifetime-free `ByteSpan` keys.
+struct FlatSpanMap<V: Copy + Default> {
+    slots: Vec<SpanSlot<V>>,
     len: usize,
 }
 
-impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
-    fn with_capacity(expected: usize) -> Self {
-        let cap = (expected.saturating_mul(2)).next_power_of_two().max(64);
+impl<V: Copy + Default> FlatSpanMap<V> {
+    fn new() -> Self {
         Self {
-            slots: vec![
-                StrSlot {
-                    hash: 0,
-                    key: "",
-                    val: V::default(),
-                };
-                cap
-            ],
+            slots: Vec::new(),
             len: 0,
+        }
+    }
+
+    fn reset_with_capacity(&mut self, expected: usize) {
+        self.len = 0;
+        let needed = (expected.saturating_mul(10) / 7 + 1)
+            .next_power_of_two()
+            .max(64);
+        if self.slots.len() < needed {
+            let cap = needed;
+            self.slots.clear();
+            self.slots.resize(
+                cap,
+                SpanSlot {
+                    hash: 0,
+                    span: ByteSpan::EMPTY,
+                    val: V::default(),
+                },
+            );
+        } else if !self.slots.is_empty() {
+            self.slots.fill(SpanSlot {
+                hash: 0,
+                span: ByteSpan::EMPTY,
+                val: V::default(),
+            });
         }
     }
 
@@ -312,9 +389,9 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
         let new_cap = (self.slots.len() * 2).max(64);
         let mask = new_cap - 1;
         let mut next = vec![
-            StrSlot {
+            SpanSlot {
                 hash: 0,
-                key: "",
+                span: ByteSpan::EMPTY,
                 val: V::default(),
             };
             new_cap
@@ -333,7 +410,10 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
     }
 
     #[inline]
-    fn get_with_hash(&self, key: &str, h: u64) -> Option<&V> {
+    fn get_with_hash(&self, inputs: &[LinkInput<'_>], key: &[u8], h: u64) -> Option<&V> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
@@ -342,8 +422,8 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
                 return None;
             }
             if slot.hash == h
-                && slot.key.len() == key.len()
-                && slot.key.as_bytes() == key.as_bytes()
+                && slot.span.len as usize == key.len()
+                && slot.span.bytes(inputs) == key
             {
                 return Some(&slot.val);
             }
@@ -352,7 +432,15 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
     }
 
     #[inline]
-    fn get_mut_with_hash(&mut self, key: &str, h: u64) -> Option<&mut V> {
+    fn get_mut_with_hash(
+        &mut self,
+        inputs: &[LinkInput<'_>],
+        key: &[u8],
+        h: u64,
+    ) -> Option<&mut V> {
+        if self.slots.is_empty() {
+            return None;
+        }
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
@@ -361,8 +449,8 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
                 return None;
             }
             if slot_hash == h
-                && self.slots[idx].key.len() == key.len()
-                && self.slots[idx].key.as_bytes() == key.as_bytes()
+                && self.slots[idx].span.len as usize == key.len()
+                && self.slots[idx].span.bytes(inputs) == key
             {
                 return Some(&mut self.slots[idx].val);
             }
@@ -371,27 +459,34 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
     }
 
     #[inline]
-    fn contains_with_hash(&self, key: &str, h: u64) -> bool {
-        self.get_with_hash(key, h).is_some()
+    fn contains_with_hash(&self, inputs: &[LinkInput<'_>], key: &[u8], h: u64) -> bool {
+        self.get_with_hash(inputs, key, h).is_some()
     }
 
     #[inline]
-    fn insert_with_hash(&mut self, key: &'a str, h: u64, val: V) -> Option<V> {
+    fn insert_with_hash(
+        &mut self,
+        inputs: &[LinkInput<'_>],
+        span: ByteSpan,
+        h: u64,
+        val: V,
+    ) -> Option<V> {
         if (self.len + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
+        let key = span.bytes(inputs);
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
             let slot = &mut self.slots[idx];
             if slot.hash == 0 {
-                *slot = StrSlot { hash: h, key, val };
+                *slot = SpanSlot { hash: h, span, val };
                 self.len += 1;
                 return None;
             }
             if slot.hash == h
-                && slot.key.len() == key.len()
-                && slot.key.as_bytes() == key.as_bytes()
+                && slot.span.len as usize == key.len()
+                && slot.span.bytes(inputs) == key
             {
                 let old = slot.val;
                 slot.val = val;
@@ -402,26 +497,33 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
     }
 
     #[inline]
-    fn entry_or_insert_with_hash(&mut self, key: &'a str, h: u64, default: V) -> (&mut V, bool) {
+    fn entry_or_insert_with_hash(
+        &mut self,
+        inputs: &[LinkInput<'_>],
+        span: ByteSpan,
+        h: u64,
+        default: V,
+    ) -> (&mut V, bool) {
         if (self.len + 1) * 10 >= self.slots.len() * 7 {
             self.grow();
         }
+        let key = span.bytes(inputs);
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
             let slot_hash = self.slots[idx].hash;
             if slot_hash == 0 {
-                self.slots[idx] = StrSlot {
+                self.slots[idx] = SpanSlot {
                     hash: h,
-                    key,
+                    span,
                     val: default,
                 };
                 self.len += 1;
                 return (&mut self.slots[idx].val, true);
             }
             if slot_hash == h
-                && self.slots[idx].key.len() == key.len()
-                && self.slots[idx].key.as_bytes() == key.as_bytes()
+                && self.slots[idx].span.len as usize == key.len()
+                && self.slots[idx].span.bytes(inputs) == key
             {
                 return (&mut self.slots[idx].val, false);
             }
@@ -430,19 +532,67 @@ impl<'a, V: Copy + Default> FlatStrMap<'a, V> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum GotKey {
+    Global { span: ByteSpan, hash: u64 },
+    Local { obj: usize, sym: usize },
+}
+
+#[inline]
+fn hash_got_key(key: GotKey) -> u64 {
+    match key {
+        GotKey::Global { hash, .. } => hash,
+        GotKey::Local { obj, sym } => {
+            let mut h = ((obj as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                ^ ((sym as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            h ^= h >> 33;
+            h | 1
+        }
+    }
+}
+
+#[inline]
+fn got_key_eq(inputs: &[LinkInput<'_>], a: GotKey, b: GotKey) -> bool {
+    match (a, b) {
+        (GotKey::Global { span: sa, hash: ha }, GotKey::Global { span: sb, hash: hb }) => {
+            ha == hb && sa.len == sb.len && (sa == sb || sa.bytes(inputs) == sb.bytes(inputs))
+        }
+        (GotKey::Local { obj: o1, sym: s1 }, GotKey::Local { obj: o2, sym: s2 }) => {
+            o1 == o2 && s1 == s2
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn cmp_got_key(inputs: &[LinkInput<'_>], a: GotKey, b: GotKey) -> Ordering {
+    match (a, b) {
+        (GotKey::Global { span: sa, .. }, GotKey::Global { span: sb, .. }) => {
+            sa.bytes(inputs).cmp(sb.bytes(inputs))
+        }
+        (GotKey::Global { .. }, GotKey::Local { .. }) => Ordering::Less,
+        (GotKey::Local { .. }, GotKey::Global { .. }) => Ordering::Greater,
+        (GotKey::Local { obj: o1, sym: s1 }, GotKey::Local { obj: o2, sym: s2 }) => {
+            (o1, s1).cmp(&(o2, s2))
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-struct GotSlot<'a> {
+struct GotSlot {
     hash: u64,
-    key: GotKey<'a>,
+    key: GotKey,
     va: u64,
 }
 
-struct FlatGotMap<'a> {
-    slots: Vec<GotSlot<'a>>,
+struct FlatGotMap {
+    slots: Vec<GotSlot>,
     len: usize,
 }
 
-impl<'a> FlatGotMap<'a> {
+impl FlatGotMap {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
@@ -450,8 +600,21 @@ impl<'a> FlatGotMap<'a> {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = (self.slots.len() * 2).max(64);
+    fn clear(&mut self) {
+        self.len = 0;
+        if !self.slots.is_empty() {
+            self.slots.fill(GotSlot {
+                hash: 0,
+                key: GotKey::Local { obj: 0, sym: 0 },
+                va: 0,
+            });
+        }
+    }
+
+    fn grow(&mut self, min_cap: usize) {
+        let new_cap = (self.slots.len() * 2)
+            .max(min_cap.next_power_of_two())
+            .max(64);
         let mask = new_cap - 1;
         let mut next = vec![
             GotSlot {
@@ -475,9 +638,9 @@ impl<'a> FlatGotMap<'a> {
     }
 
     #[inline]
-    fn insert_if_absent(&mut self, key: GotKey<'a>, h: u64) -> bool {
+    fn insert_if_absent(&mut self, inputs: &[LinkInput<'_>], key: GotKey, h: u64) -> bool {
         if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
-            self.grow();
+            self.grow(if inputs.len() > 2 { 128 } else { 64 });
         }
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -492,7 +655,7 @@ impl<'a> FlatGotMap<'a> {
                 self.len += 1;
                 return true;
             }
-            if slot.hash == h && slot.key == key {
+            if slot.hash == h && got_key_eq(inputs, slot.key, key) {
                 return false;
             }
             idx = (idx + 1) & mask;
@@ -500,13 +663,13 @@ impl<'a> FlatGotMap<'a> {
     }
 
     #[inline]
-    fn set_va(&mut self, key: GotKey<'a>, va: u64) {
-        let h = hash_got_key(&key);
+    fn set_va(&mut self, inputs: &[LinkInput<'_>], key: GotKey, va: u64) {
+        let h = hash_got_key(key);
         let mask = self.slots.len() - 1;
         let mut idx = (h as usize) & mask;
         loop {
             let slot = &mut self.slots[idx];
-            if slot.hash == h && slot.key == key {
+            if slot.hash == h && got_key_eq(inputs, slot.key, key) {
                 slot.va = va;
                 return;
             }
@@ -515,7 +678,7 @@ impl<'a> FlatGotMap<'a> {
     }
 
     #[inline]
-    fn get_with_hash(&self, key: GotKey<'a>, h: u64) -> Option<u64> {
+    fn get_with_hash(&self, inputs: &[LinkInput<'_>], key: GotKey, h: u64) -> Option<u64> {
         if self.slots.is_empty() {
             return None;
         }
@@ -526,7 +689,7 @@ impl<'a> FlatGotMap<'a> {
             if slot.hash == 0 {
                 return None;
             }
-            if slot.hash == h && slot.key == key {
+            if slot.hash == h && got_key_eq(inputs, slot.key, key) {
                 return Some(slot.va);
             }
             idx = (idx + 1) & mask;
@@ -545,19 +708,20 @@ fn is_discarded_section_name(name: &str) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum SecKind {
-    BootText,
-    Text,
-    Rodata,
-    InitArray,
-    Data,
-    Bss,
-    Tdata,
-    Tbss,
+    BootText = 0,
+    Text = 1,
+    Rodata = 2,
+    InitArray = 3,
+    Data = 4,
+    Bss = 5,
+    Tdata = 6,
+    Tbss = 7,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct InputSection<'a> {
+struct InputSection {
     kind: SecKind,
     discarded_comdat: bool,
     live: bool,
@@ -566,59 +730,279 @@ struct InputSection<'a> {
     rela_entsize: u16,
     align: u64,
     size: u64,
-    data: &'a [u8],
-    rela_bytes: &'a [u8],
+    data: ByteSpan,
+    rela: ByteSpan,
     va: u64,
     file_off: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct InputSym<'a> {
-    // Populated for non-local symbols; empty for `STB_LOCAL` (avoids UTF-8/cstr scans on locals).
-    name: &'a str,
+struct InputSym {
+    name: ByteSpan,
     name_hash: u64,
     name_off: u32,
     shndx: u32,
     value: u64,
     size: u64,
     bind: u8,
+    sym_state: u8,
+    resolved_va: u64,
+    resolved_got_va: u64,
 }
 
-struct ParsedObject<'a> {
-    archive_name: Option<&'a str>,
-    member_name: &'a str,
-    strtab: &'a [u8],
-    sections: Vec<InputSection<'a>>,
-    shndx_to_dense: Vec<u32>,
-    symbols: Vec<InputSym<'a>>,
-    // Only populated in the rare case an ELF object attaches multiple SHT_RELA sections to one target.
-    extra_relas: Vec<(u32, &'a [u8], u16)>,
+#[derive(Clone, Copy)]
+struct ObjectMeta {
+    input_idx: u32,
+    archive_name_present: bool,
+    member_name: ByteSpan,
+    strtab: ByteSpan,
+    sec_start: u32,
+    sec_len: u32,
+    shndx_start: u32,
+    shndx_len: u32,
+    sym_start: u32,
+    sym_len: u32,
+    extra_start: u32,
+    extra_len: u32,
 }
 
-impl<'a> ParsedObject<'a> {
-    fn display_name(&self) -> String {
-        match self.archive_name {
-            Some(ar) => format!("{ar}({})", self.member_name),
-            None => String::from(self.member_name),
-        }
-    }
-
-    #[inline]
-    fn sym_display_name(&self, sym: &InputSym<'a>) -> &'a str {
-        if sym.bind == STB_LOCAL {
-            read_cstr(self.strtab, sym.name_off as usize)
+impl ObjectMeta {
+    fn write_display_name(&self, inputs: &[LinkInput<'_>], out: &mut String) {
+        if self.archive_name_present {
+            out.push_str(inputs[self.input_idx as usize].name);
+            out.push('(');
+            out.push_str(self.member_name.as_str(inputs));
+            out.push(')');
         } else {
-            sym.name
+            out.push_str(inputs[self.input_idx as usize].name);
+        }
+    }
+
+    fn display_name(&self, inputs: &[LinkInput<'_>]) -> String {
+        let mut s = String::new();
+        self.write_display_name(inputs, &mut s);
+        s
+    }
+
+    #[inline]
+    fn sym_display_name<'a>(&self, inputs: &[LinkInput<'a>], sym: &InputSym) -> &'a str {
+        if sym.bind == STB_LOCAL {
+            read_cstr(self.strtab.bytes(inputs), sym.name_off as usize)
+        } else {
+            sym.name.as_str(inputs)
         }
     }
 
     #[inline]
-    fn dense_sec(&self, shndx: usize) -> Option<usize> {
-        let d = *self.shndx_to_dense.get(shndx)?;
+    fn dense_sec(&self, shndx_to_dense: &[u32], shndx: usize) -> Option<usize> {
+        if shndx >= self.shndx_len as usize {
+            return None;
+        }
+        let d = shndx_to_dense[self.shndx_start as usize + shndx];
         if d == UNMAPPED_SEC {
             None
         } else {
             Some(d as usize)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveMember {
+    input_idx: u32,
+    member_name: ByteSpan,
+    obj_span: ByteSpan,
+    header_offset: u64,
+    loaded: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveHead {
+    first: u32,
+    extra_head: u32,
+    extra_tail: u32,
+}
+
+impl Default for ArchiveHead {
+    fn default() -> Self {
+        Self {
+            first: 0,
+            extra_head: NO_CHAIN,
+            extra_tail: NO_CHAIN,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GlobalDef {
+    Defined {
+        obj: u32,
+        dense_sec: u32,
+        offset: u64,
+        weak: bool,
+    },
+    Abs {
+        value: u64,
+        weak: bool,
+    },
+    Common {
+        size: u64,
+        align: u64,
+        used: bool,
+        va: u64,
+    },
+}
+
+impl Default for GlobalDef {
+    fn default() -> Self {
+        Self::Abs {
+            value: 0,
+            weak: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SegSpec {
+    flags: u32,
+    vaddr: u64,
+    filesz: usize,
+    memsz: u64,
+    file_off: usize,
+}
+
+/// Reusable lifetime-free scratch workspace for zero-allocation steady-state [`link_into`]
+/// invocations.
+pub struct LinkScratch {
+    objects: Vec<ObjectMeta>,
+    sections: Vec<InputSection>,
+    shndx_to_dense: Vec<u32>,
+    symbols: Vec<InputSym>,
+    extra_relas: Vec<(u32, ByteSpan, u16)>,
+    archives: Vec<ArchiveMember>,
+    archive_index: FlatSpanMap<ArchiveHead>,
+    archive_extra: Vec<(u32, u32)>,
+    seen_comdat: FlatSpanMap<()>,
+    globals: FlatSpanMap<GlobalDef>,
+    got_map: FlatGotMap,
+    got_keys: Vec<GotKey>,
+    used_commons: Vec<ByteSpan>,
+    queue: VecDeque<(u32, u32)>,
+    buckets_flat: Vec<(u32, u32)>,
+}
+
+impl Default for LinkScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinkScratch {
+    /// Creates an empty reusable linker scratch workspace.
+    pub fn new() -> Self {
+        Self {
+            objects: Vec::new(),
+            sections: Vec::new(),
+            shndx_to_dense: Vec::new(),
+            symbols: Vec::new(),
+            extra_relas: Vec::new(),
+            archives: Vec::new(),
+            archive_index: FlatSpanMap::new(),
+            archive_extra: Vec::new(),
+            seen_comdat: FlatSpanMap::new(),
+            globals: FlatSpanMap::new(),
+            got_map: FlatGotMap::new(),
+            got_keys: Vec::new(),
+            used_commons: Vec::new(),
+            queue: VecDeque::new(),
+            buckets_flat: Vec::new(),
+        }
+    }
+
+    fn reset_for_inputs(&mut self, inputs: &[LinkInput<'_>]) {
+        self.objects.clear();
+        self.sections.clear();
+        self.shndx_to_dense.clear();
+        self.symbols.clear();
+        self.extra_relas.clear();
+        self.archives.clear();
+        self.archive_extra.clear();
+        self.got_map.clear();
+        self.got_keys.clear();
+        self.used_commons.clear();
+        self.queue.clear();
+        self.buckets_flat.clear();
+
+        let mut direct_bytes = 0usize;
+        let mut archive_bytes = 0usize;
+        for input in inputs {
+            if input.bytes.starts_with(ARCHIVE_MAGIC) || input.bytes.starts_with(THIN_ARCHIVE_MAGIC)
+            {
+                archive_bytes = archive_bytes.saturating_add(input.bytes.len());
+            } else {
+                direct_bytes = direct_bytes.saturating_add(input.bytes.len());
+            }
+        }
+        let est_work_bytes = direct_bytes.saturating_add(archive_bytes / 2);
+        let est_objects = inputs.len().saturating_add(archive_bytes / 1800).max(8);
+        let est_globals = (direct_bytes / 192)
+            .saturating_add(archive_bytes / 480)
+            .clamp(512, 16384);
+        let est_archive_syms = if archive_bytes > 0 {
+            (archive_bytes / 180).clamp(256, 8192)
+        } else {
+            0
+        };
+        if self.objects.capacity() < est_objects {
+            self.objects.reserve(est_objects);
+        }
+        let est_secs = (direct_bytes / 160)
+            .saturating_add(archive_bytes / 400)
+            .clamp(64, 8192);
+        if self.sections.capacity() < est_secs {
+            self.sections.reserve(est_secs);
+        }
+        let est_shndx = est_secs.saturating_add(est_secs / 2);
+        if self.shndx_to_dense.capacity() < est_shndx {
+            self.shndx_to_dense.reserve(est_shndx);
+        }
+        let est_syms = (direct_bytes / 128)
+            .saturating_add(archive_bytes / 320)
+            .clamp(128, 16384);
+        if self.symbols.capacity() < est_syms {
+            self.symbols.reserve(est_syms);
+        }
+        let est_queue = (est_secs / 2).max(256);
+        if self.queue.capacity() < est_queue {
+            self.queue.reserve(est_queue);
+        }
+        if est_work_bytes > 16 * 1024 {
+            if self.got_keys.capacity() < 64 {
+                self.got_keys.reserve(64);
+            }
+            if self.used_commons.capacity() < 16 {
+                self.used_commons.reserve(16);
+            }
+        }
+        if archive_bytes > 0 {
+            let est_ar_members = (archive_bytes / 1200).max(16);
+            if self.archives.capacity() < est_ar_members {
+                self.archives.reserve(est_ar_members);
+            }
+        }
+        self.seen_comdat.reset_with_capacity(64);
+        self.globals.reset_with_capacity(est_globals);
+        if est_archive_syms > 0 {
+            self.archive_index.reset_with_capacity(est_archive_syms);
+        } else {
+            self.archive_index.len = 0;
+            if !self.archive_index.slots.is_empty() {
+                self.archive_index.slots.fill(SpanSlot {
+                    hash: 0,
+                    span: ByteSpan::EMPTY,
+                    val: ArchiveHead::default(),
+                });
+            }
         }
     }
 }
@@ -664,14 +1048,33 @@ fn fmt_obj_name(archive_name: Option<&str>, member_name: &str) -> String {
     }
 }
 
-fn parse_and_register_object<'a>(
+struct ObjectSource<'a> {
     obj_idx: usize,
+    input_idx: u32,
+    obj_base_off: u32,
     archive_name: Option<&'a str>,
     member_name: &'a str,
-    bytes: &'a [u8],
-    seen_comdat: &mut FlatStrMap<'a, ()>,
-    globals: &mut FlatStrMap<'a, GlobalDef>,
-) -> Result<ParsedObject<'a>, String> {
+    member_span: ByteSpan,
+}
+
+fn parse_and_register_object(
+    src: ObjectSource<'_>,
+    inputs: &[LinkInput<'_>],
+    scratch: &mut LinkScratch,
+) -> Result<(), String> {
+    let ObjectSource {
+        obj_idx,
+        input_idx,
+        obj_base_off,
+        archive_name,
+        member_name,
+        member_span,
+    } = src;
+    let bytes = if obj_base_off == 0 && archive_name.is_none() {
+        inputs[input_idx as usize].bytes
+    } else {
+        member_span.bytes(inputs)
+    };
     let err_name = || fmt_obj_name(archive_name, member_name);
     if bytes.len() < 64 || bytes[0..4] != ELF_MAGIC {
         return Err(format!("{}: invalid ELF64 header", err_name()));
@@ -729,44 +1132,58 @@ fn parse_and_register_object<'a>(
         .get(shstr_off..shstr_off.saturating_add(shstr_size))
         .ok_or_else(|| format!("{}: truncated .shstrtab", err_name()))?;
 
-    // Locate SHT_SYMTAB, optional SHT_SYMTAB_SHNDX, and count allocatable/group/rela headers in one pass.
+    // Single pass locating symtab, first SHT_SYMTAB_SHNDX, groups, relas, and alloc count.
     let mut symtab_idx: Option<usize> = None;
-    let mut alloc_count = 0usize;
+    let mut shndx_sec_cand: Option<(usize, usize, u32)> = None;
     let mut has_groups = false;
     let mut has_relas = false;
     for i in 0..shnum {
         let base = sh_base(i);
         let sh_type = rd_u32(bytes, base + 4).ok_or("sh_type")?;
-        let flags = rd_u64(bytes, base + 8).ok_or("sh_flags")?;
         if sh_type == SHT_SYMTAB && symtab_idx.is_none() {
             symtab_idx = Some(i);
+        } else if sh_type == SHT_SYMTAB_SHNDX && shndx_sec_cand.is_none() {
+            let link = rd_u32(bytes, base + 40).ok_or("sh_link")?;
+            let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
+            let sz = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
+            shndx_sec_cand = Some((off, sz, link));
         } else if sh_type == SHT_GROUP {
             has_groups = true;
         } else if sh_type == SHT_RELA {
             has_relas = true;
         }
-        if (flags & SHF_ALLOC) != 0 {
-            alloc_count += 1;
-        }
     }
 
-    let mut symtab_shndx_data: Option<&'a [u8]> = None;
-    if let Some(st_idx) = symtab_idx {
-        for i in 0..shnum {
-            let base = sh_base(i);
-            if rd_u32(bytes, base + 4) == Some(SHT_SYMTAB_SHNDX)
-                && rd_u32(bytes, base + 40) == Some(st_idx as u32)
-            {
-                let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
-                let sz = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
-                symtab_shndx_data = bytes.get(off..off.saturating_add(sz));
-                break;
+    let symtab_shndx_data: Option<&[u8]> = if let Some(st_idx) = symtab_idx {
+        match shndx_sec_cand {
+            Some((off, sz, link)) if link == st_idx as u32 => {
+                bytes.get(off..off.saturating_add(sz))
             }
+            Some(_) => {
+                let mut found = None;
+                for i in 0..shnum {
+                    let base = sh_base(i);
+                    if rd_u32(bytes, base + 4) == Some(SHT_SYMTAB_SHNDX)
+                        && rd_u32(bytes, base + 40) == Some(st_idx as u32)
+                    {
+                        let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
+                        let sz = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
+                        found = bytes.get(off..off.saturating_add(sz));
+                        break;
+                    }
+                }
+                found
+            }
+            None => None,
         }
-    }
+    } else {
+        None
+    };
 
-    let mut strtab: &'a [u8] = &[];
-    let mut symbols = Vec::new();
+    let sym_start = scratch.symbols.len();
+    let mut strtab_span = ByteSpan::EMPTY;
+    let mut strtab: &[u8] = &[];
+    let mut str_abs_base = 0usize;
     if let Some(st_idx) = symtab_idx {
         let st_base = sh_base(st_idx);
         let st_off = rd_u64(bytes, st_base + 24).ok_or("sh_offset")? as usize;
@@ -782,11 +1199,14 @@ fn parse_and_register_object<'a>(
         strtab = bytes
             .get(str_off..str_off.saturating_add(str_size))
             .ok_or_else(|| format!("{}: truncated .strtab", err_name()))?;
+        str_abs_base = obj_base_off as usize + str_off;
+        strtab_span = ByteSpan::from_bounds(input_idx, str_abs_base, str_size)
+            .ok_or("strtab span overflow")?;
         let sym_bytes = bytes
             .get(st_off..st_off.saturating_add(st_size))
             .ok_or_else(|| format!("{}: truncated .symtab", err_name()))?;
         let count = st_size / ent;
-        symbols.reserve(count);
+        scratch.symbols.reserve(count);
         for i in 0..count {
             let off = i * ent;
             let st_name = rd_u32(sym_bytes, off).ok_or("st_name")?;
@@ -801,29 +1221,45 @@ fn parse_and_register_object<'a>(
             };
             let value = rd_u64(sym_bytes, off + 8).ok_or("st_value")?;
             let size = rd_u64(sym_bytes, off + 16).ok_or("st_size")?;
-            let (name, name_hash) = if bind == STB_LOCAL || st_name == 0 {
-                ("", 0)
+            let (name_span, name_hash) = if bind == STB_LOCAL || st_name == 0 {
+                (ByteSpan::EMPTY, 0)
             } else {
-                let s = read_cstr(strtab, st_name as usize);
-                let h = if s.is_empty() { 0 } else { hash_str(s) };
-                (s, h)
+                let s_bytes = read_cstr_bytes(strtab, st_name as usize);
+                if s_bytes.is_empty() {
+                    (ByteSpan::EMPTY, 0)
+                } else {
+                    let span = ByteSpan::from_bounds(
+                        input_idx,
+                        str_abs_base + st_name as usize,
+                        s_bytes.len(),
+                    )
+                    .ok_or("symbol name span overflow")?;
+                    (span, hash_bytes(s_bytes))
+                }
             };
-            symbols.push(InputSym {
-                name,
+            scratch.symbols.push(InputSym {
+                name: name_span,
                 name_hash,
                 name_off: st_name,
                 shndx,
                 value,
                 size,
                 bind,
+                sym_state: 0,
+                resolved_va: 0,
+                resolved_got_va: 0,
             });
         }
     }
+    let sym_len = scratch.symbols.len() - sym_start;
 
-    // Parse allocatable sections into a dense flat Vec + shndx->dense map.
-    let mut sections = Vec::with_capacity(alloc_count);
-    let mut shndx_to_dense = vec![UNMAPPED_SEC; shnum];
-    for (i, dense_slot) in shndx_to_dense.iter_mut().enumerate() {
+    let sec_start = scratch.sections.len();
+    let shndx_start = scratch.shndx_to_dense.len();
+    scratch
+        .shndx_to_dense
+        .resize(shndx_start + shnum, UNMAPPED_SEC);
+
+    for i in 0..shnum {
         let base = sh_base(i);
         let flags = rd_u64(bytes, base + 8).ok_or("sh_flags")?;
         if (flags & SHF_ALLOC) == 0 {
@@ -838,16 +1274,21 @@ fn parse_and_register_object<'a>(
         let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
         let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
         let align = rd_u64(bytes, base + 48).ok_or("sh_addralign")?.max(1);
-        let data: &'a [u8] = if sh_type == SHT_NOBITS {
-            &[]
+        let data_span = if sh_type == SHT_NOBITS || size == 0 {
+            if sh_type != SHT_NOBITS && off.checked_add(size).is_none_or(|e| e > bytes.len()) {
+                return Err(format!("{}: truncated section '{sec_name}'", err_name()));
+            }
+            ByteSpan::EMPTY
         } else {
-            bytes
-                .get(off..off.saturating_add(size))
-                .ok_or_else(|| format!("{}: truncated section '{sec_name}'", err_name()))?
+            if off.checked_add(size).is_none_or(|e| e > bytes.len()) {
+                return Err(format!("{}: truncated section '{sec_name}'", err_name()));
+            }
+            ByteSpan::from_bounds(input_idx, obj_base_off as usize + off, size)
+                .ok_or("section span overflow")?
         };
-        let dense_idx = sections.len() as u32;
-        *dense_slot = dense_idx;
-        sections.push(InputSection {
+        let dense_idx = (scratch.sections.len() - sec_start) as u32;
+        scratch.shndx_to_dense[shndx_start + i] = dense_idx;
+        scratch.sections.push(InputSection {
             kind,
             discarded_comdat: false,
             live: false,
@@ -856,62 +1297,56 @@ fn parse_and_register_object<'a>(
             rela_entsize: 24,
             align,
             size: size as u64,
-            data,
-            rela_bytes: &[],
+            data: data_span,
+            rela: ByteSpan::EMPTY,
             va: 0,
             file_off: 0,
         });
     }
+    let sec_len = scratch.sections.len() - sec_start;
 
-    // Attach zero-copy SHT_RELA byte slices to target allocatable sections (validating bounds).
-    let mut extra_relas: Vec<(u32, &'a [u8], u16)> = Vec::new();
-    if has_relas {
+    let extra_start = scratch.extra_relas.len();
+    if has_relas || has_groups {
         for i in 0..shnum {
             let base = sh_base(i);
-            if rd_u32(bytes, base + 4) != Some(SHT_RELA) {
-                continue;
-            }
-            let target_idx = rd_u32(bytes, base + 44).ok_or("sh_info")? as usize;
-            let Some(&dense) = shndx_to_dense.get(target_idx) else {
-                continue;
-            };
-            if dense == UNMAPPED_SEC {
-                continue;
-            }
-            let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
-            let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
-            let ent = (rd_u64(bytes, base + 56).ok_or("sh_entsize")? as usize).max(24);
-            let rbytes = bytes
-                .get(off..off.saturating_add(size))
-                .ok_or_else(|| format!("{}: truncated SHT_RELA", err_name()))?;
-            let ent_u16 =
-                u16::try_from(ent).map_err(|_| String::from("invalid SHT_RELA entsize"))?;
-            let target = &mut sections[dense as usize];
-            if target.rela_bytes.is_empty() {
-                target.rela_bytes = rbytes;
-                target.rela_entsize = ent_u16;
-            } else {
-                extra_relas.push((dense, rbytes, ent_u16));
+            let sh_type = rd_u32(bytes, base + 4).unwrap_or(0);
+            if sh_type == SHT_RELA {
+                let target_idx = rd_u32(bytes, base + 44).ok_or("sh_info")? as usize;
+                if target_idx >= shnum {
+                    continue;
+                }
+                let dense = scratch.shndx_to_dense[shndx_start + target_idx];
+                if dense == UNMAPPED_SEC {
+                    continue;
+                }
+                let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
+                let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
+                let ent = (rd_u64(bytes, base + 56).ok_or("sh_entsize")? as usize).max(24);
+                if off.checked_add(size).is_none_or(|e| e > bytes.len()) {
+                    return Err(format!("{}: truncated SHT_RELA", err_name()));
+                }
+                let rela_span = ByteSpan::from_bounds(input_idx, obj_base_off as usize + off, size)
+                    .ok_or("rela span overflow")?;
+                let ent_u16 =
+                    u16::try_from(ent).map_err(|_| String::from("invalid SHT_RELA entsize"))?;
+                let target = &mut scratch.sections[sec_start + dense as usize];
+                if target.rela.is_empty() {
+                    target.rela = rela_span;
+                    target.rela_entsize = ent_u16;
+                } else {
+                    scratch.extra_relas.push((dense, rela_span, ent_u16));
+                }
+            } else if sh_type == SHT_GROUP {
+                let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
+                let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
+                if bytes.get(off..off.saturating_add(size)).is_none() {
+                    return Err(format!("{}: truncated SHT_GROUP", err_name()));
+                }
             }
         }
     }
+    let extra_len = scratch.extra_relas.len() - extra_start;
 
-    // Validate SHT_GROUP bounds before mutating shared COMDAT/global tables.
-    if has_groups {
-        for i in 0..shnum {
-            let base = sh_base(i);
-            if rd_u32(bytes, base + 4) != Some(SHT_GROUP) {
-                continue;
-            }
-            let off = rd_u64(bytes, base + 24).ok_or("sh_offset")? as usize;
-            let size = rd_u64(bytes, base + 32).ok_or("sh_size")? as usize;
-            if bytes.get(off..off.saturating_add(size)).is_none() {
-                return Err(format!("{}: truncated SHT_GROUP", err_name()));
-            }
-        }
-    }
-
-    // Object is fully validated — now deduplicate COMDAT groups directly on dense sections.
     if has_groups {
         for i in 0..shnum {
             let base = sh_base(i);
@@ -925,33 +1360,42 @@ fn parse_and_register_object<'a>(
             if gbytes.len() < 4 || (rd_u32(gbytes, 0).unwrap_or(0) & GRP_COMDAT) == 0 {
                 continue;
             }
-            let Some(sig_sym) = symbols.get(info) else {
-                continue;
-            };
-            let sig_name = if sig_sym.bind == STB_LOCAL {
-                read_cstr(strtab, sig_sym.name_off as usize)
-            } else {
-                sig_sym.name
-            };
-            if sig_name.is_empty() {
+            if info >= sym_len {
                 continue;
             }
-            let sig_hash = if sig_sym.name_hash != 0 {
-                sig_sym.name_hash
+            let sig_sym = scratch.symbols[sym_start + info];
+            let (sig_span, sig_hash) = if sig_sym.bind == STB_LOCAL {
+                let s_bytes = read_cstr_bytes(strtab, sig_sym.name_off as usize);
+                if s_bytes.is_empty() {
+                    continue;
+                }
+                let span = ByteSpan::from_bounds(
+                    input_idx,
+                    str_abs_base + sig_sym.name_off as usize,
+                    s_bytes.len(),
+                )
+                .ok_or("comdat span overflow")?;
+                (span, hash_bytes(s_bytes))
             } else {
-                hash_str(sig_name)
+                if sig_sym.name.is_empty() {
+                    continue;
+                }
+                (sig_sym.name, sig_sym.name_hash)
             };
-            if seen_comdat
-                .insert_with_hash(sig_name, sig_hash, ())
+            if scratch
+                .seen_comdat
+                .insert_with_hash(inputs, sig_span, sig_hash, ())
                 .is_some()
             {
                 let mut pos = 4;
                 while pos + 4 <= gbytes.len() {
                     if let Some(sec_id) = rd_u32(gbytes, pos)
-                        && let Some(&dense) = shndx_to_dense.get(sec_id as usize)
-                        && dense != UNMAPPED_SEC
+                        && (sec_id as usize) < shnum
                     {
-                        sections[dense as usize].discarded_comdat = true;
+                        let dense = scratch.shndx_to_dense[shndx_start + sec_id as usize];
+                        if dense != UNMAPPED_SEC {
+                            scratch.sections[sec_start + dense as usize].discarded_comdat = true;
+                        }
                     }
                     pos += 4;
                 }
@@ -959,8 +1403,8 @@ fn parse_and_register_object<'a>(
         }
     }
 
-    // Register global and weak symbols directly into the flat global symbol table.
-    for sym in &symbols {
+    for i in 0..sym_len {
+        let sym = scratch.symbols[sym_start + i];
         if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name.is_empty() {
             continue;
         }
@@ -978,10 +1422,13 @@ fn parse_and_register_object<'a>(
                 va: 0,
             }
         } else {
-            let Some(&dense) = shndx_to_dense.get(sym.shndx as usize) else {
+            if (sym.shndx as usize) >= shnum {
                 continue;
-            };
-            if dense == UNMAPPED_SEC || sections[dense as usize].discarded_comdat {
+            }
+            let dense = scratch.shndx_to_dense[shndx_start + sym.shndx as usize];
+            if dense == UNMAPPED_SEC
+                || scratch.sections[sec_start + dense as usize].discarded_comdat
+            {
                 continue;
             }
             GlobalDef::Defined {
@@ -993,7 +1440,9 @@ fn parse_and_register_object<'a>(
         };
 
         let (slot_val, inserted) =
-            globals.entry_or_insert_with_hash(sym.name, sym.name_hash, new_def);
+            scratch
+                .globals
+                .entry_or_insert_with_hash(inputs, sym.name, sym.name_hash, new_def);
         if !inserted {
             match (*slot_val, new_def) {
                 (
@@ -1005,7 +1454,7 @@ fn parse_and_register_object<'a>(
                 | (GlobalDef::Abs { weak: false, .. }, GlobalDef::Defined { weak: false, .. }) => {
                     return Err(format!(
                         "duplicate symbol '{}' (in {})",
-                        sym.name,
+                        sym.name.as_str(inputs),
                         err_name()
                     ));
                 }
@@ -1042,40 +1491,30 @@ fn parse_and_register_object<'a>(
         }
     }
 
-    Ok(ParsedObject {
-        archive_name,
-        member_name,
-        strtab,
-        sections,
-        shndx_to_dense,
-        symbols,
-        extra_relas,
-    })
-}
-
-struct ArchiveMember<'a> {
-    archive_name: &'a str,
-    member_name: &'a str,
-    header_offset: u64,
-    bytes: &'a [u8],
-    loaded: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ArchiveHead {
-    first: u32,
-    extra_head: u32,
-    extra_tail: u32,
-}
-
-impl Default for ArchiveHead {
-    fn default() -> Self {
-        Self {
-            first: 0,
-            extra_head: NO_CHAIN,
-            extra_tail: NO_CHAIN,
-        }
-    }
+    scratch.objects.push(ObjectMeta {
+        input_idx,
+        archive_name_present: archive_name.is_some(),
+        member_name: if archive_name.is_some() {
+            ByteSpan::from_subslice(
+                input_idx,
+                inputs[input_idx as usize].bytes,
+                member_name.as_bytes(),
+            )
+            .unwrap_or(ByteSpan::EMPTY)
+        } else {
+            ByteSpan::EMPTY
+        },
+        strtab: strtab_span,
+        sec_start: sec_start as u32,
+        sec_len: sec_len as u32,
+        shndx_start: shndx_start as u32,
+        shndx_len: shnum as u32,
+        sym_start: sym_start as u32,
+        sym_len: sym_len as u32,
+        extra_start: extra_start as u32,
+        extra_len: extra_len as u32,
+    });
+    Ok(())
 }
 
 fn format_archive_error(archive_name: &str, err: ArchiveError) -> String {
@@ -1087,22 +1526,20 @@ fn format_archive_error(archive_name: &str, err: ArchiveError) -> String {
     }
 }
 
-// Inserts `(sym_name, member_idx)` into the flat archive index, deduplicating repeat entries for
-// the same member and preserving strictly ascending `member_idx` order so sorted symbol tables
-// (e.g. BSD `__.SYMDEF SORTED`) match standard first-member-in-archive precedence.
-fn insert_archive_symbol<'a>(
-    sym_name: &'a str,
+fn insert_archive_symbol(
+    inputs: &[LinkInput<'_>],
+    sym_span: ByteSpan,
+    sym_hash: u64,
     member_idx: u32,
-    archive_index: &mut FlatStrMap<'a, ArchiveHead>,
-    archive_extra: &mut Vec<(u32, u32)>,
+    scratch: &mut LinkScratch,
 ) {
-    if sym_name.is_empty() {
+    if sym_span.is_empty() {
         return;
     }
-    let h = hash_str(sym_name);
-    let (head, inserted) = archive_index.entry_or_insert_with_hash(
-        sym_name,
-        h,
+    let (head, inserted) = scratch.archive_index.entry_or_insert_with_hash(
+        inputs,
+        sym_span,
+        sym_hash,
         ArchiveHead {
             first: member_idx,
             extra_head: NO_CHAIN,
@@ -1115,9 +1552,9 @@ fn insert_archive_symbol<'a>(
     if member_idx < head.first {
         let displaced = head.first;
         head.first = member_idx;
-        let node_idx = archive_extra.len() as u32;
+        let node_idx = scratch.archive_extra.len() as u32;
         let old_head = head.extra_head;
-        archive_extra.push((displaced, old_head));
+        scratch.archive_extra.push((displaced, old_head));
         head.extra_head = node_idx;
         if head.extra_tail == NO_CHAIN {
             head.extra_tail = node_idx;
@@ -1125,38 +1562,38 @@ fn insert_archive_symbol<'a>(
         return;
     }
     if head.extra_head == NO_CHAIN {
-        let node_idx = archive_extra.len() as u32;
-        archive_extra.push((member_idx, NO_CHAIN));
+        let node_idx = scratch.archive_extra.len() as u32;
+        scratch.archive_extra.push((member_idx, NO_CHAIN));
         head.extra_head = node_idx;
         head.extra_tail = node_idx;
         return;
     }
     let tail_idx = head.extra_tail as usize;
-    let tail_member = archive_extra[tail_idx].0;
+    let tail_member = scratch.archive_extra[tail_idx].0;
     if member_idx == tail_member {
         return;
     }
     if member_idx > tail_member {
-        let node_idx = archive_extra.len() as u32;
-        archive_extra.push((member_idx, NO_CHAIN));
-        archive_extra[tail_idx].1 = node_idx;
+        let node_idx = scratch.archive_extra.len() as u32;
+        scratch.archive_extra.push((member_idx, NO_CHAIN));
+        scratch.archive_extra[tail_idx].1 = node_idx;
         head.extra_tail = node_idx;
         return;
     }
     let mut prev = NO_CHAIN;
     let mut cur = head.extra_head;
     while cur != NO_CHAIN {
-        let (m, next) = archive_extra[cur as usize];
+        let (m, next) = scratch.archive_extra[cur as usize];
         if m == member_idx {
             return;
         }
         if member_idx < m {
-            let node_idx = archive_extra.len() as u32;
-            archive_extra.push((member_idx, cur));
+            let node_idx = scratch.archive_extra.len() as u32;
+            scratch.archive_extra.push((member_idx, cur));
             if prev == NO_CHAIN {
                 head.extra_head = node_idx;
             } else {
-                archive_extra[prev as usize].1 = node_idx;
+                scratch.archive_extra[prev as usize].1 = node_idx;
             }
             return;
         }
@@ -1165,41 +1602,43 @@ fn insert_archive_symbol<'a>(
     }
 }
 
-fn parse_archive_into<'a>(
-    archive_name: &'a str,
-    bytes: &'a [u8],
-    archives: &mut Vec<ArchiveMember<'a>>,
-    archive_index: &mut FlatStrMap<'a, ArchiveHead>,
-    archive_extra: &mut Vec<(u32, u32)>,
+fn parse_archive_into(
+    input_idx: u32,
+    inputs: &[LinkInput<'_>],
+    scratch: &mut LinkScratch,
 ) -> Result<(), String> {
+    let archive_name = inputs[input_idx as usize].name;
+    let bytes = inputs[input_idx as usize].bytes;
     let archive = Archive::parse(bytes).map_err(|err| format_archive_error(archive_name, err))?;
-    let base_idx = archives.len();
+    let base_idx = scratch.archives.len();
     let use_embedded_symtab = archive.symbol_count() > 0;
-    archives.reserve(archive.member_count());
+    scratch.archives.reserve(archive.member_count());
 
     for member in archive.iter_members() {
-        // Skip Rust crate metadata (`lib.rmeta`), non-ELF entries, and non-x86-64 objects.
         if member.kind != MemberKind::Elf64X86_64Object
             || member.data.len() < 64
             || rd_u16(member.data, 16) != Some(ET_REL)
         {
             continue;
         }
-        let m_idx = archives.len() as u32;
+        let m_idx = scratch.archives.len() as u32;
+        let obj_span = ByteSpan::from_subslice(input_idx, bytes, member.data)
+            .ok_or_else(|| format!("{archive_name}: archive member span out of bounds"))?;
+        let member_name = ByteSpan::from_subslice(input_idx, bytes, member.name.as_bytes())
+            .unwrap_or(ByteSpan::EMPTY);
         if !use_embedded_symtab {
-            scan_elf_defined_globals_into(member.data, m_idx, archive_index, archive_extra)?;
+            scan_elf_defined_globals_into(inputs, input_idx, obj_span, m_idx, scratch)?;
         }
-        archives.push(ArchiveMember {
-            archive_name,
-            member_name: member.name,
+        scratch.archives.push(ArchiveMember {
+            input_idx,
+            member_name,
+            obj_span,
             header_offset: member.header_offset,
-            bytes: member.data,
             loaded: false,
         });
     }
 
     if use_embedded_symtab {
-        let added = &archives[base_idx..];
         let mut last_lookup: Option<(u64, Option<u32>)> = None;
         for (sym_name, target_offset) in archive.iter_symbols() {
             if sym_name.is_empty() {
@@ -1208,7 +1647,7 @@ fn parse_archive_into<'a>(
             let m_idx_opt = match last_lookup {
                 Some((cached_off, cached_idx)) if cached_off == target_offset => cached_idx,
                 _ => {
-                    let resolved = added
+                    let resolved = scratch.archives[base_idx..]
                         .binary_search_by_key(&target_offset, |m| m.header_offset)
                         .ok()
                         .map(|rel| (base_idx + rel) as u32);
@@ -1216,8 +1655,11 @@ fn parse_archive_into<'a>(
                     resolved
                 }
             };
-            if let Some(m_idx) = m_idx_opt {
-                insert_archive_symbol(sym_name, m_idx, archive_index, archive_extra);
+            if let Some(m_idx) = m_idx_opt
+                && let Some(span) = ByteSpan::from_subslice(input_idx, bytes, sym_name.as_bytes())
+            {
+                let h = hash_bytes(sym_name.as_bytes());
+                insert_archive_symbol(inputs, span, h, m_idx, scratch);
             }
         }
     }
@@ -1225,13 +1667,14 @@ fn parse_archive_into<'a>(
     Ok(())
 }
 
-// Streams defined global/weak symbols directly into the flat archive index with zero intermediate Vec.
-fn scan_elf_defined_globals_into<'a>(
-    bytes: &'a [u8],
+fn scan_elf_defined_globals_into(
+    inputs: &[LinkInput<'_>],
+    input_idx: u32,
+    obj_span: ByteSpan,
     member_idx: u32,
-    archive_index: &mut FlatStrMap<'a, ArchiveHead>,
-    archive_extra: &mut Vec<(u32, u32)>,
+    scratch: &mut LinkScratch,
 ) -> Result<(), String> {
+    let bytes = obj_span.bytes(inputs);
     if bytes.len() < 64
         || bytes[0..4] != ELF_MAGIC
         || bytes[4] != ELFCLASS64
@@ -1280,6 +1723,7 @@ fn scan_elf_defined_globals_into<'a>(
     let Some(st_bytes) = bytes.get(st_off..st_off.saturating_add(st_size)) else {
         return Ok(());
     };
+    let str_abs = obj_span.off as usize + str_off;
     for i in 0..(st_size / entsize) {
         let off = i * entsize;
         let bind = st_bytes[off + 4] >> 4;
@@ -1291,79 +1735,30 @@ fn scan_elf_defined_globals_into<'a>(
             continue;
         }
         let name_off = rd_u32(st_bytes, off).unwrap_or(0) as usize;
-        let sym_name = read_cstr(strtab, name_off);
-        insert_archive_symbol(sym_name, member_idx, archive_index, archive_extra);
+        let sym_bytes = read_cstr_bytes(strtab, name_off);
+        if let Some(span) = ByteSpan::from_bounds(input_idx, str_abs + name_off, sym_bytes.len())
+            && !span.is_empty()
+        {
+            let h = hash_bytes(sym_bytes);
+            insert_archive_symbol(inputs, span, h, member_idx, scratch);
+        }
     }
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-enum GlobalDef {
-    Defined {
-        obj: u32,
-        dense_sec: u32,
-        offset: u64,
-        weak: bool,
-    },
-    Abs {
-        value: u64,
-        weak: bool,
-    },
-    Common {
-        size: u64,
-        align: u64,
-        used: bool,
-        va: u64,
-    },
-}
-
-impl Default for GlobalDef {
-    fn default() -> Self {
-        Self::Abs {
-            value: 0,
-            weak: true,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GotKey<'a> {
-    Global(&'a str),
-    Local { obj: usize, sym: usize },
-}
-
-impl Ord for GotKey<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        match (*self, *other) {
-            (Self::Global(a), Self::Global(b)) => a.cmp(b),
-            (Self::Global(_), Self::Local { .. }) => Ordering::Less,
-            (Self::Local { .. }, Self::Global(_)) => Ordering::Greater,
-            (Self::Local { obj: o1, sym: s1 }, Self::Local { obj: o2, sym: s2 }) => {
-                (o1, s1).cmp(&(o2, s2))
-            }
-        }
-    }
-}
-
-impl PartialOrd for GotKey<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 #[inline]
-fn is_linker_synthesized(name: &str) -> bool {
+fn is_linker_synthesized(name: &[u8]) -> bool {
     matches!(
         name,
-        "_GLOBAL_OFFSET_TABLE_"
-            | "__init_array_start"
-            | "__init_array_end"
-            | "__ehdr_start"
-            | "__bss_start"
-            | "__bss_end"
-            | "_edata"
-            | "_end"
-            | "__dso_handle"
+        b"_GLOBAL_OFFSET_TABLE_"
+            | b"__init_array_start"
+            | b"__init_array_end"
+            | b"__ehdr_start"
+            | b"__bss_start"
+            | b"__bss_end"
+            | b"_edata"
+            | b"_end"
+            | b"__dso_handle"
     )
 }
 
@@ -1389,65 +1784,208 @@ fn for_each_rela_in_slice(
     Ok(())
 }
 
-struct ArchiveResolver<'a> {
-    archives: Vec<ArchiveMember<'a>>,
-    archive_index: FlatStrMap<'a, ArchiveHead>,
-    archive_extra: Vec<(u32, u32)>,
-    archive_members_loaded: usize,
+fn load_archive_for_symbol(
+    sym_bytes: &[u8],
+    sym_hash: u64,
+    inputs: &[LinkInput<'_>],
+    scratch: &mut LinkScratch,
+    archive_members_loaded: &mut usize,
+) -> Result<(), String> {
+    let Some(&head) = scratch
+        .archive_index
+        .get_with_hash(inputs, sym_bytes, sym_hash)
+    else {
+        return Ok(());
+    };
+    let mut cur_member = Some(head.first);
+    let mut next_extra = head.extra_head;
+    while let Some(m_idx_u32) = cur_member {
+        let m_idx = m_idx_u32 as usize;
+        let member = scratch.archives[m_idx];
+        if !member.loaded {
+            scratch.archives[m_idx].loaded = true;
+            let obj_idx = scratch.objects.len();
+            let member_name = member.member_name.as_str(inputs);
+            parse_and_register_object(
+                ObjectSource {
+                    obj_idx,
+                    input_idx: member.input_idx,
+                    obj_base_off: member.obj_span.off,
+                    archive_name: Some(inputs[member.input_idx as usize].name),
+                    member_name,
+                    member_span: member.obj_span,
+                },
+                inputs,
+                scratch,
+            )?;
+            *archive_members_loaded += 1;
+            if scratch
+                .globals
+                .contains_with_hash(inputs, sym_bytes, sym_hash)
+            {
+                break;
+            }
+        }
+        if next_extra == NO_CHAIN {
+            cur_member = None;
+        } else {
+            let (m, nxt) = scratch.archive_extra[next_extra as usize];
+            cur_member = Some(m);
+            next_extra = nxt;
+        }
+    }
+    Ok(())
 }
 
-impl<'a> ArchiveResolver<'a> {
-    fn new() -> Self {
-        Self {
-            archives: Vec::new(),
-            archive_index: FlatStrMap::with_capacity(256),
-            archive_extra: Vec::new(),
-            archive_members_loaded: 0,
-        }
+// Validates emitted static ELF64 image headers and segments with zero heap allocations.
+fn verify_emitted_elf_noalloc(
+    elf: &[u8],
+    segs: &[SegSpec],
+    entry_va: u64,
+    layout: LinkLayout,
+) -> Result<(), String> {
+    if elf.len() < 64 || elf[0..4] != ELF_MAGIC || elf[4] != ELFCLASS64 || elf[5] != ELFDATA2LSB {
+        return Err(String::from("emitted ELF header invalid"));
     }
-
-    fn load_for_symbol(
-        &mut self,
-        sym_name: &str,
-        sym_hash: u64,
-        objects: &mut Vec<ParsedObject<'a>>,
-        seen_comdat: &mut FlatStrMap<'a, ()>,
-        globals: &mut FlatStrMap<'a, GlobalDef>,
-    ) -> Result<(), String> {
-        let Some(&head) = self.archive_index.get_with_hash(sym_name, sym_hash) else {
-            return Ok(());
-        };
-        let mut cur_member = Some(head.first);
-        let mut next_extra = head.extra_head;
-        while let Some(m_idx_u32) = cur_member {
-            let m_idx = m_idx_u32 as usize;
-            if !self.archives[m_idx].loaded {
-                self.archives[m_idx].loaded = true;
-                let obj_idx = objects.len();
-                let obj = parse_and_register_object(
-                    obj_idx,
-                    Some(self.archives[m_idx].archive_name),
-                    self.archives[m_idx].member_name,
-                    self.archives[m_idx].bytes,
-                    seen_comdat,
-                    globals,
-                )?;
-                objects.push(obj);
-                self.archive_members_loaded += 1;
-                if globals.contains_with_hash(sym_name, sym_hash) {
-                    break;
+    let e_phnum = rd_u16(elf, 56).unwrap_or(0) as usize;
+    if e_phnum == 0 || e_phnum != segs.len() || e_phnum > 16 {
+        return Err(String::from("emitted program header count mismatch"));
+    }
+    if 64 + e_phnum * 56 > elf.len() {
+        return Err(String::from("emitted program header table truncated"));
+    }
+    match layout {
+        LinkLayout::Standalone => {
+            let mut next = crate::worker::WORKER_IMAGE_START;
+            let mut found_entry = false;
+            for seg in segs {
+                let executable = (seg.flags & PF_X) != 0;
+                let writable = (seg.flags & PF_W) != 0;
+                if writable && executable {
+                    return Err(String::from("worker segment violates W^X"));
+                }
+                let end = seg
+                    .vaddr
+                    .checked_add(seg.memsz)
+                    .ok_or("worker address overflow")?;
+                if seg.vaddr % (crate::worker::WORKER_PAGE as u64) != 0
+                    || seg.vaddr < next
+                    || end > crate::worker::WORKER_IMAGE_END
+                {
+                    return Err(String::from(
+                        "overlapping, unaligned or out-of-range worker segment",
+                    ));
+                }
+                if seg.filesz as u64 > seg.memsz
+                    || seg
+                        .file_off
+                        .checked_add(seg.filesz)
+                        .is_none_or(|e| e > elf.len())
+                {
+                    return Err(String::from("worker segment exceeds ELF image length"));
+                }
+                if executable && (seg.vaddr..seg.vaddr + seg.filesz as u64).contains(&entry_va) {
+                    found_entry = true;
+                }
+                next = end.next_multiple_of(crate::worker::WORKER_PAGE as u64);
+            }
+            if !found_entry {
+                return Err(String::from(
+                    "worker entry must point into executable file bytes",
+                ));
+            }
+        }
+        LinkLayout::Kernel => {
+            let mut min_va = u64::MAX;
+            let mut max_va = 0u64;
+            let mut entry_exec = false;
+            for (i, seg) in segs.iter().enumerate() {
+                if (seg.flags & PF_W) != 0 && (seg.flags & PF_X) != 0 {
+                    return Err(String::from("kernel segment violates W^X"));
+                }
+                let end = seg
+                    .vaddr
+                    .checked_add(seg.memsz)
+                    .ok_or("ELF segment virtual address overflow")?;
+                if seg.filesz as u64 > seg.memsz
+                    || seg
+                        .file_off
+                        .checked_add(seg.filesz)
+                        .is_none_or(|e| e > elf.len())
+                {
+                    return Err(String::from("kernel segment extends past end of file"));
+                }
+                if seg.vaddr < cranos_boot_info::KERNEL_VIRT_BASE
+                    || end > crate::kernel_guest::KERNEL_VIRT_LIMIT
+                {
+                    return Err(String::from(
+                        "candidate kernel segment outside higher-half kernel range",
+                    ));
+                }
+                if (seg.flags & PF_X) != 0 && (seg.vaddr..end).contains(&entry_va) {
+                    entry_exec = true;
+                }
+                for other in &segs[i + 1..] {
+                    let o_end = other.vaddr + other.memsz;
+                    if seg.vaddr < o_end && other.vaddr < end {
+                        return Err(String::from(
+                            "overlapping PT_LOAD segments in candidate kernel ELF",
+                        ));
+                    }
+                }
+                min_va = min_va.min(seg.vaddr);
+                max_va = max_va.max(end);
+            }
+            if !entry_exec {
+                return Err(String::from(
+                    "candidate kernel entry point is outside executable PT_LOAD segments",
+                ));
+            }
+            let virt_base = min_va & !(PAGE_SIZE - 1);
+            let virt_end = align_up(max_va, PAGE_SIZE).ok_or("kernel image alignment overflow")?;
+            let image_size_u64 = virt_end - virt_base;
+            if image_size_u64 == 0 || image_size_u64 > cranos_boot_info::slots::MAX_IMAGE as u64 {
+                return Err(String::from(
+                    "candidate kernel virtual span exceeds 128 MiB limit",
+                ));
+            }
+            let kernel_end_gpa = crate::kernel_guest::KERNEL_PHYS_GPA
+                .checked_add(image_size_u64)
+                .ok_or("kernel physical end overflow")?;
+            let usable_start_gpa = (kernel_end_gpa + HUGE_2MIB - 1) & !(HUGE_2MIB - 1);
+            let required_bytes = usable_start_gpa
+                .checked_add(crate::kernel_guest::MIN_USABLE_RAM_BYTES)
+                .ok_or("guest RAM size overflow")?;
+            let required_mib = usize::try_from(required_bytes.div_ceil(1 << 20))
+                .map_err(|_| String::from("guest RAM MiB overflow"))?;
+            let mem_mib = required_mib
+                .max(crate::kernel_guest::MIN_GUEST_MEM_MIB)
+                .next_multiple_of(2);
+            if mem_mib > crate::kernel_guest::MAX_GUEST_MEM_MIB {
+                return Err(String::from(
+                    "candidate kernel exceeds disposable test guest RAM budget",
+                ));
+            }
+        }
+        LinkLayout::Sandbox => {
+            let mut found_entry = false;
+            for seg in segs {
+                if (seg.flags & PF_W) != 0 && (seg.flags & PF_X) != 0 {
+                    return Err(String::from("sandbox segment violates W^X"));
+                }
+                if (seg.flags & PF_X) != 0 && (seg.vaddr..seg.vaddr + seg.memsz).contains(&entry_va)
+                {
+                    found_entry = true;
                 }
             }
-            if next_extra == NO_CHAIN {
-                cur_member = None;
-            } else {
-                let (m, nxt) = self.archive_extra[next_extra as usize];
-                cur_member = Some(m);
-                next_extra = nxt;
+            if !found_entry {
+                return Err(String::from(
+                    "sandbox entry point outside executable segments",
+                ));
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Links one or more ELF64 relocatable objects and `.rlib`/`.a` archives into a static W^X ELF64
@@ -1468,150 +2006,186 @@ pub fn link_within_budget<'a>(
     config: &LinkConfig,
     max_output_bytes: usize,
 ) -> Result<LinkOutput, String> {
+    let mut scratch = LinkScratch::new();
+    let mut elf = Vec::new();
+    let stats = link_into(inputs, config, max_output_bytes, &mut scratch, &mut elf)?;
+    Ok(LinkOutput { elf, stats })
+}
+
+/// Links into a caller-owned reusable [`LinkScratch`] and `out_elf` buffer, performing zero heap
+/// allocations in steady state when capacities are warmed up.
+pub fn link_into<'a>(
+    inputs: &[LinkInput<'a>],
+    config: &LinkConfig,
+    max_output_bytes: usize,
+    scratch: &mut LinkScratch,
+    out_elf: &mut Vec<u8>,
+) -> Result<LinkStats, String> {
     if inputs.is_empty() {
         return Err(String::from("no linker inputs provided"));
     }
 
-    let mut objects: Vec<ParsedObject<'a>> = Vec::with_capacity(inputs.len());
-    let mut archive_resolver = ArchiveResolver::new();
-    let mut seen_comdat: FlatStrMap<'a, ()> = FlatStrMap::with_capacity(64);
-    let mut globals: FlatStrMap<'a, GlobalDef> = FlatStrMap::with_capacity(512);
+    scratch.reset_for_inputs(inputs);
+    let mut archive_members_loaded = 0usize;
     let mut input_archive_bytes = 0usize;
 
-    for input in inputs {
+    for (input_idx_usize, input) in inputs.iter().enumerate() {
+        let input_idx =
+            u32::try_from(input_idx_usize).map_err(|_| String::from("too many inputs"))?;
         if input.bytes.starts_with(ARCHIVE_MAGIC) || input.bytes.starts_with(THIN_ARCHIVE_MAGIC) {
             input_archive_bytes = input_archive_bytes.saturating_add(input.bytes.len());
-            parse_archive_into(
-                input.name,
-                input.bytes,
-                &mut archive_resolver.archives,
-                &mut archive_resolver.archive_index,
-                &mut archive_resolver.archive_extra,
-            )?;
+            parse_archive_into(input_idx, inputs, scratch)?;
         } else {
-            let obj_idx = objects.len();
-            let obj = parse_and_register_object(
-                obj_idx,
-                None,
-                input.name,
-                input.bytes,
-                &mut seen_comdat,
-                &mut globals,
+            let obj_idx = scratch.objects.len();
+            parse_and_register_object(
+                ObjectSource {
+                    obj_idx,
+                    input_idx,
+                    obj_base_off: 0,
+                    archive_name: None,
+                    member_name: input.name,
+                    member_span: ByteSpan::EMPTY,
+                },
+                inputs,
+                scratch,
             )?;
-            objects.push(obj);
         }
     }
 
-    let direct_obj_count = objects.len();
+    let direct_obj_count = scratch.objects.len();
 
-    // Pull in archive member providing entry symbol if not already defined.
-    let entry_hash = hash_str(config.entry.as_str());
-    if !globals.contains_with_hash(config.entry.as_str(), entry_hash) {
-        archive_resolver.load_for_symbol(
-            config.entry.as_str(),
+    let entry_bytes = config.entry.as_bytes();
+    let entry_hash = hash_bytes(entry_bytes);
+    if !scratch
+        .globals
+        .contains_with_hash(inputs, entry_bytes, entry_hash)
+    {
+        load_archive_for_symbol(
+            entry_bytes,
             entry_hash,
-            &mut objects,
-            &mut seen_comdat,
-            &mut globals,
+            inputs,
+            scratch,
+            &mut archive_members_loaded,
         )?;
     }
 
-    let entry_def = *globals
-        .get_with_hash(config.entry.as_str(), entry_hash)
+    let entry_def = *scratch
+        .globals
+        .get_with_hash(inputs, entry_bytes, entry_hash)
         .ok_or_else(|| format!("entry symbol '{}' not defined", config.entry))?;
 
-    // Reachability + on-demand archive extraction fixed-point BFS using dense section flags.
-    let mut queue: VecDeque<(u32, u32)> = VecDeque::with_capacity(128);
-    let mut used_commons: Vec<&'a str> = Vec::new();
     let mut sections_kept = 0usize;
+    let mut kind_counts = [0usize; 8];
 
-    let enqueue_dense = |o_idx: usize,
-                         d_idx: usize,
-                         objects: &mut [ParsedObject<'a>],
-                         queue: &mut VecDeque<(u32, u32)>,
-                         kept: &mut usize| {
-        if let Some(sec) = objects
-            .get_mut(o_idx)
-            .and_then(|o| o.sections.get_mut(d_idx))
-            && !sec.discarded_comdat
-            && !sec.live
-        {
-            sec.live = true;
-            *kept += 1;
-            queue.push_back((o_idx as u32, d_idx as u32));
+    #[inline]
+    fn enqueue_dense(
+        o_idx: usize,
+        d_idx: usize,
+        scratch: &mut LinkScratch,
+        kept: &mut usize,
+        kind_counts: &mut [usize; 8],
+    ) {
+        if o_idx < scratch.objects.len() {
+            let meta = scratch.objects[o_idx];
+            if d_idx < meta.sec_len as usize {
+                let sec = &mut scratch.sections[meta.sec_start as usize + d_idx];
+                if !sec.discarded_comdat && !sec.live {
+                    sec.live = true;
+                    *kept += 1;
+                    kind_counts[sec.kind as usize] += 1;
+                    scratch.queue.push_back((o_idx as u32, d_idx as u32));
+                }
+            }
         }
-    };
+    }
 
     if let GlobalDef::Defined { obj, dense_sec, .. } = entry_def {
         enqueue_dense(
             obj as usize,
             dense_sec as usize,
-            &mut objects,
-            &mut queue,
+            scratch,
             &mut sections_kept,
+            &mut kind_counts,
         );
     }
     for o_idx in 0..direct_obj_count {
-        let sec_len = objects[o_idx].sections.len();
-        for d_idx in 0..sec_len {
-            let kind = objects[o_idx].sections[d_idx].kind;
+        let meta = scratch.objects[o_idx];
+        for d_idx in 0..meta.sec_len as usize {
+            let kind = scratch.sections[meta.sec_start as usize + d_idx].kind;
             if !config.gc_sections || matches!(kind, SecKind::BootText | SecKind::InitArray) {
-                enqueue_dense(o_idx, d_idx, &mut objects, &mut queue, &mut sections_kept);
+                enqueue_dense(o_idx, d_idx, scratch, &mut sections_kept, &mut kind_counts);
             }
         }
     }
 
-    while let Some((o_idx_u32, d_idx_u32)) = queue.pop_front() {
+    while let Some((o_idx_u32, d_idx_u32)) = scratch.queue.pop_front() {
         let o_idx = o_idx_u32 as usize;
         let d_idx = d_idx_u32 as usize;
-        let primary_rela = objects[o_idx].sections[d_idx].rela_bytes;
-        let primary_ent = objects[o_idx].sections[d_idx].rela_entsize as usize;
-        let extra_len = objects[o_idx].extra_relas.len();
+        let obj_meta = scratch.objects[o_idx];
+        let sec = scratch.sections[obj_meta.sec_start as usize + d_idx];
+        let primary_rela = sec.rela;
+        let primary_ent = sec.rela_entsize as usize;
 
-        let mut process_rela_slice = |objects: &mut Vec<ParsedObject<'a>>,
-                                      rbytes: &'a [u8],
-                                      entsize: usize|
+        let process_rela_span = |rela_span: ByteSpan,
+                                 entsize: usize,
+                                 scratch: &mut LinkScratch,
+                                 archive_members_loaded: &mut usize,
+                                 sections_kept: &mut usize,
+                                 kind_counts: &mut [usize; 8]|
          -> Result<(), String> {
+            let rbytes = rela_span.bytes(inputs);
             for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, _r_type, _addend| {
-                let Some(&sym) = objects[o_idx].symbols.get(sym_idx) else {
+                if sym_idx >= obj_meta.sym_len as usize {
                     return Err(format!(
                         "{}: relocation references invalid symbol index {}",
-                        objects[o_idx].display_name(),
+                        obj_meta.display_name(inputs),
                         sym_idx
                     ));
-                };
+                }
+                let sym = scratch.symbols[obj_meta.sym_start as usize + sym_idx];
                 if sym.bind == STB_LOCAL {
                     if sym.shndx != SHN_UNDEF
                         && sym.shndx != SHN_ABS
                         && sym.shndx != SHN_COMMON
-                        && let Some(target_dense) = objects[o_idx].dense_sec(sym.shndx as usize)
+                        && let Some(target_dense) =
+                            obj_meta.dense_sec(&scratch.shndx_to_dense, sym.shndx as usize)
                     {
-                        enqueue_dense(o_idx, target_dense, objects, &mut queue, &mut sections_kept);
+                        enqueue_dense(o_idx, target_dense, scratch, sections_kept, kind_counts);
                     }
                     return Ok(());
                 }
-                if sym.name.is_empty() || is_linker_synthesized(sym.name) {
+                if sym.name.is_empty() {
                     return Ok(());
                 }
-                if !globals.contains_with_hash(sym.name, sym.name_hash) {
-                    archive_resolver.load_for_symbol(
-                        sym.name,
+                let sym_bytes = sym.name.bytes(inputs);
+                if is_linker_synthesized(sym_bytes) {
+                    return Ok(());
+                }
+                if !scratch
+                    .globals
+                    .contains_with_hash(inputs, sym_bytes, sym.name_hash)
+                {
+                    load_archive_for_symbol(
+                        sym_bytes,
                         sym.name_hash,
-                        objects,
-                        &mut seen_comdat,
-                        &mut globals,
+                        inputs,
+                        scratch,
+                        archive_members_loaded,
                     )?;
                 }
-                match globals.get_mut_with_hash(sym.name, sym.name_hash) {
+                match scratch
+                    .globals
+                    .get_mut_with_hash(inputs, sym_bytes, sym.name_hash)
+                {
                     Some(GlobalDef::Defined { obj, dense_sec, .. }) => {
                         let target_o = *obj as usize;
                         let target_d = *dense_sec as usize;
-                        enqueue_dense(target_o, target_d, objects, &mut queue, &mut sections_kept);
+                        enqueue_dense(target_o, target_d, scratch, sections_kept, kind_counts);
                     }
                     Some(GlobalDef::Common { used, .. }) => {
                         if !*used {
                             *used = true;
-                            used_commons.push(sym.name);
+                            scratch.used_commons.push(sym.name);
                         }
                     }
                     Some(GlobalDef::Abs { .. }) => {}
@@ -1619,8 +2193,8 @@ pub fn link_within_budget<'a>(
                     None => {
                         return Err(format!(
                             "undefined symbol '{}' referenced from {}",
-                            sym.name,
-                            objects[o_idx].display_name()
+                            sym.name.as_str(inputs),
+                            obj_meta.display_name(inputs)
                         ));
                     }
                 }
@@ -1629,50 +2203,59 @@ pub fn link_within_budget<'a>(
         };
 
         if !primary_rela.is_empty() {
-            process_rela_slice(&mut objects, primary_rela, primary_ent)?;
+            process_rela_span(
+                primary_rela,
+                primary_ent,
+                scratch,
+                &mut archive_members_loaded,
+                &mut sections_kept,
+                &mut kind_counts,
+            )?;
         }
-        for e_idx in 0..extra_len {
-            let (target_d, rbytes, ent) = objects[o_idx].extra_relas[e_idx];
+        for e_idx in 0..obj_meta.extra_len as usize {
+            let (target_d, rela_span, ent) =
+                scratch.extra_relas[obj_meta.extra_start as usize + e_idx];
             if target_d == d_idx_u32 {
-                process_rela_slice(&mut objects, rbytes, ent as usize)?;
+                process_rela_span(
+                    rela_span,
+                    ent as usize,
+                    scratch,
+                    &mut archive_members_loaded,
+                    &mut sections_kept,
+                    &mut kind_counts,
+                )?;
             }
         }
     }
 
-    let total_sections: usize = objects.iter().map(|o| o.sections.len()).sum();
+    let total_sections = scratch.sections.len();
     let sections_discarded = total_sections.saturating_sub(sections_kept);
 
-    // Collect required GOT entries and group live sections in exact deterministic `(obj, shndx)` order.
-    let mut got_map: FlatGotMap<'a> = FlatGotMap::new();
-    let mut got_keys: Vec<GotKey<'a>> = Vec::new();
-    let mut boot_text: Vec<(u32, u32)> = Vec::new();
-    let mut text: Vec<(u32, u32)> = Vec::with_capacity(sections_kept);
-    let mut rodata: Vec<(u32, u32)> = Vec::new();
-    let mut init_array: Vec<(u32, u32)> = Vec::new();
-    let mut data: Vec<(u32, u32)> = Vec::new();
-    let mut bss: Vec<(u32, u32)> = Vec::new();
-    let mut tdata: Vec<(u32, u32)> = Vec::new();
-    let mut tbss: Vec<(u32, u32)> = Vec::new();
+    let mut starts = [0usize; 8];
+    let mut bucket_total = 0usize;
+    for (k, &cnt) in kind_counts.iter().enumerate() {
+        starts[k] = bucket_total;
+        bucket_total += cnt;
+    }
+    scratch.buckets_flat.clear();
+    scratch.buckets_flat.resize(bucket_total, (0, 0));
+    let mut cursors = starts;
 
-    for (o_idx, obj) in objects.iter().enumerate() {
-        let has_extra = !obj.extra_relas.is_empty();
-        for (d_idx, sec) in obj.sections.iter().enumerate() {
+    let obj_count = scratch.objects.len();
+    for o_idx in 0..obj_count {
+        let obj_meta = scratch.objects[o_idx];
+        let has_extra = obj_meta.extra_len > 0;
+        for d_idx in 0..obj_meta.sec_len as usize {
+            let sec = scratch.sections[obj_meta.sec_start as usize + d_idx];
             if !sec.live {
                 continue;
             }
-            let pair = (o_idx as u32, d_idx as u32);
-            match sec.kind {
-                SecKind::BootText => boot_text.push(pair),
-                SecKind::Text => text.push(pair),
-                SecKind::Rodata => rodata.push(pair),
-                SecKind::InitArray => init_array.push(pair),
-                SecKind::Data => data.push(pair),
-                SecKind::Bss => bss.push(pair),
-                SecKind::Tdata => tdata.push(pair),
-                SecKind::Tbss => tbss.push(pair),
-            }
+            let k = sec.kind as usize;
+            scratch.buckets_flat[cursors[k]] = (o_idx as u32, d_idx as u32);
+            cursors[k] += 1;
 
-            let mut scan_got = |rbytes: &[u8], entsize: usize| -> Result<(), String> {
+            let mut scan_got = |rela_span: ByteSpan, entsize: usize| -> Result<(), String> {
+                let rbytes = rela_span.bytes(inputs);
                 for_each_rela_in_slice(rbytes, entsize, |_off, sym_idx, r_type, _addend| {
                     if matches!(
                         r_type,
@@ -1683,71 +2266,75 @@ pub fn link_within_budget<'a>(
                             | R_X86_64_GOT64
                             | R_X86_64_GOTPCREL64
                     ) {
-                        let sym = &obj.symbols[sym_idx];
+                        let sym = scratch.symbols[obj_meta.sym_start as usize + sym_idx];
                         let (key, h) = if sym.bind == STB_LOCAL {
                             let k = GotKey::Local {
                                 obj: o_idx,
                                 sym: sym_idx,
                             };
-                            (k, hash_got_key(&k))
+                            (k, hash_got_key(k))
                         } else {
-                            let k = GotKey::Global(sym.name);
                             let h = if sym.name_hash != 0 {
                                 sym.name_hash
                             } else {
-                                hash_str(sym.name)
+                                hash_bytes(sym.name.bytes(inputs))
                             };
-                            (k, h)
+                            (
+                                GotKey::Global {
+                                    span: sym.name,
+                                    hash: h,
+                                },
+                                h,
+                            )
                         };
-                        if got_map.insert_if_absent(key, h) {
-                            got_keys.push(key);
+                        if scratch.got_map.insert_if_absent(inputs, key, h) {
+                            scratch.got_keys.push(key);
                         }
                     }
                     Ok(())
                 })
             };
 
-            if !sec.rela_bytes.is_empty() {
-                scan_got(sec.rela_bytes, sec.rela_entsize as usize)?;
+            if !sec.rela.is_empty() {
+                scan_got(sec.rela, sec.rela_entsize as usize)?;
             }
             if has_extra {
-                for &(target_d, rbytes, ent) in &obj.extra_relas {
+                for e_idx in 0..obj_meta.extra_len as usize {
+                    let (target_d, rela_span, ent) =
+                        scratch.extra_relas[obj_meta.extra_start as usize + e_idx];
                     if target_d == d_idx as u32 {
-                        scan_got(rbytes, ent as usize)?;
+                        scan_got(rela_span, ent as usize)?;
                     }
                 }
             }
         }
     }
 
-    got_keys.sort_unstable();
-    used_commons.sort_unstable();
+    scratch
+        .got_keys
+        .sort_unstable_by(|a, b| cmp_got_key(inputs, *a, *b));
+    scratch
+        .used_commons
+        .sort_unstable_by(|a, b| a.bytes(inputs).cmp(b.bytes(inputs)));
 
-    // Metadata-only layout pass: assigns exact virtual addresses and segment sizes with ZERO byte copies.
-    #[derive(Clone, Copy)]
-    struct SegSpec {
-        flags: u32,
-        vaddr: u64,
-        filesz: usize,
-        memsz: u64,
-        file_off: usize,
-    }
-
-    let place_meta = |list: &[(u32, u32)],
-                      mut cur_va: u64,
-                      seg_idx: u8,
-                      objects: &mut [ParsedObject<'a>]|
-     -> Result<u64, String> {
+    fn place_meta(
+        list: &[(u32, u32)],
+        mut cur_va: u64,
+        seg_idx: u8,
+        objects: &[ObjectMeta],
+        sections: &mut [InputSection],
+    ) -> Result<u64, String> {
         for &(o_u32, d_u32) in list {
-            let sec = &mut objects[o_u32 as usize].sections[d_u32 as usize];
+            let meta = objects[o_u32 as usize];
+            let sec = &mut sections[meta.sec_start as usize + d_u32 as usize];
             let aligned = align_up(cur_va, sec.align).ok_or("section alignment overflow")?;
             sec.va = aligned;
             sec.placed = true;
             sec.seg_idx = seg_idx;
-            cur_va = aligned + sec.data.len() as u64;
+            cur_va = aligned + sec.data.len as u64;
         }
         Ok(cur_va)
-    };
+    }
 
     let mut segs = [SegSpec {
         flags: 0,
@@ -1772,13 +2359,40 @@ pub fn link_within_budget<'a>(
     let mut tls_total_size = 0u64;
     let mut got_seg_idx: Option<usize> = None;
 
+    let boot_text = &scratch.buckets_flat[starts[0]..starts[0] + kind_counts[0]];
+    let text = &scratch.buckets_flat[starts[1]..starts[1] + kind_counts[1]];
+    let rodata = &scratch.buckets_flat[starts[2]..starts[2] + kind_counts[2]];
+    let init_array = &scratch.buckets_flat[starts[3]..starts[3] + kind_counts[3]];
+    let data = &scratch.buckets_flat[starts[4]..starts[4] + kind_counts[4]];
+    let bss = &scratch.buckets_flat[starts[5]..starts[5] + kind_counts[5]];
+    let tdata = &scratch.buckets_flat[starts[6]..starts[6] + kind_counts[6]];
+    let tbss = &scratch.buckets_flat[starts[7]..starts[7] + kind_counts[7]];
+
     match config.layout {
         LinkLayout::Sandbox => {
             let rx_seg_idx = phnum as u8;
-            let cur = place_meta(&boot_text, SANDBOX_CODE_VA, rx_seg_idx, &mut objects)?;
-            let text_end = place_meta(&text, cur, rx_seg_idx, &mut objects)?;
+            let cur = place_meta(
+                boot_text,
+                SANDBOX_CODE_VA,
+                rx_seg_idx,
+                &scratch.objects,
+                &mut scratch.sections,
+            )?;
+            let text_end = place_meta(
+                text,
+                cur,
+                rx_seg_idx,
+                &scratch.objects,
+                &mut scratch.sections,
+            )?;
             code_bytes = (text_end - SANDBOX_CODE_VA) as usize;
-            let rx_end = place_meta(&rodata, text_end, rx_seg_idx, &mut objects)?;
+            let rx_end = place_meta(
+                rodata,
+                text_end,
+                rx_seg_idx,
+                &scratch.objects,
+                &mut scratch.sections,
+            )?;
             rodata_bytes = (rx_end - text_end) as usize;
             if rx_end > SANDBOX_CODE_LIMIT {
                 return Err(format!(
@@ -1798,35 +2412,54 @@ pub fn link_within_budget<'a>(
                 phnum += 1;
             }
 
-            let has_rw = !got_keys.is_empty()
+            let has_rw = !scratch.got_keys.is_empty()
                 || !init_array.is_empty()
                 || !tdata.is_empty()
                 || !data.is_empty()
                 || !bss.is_empty()
                 || !tbss.is_empty()
-                || !used_commons.is_empty();
+                || !scratch.used_commons.is_empty();
             if has_rw {
                 let rw_seg_idx = phnum;
                 got_seg_idx = Some(rw_seg_idx);
                 got_base_va = SANDBOX_DATA_VA;
                 let mut cur = SANDBOX_DATA_VA;
-                for &key in &got_keys {
-                    got_map.set_va(key, cur);
+                for &key in &scratch.got_keys {
+                    scratch.got_map.set_va(inputs, key, cur);
                     cur += 8;
                 }
                 let ia_start = align_up(cur, 8).ok_or("overflow")?;
                 init_array_start = ia_start;
-                init_array_end = place_meta(&init_array, ia_start, rw_seg_idx as u8, &mut objects)?;
+                init_array_end = place_meta(
+                    init_array,
+                    ia_start,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
                 let tls_start = align_up(init_array_end, 8).ok_or("overflow")?;
                 tls_base_va = tls_start;
-                let tdata_end = place_meta(&tdata, tls_start, rw_seg_idx as u8, &mut objects)?;
-                let data_end = place_meta(&data, tdata_end, rw_seg_idx as u8, &mut objects)?;
+                let tdata_end = place_meta(
+                    tdata,
+                    tls_start,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
+                let data_end = place_meta(
+                    data,
+                    tdata_end,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
                 edata_va = data_end;
                 data_bytes = (edata_va - SANDBOX_DATA_VA) as usize;
                 bss_start_va = edata_va;
                 let mut bss_cur = edata_va;
-                for &(o_u32, d_u32) in &tbss {
-                    let sec = &mut objects[o_u32 as usize].sections[d_u32 as usize];
+                for &(o_u32, d_u32) in tbss {
+                    let meta = scratch.objects[o_u32 as usize];
+                    let sec = &mut scratch.sections[meta.sec_start as usize + d_u32 as usize];
                     bss_cur = align_up(bss_cur, sec.align).ok_or("tbss overflow")?;
                     sec.va = bss_cur;
                     sec.placed = true;
@@ -1838,18 +2471,22 @@ pub fn link_within_budget<'a>(
                     tls_total_size =
                         align_up(tls_end.saturating_sub(tls_base_va), 8).ok_or("tls overflow")?;
                 }
-                for &(o_u32, d_u32) in &bss {
-                    let sec = &mut objects[o_u32 as usize].sections[d_u32 as usize];
+                for &(o_u32, d_u32) in bss {
+                    let meta = scratch.objects[o_u32 as usize];
+                    let sec = &mut scratch.sections[meta.sec_start as usize + d_u32 as usize];
                     bss_cur = align_up(bss_cur, sec.align).ok_or("bss overflow")?;
                     sec.va = bss_cur;
                     sec.placed = true;
                     sec.seg_idx = rw_seg_idx as u8;
                     bss_cur = bss_cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for &name in &used_commons {
+                for &span in &scratch.used_commons {
+                    let name = span.bytes(inputs);
                     if let Some(GlobalDef::Common {
                         size, align, va, ..
-                    }) = globals.get_mut_with_hash(name, hash_str(name))
+                    }) = scratch
+                        .globals
+                        .get_mut_with_hash(inputs, name, hash_bytes(name))
                     {
                         bss_cur = align_up(bss_cur, *align).ok_or("common overflow")?;
                         *va = bss_cur;
@@ -1888,8 +2525,20 @@ pub fn link_within_budget<'a>(
                 LinkLayout::Sandbox => unreachable!(),
             };
             let rx_seg_idx = phnum as u8;
-            let cur = place_meta(&boot_text, code_base, rx_seg_idx, &mut objects)?;
-            let rx_end = place_meta(&text, cur, rx_seg_idx, &mut objects)?;
+            let cur = place_meta(
+                boot_text,
+                code_base,
+                rx_seg_idx,
+                &scratch.objects,
+                &mut scratch.sections,
+            )?;
+            let rx_end = place_meta(
+                text,
+                cur,
+                rx_seg_idx,
+                &scratch.objects,
+                &mut scratch.sections,
+            )?;
             code_bytes = (rx_end - code_base) as usize;
             if code_bytes == 0 {
                 return Err(String::from("linked executable has no executable code"));
@@ -1912,7 +2561,13 @@ pub fn link_within_budget<'a>(
 
             if !rodata.is_empty() {
                 let ro_seg_idx = phnum as u8;
-                let ro_end = place_meta(&rodata, next_va, ro_seg_idx, &mut objects)?;
+                let ro_end = place_meta(
+                    rodata,
+                    next_va,
+                    ro_seg_idx,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
                 rodata_bytes = (ro_end - next_va) as usize;
                 if ro_end > image_limit {
                     return Err(format!(
@@ -1930,36 +2585,55 @@ pub fn link_within_budget<'a>(
                 next_va = align_up(ro_end, PAGE_SIZE).ok_or("page overflow")?;
             }
 
-            let has_rw = !got_keys.is_empty()
+            let has_rw = !scratch.got_keys.is_empty()
                 || !init_array.is_empty()
                 || !tdata.is_empty()
                 || !data.is_empty()
                 || !bss.is_empty()
                 || !tbss.is_empty()
-                || !used_commons.is_empty();
+                || !scratch.used_commons.is_empty();
             if has_rw {
                 let rw_base = next_va;
                 let rw_seg_idx = phnum;
                 got_seg_idx = Some(rw_seg_idx);
                 got_base_va = rw_base;
                 let mut cur = rw_base;
-                for &key in &got_keys {
-                    got_map.set_va(key, cur);
+                for &key in &scratch.got_keys {
+                    scratch.got_map.set_va(inputs, key, cur);
                     cur += 8;
                 }
                 let ia_start = align_up(cur, 8).ok_or("overflow")?;
                 init_array_start = ia_start;
-                init_array_end = place_meta(&init_array, ia_start, rw_seg_idx as u8, &mut objects)?;
+                init_array_end = place_meta(
+                    init_array,
+                    ia_start,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
                 let tls_start = align_up(init_array_end, 8).ok_or("overflow")?;
                 tls_base_va = tls_start;
-                let tdata_end = place_meta(&tdata, tls_start, rw_seg_idx as u8, &mut objects)?;
-                let data_end = place_meta(&data, tdata_end, rw_seg_idx as u8, &mut objects)?;
+                let tdata_end = place_meta(
+                    tdata,
+                    tls_start,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
+                let data_end = place_meta(
+                    data,
+                    tdata_end,
+                    rw_seg_idx as u8,
+                    &scratch.objects,
+                    &mut scratch.sections,
+                )?;
                 edata_va = data_end;
                 data_bytes = (edata_va - rw_base) as usize;
                 bss_start_va = edata_va;
                 let mut bss_cur = edata_va;
-                for &(o_u32, d_u32) in &tbss {
-                    let sec = &mut objects[o_u32 as usize].sections[d_u32 as usize];
+                for &(o_u32, d_u32) in tbss {
+                    let meta = scratch.objects[o_u32 as usize];
+                    let sec = &mut scratch.sections[meta.sec_start as usize + d_u32 as usize];
                     bss_cur = align_up(bss_cur, sec.align).ok_or("tbss overflow")?;
                     sec.va = bss_cur;
                     sec.placed = true;
@@ -1971,18 +2645,22 @@ pub fn link_within_budget<'a>(
                     tls_total_size =
                         align_up(tls_end.saturating_sub(tls_base_va), 8).ok_or("tls overflow")?;
                 }
-                for &(o_u32, d_u32) in &bss {
-                    let sec = &mut objects[o_u32 as usize].sections[d_u32 as usize];
+                for &(o_u32, d_u32) in bss {
+                    let meta = scratch.objects[o_u32 as usize];
+                    let sec = &mut scratch.sections[meta.sec_start as usize + d_u32 as usize];
                     bss_cur = align_up(bss_cur, sec.align).ok_or("bss overflow")?;
                     sec.va = bss_cur;
                     sec.placed = true;
                     sec.seg_idx = rw_seg_idx as u8;
                     bss_cur = bss_cur.checked_add(sec.size).ok_or("bss overflow")?;
                 }
-                for &name in &used_commons {
+                for &span in &scratch.used_commons {
+                    let name = span.bytes(inputs);
                     if let Some(GlobalDef::Common {
                         size, align, va, ..
-                    }) = globals.get_mut_with_hash(name, hash_str(name))
+                    }) = scratch
+                        .globals
+                        .get_mut_with_hash(inputs, name, hash_bytes(name))
                     {
                         bss_cur = align_up(bss_cur, *align).ok_or("common overflow")?;
                         *va = bss_cur;
@@ -2015,7 +2693,6 @@ pub fn link_within_budget<'a>(
         }
     }
 
-    // Compute exact page-aligned file offsets and enforce budget BEFORE allocating output ELF.
     let mut cur_file_off = PAGE_SIZE as usize;
     for seg in &mut segs[..phnum] {
         let va_rem = (seg.vaddr % PAGE_SIZE) as usize;
@@ -2045,125 +2722,144 @@ pub fn link_within_budget<'a>(
         ));
     }
 
-    // Single allocation for the final ELF64 image — copy live sections directly into place.
-    let mut elf = vec![0u8; total_file_len];
+    out_elf.clear();
+    out_elf.resize(total_file_len, 0);
 
-    for obj in &mut objects {
-        for sec in &mut obj.sections {
-            if !sec.live || !sec.placed || matches!(sec.kind, SecKind::Bss | SecKind::Tbss) {
-                continue;
-            }
-            let seg = segs[sec.seg_idx as usize];
-            let file_off = seg.file_off + (sec.va - seg.vaddr) as usize;
-            sec.file_off = file_off;
-            if !sec.data.is_empty() {
-                elf[file_off..file_off + sec.data.len()].copy_from_slice(sec.data);
-            }
+    for sec in &mut scratch.sections {
+        if !sec.live || !sec.placed || matches!(sec.kind, SecKind::Bss | SecKind::Tbss) {
+            continue;
+        }
+        let seg = segs[sec.seg_idx as usize];
+        let file_off = seg.file_off + (sec.va - seg.vaddr) as usize;
+        sec.file_off = file_off;
+        if !sec.data.is_empty() {
+            let src = sec.data.bytes(inputs);
+            out_elf[file_off..file_off + src.len()].copy_from_slice(src);
         }
     }
 
     let ehdr_va = if phnum > 0 { segs[0].vaddr } else { 0 };
-    let resolve_global =
-        |name: &str, name_hash: u64, allow_undef_weak: bool| -> Result<u64, String> {
-            match name {
-                "_GLOBAL_OFFSET_TABLE_" => return Ok(got_base_va),
-                "__init_array_start" => return Ok(init_array_start),
-                "__init_array_end" => return Ok(init_array_end),
-                "__ehdr_start" => return Ok(ehdr_va),
-                "__bss_start" => return Ok(bss_start_va),
-                "__bss_end" => return Ok(end_va),
-                "_edata" => return Ok(edata_va),
-                "_end" => return Ok(end_va),
-                "__dso_handle" => return Ok(0),
-                _ => {}
-            }
-            let h = if name_hash != 0 {
-                name_hash
-            } else {
-                hash_str(name)
-            };
-            match globals.get_with_hash(name, h) {
-                Some(GlobalDef::Defined {
-                    obj,
-                    dense_sec,
-                    offset,
-                    ..
-                }) => {
-                    let sec = &objects[*obj as usize].sections[*dense_sec as usize];
-                    if !sec.placed {
-                        return Err(format!("symbol '{name}' lives in unplaced section"));
-                    }
-                    Ok(sec.va.wrapping_add(*offset))
-                }
-                Some(GlobalDef::Abs { value, .. }) => Ok(*value),
-                Some(GlobalDef::Common { used, va, .. }) => {
-                    if !*used {
-                        return Err(format!("common symbol '{name}' was not placed"));
-                    }
-                    Ok(*va)
-                }
-                None if allow_undef_weak => Ok(0),
-                None => Err(format!("undefined symbol '{name}'")),
-            }
-        };
-
-    let resolve_sym = |o_idx: usize, sym_idx: usize| -> Result<(u64, &InputSym<'a>), String> {
-        let obj = &objects[o_idx];
-        let sym = obj
-            .symbols
-            .get(sym_idx)
-            .ok_or_else(|| format!("invalid symbol index {sym_idx}"))?;
-        if sym.bind == STB_LOCAL {
-            let val = match sym.shndx {
-                SHN_UNDEF => 0,
-                SHN_ABS => sym.value,
-                shndx => {
-                    let sec = obj
-                        .dense_sec(shndx as usize)
-                        .map(|d| &obj.sections[d])
-                        .filter(|s| s.placed)
-                        .ok_or_else(|| {
-                            format!(
-                                "{}: local symbol '{}' in unplaced section {}",
-                                obj.display_name(),
-                                obj.sym_display_name(sym),
-                                shndx
-                            )
-                        })?;
-                    sec.va.wrapping_add(sym.value)
-                }
-            };
-            Ok((val, sym))
+    let resolve_global = |name_bytes: &[u8],
+                          name_hash: u64,
+                          allow_undef_weak: bool,
+                          scratch: &LinkScratch|
+     -> Result<u64, String> {
+        match name_bytes {
+            b"_GLOBAL_OFFSET_TABLE_" => return Ok(got_base_va),
+            b"__init_array_start" => return Ok(init_array_start),
+            b"__init_array_end" => return Ok(init_array_end),
+            b"__ehdr_start" => return Ok(ehdr_va),
+            b"__bss_start" => return Ok(bss_start_va),
+            b"__bss_end" => return Ok(end_va),
+            b"_edata" => return Ok(edata_va),
+            b"_end" => return Ok(end_va),
+            b"__dso_handle" => return Ok(0),
+            _ => {}
+        }
+        let h = if name_hash != 0 {
+            name_hash
         } else {
-            let val = resolve_global(sym.name, sym.name_hash, sym.bind == STB_WEAK)?;
-            Ok((val, sym))
+            hash_bytes(name_bytes)
+        };
+        match scratch.globals.get_with_hash(inputs, name_bytes, h) {
+            Some(GlobalDef::Defined {
+                obj,
+                dense_sec,
+                offset,
+                ..
+            }) => {
+                let meta = scratch.objects[*obj as usize];
+                let sec = &scratch.sections[meta.sec_start as usize + *dense_sec as usize];
+                if !sec.placed {
+                    return Err(format!(
+                        "symbol '{}' lives in unplaced section",
+                        core::str::from_utf8(name_bytes).unwrap_or("")
+                    ));
+                }
+                Ok(sec.va.wrapping_add(*offset))
+            }
+            Some(GlobalDef::Abs { value, .. }) => Ok(*value),
+            Some(GlobalDef::Common { used, va, .. }) => {
+                if !*used {
+                    return Err(format!(
+                        "common symbol '{}' was not placed",
+                        core::str::from_utf8(name_bytes).unwrap_or("")
+                    ));
+                }
+                Ok(*va)
+            }
+            None if allow_undef_weak => Ok(0),
+            None => Err(format!(
+                "undefined symbol '{}'",
+                core::str::from_utf8(name_bytes).unwrap_or("")
+            )),
         }
     };
 
-    // Populate GOT entries directly into the output ELF image.
+    let resolve_sym_uncached =
+        |o_idx: usize, sym_idx: usize, scratch: &LinkScratch| -> Result<u64, String> {
+            let meta = scratch.objects[o_idx];
+            if sym_idx >= meta.sym_len as usize {
+                return Err(format!("invalid symbol index {sym_idx}"));
+            }
+            let sym = scratch.symbols[meta.sym_start as usize + sym_idx];
+            if sym.bind == STB_LOCAL {
+                match sym.shndx {
+                    SHN_UNDEF => Ok(0),
+                    SHN_ABS => Ok(sym.value),
+                    shndx => {
+                        let sec = meta
+                            .dense_sec(&scratch.shndx_to_dense, shndx as usize)
+                            .map(|d| &scratch.sections[meta.sec_start as usize + d])
+                            .filter(|s| s.placed)
+                            .ok_or_else(|| {
+                                format!(
+                                    "{}: local symbol '{}' in unplaced section {}",
+                                    meta.display_name(inputs),
+                                    meta.sym_display_name(inputs, &sym),
+                                    shndx
+                                )
+                            })?;
+                        Ok(sec.va.wrapping_add(sym.value))
+                    }
+                }
+            } else {
+                resolve_global(
+                    sym.name.bytes(inputs),
+                    sym.name_hash,
+                    sym.bind == STB_WEAK,
+                    scratch,
+                )
+            }
+        };
+
     if let Some(rw_idx) = got_seg_idx {
         let rw_seg = segs[rw_idx];
-        for &key in &got_keys {
-            let slot_va = got_map
-                .get_with_hash(key, hash_got_key(&key))
+        for &key in &scratch.got_keys {
+            let slot_va = scratch
+                .got_map
+                .get_with_hash(inputs, key, hash_got_key(key))
                 .ok_or("missing GOT slot")?;
             let target_va = match key {
-                GotKey::Global(name) => resolve_global(name, 0, true)?,
-                GotKey::Local { obj, sym } => resolve_sym(obj, sym)?.0,
+                GotKey::Global { span, hash } => {
+                    resolve_global(span.bytes(inputs), hash, true, scratch)?
+                }
+                GotKey::Local { obj, sym } => resolve_sym_uncached(obj, sym, scratch)?,
             };
             let off = rw_seg.file_off + (slot_va - rw_seg.vaddr) as usize;
-            elf[off..off + 8].copy_from_slice(&target_va.to_le_bytes());
+            out_elf[off..off + 8].copy_from_slice(&target_va.to_le_bytes());
         }
     }
 
-    // Apply all x86_64 relocations directly in-place inside `elf` (O(1) per relocation).
-    for (o_idx, obj) in objects.iter().enumerate() {
-        let has_extra = !obj.extra_relas.is_empty();
-        for (d_idx, sec) in obj.sections.iter().enumerate() {
+    for o_idx in 0..obj_count {
+        let obj_meta = scratch.objects[o_idx];
+        let has_extra = obj_meta.extra_len > 0;
+        for d_idx in 0..obj_meta.sec_len as usize {
+            let sec = scratch.sections[obj_meta.sec_start as usize + d_idx];
             if !sec.live || !sec.placed || matches!(sec.kind, SecKind::Bss | SecKind::Tbss) {
                 continue;
             }
-            if sec.rela_bytes.is_empty() && !has_extra {
+            if sec.rela.is_empty() && !has_extra {
                 continue;
             }
             let seg = segs[sec.seg_idx as usize];
@@ -2171,7 +2867,12 @@ pub fn link_within_budget<'a>(
             let sec_va = sec.va;
             let sec_file_off = sec.file_off;
 
-            let mut apply_slice = |rbytes: &[u8], entsize: usize| -> Result<(), String> {
+            let apply_span = |rela_span: ByteSpan,
+                              entsize: usize,
+                              scratch: &mut LinkScratch,
+                              out_elf: &mut [u8]|
+             -> Result<(), String> {
+                let rbytes = rela_span.bytes(inputs);
                 for_each_rela_in_slice(rbytes, entsize, |r_offset, sym_idx, r_type, addend| {
                     if r_type == R_X86_64_NONE {
                         return Ok(());
@@ -2179,19 +2880,32 @@ pub fn link_within_budget<'a>(
                     let p_va = sec_va
                         .checked_add(r_offset)
                         .ok_or("reloc offset overflow")?;
-                    let (s_va, sym) = resolve_sym(o_idx, sym_idx)?;
+                    if sym_idx >= obj_meta.sym_len as usize {
+                        return Err(format!("invalid symbol index {sym_idx}"));
+                    }
+                    let abs_sym = obj_meta.sym_start as usize + sym_idx;
+                    let cached = scratch.symbols[abs_sym];
+                    let s_va = if cached.sym_state != 0 {
+                        cached.resolved_va
+                    } else {
+                        let va = resolve_sym_uncached(o_idx, sym_idx, scratch)?;
+                        scratch.symbols[abs_sym].resolved_va = va;
+                        scratch.symbols[abs_sym].sym_state = 1;
+                        va
+                    };
+                    let sym = scratch.symbols[abs_sym];
                     let a = addend as i128;
                     let s = s_va as i128;
                     let p = p_va as i128;
 
-                    let patch_in_place = |elf: &mut [u8], data: &[u8]| -> Result<(), String> {
+                    let patch_in_place = |out: &mut [u8], data: &[u8]| -> Result<(), String> {
                         if p_va >= seg.vaddr
                             && p_va
                                 .checked_add(data.len() as u64)
                                 .is_some_and(|e| e <= seg_va_end)
                         {
                             let off = sec_file_off + r_offset as usize;
-                            elf[off..off + data.len()].copy_from_slice(data);
+                            out[off..off + data.len()].copy_from_slice(data);
                             Ok(())
                         } else {
                             Err(format!(
@@ -2200,44 +2914,59 @@ pub fn link_within_budget<'a>(
                         }
                     };
 
-                    let got_lookup = || -> Result<i128, String> {
+                    let mut got_lookup = || -> Result<i128, String> {
+                        if scratch.symbols[abs_sym].sym_state == 2 {
+                            return Ok(scratch.symbols[abs_sym].resolved_got_va as i128);
+                        }
                         let (key, h) = if sym.bind == STB_LOCAL {
                             let k = GotKey::Local {
                                 obj: o_idx,
                                 sym: sym_idx,
                             };
-                            (k, hash_got_key(&k))
+                            (k, hash_got_key(k))
                         } else {
-                            let k = GotKey::Global(sym.name);
                             let h = if sym.name_hash != 0 {
                                 sym.name_hash
                             } else {
-                                hash_str(sym.name)
+                                hash_bytes(sym.name.bytes(inputs))
                             };
-                            (k, h)
+                            (
+                                GotKey::Global {
+                                    span: sym.name,
+                                    hash: h,
+                                },
+                                h,
+                            )
                         };
-                        got_map
-                            .get_with_hash(key, h)
-                            .map(|v| v as i128)
-                            .ok_or_else(|| {
-                                format!("missing GOT slot for '{}'", obj.sym_display_name(sym))
-                            })
+                        let g_va =
+                            scratch
+                                .got_map
+                                .get_with_hash(inputs, key, h)
+                                .ok_or_else(|| {
+                                    format!(
+                                        "missing GOT slot for '{}'",
+                                        obj_meta.sym_display_name(inputs, &sym)
+                                    )
+                                })?;
+                        scratch.symbols[abs_sym].resolved_got_va = g_va;
+                        scratch.symbols[abs_sym].sym_state = 2;
+                        Ok(g_va as i128)
                     };
 
                     match r_type {
                         R_X86_64_64 => {
                             let v = (s + a) as u64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_PC32 | R_X86_64_PLT32 => {
                             let d = s + a - p;
                             let v = i32::try_from(d).map_err(|_| {
                                 format!(
                                     "PC32/PLT32 relocation overflow for '{}' (delta={d:#x})",
-                                    obj.sym_display_name(sym)
+                                    obj_meta.sym_display_name(inputs, &sym)
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
                             let g = got_lookup()?;
@@ -2245,199 +2974,202 @@ pub fn link_within_budget<'a>(
                             let v = i32::try_from(d).map_err(|_| {
                                 format!(
                                     "GOTPCREL relocation overflow for '{}' (delta={d:#x})",
-                                    obj.sym_display_name(sym)
+                                    obj_meta.sym_display_name(inputs, &sym)
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOT32 => {
                             let g = got_lookup()? - got_base_va as i128 + a;
                             let v = i32::try_from(g).map_err(|_| {
                                 format!(
                                     "GOT32 relocation overflow for '{}'",
-                                    obj.sym_display_name(sym)
+                                    obj_meta.sym_display_name(inputs, &sym)
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_32 => {
                             let v = u32::try_from(s + a).map_err(|_| {
                                 format!(
                                     "R_X86_64_32 overflow for '{}' (val={:#x})",
-                                    obj.sym_display_name(sym),
+                                    obj_meta.sym_display_name(inputs, &sym),
                                     s + a
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_32S => {
                             let val = (s_va as i64 as i128) + a;
                             let v = i32::try_from(val).map_err(|_| {
                                 format!(
                                     "R_X86_64_32S overflow for '{}' (val={val:#x})",
-                                    obj.sym_display_name(sym)
+                                    obj_meta.sym_display_name(inputs, &sym)
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_16 => {
                             let v = u16::try_from(s + a).map_err(|_| {
-                                format!("R_X86_64_16 overflow for '{}'", obj.sym_display_name(sym))
+                                format!(
+                                    "R_X86_64_16 overflow for '{}'",
+                                    obj_meta.sym_display_name(inputs, &sym)
+                                )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_PC16 => {
                             let v = i16::try_from(s + a - p).map_err(|_| {
                                 format!(
                                     "R_X86_64_PC16 overflow for '{}'",
-                                    obj.sym_display_name(sym)
+                                    obj_meta.sym_display_name(inputs, &sym)
                                 )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_8 => {
                             let v = u8::try_from(s + a).map_err(|_| {
-                                format!("R_X86_64_8 overflow for '{}'", obj.sym_display_name(sym))
+                                format!(
+                                    "R_X86_64_8 overflow for '{}'",
+                                    obj_meta.sym_display_name(inputs, &sym)
+                                )
                             })?;
-                            patch_in_place(&mut elf, &[v])?;
+                            patch_in_place(out_elf, &[v])?;
                         }
                         R_X86_64_PC8 => {
                             let v = i8::try_from(s + a - p).map_err(|_| {
-                                format!("R_X86_64_PC8 overflow for '{}'", obj.sym_display_name(sym))
+                                format!(
+                                    "R_X86_64_PC8 overflow for '{}'",
+                                    obj_meta.sym_display_name(inputs, &sym)
+                                )
                             })?;
-                            patch_in_place(&mut elf, &[v as u8])?;
+                            patch_in_place(out_elf, &[v as u8])?;
                         }
                         R_X86_64_PC64 => {
                             let v = (s + a - p) as i64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTOFF64 | R_X86_64_PLTOFF64 => {
                             let v = (s + a - got_base_va as i128) as i64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPC32 => {
                             let d = got_base_va as i128 + a - p;
                             let v =
                                 i32::try_from(d).map_err(|_| String::from("GOTPC32 overflow"))?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPC64 => {
                             let v = (got_base_va as i128 + a - p) as i64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOT64 => {
                             let g = got_lookup()? - got_base_va as i128 + a;
                             let v = g as i64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_GOTPCREL64 => {
                             let g = got_lookup()?;
                             let v = (g + a - p) as i64;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         R_X86_64_TPOFF32 => {
                             let tpoff = (s - tls_base_va as i128) - tls_total_size as i128 + a;
                             let v = i32::try_from(tpoff).map_err(|_| {
-                                format!("TPOFF32 overflow for '{}'", obj.sym_display_name(sym))
+                                format!(
+                                    "TPOFF32 overflow for '{}'",
+                                    obj_meta.sym_display_name(inputs, &sym)
+                                )
                             })?;
-                            patch_in_place(&mut elf, &v.to_le_bytes())?;
+                            patch_in_place(out_elf, &v.to_le_bytes())?;
                         }
                         other => {
-                            return Err(format!(
-                                "unsupported x86_64 relocation type {other} for '{}' in {}",
-                                obj.sym_display_name(sym),
-                                obj.display_name()
-                            ));
+                            let mut err = String::with_capacity(96);
+                            let _ = write!(
+                                err,
+                                "unsupported x86_64 relocation type {other} for '{}' in ",
+                                obj_meta.sym_display_name(inputs, &sym)
+                            );
+                            obj_meta.write_display_name(inputs, &mut err);
+                            return Err(err);
                         }
                     }
                     Ok(())
                 })
             };
 
-            if !sec.rela_bytes.is_empty() {
-                apply_slice(sec.rela_bytes, sec.rela_entsize as usize)?;
+            if !sec.rela.is_empty() {
+                apply_span(sec.rela, sec.rela_entsize as usize, scratch, out_elf)?;
             }
             if has_extra {
-                for &(target_d, rbytes, ent) in &obj.extra_relas {
+                for e_idx in 0..obj_meta.extra_len as usize {
+                    let (target_d, rela_span, ent) =
+                        scratch.extra_relas[obj_meta.extra_start as usize + e_idx];
                     if target_d == d_idx as u32 {
-                        apply_slice(rbytes, ent as usize)?;
+                        apply_span(rela_span, ent as usize, scratch, out_elf)?;
                     }
                 }
             }
         }
     }
 
-    let entry_va = resolve_global(config.entry.as_str(), entry_hash, false)?;
+    let entry_va = resolve_global(entry_bytes, entry_hash, false, scratch)?;
 
-    // Write ELF64 header (64 bytes).
-    elf[0..4].copy_from_slice(&ELF_MAGIC);
-    elf[4] = ELFCLASS64;
-    elf[5] = ELFDATA2LSB;
-    elf[6] = EV_CURRENT;
-    elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
-    elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
-    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
-    elf[24..32].copy_from_slice(&entry_va.to_le_bytes());
-    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
-    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+    out_elf[0..4].copy_from_slice(&ELF_MAGIC);
+    out_elf[4] = ELFCLASS64;
+    out_elf[5] = ELFDATA2LSB;
+    out_elf[6] = EV_CURRENT;
+    out_elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+    out_elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+    out_elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out_elf[24..32].copy_from_slice(&entry_va.to_le_bytes());
+    out_elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    out_elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out_elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    out_elf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
 
-    // Write program headers.
     for (i, seg) in segs[..phnum].iter().enumerate() {
         let ph = 64 + i * 56;
-        elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
-        elf[ph + 4..ph + 8].copy_from_slice(&seg.flags.to_le_bytes());
-        elf[ph + 8..ph + 16].copy_from_slice(&(seg.file_off as u64).to_le_bytes());
-        elf[ph + 16..ph + 24].copy_from_slice(&seg.vaddr.to_le_bytes());
-        elf[ph + 24..ph + 32].copy_from_slice(&seg.vaddr.to_le_bytes());
-        elf[ph + 32..ph + 40].copy_from_slice(&(seg.filesz as u64).to_le_bytes());
-        elf[ph + 40..ph + 48].copy_from_slice(&seg.memsz.to_le_bytes());
-        elf[ph + 48..ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
+        out_elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        out_elf[ph + 4..ph + 8].copy_from_slice(&seg.flags.to_le_bytes());
+        out_elf[ph + 8..ph + 16].copy_from_slice(&(seg.file_off as u64).to_le_bytes());
+        out_elf[ph + 16..ph + 24].copy_from_slice(&seg.vaddr.to_le_bytes());
+        out_elf[ph + 24..ph + 32].copy_from_slice(&seg.vaddr.to_le_bytes());
+        out_elf[ph + 32..ph + 40].copy_from_slice(&(seg.filesz as u64).to_le_bytes());
+        out_elf[ph + 40..ph + 48].copy_from_slice(&seg.memsz.to_le_bytes());
+        out_elf[ph + 48..ph + 56].copy_from_slice(&PAGE_SIZE.to_le_bytes());
     }
 
-    // Validate output through CranOS's own ELF parser before returning.
-    let _ = crate::elf::parse(&elf)?;
-    match config.layout {
-        LinkLayout::Standalone => {
-            let _ = crate::worker::worker_image(&elf)?;
-        }
-        LinkLayout::Kernel => {
-            let _ = crate::kernel_guest::plan_candidate_kernel(&elf)?;
-        }
-        LinkLayout::Sandbox => {}
-    }
+    verify_emitted_elf_noalloc(out_elf, &segs[..phnum], entry_va, config.layout)?;
 
     let mut loaded_member_bytes = 0usize;
     let mut skipped_member_bytes = 0usize;
-    for member in &archive_resolver.archives {
+    for member in &scratch.archives {
+        let m_len = member.obj_span.len as usize;
         if member.loaded {
-            loaded_member_bytes = loaded_member_bytes.saturating_add(member.bytes.len());
+            loaded_member_bytes = loaded_member_bytes.saturating_add(m_len);
         } else {
-            skipped_member_bytes = skipped_member_bytes.saturating_add(member.bytes.len());
+            skipped_member_bytes = skipped_member_bytes.saturating_add(m_len);
         }
     }
-    let output_sha256: [u8; 32] = Sha256::digest(&elf).into();
-    let output_bytes = elf.len();
+    let output_sha256: [u8; 32] = Sha256::digest(out_elf.as_slice()).into();
+    let output_bytes = out_elf.len();
 
-    Ok(LinkOutput {
-        elf,
-        stats: LinkStats {
-            input_objects: direct_obj_count,
-            archive_members_loaded: archive_resolver.archive_members_loaded,
-            input_archive_bytes,
-            loaded_member_bytes,
-            skipped_member_bytes,
-            sections_kept,
-            sections_discarded,
-            got_entries: got_keys.len(),
-            entry_va,
-            code_bytes,
-            rodata_bytes,
-            data_bytes,
-            bss_bytes,
-            output_bytes,
-            output_sha256,
-        },
+    Ok(LinkStats {
+        input_objects: direct_obj_count,
+        archive_members_loaded,
+        input_archive_bytes,
+        loaded_member_bytes,
+        skipped_member_bytes,
+        sections_kept,
+        sections_discarded,
+        got_entries: scratch.got_keys.len(),
+        entry_va,
+        code_bytes,
+        rodata_bytes,
+        data_bytes,
+        bss_bytes,
+        output_bytes,
+        output_sha256,
     })
 }

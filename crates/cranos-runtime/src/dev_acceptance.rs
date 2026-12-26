@@ -9,14 +9,15 @@
 
 use alloc::{collections::BTreeMap, format, string::String, vec, vec::Vec};
 use core::cell::RefCell;
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
 use crate::builder::{BuildBackend, Builds};
 use crate::dev_loop::{
-    AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp, DevReceipt, DevStoreIo,
-    NewReceipt, SourceSnapshotStore, commit_ledger_to, hex_encode_32, restore_ledger_from,
-    select_published_artifact,
+    AutonomyPolicyPatch, DEV_STORE_BANKS, DevCaller, DevLedger, DevOp, DevStoreIo, NewReceipt,
+    SourceSearchBuffer, SourceSnapshotStore, commit_ledger_to, hex_encode_32_into,
+    restore_ledger_from, select_published_artifact,
 };
 use crate::driver_sdk::{
     DRIVER_ABI_VERSION, DRIVER_STORE_BANKS, DeviceMatch, DriverCapability, DriverLaunchMode,
@@ -152,9 +153,21 @@ impl AcceptanceSuiteReport {
             && self.leaked_grants == 0
     }
 
-    /// Formats the structured Track F Stage 5 acceptance report as compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
+    /// Streams the structured Track F Stage 5 acceptance report as compact JSON into `out` with
+    /// zero intermediate allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        self.write_json_inner(None, out);
+    }
+
+    /// Streams the structured acceptance report with `"runs":<runs>` directly into `out`.
+    pub fn write_report_with_runs_json_into(&self, runs: u64, out: &mut String) {
+        self.write_json_inner(Some(runs), out);
+    }
+
+    fn write_json_inner(&self, runs: Option<u64>, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
             "{{\"ok\":{},\"passed\":{},\"total\":{},\"receipt_count\":{},\"chain_verified\":{},\"ledger_generation\":{},\"registry_generation\":{},\"linux_guest_launches\":{},\"network_calls\":{},\"leaked_grants\":{},\"restored_drivers\":{},\"policy_denials_logged\":{},\"tasks\":[",
             self.all_passed(),
             self.passed,
@@ -173,19 +186,42 @@ impl AcceptanceSuiteReport {
             if idx > 0 {
                 out.push(',');
             }
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "{{\"id\":{},\"name\":\"{}\",\"ok\":{},\"receipts_emitted\":{},\"policy_denied_count\":{},\"detail\":\"",
-                t.id,
-                t.name,
-                t.ok,
-                t.receipts_emitted,
-                t.policy_denied_count,
-            ));
-            escape_json_into(&mut out, &t.detail);
+                t.id, t.name, t.ok, t.receipts_emitted, t.policy_denied_count,
+            );
+            escape_json_into(out, &t.detail);
             out.push_str("\"}");
         }
-        out.push_str("]}\n");
+        if let Some(run_count) = runs {
+            let _ = writeln!(out, "],\"runs\":{run_count}}}");
+        } else {
+            out.push_str("]}\n");
+        }
+    }
+
+    /// Formats the structured Track F Stage 5 acceptance report as compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(2048);
+        self.write_json_into(&mut out);
         out
+    }
+}
+
+/// Writes the Track F Stage 5 kernel status JSON (`GET /dev/acceptance/status`) into `out` with
+/// zero heap allocations when `out` has capacity.
+pub fn write_status_json_into(report: Option<&AcceptanceSuiteReport>, runs: u64, out: &mut String) {
+    match report {
+        Some(rep) => rep.write_report_with_runs_json_into(runs, out),
+        None => {
+            out.clear();
+            let _ = writeln!(
+                out,
+                "{{\"ok\":true,\"acceptance_task_count\":{},\"offline_only\":true,\"runs\":{},\"last\":null}}",
+                ACCEPTANCE_TASK_COUNT, runs
+            );
+        }
     }
 }
 
@@ -234,49 +270,126 @@ pub fn run_acceptance_suite() -> AcceptanceSuiteReport {
     }
 }
 
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let copy_len = bytes.len().min(avail);
+        if copy_len < bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.buf[self.len..self.len + copy_len].copy_from_slice(&bytes[..copy_len]);
+        self.len += copy_len;
+        Ok(())
+    }
+}
+
+// Flat 4-slot ESP store matching the two ledger banks and two driver-registry banks in `MemEspStore`
+// so steady-state commits overwrite bank buffers in place with zero B-tree or key allocations.
+#[derive(Clone, Default)]
+struct MemEspInner {
+    slots: [Option<Vec<u8>>; 4],
+    extra: BTreeMap<String, Vec<u8>>,
+}
+
+impl MemEspInner {
+    fn bank_slot(path: &str) -> Option<usize> {
+        if path == DEV_STORE_BANKS[0] {
+            Some(0)
+        } else if path == DEV_STORE_BANKS[1] {
+            Some(1)
+        } else if path == DRIVER_STORE_BANKS[0] {
+            Some(2)
+        } else if path == DRIVER_STORE_BANKS[1] {
+            Some(3)
+        } else {
+            None
+        }
+    }
+
+    fn read(&self, path: &str, max_bytes: Option<usize>) -> Option<Vec<u8>> {
+        let bytes = match Self::bank_slot(path) {
+            Some(idx) => self.slots[idx].as_deref()?,
+            None => self.extra.get(path).map(Vec::as_slice)?,
+        };
+        let slice = match max_bytes {
+            Some(limit) => &bytes[..bytes.len().min(limit)],
+            None => bytes,
+        };
+        Some(slice.to_vec())
+    }
+
+    fn write(&mut self, path: &str, data: &[u8]) {
+        if let Some(idx) = Self::bank_slot(path) {
+            match &mut self.slots[idx] {
+                Some(buf) => {
+                    buf.clear();
+                    buf.extend_from_slice(data);
+                }
+                slot @ None => *slot = Some(data.to_vec()),
+            }
+        } else if let Some(buf) = self.extra.get_mut(path) {
+            buf.clear();
+            buf.extend_from_slice(data);
+        } else {
+            self.extra.insert(String::from(path), data.to_vec());
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct MemEspStore {
-    banks: RefCell<BTreeMap<String, Vec<u8>>>,
+    inner: RefCell<MemEspInner>,
 }
 
 impl MemEspStore {
     fn overwrite_bank(&self, path: &str, bytes: Vec<u8>) {
-        self.banks.borrow_mut().insert(String::from(path), bytes);
+        self.inner.borrow_mut().write(path, &bytes);
     }
 
     fn clone_snapshot(&self) -> Self {
         Self {
-            banks: RefCell::new(self.banks.borrow().clone()),
+            inner: RefCell::new(self.inner.borrow().clone()),
         }
     }
 }
 
 impl DevStoreIo for MemEspStore {
     fn read_bank(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.banks.borrow().get(name).cloned())
+        Ok(self.inner.borrow().read(name, None))
     }
 
     fn write_bank(&self, name: &str, data: &[u8]) -> Result<(), String> {
-        self.banks
-            .borrow_mut()
-            .insert(String::from(name), data.to_vec());
+        self.inner.borrow_mut().write(name, data);
         Ok(())
     }
 }
 
 impl DriverStoreIo for MemEspStore {
     fn read_bank(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
-        Ok(self
-            .banks
-            .borrow()
-            .get(path)
-            .map(|b| b[..b.len().min(max_bytes)].to_vec()))
+        Ok(self.inner.borrow().read(path, Some(max_bytes)))
     }
 
     fn write_bank(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
-        self.banks
-            .borrow_mut()
-            .insert(String::from(path), data.to_vec());
+        self.inner.borrow_mut().write(path, data);
         Ok(())
     }
 }
@@ -297,7 +410,7 @@ struct PipelineInput<'a> {
     subject: &'a str,
     hw_detail: &'a str,
     parent_snapshot_id: Option<u64>,
-    patches: Vec<(String, Option<Vec<u8>>)>,
+    patches: &'a [(&'a str, Option<&'a [u8]>)],
     search_query: &'a str,
     artifact_tag: &'a str,
     test_passes: bool,
@@ -318,6 +431,7 @@ struct AcceptanceEnv {
     registry: DriverRegistry,
     active_registry_bank: Option<usize>,
     snapshots: SourceSnapshotStore,
+    search_buf: SourceSearchBuffer,
     builds: Builds,
     now_ns: u64,
     linux_guest_launches: u64,
@@ -342,6 +456,7 @@ impl AcceptanceEnv {
             registry: DriverRegistry::new(),
             active_registry_bank: None,
             snapshots: SourceSnapshotStore::new(),
+            search_buf: SourceSearchBuffer::with_capacity(8),
             builds: Builds::new(),
             now_ns: 1_000_000,
             linux_guest_launches: 0,
@@ -375,10 +490,32 @@ impl AcceptanceEnv {
         }
     }
 
-    fn commit_receipt(&mut self, spec: ReceiptSpec<'_>) -> Result<DevReceipt, String> {
+    // Mutates `self.ledger` directly instead of cloning the full receipt chain on every commit;
+    // falls back to restoring `self.ledger` from durable banks if persistence ever fails.
+    fn persist_current_ledger(&mut self, prev_gen: u64) -> Result<(), String> {
+        match commit_ledger_to(&self.store, &self.ledger, prev_gen, self.active_ledger_bank) {
+            Ok((bank, new_gen)) => {
+                self.ledger.set_generation(new_gen);
+                self.active_ledger_bank = Some(bank);
+                Ok(())
+            }
+            Err(err) => {
+                if self.active_ledger_bank.is_some() {
+                    let restored = restore_ledger_from(&self.store);
+                    self.ledger = restored.ledger;
+                    self.active_ledger_bank = restored.active_bank;
+                } else {
+                    self.ledger = DevLedger::new();
+                }
+                Err(String::from(err.message()))
+            }
+        }
+    }
+
+    fn commit_receipt(&mut self, spec: ReceiptSpec<'_>) -> Result<u64, String> {
         self.now_ns += 10_000;
-        let mut staged = self.ledger.clone();
-        let rec = staged.record_receipt(NewReceipt {
+        let prev_gen = self.ledger.generation();
+        let rec_id = self.ledger.record_receipt_id(NewReceipt {
             timestamp_ns: self.now_ns,
             op: spec.op,
             caller: spec.caller,
@@ -390,17 +527,11 @@ impl AcceptanceEnv {
             parent_receipt_id: spec.parent_receipt_id,
             detail: spec.detail,
         });
-        let prev_gen = self.ledger.generation();
-        let (bank, new_gen) =
-            commit_ledger_to(&self.store, &staged, prev_gen, self.active_ledger_bank)
-                .map_err(|e| String::from(e.message()))?;
-        staged.set_generation(new_gen);
-        self.ledger = staged;
-        self.active_ledger_bank = Some(bank);
+        self.persist_current_ledger(prev_gen)?;
         if spec.policy_denied {
             self.policy_denials_logged += 1;
         }
-        Ok(rec)
+        Ok(rec_id)
     }
 
     fn apply_user_policy(
@@ -409,11 +540,11 @@ impl AcceptanceEnv {
         detail: &str,
     ) -> Result<(), String> {
         self.now_ns += 10_000;
-        let mut staged = self.ledger.clone();
-        staged
+        let prev_gen = self.ledger.generation();
+        self.ledger
             .set_policy(DevCaller::User, patch)
             .map_err(String::from)?;
-        staged.record_receipt(NewReceipt {
+        self.ledger.record_receipt_id(NewReceipt {
             timestamp_ns: self.now_ns,
             op: DevOp::HardwareInspect,
             caller: DevCaller::User,
@@ -425,14 +556,7 @@ impl AcceptanceEnv {
             parent_receipt_id: None,
             detail,
         });
-        let prev_gen = self.ledger.generation();
-        let (bank, new_gen) =
-            commit_ledger_to(&self.store, &staged, prev_gen, self.active_ledger_bank)
-                .map_err(|e| String::from(e.message()))?;
-        staged.set_generation(new_gen);
-        self.ledger = staged;
-        self.active_ledger_bank = Some(bank);
-        Ok(())
+        self.persist_current_ledger(prev_gen)
     }
 
     fn run_dev_pipeline(&mut self, input: PipelineInput<'_>) -> Result<PipelineOutput, String> {
@@ -440,7 +564,7 @@ impl AcceptanceEnv {
             .policy()
             .authorize(DevCaller::Llm, DevOp::HardwareInspect, false)
             .map_err(String::from)?;
-        let r_hw = self.commit_receipt(ReceiptSpec {
+        let r_hw_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::HardwareInspect,
             caller: DevCaller::Llm,
             ok: true,
@@ -456,18 +580,27 @@ impl AcceptanceEnv {
             .policy()
             .authorize(DevCaller::Llm, DevOp::SourcePatch, false)
             .map_err(String::from)?;
+        let patch_vec: Vec<(String, Option<Vec<u8>>)> = input
+            .patches
+            .iter()
+            .map(|(path, bytes)| (String::from(*path), bytes.map(|b| b.to_vec())))
+            .collect();
         let snap = self
             .snapshots
-            .create_snapshot(input.parent_snapshot_id, &input.patches)?;
-        let r_patch = self.commit_receipt(ReceiptSpec {
+            .create_snapshot(input.parent_snapshot_id, &patch_vec)?;
+        let snap_id = snap.id;
+        let snap_sha = snap.sha256;
+        let mut snap_subj = StackBuf::<40>::new();
+        let _ = write!(snap_subj, "snap:{snap_id}");
+        let r_patch_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::SourcePatch,
             caller: DevCaller::Llm,
             ok: true,
             policy_denied: false,
-            subject: &format!("snap:{}", snap.id),
+            subject: snap_subj.as_str(),
             input_sha256: None,
-            artifact_sha256: Some(snap.sha256),
-            parent_receipt_id: Some(r_hw.id),
+            artifact_sha256: Some(snap_sha),
+            parent_receipt_id: Some(r_hw_id),
             detail: "created immutable SHA-256 source snapshot",
         })?;
 
@@ -475,22 +608,23 @@ impl AcceptanceEnv {
             .policy()
             .authorize(DevCaller::Llm, DevOp::SourceSearch, false)
             .map_err(String::from)?;
-        let hits = self.snapshots.search(input.search_query, Some(snap.id), 8);
-        if hits.is_empty() {
+        self.snapshots
+            .search_buffered(input.search_query, Some(snap_id), 8, &mut self.search_buf);
+        if self.search_buf.is_empty() {
             return Err(format!(
                 "source.search query '{}' returned zero hits in snap:{}",
-                input.search_query, snap.id
+                input.search_query, snap_id
             ));
         }
-        let r_search = self.commit_receipt(ReceiptSpec {
+        let r_search_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::SourceSearch,
             caller: DevCaller::Llm,
             ok: true,
             policy_denied: false,
             subject: input.search_query,
-            input_sha256: Some(snap.sha256),
+            input_sha256: Some(snap_sha),
             artifact_sha256: None,
-            parent_receipt_id: Some(r_patch.id),
+            parent_receipt_id: Some(r_patch_id),
             detail: "located target driver module in snapshot",
         })?;
 
@@ -503,7 +637,7 @@ impl AcceptanceEnv {
             .authorize(DevCaller::Llm, DevOp::BuildStatus, false)
             .map_err(String::from)?;
         let build_id = self.builds.begin();
-        let elf_bytes = synthesize_driver_elf(input.artifact_tag, snap.sha256);
+        let elf_bytes = synthesize_driver_elf(input.artifact_tag, snap_sha);
         self.builds
             .publish_with_backend(
                 build_id,
@@ -519,26 +653,28 @@ impl AcceptanceEnv {
         }
         let (_, elf_sha256) =
             select_published_artifact(&self.builds, build_id, None).map_err(String::from)?;
-        let r_build_submit = self.commit_receipt(ReceiptSpec {
+        let mut build_subj = StackBuf::<40>::new();
+        let _ = write!(build_subj, "build:{build_id}");
+        let r_build_submit_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::BuildSubmit,
             caller: DevCaller::Llm,
             ok: true,
             policy_denied: false,
-            subject: &format!("build:{build_id}"),
-            input_sha256: Some(snap.sha256),
+            subject: build_subj.as_str(),
+            input_sha256: Some(snap_sha),
             artifact_sha256: None,
-            parent_receipt_id: Some(r_search.id),
+            parent_receipt_id: Some(r_search_id),
             detail: "submitted offline native_process driver build",
         })?;
-        let r_build_status = self.commit_receipt(ReceiptSpec {
+        let r_build_status_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::BuildStatus,
             caller: DevCaller::Llm,
             ok: true,
             policy_denied: false,
             subject: "app.elf",
-            input_sha256: Some(snap.sha256),
+            input_sha256: Some(snap_sha),
             artifact_sha256: Some(elf_sha256),
-            parent_receipt_id: Some(r_build_submit.id),
+            parent_receipt_id: Some(r_build_submit_id),
             detail: "native_process compiled Ring-3 driver ELF offline",
         })?;
 
@@ -546,23 +682,23 @@ impl AcceptanceEnv {
             .policy()
             .authorize(DevCaller::Llm, DevOp::TestRun, false)
             .map_err(String::from)?;
-        let r_test = self.commit_receipt(ReceiptSpec {
+        let r_test_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::TestRun,
             caller: DevCaller::Llm,
             ok: input.test_passes,
             policy_denied: false,
             subject: input.subject,
-            input_sha256: Some(snap.sha256),
+            input_sha256: Some(snap_sha),
             artifact_sha256: Some(elf_sha256),
-            parent_receipt_id: Some(r_build_status.id),
+            parent_receipt_id: Some(r_build_status_id),
             detail: input.test_detail,
         })?;
 
         Ok(PipelineOutput {
-            snapshot_id: snap.id,
-            source_sha256: snap.sha256,
+            snapshot_id: snap_id,
+            source_sha256: snap_sha,
             elf_sha256,
-            test_receipt_id: r_test.id,
+            test_receipt_id: r_test_id,
         })
     }
 
@@ -617,7 +753,7 @@ impl AcceptanceEnv {
         } else {
             self.registry.clear_trial(&manifest.name);
         }
-        let rec = self.commit_receipt(ReceiptSpec {
+        let rec_id = self.commit_receipt(ReceiptSpec {
             op: DevOp::DriverTrial,
             caller: DevCaller::Llm,
             ok: passed,
@@ -628,7 +764,7 @@ impl AcceptanceEnv {
             parent_receipt_id: Some(parent_test_id),
             detail: trial_detail,
         })?;
-        probe_res.map(|()| rec.id)
+        probe_res.map(|()| rec_id)
     }
 
     fn install_driver(
@@ -692,7 +828,8 @@ impl AcceptanceEnv {
             return Err(String::from(reason));
         };
 
-        let name = manifest.name.clone();
+        let mut name_buf = StackBuf::<64>::new();
+        let _ = name_buf.write_str(&manifest.name);
         let src = manifest.source_sha256;
         let elf = manifest.elf_sha256;
         let rev = manifest.revision;
@@ -702,7 +839,7 @@ impl AcceptanceEnv {
                 caller,
                 ok: false,
                 policy_denied: false,
-                subject: &name,
+                subject: name_buf.as_str(),
                 input_sha256: src,
                 artifact_sha256: Some(elf),
                 parent_receipt_id: Some(trial_id),
@@ -716,22 +853,26 @@ impl AcceptanceEnv {
             &mut self.registry,
         )?;
         self.active_registry_bank = Some(bank);
-        let rec = self.commit_receipt(ReceiptSpec {
+        let mut detail_buf = StackBuf::<160>::new();
+        let _ = write!(
+            detail_buf,
+            "installed {} rev {rev} with CRNDEV01 + CRNDRV03 persistence",
+            name_buf.as_str()
+        );
+        self.commit_receipt(ReceiptSpec {
             op: DevOp::DriverInstall,
             caller,
             ok: true,
             policy_denied: false,
-            subject: &name,
+            subject: name_buf.as_str(),
             input_sha256: src,
             artifact_sha256: Some(elf),
             parent_receipt_id: Some(trial_id),
-            detail: &format!("installed {name} rev {rev} with CRNDEV01 + CRNDRV03 persistence"),
-        })?;
-        Ok(rec.id)
+            detail: detail_buf.as_str(),
+        })
     }
 
     fn task_1_sim(&mut self) -> Result<String, String> {
-        // Confirm default policy blocks unapproved LLM install before user consent.
         if self
             .ledger
             .policy()
@@ -750,14 +891,15 @@ impl AcceptanceEnv {
             "user enabled routine non-PCI driver installs",
         )?;
 
+        let patches = [(
+            "src/sim_sensor.rs",
+            Some(b"// SIM_SENSOR rev1\npub fn probe_sim() -> u32 { 0xA5A5_5A5A }\n".as_slice()),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "sim-sensor",
             hw_detail: "discovered simulated device 0x514d0001",
             parent_snapshot_id: None,
-            patches: vec![(
-                String::from("src/sim_sensor.rs"),
-                Some(b"// SIM_SENSOR rev1\npub fn probe_sim() -> u32 { 0xA5A5_5A5A }\n".to_vec()),
-            )],
+            patches: &patches,
             search_query: "SIM_SENSOR",
             artifact_tag: "sim-sensor:v1",
             test_passes: true,
@@ -765,13 +907,12 @@ impl AcceptanceEnv {
         })?;
 
         let manifest = build_sim_manifest("sim-sensor", 1, pipe.source_sha256, pipe.elf_sha256);
-        let m_trial = manifest.clone();
         self.trial_driver(
             &manifest,
             false,
             pipe.test_receipt_id,
             "verified SimDevice register XOR + IRQ isolation",
-            |leaked| verify_sim_probe(&m_trial, leaked),
+            |leaked| verify_sim_probe(&manifest, leaked),
         )?;
         self.install_driver(DevCaller::Llm, manifest, false)?;
         self.sim_snap_rev1 = Some(pipe.snapshot_id);
@@ -782,17 +923,18 @@ impl AcceptanceEnv {
     }
 
     fn task_2_usb_hid(&mut self) -> Result<String, String> {
+        let patches = [(
+            "src/usb_hid.rs",
+            Some(
+                b"// USB_HID_INPUT rev1\npub fn decode_hid(r: &[u8]) -> usize { r.len() }\n"
+                    .as_slice(),
+            ),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "usb-hid-input",
             hw_detail: "discovered nonessential USB HID device 046d:c077 if=0",
             parent_snapshot_id: None,
-            patches: vec![(
-                String::from("src/usb_hid.rs"),
-                Some(
-                    b"// USB_HID_INPUT rev1\npub fn decode_hid(r: &[u8]) -> usize { r.len() }\n"
-                        .to_vec(),
-                ),
-            )],
+            patches: &patches,
             search_query: "USB_HID_INPUT",
             artifact_tag: "usb-hid-input:v1",
             test_passes: true,
@@ -819,13 +961,12 @@ impl AcceptanceEnv {
             dma_budget_bytes: 0,
             launch_mode: DriverLaunchMode::Service,
         };
-        let m_trial = manifest.clone();
         self.trial_driver(
             &manifest,
             false,
             pipe.test_receipt_id,
             "verified USB HID report queue + cross-device isolation",
-            |leaked| verify_hid_probe(&m_trial, leaked),
+            |leaked| verify_hid_probe(&manifest, leaked),
         )?;
         self.install_driver(DevCaller::Llm, manifest, false)?;
         Ok(String::from(
@@ -839,18 +980,17 @@ impl AcceptanceEnv {
         if parsed.vs_interface != 1 {
             return Err(String::from("unexpected UVC VideoStreaming interface"));
         }
-        self.uvc_config_desc = cfg.clone();
+        self.uvc_config_desc = cfg;
 
+        let patches = [(
+            "src/uvc_cam.rs",
+            Some(b"// UVC_CAMERA rev1\npub fn yuy2_mode() -> (u16, u16) { (64, 32) }\n".as_slice()),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "uvc-camera",
             hw_detail: "discovered UVC 1.1 camera 046d:0825 vs_iface=1",
             parent_snapshot_id: None,
-            patches: vec![(
-                String::from("src/uvc_cam.rs"),
-                Some(
-                    b"// UVC_CAMERA rev1\npub fn yuy2_mode() -> (u16, u16) { (64, 32) }\n".to_vec(),
-                ),
-            )],
+            patches: &patches,
             search_query: "UVC_CAMERA",
             artifact_tag: "uvc-camera:v1",
             test_passes: true,
@@ -858,13 +998,37 @@ impl AcceptanceEnv {
         })?;
 
         let manifest = build_uvc_manifest("uvc-camera", 1, pipe.source_sha256, pipe.elf_sha256);
-        self.trial_driver(
-            &manifest,
-            false,
-            pipe.test_receipt_id,
-            "verified UVC descriptor probe/commit + bounded FrameLeasePool",
-            |leaked| verify_uvc_probe(&cfg, 1, leaked),
-        )?;
+        let cfg_slice = &self.uvc_config_desc;
+        let is_pci = matches!(manifest.device, DeviceMatch::Pci { .. });
+        self.ledger
+            .policy()
+            .authorize(DevCaller::Llm, DevOp::DriverTrial, is_pci)
+            .map_err(String::from)?;
+        if self
+            .ledger
+            .latest_passing_test(manifest.elf_sha256)
+            .is_none()
+        {
+            return Err(String::from(
+                "driver 'uvc-camera' trial rejected: missing passing test.run receipt",
+            ));
+        }
+        let detail = "verified UVC descriptor probe/commit + bounded FrameLeasePool";
+        verify_uvc_probe(cfg_slice, 1, &mut self.leaked_grants)?;
+        self.registry
+            .record_trial(&manifest, false, true, None, String::from(detail))
+            .map_err(|e| format!("registry record_trial failed: {e:?}"))?;
+        self.commit_receipt(ReceiptSpec {
+            op: DevOp::DriverTrial,
+            caller: DevCaller::Llm,
+            ok: true,
+            policy_denied: false,
+            subject: &manifest.name,
+            input_sha256: manifest.source_sha256,
+            artifact_sha256: Some(manifest.elf_sha256),
+            parent_receipt_id: Some(pipe.test_receipt_id),
+            detail,
+        })?;
         self.install_driver(DevCaller::Llm, manifest, false)?;
         self.uvc_snap_rev1 = Some(pipe.snapshot_id);
         Ok(String::from(
@@ -881,14 +1045,15 @@ impl AcceptanceEnv {
             "user authorized single-driver PCI/IOMMU NIC install",
         )?;
 
+        let patches = [(
+            "src/pci_nic.rs",
+            Some(b"// PCI_NIC rev1\npub fn napi_budget() -> usize { 64 }\n".as_slice()),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "pci-nic",
             hw_detail: "discovered PCI NIC 8086:10c9 at 00:04.0 with IOMMU ready",
             parent_snapshot_id: None,
-            patches: vec![(
-                String::from("src/pci_nic.rs"),
-                Some(b"// PCI_NIC rev1\npub fn napi_budget() -> usize { 64 }\n".to_vec()),
-            )],
+            patches: &patches,
             search_query: "PCI_NIC",
             artifact_tag: "pci-nic:v1",
             test_passes: true,
@@ -898,13 +1063,12 @@ impl AcceptanceEnv {
         let mut manifest = build_net_driver_manifest("pci-nic", 1, NIC_TARGET, NIC_DMA_BUDGET);
         manifest.source_sha256 = Some(pipe.source_sha256);
         manifest.elf_sha256 = pipe.elf_sha256;
-        let m_trial = manifest.clone();
         self.trial_driver(
             &manifest,
             true,
             pipe.test_receipt_id,
             "verified mandatory active IOMMU domain + bounded <=64 NAPI poll",
-            |leaked| verify_pci_nic_probe(&m_trial, leaked),
+            |leaked| verify_pci_nic_probe(&manifest, leaked),
         )?;
         self.install_driver(DevCaller::Llm, manifest, true)?;
         Ok(String::from(
@@ -916,14 +1080,18 @@ impl AcceptanceEnv {
         let parent = self
             .sim_snap_rev1
             .ok_or_else(|| String::from("missing sim-sensor rev 1 snapshot"))?;
+        let patches = [(
+            "src/sim_sensor.rs",
+            Some(
+                b"// SIM_SENSOR rev2\npub fn probe_sim() -> u32 { 0xA5A5_5A5A }\npub fn rev() -> u32 { 2 }\n"
+                    .as_slice(),
+            ),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "sim-sensor",
             hw_detail: "preparing incremental upgrade sim-sensor rev 1 -> rev 2",
             parent_snapshot_id: Some(parent),
-            patches: vec![(
-                String::from("src/sim_sensor.rs"),
-                Some(b"// SIM_SENSOR rev2\npub fn probe_sim() -> u32 { 0xA5A5_5A5A }\npub fn rev() -> u32 { 2 }\n".to_vec()),
-            )],
+            patches: &patches,
             search_query: "rev2",
             artifact_tag: "sim-sensor:v2",
             test_passes: true,
@@ -931,13 +1099,12 @@ impl AcceptanceEnv {
         })?;
 
         let manifest = build_sim_manifest("sim-sensor", 2, pipe.source_sha256, pipe.elf_sha256);
-        let m_trial = manifest.clone();
         self.trial_driver(
             &manifest,
             false,
             pipe.test_receipt_id,
             "sim-sensor rev 2 trial passed",
-            |leaked| verify_sim_probe(&m_trial, leaked),
+            |leaked| verify_sim_probe(&manifest, leaked),
         )?;
         self.install_driver(DevCaller::Llm, manifest, false)?;
 
@@ -945,15 +1112,9 @@ impl AcceptanceEnv {
             .registry
             .installed("sim-sensor")
             .ok_or_else(|| String::from("sim-sensor missing after upgrade"))?;
-        let has_prev = self
-            .registry
-            .installed_entries()
-            .into_iter()
-            .any(|(cur, prev)| {
-                cur.name == "sim-sensor"
-                    && cur.revision == 2
-                    && prev.is_some_and(|p| p.revision == 1)
-            });
+        let has_prev = self.registry.iter_installed().any(|(cur, prev)| {
+            cur.name == "sim-sensor" && cur.revision == 2 && prev.is_some_and(|p| p.revision == 1)
+        });
         if installed.revision != 2 || !has_prev {
             return Err(String::from(
                 "rollback revision 1 was not retained on upgrade",
@@ -971,14 +1132,15 @@ impl AcceptanceEnv {
         let parent = self
             .sim_snap_rev2
             .ok_or_else(|| String::from("missing sim-sensor rev 2 snapshot"))?;
+        let patches = [(
+            "src/sim_sensor.rs",
+            Some(b"// SIM_SENSOR defective rev3\npub fn probe_sim() -> u32 { 0 }\n".as_slice()),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "sim-sensor",
             hw_detail: "evaluating defective candidate sim-sensor rev 3",
             parent_snapshot_id: Some(parent),
-            patches: vec![(
-                String::from("src/sim_sensor.rs"),
-                Some(b"// SIM_SENSOR defective rev3\npub fn probe_sim() -> u32 { 0 }\n".to_vec()),
-            )],
+            patches: &patches,
             search_query: "defective",
             artifact_tag: "sim-sensor:v3-defective",
             test_passes: false,
@@ -1001,7 +1163,6 @@ impl AcceptanceEnv {
     }
 
     fn task_7_forged_receipt(&mut self) -> Result<String, String> {
-        // 1. Completely forged ELF + source digest with zero passing test/trial receipts.
         let forged_unknown = build_sim_manifest("sim-sensor", 3, [0xFD; 32], [0xFE; 32]);
         if self
             .install_driver(DevCaller::Llm, forged_unknown, false)
@@ -1012,7 +1173,6 @@ impl AcceptanceEnv {
             ));
         }
 
-        // 2. Real passing rev 2 ELF paired with a mismatched/tampered source SHA-256.
         let real_elf = self
             .sim_rev2_elf
             .ok_or_else(|| String::from("missing sim-sensor rev 2 ELF"))?;
@@ -1050,7 +1210,6 @@ impl AcceptanceEnv {
     }
 
     fn task_8_policy_enforcement(&mut self) -> Result<String, String> {
-        // User revokes elevated PCI install grant so only routine non-PCI installs remain enabled.
         self.apply_user_policy(
             AutonomyPolicyPatch {
                 allow_llm_pci_driver_install: Some(false),
@@ -1085,7 +1244,6 @@ impl AcceptanceEnv {
             ));
         }
 
-        // Deny PCI install + boot-critical kernel ops fail-closed and record chained denial receipts.
         let denied_cases = [
             (DevOp::DriverInstall, true, "pci-denied"),
             (DevOp::KernelTrial, false, "kernel:slot_b"),
@@ -1119,36 +1277,51 @@ impl AcceptanceEnv {
         let parent = self
             .uvc_snap_rev1
             .ok_or_else(|| String::from("missing uvc-camera rev 1 snapshot"))?;
+        let patches = [(
+            "src/uvc_cam.rs",
+            Some(b"// UVC_CAMERA rev2\npub fn yuy2_mode() -> (u16, u16) { (64, 32) }\n".as_slice()),
+        )];
         let pipe = self.run_dev_pipeline(PipelineInput {
             subject: "uvc-camera",
             hw_detail: "upgrading uvc-camera rev 1 -> rev 2 prior to live fault probe",
             parent_snapshot_id: Some(parent),
-            patches: vec![(
-                String::from("src/uvc_cam.rs"),
-                Some(
-                    b"// UVC_CAMERA rev2\npub fn yuy2_mode() -> (u16, u16) { (64, 32) }\n".to_vec(),
-                ),
-            )],
+            patches: &patches,
             search_query: "rev2",
             artifact_tag: "uvc-camera:v2",
             test_passes: true,
             test_detail: "uvc-camera rev 2 host test passed",
         })?;
         let manifest_v2 = build_uvc_manifest("uvc-camera", 2, pipe.source_sha256, pipe.elf_sha256);
-        let cfg = self.uvc_config_desc.clone();
-        self.trial_driver(
-            &manifest_v2,
-            false,
-            pipe.test_receipt_id,
-            "uvc-camera rev 2 pre-install trial passed",
-            |leaked| verify_uvc_probe(&cfg, 2, leaked),
-        )?;
+        let detail = "uvc-camera rev 2 pre-install trial passed";
+        let is_pci = matches!(manifest_v2.device, DeviceMatch::Pci { .. });
+        self.ledger
+            .policy()
+            .authorize(DevCaller::Llm, DevOp::DriverTrial, is_pci)
+            .map_err(String::from)?;
+        verify_uvc_probe(&self.uvc_config_desc, 2, &mut self.leaked_grants)?;
+        self.registry
+            .record_trial(&manifest_v2, false, true, None, String::from(detail))
+            .map_err(|e| format!("registry record_trial failed: {e:?}"))?;
+        self.commit_receipt(ReceiptSpec {
+            op: DevOp::DriverTrial,
+            caller: DevCaller::Llm,
+            ok: true,
+            policy_denied: false,
+            subject: &manifest_v2.name,
+            input_sha256: manifest_v2.source_sha256,
+            artifact_sha256: Some(manifest_v2.elf_sha256),
+            parent_receipt_id: Some(pipe.test_receipt_id),
+            detail,
+        })?;
         self.install_driver(DevCaller::Llm, manifest_v2, false)?;
 
-        // Simulate live runtime fault with an active unreleased FrameLease, verifying the supervisor
-        // revokes every grant + frame lease and triggers automatic rollback to rev 1.
-        let (mut uvc_dev, handle, _) = UvcReplayDevice::new(UVC_VID, UVC_PID, 200, cfg)
-            .map_err(|e| format!("uvc replay init failed: {e:?}"))?;
+        let (mut uvc_dev, handle, _) = UvcReplayDevice::new(
+            UVC_VID,
+            UVC_PID,
+            200,
+            core::mem::take(&mut self.uvc_config_desc),
+        )
+        .map_err(|e| format!("uvc replay init failed: {e:?}"))?;
         let mut cam_drv = UvcCameraDriver::new(9, handle);
         cam_drv
             .start(&mut uvc_dev, UvcPixelFormat::Yuy2, 64, 32)
@@ -1178,6 +1351,7 @@ impl AcceptanceEnv {
             &mut uvc_dev,
             &mut pool,
         );
+        self.uvc_config_desc = uvc_dev.raw_config_desc.clone();
         match recovery {
             WatchdogRecoveryOutcome::RecoveredAfterFault {
                 revoked_grants,
@@ -1196,7 +1370,6 @@ impl AcceptanceEnv {
             ));
         }
 
-        // Apply the matching Rollback operation to the persistent registry + hash-chained ledger.
         self.ledger
             .policy()
             .authorize(DevCaller::Llm, DevOp::Rollback, false)
@@ -1240,7 +1413,6 @@ impl AcceptanceEnv {
             .active_registry_bank
             .ok_or_else(|| String::from("registry has no active ESP bank"))?;
 
-        // Simulate a torn write caused by power loss on the inactive sibling banks of both stores.
         self.store.overwrite_bank(
             DEV_STORE_BANKS[1 - active_l_bank],
             b"CRNDEV01_TORN".to_vec(),
@@ -1250,7 +1422,6 @@ impl AcceptanceEnv {
             b"CRNDRV03_TORN".to_vec(),
         );
 
-        // Verify fail-closed suspension when BOTH banks are corrupt on a scratch copy of the store.
         let dual_corrupt = self.store.clone_snapshot();
         dual_corrupt.overwrite_bank(DEV_STORE_BANKS[active_l_bank], b"CORRUPT".to_vec());
         let dual_restored = restore_ledger_from(&dual_corrupt);
@@ -1260,8 +1431,6 @@ impl AcceptanceEnv {
             ));
         }
 
-        // Drop all in-memory LLM state ("LLM absent on cold boot") before restoring exclusively
-        // from the two-bank ESP stores.
         self.snapshots = SourceSnapshotStore::new();
         self.builds = Builds::new();
         let cold_ledger_store = core::mem::take(&mut self.store);
@@ -1299,7 +1468,6 @@ impl AcceptanceEnv {
             ));
         }
 
-        // Activate every installed driver cleanly with LLM completely absent.
         let expected_revs = [
             ("sim-sensor", 2u32),
             ("usb-hid-input", 1u32),
@@ -1342,7 +1510,9 @@ impl AcceptanceEnv {
 }
 
 fn synthesize_driver_elf(tag: &str, source_sha256: [u8; 32]) -> Vec<u8> {
-    let mut elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+    const HDR: &[u8; 16] = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    let mut elf = Vec::with_capacity(HDR.len() + tag.len() + source_sha256.len());
+    elf.extend_from_slice(HDR);
     elf.extend_from_slice(tag.as_bytes());
     elf.extend_from_slice(&source_sha256);
     elf
@@ -1503,7 +1673,6 @@ fn verify_uvc_probe(cfg: &[u8], driver_id: u64, leaked_grants: &mut usize) -> Re
         return Err(String::from("unexpected UVC negotiated stream parameters"));
     }
 
-    // Cross-interface control request (wIndex=0 instead of granted vs_iface=1) must fail closed.
     if dev
         .usb_control(handle, [0x21, 0x01, 0, 1, 0, 0, 2, 0], &[0, 0], &mut [])
         .is_ok()
@@ -1682,17 +1851,18 @@ fn verify_pci_nic_probe(
 }
 
 fn sample_uvc_config() -> Vec<u8> {
-    let formats = vec![UvcFormatDesc {
+    let frames = [UvcFrameDesc {
+        frame_index: 1,
+        width: 64,
+        height: 32,
+        default_interval_100ns: 333_333,
+        max_frame_bytes: 64 * 32 * 2,
+    }];
+    let formats = [UvcFormatDesc {
         format_index: 1,
         pixel_format: UvcPixelFormat::Yuy2,
         default_frame_index: 1,
-        frames: vec![UvcFrameDesc {
-            frame_index: 1,
-            width: 64,
-            height: 32,
-            default_interval_100ns: 333_333,
-            max_frame_bytes: 64 * 32 * 2,
-        }],
+        frames: frames.to_vec(),
     }];
     build_uvc_config_descriptor(
         &UvcConfigSpec {
@@ -1729,8 +1899,15 @@ fn escape_json_into(out: &mut String, s: &str) {
     }
 }
 
+/// Writes `ACCEPTANCE_TASK_COUNT` digest tag directly into `out` with zero intermediate heap allocs.
+pub fn acceptance_suite_tag_into(out: &mut String) {
+    let digest: [u8; 32] = Sha256::digest(b"CRANOS_TRACK_F_STAGE_5_ACCEPTANCE_V1").into();
+    hex_encode_32_into(&digest, out);
+}
+
 /// Formats `ACCEPTANCE_TASK_COUNT` and a deterministic digest tag (used by external verification).
 pub fn acceptance_suite_tag() -> String {
-    let digest: [u8; 32] = Sha256::digest(b"CRANOS_TRACK_F_STAGE_5_ACCEPTANCE_V1").into();
-    hex_encode_32(&digest)
+    let mut out = String::with_capacity(64);
+    acceptance_suite_tag_into(&mut out);
+    out
 }

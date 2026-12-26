@@ -12,7 +12,7 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 
@@ -22,7 +22,8 @@ use crate::kprintln;
 use crate::nvgpu;
 use crate::nvgpu_exec::{self, ComputeState};
 use crate::nvgpu_ui_kernels;
-use cranos_runtime::vram_layout::VramLayout;
+use crate::sync::SpinMutex;
+use cranos_runtime::vram_layout::{VramLayout, pack_rgb_tint};
 
 /// Dirty rectangles below 32 KiB stay on CPU AVX2 WC to avoid doorbell + fence overhead.
 pub const GPU_DMA_MIN_BYTES: usize = 32 * 1024;
@@ -57,6 +58,8 @@ static LAST_PRESENT_VLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_PRESENT_NS: AtomicU64 = AtomicU64::new(0);
 static VSYNC_DEFERRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static mut UI_GPU: Option<UiGpuState> = None;
+// Lazily allocated 4-byte-aligned reusable VRAM readback buffer (eliminates 16–66 MiB per-call allocs).
+static READBACK_BUF: SpinMutex<Vec<u32>> = SpinMutex::new(Vec::new());
 
 /// Non-blocking snapshot of the active Volta/Turing display head scanout raster position
 /// (`nouveau` `gv100_head_rgpos` / `gv100_head_state` BAR0 offsets).
@@ -364,6 +367,7 @@ pub fn detach() {
     crate::gpu_compositor::on_gpu_detach();
     crate::vram_arbiter::reset_persistent_ui_pool();
     crate::vulkan_host::reset_slab();
+    let _ = core::mem::take(&mut *READBACK_BUF.lock());
     unsafe {
         UI_GPU = None;
     }
@@ -794,6 +798,27 @@ pub fn active_vram_layout() -> Option<VramLayout> {
     Some(ui.layout)
 }
 
+fn sync_gop_to_shadow(st: &mut ComputeState, ui: &UiGpuState) -> Result<(), String> {
+    let sp = ui.stride_px as usize;
+    let w = ui.width as usize;
+    let h = ui.height as usize;
+    let strided_px = sp
+        .checked_mul(h)
+        .ok_or_else(|| String::from("GOP readback size overflow"))?;
+    let mut readback = READBACK_BUF.lock();
+    if readback.len() < strided_px {
+        readback.resize(strided_px, 0);
+    }
+    let raw_bytes = unsafe {
+        core::slice::from_raw_parts_mut(readback.as_mut_ptr() as *mut u8, strided_px * 4)
+    };
+    st.download_bytes_from_vram(ui.gop_va, raw_bytes)?;
+    if !fb::write_shadow_pixels_strided(&readback[..strided_px], w, h, sp) {
+        return Err(String::from("invalid GOP stride/width geometry"));
+    }
+    Ok(())
+}
+
 /// Runs the two-pass separable `sm_75` compute backdrop glass blur + tint + 1 px rim highlight
 /// over rectangle `(x, y, w, h)` directly in GOP VRAM using the free `GOP_VRAM_RESERVE` scratch.
 /// Returns GPU wall time in microseconds, or skips cleanly when GPU DMA is busy with LLM work.
@@ -831,14 +856,7 @@ pub fn apply_glass_blur_rect(
         ));
     }
     let rad = radius.clamp(1, 12);
-    let r = (tint_rgb >> 16) & 0xFF;
-    let g = (tint_rgb >> 8) & 0xFF;
-    let b = tint_rgb & 0xFF;
-    let tint_packed = if ui.is_bgrx {
-        b | (g << 8) | (r << 16)
-    } else {
-        r | (g << 8) | (b << 16)
-    };
+    let tint_packed = pack_rgb_tint(tint_rgb, ui.is_bgrx);
     let grid_x = rw.saturating_mul(rh).div_ceil(256);
 
     let mut ph = [0u8; 44];
@@ -885,18 +903,7 @@ pub fn apply_glass_blur_rect(
         )?;
         st.fb_flush();
         if sync_shadow {
-            let mut tmp = vec![0u8; (ui.stride_px as usize) * (ui.height as usize) * 4];
-            st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
-            let mut packed = vec![0u32; (ui.width as usize) * (ui.height as usize)];
-            let sp = ui.stride_px as usize;
-            let fw = ui.width as usize;
-            for row in 0..(ui.height as usize) {
-                let src = unsafe {
-                    core::slice::from_raw_parts((tmp.as_ptr() as *const u32).add(row * sp), fw)
-                };
-                packed[row * fw..(row + 1) * fw].copy_from_slice(src);
-            }
-            fb::write_shadow_pixels(&packed);
+            sync_gop_to_shadow(st, ui)?;
         }
         Ok(())
     })?;
@@ -915,34 +922,7 @@ pub fn render_aurora_frame(frame_idx: u32, sync_shadow: bool) -> Result<u64, Str
     nvgpu_exec::with_compute(|st| {
         launch_aurora(st, ui, frame_idx)?;
         if sync_shadow {
-            let row_bytes = (ui.width as usize) * 4;
-            if ui.stride_px == ui.width {
-                let mut tmp = vec![0u8; row_bytes * (ui.height as usize)];
-                st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
-                let px = unsafe {
-                    core::slice::from_raw_parts(
-                        tmp.as_ptr() as *const u32,
-                        (ui.width as usize) * (ui.height as usize),
-                    )
-                };
-                fb::write_shadow_pixels(px);
-            } else {
-                let mut tmp = vec![0u8; (ui.stride_px as usize) * (ui.height as usize) * 4];
-                st.download_bytes_from_vram(ui.gop_va, &mut tmp)?;
-                let mut packed = vec![0u32; (ui.width as usize) * (ui.height as usize)];
-                let sp = ui.stride_px as usize;
-                let w = ui.width as usize;
-                for y in 0..(ui.height as usize) {
-                    let src = unsafe {
-                        core::slice::from_raw_parts(
-                            (tmp.as_ptr() as *const u32).add(y * sp),
-                            w,
-                        )
-                    };
-                    packed[y * w..(y + 1) * w].copy_from_slice(src);
-                }
-                fb::write_shadow_pixels(&packed);
-            }
+            sync_gop_to_shadow(st, ui)?;
         }
         Ok(())
     })?;

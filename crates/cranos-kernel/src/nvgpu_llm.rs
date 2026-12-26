@@ -22,7 +22,8 @@ use crate::mem;
 use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::{self, ComputeState, QmdV203, init_cbuf0_header};
 use crate::nvgpu_kernels::{self, NvKernelBlob};
-use crate::nvgpu_qwen4::VramSlab;
+use crate::nvgpu_qwen4::{QMD_REL0_PAYLOAD_OFF, VramSlab};
+use cranos_runtime::vram_layout::{DenseQmdPatchArgs, DenseTailPatchKind, plan_dense_qmd_patches};
 
 const SLOT_STRIDE: usize = 768; // 256B QMDV02_03 + 512B cbuf0 (both 256-byte aligned!)
 const KV_ZERO_STEP_BYTES: usize = 8 << 20;
@@ -88,7 +89,6 @@ struct NvGpuLlm {
     // (fits inside TU106M's 4 MiB L2 cache so SM cbuf0 reads never cross PCIe).
     graph_sys: GpuSysBuf,
     graph_vram_va: u64,
-    graph_bytes: usize,
     last_layer_down_slot: usize,
     output_norm_slot: usize,
     argmax_slot: usize,
@@ -96,8 +96,10 @@ struct NvGpuLlm {
     tok_patch_off: usize,
     rope_pos_offs: Vec<usize>,
     attn_seq_offs: Vec<usize>,
-    // Track cached tail wiring so consecutive decode tokens only update semaphore payload.
+    // Track cached tail wiring so consecutive decode/prefill tokens only update 4-byte semaphore payload.
     tail_with_logits: bool,
+    down_release_armed: bool,
+    patch_copies: Vec<(u64, u64, usize)>,
     // Output buffers.
     logits_va: u64,
     argmax_sys: GpuSysBuf,
@@ -282,6 +284,7 @@ struct GraphBuilder<'a> {
     sys: &'a GpuSysBuf,
     count: usize,
     cap: usize,
+    pending_qmd: Option<(usize, QmdV203)>,
     err: Option<String>,
 }
 
@@ -301,38 +304,45 @@ impl<'a> GraphBuilder<'a> {
         let slot_off = idx * SLOT_STRIDE;
         let qmd_va = self.base_va + slot_off as u64;
         let cbuf_va = qmd_va + 256;
+
+        // Flush previous QMD once with `dependent` already linked (zero 256B RMWs during build).
+        if let Some((prev_off, mut prev_qmd)) = self.pending_qmd.take() {
+            prev_qmd.set_dependent(qmd_va);
+            if self.err.is_none()
+                && let Err(e) = self.sys.write_bytes(prev_off, &prev_qmd.bytes)
+            {
+                self.err = Some(e);
+            }
+        }
+
         let mut cbuf = [0u8; 512];
         init_cbuf0_header(&mut cbuf, grid_x, block_x);
         let poff = kern.param_off as usize;
         cbuf[poff..poff + params.len()].copy_from_slice(params);
+        if self.err.is_none()
+            && let Err(e) = self.sys.write_bytes(slot_off + 256, &cbuf)
+        {
+            self.err = Some(e);
+        }
 
         let qmd = QmdV203::build_kernel(kern, prog_va, cbuf_va, grid_x, block_x);
-        if self.err.is_none()
-            && let Err(e) = self
-                .sys
-                .write_bytes(slot_off, &qmd.bytes)
-                .and_then(|()| self.sys.write_bytes(slot_off + 256, &cbuf))
-        {
-            self.err = Some(e);
-        }
-
-        // Chain previous QMD onto this one.
-        if idx > 0
-            && self.err.is_none()
-            && let Err(e) = self
-                .sys
-                .patch_qmd((idx - 1) * SLOT_STRIDE, |prev| prev.set_dependent(qmd_va))
-        {
-            self.err = Some(e);
-        }
+        self.pending_qmd = Some((slot_off, qmd));
         idx
     }
 
-    fn check(&self) -> Result<(), String> {
+    fn finish(mut self, tail_sem_va: u64) -> Result<usize, String> {
+        if let Some((last_off, mut last_qmd)) = self.pending_qmd.take() {
+            last_qmd.set_release0(tail_sem_va, 0);
+            if self.err.is_none()
+                && let Err(e) = self.sys.write_bytes(last_off, &last_qmd.bytes)
+            {
+                self.err = Some(e);
+            }
+        }
         if let Some(ref e) = self.err {
             Err(e.clone())
         } else {
-            Ok(())
+            Ok(self.count)
         }
     }
 
@@ -987,6 +997,7 @@ impl DenseUploadJob {
             sys: &graph_sys,
             count: 0,
             cap: total_slots,
+            pending_qmd: None,
             err: None,
         };
 
@@ -1147,8 +1158,7 @@ impl DenseUploadJob {
         wr64_le(&mut amp, 8, argmax_sys_va);
         wr32_le(&mut amp, 16, vocab as u32);
         let argmax_slot = gb.push(&nvgpu_kernels::K_ARGMAX_F32, ks.argmax_f32, 1, 256, &amp);
-        gb.check()?;
-        let qmd_count = gb.count;
+        let qmd_count = gb.finish(st.compute_sem_va())?;
 
         graph_sys.flush(0, self.graph_bytes);
         st.dma_copy_sync(self.graph_vram_va, graph_sys.gpu_va(), self.graph_bytes)?;
@@ -1168,7 +1178,6 @@ impl DenseUploadJob {
             vram_used_mib,
             graph_sys,
             graph_vram_va: self.graph_vram_va,
-            graph_bytes: self.graph_bytes,
             last_layer_down_slot,
             output_norm_slot,
             argmax_slot,
@@ -1176,6 +1185,8 @@ impl DenseUploadJob {
             rope_pos_offs,
             attn_seq_offs,
             tail_with_logits: true,
+            down_release_armed: false,
+            patch_copies: Vec::with_capacity(n_layers * 2 + 4),
             logits_va: self.logits_va,
             argmax_sys,
         })
@@ -1295,17 +1306,14 @@ fn forward_token_inner(
     let pos_u32 = pos as u32;
     let seq_u32 = (pos + 1) as u32;
 
-    // Patch only `tok`, `pos` (x42), and `seq_len` (x42) in the sysmem shadow, then DMA the 412 KiB
-    // QMD pipeline into VRAM/L2 (~32 us at 13 GB/s) before triggering the hardware chain.
+    // Patch only `tok`, `pos` (xN), `seq_len` (xN), and 4-byte semaphore payload in the sysmem
+    // shadow, then batch-DMA only the patched spans (~344 B instead of 425 KiB) into VRAM/L2.
     llm.graph_sys.write_u32(llm.tok_patch_off, tok)?;
-    llm.graph_sys.flush(llm.tok_patch_off, 4);
     for &off in &llm.rope_pos_offs {
         llm.graph_sys.write_u32(off, pos_u32)?;
-        llm.graph_sys.flush(off, 4);
     }
     for &off in &llm.attn_seq_offs {
         llm.graph_sys.write_u32(off, seq_u32)?;
-        llm.graph_sys.flush(off, 4);
     }
 
     let t0 = cpu::now_nanos();
@@ -1315,28 +1323,59 @@ fn forward_token_inner(
         let argmax_off = llm.argmax_slot * SLOT_STRIDE;
         let out_norm_va = llm.graph_vram_va + (llm.output_norm_slot * SLOT_STRIDE) as u64;
 
-        if compute_logits {
-            if !llm.tail_with_logits {
+        let patch_args = DenseQmdPatchArgs {
+            graph_vram_va: llm.graph_vram_va,
+            graph_sys_va: llm.graph_sys.gpu_va(),
+            tok_patch_off: llm.tok_patch_off,
+            rope_pos_offs: &llm.rope_pos_offs,
+            attn_seq_offs: &llm.attn_seq_offs,
+            down_off,
+            argmax_off,
+            rel0_payload_off: QMD_REL0_PAYLOAD_OFF,
+        };
+        let patch_plan = plan_dense_qmd_patches(
+            &patch_args,
+            compute_logits,
+            llm.tail_with_logits,
+            llm.down_release_armed,
+            &mut llm.patch_copies,
+        );
+        match patch_plan.kind {
+            DenseTailPatchKind::PatchArgmaxSemOnly => {
+                llm.graph_sys
+                    .write_u32(argmax_off + QMD_REL0_PAYLOAD_OFF, target)?;
+            }
+            DenseTailPatchKind::WireLogitsAndArgmaxSem => {
                 llm.graph_sys.patch_qmd(down_off, |q| {
                     q.clear_release0();
                     q.set_dependent(out_norm_va);
                 })?;
-                llm.tail_with_logits = true;
+                llm.graph_sys
+                    .write_u32(argmax_off + QMD_REL0_PAYLOAD_OFF, target)?;
             }
-            llm.graph_sys.patch_qmd(argmax_off, |q| {
-                q.set_release0(sem_va, target);
-            })?;
-        } else {
-            if llm.tail_with_logits {
-                llm.tail_with_logits = false;
+            DenseTailPatchKind::WireNoLogitsDownSem => {
+                llm.graph_sys.patch_qmd(down_off, |q| {
+                    q.clear_dependent();
+                    q.set_release0(sem_va, target);
+                })?;
             }
-            llm.graph_sys.patch_qmd(down_off, |q| {
-                q.clear_dependent();
-                q.set_release0(sem_va, target);
-            })?;
+            DenseTailPatchKind::PatchDownSemOnly => {
+                llm.graph_sys
+                    .write_u32(down_off + QMD_REL0_PAYLOAD_OFF, target)?;
+            }
         }
 
-        st.dma_copy_sync(llm.graph_vram_va, llm.graph_sys.gpu_va(), llm.graph_bytes)?;
+        if st.is_shared_card() {
+            llm.graph_sys.flush(0, 4);
+        } else {
+            let sys_base = llm.graph_sys.gpu_va();
+            for &(_, src_va, len) in &llm.patch_copies {
+                llm.graph_sys.flush((src_va - sys_base) as usize, len);
+            }
+        }
+        st.dma_copy_batch_sync(&llm.patch_copies)?;
+        llm.tail_with_logits = patch_plan.next_tail_with_logits;
+        llm.down_release_armed = patch_plan.next_down_release_armed;
         st.submit_qmd_chain_sync(llm.graph_vram_va, target, 4000, "llm_token")?;
 
         if !compute_logits {

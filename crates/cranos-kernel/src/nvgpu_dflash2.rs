@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use cranos_llm::math::{f64_pow, f64_sin_cos};
+use cranos_llm::math::build_rope_tables_recurrence;
 use cranos_llm::{DFlash2Mat, DFlash2Model, GgufFile, Qwen4ExpModel, Qwen4Mat};
 
 use crate::cpu;
@@ -19,9 +19,8 @@ use crate::model_stream::DiskModelStreamer;
 use crate::nvgpu_card::GpuSysBuf;
 use crate::nvgpu_exec::ComputeState;
 use crate::nvgpu_qwen4::{
-    ChainBuilder, DenseMat, QMD_REL0_PAYLOAD_OFF, SLOT_STRIDE, UploadStage, VramSlab,
-    dense_aligned, f32_aligned, push_mm_dense_qmd, record_patch, upload_dense_group,
-    upload_dense_mat, DenseMmKernels,
+    ChainBuilder, DenseMat, DenseMmKernels, QMD_REL0_PAYLOAD_OFF, SLOT_STRIDE, UploadStage,
+    VramSlab, dense_aligned, f32_aligned, push_mm_dense_qmd, upload_dense_group, upload_dense_mat,
     upload_f32, wr32, wr64, wrf32,
 };
 use crate::nvgpu_qwen4_b_kernels as qkb;
@@ -32,36 +31,36 @@ const TOPK_CHUNKS: u32 = 64;
 
 struct InjCached {
     built: bool,
-    last: usize,
-    tap_off: usize,
-    pos_offs: Vec<usize>,
+    sem_abs_off: usize,
+    tap_abs_off: usize,
+    pos_abs_offs: Vec<usize>,
 }
 
 impl InjCached {
     fn new(n_layers: usize) -> Self {
         Self {
             built: false,
-            last: 0,
-            tap_off: 0,
-            pos_offs: Vec::with_capacity(n_layers),
+            sem_abs_off: 0,
+            tap_abs_off: 0,
+            pos_abs_offs: Vec::with_capacity(n_layers),
         }
     }
 }
 
 struct DftCached {
     built: bool,
-    last: usize,
-    pos_offs: Vec<usize>,
-    win_offs: Vec<usize>,
+    sem_abs_off: usize,
+    pos_abs_offs: Vec<usize>,
+    win_abs_offs: Vec<usize>,
 }
 
 impl DftCached {
     fn new(n_layers: usize) -> Self {
         Self {
             built: false,
-            last: 0,
-            pos_offs: Vec::with_capacity(n_layers),
-            win_offs: Vec::with_capacity(n_layers),
+            sem_abs_off: 0,
+            pos_abs_offs: Vec::with_capacity(n_layers),
+            win_abs_offs: Vec::with_capacity(n_layers),
         }
     }
 }
@@ -436,22 +435,15 @@ impl DFlash2UploadJob {
             let c = &model.config;
             let rope_half = c.rope_dim / 2;
             let rope_elems = self.max_seq_len * rope_half;
-            let mut inv_freq = vec![0.0f64; rope_half];
-            let base_f64 = c.rope_base as f64;
-            for i in 0..rope_half {
-                inv_freq[i] = 1.0 / f64_pow(base_f64, (2 * i) as f64 / (c.rope_dim as f64));
-            }
             let mut cos_tbl = vec![0.0f32; rope_elems];
             let mut sin_tbl = vec![0.0f32; rope_elems];
-            for pos in 0..self.max_seq_len {
-                let pf = pos as f64;
-                let row = pos * rope_half;
-                for i in 0..rope_half {
-                    let (sv, cv) = f64_sin_cos(pf * inv_freq[i]);
-                    cos_tbl[row + i] = cv as f32;
-                    sin_tbl[row + i] = sv as f32;
-                }
-            }
+            build_rope_tables_recurrence(
+                &mut cos_tbl,
+                &mut sin_tbl,
+                self.max_seq_len,
+                c.rope_dim,
+                c.rope_base,
+            );
             let res: Result<(), String> = (|| {
                 self.cos_va = upload_f32(st, w_slab, &cos_tbl)?;
                 self.sin_va = upload_f32(st, w_slab, &sin_tbl)?;
@@ -577,6 +569,12 @@ impl DFlash2UploadJob {
 
         let mut mask_embd = vec![0.0f32; dim];
         target.lookup_token_embd(c.mask_token_id, &mut mask_embd);
+        // Pre-populate constant MASK embedding rows `1..MAX_BLOCK` once in coherent `emb_sys` so
+        // each `draft()` call only writes and flushes row 0 (`anchor_tok`, 8 KiB instead of 64 KiB).
+        for t in 1..MAX_BLOCK {
+            emb_sys.write_f32_slice(t * dim * 4, &mask_embd)?;
+        }
+        emb_sys.flush(dim * 4, (MAX_BLOCK - 1) * dim * 4);
 
         let vram_mib = st.vram_used_mib().saturating_sub(self.before_mib);
         let target_layers = c.target_layers.clone();
@@ -599,14 +597,12 @@ impl DFlash2UploadJob {
             vram_mib
         );
         Ok(NvGpuDFlash2 {
-            filename: self.filename.clone(),
             target_layers,
             win_cap: self.win_cap,
             max_draft,
             vram_mib,
             is_q4: self.fc.is_q4,
             model: dm,
-            mask_embd,
             embed_dim: dim,
             ff_dim: ff,
             enc_dim,
@@ -652,7 +648,7 @@ impl DFlash2UploadJob {
             gates_sys,
             cand_ids_sys,
             cand_vals_sys,
-            emb_host: vec![0.0f32; MAX_BLOCK * dim],
+            emb_host: vec![0.0f32; dim],
             cand_ids_host: vec![0u32; MAX_BLOCK * top_k],
             cand_vals_host: vec![0.0f32; MAX_BLOCK * top_k],
             gates_host: vec![0.0f32; MAX_BLOCK * rank],
@@ -709,14 +705,12 @@ struct DfLayerGpu {
 }
 
 pub(crate) struct NvGpuDFlash2 {
-    pub(crate) filename: String,
     pub(crate) target_layers: Vec<usize>,
     pub(crate) win_cap: usize,
     pub(crate) max_draft: usize,
     pub(crate) vram_mib: u64,
     pub(crate) is_q4: bool,
     model: DFlash2Model<'static>,
-    mask_embd: Vec<f32>,
     embed_dim: usize,
     ff_dim: usize,
     enc_dim: usize,
@@ -880,12 +874,12 @@ impl NvGpuDFlash2 {
         let slot_idx = n_tok - 1;
         let inj_off = slot_idx * self.inj_cap * SLOT_STRIDE;
         let iv = self.graph_vram_va + inj_off as u64;
-        let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
         if !self.inj_cache[slot_idx].built {
-            let mut pos_offs = Vec::with_capacity(self.layers.len());
+            let inj_sys = self.graph_sys.slice(inj_off, self.inj_cap * SLOT_STRIDE);
+            let mut pos_abs_offs = Vec::with_capacity(self.layers.len());
             let mut cb = ChainBuilder::new(iv, inj_sys.clone(), self.inj_cap);
             self.push_quant(&mut cb, tap_va, bt == 1 && self.fc.is_q4, bt * (enc / 32));
-            let tap_off = cb.param_off(0, 0);
+            let tap_abs_off = inj_off + cb.param_off(0, 0);
             self.push_dense(&mut cb, self.fc, self.hid_a, dim, enc, bt);
             let kv_dsum = if bt == 1 && self.layers.first().is_some_and(|l| l.wqkv.is_q4) {
                 self.act_dsum
@@ -917,7 +911,7 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                pos_offs.push(cb.param_off(sl, 72));
+                pos_abs_offs.push(inj_off + cb.param_off(sl, 72));
             }
             cb.check()?;
             let last = cb.end_segment();
@@ -928,24 +922,38 @@ impl NvGpuDFlash2 {
             inj_sys.flush(0, gbytes);
             st.dma_copy_sync(iv, inj_sys.gpu_va(), gbytes)?;
             let ent = &mut self.inj_cache[slot_idx];
-            ent.last = last;
-            ent.tap_off = tap_off;
-            ent.pos_offs = pos_offs;
+            ent.sem_abs_off = inj_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            ent.tap_abs_off = tap_abs_off;
+            ent.pos_abs_offs = pos_abs_offs;
             ent.built = true;
         } else {
             let ent = &self.inj_cache[slot_idx];
+            let gsys = &self.graph_sys;
+            let gv = self.graph_vram_va;
+            let sv = gsys.gpu_va();
             let pc = &mut self.patch_copies;
             pc.clear();
-            inj_sys.write_u64(ent.tap_off, tap_va)?;
-            record_patch(pc, iv, &inj_sys, ent.tap_off, 8);
-            let pos_u = pos0 as u32;
-            for &off in &ent.pos_offs {
-                inj_sys.write_u32(off, pos_u)?;
-                record_patch(pc, iv, &inj_sys, off, 4);
+            let shared = st.is_shared_card();
+            gsys.write_u64(ent.tap_abs_off, tap_va)?;
+            if !shared {
+                gsys.flush(ent.tap_abs_off, 8);
             }
-            let soff = ent.last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            inj_sys.write_u32(soff, target)?;
-            record_patch(pc, iv, &inj_sys, soff, 4);
+            pc.push((gv + ent.tap_abs_off as u64, sv + ent.tap_abs_off as u64, 8));
+            let pos_u = pos0 as u32;
+            for &off in &ent.pos_abs_offs {
+                gsys.write_u32(off, pos_u)?;
+                if !shared {
+                    gsys.flush(off, 4);
+                }
+                pc.push((gv + off as u64, sv + off as u64, 4));
+            }
+            gsys.write_u32(ent.sem_abs_off, target)?;
+            if !shared {
+                gsys.flush(ent.sem_abs_off, 4);
+            } else {
+                gsys.flush(0, 4);
+            }
+            pc.push((gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4));
             st.dma_copy_batch_sync(pc)?;
         }
         st.submit_qmd_chain_sync(iv, target, 4000, "df2_inject")?;
@@ -983,14 +991,13 @@ impl NvGpuDFlash2 {
         let dim_u = dim as u32;
         let ff_u = self.ff_dim as u32;
 
-        // Fill [anchor, MASK, ..., MASK] embeddings in coherent sysmem and DMA into VRAM hid_a.
+        // Only row 0 (`anchor_tok`, 8 KiB) changes per draft; rows `1..MAX_BLOCK` hold constant
+        // pre-populated MASK embeddings written once during `finish()`.
         target.lookup_token_embd(anchor_tok, &mut self.emb_host[..dim]);
-        for t in 1..bs {
-            self.emb_host[t * dim..(t + 1) * dim].copy_from_slice(&self.mask_embd);
-        }
-        let emb_bytes = bs * dim * 4;
-        self.emb_sys.write_f32_slice(0, &self.emb_host[..bs * dim])?;
-        self.emb_sys.flush(0, emb_bytes);
+        let anchor_bytes = dim * 4;
+        let emb_bytes = bs * anchor_bytes;
+        self.emb_sys.write_f32_slice(0, &self.emb_host[..dim])?;
+        self.emb_sys.flush(0, anchor_bytes);
 
         let win_len = self.kv_len.min(self.win_cap);
         let win_start = (self.kv_next_pos.saturating_sub(win_len)) % self.win_cap;
@@ -1000,10 +1007,10 @@ impl NvGpuDFlash2 {
         let dft_base = MAX_BLOCK * self.inj_cap + slot_idx * self.dft_cap;
         let dft_off = dft_base * SLOT_STRIDE;
         let dv = self.graph_vram_va + dft_off as u64;
-        let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
         if !self.dft_cache[slot_idx].built {
-            let mut pos_offs = Vec::with_capacity(self.layers.len());
-            let mut win_offs = Vec::with_capacity(self.layers.len());
+            let dft_sys = self.graph_sys.slice(dft_off, self.dft_cap * SLOT_STRIDE);
+            let mut pos_abs_offs = Vec::with_capacity(self.layers.len());
+            let mut win_abs_offs = Vec::with_capacity(self.layers.len());
             let mut cb = ChainBuilder::new(dv, dft_sys.clone(), self.dft_cap);
 
             for l in &self.layers {
@@ -1038,7 +1045,7 @@ impl NvGpuDFlash2 {
                     128,
                     &rp,
                 );
-                pos_offs.push(cb.param_off(sl_rp, 72));
+                pos_abs_offs.push(dft_off + cb.param_off(sl_rp, 72));
 
                 let mut ap = [0u8; 80];
                 wr64(&mut ap, 0, q_va);
@@ -1061,7 +1068,7 @@ impl NvGpuDFlash2 {
                     256,
                     &ap,
                 );
-                win_offs.push(cb.param_off(sl_ap, 56));
+                win_abs_offs.push(dft_off + cb.param_off(sl_ap, 56));
 
                 self.push_dense(&mut cb, l.wo, self.conv_va, dim_u, dim_u, bs_u);
                 self.push_conv(&mut cb, self.conv_va, l.attn_conv_base, self.hid_a, 0, bs_u, 1);
@@ -1123,30 +1130,44 @@ impl NvGpuDFlash2 {
                 (dv, dft_sys.gpu_va(), gbytes),
             ])?;
             let ent = &mut self.dft_cache[slot_idx];
-            ent.last = last;
-            ent.pos_offs = pos_offs;
-            ent.win_offs = win_offs;
+            ent.sem_abs_off = dft_off + last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
+            ent.pos_abs_offs = pos_abs_offs;
+            ent.win_abs_offs = win_abs_offs;
             ent.built = true;
         } else {
             let ent = &self.dft_cache[slot_idx];
+            let gsys = &self.graph_sys;
+            let gv = self.graph_vram_va;
+            let sv = gsys.gpu_va();
             let pc = &mut self.patch_copies;
             pc.clear();
             pc.push((self.hid_a, self.emb_sys.gpu_va(), emb_bytes));
+            let shared = st.is_shared_card();
             let pos_u = pos0 as u32;
-            for &off in &ent.pos_offs {
-                dft_sys.write_u32(off, pos_u)?;
-                record_patch(pc, dv, &dft_sys, off, 4);
+            for &off in &ent.pos_abs_offs {
+                gsys.write_u32(off, pos_u)?;
+                if !shared {
+                    gsys.flush(off, 4);
+                }
+                pc.push((gv + off as u64, sv + off as u64, 4));
             }
             let ws_u = win_start as u32;
             let wl_u = win_len as u32;
-            for &off in &ent.win_offs {
-                dft_sys.write_u32(off, ws_u)?;
-                dft_sys.write_u32(off + 4, wl_u)?;
-                record_patch(pc, dv, &dft_sys, off, 8);
+            for &off in &ent.win_abs_offs {
+                gsys.write_u32(off, ws_u)?;
+                gsys.write_u32(off + 4, wl_u)?;
+                if !shared {
+                    gsys.flush(off, 8);
+                }
+                pc.push((gv + off as u64, sv + off as u64, 8));
             }
-            let soff = ent.last * SLOT_STRIDE + QMD_REL0_PAYLOAD_OFF;
-            dft_sys.write_u32(soff, sem_t)?;
-            record_patch(pc, dv, &dft_sys, soff, 4);
+            gsys.write_u32(ent.sem_abs_off, sem_t)?;
+            if !shared {
+                gsys.flush(ent.sem_abs_off, 4);
+            } else {
+                gsys.flush(0, 4);
+            }
+            pc.push((gv + ent.sem_abs_off as u64, sv + ent.sem_abs_off as u64, 4));
             st.dma_copy_batch_sync(pc)?;
         }
         st.submit_qmd_chain_sync(dv, sem_t, 4000, "df2_draft")?;

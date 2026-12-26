@@ -7,7 +7,8 @@
 //! With the text `WORK` in the block after the count the processor never halts. It works with values in
 //! all its registers between two steps and stops the program when one of them changes.
 //!
-//! With the text `TWO` after it a second processor takes part, see `uefi_second_processor.rs`.
+//! With the text `TWO` after it a second processor takes part, see `uefi_second_processor.rs`. With `DEAD` or
+//! `SPIN` the second processor starts and then never answers again.
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
@@ -282,6 +283,7 @@ extern "efiapi" fn efi_main(_handle: Handle, st: *const SystemTable) -> Status {
         check("read", (disk.read)(disk, media, BLOCK + 1, 512, sector.0.as_mut_ptr().cast()));
         let works = sector.0[0] == u64::from_le_bytes(*b"WORK\0\0\0\0");
         let two = sector.0[1] == second_processor::WANTED;
+        second_processor::lose(boot, &sector.0[1].to_le_bytes());
         let mut both = if two { second_processor::Both::new(boot, works) } else { None };
         loop {
             if works {

@@ -362,6 +362,44 @@ extern "efiapi" fn second(_: *mut u8) {
     }
 }
 
+extern "efiapi" fn dead(lost: *mut u8) {
+    unsafe {
+        (*lost.cast::<AtomicBool>()).store(true, SeqCst);
+        loop {
+            asm!("cli", "hlt", options(nostack));
+        }
+    }
+}
+
+extern "efiapi" fn spin(lost: *mut u8) {
+    unsafe {
+        asm!("cli", options(nostack));
+        (*lost.cast::<AtomicBool>()).store(true, SeqCst);
+        asm!("2:", "jmp 2b", options(nostack));
+    }
+}
+
+/// Starts the second processor, which then takes no interrupt any more. It sleeps, or it works without an exit.
+pub unsafe fn lose(boot: &BootServices, how: &[u8; 8]) {
+    let work = match &how[..4] {
+        b"DEAD" => dead,
+        b"SPIN" => spin,
+        _ => return,
+    };
+    static LOST: AtomicBool = AtomicBool::new(false);
+    let (mut services, mut count, mut usable, mut ended) = (null::<MpServices>(), 0usize, 0usize, null_mut());
+    unsafe {
+        check("processor services", (boot.locate_protocol)(&MP_SERVICES, null(), (&raw mut services).cast()));
+        check("processors", ((*services).count)(services, &mut count, &mut usable));
+        check("event for the end", (boot.create_event)(0, 0, 0, null(), &mut ended));
+        let lost = (&raw const LOST).cast_mut().cast();
+        check("second processor", ((*services).run)(services, work, 1, ended, 0, lost, null_mut()));
+    }
+    until(FIRST, "loss of the second processor", || LOST.load(SeqCst));
+    put_number("SECOND lost=", usable as u64);
+    put("\r\n");
+}
+
 pub struct Both<'a> {
     boot: &'a BootServices,
     services: &'a MpServices,

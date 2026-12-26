@@ -8,6 +8,8 @@ processor sees an old page, loses a write, a register or an interrupt, or when a
 2. CranOS stores the guest while the second processor sleeps. The first container goes on. A reset inside the
    second container starts both processors again.
 3. CranOS stores the guest while both processors work, and two containers go on.
+4. The second processor starts and then never answers again. CranOS still stores the guest, starts containers,
+   resets one of them and stops a guest.
 
 `--only-control` does only the first part. The host needs KVM with nested AMD SVM, `OVMF.fd`, e2fsprogs and
 the Rust target x86_64-unknown-uefi.
@@ -30,7 +32,7 @@ from test_uefi_vm_boot import build_ext4_with_files
 
 LINE = re.compile(r"SECOND n=(\d+) trip=(\d+) counted=(\d+) old_pages=0 wrong_words=0 wrong_before=0 "
                   r"wrong_registers=0 clock_back=0(?=[\r\n])")
-IMAGES = {"sleeps": b"", "works": b"WORK"}
+IMAGES = {"sleeps": (b"", b"TWO"), "works": (b"WORK", b"TWO"), "dead": (b"", b"DEAD"), "spins": (b"", b"SPIN")}
 
 
 def check_both(text: str, what: str, steps: int) -> None:
@@ -101,6 +103,42 @@ def exercise(cranos: Cranos, image: str, works: bool) -> None:
     assert cranos.call("/vm/uefi/stored?hash=1")["hash"] == stored["hash"], "a container changed the stored copy"
 
 
+def without_the_second(cranos: Cranos, image: str, what: str) -> None:
+    cranos.call("/config", {"time_zone": "UTC"})
+
+    def goes_on(run: Run, count: int) -> dict:
+        state = run.until(lambda seen: seen[-1]["n"] >= count, 120)
+        check_steps(run.seen, what)
+        return state
+
+    def quick(begin: float, name: str) -> None:
+        took = time.monotonic() - begin
+        print(f"{what}: {name} took {took:.2f} s", flush=True)
+        assert took < 5, f"{what}: {name} waits for the second processor"
+
+    stops = Run(cranos, image=image)
+    goes_on(stops, 9)
+    assert "SECOND lost=2" in stops.text, f"{what}: the guest does not have two processors"
+    begin = time.monotonic()
+    cranos.stop()
+    quick(begin, "the stop")
+    base = Run(cranos, image=image)
+    goes_on(base, 9)
+    begin = time.monotonic()
+    state = base.take(cranos.store())
+    quick(begin, "the store")
+    assert state["shutdown_reason"] == "stored", state["store_error"]
+    one = Run(cranos, image=image)
+    state = goes_on(one, RESET_AT - 1)
+    assert state["started_from"] == "copy", state["copy_refused"]
+    check_goes_on(base.seen[-1], one, what)
+    state = one.until(lambda seen: seen[-1]["born"] != base.seen[-1]["born"] and seen[-1]["n"] >= 9, 120)
+    assert state["warm_resets"] == 1, state["warm_resets"]
+    begin = time.monotonic()
+    cranos.stop()
+    quick(begin, "the stop of the container")
+
+
 def main() -> None:
     args = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     args.add_argument("--efi", type=Path)
@@ -119,16 +157,17 @@ def main() -> None:
                             "-C", "opt-level=s", "-C", "panic=abort",
                             str(SCRIPTS / "uefi_stored_probe.rs"), "-o", str(guest)], check=True)
         images = {}
-        for name, first in IMAGES.items():
+        for name, words in IMAGES.items():
             if name not in (args.only or IMAGES):
                 continue
             images[name] = tmp / f"{name}.img"
             build_image(str(guest), str(images[name]), None)
             with open(images[name], "r+b") as file:
                 file.seek((BLOCK + 1) * 512)
-                file.write(first.ljust(8, b"\0") + b"TWO")
-            control(tmp, images[name], name)
-        print("PASS the guest is right on two processors of QEMU", flush=True)
+                file.write(b"".join(word.ljust(8, b"\0") for word in words))
+            if words[1] == b"TWO":
+                control(tmp, images[name], name)
+                print(f"PASS the guest that {name} is right on two processors of QEMU", flush=True)
         if args.only_control:
             return
         esp, data = tmp / "esp.img", tmp / "data.img"
@@ -137,8 +176,9 @@ def main() -> None:
         build_ext4_with_files(data, {"cranos_root/cranos/OVMF.fd": args.ovmf} | {
             f"cranos_root/cranos/{name}.img": image for name, image in images.items()})
         for name in images:
+            work, last = (exercise, name == "works") if IMAGES[name][1] == b"TWO" else (without_the_second, name)
             probe(tmp, esp, model_disk=data, memory_mib=6144, cpus=args.cpus,
-                  exercise=lambda port: exercise(Cranos(port), f"/cranos/{name}.img", name == "works"))
+                  exercise=lambda port: work(Cranos(port), f"/cranos/{name}.img", last))
     print("PASS a stored UEFI guest with two processors")
 
 

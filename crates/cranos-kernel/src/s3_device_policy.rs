@@ -1,10 +1,11 @@
 //! Kernel ACPI S3 device-policy manager and HTTP handlers for `GET /power/sleep/policy`,
 //! `POST /power/sleep/policy`, and `POST /power/sleep/selftest`.
 
-use alloc::format;
-use alloc::string::String;
-use alloc::vec::Vec;
-use core::fmt::Write as _;
+use alloc::string::{String, ToString};
+use cranos_runtime::compose_shell_files_hotpath::{
+    S3PolicyJsonScratch, write_prefixed_str_into, write_quoted_field_error_into,
+    write_s3_policy_json_into,
+};
 use cranos_runtime::s3_device_policy::{
     S3HistoryRing, S3TargetProfile, SuspendDag, WakePolicy, WakeSource, run_selftest,
 };
@@ -23,6 +24,7 @@ struct S3DevicePolicyState {
     dag: Option<SuspendDag>,
     wake_policy: WakePolicy,
     history: S3HistoryRing,
+    json_scratch: S3PolicyJsonScratch,
 }
 
 impl S3DevicePolicyState {
@@ -32,6 +34,7 @@ impl S3DevicePolicyState {
             dag: None,
             wake_policy: WakePolicy::safe_default(),
             history: S3HistoryRing::new(),
+            json_scratch: S3PolicyJsonScratch::new(),
         }
     }
 }
@@ -106,65 +109,18 @@ fn render_policy_json(
     wake_policy: WakePolicy,
     history: &S3HistoryRing,
     persist_status: Option<(bool, &str)>,
+    scratch: &mut S3PolicyJsonScratch,
 ) -> String {
-    let budget = target.budget();
-    let suspend_order = dag.suspend_order().unwrap_or_default();
-    let resume_order = dag.resume_order().unwrap_or_default();
-
     let mut out = String::with_capacity(2048);
-    let _ = write!(
-        out,
-        "{{\"ok\":true,\"target\":\"{}\",\"budgets\":{{\"firmware_wake_us\":{},\"platform_iommu_us\":{},\"i8042_restore_us\":{},\"nvme_ready_us\":{},\"display_cover_us\":{},\"input_ready_us\":{},\"total_resume_us\":{}}},\"dag\":{{\"node_count\":{},\"edge_count\":{},\"suspend_order\":[",
-        target.as_str(),
-        budget.firmware_wake_us,
-        budget.platform_iommu_us,
-        budget.i8042_restore_us,
-        budget.nvme_ready_us,
-        budget.display_cover_us,
-        budget.input_ready_us,
-        budget.total_resume_us,
-        dag.nodes().len(),
-        dag.edges().len(),
+    write_s3_policy_json_into(
+        target,
+        dag,
+        wake_policy,
+        history,
+        persist_status,
+        scratch,
+        &mut out,
     );
-    for (idx, id) in suspend_order.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\"{}\"", id.label());
-    }
-    out.push_str("],\"resume_order\":[");
-    for (idx, id) in resume_order.iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "\"{}\"", id.label());
-    }
-    out.push_str("],\"nodes\":[");
-    for (idx, n) in dag.nodes().iter().enumerate() {
-        if idx > 0 {
-            out.push(',');
-        }
-        let _ = write!(
-            out,
-            "{{\"id\":\"{}\",\"class\":\"{}\",\"target_sleep_state\":\"{}\",\"power_state\":\"{}\",\"suspend_priority\":{}}}",
-            n.id.label(),
-            n.class.as_str(),
-            n.target_sleep_state.as_str(),
-            n.power_state.as_str(),
-            n.suspend_priority
-        );
-    }
-    let _ = write!(
-        out,
-        "]}},\"wake_policy\":{},\"history\":{}",
-        wake_policy.to_json(),
-        history.to_json()
-    );
-    if let Some((ok, note)) = persist_status {
-        let escaped = serde_json::to_string(note).unwrap_or_else(|_| String::from("\"\""));
-        let _ = write!(out, ",\"persisted\":{ok},\"persist_note\":{escaped}");
-    }
-    out.push_str("}\n");
     out
 }
 
@@ -175,15 +131,29 @@ pub fn policy_json(target_override: Option<&str>) -> Result<String, String> {
         _ => default_target_profile(),
     };
     ensure_initialized();
-    let st = STATE.lock();
-    let dag = st.dag.as_ref().expect("DAG initialized");
+    let mut st = STATE.lock();
+    let S3DevicePolicyState {
+        dag,
+        wake_policy,
+        history,
+        json_scratch,
+        ..
+    } = &mut *st;
+    let dag = dag.as_ref().expect("DAG initialized");
     Ok(render_policy_json(
         target,
         dag,
-        st.wake_policy,
-        &st.history,
+        *wake_policy,
+        history,
         None,
+        json_scratch,
     ))
+}
+
+fn quoted_field_err(prefix: &str, field: &str, suffix: &str) -> String {
+    let mut out = String::new();
+    write_quoted_field_error_into(prefix, field, suffix, &mut out);
+    out
 }
 
 fn apply_source_list(
@@ -192,14 +162,15 @@ fn apply_source_list(
     field_name: &str,
     enable: bool,
 ) -> Result<(), String> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| format!("'{field_name}' must be an array of wake source names"))?;
+    let arr = val.as_array().ok_or_else(|| {
+        quoted_field_err("'", field_name, "' must be an array of wake source names")
+    })?;
     for item in arr {
         let name = item
             .as_str()
-            .ok_or_else(|| format!("entries in '{field_name}' must be strings"))?;
-        let src = WakeSource::parse(name).map_err(|_| format!("unknown wake source '{name}'"))?;
+            .ok_or_else(|| quoted_field_err("entries in '", field_name, "' must be strings"))?;
+        let src = WakeSource::parse(name)
+            .map_err(|_| quoted_field_err("unknown wake source '", name, "'"))?;
         policy.set_enabled(src, enable);
     }
     Ok(())
@@ -213,8 +184,11 @@ pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<S
             "empty body; expected JSON object updating S3 wake policy",
         ));
     }
-    let root: Value =
-        serde_json::from_str(trimmed).map_err(|e| format!("invalid JSON request: {e}"))?;
+    let root: Value = serde_json::from_str(trimmed).map_err(|e| {
+        let mut msg = String::new();
+        write_prefixed_str_into("invalid JSON request: ", &e.to_string(), &mut msg);
+        msg
+    })?;
     let obj = root
         .as_object()
         .ok_or_else(|| String::from("JSON body must be an object"))?;
@@ -227,7 +201,7 @@ pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<S
     let mut reset_default = false;
     let mut enable_list: Option<&Value> = None;
     let mut disable_list: Option<&Value> = None;
-    let mut explicit_sources: Vec<(WakeSource, bool)> = Vec::new();
+    let mut explicit_sources: [Option<bool>; 8] = [None; 8];
 
     for (key, val) in obj {
         match key.as_str() {
@@ -253,11 +227,11 @@ pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<S
             "disable" => disable_list = Some(val),
             other => {
                 let src = WakeSource::parse(other)
-                    .map_err(|_| format!("unknown S3 wake policy field '{other}'"))?;
+                    .map_err(|_| quoted_field_err("unknown S3 wake policy field '", other, "'"))?;
                 let flag = val
                     .as_bool()
-                    .ok_or_else(|| format!("'{other}' must be a boolean"))?;
-                explicit_sources.push((src, flag));
+                    .ok_or_else(|| quoted_field_err("'", other, "' must be a boolean"))?;
+                explicit_sources[src as usize] = Some(flag);
             }
         }
     }
@@ -276,8 +250,10 @@ pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<S
         if let Some(arr) = disable_list {
             apply_source_list(&mut next, arr, "disable", false)?;
         }
-        for (src, flag) in explicit_sources {
-            next.set_enabled(src, flag);
+        for (idx, flag) in explicit_sources.into_iter().enumerate() {
+            if let Some(flag) = flag {
+                next.set_enabled(WakeSource::ALL[idx], flag);
+            }
         }
         st.wake_policy = next;
         persist.then(|| next.encode())
@@ -294,19 +270,29 @@ pub fn update_policy_json(body: &str, target_override: Option<&str>) -> Result<S
         }
     });
 
-    let st = STATE.lock();
-    let dag = st.dag.as_ref().expect("DAG initialized");
+    let mut st = STATE.lock();
+    let S3DevicePolicyState {
+        dag,
+        wake_policy,
+        history,
+        json_scratch,
+        ..
+    } = &mut *st;
+    let dag = dag.as_ref().expect("DAG initialized");
     Ok(render_policy_json(
         target,
         dag,
-        st.wake_policy,
-        &st.history,
+        *wake_policy,
+        history,
         persist_status.as_ref().map(|(ok, s)| (*ok, s.as_str())),
+        json_scratch,
     ))
 }
 
 /// Runs the in-kernel S3 device policy, rollback, wake-allowlist, and budget gate selftest.
 pub fn selftest_json() -> (bool, String) {
     let report = run_selftest();
-    (report.passed, report.to_json())
+    let mut out = String::with_capacity(1024);
+    report.write_json_into(&mut out);
+    (report.passed, out)
 }

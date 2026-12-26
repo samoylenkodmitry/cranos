@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -17,6 +16,8 @@ use crate::block_volume::crc32_ieee;
 pub const PRINT_POLICY_MAGIC: &[u8; 8] = b"CRNPRN01";
 /// Wire format version for `CRNPRN01`.
 pub const PRINT_POLICY_VERSION: u32 = 1;
+/// Exact encoded wire length in bytes of a `CRNPRN01` policy payload.
+pub const PRINT_POLICY_WIRE_LEN: usize = 8 + 4 + 8 + 4 + 3 + 4 + 4 + 2 + 2 + 4;
 /// Hard ceiling on print copies allowed per job (`1..=99`).
 pub const MAX_COPIES_PER_JOB: u16 = 99;
 /// Fixed inline spool ring capacity (`MAX_SPOOL_JOBS`).
@@ -234,12 +235,34 @@ impl<const N: usize> InlineText<N> {
         }
     }
 
+    const fn from_ascii_bytes(src: &[u8]) -> Self {
+        let mut bytes = [0u8; N];
+        let limit = if src.len() < N {
+            if src.len() < 255 { src.len() } else { 255 }
+        } else if N < 255 {
+            N
+        } else {
+            255
+        };
+        let mut i = 0usize;
+        while i < limit {
+            bytes[i] = src[i];
+            i += 1;
+        }
+        Self {
+            bytes,
+            len: limit as u8,
+        }
+    }
+
     /// Returns stored sanitized UTF-8 string slice.
     pub fn as_str(&self) -> &str {
         let len = usize::from(self.len).min(N);
         core::str::from_utf8(&self.bytes[..len]).unwrap_or("")
     }
 }
+
+const REDACTED_TITLE: InlineText<MAX_TITLE_BYTES> = InlineText::from_ascii_bytes(b"redacted");
 
 impl<const N: usize> fmt::Debug for InlineText<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -257,9 +280,18 @@ const fn is_bidi_or_format_char(ch: char) -> bool {
 /// Sanitizes an untrusted print job title or target name into bounded UTF-8 bytes without heap
 /// allocation, stripping control characters, Unicode bidi overrides, and path traversal tokens.
 pub fn sanitize_title_into<const N: usize>(raw: &str) -> InlineText<N> {
+    let max_bytes = N.min(u8::MAX as usize);
+    let raw_bytes = raw.as_bytes();
+    if !raw_bytes.is_empty()
+        && raw_bytes.len() <= max_bytes
+        && raw_bytes
+            .iter()
+            .all(|&b| matches!(b, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-'))
+    {
+        return InlineText::from_ascii_bytes(raw_bytes);
+    }
     let mut out = [0u8; N];
     let mut out_len = 0usize;
-    let max_bytes = N.min(u8::MAX as usize);
 
     let mut segment_buf = [0u8; N];
     let mut seg_len = 0usize;
@@ -516,30 +548,43 @@ impl PrintSpoolPolicyConfig {
         Ok(())
     }
 
+    /// Encodes this configuration directly into a fixed 43-byte `CRNPRN01` array with zero
+    /// heap allocations.
+    pub fn encode_to_array(&self) -> Result<[u8; PRINT_POLICY_WIRE_LEN], PrintError> {
+        self.validate()?;
+        let mut out = [0u8; PRINT_POLICY_WIRE_LEN];
+        out[0..8].copy_from_slice(PRINT_POLICY_MAGIC);
+        out[8..12].copy_from_slice(&PRINT_POLICY_VERSION.to_le_bytes());
+        out[12..20].copy_from_slice(&self.generation.to_le_bytes());
+        out[20..24].copy_from_slice(&self.default_target_id.to_le_bytes());
+        out[24] = u8::from(self.require_confirm_for_physical_print);
+        out[25] = u8::from(self.block_lan_on_airgap);
+        out[26] = u8::from(self.redact_titles_on_lock);
+        out[27..31].copy_from_slice(&self.max_pages_per_job.to_le_bytes());
+        out[31..35].copy_from_slice(&self.max_payload_kib.to_le_bytes());
+        out[35..37].copy_from_slice(&self.max_jobs_per_submitter.to_le_bytes());
+        out[37..39].copy_from_slice(&self.max_copies.to_le_bytes());
+        let crc = crc32_ieee(&out[..PRINT_POLICY_WIRE_LEN - 4]);
+        out[PRINT_POLICY_WIRE_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Encodes this configuration into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), PrintError> {
+        let encoded = self.encode_to_array()?;
+        out.clear();
+        out.extend_from_slice(&encoded);
+        Ok(())
+    }
+
     /// Encodes this configuration into a CRC32-authenticated `CRNPRN01` payload.
     pub fn encode(&self) -> Result<Vec<u8>, PrintError> {
-        self.validate()?;
-        let mut out = Vec::with_capacity(48);
-        out.extend_from_slice(PRINT_POLICY_MAGIC);
-        out.extend_from_slice(&PRINT_POLICY_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.generation.to_le_bytes());
-        out.extend_from_slice(&self.default_target_id.to_le_bytes());
-        out.push(u8::from(self.require_confirm_for_physical_print));
-        out.push(u8::from(self.block_lan_on_airgap));
-        out.push(u8::from(self.redact_titles_on_lock));
-        out.extend_from_slice(&self.max_pages_per_job.to_le_bytes());
-        out.extend_from_slice(&self.max_payload_kib.to_le_bytes());
-        out.extend_from_slice(&self.max_jobs_per_submitter.to_le_bytes());
-        out.extend_from_slice(&self.max_copies.to_le_bytes());
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        Ok(out)
+        Ok(self.encode_to_array()?.to_vec())
     }
 
     /// Strictly decodes and CRC32-authenticates a `CRNPRN01` envelope fail-closed.
     pub fn decode(raw: &[u8]) -> Result<Self, PrintError> {
-        const EXPECTED_LEN: usize = 8 + 4 + 8 + 4 + 3 + 4 + 4 + 2 + 2 + 4;
-        if raw.len() < EXPECTED_LEN {
+        if raw.len() < PRINT_POLICY_WIRE_LEN {
             return Err(PrintError::Truncated);
         }
         let body = &raw[..raw.len() - 4];
@@ -547,7 +592,7 @@ impl PrintSpoolPolicyConfig {
         if crc32_ieee(body) != expected_crc {
             return Err(PrintError::CorruptCrc);
         }
-        if raw.len() > EXPECTED_LEN {
+        if raw.len() > PRINT_POLICY_WIRE_LEN {
             return Err(PrintError::TrailingBytes);
         }
         let mut cur = PolicyCursor::new(body);
@@ -697,6 +742,9 @@ pub struct PrintSpooler {
     policy: PrintSpoolPolicyConfig,
     targets: [Option<PrintTarget>; MAX_PRINT_TARGETS],
     jobs: [Option<SpoolJob>; MAX_SPOOL_JOBS],
+    occupied_mask: u64,
+    active_mask: u64,
+    queued_mask: u64,
     next_job_id: u64,
     total_submitted: u64,
     total_completed: u64,
@@ -713,6 +761,9 @@ impl PrintSpooler {
             policy,
             targets: [None; MAX_PRINT_TARGETS],
             jobs: [None; MAX_SPOOL_JOBS],
+            occupied_mask: 0,
+            active_mask: 0,
+            queued_mask: 0,
             next_job_id: 1,
             total_submitted: 0,
             total_completed: 0,
@@ -744,21 +795,25 @@ impl PrintSpooler {
     }
 
     /// Counts currently active jobs (`AwaitingOwnerConfirm | Queued | Spooling`) across the ring.
-    pub fn active_job_count(&self) -> usize {
-        self.jobs
-            .iter()
-            .flatten()
-            .filter(|j| j.state.is_active())
-            .count()
+    #[inline]
+    pub const fn active_job_count(&self) -> usize {
+        self.active_mask.count_ones() as usize
     }
 
     /// Counts active jobs owned by `submitter`.
     pub fn active_jobs_for(&self, submitter: PrintSubmitter) -> usize {
-        self.jobs
-            .iter()
-            .flatten()
-            .filter(|j| j.submitter == submitter && j.state.is_active())
-            .count()
+        let mut count = 0usize;
+        let mut mask = self.active_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(job) = self.jobs[idx]
+                && job.submitter == submitter
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Registers a printer destination under `HostSystem` authorization.
@@ -878,20 +933,33 @@ impl PrintSpooler {
             state: initial_state,
         };
         self.jobs[slot_idx] = Some(job);
+        let bit = 1u64 << slot_idx;
+        self.occupied_mask |= bit;
+        self.active_mask |= bit;
+        if initial_state == JobState::Queued {
+            self.queued_mask |= bit;
+        } else {
+            self.queued_mask &= !bit;
+        }
         self.total_submitted = self.total_submitted.saturating_add(1);
 
         Ok(self.view_for(&job, env))
     }
 
     fn allocate_spool_slot(&self) -> Result<usize, PrintError> {
-        if let Some(idx) = self.jobs.iter().position(Option::is_none) {
-            return Ok(idx);
+        if self.occupied_mask != u64::MAX {
+            return Ok((!self.occupied_mask).trailing_zeros() as usize);
         }
         // Reclaim the oldest completed/cancelled/failed slot cleanly so churn never leaks capacity.
+        let mut terminal_mask = self.occupied_mask & !self.active_mask;
+        if terminal_mask == 0 {
+            return Err(PrintError::SpoolRingFull);
+        }
         let mut oldest_terminal: Option<(u64, usize)> = None;
-        for (idx, maybe_job) in self.jobs.iter().enumerate() {
-            if let Some(job) = maybe_job
-                && !job.state.is_active()
+        while terminal_mask != 0 {
+            let idx = terminal_mask.trailing_zeros() as usize;
+            terminal_mask &= terminal_mask - 1;
+            if let Some(job) = self.jobs[idx]
                 && oldest_terminal.is_none_or(|(best_id, _)| job.job_id < best_id)
             {
                 oldest_terminal = Some((job.job_id, idx));
@@ -903,19 +971,22 @@ impl PrintSpooler {
     }
 
     fn find_job_index(&self, job_id: u64) -> Result<usize, PrintError> {
-        self.jobs
-            .iter()
-            .position(|slot| slot.is_some_and(|j| j.job_id == job_id))
-            .ok_or(PrintError::JobNotFound)
+        let mut mask = self.occupied_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(j) = self.jobs[idx]
+                && j.job_id == job_id
+            {
+                return Ok(idx);
+            }
+        }
+        Err(PrintError::JobNotFound)
     }
 
     fn view_for(&self, job: &SpoolJob, env: PrintEnvironment) -> JobView {
         let redact = env.lock_screen_active && self.policy.redact_titles_on_lock;
-        let title = if redact {
-            sanitize_title_into::<MAX_TITLE_BYTES>("redacted")
-        } else {
-            job.title
-        };
+        let title = if redact { REDACTED_TITLE } else { job.title };
         JobView {
             job_id: job.job_id,
             submitter: job.submitter,
@@ -967,6 +1038,7 @@ impl PrintSpooler {
         }
         job.state = JobState::Queued;
         self.jobs[idx] = Some(job);
+        self.queued_mask |= 1u64 << idx;
         Ok(self.view_for(&job, env))
     }
 
@@ -982,6 +1054,9 @@ impl PrintSpooler {
         }
         job.state = JobState::Cancelled;
         self.jobs[idx] = Some(job);
+        let bit = 1u64 << idx;
+        self.active_mask &= !bit;
+        self.queued_mask &= !bit;
         self.total_cancelled = self.total_cancelled.saturating_add(1);
         Ok(())
     }
@@ -1009,6 +1084,7 @@ impl PrintSpooler {
             JobState::Failed
         };
         self.jobs[idx] = Some(job);
+        self.active_mask &= !(1u64 << idx);
         Ok(())
     }
 
@@ -1022,15 +1098,18 @@ impl PrintSpooler {
         if !caller.is_host() {
             return Err(PrintError::UnauthorizedCaller);
         }
+        if self.queued_mask == 0 {
+            return Ok(DispatchOutcome::NothingQueued);
+        }
         let mut oldest_queued_idx: Option<(u64, usize)> = None;
         let mut saw_paused_lock = false;
         let mut saw_paused_airgap = false;
 
-        for (idx, maybe_job) in self.jobs.iter().enumerate() {
-            let Some(job) = maybe_job else { continue };
-            if job.state != JobState::Queued {
-                continue;
-            }
+        let mut mask = self.queued_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let Some(job) = self.jobs[idx] else { continue };
             if env.airgap_enabled && job.target_kind.is_network() {
                 saw_paused_airgap = true;
                 continue;
@@ -1048,6 +1127,7 @@ impl PrintSpooler {
             let mut job = self.jobs[idx].expect("queued job present");
             job.state = JobState::Spooling;
             self.jobs[idx] = Some(job);
+            self.queued_mask &= !(1u64 << idx);
             return Ok(DispatchOutcome::Dispatched {
                 job_id: job.job_id,
                 target_id: job.target_id,
@@ -1077,28 +1157,75 @@ pub struct PrintSpoolSelftestReport {
 }
 
 impl PrintSpoolSelftestReport {
+    /// Streams this self-test report as compact JSON directly into `out` without allocating
+    /// intermediate strings.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.reserve(240 + self.detail.len());
+        out.push_str("{\"ok\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"airgap_lan_block_verified\":");
+        out.push_str(if self.airgap_lan_block_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"physical_confirm_and_isolation_verified\":");
+        out.push_str(if self.physical_confirm_and_isolation_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"quota_and_payload_guard_verified\":");
+        out.push_str(if self.quota_and_payload_guard_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"title_sanitize_and_lock_redact_verified\":");
+        out.push_str(if self.title_sanitize_and_lock_redact_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_crc_verified\":");
+        out.push_str(if self.codec_crc_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"detail\":\"");
+        push_detail_escaped(out, &self.detail);
+        out.push_str("\"}");
+    }
+
     /// Serializes this self-test report into compact JSON.
     pub fn to_json(&self) -> String {
-        let mut detail_escaped = String::with_capacity(self.detail.len());
-        for ch in self.detail.chars() {
-            match ch {
-                '\\' => detail_escaped.push_str("\\\\"),
-                '"' => detail_escaped.push_str("\\\""),
-                '\n' => detail_escaped.push_str("\\n"),
-                _ => detail_escaped.push(ch),
-            }
+        let mut out = String::new();
+        self.write_json_into(&mut out);
+        out
+    }
+}
+
+pub(crate) fn push_detail_escaped(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'\\' => "\\\\",
+            b'"' => "\\\"",
+            b'\n' => "\\n",
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"airgap_lan_block_verified\":{},\"physical_confirm_and_isolation_verified\":{},\"quota_and_payload_guard_verified\":{},\"title_sanitize_and_lock_redact_verified\":{},\"codec_crc_verified\":{},\"detail\":\"{}\"}}",
-            self.passed,
-            self.passed,
-            self.airgap_lan_block_verified,
-            self.physical_confirm_and_isolation_verified,
-            self.quota_and_payload_guard_verified,
-            self.title_sanitize_and_lock_redact_verified,
-            self.codec_crc_verified,
-            detail_escaped,
-        )
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
 }
 
@@ -1266,9 +1393,13 @@ pub fn run_selftest() -> PrintSpoolSelftestReport {
             "all container print-portal isolation, airgap LAN block, print-bomb quota, lock redaction, and CRNPRN01 checks passed",
         )
     } else {
-        format!(
+        use core::fmt::Write;
+        let mut msg = String::with_capacity(96);
+        let _ = write!(
+            &mut msg,
             "selftest failed: airgap={airgap_lan_block_verified} confirm={physical_confirm_and_isolation_verified} quota={quota_and_payload_guard_verified} lock={title_sanitize_and_lock_redact_verified} codec={codec_crc_verified}"
-        )
+        );
+        msg
     };
 
     PrintSpoolSelftestReport {

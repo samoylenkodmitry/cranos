@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -17,6 +16,10 @@ use crate::block_volume::crc32_ieee;
 pub const BT_POLICY_MAGIC: &[u8; 8] = b"CRNBLU01";
 /// Wire format version for `CRNBLU01`.
 pub const BT_POLICY_VERSION: u32 = 1;
+/// Fixed header byte length of a `CRNBLU01` payload.
+pub const BT_POLICY_HEADER_LEN: usize = 8 + 4 + 8 + 4 + 2 + 2;
+/// Fixed per-bonded-device wire record length in bytes.
+pub const BT_BONDED_RECORD_WIRE_LEN: usize = 10;
 /// Hard upper bound on Bluetooth discoverable visibility window (seconds).
 pub const MAX_DISCOVERABLE_TIMEOUT_SECS: u16 = 180;
 /// Default Bluetooth discoverable window (seconds).
@@ -298,6 +301,31 @@ impl BdAddr {
             Err(BtError::InvalidBdAddr)
         }
     }
+
+    /// Formats colon-delimited lowercase hex (`aa:bb:cc:dd:ee:ff`) into `out` without
+    /// formatting-dispatch overhead.
+    pub fn write_str_into(&self, out: &mut String) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [b':'; 17];
+        for i in 0..6 {
+            let b = self.0[i];
+            buf[i * 3] = HEX[(b >> 4) as usize];
+            buf[i * 3 + 1] = HEX[(b & 0x0f) as usize];
+        }
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            out.push_str(s);
+        }
+    }
+}
+
+#[inline]
+const fn bd_addr_key(bytes: [u8; 6]) -> u64 {
+    (bytes[0] as u64)
+        | ((bytes[1] as u64) << 8)
+        | ((bytes[2] as u64) << 16)
+        | ((bytes[3] as u64) << 24)
+        | ((bytes[4] as u64) << 32)
+        | ((bytes[5] as u64) << 40)
 }
 
 impl fmt::Display for BdAddr {
@@ -361,9 +389,10 @@ impl BtPolicyConfig {
             if !BdAddr::is_valid(rec.bd_addr.0) {
                 return Err(BtError::InvalidBdAddr);
             }
+            let key = bd_addr_key(rec.bd_addr.0);
             if self.bonded_devices[..i]
                 .iter()
-                .any(|other| other.bd_addr == rec.bd_addr)
+                .any(|other| bd_addr_key(other.bd_addr.0) == key)
             {
                 return Err(BtError::DuplicateBdAddr);
             }
@@ -371,11 +400,14 @@ impl BtPolicyConfig {
         Ok(())
     }
 
-    /// Encodes this configuration into a CRC32-authenticated `CRNBLU01` payload (never stores
-    /// raw Bluetooth link keys).
-    pub fn encode(&self) -> Result<Vec<u8>, BtError> {
+    /// Encodes this configuration directly into caller-owned `out` with zero allocations once
+    /// `out` holds sufficient capacity (`<= 28 + 32 * 10 + 4 = 352` bytes).
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), BtError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(28 + self.bonded_devices.len() * 10 + 4);
+        out.clear();
+        out.reserve(
+            BT_POLICY_HEADER_LEN + self.bonded_devices.len() * BT_BONDED_RECORD_WIRE_LEN + 4,
+        );
         out.extend_from_slice(BT_POLICY_MAGIC);
         out.extend_from_slice(&BT_POLICY_VERSION.to_le_bytes());
         out.extend_from_slice(&self.generation.to_le_bytes());
@@ -392,16 +424,24 @@ impl BtPolicyConfig {
             out.push(u8::from(rec.auto_connect));
             out.push(rec.preferred_codec as u8);
         }
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encodes this configuration into a CRC32-authenticated `CRNBLU01` payload (never stores
+    /// raw Bluetooth link keys).
+    pub fn encode(&self) -> Result<Vec<u8>, BtError> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
-    /// Decodes and CRC32-authenticates a `CRNBLU01` payload fail-closed.
-    pub fn decode(raw: &[u8]) -> Result<Self, BtError> {
-        const HEADER_LEN: usize = 8 + 4 + 8 + 4 + 2 + 2;
-        const RECORD_LEN: usize = 10;
-        const MIN_LEN: usize = HEADER_LEN + 4;
+    /// Strictly decodes and CRC32-authenticates a `CRNBLU01` payload in-place into `self`,
+    /// reusing `self.bonded_devices` capacity (`0` allocations once sized) and leaving `self`
+    /// unmodified on error.
+    pub fn decode_into(&mut self, raw: &[u8]) -> Result<(), BtError> {
+        const MIN_LEN: usize = BT_POLICY_HEADER_LEN + 4;
         if raw.len() < MIN_LEN {
             return Err(BtError::Truncated);
         }
@@ -429,43 +469,74 @@ impl BtPolicyConfig {
         if bonded_count > MAX_BONDED_DEVICES {
             return Err(BtError::BondedTableFull);
         }
-        let expected_body_len = HEADER_LEN + bonded_count * RECORD_LEN;
+        let expected_body_len = BT_POLICY_HEADER_LEN + bonded_count * BT_BONDED_RECORD_WIRE_LEN;
         if body.len() < expected_body_len {
             return Err(BtError::Truncated);
         }
         if body.len() > expected_body_len {
             return Err(BtError::TrailingBytes);
         }
-
-        let mut bonded_devices = Vec::with_capacity(bonded_count);
-        for _ in 0..bonded_count {
-            let mac_bytes: [u8; 6] = cur.take(6)?.try_into().unwrap();
-            let bd_addr = BdAddr::new(mac_bytes)?;
-            let class = BtDeviceClass::from_u8(cur.u8()?)
-                .ok_or(BtError::MalformedField("bonded_device.class"))?;
-            let trusted = cur.bool("bonded_device.trusted")?;
-            let auto_connect = cur.bool("bonded_device.auto_connect")?;
-            let preferred_codec = BtAudioCodec::from_u8(cur.u8()?)
-                .ok_or(BtError::MalformedField("bonded_device.preferred_codec"))?;
-            bonded_devices.push(BondedDeviceRecord {
-                bd_addr,
-                class,
-                trusted,
-                auto_connect,
-                preferred_codec,
-            });
+        if discoverable_timeout_secs == 0
+            || discoverable_timeout_secs > MAX_DISCOVERABLE_TIMEOUT_SECS
+        {
+            return Err(BtError::InvalidDiscoverableWindow);
         }
 
-        let cfg = Self {
-            generation,
-            radio_enabled,
-            auto_reconnect,
-            auto_switch_hfp_on_call,
-            require_mitm_for_hid,
-            discoverable_timeout_secs,
-            bonded_devices,
-        };
-        cfg.validate()?;
+        // Validate every record in-place on the wire slice first so errors leave `self` untouched
+        // without copying or zero-initializing large temporary stack arrays.
+        let recs_wire = &body[BT_POLICY_HEADER_LEN..];
+        for i in 0..bonded_count {
+            let off = i * BT_BONDED_RECORD_WIRE_LEN;
+            let rec = &recs_wire[off..off + BT_BONDED_RECORD_WIRE_LEN];
+            let mac: [u8; 6] = rec[0..6].try_into().unwrap();
+            if !BdAddr::is_valid(mac) {
+                return Err(BtError::InvalidBdAddr);
+            }
+            if BtDeviceClass::from_u8(rec[6]).is_none() {
+                return Err(BtError::MalformedField("bonded_device.class"));
+            }
+            if rec[7] > 1 {
+                return Err(BtError::MalformedField("bonded_device.trusted"));
+            }
+            if rec[8] > 1 {
+                return Err(BtError::MalformedField("bonded_device.auto_connect"));
+            }
+            if BtAudioCodec::from_u8(rec[9]).is_none() {
+                return Err(BtError::MalformedField("bonded_device.preferred_codec"));
+            }
+            for j in 0..i {
+                let prev_off = j * BT_BONDED_RECORD_WIRE_LEN;
+                if recs_wire[prev_off..prev_off + 6] == mac {
+                    return Err(BtError::DuplicateBdAddr);
+                }
+            }
+        }
+
+        self.generation = generation;
+        self.radio_enabled = radio_enabled;
+        self.auto_reconnect = auto_reconnect;
+        self.auto_switch_hfp_on_call = auto_switch_hfp_on_call;
+        self.require_mitm_for_hid = require_mitm_for_hid;
+        self.discoverable_timeout_secs = discoverable_timeout_secs;
+        self.bonded_devices.clear();
+        for i in 0..bonded_count {
+            let off = i * BT_BONDED_RECORD_WIRE_LEN;
+            let rec = &recs_wire[off..off + BT_BONDED_RECORD_WIRE_LEN];
+            self.bonded_devices.push(BondedDeviceRecord {
+                bd_addr: BdAddr(rec[0..6].try_into().unwrap()),
+                class: BtDeviceClass::from_u8(rec[6]).unwrap(),
+                trusted: rec[7] == 1,
+                auto_connect: rec[8] == 1,
+                preferred_codec: BtAudioCodec::from_u8(rec[9]).unwrap(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Strictly decodes and CRC32-authenticates a `CRNBLU01` payload fail-closed.
+    pub fn decode(raw: &[u8]) -> Result<Self, BtError> {
+        let mut cfg = Self::default();
+        cfg.decode_into(raw)?;
         Ok(cfg)
     }
 
@@ -900,28 +971,54 @@ pub struct BtPolicySelftestReport {
 }
 
 impl BtPolicySelftestReport {
+    /// Streams this self-test report as compact JSON directly into `out` without allocating
+    /// intermediate strings.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.reserve(240 + self.detail.len());
+        out.push_str("{\"ok\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"passed\":");
+        out.push_str(if self.passed { "true" } else { "false" });
+        out.push_str(",\"discoverable_lock_airgap_verified\":");
+        out.push_str(if self.discoverable_lock_airgap_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"hid_keyboard_mitm_verified\":");
+        out.push_str(if self.hid_keyboard_mitm_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"a2dp_hfp_lifecycle_verified\":");
+        out.push_str(if self.a2dp_hfp_lifecycle_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"gamepad_coex_verified\":");
+        out.push_str(if self.gamepad_coex_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_crc_verified\":");
+        out.push_str(if self.codec_crc_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"detail\":\"");
+        crate::print_spool_policy::push_detail_escaped(out, &self.detail);
+        out.push_str("\"}");
+    }
+
     /// Serializes this self-test report into compact JSON.
     pub fn to_json(&self) -> String {
-        let mut detail_escaped = String::with_capacity(self.detail.len());
-        for ch in self.detail.chars() {
-            match ch {
-                '\\' => detail_escaped.push_str("\\\\"),
-                '"' => detail_escaped.push_str("\\\""),
-                '\n' => detail_escaped.push_str("\\n"),
-                _ => detail_escaped.push(ch),
-            }
-        }
-        format!(
-            "{{\"ok\":{},\"passed\":{},\"discoverable_lock_airgap_verified\":{},\"hid_keyboard_mitm_verified\":{},\"a2dp_hfp_lifecycle_verified\":{},\"gamepad_coex_verified\":{},\"codec_crc_verified\":{},\"detail\":\"{}\"}}",
-            self.passed,
-            self.passed,
-            self.discoverable_lock_airgap_verified,
-            self.hid_keyboard_mitm_verified,
-            self.a2dp_hfp_lifecycle_verified,
-            self.gamepad_coex_verified,
-            self.codec_crc_verified,
-            detail_escaped,
-        )
+        let mut out = String::new();
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -1093,9 +1190,13 @@ pub fn run_selftest() -> BtPolicySelftestReport {
             "all Bluetooth pairing security, A2DP/HFP switching, 2.4 GHz coex, and CRNBLU01 checks passed",
         )
     } else {
-        format!(
+        use core::fmt::Write;
+        let mut msg = String::with_capacity(96);
+        let _ = write!(
+            &mut msg,
             "selftest failed: disc={discoverable_lock_airgap_verified} hid={hid_keyboard_mitm_verified} a2dp={a2dp_hfp_lifecycle_verified} coex={gamepad_coex_verified} codec={codec_crc_verified}"
-        )
+        );
+        msg
     };
 
     BtPolicySelftestReport {

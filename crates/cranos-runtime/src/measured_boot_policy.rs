@@ -26,6 +26,7 @@ use core::hint::black_box;
 use sha2::{Digest, Sha256};
 
 use crate::block_volume::crc32_ieee;
+use crate::openai_sse::push_u64_dec;
 
 /// Total number of semantic SHA-256 PCR registers tracked by CranOS measured boot.
 pub const PCR_COUNT: usize = 8;
@@ -130,9 +131,12 @@ impl PcrSlot {
 /// Constant-time 32-byte digest equality check without data-dependent early exit.
 #[inline]
 pub fn ct_eq_32(a: &[u8; DIGEST_LEN], b: &[u8; DIGEST_LEN]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..DIGEST_LEN {
-        diff |= a[i] ^ b[i];
+    let mut diff = 0u64;
+    for chunk in 0..4 {
+        let off = chunk * 8;
+        let va = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
+        let vb = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+        diff |= va ^ vb;
     }
     black_box(diff) == 0
 }
@@ -140,9 +144,10 @@ pub fn ct_eq_32(a: &[u8; DIGEST_LEN], b: &[u8; DIGEST_LEN]) -> bool {
 /// Returns `true` iff every byte of `digest` is zero (constant-time scan).
 #[inline]
 pub fn is_zero_digest(digest: &[u8; DIGEST_LEN]) -> bool {
-    let mut acc = 0u8;
-    for &b in digest {
-        acc |= b;
+    let mut acc = 0u64;
+    for chunk in 0..4 {
+        let off = chunk * 8;
+        acc |= u64::from_ne_bytes(digest[off..off + 8].try_into().unwrap());
     }
     black_box(acc) == 0
 }
@@ -157,10 +162,10 @@ pub fn pcr_extend_digest(
     current: &[u8; DIGEST_LEN],
     event_digest: &[u8; DIGEST_LEN],
 ) -> [u8; DIGEST_LEN] {
-    let mut hasher = Sha256::new();
-    hasher.update(current);
-    hasher.update(event_digest);
-    hasher.finalize().into()
+    let mut block = [0u8; DIGEST_LEN * 2];
+    block[..DIGEST_LEN].copy_from_slice(current);
+    block[DIGEST_LEN..].copy_from_slice(event_digest);
+    Sha256::digest(block).into()
 }
 
 /// Fail-closed error returned by PCR extension, log replay, or `CRNMBA01` policy operations.
@@ -327,6 +332,12 @@ impl PcrBank {
     #[inline]
     pub const fn value(&self, slot: PcrSlot) -> [u8; DIGEST_LEN] {
         self.pcrs[slot.index()]
+    }
+
+    /// Read-only reference to the current SHA-256 register value for `slot`.
+    #[inline]
+    pub const fn value_ref(&self, slot: PcrSlot) -> &[u8; DIGEST_LEN] {
+        &self.pcrs[slot.index()]
     }
 
     /// Number of extensions applied to `slot` since reset.
@@ -505,7 +516,7 @@ impl MeasuredBootLog {
         let mut mismatch_mask = 0u8;
         let mut first_bad: Option<PcrSlot> = None;
         for slot in PcrSlot::ALL {
-            let digest_ok = ct_eq_32(&replayed.value(slot), &live_bank.value(slot));
+            let digest_ok = ct_eq_32(replayed.value_ref(slot), live_bank.value_ref(slot));
             let count_ok = replayed.extend_count(slot) == live_bank.extend_count(slot);
             if !digest_ok || !count_ok {
                 mismatch_mask |= slot.bit();
@@ -703,8 +714,8 @@ impl ExpectedPcrPolicy {
         for slot in PcrSlot::ALL {
             if (check_mask & slot.bit()) != 0 {
                 let expected = &self.expected_pcrs[slot.index()];
-                let actual = live_bank.value(slot);
-                let ok = !is_zero_digest(expected) && ct_eq_32(expected, &actual);
+                let actual = live_bank.value_ref(slot);
+                let ok = !is_zero_digest(expected) && ct_eq_32(expected, actual);
                 if !ok {
                     mismatch_mask |= slot.bit();
                     if first_bad.is_none() {
@@ -722,73 +733,73 @@ impl ExpectedPcrPolicy {
         }
     }
 
-    /// Encodes this policy into a fixed 284-byte CRC32-authenticated `CRNMBA01` payload.
-    pub fn encode(&self) -> Result<Vec<u8>, MeasuredBootError> {
+    /// Encodes this policy directly into a fixed 284-byte CRC32-authenticated `CRNMBA01` array
+    /// with zero heap allocations.
+    pub fn encode_to_array(&self) -> Result<[u8; MEASURED_BOOT_WIRE_LEN], MeasuredBootError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(MEASURED_BOOT_WIRE_LEN);
-        out.extend_from_slice(&MEASURED_BOOT_MAGIC);
-        out.extend_from_slice(&MEASURED_BOOT_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&self.policy_generation.to_le_bytes());
-        out.push(self.required_pcr_mask);
-        out.push(u8::from(self.strict_order_enforced));
-        out.extend_from_slice(&0u16.to_le_bytes());
-        for pcr in &self.expected_pcrs {
-            out.extend_from_slice(pcr);
+        let mut out = [0u8; MEASURED_BOOT_WIRE_LEN];
+        out[0..8].copy_from_slice(&MEASURED_BOOT_MAGIC);
+        out[8..10].copy_from_slice(&MEASURED_BOOT_VERSION.to_le_bytes());
+        // Bytes 10..12 remain zero (header reserved).
+        out[12..20].copy_from_slice(&self.policy_generation.to_le_bytes());
+        out[20] = self.required_pcr_mask;
+        out[21] = u8::from(self.strict_order_enforced);
+        // Bytes 22..24 remain zero (padding).
+        for (i, pcr) in self.expected_pcrs.iter().enumerate() {
+            let off = 24 + i * DIGEST_LEN;
+            out[off..off + DIGEST_LEN].copy_from_slice(pcr);
         }
-        let crc = crc32_ieee(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
+        let body_len = MEASURED_BOOT_WIRE_LEN - 4;
+        let crc = crc32_ieee(&out[..body_len]);
+        out[body_len..].copy_from_slice(&crc.to_le_bytes());
         Ok(out)
     }
 
-    /// Decodes and verifies a `CRNMBA01` blob fail-closed on any length, CRC32, magic, version,
-    /// padding, or validation failure.
-    pub fn decode(bytes: &[u8]) -> Result<Self, MeasuredBootError> {
+    /// Encodes this policy into caller-owned `out` with zero allocations once reserved.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), MeasuredBootError> {
+        let encoded = self.encode_to_array()?;
+        out.clear();
+        out.extend_from_slice(&encoded);
+        Ok(())
+    }
+
+    /// Encodes this policy into a fixed 284-byte CRC32-authenticated `CRNMBA01` payload.
+    pub fn encode(&self) -> Result<Vec<u8>, MeasuredBootError> {
+        Ok(self.encode_to_array()?.to_vec())
+    }
+
+    fn decode_zero_alloc(bytes: &[u8]) -> Result<Self, DecodeCorruptReason> {
         if bytes.len() != MEASURED_BOOT_WIRE_LEN {
-            return Err(MeasuredBootError::CorruptPolicy(format!(
-                "invalid CRNMBA01 length: expected {MEASURED_BOOT_WIRE_LEN}, got {}",
-                bytes.len()
-            )));
+            return Err(DecodeCorruptReason::Length(bytes.len()));
         }
         let body_len = bytes.len() - 4;
         let expected_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
         let actual_crc = crc32_ieee(&bytes[..body_len]);
         if actual_crc != expected_crc {
-            return Err(MeasuredBootError::CorruptPolicy(format!(
-                "CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"
-            )));
+            return Err(DecodeCorruptReason::CrcMismatch {
+                expected: expected_crc,
+                actual: actual_crc,
+            });
         }
-        if &bytes[0..8] != MEASURED_BOOT_MAGIC.as_slice() {
-            return Err(MeasuredBootError::CorruptPolicy(String::from(
-                "invalid CRNMBA01 magic",
-            )));
+        if bytes[0..8] != MEASURED_BOOT_MAGIC {
+            return Err(DecodeCorruptReason::BadMagic);
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
         if version != MEASURED_BOOT_VERSION {
-            return Err(MeasuredBootError::CorruptPolicy(format!(
-                "unsupported CRNMBA01 version {version}"
-            )));
+            return Err(DecodeCorruptReason::UnsupportedVersion(version));
         }
         if bytes[10..12] != [0, 0] {
-            return Err(MeasuredBootError::CorruptPolicy(String::from(
-                "non-zero CRNMBA01 header reserved bytes",
-            )));
+            return Err(DecodeCorruptReason::NonZeroHeaderReserved);
         }
         let policy_generation = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
         let required_pcr_mask = bytes[20];
         let strict_order_enforced = match bytes[21] {
             0 => false,
             1 => true,
-            _ => {
-                return Err(MeasuredBootError::CorruptPolicy(String::from(
-                    "invalid strict_order_enforced boolean byte",
-                )));
-            }
+            _ => return Err(DecodeCorruptReason::InvalidStrictOrderByte),
         };
         if bytes[22..24] != [0, 0] {
-            return Err(MeasuredBootError::CorruptPolicy(String::from(
-                "non-zero CRNMBA01 padding bytes",
-            )));
+            return Err(DecodeCorruptReason::NonZeroPadding);
         }
         let mut expected_pcrs = [[0u8; DIGEST_LEN]; PCR_COUNT];
         for (i, slot) in expected_pcrs.iter_mut().enumerate() {
@@ -801,16 +812,73 @@ impl ExpectedPcrPolicy {
             strict_order_enforced,
             expected_pcrs,
         };
-        policy.validate()?;
+        policy
+            .validate()
+            .map_err(DecodeCorruptReason::from_validate)?;
         Ok(policy)
     }
 
+    /// Decodes and verifies a `CRNMBA01` blob fail-closed on any length, CRC32, magic, version,
+    /// padding, or validation failure.
+    pub fn decode(bytes: &[u8]) -> Result<Self, MeasuredBootError> {
+        Self::decode_zero_alloc(bytes).map_err(DecodeCorruptReason::into_error)
+    }
+
     /// Decodes a `CRNMBA01` blob or falls back fail-closed to [`Self::default`] (which denies
-    /// automatic unsealing), returning `(policy, used_default_fallback)`.
+    /// automatic unsealing), returning `(policy, used_default_fallback)`. Performs zero heap
+    /// allocations on both valid and corrupted inputs.
     pub fn decode_or_default(bytes: &[u8]) -> (Self, bool) {
-        match Self::decode(bytes) {
+        match Self::decode_zero_alloc(bytes) {
             Ok(policy) => (policy, false),
             Err(_) => (Self::default(), true),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecodeCorruptReason {
+    Length(usize),
+    CrcMismatch { expected: u32, actual: u32 },
+    BadMagic,
+    UnsupportedVersion(u16),
+    NonZeroHeaderReserved,
+    InvalidStrictOrderByte,
+    NonZeroPadding,
+    InvalidPolicy(&'static str),
+}
+
+impl DecodeCorruptReason {
+    fn from_validate(err: MeasuredBootError) -> Self {
+        match err {
+            MeasuredBootError::InvalidPolicy(msg) => Self::InvalidPolicy(msg),
+            _ => Self::InvalidPolicy("invalid policy"),
+        }
+    }
+
+    fn into_error(self) -> MeasuredBootError {
+        match self {
+            Self::Length(len) => MeasuredBootError::CorruptPolicy(format!(
+                "invalid CRNMBA01 length: expected {MEASURED_BOOT_WIRE_LEN}, got {len}"
+            )),
+            Self::CrcMismatch { expected, actual } => MeasuredBootError::CorruptPolicy(format!(
+                "CRC32 mismatch: expected {expected:#010x}, got {actual:#010x}"
+            )),
+            Self::BadMagic => {
+                MeasuredBootError::CorruptPolicy(String::from("invalid CRNMBA01 magic"))
+            }
+            Self::UnsupportedVersion(version) => {
+                MeasuredBootError::CorruptPolicy(format!("unsupported CRNMBA01 version {version}"))
+            }
+            Self::NonZeroHeaderReserved => MeasuredBootError::CorruptPolicy(String::from(
+                "non-zero CRNMBA01 header reserved bytes",
+            )),
+            Self::InvalidStrictOrderByte => MeasuredBootError::CorruptPolicy(String::from(
+                "invalid strict_order_enforced boolean byte",
+            )),
+            Self::NonZeroPadding => {
+                MeasuredBootError::CorruptPolicy(String::from("non-zero CRNMBA01 padding bytes"))
+            }
+            Self::InvalidPolicy(msg) => MeasuredBootError::InvalidPolicy(msg),
         }
     }
 }
@@ -896,6 +964,49 @@ pub struct MeasuredBootSelftestReport {
     pub kernel_promotion_verified: bool,
     /// Whether `CRNMBA01` round-trip and tamper fail-closed fallback passed.
     pub codec_verified: bool,
+}
+
+impl MeasuredBootSelftestReport {
+    /// Streams the self-test report as compact JSON directly into `out` without allocating.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.reserve(192);
+        out.push_str("{\"boot_events_measured\":");
+        push_u64_dec(out, self.boot_events_measured as u64);
+        out.push_str(",\"replay_verified\":");
+        out.push_str(if self.replay_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"order_swap_detected\":");
+        out.push_str(if self.order_swap_detected {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"unseal_gate_verified\":");
+        out.push_str(if self.unseal_gate_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"kernel_promotion_verified\":");
+        out.push_str(if self.kernel_promotion_verified {
+            "true"
+        } else {
+            "false"
+        });
+        out.push_str(",\"codec_verified\":");
+        out.push_str(if self.codec_verified { "true" } else { "false" });
+        out.push('}');
+    }
+
+    /// Serializes this self-test report into compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json_into(&mut out);
+        out
+    }
 }
 
 /// Runs a deterministic end-to-end self-verification of the 8-PCR SHA-256 chain, log replay,

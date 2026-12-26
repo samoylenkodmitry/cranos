@@ -102,6 +102,7 @@ pub mod vr_spatial_workspace;
 pub mod vr_stream_policy;
 pub mod vtx_devices;
 pub mod vtx_ept;
+pub mod vtx_input;
 pub mod vtx_mmio;
 pub mod vtx_net_fb;
 pub mod vtx_smp;

@@ -412,17 +412,17 @@ pub const SWAPCHAIN_SLOTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SlotDamageState {
-    /// Accumulated screen damage not yet composited onto this buffer.
+    // Accumulated screen damage not yet composited onto this buffer.
     pending_damage: Option<PixelRect>,
-    /// Damage accumulated strictly AFTER the current in-flight submit started on this slot.
+    // Damage accumulated strictly AFTER the current in-flight submit started on this slot.
     post_submit_damage: Option<PixelRect>,
-    /// Active capture readers holding this slot immutable.
+    // Active capture readers holding this slot immutable.
     capture_pins: u32,
-    /// Monotonic generation bumped on every queued write or front promotion of this slot.
+    // Monotonic generation bumped on every queued write or front promotion of this slot.
     slot_gen: u64,
-    /// Last GPU fence actually queued onto this slot (`0` initially).
+    // Last GPU fence actually queued onto this slot (`0` initially).
     last_gpu_fence: u64,
-    /// Last visible present sequence published from this slot.
+    // Last visible present sequence published from this slot.
     visible_seq: u64,
 }
 
@@ -465,7 +465,7 @@ pub struct CompositorScene {
     retired_window_ids: Vec<HostWindowId>,
     focused_window: Option<HostWindowId>,
     pointer_capture: Option<PointerCapture>,
-    /// Pending damage accumulated since the previous `begin_frame()` sync.
+    // Pending damage accumulated since the previous `begin_frame()` sync.
     unflushed_damage: Option<PixelRect>,
     damage_epoch: u64,
     presented_damage_epoch: u64,
@@ -486,6 +486,7 @@ pub struct CompositorScene {
     backdrop_scratch: BackdropScratchPool,
     backdrop_denied_requests: u64,
     protected_substitutions: u64,
+    protected_rects_scratch: Vec<PixelRect>,
 }
 
 impl CompositorScene {
@@ -534,6 +535,7 @@ impl CompositorScene {
             backdrop_scratch,
             backdrop_denied_requests: 0,
             protected_substitutions: 0,
+            protected_rects_scratch: Vec::new(),
         }
     }
 
@@ -806,30 +808,59 @@ impl CompositorScene {
     /// (including modal and popup policy), damaging only windows whose stacking position changed
     /// without bumping `content_rev`.
     pub fn sync_z_order(&mut self, ordered_ids: &[HostWindowId], focused: Option<HostWindowId>) {
-        let mut new_order = Vec::with_capacity(self.windows.len());
-        let mut old_indices = Vec::with_capacity(self.windows.len());
-        // Preserve any mapped windows not listed first, then apply explicit ordered_ids on top.
-        for (old_idx, w) in self.windows.iter().enumerate() {
+        // Fast check: when ordered_ids already matches the suffix (or full list) in exact order,
+        // skip allocating and moving windows altogether.
+        let mut order_unchanged = true;
+        let mut expected_pos = 0usize;
+        for w in &self.windows {
             if !ordered_ids.contains(&w.id) {
-                old_indices.push((w.id, old_idx));
+                expected_pos += 1;
             }
         }
+        let mut listed_seen = 0usize;
         for &id in ordered_ids {
-            if let Some(old_idx) = self.windows.iter().position(|w| w.id == id)
-                && !old_indices.iter().any(|(eid, _)| *eid == id)
-            {
-                old_indices.push((id, old_idx));
+            if let Some(old_idx) = self.windows.iter().position(|w| w.id == id) {
+                if old_idx != expected_pos + listed_seen {
+                    order_unchanged = false;
+                    break;
+                }
+                listed_seen += 1;
             }
         }
-        let mut damage = None;
-        for (new_idx, &(_id, old_idx)) in old_indices.iter().enumerate() {
-            let win = self.windows[old_idx].clone();
-            if new_idx != old_idx {
-                damage = union_opt_rect(damage, win.screen_bounds(self.screen_w, self.screen_h));
-            }
-            new_order.push(win);
+        if expected_pos + listed_seen != self.windows.len() {
+            order_unchanged = false;
         }
-        self.windows = new_order;
+
+        if !order_unchanged {
+            let mut old_indices = Vec::with_capacity(self.windows.len());
+            // Preserve any mapped windows not listed first, then apply explicit ordered_ids on top.
+            for (old_idx, w) in self.windows.iter().enumerate() {
+                if !ordered_ids.contains(&w.id) {
+                    old_indices.push((w.id, old_idx));
+                }
+            }
+            for &id in ordered_ids {
+                if let Some(old_idx) = self.windows.iter().position(|w| w.id == id)
+                    && !old_indices.iter().any(|(eid, _)| *eid == id)
+                {
+                    old_indices.push((id, old_idx));
+                }
+            }
+            let mut slots: Vec<Option<WindowSurfaceEntry>> =
+                self.windows.drain(..).map(Some).collect();
+            let mut damage = None;
+            for (new_idx, &(_id, old_idx)) in old_indices.iter().enumerate() {
+                if let Some(win) = slots[old_idx].take() {
+                    if new_idx != old_idx {
+                        damage =
+                            union_opt_rect(damage, win.screen_bounds(self.screen_w, self.screen_h));
+                    }
+                    self.windows.push(win);
+                }
+            }
+            self.add_damage(damage);
+        }
+
         if let Some(fid) = focused
             && self.windows.iter().any(|w| w.id == fid && w.visible)
         {
@@ -837,7 +868,6 @@ impl CompositorScene {
         } else if focused.is_none() {
             self.focused_window = None;
         }
-        self.add_damage(damage);
     }
 
     /// Unmaps a window, immediately cancelling any pointer grab on it, retiring its
@@ -928,11 +958,18 @@ impl CompositorScene {
 
     /// Changes the opacity of a layer without an upload.
     pub fn set_opacity(&mut self, id: HostWindowId, opacity: u8) -> bool {
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == id && w.opacity != opacity) else {
+        let Some(win) = self
+            .windows
+            .iter_mut()
+            .find(|w| w.id == id && w.opacity != opacity)
+        else {
             return false;
         };
         win.opacity = opacity;
-        let bounds = win.visible.then(|| win.screen_bounds(self.screen_w, self.screen_h)).flatten();
+        let bounds = win
+            .visible
+            .then(|| win.screen_bounds(self.screen_w, self.screen_h))
+            .flatten();
         self.add_damage(bounds);
         true
     }
@@ -1045,7 +1082,11 @@ impl CompositorScene {
     pub fn pointer_down(&mut self, px: i32, py: i32, button: u8) -> Option<HostWindowId> {
         let mask = 1u16.checked_shl(u32::from(button))?;
         if let Some(mut cap) = self.pointer_capture {
-            if self.windows.iter().any(|w| w.id == cap.window_id && w.visible) {
+            if self
+                .windows
+                .iter()
+                .any(|w| w.id == cap.window_id && w.visible)
+            {
                 cap.pressed_buttons |= mask;
                 self.pointer_capture = Some(cap);
                 return Some(cap.window_id);
@@ -1073,7 +1114,11 @@ impl CompositorScene {
     ) -> Option<HostWindowId> {
         let mask = 1u16.checked_shl(u32::from(button))?;
         if let Some(mut cap) = self.pointer_capture {
-            if self.windows.iter().any(|w| w.id == cap.window_id && w.visible) {
+            if self
+                .windows
+                .iter()
+                .any(|w| w.id == cap.window_id && w.visible)
+            {
                 cap.pressed_buttons |= mask;
                 self.pointer_capture = Some(cap);
                 return Some(cap.window_id);
@@ -1119,8 +1164,8 @@ impl CompositorScene {
         self.pointer_capture.take().map(|c| c.window_id)
     }
 
-    /// Records new screen damage into every swapchain slot (preserving post-submit damage on
-    /// an in-flight slot so a second change during submit is never lost).
+    // Records new screen damage into every swapchain slot (preserving post-submit damage on
+    // an in-flight slot so a second change during submit is never lost).
     fn add_damage(&mut self, rect: Option<PixelRect>) {
         let Some(r) = rect.filter(|r| !r.is_empty()) else {
             return;
@@ -1156,6 +1201,18 @@ impl CompositorScene {
     ///   [`Self::on_gpu_fence_complete`] and [`Self::commit_present`], OR
     /// - [`Self::abort_frame`] if submission was rejected/cancelled before entering the GPU queue.
     pub fn begin_frame(&mut self) -> Option<(FrameSubmission, Vec<PlannedLayer>)> {
+        let mut layers = Vec::with_capacity(self.windows.len());
+        let sub = self.begin_frame_into(&mut layers)?;
+        Some((sub, layers))
+    }
+
+    /// Allocation-free steady-state variant of [`Self::begin_frame`] writing planned layers into
+    /// a caller-owned `layers_out` buffer.
+    pub fn begin_frame_into(
+        &mut self,
+        layers_out: &mut Vec<PlannedLayer>,
+    ) -> Option<FrameSubmission> {
+        layers_out.clear();
         if self.in_flight.is_some() {
             return None;
         }
@@ -1215,8 +1272,7 @@ impl CompositorScene {
         self.slots[back_slot].post_submit_damage = None;
         self.unflushed_damage = None;
 
-        let mut layers = Vec::with_capacity(self.windows.len());
-        let mut protected_rects: Vec<PixelRect> = Vec::new();
+        self.protected_rects_scratch.clear();
         for win in &mut self.windows {
             if !win.visible {
                 win.prev_screen_bounds = None;
@@ -1230,23 +1286,24 @@ impl CompositorScene {
                 let needs_upload = win.uploaded_rev != win.content_rev;
                 let has_backdrop = win.has_backdrop_effect();
                 let margin = win.effective_backdrop_margin_px();
-                let substitutes_protected = if has_backdrop && !protected_rects.is_empty() {
-                    let scope = if margin > 0 {
-                        wb.expand_clamped(margin, self.screen_w, self.screen_h)
-                            .unwrap_or(wb)
+                let substitutes_protected =
+                    if has_backdrop && !self.protected_rects_scratch.is_empty() {
+                        let scope = if margin > 0 {
+                            wb.expand_clamped(margin, self.screen_w, self.screen_h)
+                                .unwrap_or(wb)
+                        } else {
+                            wb
+                        };
+                        self.protected_rects_scratch
+                            .iter()
+                            .any(|pr| pr.intersect(scope).is_some())
                     } else {
-                        wb
+                        false
                     };
-                    protected_rects
-                        .iter()
-                        .any(|pr| pr.intersect(scope).is_some())
-                } else {
-                    false
-                };
                 if substitutes_protected {
                     self.protected_substitutions += 1;
                 }
-                layers.push(PlannedLayer {
+                layers_out.push(PlannedLayer {
                     window_id: win.id,
                     backing_gen: win.backing_gen,
                     content_rev: win.content_rev,
@@ -1264,7 +1321,7 @@ impl CompositorScene {
                     substitutes_protected,
                 });
                 if win.protected {
-                    protected_rects.push(wb);
+                    self.protected_rects_scratch.push(wb);
                 }
             }
         }
@@ -1284,7 +1341,7 @@ impl CompositorScene {
             submission,
             queued: false,
         });
-        Some((submission, layers))
+        Some(submission)
     }
 
     /// Upgrades an unqueued in-flight partial frame plan to full-screen damage and all visible
@@ -1306,7 +1363,7 @@ impl CompositorScene {
         }
         let full = PixelRect::new(0, 0, self.screen_w, self.screen_h);
         let mut layers = Vec::with_capacity(self.windows.len());
-        let mut protected_rects: Vec<PixelRect> = Vec::new();
+        self.protected_rects_scratch.clear();
         for win in &self.windows {
             if !win.visible {
                 continue;
@@ -1317,19 +1374,20 @@ impl CompositorScene {
                 let needs_upload = win.uploaded_rev != win.content_rev;
                 let has_backdrop = win.has_backdrop_effect();
                 let margin = win.effective_backdrop_margin_px();
-                let substitutes_protected = if has_backdrop && !protected_rects.is_empty() {
-                    let scope = if margin > 0 {
-                        wb.expand_clamped(margin, self.screen_w, self.screen_h)
-                            .unwrap_or(wb)
+                let substitutes_protected =
+                    if has_backdrop && !self.protected_rects_scratch.is_empty() {
+                        let scope = if margin > 0 {
+                            wb.expand_clamped(margin, self.screen_w, self.screen_h)
+                                .unwrap_or(wb)
+                        } else {
+                            wb
+                        };
+                        self.protected_rects_scratch
+                            .iter()
+                            .any(|pr| pr.intersect(scope).is_some())
                     } else {
-                        wb
+                        false
                     };
-                    protected_rects
-                        .iter()
-                        .any(|pr| pr.intersect(scope).is_some())
-                } else {
-                    false
-                };
                 layers.push(PlannedLayer {
                     window_id: win.id,
                     backing_gen: win.backing_gen,
@@ -1348,7 +1406,7 @@ impl CompositorScene {
                     substitutes_protected,
                 });
                 if win.protected {
-                    protected_rects.push(wb);
+                    self.protected_rects_scratch.push(wb);
                 }
             }
         }
@@ -1566,6 +1624,91 @@ impl CompositorScene {
     }
 }
 
+#[inline(always)]
+const fn div255_round(x: u32) -> u32 {
+    // Bit-exact equivalent of `(x + 127) / 255` for every `x in 0..=65_025`.
+    let t = x + 127;
+    (t + 1 + (t >> 8)) >> 8
+}
+
+#[inline(always)]
+const fn exact_recip_u24(d: u32) -> u32 {
+    // Bit-exact for every `d in 1..=255` and every `n in 0..=255 * d + d / 2`
+    // without overflowing `u32` (`n * recip < 2^32`, error `< 2^24`).
+    (1u32 << 24).div_ceil(d)
+}
+
+#[inline(always)]
+const fn fast_div_u24(n: u32, recip: u32) -> u8 {
+    ((n.wrapping_mul(recip)) >> 24) as u8
+}
+
+#[inline(always)]
+const fn exact_recip_u64(d: u32) -> u64 {
+    (1u64 << 32).div_ceil(d as u64)
+}
+
+#[inline(always)]
+const fn fast_div_u64(n: u32, recip: u64) -> u8 {
+    (((n as u64) * recip) >> 32) as u8
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrostScratch {
+    horiz: Vec<u8>,
+    col_sums: Vec<u32>,
+}
+
+/// Reusable per-compositor scratch storage eliminating steady-state heap allocations during
+/// Liquid Glass backdrop frosting and damaged-rect rebuilding.
+#[derive(Clone, Debug, Default)]
+pub struct CompositorScratch {
+    work: Vec<u8>,
+    sanitized: Vec<u8>,
+    redacted_mask: Vec<u8>,
+    frost: FrostScratch,
+}
+
+impl CompositorScratch {
+    /// Creates an empty reusable scratch buffer set.
+    pub const fn new() -> Self {
+        Self {
+            work: Vec::new(),
+            sanitized: Vec::new(),
+            redacted_mask: Vec::new(),
+            frost: FrostScratch {
+                horiz: Vec::new(),
+                col_sums: Vec::new(),
+            },
+        }
+    }
+
+    /// Total heap capacity currently retained across all scratch buffers in bytes.
+    pub fn allocated_bytes(&self) -> usize {
+        self.work.capacity()
+            + self.sanitized.capacity()
+            + self.redacted_mask.capacity()
+            + self.frost.horiz.capacity()
+            + self.frost.col_sums.capacity() * core::mem::size_of::<u32>()
+    }
+
+    /// Releases retained capacity when buffers grow beyond `max_retained_bytes`.
+    pub fn shrink_if_exceeds(&mut self, max_retained_bytes: usize) {
+        if self.allocated_bytes() > max_retained_bytes {
+            self.work.clear();
+            self.work.shrink_to_fit();
+            self.sanitized.clear();
+            self.sanitized.shrink_to_fit();
+            self.redacted_mask.clear();
+            self.redacted_mask.shrink_to_fit();
+            self.frost.horiz.clear();
+            self.frost.horiz.shrink_to_fit();
+            self.frost.col_sums.clear();
+            self.frost.col_sums.shrink_to_fit();
+        }
+    }
+}
+
 /// Premultiplied RGBA8/BGRA8 SrcOver pixel composite of `src` cropped by `src_crop` placed at
 /// `(dst_x, dst_y)` clipped to `clip` inside `dst` (`dst_w x dst_h`).
 /// Matches both the CPU reference compositor and GPU shader blend formula byte-for-byte.
@@ -1600,63 +1743,560 @@ pub fn composite_layer_rgba(
     let Some(vis) = dst_bounds.intersect(clip) else {
         return;
     };
+    let sx0 = src_crop.x.saturating_add((vis.x as i32 - dst_x) as u32);
+    if sx0 >= src_w {
+        return;
+    }
+    let max_row_px = vis.width.min(src_w - sx0) as usize;
+    if max_row_px == 0 {
+        return;
+    }
+
     let d_stride = dst_w as usize * 4;
     let s_stride = src_w as usize * 4;
-    let op = opacity as u32;
+    let sx0_bytes = sx0 as usize * 4;
+    let dx0_bytes = vis.x as usize * 4;
     let blend = translucent || opacity < 255;
 
+    if !blend {
+        for y in vis.y..vis.bottom() {
+            let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
+            if sy >= src_h {
+                continue;
+            }
+            let s_off = sy as usize * s_stride + sx0_bytes;
+            let d_off = y as usize * d_stride + dx0_bytes;
+            let avail_s = src.len().saturating_sub(s_off) / 4;
+            let avail_d = dst.len().saturating_sub(d_off) / 4;
+            let row_px = max_row_px.min(avail_s).min(avail_d);
+            if row_px == 0 {
+                continue;
+            }
+            let row_bytes = row_px * 4;
+            dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+        }
+        return;
+    }
+
+    if opacity == 255 {
+        for y in vis.y..vis.bottom() {
+            let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
+            if sy >= src_h {
+                continue;
+            }
+            let s_off = sy as usize * s_stride + sx0_bytes;
+            let d_off = y as usize * d_stride + dx0_bytes;
+            let avail_s = src.len().saturating_sub(s_off) / 4;
+            let avail_d = dst.len().saturating_sub(d_off) / 4;
+            let row_px = max_row_px.min(avail_s).min(avail_d);
+            if row_px == 0 {
+                continue;
+            }
+            let row_bytes = row_px * 4;
+            let src_px = src[s_off..s_off + row_bytes].as_chunks::<4>().0;
+            let dst_px = dst[d_off..d_off + row_bytes].as_chunks_mut::<4>().0;
+            for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
+                let sa = sp[3];
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 {
+                    *dp = *sp;
+                    continue;
+                }
+                let inv = u32::from(255 - sa);
+                dp[0] = (u32::from(sp[0]) + div255_round(u32::from(dp[0]) * inv)).min(255) as u8;
+                dp[1] = (u32::from(sp[1]) + div255_round(u32::from(dp[1]) * inv)).min(255) as u8;
+                dp[2] = (u32::from(sp[2]) + div255_round(u32::from(dp[2]) * inv)).min(255) as u8;
+                dp[3] = (u32::from(sa) + div255_round(u32::from(dp[3]) * inv)).min(255) as u8;
+            }
+        }
+        return;
+    }
+
+    let op = u32::from(opacity);
     for y in vis.y..vis.bottom() {
-        let sy = src_crop.y + (y as i32 - dst_y) as u32;
+        let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
         if sy >= src_h {
             continue;
         }
-        let s_row = sy as usize * s_stride;
-        let d_row = y as usize * d_stride;
-        for x in vis.x..vis.right() {
-            let sx = src_crop.x + (x as i32 - dst_x) as u32;
-            if sx >= src_w {
+        let s_off = sy as usize * s_stride + sx0_bytes;
+        let d_off = y as usize * d_stride + dx0_bytes;
+        let avail_s = src.len().saturating_sub(s_off) / 4;
+        let avail_d = dst.len().saturating_sub(d_off) / 4;
+        let row_px = max_row_px.min(avail_s).min(avail_d);
+        if row_px == 0 {
+            continue;
+        }
+        let row_bytes = row_px * 4;
+        let src_px = src[s_off..s_off + row_bytes].as_chunks::<4>().0;
+        let dst_px = dst[d_off..d_off + row_bytes].as_chunks_mut::<4>().0;
+        for (sp, dp) in src_px.iter().zip(dst_px.iter_mut()) {
+            let raw_a = sp[3];
+            if raw_a == 0 {
                 continue;
             }
-            let so = s_row + sx as usize * 4;
-            let doff = d_row + x as usize * 4;
-            if so + 4 > src.len() || doff + 4 > dst.len() {
+            let sa = div255_round(u32::from(raw_a) * op);
+            if sa == 0 {
                 continue;
             }
-            let sp = &src[so..so + 4];
-            let dp = &mut dst[doff..doff + 4];
-            if !blend {
-                dp.copy_from_slice(sp);
-                continue;
+            let sr = div255_round(u32::from(sp[0]) * op);
+            let sg = div255_round(u32::from(sp[1]) * op);
+            let sb = div255_round(u32::from(sp[2]) * op);
+            let inv = 255 - sa;
+            dp[0] = (sr + div255_round(u32::from(dp[0]) * inv)).min(255) as u8;
+            dp[1] = (sg + div255_round(u32::from(dp[1]) * inv)).min(255) as u8;
+            dp[2] = (sb + div255_round(u32::from(dp[2]) * inv)).min(255) as u8;
+            dp[3] = (sa + div255_round(u32::from(dp[3]) * inv)).min(255) as u8;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrostPassGeometry {
+    bw: usize,
+    bh: usize,
+    hy0: usize,
+    hy1: usize,
+    vis: PixelRect,
+    r: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FrostMaskSource<'a> {
+    pixels: &'a [u8],
+    width: u32,
+    height: u32,
+    crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+}
+
+fn frost_horizontal_pass(backdrop_src: &[u8], geom: FrostPassGeometry, horiz_out: &mut Vec<u8>) {
+    let bw = geom.bw;
+    let hy0 = geom.hy0;
+    let hy1 = geom.hy1;
+    let vis_x = geom.vis.x as usize;
+    let vw = geom.vis.width as usize;
+    let r = geom.r;
+    let hh = hy1 - hy0;
+    let needed = vw * hh * 4;
+    if horiz_out.len() < needed {
+        horiz_out.resize(needed, 0);
+    }
+    let horiz = &mut horiz_out[..needed];
+    let d_stride = bw * 4;
+
+    // Interior columns where the window `[x - r .. x + r + 1)` never clamps to `[0..bw)`.
+    let vis_end = vis_x + vw;
+    let int_x0 = (vis_x + 1).max(r + 1).min(vis_end);
+    let int_x1 = vis_end.min(bw.saturating_sub(r)).max(int_x0);
+    let full_cnt = (2 * r + 1) as u32;
+    let full_half = full_cnt / 2;
+    let use_u24 = full_cnt <= 255;
+    let full_recip_u24 = if use_u24 {
+        exact_recip_u24(full_cnt)
+    } else {
+        0
+    };
+    let full_recip_u64 = exact_recip_u64(full_cnt);
+
+    for (hrow, y) in (hy0..hy1).enumerate() {
+        let row_off = y * d_stride;
+        let src_row = backdrop_src[row_off..row_off + d_stride].as_chunks::<4>().0;
+        let out_off = hrow * vw * 4;
+        let out_row = horiz[out_off..out_off + vw * 4].as_chunks_mut::<4>().0;
+
+        // Seed sliding window at column 0 (`x = vis_x`).
+        let mut cur_x0 = vis_x.saturating_sub(r);
+        let mut cur_x1 = (vis_x + r + 1).min(bw);
+        let mut sr = 0u32;
+        let mut sg = 0u32;
+        let mut sb = 0u32;
+        let mut sa = 0u32;
+        for px in &src_row[cur_x0..cur_x1] {
+            sr += u32::from(px[0]);
+            sg += u32::from(px[1]);
+            sb += u32::from(px[2]);
+            sa += u32::from(px[3]);
+        }
+        let cnt0 = (cur_x1 - cur_x0) as u32;
+        let half0 = cnt0 / 2;
+        let recip0 = exact_recip_u64(cnt0);
+        out_row[0] = [
+            fast_div_u64(sr + half0, recip0),
+            fast_div_u64(sg + half0, recip0),
+            fast_div_u64(sb + half0, recip0),
+            fast_div_u64(sa + half0, recip0),
+        ];
+
+        // Left border (`vis_x + 1 .. int_x0`).
+        for x in (vis_x + 1)..int_x0 {
+            let next_x0 = x.saturating_sub(r);
+            let next_x1 = (x + r + 1).min(bw);
+            if next_x0 > cur_x0 {
+                let p = src_row[cur_x0];
+                sr -= u32::from(p[0]);
+                sg -= u32::from(p[1]);
+                sb -= u32::from(p[2]);
+                sa -= u32::from(p[3]);
+                cur_x0 = next_x0;
             }
-            let (sr, sg, sb, sa) = if op == 255 {
-                (sp[0] as u32, sp[1] as u32, sp[2] as u32, sp[3] as u32)
+            if next_x1 > cur_x1 {
+                let p = src_row[cur_x1];
+                sr += u32::from(p[0]);
+                sg += u32::from(p[1]);
+                sb += u32::from(p[2]);
+                sa += u32::from(p[3]);
+                cur_x1 = next_x1;
+            }
+            let cnt = (cur_x1 - cur_x0) as u32;
+            let half = cnt / 2;
+            let recip = exact_recip_u64(cnt);
+            out_row[x - vis_x] = [
+                fast_div_u64(sr + half, recip),
+                fast_div_u64(sg + half, recip),
+                fast_div_u64(sb + half, recip),
+                fast_div_u64(sa + half, recip),
+            ];
+        }
+
+        // Branch-free, bounds-check-free interior (`int_x0 .. int_x1`).
+        if int_x0 < int_x1 {
+            let sub_slice = &src_row[int_x0 - r - 1..int_x1 - r - 1];
+            let add_slice = &src_row[int_x0 + r..int_x1 + r];
+            let out_slice = &mut out_row[int_x0 - vis_x..int_x1 - vis_x];
+            if use_u24 {
+                for ((sub_px, add_px), dst_px) in sub_slice
+                    .iter()
+                    .zip(add_slice.iter())
+                    .zip(out_slice.iter_mut())
+                {
+                    sr = sr + u32::from(add_px[0]) - u32::from(sub_px[0]);
+                    sg = sg + u32::from(add_px[1]) - u32::from(sub_px[1]);
+                    sb = sb + u32::from(add_px[2]) - u32::from(sub_px[2]);
+                    sa = sa + u32::from(add_px[3]) - u32::from(sub_px[3]);
+                    *dst_px = [
+                        fast_div_u24(sr + full_half, full_recip_u24),
+                        fast_div_u24(sg + full_half, full_recip_u24),
+                        fast_div_u24(sb + full_half, full_recip_u24),
+                        fast_div_u24(sa + full_half, full_recip_u24),
+                    ];
+                }
             } else {
-                (
-                    (sp[0] as u32 * op + 127) / 255,
-                    (sp[1] as u32 * op + 127) / 255,
-                    (sp[2] as u32 * op + 127) / 255,
-                    (sp[3] as u32 * op + 127) / 255,
-                )
-            };
-            if sa == 255 {
-                dp[0] = sr as u8;
-                dp[1] = sg as u8;
-                dp[2] = sb as u8;
-                dp[3] = 255;
-            } else if sa > 0 {
-                let inv = 255 - sa;
-                dp[0] = (sr + (dp[0] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[1] = (sg + (dp[1] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[2] = (sb + (dp[2] as u32 * inv + 127) / 255).min(255) as u8;
-                dp[3] = (sa + (dp[3] as u32 * inv + 127) / 255).min(255) as u8;
+                for ((sub_px, add_px), dst_px) in sub_slice
+                    .iter()
+                    .zip(add_slice.iter())
+                    .zip(out_slice.iter_mut())
+                {
+                    sr = sr + u32::from(add_px[0]) - u32::from(sub_px[0]);
+                    sg = sg + u32::from(add_px[1]) - u32::from(sub_px[1]);
+                    sb = sb + u32::from(add_px[2]) - u32::from(sub_px[2]);
+                    sa = sa + u32::from(add_px[3]) - u32::from(sub_px[3]);
+                    *dst_px = [
+                        fast_div_u64(sr + full_half, full_recip_u64),
+                        fast_div_u64(sg + full_half, full_recip_u64),
+                        fast_div_u64(sb + full_half, full_recip_u64),
+                        fast_div_u64(sa + full_half, full_recip_u64),
+                    ];
+                }
+            }
+            cur_x0 = int_x1 - 1 - r;
+            cur_x1 = int_x1 + r;
+        }
+
+        // Right border (`int_x1 .. vis_end`).
+        for x in int_x1..vis_end {
+            let next_x0 = x.saturating_sub(r);
+            let next_x1 = (x + r + 1).min(bw);
+            if next_x0 > cur_x0 {
+                let p = src_row[cur_x0];
+                sr -= u32::from(p[0]);
+                sg -= u32::from(p[1]);
+                sb -= u32::from(p[2]);
+                sa -= u32::from(p[3]);
+                cur_x0 = next_x0;
+            }
+            if next_x1 > cur_x1 {
+                let p = src_row[cur_x1];
+                sr += u32::from(p[0]);
+                sg += u32::from(p[1]);
+                sb += u32::from(p[2]);
+                sa += u32::from(p[3]);
+                cur_x1 = next_x1;
+            }
+            let cnt = (cur_x1 - cur_x0) as u32;
+            let half = cnt / 2;
+            let recip = exact_recip_u64(cnt);
+            out_row[x - vis_x] = [
+                fast_div_u64(sr + half, recip),
+                fast_div_u64(sg + half, recip),
+                fast_div_u64(sb + half, recip),
+                fast_div_u64(sa + half, recip),
+            ];
+        }
+    }
+}
+
+fn frost_vertical_pass(
+    horiz: &[u8],
+    dst: &mut [u8],
+    geom: FrostPassGeometry,
+    mask: FrostMaskSource<'_>,
+    col_sums_buf: &mut Vec<u32>,
+) {
+    let bw = geom.bw;
+    let bh = geom.bh;
+    let hy0 = geom.hy0;
+    let vis = geom.vis;
+    let r = geom.r;
+    let src = mask.pixels;
+    let src_w = mask.width;
+    let src_h = mask.height;
+    let src_crop = mask.crop;
+    let dst_x = mask.dst_x;
+    let dst_y = mask.dst_y;
+    let opacity = mask.opacity;
+    let vw = vis.width as usize;
+    let row_elems = vw * 4;
+    if col_sums_buf.len() < row_elems {
+        col_sums_buf.resize(row_elems, 0);
+    }
+    let col_sums = &mut col_sums_buf[..row_elems];
+    col_sums.fill(0);
+
+    let sx0 = src_crop.x.saturating_add((vis.x as i32 - dst_x) as u32);
+    if sx0 >= src_w {
+        return;
+    }
+    let max_row_px = vis.width.min(src_w - sx0) as usize;
+    if max_row_px == 0 {
+        return;
+    }
+
+    let d_stride = bw * 4;
+    let s_stride = src_w as usize * 4;
+    let sx0_bytes = sx0 as usize * 4;
+    let dx0_bytes = vis.x as usize * 4;
+    let op = u32::from(opacity);
+
+    let mut cur_vy0 = (vis.y as usize).saturating_sub(r) - hy0;
+    let mut cur_vy1 = (vis.y as usize + r + 1).min(bh) - hy0;
+    for hy in cur_vy0..cur_vy1 {
+        let h_row = &horiz[hy * row_elems..(hy + 1) * row_elems];
+        for (acc, &v) in col_sums.iter_mut().zip(h_row.iter()) {
+            *acc += u32::from(v);
+        }
+    }
+
+    for y in vis.y..vis.bottom() {
+        if y > vis.y {
+            let next_vy0 = (y as usize).saturating_sub(r) - hy0;
+            let next_vy1 = (y as usize + r + 1).min(bh) - hy0;
+            if next_vy0 > cur_vy0 {
+                let sub_row = &horiz[cur_vy0 * row_elems..(cur_vy0 + 1) * row_elems];
+                for (acc, &v) in col_sums.iter_mut().zip(sub_row.iter()) {
+                    *acc -= u32::from(v);
+                }
+                cur_vy0 = next_vy0;
+            }
+            if next_vy1 > cur_vy1 {
+                let add_row = &horiz[cur_vy1 * row_elems..(cur_vy1 + 1) * row_elems];
+                for (acc, &v) in col_sums.iter_mut().zip(add_row.iter()) {
+                    *acc += u32::from(v);
+                }
+                cur_vy1 = next_vy1;
+            }
+        }
+
+        let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
+        if sy >= src_h {
+            continue;
+        }
+        let s_off = sy as usize * s_stride + sx0_bytes;
+        let d_off = y as usize * d_stride + dx0_bytes;
+        let avail_s = src.len().saturating_sub(s_off) / 4;
+        let avail_d = dst.len().saturating_sub(d_off) / 4;
+        let row_px = max_row_px.min(avail_s).min(avail_d);
+        if row_px == 0 {
+            continue;
+        }
+        let row_bytes = row_px * 4;
+        let cnt = (cur_vy1 - cur_vy0) as u32;
+        let half = cnt / 2;
+        let src_px = src[s_off..s_off + row_bytes].as_chunks::<4>().0;
+        let col_px = col_sums[..row_bytes].as_chunks::<4>().0;
+        let dst_px = dst[d_off..d_off + row_bytes].as_chunks_mut::<4>().0;
+
+        if cnt <= 255 {
+            let recip = exact_recip_u24(cnt);
+            if op == 255 {
+                for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
+                    let a = sp[3];
+                    let blurred = [
+                        fast_div_u24(cs[0] + half, recip),
+                        fast_div_u24(cs[1] + half, recip),
+                        fast_div_u24(cs[2] + half, recip),
+                        fast_div_u24(cs[3] + half, recip),
+                    ];
+                    if a > 0 && a < 255 {
+                        *dp = blurred;
+                    }
+                }
+            } else {
+                for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
+                    let eff_a = div255_round(u32::from(sp[3]) * op);
+                    let blurred = [
+                        fast_div_u24(cs[0] + half, recip),
+                        fast_div_u24(cs[1] + half, recip),
+                        fast_div_u24(cs[2] + half, recip),
+                        fast_div_u24(cs[3] + half, recip),
+                    ];
+                    if eff_a > 0 {
+                        *dp = blurred;
+                    }
+                }
+            }
+        } else {
+            let recip = exact_recip_u64(cnt);
+            if op == 255 {
+                for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
+                    let a = sp[3];
+                    if a > 0 && a < 255 {
+                        *dp = [
+                            fast_div_u64(cs[0] + half, recip),
+                            fast_div_u64(cs[1] + half, recip),
+                            fast_div_u64(cs[2] + half, recip),
+                            fast_div_u64(cs[3] + half, recip),
+                        ];
+                    }
+                }
+            } else {
+                for ((sp, cs), dp) in src_px.iter().zip(col_px.iter()).zip(dst_px.iter_mut()) {
+                    if div255_round(u32::from(sp[3]) * op) > 0 {
+                        *dp = [
+                            fast_div_u64(cs[0] + half, recip),
+                            fast_div_u64(cs[1] + half, recip),
+                            fast_div_u64(cs[2] + half, recip),
+                            fast_div_u64(cs[3] + half, recip),
+                        ];
+                    }
+                }
             }
         }
     }
 }
 
-/// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels to `buf`
-/// strictly behind translucent pixels (`0 < effective_alpha < 255`) of `src`.
-///
+#[allow(clippy::too_many_arguments)]
+fn frost_backdrop_from_rgba_inner(
+    backdrop_src: &[u8],
+    dst: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    radius: u8,
+    scratch: &mut FrostScratch,
+) {
+    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let Some(vis) = PixelRect::clip_signed(
+        dst_x,
+        dst_y,
+        dst_x.saturating_add(src_crop.width as i32),
+        dst_y.saturating_add(src_crop.height as i32),
+        buf_w,
+        buf_h,
+    ) else {
+        return;
+    };
+    let r = usize::from(radius);
+    let bw = buf_w as usize;
+    let bh = buf_h as usize;
+    let geom = FrostPassGeometry {
+        bw,
+        bh,
+        hy0: (vis.y as usize).saturating_sub(r),
+        hy1: (vis.bottom() as usize + r).min(bh),
+        vis,
+        r,
+    };
+    let mask = FrostMaskSource {
+        pixels: src,
+        width: src_w,
+        height: src_h,
+        crop: src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+    };
+
+    frost_horizontal_pass(backdrop_src, geom, &mut scratch.horiz);
+    frost_vertical_pass(&scratch.horiz, dst, geom, mask, &mut scratch.col_sums);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frost_backdrop_in_place_inner(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    radius: u8,
+    scratch: &mut FrostScratch,
+) {
+    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
+        return;
+    }
+    let Some(vis) = PixelRect::clip_signed(
+        dst_x,
+        dst_y,
+        dst_x.saturating_add(src_crop.width as i32),
+        dst_y.saturating_add(src_crop.height as i32),
+        buf_w,
+        buf_h,
+    ) else {
+        return;
+    };
+    let r = usize::from(radius);
+    let bw = buf_w as usize;
+    let bh = buf_h as usize;
+    let geom = FrostPassGeometry {
+        bw,
+        bh,
+        hy0: (vis.y as usize).saturating_sub(r),
+        hy1: (vis.bottom() as usize + r).min(bh),
+        vis,
+        r,
+    };
+    let mask = FrostMaskSource {
+        pixels: src,
+        width: src_w,
+        height: src_h,
+        crop: src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+    };
+
+    // Pass 1 reads `buf` immutably into `scratch.horiz`; Pass 2 reads only `scratch.horiz`
+    // and writes `buf` mutably — zero full-framebuffer snapshot clone required.
+    frost_horizontal_pass(buf, geom, &mut scratch.horiz);
+    frost_vertical_pass(&scratch.horiz, buf, geom, mask, &mut scratch.col_sums);
+}
+
 /// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels,
 /// sampling strictly from `backdrop_src` and writing blurred pixels into `dst` strictly
 /// behind translucent pixels (`0 < effective_alpha < 255`) of `src`.
@@ -1679,111 +2319,56 @@ pub fn frost_backdrop_from_rgba(
     opacity: u8,
     radius: u8,
 ) {
-    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
-        return;
-    }
-    let Some(vis) = PixelRect::clip_signed(
-        dst_x,
-        dst_y,
-        dst_x.saturating_add(src_crop.width as i32),
-        dst_y.saturating_add(src_crop.height as i32),
+    let mut scratch = FrostScratch::default();
+    frost_backdrop_from_rgba_inner(
+        backdrop_src,
+        dst,
         buf_w,
         buf_h,
-    ) else {
-        return;
-    };
-    let r = usize::from(radius);
-    let bw = buf_w as usize;
-    let bh = buf_h as usize;
-    let d_stride = bw * 4;
-    let s_stride = src_w as usize * 4;
-    let op = u32::from(opacity);
+        src,
+        src_w,
+        src_h,
+        src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+        radius,
+        &mut scratch,
+    );
+}
 
-    // Compute horizontal pass only for rows in `[vis.y - r .. vis.bottom() + r)` and
-    // columns in `vis.x .. vis.right()`.
-    let hy0 = (vis.y as usize).saturating_sub(r);
-    let hy1 = (vis.bottom() as usize + r).min(bh);
-    let vw = vis.width as usize;
-    let hh = hy1 - hy0;
-    let mut horiz = vec![0u8; vw * hh * 4];
-
-    for (hrow, y) in (hy0..hy1).enumerate() {
-        let row_off = y * d_stride;
-        let out_row = hrow * vw * 4;
-        for col in 0..vw {
-            let x = vis.x as usize + col;
-            let x0 = x.saturating_sub(r);
-            let x1 = (x + r + 1).min(bw);
-            let cnt = (x1 - x0) as u32;
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            let mut sa = 0u32;
-            for sx in x0..x1 {
-                let p = row_off + sx * 4;
-                sr += u32::from(backdrop_src[p]);
-                sg += u32::from(backdrop_src[p + 1]);
-                sb += u32::from(backdrop_src[p + 2]);
-                sa += u32::from(backdrop_src[p + 3]);
-            }
-            let half = cnt / 2;
-            let o = out_row + col * 4;
-            horiz[o] = ((sr + half) / cnt) as u8;
-            horiz[o + 1] = ((sg + half) / cnt) as u8;
-            horiz[o + 2] = ((sb + half) / cnt) as u8;
-            horiz[o + 3] = ((sa + half) / cnt) as u8;
-        }
-    }
-
-    // Vertical pass: write blurred backdrop ONLY where layer's effective alpha is translucent.
-    for y in vis.y..vis.bottom() {
-        let sy = src_crop.y + (y as i32 - dst_y) as u32;
-        if sy >= src_h {
-            continue;
-        }
-        let s_row = sy as usize * s_stride;
-        let d_row = y as usize * d_stride;
-        let vy0 = (y as usize).saturating_sub(r) - hy0;
-        let vy1 = ((y as usize) + r + 1).min(bh) - hy0;
-        let cnt = (vy1 - vy0) as u32;
-        let half = cnt / 2;
-        for col in 0..vw {
-            let x = vis.x + col as u32;
-            let sx = src_crop.x + (x as i32 - dst_x) as u32;
-            if sx >= src_w {
-                continue;
-            }
-            let so = s_row + sx as usize * 4;
-            if so + 4 > src.len() {
-                continue;
-            }
-            let raw_a = u32::from(src[so + 3]);
-            let eff_a = if op == 255 {
-                raw_a
-            } else {
-                (raw_a * op + 127) / 255
-            };
-            if eff_a == 0 || eff_a == 255 {
-                continue;
-            }
-            let mut sr = 0u32;
-            let mut sg = 0u32;
-            let mut sb = 0u32;
-            let mut sa = 0u32;
-            for hy in vy0..vy1 {
-                let ho = (hy * vw + col) * 4;
-                sr += u32::from(horiz[ho]);
-                sg += u32::from(horiz[ho + 1]);
-                sb += u32::from(horiz[ho + 2]);
-                sa += u32::from(horiz[ho + 3]);
-            }
-            let doff = d_row + x as usize * 4;
-            dst[doff] = ((sr + half) / cnt) as u8;
-            dst[doff + 1] = ((sg + half) / cnt) as u8;
-            dst[doff + 2] = ((sb + half) / cnt) as u8;
-            dst[doff + 3] = ((sa + half) / cnt) as u8;
-        }
-    }
+/// Allocation-free steady-state variant of [`frost_backdrop_from_rgba`] reusing `scratch`.
+#[allow(clippy::too_many_arguments)]
+pub fn frost_backdrop_from_rgba_with_scratch(
+    backdrop_src: &[u8],
+    dst: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    radius: u8,
+    scratch: &mut CompositorScratch,
+) {
+    frost_backdrop_from_rgba_inner(
+        backdrop_src,
+        dst,
+        buf_w,
+        buf_h,
+        src,
+        src_w,
+        src_h,
+        src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+        radius,
+        &mut scratch.frost,
+    );
 }
 
 /// Applies a deterministic separable horizontal + vertical box blur of `radius` pixels to `buf`
@@ -1805,12 +2390,8 @@ pub fn frost_backdrop_rgba(
     opacity: u8,
     radius: u8,
 ) {
-    if radius == 0 || opacity == 0 || src_crop.is_empty() || buf_w == 0 || buf_h == 0 {
-        return;
-    }
-    let snapshot = buf.to_vec();
-    frost_backdrop_from_rgba(
-        &snapshot,
+    let mut scratch = FrostScratch::default();
+    frost_backdrop_in_place_inner(
         buf,
         buf_w,
         buf_h,
@@ -1822,6 +2403,39 @@ pub fn frost_backdrop_rgba(
         dst_y,
         opacity,
         radius,
+        &mut scratch,
+    );
+}
+
+/// Allocation-free steady-state variant of [`frost_backdrop_rgba`] reusing `scratch`.
+#[allow(clippy::too_many_arguments)]
+pub fn frost_backdrop_rgba_with_scratch(
+    buf: &mut [u8],
+    buf_w: u32,
+    buf_h: u32,
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    src_crop: PixelRect,
+    dst_x: i32,
+    dst_y: i32,
+    opacity: u8,
+    radius: u8,
+    scratch: &mut CompositorScratch,
+) {
+    frost_backdrop_in_place_inner(
+        buf,
+        buf_w,
+        buf_h,
+        src,
+        src_w,
+        src_h,
+        src_crop,
+        dst_x,
+        dst_y,
+        opacity,
+        radius,
+        &mut scratch.frost,
     );
 }
 
@@ -1853,42 +2467,59 @@ fn update_protected_mask(
     ) else {
         return;
     };
+    let sx0 = src_crop.x.saturating_add((vis.x as i32 - dst_x) as u32);
+    if sx0 >= src_w {
+        return;
+    }
+    let max_row_px = vis.width.min(src_w - sx0) as usize;
+    if max_row_px == 0 {
+        return;
+    }
+
     let op = u32::from(opacity);
     let blend = translucent || opacity < 255;
     let ww = work_w as usize;
     let s_stride = src_w as usize * 4;
+    let sx0_bytes = sx0 as usize * 4;
+    let fill_val = u8::from(is_protected);
+
     for y in vis.y..vis.bottom() {
-        let sy = src_crop.y + (y as i32 - dst_y) as u32;
+        let sy = src_crop.y.saturating_add((y as i32 - dst_y) as u32);
         if sy >= src_h {
             continue;
         }
-        let s_row = sy as usize * s_stride;
-        let m_row = y as usize * ww;
-        for x in vis.x..vis.right() {
-            let sx = src_crop.x + (x as i32 - dst_x) as u32;
-            if sx >= src_w {
-                continue;
-            }
-            let so = s_row + sx as usize * 4;
-            if so + 4 > src.len() {
-                continue;
-            }
-            if !blend {
-                mask[m_row + x as usize] = u8::from(is_protected);
-                continue;
-            }
-            let raw_a = u32::from(src[so + 3]);
-            let eff_a = if op == 255 {
-                raw_a
-            } else {
-                (raw_a * op + 127) / 255
-            };
-            if is_protected {
-                if eff_a > 0 {
-                    mask[m_row + x as usize] = 1;
+        let s_off = sy as usize * s_stride + sx0_bytes;
+        let avail_s = src.len().saturating_sub(s_off) / 4;
+        let row_px = max_row_px.min(avail_s);
+        if row_px == 0 {
+            continue;
+        }
+        let m_off = y as usize * ww + vis.x as usize;
+        let m_slice = &mut mask[m_off..m_off + row_px];
+        if !blend {
+            m_slice.fill(fill_val);
+            continue;
+        }
+        let src_px = src[s_off..s_off + row_px * 4].as_chunks::<4>().0;
+        if is_protected {
+            if op == 255 {
+                for (sp, m) in src_px.iter().zip(m_slice.iter_mut()) {
+                    if sp[3] > 0 {
+                        *m = 1;
+                    }
                 }
-            } else if eff_a == 255 {
-                mask[m_row + x as usize] = 0;
+            } else {
+                for (sp, m) in src_px.iter().zip(m_slice.iter_mut()) {
+                    if sp[3] > 0 && div255_round(u32::from(sp[3]) * op) > 0 {
+                        *m = 1;
+                    }
+                }
+            }
+        } else if op == 255 {
+            for (sp, m) in src_px.iter().zip(m_slice.iter_mut()) {
+                if sp[3] == 255 {
+                    *m = 0;
+                }
             }
         }
     }
@@ -1907,7 +2538,37 @@ pub fn rebuild_damaged_rect<'a, F>(
     read_bounds: PixelRect,
     bg: &[u8],
     layers: &[PlannedLayer],
+    fetch_pixels: F,
+) where
+    F: FnMut(HostWindowId, u64) -> Option<(&'a [u8], u32, u32)>,
+{
+    let mut scratch = CompositorScratch::new();
+    rebuild_damaged_rect_with_scratch(
+        dst,
+        dst_w,
+        dst_h,
+        clip,
+        read_bounds,
+        bg,
+        layers,
+        fetch_pixels,
+        &mut scratch,
+    );
+}
+
+/// Allocation-free steady-state variant of [`rebuild_damaged_rect`] reusing `scratch` across
+/// frames.
+#[allow(clippy::too_many_arguments)]
+pub fn rebuild_damaged_rect_with_scratch<'a, F>(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    clip: PixelRect,
+    read_bounds: PixelRect,
+    bg: &[u8],
+    layers: &[PlannedLayer],
     mut fetch_pixels: F,
+    scratch: &mut CompositorScratch,
 ) where
     F: FnMut(HostWindowId, u64) -> Option<(&'a [u8], u32, u32)>,
 {
@@ -1920,10 +2581,10 @@ pub fn rebuild_damaged_rect<'a, F>(
     let stride = dst_w as usize * 4;
 
     if !has_backdrop {
+        let x0 = clip.x as usize * 4;
+        let x1 = clip.right() as usize * 4;
         for y in clip.y..clip.bottom() {
             let row = y as usize * stride;
-            let x0 = clip.x as usize * 4;
-            let x1 = clip.right() as usize * 4;
             dst[row + x0..row + x1].copy_from_slice(&bg[row + x0..row + x1]);
         }
         for layer in layers {
@@ -1947,28 +2608,40 @@ pub fn rebuild_damaged_rect<'a, F>(
         return;
     }
 
-    // Evaluate into a local scratch covering `read_bounds` so scoped backdrop effects sample
+    // Evaluate into reusable scratch covering `read_bounds` so scoped backdrop effects sample
     // clean pre-layer backdrop pixels with zero seam bleed and full protected-surface redaction,
     // then commit strictly `clip` into `dst`.
     let rb = read_bounds.union(clip);
     let work_w = rb.width;
     let work_h = rb.height;
     let work_stride = work_w as usize * 4;
-    let mut work = vec![0u8; work_stride * work_h as usize];
+    let work_bytes = work_stride * work_h as usize;
+    if scratch.work.len() < work_bytes {
+        scratch.work.resize(work_bytes, 0);
+    }
+    let work = &mut scratch.work[..work_bytes];
     for wy in 0..work_h {
         let sy = (rb.y + wy) as usize * stride + rb.x as usize * 4;
         let dy = wy as usize * work_stride;
         work[dy..dy + work_stride].copy_from_slice(&bg[sy..sy + work_stride]);
     }
     let track_protected = layers.iter().any(|l| l.protected);
-    let mut redacted_mask = if track_protected {
-        vec![0u8; (work_w as usize) * (work_h as usize)]
+    let mask_len = if track_protected {
+        (work_w as usize) * (work_h as usize)
     } else {
-        Vec::new()
+        0
     };
+    if track_protected {
+        if scratch.redacted_mask.len() < mask_len {
+            scratch.redacted_mask.resize(mask_len, 0);
+        }
+        scratch.redacted_mask[..mask_len].fill(0);
+    }
+    let redacted_mask = &mut scratch.redacted_mask[..mask_len];
     let work_full = PixelRect::new(0, 0, work_w, work_h);
     let ox = rb.x as i32;
     let oy = rb.y as i32;
+
     for layer in layers {
         let Some((px, sw, sh)) = fetch_pixels(layer.window_id, layer.backing_gen) else {
             continue;
@@ -2004,22 +2677,31 @@ pub fn rebuild_damaged_rect<'a, F>(
                         .any(|&m| m != 0)
                 });
             if has_protected_in_scope {
-                let mut sanitized = work.clone();
                 let fallback = layer.protected_fallback_rgba;
-                for y in scope.y..scope.bottom() {
-                    let m_row = y as usize * work_w as usize;
-                    let p_row = y as usize * work_stride;
-                    for x in scope.x..scope.right() {
-                        if redacted_mask[m_row + x as usize] != 0 {
-                            let off = p_row + x as usize * 4;
-                            sanitized[off..off + 4].copy_from_slice(&fallback);
+                if radius > 0 {
+                    if scratch.sanitized.len() < work_bytes {
+                        scratch.sanitized.resize(work_bytes, 0);
+                    }
+                    let sanitized = &mut scratch.sanitized[..work_bytes];
+                    // Copy and redact strictly the `scope` rows read by the blur kernel.
+                    let row_start = scope.y as usize * work_stride;
+                    let row_end = scope.bottom() as usize * work_stride;
+                    sanitized[row_start..row_end].copy_from_slice(&work[row_start..row_end]);
+                    for y in scope.y..scope.bottom() {
+                        let m_off = y as usize * work_w as usize + scope.x as usize;
+                        let p_off = y as usize * work_stride + scope.x as usize * 4;
+                        let len = scope.width as usize;
+                        let m_row = &redacted_mask[m_off..m_off + len];
+                        let p_row = sanitized[p_off..p_off + len * 4].as_chunks_mut::<4>().0;
+                        for (&m, dp) in m_row.iter().zip(p_row.iter_mut()) {
+                            if m != 0 {
+                                *dp = fallback;
+                            }
                         }
                     }
-                }
-                if radius > 0 {
-                    frost_backdrop_from_rgba(
-                        &sanitized,
-                        &mut work,
+                    frost_backdrop_from_rgba_inner(
+                        sanitized,
+                        work,
                         work_w,
                         work_h,
                         px,
@@ -2030,74 +2712,58 @@ pub fn rebuild_damaged_rect<'a, F>(
                         ly,
                         layer.opacity,
                         radius,
+                        &mut scratch.frost,
                     );
-                } else {
+                }
+
+                // Clear taint on translucent pixels written by this backdrop layer (and apply
+                // solid redaction fallback directly when `radius == 0`).
+                let sx0 = layer.src_crop.x.saturating_add((vis.x as i32 - lx) as u32);
+                if sx0 < sw {
+                    let max_row_px = vis.width.min(sw - sx0) as usize;
                     let op = u32::from(layer.opacity);
                     let s_stride = sw as usize * 4;
+                    let sx0_bytes = sx0 as usize * 4;
                     for y in vis.y..vis.bottom() {
-                        let sy = layer.src_crop.y + (y as i32 - ly) as u32;
+                        let sy = layer.src_crop.y.saturating_add((y as i32 - ly) as u32);
                         if sy >= sh {
                             continue;
                         }
-                        let s_row = sy as usize * s_stride;
-                        let m_row = y as usize * work_w as usize;
-                        let p_row = y as usize * work_stride;
-                        for x in vis.x..vis.right() {
-                            let sx = layer.src_crop.x + (x as i32 - lx) as u32;
-                            if sx >= sw || redacted_mask[m_row + x as usize] == 0 {
+                        let s_off = sy as usize * s_stride + sx0_bytes;
+                        let avail_s = px.len().saturating_sub(s_off) / 4;
+                        let row_px = max_row_px.min(avail_s);
+                        if row_px == 0 {
+                            continue;
+                        }
+                        let m_off = y as usize * work_w as usize + vis.x as usize;
+                        let p_off = y as usize * work_stride + vis.x as usize * 4;
+                        let src_px = px[s_off..s_off + row_px * 4].as_chunks::<4>().0;
+                        let m_row = &mut redacted_mask[m_off..m_off + row_px];
+                        let w_row = work[p_off..p_off + row_px * 4].as_chunks_mut::<4>().0;
+                        for ((sp, m), wp) in
+                            src_px.iter().zip(m_row.iter_mut()).zip(w_row.iter_mut())
+                        {
+                            let raw_a = sp[3];
+                            if raw_a == 0 {
                                 continue;
                             }
-                            let so = s_row + sx as usize * 4;
-                            if so + 4 > px.len() {
-                                continue;
-                            }
-                            let raw_a = u32::from(px[so + 3]);
                             let eff_a = if op == 255 {
-                                raw_a
+                                u32::from(raw_a)
                             } else {
-                                (raw_a * op + 127) / 255
+                                div255_round(u32::from(raw_a) * op)
                             };
                             if eff_a > 0 && eff_a < 255 {
-                                let off = p_row + x as usize * 4;
-                                work[off..off + 4].copy_from_slice(&fallback);
+                                if radius == 0 && *m != 0 {
+                                    *wp = fallback;
+                                }
+                                *m = 0;
                             }
-                        }
-                    }
-                }
-                // Translucent pixels written by this backdrop layer now contain strictly
-                // sanitized backdrop data (zero protected pixel bits), so clear their taint.
-                let op = u32::from(layer.opacity);
-                let s_stride = sw as usize * 4;
-                for y in vis.y..vis.bottom() {
-                    let sy = layer.src_crop.y + (y as i32 - ly) as u32;
-                    if sy >= sh {
-                        continue;
-                    }
-                    let s_row = sy as usize * s_stride;
-                    let m_row = y as usize * work_w as usize;
-                    for x in vis.x..vis.right() {
-                        let sx = layer.src_crop.x + (x as i32 - lx) as u32;
-                        if sx >= sw {
-                            continue;
-                        }
-                        let so = s_row + sx as usize * 4;
-                        if so + 4 > px.len() {
-                            continue;
-                        }
-                        let raw_a = u32::from(px[so + 3]);
-                        let eff_a = if op == 255 {
-                            raw_a
-                        } else {
-                            (raw_a * op + 127) / 255
-                        };
-                        if eff_a > 0 && eff_a < 255 {
-                            redacted_mask[m_row + x as usize] = 0;
                         }
                     }
                 }
             } else if radius > 0 {
-                frost_backdrop_rgba(
-                    &mut work,
+                frost_backdrop_in_place_inner(
+                    work,
                     work_w,
                     work_h,
                     px,
@@ -2108,11 +2774,12 @@ pub fn rebuild_damaged_rect<'a, F>(
                     ly,
                     layer.opacity,
                     radius,
+                    &mut scratch.frost,
                 );
             }
         }
         composite_layer_rgba(
-            &mut work,
+            work,
             work_w,
             work_h,
             work_full,
@@ -2127,7 +2794,7 @@ pub fn rebuild_damaged_rect<'a, F>(
         );
         if track_protected {
             update_protected_mask(
-                &mut redacted_mask,
+                redacted_mask,
                 work_w,
                 work_h,
                 px,
@@ -2378,7 +3045,8 @@ impl SurfaceDamageTracker {
                     || old.height != entry.height
                     || old.transparent != entry.transparent
                 {
-                    frame_damage = union_opt_rect(frame_damage, union_opt_rect(old_bounds, new_bounds));
+                    frame_damage =
+                        union_opt_rect(frame_damage, union_opt_rect(old_bounds, new_bounds));
                 }
                 match input.content_dirty {
                     SurfaceContentDirty::Clean => {}
@@ -2438,7 +3106,11 @@ impl SurfaceDamageTracker {
     /// When `expand_transparent` is `true`, expands `damage` to cover any intersecting translucent
     /// layer above the highest full opaque occluder so backends that blend whole translucent
     /// surfaces never double-blend outside `damage`.
-    pub fn plan_slot(&self, back_slot: usize, expand_transparent: bool) -> Option<SurfaceCompositePlan> {
+    pub fn plan_slot(
+        &self,
+        back_slot: usize,
+        expand_transparent: bool,
+    ) -> Option<SurfaceCompositePlan> {
         if back_slot >= SWAPCHAIN_SLOTS || self.presented_epoch >= self.damage_epoch {
             return None;
         }
@@ -2484,7 +3156,7 @@ impl SurfaceDamageTracker {
         }
 
         let start = occ.unwrap_or(0);
-        let mut layers = Vec::new();
+        let mut layers = Vec::with_capacity(self.surfaces.len().saturating_sub(start));
         for s in &self.surfaces[start..] {
             let Some(sb) = s.screen_bounds(self.screen_w, self.screen_h) else {
                 continue;

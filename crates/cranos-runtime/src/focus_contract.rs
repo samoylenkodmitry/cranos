@@ -4,6 +4,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 /// Shell-allocated opaque identifier for any managed desktop window (native or guest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -74,7 +75,7 @@ pub struct ManagedWindow {
 }
 
 /// Immutable focus and menu snapshot computed once at the start of an input dispatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FocusSnapshot {
     pub focused_window: Option<HostWindowId>,
     /// Redirects to an active blocking modal if `focused_window` is covered by one.
@@ -143,9 +144,9 @@ pub struct ShellFocusState {
     has_host_popover: bool,
     runs: Vec<ManagedRun>,
     windows: Vec<ManagedWindow>,
-    /// Back-to-front z-order of mapped windows across workspaces.
+    // Back-to-front z-order of mapped windows across workspaces.
     z_order: Vec<HostWindowId>,
-    /// Explicit app-level menu bar owners for windowless `HostMenuBar` registrations.
+    // Explicit app-level menu bar owners for windowless `HostMenuBar` registrations.
     windowless_menu_owners: Vec<(String, MenuOwnerId)>,
     notifications: Vec<NotificationBinding>,
 }
@@ -193,9 +194,17 @@ impl ShellFocusState {
         }
     }
 
-    pub fn register_windowless_menu_owner(&mut self, app_id: impl Into<String>, owner: MenuOwnerId) {
+    pub fn register_windowless_menu_owner(
+        &mut self,
+        app_id: impl Into<String>,
+        owner: MenuOwnerId,
+    ) {
         let app_id = app_id.into();
-        if let Some(entry) = self.windowless_menu_owners.iter_mut().find(|(a, _)| a == &app_id) {
+        if let Some(entry) = self
+            .windowless_menu_owners
+            .iter_mut()
+            .find(|(a, _)| a == &app_id)
+        {
             entry.1 = owner;
         } else {
             self.windowless_menu_owners.push((app_id, owner));
@@ -279,21 +288,28 @@ impl ShellFocusState {
         }
     }
 
-    /// Ends a run, unmapping any remaining windows and expiring run-bound notifications.
-    pub fn exit_run(&mut self, run_id: RunId) -> Vec<HostWindowId> {
-        let removed: Vec<HostWindowId> = self
-            .windows
-            .iter()
-            .filter(|w| w.run_id == run_id)
-            .map(|w| w.id)
-            .collect();
+    /// Ends a run, unmapping any remaining windows and expiring run-bound notifications, writing
+    /// removed window identifiers into caller-owned `removed_out` with zero extra allocations.
+    pub fn exit_run_into(&mut self, run_id: RunId, removed_out: &mut Vec<HostWindowId>) {
+        removed_out.clear();
+        for w in &self.windows {
+            if w.run_id == run_id {
+                removed_out.push(w.id);
+            }
+        }
         self.windows.retain(|w| w.run_id != run_id);
-        self.z_order.retain(|id| !removed.contains(id));
+        self.z_order.retain(|id| !removed_out.contains(id));
         self.runs.retain(|r| r.id != run_id);
         self.notifications.retain(|n| n.run_id != run_id);
-        if !removed.is_empty() {
+        if !removed_out.is_empty() {
             self.bump_focus_gen();
         }
+    }
+
+    /// Ends a run, unmapping any remaining windows and expiring run-bound notifications.
+    pub fn exit_run(&mut self, run_id: RunId) -> Vec<HostWindowId> {
+        let mut removed = Vec::new();
+        self.exit_run_into(run_id, &mut removed);
         removed
     }
 
@@ -335,17 +351,24 @@ impl ShellFocusState {
         self.blocking_modal_for(win_id).is_some()
     }
 
+    /// Writes Dock-eligible window identifiers for `app_id` into caller-owned `out` with
+    /// zero steady-state allocations.
+    pub fn dock_windows_for_app_into(&self, app_id: &str, out: &mut Vec<HostWindowId>) {
+        out.clear();
+        for &id in &self.z_order {
+            if self.window(id).is_some_and(|w| {
+                w.app_id == app_id && !matches!(w.kind, WindowKind::Popup | WindowKind::Tooltip)
+            }) {
+                out.push(id);
+            }
+        }
+    }
+
     /// Returns the Dock-eligible windows (never popups or tooltips).
     pub fn dock_windows_for_app(&self, app_id: &str) -> Vec<HostWindowId> {
-        self.z_order
-            .iter()
-            .copied()
-            .filter(|&id| {
-                self.window(id).is_some_and(|w| {
-                    w.app_id == app_id && !matches!(w.kind, WindowKind::Popup | WindowKind::Tooltip)
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.dock_windows_for_app_into(app_id, &mut out);
+        out
     }
 
     /// Resolves ordinary Dock / Launcher activation for `app_id` across all workspaces.
@@ -381,32 +404,44 @@ impl ShellFocusState {
         };
         let app_id = run.app_id.clone();
         self.notifications.retain(|n| n.id != id);
-        self.notifications.push(NotificationBinding { id, run_id, app_id });
+        self.notifications
+            .push(NotificationBinding { id, run_id, app_id });
         true
     }
 
     pub fn click_notification(&mut self, id: NotificationId) -> NotificationClickResult {
-        let Some(binding) = self.notifications.iter().find(|n| n.id == id).cloned() else {
+        let Some(run_id) = self
+            .notifications
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.run_id)
+        else {
             return NotificationClickResult::Expired;
         };
-        if self.run(binding.run_id).is_none() {
+        if self.run(run_id).is_none() {
             self.notifications.retain(|n| n.id != id);
             return NotificationClickResult::Expired;
         }
         let mru_win = self.z_order.iter().rev().copied().find(|&wid| {
             self.window(wid).is_some_and(|w| {
-                w.run_id == binding.run_id && !matches!(w.kind, WindowKind::Popup | WindowKind::Tooltip)
+                w.run_id == run_id && !matches!(w.kind, WindowKind::Popup | WindowKind::Tooltip)
             })
         });
         let focused = mru_win.and_then(|wid| self.focus_window(wid));
         NotificationClickResult::ActivateRun {
-            run_id: binding.run_id,
+            run_id,
             window_id: focused,
         }
     }
 
-    /// Computes the immutable [`FocusSnapshot`] for the current input dispatch.
-    pub fn snapshot(&self, menu_rev: u64) -> FocusSnapshot {
+    fn resolve_focus_meta(
+        &self,
+    ) -> (
+        Option<HostWindowId>,
+        Option<HostWindowId>,
+        Option<&ManagedWindow>,
+        Option<MenuOwnerId>,
+    ) {
         let focused = self.z_order.iter().rev().copied().find(|&id| {
             self.window(id).is_some_and(|w| {
                 w.workspace == self.active_workspace && w.kind != WindowKind::Tooltip
@@ -414,8 +449,6 @@ impl ShellFocusState {
         });
         let effective = focused.map(|id| self.blocking_modal_for(id).unwrap_or(id));
         let eff_win = effective.and_then(|id| self.window(id));
-        let owning_run = eff_win.map(|w| w.run_id);
-        let run_meta = owning_run.and_then(|rid| self.run(rid));
         let menu_owner = eff_win.and_then(|w| {
             if w.is_guest {
                 None
@@ -428,6 +461,33 @@ impl ShellFocusState {
                 })
             }
         });
+        (focused, effective, eff_win, menu_owner)
+    }
+
+    /// Updates `out` in place with the current [`FocusSnapshot`], reusing `owning_app` and
+    /// `focused_label` `String` capacities for zero steady-state allocations.
+    pub fn snapshot_into(&self, menu_rev: u64, out: &mut FocusSnapshot) {
+        let (focused, effective, eff_win, menu_owner) = self.resolve_focus_meta();
+        let owning_run = eff_win.map(|w| w.run_id);
+        let run_meta = owning_run.and_then(|rid| self.run(rid));
+        out.focused_window = focused;
+        out.effective_target = effective;
+        out.owning_run = owning_run;
+        reuse_opt_string(&mut out.owning_app, eff_win.map(|w| w.app_id.as_str()));
+        reuse_opt_string(&mut out.focused_label, eff_win.map(|w| w.label.as_str()));
+        out.is_guest = eff_win.is_some_and(|w| w.is_guest);
+        out.menu_owner = menu_owner;
+        out.focus_gen = self.focus_gen;
+        out.menu_rev = menu_rev;
+        out.has_host_popover = self.has_host_popover;
+        out.capabilities = run_meta.map(|r| r.capabilities).unwrap_or_default();
+    }
+
+    /// Computes the immutable [`FocusSnapshot`] for the current input dispatch.
+    pub fn snapshot(&self, menu_rev: u64) -> FocusSnapshot {
+        let (focused, effective, eff_win, menu_owner) = self.resolve_focus_meta();
+        let owning_run = eff_win.map(|w| w.run_id);
+        let run_meta = owning_run.and_then(|rid| self.run(rid));
         FocusSnapshot {
             focused_window: focused,
             effective_target: effective,
@@ -446,10 +506,21 @@ impl ShellFocusState {
     /// Validates a delayed Global Bar menu click against the active owner, shell `focus_gen`,
     /// and Cranpose `menu_rev`. Rejects `A -> B -> A` stale clicks even if `menu_rev` stayed equal.
     pub fn validate_menu_click(&self, token: MenuClickToken, current_menu_rev: u64) -> bool {
-        let snap = self.snapshot(current_menu_rev);
-        snap.menu_owner == Some(token.owner)
-            && snap.focus_gen == token.focus_gen
-            && snap.menu_rev == token.menu_rev
+        let (_, _, _, menu_owner) = self.resolve_focus_meta();
+        menu_owner == Some(token.owner)
+            && self.focus_gen == token.focus_gen
+            && current_menu_rev == token.menu_rev
+    }
+}
+
+fn reuse_opt_string(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst, src) {
+        (Some(buf), Some(s)) => {
+            buf.clear();
+            buf.push_str(s);
+        }
+        (slot, Some(s)) => *slot = Some(String::from(s)),
+        (slot, None) => *slot = None,
     }
 }
 
@@ -511,7 +582,11 @@ impl KeyRecipientTracker {
     /// Resolves a key-down against `snap`, host global-shortcut policy, and focused `MenuBar`.
     pub fn on_key_down(&mut self, input: KeyDownInput, snap: &FocusSnapshot) -> KeyDownDecision {
         if input.is_repeat
-            && let Some((_, existing)) = self.held.iter().find(|(k, _)| *k == input.key_code).copied()
+            && let Some((_, existing)) = self
+                .held
+                .iter()
+                .find(|(k, _)| *k == input.key_code)
+                .copied()
         {
             return match existing {
                 KeyRecipient::HostIntercepted { one_shot: true } => KeyDownDecision::Swallow,
@@ -565,9 +640,14 @@ impl KeyRecipientTracker {
         }
     }
 
-    /// Releases every held key owned by `blurred` so the next focused window never sees a stray key-up.
-    pub fn release_for_blur(&mut self, blurred: HostWindowId) -> Vec<(u32, KeyRecipient)> {
-        let mut released = Vec::new();
+    /// Zero-allocation steady-state variant of [`Self::release_for_blur`] writing released keys
+    /// into caller-owned `out`.
+    pub fn release_for_blur_into(
+        &mut self,
+        blurred: HostWindowId,
+        out: &mut Vec<(u32, KeyRecipient)>,
+    ) {
+        out.clear();
         let mut i = 0;
         while i < self.held.len() {
             let matches = match self.held[i].1 {
@@ -575,18 +655,25 @@ impl KeyRecipientTracker {
                 KeyRecipient::HostIntercepted { .. } => false,
             };
             if matches {
-                released.push(self.held.swap_remove(i));
+                out.push(self.held.swap_remove(i));
             } else {
                 i += 1;
             }
         }
+    }
+
+    /// Releases every held key owned by `blurred` so the next focused window never sees a stray key-up.
+    pub fn release_for_blur(&mut self, blurred: HostWindowId) -> Vec<(u32, KeyRecipient)> {
+        let mut released = Vec::new();
+        self.release_for_blur_into(blurred, &mut released);
         released
     }
 
     /// Forgets the held keys of the desktop. Another user interface takes the keys now, so their
     /// releases do not come here. A guest still gets its releases from [`Self::release_for_blur`].
     pub fn forget_host_keys(&mut self) {
-        self.held.retain(|(_, recipient)| matches!(recipient, KeyRecipient::GuestWindow(_)));
+        self.held
+            .retain(|(_, recipient)| matches!(recipient, KeyRecipient::GuestWindow(_)));
     }
 
     fn record(&mut self, key_code: u32, recipient: KeyRecipient) {
@@ -731,7 +818,12 @@ pub fn decide_targeted_window_button(
         gate.suppress_button(button_bit);
         return TargetedButtonAction::Ignore;
     }
-    match gate.on_button(button_bit, pressed, has_grabbing_popup, target_is_grabbing_popup) {
+    match gate.on_button(
+        button_bit,
+        pressed,
+        has_grabbing_popup,
+        target_is_grabbing_popup,
+    ) {
         GrabDismissOutcome::DismissAndConsumePress => TargetedButtonAction::DismissGrabbingPopups,
         GrabDismissOutcome::ConsumeRelease => TargetedButtonAction::ConsumeRelease,
         GrabDismissOutcome::Dispatch => {
@@ -834,82 +926,229 @@ fn direct_owner_of(win: &V2WindowEntry) -> Option<HostWindowId> {
     }
 }
 
-/// Captures the ordered owner chain of `focused` (nearest owner first) BEFORE removals are
-/// applied, with cycle protection so a malformed parent link never loops.
-pub fn capture_focused_owner_chain(
+const INLINE_WINDOW_SCRATCH: usize = 64;
+
+struct SmallHostIdBuf {
+    inline: [HostWindowId; INLINE_WINDOW_SCRATCH],
+    inline_len: usize,
+    spill: Vec<HostWindowId>,
+}
+
+impl SmallHostIdBuf {
+    const fn new() -> Self {
+        Self {
+            inline: [HostWindowId(0); INLINE_WINDOW_SCRATCH],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        self.spill.clear();
+    }
+
+    fn push(&mut self, id: HostWindowId) {
+        if self.inline_len < INLINE_WINDOW_SCRATCH {
+            self.inline[self.inline_len] = id;
+            self.inline_len += 1;
+        } else {
+            self.spill.push(id);
+        }
+    }
+
+    fn contains(&self, id: HostWindowId) -> bool {
+        self.inline[..self.inline_len].contains(&id) || self.spill.contains(&id)
+    }
+
+    fn last(&self) -> Option<HostWindowId> {
+        if !self.spill.is_empty() {
+            self.spill.last().copied()
+        } else if self.inline_len > 0 {
+            Some(self.inline[self.inline_len - 1])
+        } else {
+            None
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = HostWindowId> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .copied()
+            .chain(self.spill.iter().copied())
+    }
+
+    fn copy_to_vec(&self, out: &mut Vec<HostWindowId>) {
+        out.clear();
+        out.extend_from_slice(&self.inline[..self.inline_len]);
+        out.extend_from_slice(&self.spill);
+    }
+}
+
+fn entry_visible(w: &V2WindowEntry, exclude_hidden_all: bool, skip_session: Option<u64>) -> bool {
+    (!exclude_hidden_all || !w.hidden) && skip_session.is_none_or(|sid| w.session_id != sid)
+}
+
+fn find_v2_entry(
+    windows: &[V2WindowEntry],
+    id: HostWindowId,
+    exclude_hidden_all: bool,
+    skip_session: Option<u64>,
+) -> Option<(usize, &V2WindowEntry)> {
+    windows
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.host_id == id && entry_visible(w, exclude_hidden_all, skip_session))
+}
+
+fn collect_owner_chain(
     windows: &[V2WindowEntry],
     focused: Option<HostWindowId>,
-) -> Vec<HostWindowId> {
+    exclude_hidden_all: bool,
+    skip_session: Option<u64>,
+    visited: &mut SmallHostIdBuf,
+    chain: &mut SmallHostIdBuf,
+) {
+    visited.clear();
+    chain.clear();
     let Some(mut cur) = focused else {
-        return Vec::new();
+        return;
     };
-    let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
-    let mut chain = Vec::new();
     visited.push(cur);
     for _ in 0..windows.len() {
-        let Some(win) = windows.iter().find(|w| w.host_id == cur) else {
+        let Some((_, win)) = find_v2_entry(windows, cur, exclude_hidden_all, skip_session) else {
             break;
         };
         let Some(owner) = direct_owner_of(win) else {
             break;
         };
-        if visited.contains(&owner) {
+        if visited.contains(owner) {
             break;
         }
         visited.push(owner);
         chain.push(owner);
         cur = owner;
     }
+}
+
+/// Zero-allocation steady-state variant of [`capture_focused_owner_chain`] writing the ordered
+/// owner chain into caller-owned `out`.
+pub fn capture_focused_owner_chain_into(
+    windows: &[V2WindowEntry],
+    focused: Option<HostWindowId>,
+    out: &mut Vec<HostWindowId>,
+) {
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain = SmallHostIdBuf::new();
+    collect_owner_chain(windows, focused, false, None, &mut visited, &mut chain);
+    chain.copy_to_vec(out);
+}
+
+/// Captures the ordered owner chain of `focused` (nearest owner first) BEFORE removals are
+/// applied, with cycle protection so a malformed parent link never loops.
+pub fn capture_focused_owner_chain(
+    windows: &[V2WindowEntry],
+    focused: Option<HostWindowId>,
+) -> Vec<HostWindowId> {
+    let mut chain = Vec::new();
+    capture_focused_owner_chain_into(windows, focused, &mut chain);
     chain
+}
+
+fn top_owner_of(
+    windows: &[V2WindowEntry],
+    id: HostWindowId,
+    visited: &mut SmallHostIdBuf,
+    chain: &mut SmallHostIdBuf,
+) -> HostWindowId {
+    collect_owner_chain(windows, Some(id), false, None, visited, chain);
+    chain.last().unwrap_or(id)
+}
+
+/// Zero-allocation steady-state variant of [`window_group`] writing grouped window IDs into `out`.
+pub fn window_group_into(
+    windows: &[V2WindowEntry],
+    target: HostWindowId,
+    out: &mut Vec<HostWindowId>,
+) {
+    out.clear();
+    let Some(target) = windows.iter().find(|w| w.host_id == target) else {
+        return;
+    };
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain = SmallHostIdBuf::new();
+    let same_program =
+        |w: &V2WindowEntry| w.session_id == target.session_id && w.run_id == target.run_id;
+    let blocked = windows
+        .iter()
+        .any(|w| same_program(w) && w.modal_scope == ModalScope::Run(target.run_id));
+    let owner = top_owner_of(windows, target.host_id, &mut visited, &mut chain);
+    for w in windows {
+        if (blocked && same_program(w))
+            || top_owner_of(windows, w.host_id, &mut visited, &mut chain) == owner
+        {
+            out.push(w.host_id);
+        }
+    }
 }
 
 /// Returns the windows that leave the desktop and come back together with `target`: the owner
 /// at the top of its chain, and every dialog and menu that belongs to this owner. A dialog that
 /// blocks a whole program takes all windows of the program with it.
 pub fn window_group(windows: &[V2WindowEntry], target: HostWindowId) -> Vec<HostWindowId> {
-    let Some(target) = windows.iter().find(|w| w.host_id == target) else {
-        return Vec::new();
-    };
-    let top = |id| *capture_focused_owner_chain(windows, Some(id)).last().unwrap_or(&id);
-    let same_program =
-        |w: &V2WindowEntry| w.session_id == target.session_id && w.run_id == target.run_id;
-    let blocked = windows
-        .iter()
-        .any(|w| same_program(w) && w.modal_scope == ModalScope::Run(target.run_id));
-    let owner = top(target.host_id);
-    windows
-        .iter()
-        .filter(|w| top(w.host_id) == owner || (blocked && same_program(w)))
-        .map(|w| w.host_id)
-        .collect()
+    let mut out = Vec::new();
+    window_group_into(windows, target, &mut out);
+    out
 }
 
-/// Resolves the topmost active modal dialog blocking `target`, handling both window-scoped
-/// (`ModalScope::Window`) and session-isolated run-scoped (`ModalScope::Run`) modals while
-/// walking nested modal chains back-to-front in `windows` z-order with cycle protection.
-///
-/// Guarantees idempotence (`resolve_blocking_modal(w, resolve_blocking_modal(w, x)) ==
-/// resolve_blocking_modal(w, x)`): a run-scoped modal never redirects its own modal descendant
-/// back to itself, while a strictly higher stacked run-scoped modal still supersedes lower ones.
-/// A hidden dialog blocks no window.
-pub fn resolve_blocking_modal(
+fn resolve_blocking_modal_filtered(
     windows: &[V2WindowEntry],
     target: HostWindowId,
+    exclude_hidden_all: bool,
+    skip_session: Option<u64>,
 ) -> HostWindowId {
     let mut cur = target;
-    let mut visited = Vec::with_capacity(windows.len().min(8) + 1);
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain_visited = SmallHostIdBuf::new();
+    let mut cur_chain = SmallHostIdBuf::new();
     visited.push(cur);
+
     for _ in 0..windows.len() {
-        let Some(cur_win) = windows.iter().find(|w| w.host_id == cur) else {
+        let Some((_, cur_win)) = find_v2_entry(windows, cur, exclude_hidden_all, skip_session)
+        else {
             break;
         };
-        let cur_chain = capture_focused_owner_chain(windows, Some(cur));
+        collect_owner_chain(
+            windows,
+            Some(cur),
+            exclude_hidden_all,
+            skip_session,
+            &mut chain_visited,
+            &mut cur_chain,
+        );
+
+        let active_run_modal_idx = core::iter::once(cur)
+            .chain(cur_chain.iter())
+            .filter_map(|id| {
+                windows.iter().enumerate().find_map(|(idx, w)| {
+                    (w.host_id == id
+                        && entry_visible(w, exclude_hidden_all, skip_session)
+                        && w.session_id == cur_win.session_id
+                        && w.modal_scope == ModalScope::Run(cur_win.run_id))
+                    .then_some(idx)
+                })
+            })
+            .max();
+
         let next = windows
             .iter()
             .enumerate()
             .rev()
             .find(|&(cand_idx, cand)| {
-                if cand.hidden || visited.contains(&cand.host_id) {
+                if cand.hidden
+                    || !entry_visible(cand, exclude_hidden_all, skip_session)
+                    || visited.contains(cand.host_id)
+                {
                     return false;
                 }
                 match cand.modal_scope {
@@ -919,24 +1158,9 @@ pub fn resolve_blocking_modal(
                         if cand.session_id != cur_win.session_id || run != cur_win.run_id {
                             return false;
                         }
-                        // A run modal never redirects its own modal descendant back to itself.
-                        if cur_chain.contains(&cand.host_id) {
+                        if cur_chain.contains(cand.host_id) {
                             return false;
                         }
-                        // If `cur` itself or any ancestor on its owner chain is already a run
-                        // modal for `(session_id, run)`, only a strictly higher stacked run modal
-                        // supersedes it.
-                        let active_run_modal_idx = core::iter::once(cur)
-                            .chain(cur_chain.iter().copied())
-                            .filter_map(|id| {
-                                windows.iter().enumerate().find_map(|(idx, w)| {
-                                    (w.host_id == id
-                                        && w.session_id == cand.session_id
-                                        && w.modal_scope == ModalScope::Run(run))
-                                    .then_some(idx)
-                                })
-                            })
-                            .max();
                         match active_run_modal_idx {
                             Some(run_idx) => cand_idx > run_idx,
                             None => true,
@@ -952,6 +1176,96 @@ pub fn resolve_blocking_modal(
         cur = modal_id;
     }
     cur
+}
+
+/// Resolves the topmost active modal dialog blocking `target`, handling both window-scoped
+/// (`ModalScope::Window`) and session-isolated run-scoped (`ModalScope::Run`) modals while
+/// walking nested modal chains back-to-front in `windows` z-order with cycle protection.
+///
+/// Guarantees idempotence (`resolve_blocking_modal(w, resolve_blocking_modal(w, x)) ==
+/// resolve_blocking_modal(w, x)`): a run-scoped modal never redirects its own modal descendant
+/// back to itself, while a strictly higher stacked run-scoped modal still supersedes lower ones.
+/// A hidden dialog blocks no window.
+pub fn resolve_blocking_modal(windows: &[V2WindowEntry], target: HostWindowId) -> HostWindowId {
+    resolve_blocking_modal_filtered(windows, target, false, None)
+}
+
+fn resolve_v2_focus_after_sync_impl(
+    windows: &[V2WindowEntry],
+    skip_session: Option<u64>,
+    prev_focused: Option<HostWindowId>,
+    prev_owner_chain: &[HostWindowId],
+    newly_mapped: &[HostWindowId],
+) -> Option<HostWindowId> {
+    let prev_survives = prev_focused.is_some_and(|prev| {
+        find_v2_entry(windows, prev, true, skip_session)
+            .is_some_and(|(_, w)| is_v2_focus_eligible(w.kind))
+    });
+
+    if let Some(&new_id) = newly_mapped.iter().rev().find(|&&id| {
+        let Some((_, w)) = find_v2_entry(windows, id, true, skip_session) else {
+            return false;
+        };
+        match w.kind {
+            WindowKind::Normal => true,
+            WindowKind::Dialog => match w.modal_scope {
+                ModalScope::Window(owner) if owner != w.host_id => {
+                    prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
+                }
+                ModalScope::Run(run) => {
+                    let owner_matches = w.parent_host_id.is_some_and(|owner| {
+                        prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
+                    });
+                    let run_matches = prev_focused
+                        .into_iter()
+                        .chain(prev_owner_chain.iter().copied())
+                        .any(|anc| {
+                            find_v2_entry(windows, anc, true, skip_session).is_some_and(
+                                |(_, aw)| aw.session_id == w.session_id && aw.run_id == run,
+                            )
+                        });
+                    owner_matches || run_matches
+                }
+                _ => match w.parent_host_id.filter(|&p| p != w.host_id) {
+                    None => true,
+                    Some(owner) => prev_focused == Some(owner) || prev_owner_chain.contains(&owner),
+                },
+            },
+            WindowKind::Popup | WindowKind::Tooltip => false,
+        }
+    }) {
+        return Some(resolve_blocking_modal_filtered(
+            windows,
+            new_id,
+            true,
+            skip_session,
+        ));
+    }
+
+    let prev = prev_focused?;
+    if prev_survives {
+        return Some(resolve_blocking_modal_filtered(
+            windows,
+            prev,
+            true,
+            skip_session,
+        ));
+    }
+
+    for &owner in prev_owner_chain {
+        if find_v2_entry(windows, owner, true, skip_session)
+            .is_some_and(|(_, w)| is_v2_focus_eligible(w.kind))
+        {
+            return Some(resolve_blocking_modal_filtered(
+                windows,
+                owner,
+                true,
+                skip_session,
+            ));
+        }
+    }
+
+    topmost_v2_window_impl(windows, skip_session)
 }
 
 /// Resolves the next focused v2 [`HostWindowId`] after a batch sync of removals, metadata updates,
@@ -976,94 +1290,63 @@ pub fn resolve_v2_focus_after_sync(
     prev_owner_chain: &[HostWindowId],
     newly_mapped: &[HostWindowId],
 ) -> Option<HostWindowId> {
-    let windows = &shown_windows(windows);
-    let prev_survives = prev_focused.is_some_and(|prev| {
-        windows
-            .iter()
-            .any(|w| w.host_id == prev && is_v2_focus_eligible(w.kind))
-    });
+    resolve_v2_focus_after_sync_impl(windows, None, prev_focused, prev_owner_chain, newly_mapped)
+}
 
-    if let Some(&new_id) = newly_mapped.iter().rev().find(|&&id| {
-        let Some(w) = windows.iter().find(|w| w.host_id == id) else {
-            return false;
-        };
-        match w.kind {
-            WindowKind::Normal => true,
-            WindowKind::Dialog => match w.modal_scope {
-                ModalScope::Window(owner) if owner != w.host_id => {
-                    prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
-                }
-                ModalScope::Run(run) => {
-                    let owner_matches = w.parent_host_id.is_some_and(|owner| {
-                        prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
-                    });
-                    let run_matches = prev_focused
-                        .into_iter()
-                        .chain(prev_owner_chain.iter().copied())
-                        .any(|anc| {
-                            windows.iter().any(|aw| {
-                                aw.host_id == anc
-                                    && aw.session_id == w.session_id
-                                    && aw.run_id == run
-                            })
-                        });
-                    owner_matches || run_matches
-                }
-                _ => match w.parent_host_id.filter(|&p| p != w.host_id) {
-                    None => true,
-                    Some(owner) => {
-                        prev_focused == Some(owner) || prev_owner_chain.contains(&owner)
-                    }
-                },
-            },
-            WindowKind::Popup | WindowKind::Tooltip => false,
-        }
-    }) {
-        return Some(resolve_blocking_modal(windows, new_id));
-    }
-
-    let prev = prev_focused?;
-    if prev_survives {
-        return Some(resolve_blocking_modal(windows, prev));
-    }
-
-    for &owner in prev_owner_chain {
-        if windows
-            .iter()
-            .any(|w| w.host_id == owner && is_v2_focus_eligible(w.kind))
-        {
-            return Some(resolve_blocking_modal(windows, owner));
-        }
-    }
-
-    topmost_v2_window(windows)
+fn topmost_v2_window_impl(
+    windows: &[V2WindowEntry],
+    skip_session: Option<u64>,
+) -> Option<HostWindowId> {
+    let top = windows
+        .iter()
+        .rev()
+        .find(|w| entry_visible(w, true, skip_session) && is_v2_focus_eligible(w.kind))?;
+    Some(resolve_blocking_modal_filtered(
+        windows,
+        top.host_id,
+        true,
+        skip_session,
+    ))
 }
 
 /// Returns the highest window on the desktop that can take the focus, or the dialog that blocks it.
 pub fn topmost_v2_window(windows: &[V2WindowEntry]) -> Option<HostWindowId> {
-    let windows = &shown_windows(windows);
-    let top = windows.iter().rev().find(|w| is_v2_focus_eligible(w.kind))?;
-    Some(resolve_blocking_modal(windows, top.host_id))
+    topmost_v2_window_impl(windows, None)
 }
 
 /// Returns the window that a person means with a running program: the highest window of its guest
 /// on the desktop, or the highest one in the dock when all of them are there.
 pub fn window_of_session(windows: &[V2WindowEntry], session_id: u64) -> Option<HostWindowId> {
-    let mut own = windows
-        .iter()
-        .rev()
-        .filter(|w| w.session_id == session_id && is_v2_focus_eligible(w.kind));
-    let shown = own.clone().find(|w| !w.hidden);
-    shown.or_else(|| own.next()).map(|w| w.host_id)
+    let mut first_hidden = None;
+    for w in windows.iter().rev() {
+        if w.session_id == session_id && is_v2_focus_eligible(w.kind) {
+            if !w.hidden {
+                return Some(w.host_id);
+            }
+            if first_hidden.is_none() {
+                first_hidden = Some(w.host_id);
+            }
+        }
+    }
+    first_hidden
 }
 
 /// Returns true when `host_id` is the only ordinary window of its guest. A dialog, a tool window and
 /// a menu do not count. A window in the dock does.
 pub fn is_last_window(windows: &[V2WindowEntry], host_id: HostWindowId) -> bool {
-    let is_ordinary = |w: &&V2WindowEntry| matches!(w.kind, WindowKind::Normal) && w.parent_host_id.is_none();
-    let mut ordinary = windows.iter().filter(is_ordinary);
-    let Some(own) = ordinary.clone().find(|w| w.host_id == host_id) else { return false };
-    ordinary.all(|w| w.host_id == host_id || w.session_id != own.session_id)
+    let is_ordinary =
+        |w: &&V2WindowEntry| matches!(w.kind, WindowKind::Normal) && w.parent_host_id.is_none();
+    let Some(own) = windows
+        .iter()
+        .filter(is_ordinary)
+        .find(|w| w.host_id == host_id)
+    else {
+        return false;
+    };
+    windows
+        .iter()
+        .filter(is_ordinary)
+        .all(|w| w.host_id == host_id || w.session_id != own.session_id)
 }
 
 /// Puts the windows of closed guests into `away`, where they keep their places. They come back above
@@ -1075,16 +1358,61 @@ pub fn put_windows_away<T>(
     is_shown: impl Fn(&T) -> bool,
     is_closed: impl Fn(&T) -> bool,
 ) -> usize {
-    let back: Vec<T> = away.extract_if(.., |w| is_shown(w)).collect();
+    let orig_len = windows.len();
+    let mut count = 0usize;
+    windows.extend(away.extract_if(.., |w| is_shown(w)).inspect(|_| count += 1));
     away.retain(&is_closed);
-    away.extend(windows.extract_if(.., |w| !is_shown(w)).filter(&is_closed));
-    let count = back.len();
-    windows.extend(back);
+    away.extend(
+        windows
+            .extract_if(..orig_len, |w| !is_shown(w))
+            .filter(&is_closed),
+    );
     count
 }
 
-fn shown_windows(windows: &[V2WindowEntry]) -> Vec<V2WindowEntry> {
-    windows.iter().filter(|w| !w.hidden).cloned().collect()
+/// Zero-allocation steady-state variant of [`purge_v2_session_windows`] writing departed IDs into
+/// `removed_out` and avoiding any surviving `V2WindowEntry` clones.
+pub fn purge_v2_session_windows_into(
+    windows: &[V2WindowEntry],
+    prev_focused: Option<HostWindowId>,
+    departing_session_id: u64,
+    removed_out: &mut Vec<HostWindowId>,
+) -> Option<HostWindowId> {
+    removed_out.clear();
+    let mut visited = SmallHostIdBuf::new();
+    let mut chain = SmallHostIdBuf::new();
+    collect_owner_chain(windows, prev_focused, false, None, &mut visited, &mut chain);
+    let chain_slice: &[HostWindowId] = if chain.spill.is_empty() {
+        &chain.inline[..chain.inline_len]
+    } else {
+        // Rare >64-deep chain falls back via temporary stack-spilled slice view.
+        let mut tmp = Vec::with_capacity(chain.inline_len + chain.spill.len());
+        chain.copy_to_vec(&mut tmp);
+        for entry in windows {
+            if entry.session_id == departing_session_id {
+                removed_out.push(entry.host_id);
+            }
+        }
+        return resolve_v2_focus_after_sync_impl(
+            windows,
+            Some(departing_session_id),
+            prev_focused,
+            &tmp,
+            &[],
+        );
+    };
+    for entry in windows {
+        if entry.session_id == departing_session_id {
+            removed_out.push(entry.host_id);
+        }
+    }
+    resolve_v2_focus_after_sync_impl(
+        windows,
+        Some(departing_session_id),
+        prev_focused,
+        chain_slice,
+        &[],
+    )
 }
 
 /// Removes ONLY entries belonging to `departing_session_id` (including its top-level windows,
@@ -1097,33 +1425,60 @@ pub fn purge_v2_session_windows(
     prev_focused: Option<HostWindowId>,
     departing_session_id: u64,
 ) -> (Vec<HostWindowId>, Option<HostWindowId>) {
-    let prev_owner_chain = capture_focused_owner_chain(windows, prev_focused);
     let mut removed = Vec::new();
-    let mut surviving = Vec::with_capacity(windows.len());
-    for entry in windows {
-        if entry.session_id == departing_session_id {
-            removed.push(entry.host_id);
-        } else {
-            surviving.push(entry.clone());
-        }
-    }
     let next_focused =
-        resolve_v2_focus_after_sync(&surviving, prev_focused, &prev_owner_chain, &[]);
+        purge_v2_session_windows_into(windows, prev_focused, departing_session_id, &mut removed);
     (removed, next_focused)
 }
 
-fn truncate_dock_label(name: &str, max_chars: usize) -> String {
-    if name.chars().count() <= max_chars {
-        return String::from(name);
+fn write_truncated_dock_label_into(name: &str, max_chars: usize, out: &mut String) {
+    out.clear();
+    if name.chars().nth(max_chars).is_none() {
+        out.push_str(name);
+        return;
     }
     let keep = max_chars.saturating_sub(1);
-    let mut out: String = name.chars().take(keep).collect();
+    for ch in name.chars().take(keep) {
+        out.push(ch);
+    }
     out.push('…');
-    out
 }
 
-fn dock_badge_from_label(label: &str) -> String {
-    let mut out = String::new();
+fn truncated_label_eq(a: &str, b: &str, max_chars: usize) -> bool {
+    let a_over = a.chars().nth(max_chars).is_some();
+    let b_over = b.chars().nth(max_chars).is_some();
+    if !a_over && !b_over {
+        return a == b;
+    }
+    if max_chars == 0 {
+        return a_over == b_over;
+    }
+    let keep = max_chars - 1;
+    let mut ai = a.chars();
+    let mut bi = b.chars();
+    for i in 0..max_chars {
+        let ac = if a_over && i == keep {
+            Some('…')
+        } else {
+            ai.next()
+        };
+        let bc = if b_over && i == keep {
+            Some('…')
+        } else {
+            bi.next()
+        };
+        if ac != bc {
+            return false;
+        }
+        if ac.is_none() {
+            break;
+        }
+    }
+    true
+}
+
+fn write_dock_badge_into(label: &str, out: &mut String) {
+    out.clear();
     for word in label.split_whitespace() {
         if let Some(ch) = word.chars().find(|c| c.is_ascii_alphanumeric()) {
             out.push(ch.to_ascii_uppercase());
@@ -1142,10 +1497,158 @@ fn dock_badge_from_label(label: &str) -> String {
         }
     }
     if out.is_empty() {
-        String::from("APP")
-    } else {
-        out
+        out.push_str("APP");
     }
+}
+
+fn resolve_raw_dock_label<'a>(
+    w: &'a V2WindowEntry,
+    eligible: &[usize],
+    windows: &[V2WindowEntry],
+    self_idx: usize,
+) -> &'a str {
+    let app_trimmed = w.app_label.trim();
+    let title_trimmed = w.title.trim();
+    let same_app = !app_trimmed.is_empty()
+        && eligible.iter().enumerate().any(|(j, &w_idx)| {
+            j != self_idx
+                && windows[w_idx]
+                    .app_label
+                    .trim()
+                    .eq_ignore_ascii_case(app_trimmed)
+        });
+    if same_app && !title_trimmed.is_empty() {
+        title_trimmed
+    } else if !app_trimmed.is_empty() {
+        app_trimmed
+    } else if !title_trimmed.is_empty() {
+        title_trimmed
+    } else {
+        "App"
+    }
+}
+
+/// Zero-allocation steady-state variant of [`build_v2_dock_tasks`] updating `out` in place while
+/// reusing existing `V2DockTask` `String` capacities across frames.
+pub fn build_v2_dock_tasks_into(
+    windows: &[V2WindowEntry],
+    focused: Option<HostWindowId>,
+    max_chars: usize,
+    out: &mut Vec<V2DockTask>,
+) {
+    let mut inline_indices = [0usize; INLINE_WINDOW_SCRATCH];
+    let mut spill_indices: Vec<usize> = Vec::new();
+    let mut inline_len = 0usize;
+
+    for (idx, w) in windows.iter().enumerate() {
+        if !is_v2_dock_eligible(w) {
+            continue;
+        }
+        if spill_indices.is_empty() && inline_len < INLINE_WINDOW_SCRATCH {
+            inline_indices[inline_len] = idx;
+            inline_len += 1;
+        } else {
+            if spill_indices.is_empty() {
+                spill_indices.extend_from_slice(&inline_indices[..inline_len]);
+            }
+            spill_indices.push(idx);
+        }
+    }
+
+    let eligible: &mut [usize] = if spill_indices.is_empty() {
+        &mut inline_indices[..inline_len]
+    } else {
+        spill_indices.as_mut_slice()
+    };
+    eligible.sort_unstable_by_key(|&idx| windows[idx].host_id.0);
+
+    let mut visited = SmallHostIdBuf::new();
+    let mut focused_chain = SmallHostIdBuf::new();
+    if let Some(fid) = focused {
+        collect_owner_chain(
+            windows,
+            Some(fid),
+            false,
+            None,
+            &mut visited,
+            &mut focused_chain,
+        );
+    }
+
+    let task_count = eligible.len();
+    for (i, &win_idx) in eligible.iter().enumerate() {
+        let w = &windows[win_idx];
+        let raw_i = resolve_raw_dock_label(w, eligible, windows, i);
+        let effective_target_id = resolve_blocking_modal(windows, w.host_id);
+        let blocked_by_modal = effective_target_id != w.host_id;
+        let is_focused = focused == Some(w.host_id)
+            || focused_chain.contains(w.host_id)
+            || (blocked_by_modal && focused == Some(effective_target_id));
+
+        let mut collides = false;
+        let mut rank = 1usize;
+        for (j, &other_idx) in eligible.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let raw_j = resolve_raw_dock_label(&windows[other_idx], eligible, windows, j);
+            if raw_j == raw_i || truncated_label_eq(raw_j, raw_i, max_chars) {
+                collides = true;
+                if j < i {
+                    rank += 1;
+                }
+            }
+        }
+
+        if i == out.len() {
+            out.push(V2DockTask {
+                host_id: w.host_id,
+                effective_target_id,
+                app_label: String::new(),
+                title: String::new(),
+                dock_badge: String::new(),
+                dock_label: String::new(),
+                collides: false,
+                focused: false,
+                blocked_by_modal: false,
+            });
+        }
+        let task = &mut out[i];
+        task.host_id = w.host_id;
+        task.effective_target_id = effective_target_id;
+        task.app_label.clone_from(&w.app_label);
+        task.title.clone_from(&w.title);
+        task.collides = collides;
+        task.focused = is_focused;
+        task.blocked_by_modal = blocked_by_modal;
+
+        if collides {
+            task.dock_badge.clear();
+            let _ = write!(task.dock_badge, "#{rank}");
+            let suffix_chars = task.dock_badge.chars().count();
+            task.dock_label.clear();
+            if suffix_chars >= max_chars {
+                for ch in task.dock_badge.chars().take(max_chars) {
+                    task.dock_label.push(ch);
+                }
+            } else {
+                let keep = max_chars - suffix_chars;
+                for ch in raw_i.chars().take(keep) {
+                    task.dock_label.push(ch);
+                }
+                task.dock_label.push_str(&task.dock_badge);
+            }
+        } else {
+            let badge_src = if !w.app_label.trim().is_empty() {
+                w.app_label.as_str()
+            } else {
+                raw_i
+            };
+            write_dock_badge_into(badge_src, &mut task.dock_badge);
+            write_truncated_dock_label_into(raw_i, max_chars, &mut task.dock_label);
+        }
+    }
+    out.truncate(task_count);
 }
 
 /// Builds stable-ordered Dock task entries for ordinary top-level v2 windows, resolving each
@@ -1156,102 +1659,9 @@ pub fn build_v2_dock_tasks(
     focused: Option<HostWindowId>,
     max_chars: usize,
 ) -> Vec<V2DockTask> {
-    let mut eligible: Vec<&V2WindowEntry> = windows
-        .iter()
-        .filter(|w| is_v2_dock_eligible(w))
-        .collect();
-    eligible.sort_by_key(|w| w.host_id.0);
-
-    let mut focused_ancestors = Vec::new();
-    if let Some(fid) = focused {
-        focused_ancestors.push(fid);
-        focused_ancestors.extend(capture_focused_owner_chain(windows, Some(fid)));
-    }
-
-    let raw_labels: Vec<String> = eligible
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            let app_trimmed = w.app_label.trim();
-            let title_trimmed = w.title.trim();
-            let same_app_count = eligible
-                .iter()
-                .enumerate()
-                .filter(|(j, other)| {
-                    *j != i
-                        && !app_trimmed.is_empty()
-                        && other.app_label.trim().eq_ignore_ascii_case(app_trimmed)
-                })
-                .count();
-            if same_app_count > 0 && !title_trimmed.is_empty() {
-                String::from(title_trimmed)
-            } else if !app_trimmed.is_empty() {
-                String::from(app_trimmed)
-            } else if !title_trimmed.is_empty() {
-                String::from(title_trimmed)
-            } else {
-                String::from("App")
-            }
-        })
-        .collect();
-
-    let truncated: Vec<String> = raw_labels
-        .iter()
-        .map(|raw| truncate_dock_label(raw, max_chars))
-        .collect();
-
-    eligible
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            let effective_target_id = resolve_blocking_modal(windows, w.host_id);
-            let blocked_by_modal = effective_target_id != w.host_id;
-            let is_focused = focused_ancestors.contains(&w.host_id)
-                || (blocked_by_modal && focused == Some(effective_target_id));
-            let collides = eligible.iter().enumerate().any(|(j, _)| {
-                i != j && (raw_labels[j] == raw_labels[i] || truncated[j] == truncated[i])
-            });
-            let (dock_badge, dock_label) = if collides {
-                // Assign a deterministic 1-based ordinal among colliding tasks (sorted by host_id)
-                // so labels remain distinct and strictly fit within `max_chars` even for large IDs.
-                let rank = eligible[..=i]
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, _)| {
-                        raw_labels[*j] == raw_labels[i] || truncated[*j] == truncated[i]
-                    })
-                    .count();
-                let suffix = alloc::format!("#{rank}");
-                let suffix_chars = suffix.chars().count();
-                let dock_label = if suffix_chars >= max_chars {
-                    suffix.chars().take(max_chars).collect()
-                } else {
-                    let keep = max_chars - suffix_chars;
-                    let prefix: String = raw_labels[i].chars().take(keep).collect();
-                    alloc::format!("{prefix}{suffix}")
-                };
-                (suffix, dock_label)
-            } else {
-                let badge_src = if !w.app_label.trim().is_empty() {
-                    w.app_label.as_str()
-                } else {
-                    raw_labels[i].as_str()
-                };
-                (dock_badge_from_label(badge_src), truncated[i].clone())
-            };
-            V2DockTask {
-                host_id: w.host_id,
-                effective_target_id,
-                app_label: w.app_label.clone(),
-                title: w.title.clone(),
-                dock_badge,
-                dock_label,
-                collides,
-                focused: is_focused,
-                blocked_by_modal,
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    build_v2_dock_tasks_into(windows, focused, max_chars, &mut out);
+    out
 }
 
 /// Splits the programs between the dock and its overflow list.

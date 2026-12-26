@@ -186,6 +186,7 @@ pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_aux_hotpath;
 pub mod kernel_guest;
+pub mod kernel_mmio_snap_tls_hotpath;
 pub mod kernel_session_docs_hotpath;
 pub mod kernel_policy_tail_hotpath;
 pub mod kernel_wregs_gsp_nvbg_vrb_hotpath;

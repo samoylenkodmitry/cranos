@@ -10,8 +10,7 @@
 //!
 //! The copy lies in RAM. It can hold the logins of a person, so it goes to a disk only encrypted, see [`disk`].
 
-use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,6 +18,11 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::clock_rate::Moment;
 use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_tcp::LocalTcpServer;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    StoredGuestStatusView, disk_rev_tag_path, encode_hex_16_stack, push_own_disk_tag_into,
+    write_disk_rev_tag_into, write_prefixed_err_into, write_stored_guest_describe_into,
+    write_stored_guest_status_json_into,
+};
 use cranos_runtime::npt_plan::PAGE_2M;
 use cranos_runtime::page_copies::PageSet;
 use cranos_runtime::virtual_nvme::{FrozenCowLayer, VirtualNvme};
@@ -106,12 +110,21 @@ pub(super) fn source_of(
             return Err(String::from("only a guest with one own disk can be stored"));
         };
         let sum = sha256_bytes(bytes);
-        own_disks += &format!("{name} {:016x} ", u64::from_be_bytes(core::array::from_fn(|i| sum[i])));
+        push_own_disk_tag_into(&mut own_disks, name, &sum);
     }
-    let stamp = stamp.map_err(|err| format!("the disk {path} has no stamp: {err}"))?;
+    let stamp = stamp.map_err(|err| {
+        let mut msg = String::with_capacity(28 + path.len() + err.len());
+        msg.push_str("the disk ");
+        msg.push_str(path);
+        msg.push_str(" has no stamp: ");
+        msg.push_str(&err);
+        msg
+    })?;
+    let mut disk_rev_tag = String::new();
+    write_disk_rev_tag_into(&mut disk_rev_tag, &own_disks, path, &stamp);
     Ok(WinSourceFingerprint {
         firmware_sha256: sha256_bytes(firmware),
-        disk_rev_tag: format!("{own_disks}{path} {stamp}"),
+        disk_rev_tag,
         total_sectors: *total_sectors,
         mem_mib: (ram_bytes >> 20) as u32,
         guest_layout_version: WIN_GUEST_LAYOUT_VERSION,
@@ -137,7 +150,9 @@ fn disk_stamp(disk: usize) -> Result<String, String> {
         sums.extend(crate::ntfs::restart_pages(disk, start).unwrap_or_default());
     }
     let sum = sha256_bytes(&sums);
-    Ok(format!("{:032x}", u128::from_be_bytes(core::array::from_fn(|i| sum[i]))))
+    let head: [u8; 16] = core::array::from_fn(|i| sum[i]);
+    let hex = encode_hex_16_stack(&head);
+    Ok(String::from(core::str::from_utf8(&hex).unwrap_or("")))
 }
 
 /// Returns the copy when it fits the wanted guest, or the reason why it does not fit.
@@ -158,7 +173,10 @@ pub(super) fn find(
         return Err(String::from("only one of them has a network card"));
     }
     if wish.processors.is_some_and(|count| count != copy.processors()) {
-        return Err(format!("the stored one has another number of processors: {}", copy.processors()));
+        let mut msg = String::new();
+        let count_s = copy.processors().to_string();
+        write_prefixed_err_into(&mut msg, "the stored one has another number of processors: ", &count_s);
+        return Err(msg);
     }
     let wanted = source_of(firmware, disk, ram_bytes)?;
     match copy.manifest.source.validate_for_restore(&wanted, false) {
@@ -167,16 +185,14 @@ pub(super) fn find(
             Ok(Some(copy))
         }
         Err(why) => {
-            let path = |source: &WinSourceFingerprint| {
-                source.disk_rev_tag.rsplit_once(' ').map(|(path, _)| String::from(path))
-            };
             // A changed disk never becomes the old one again.
             if matches!(why, WinSnapshotError::DiskRevisionMismatch | WinSnapshotError::DiskSizeMismatch)
-                && path(&copy.manifest.source) == path(&wanted)
+                && disk_rev_tag_path(&copy.manifest.source.disk_rev_tag)
+                    == disk_rev_tag_path(&wanted.disk_rev_tag)
             {
                 forget();
             }
-            Err(format!("{why}"))
+            Err(why.to_string())
         }
     }
 }
@@ -475,14 +491,16 @@ impl StoredGuest {
     }
 
     fn describe(&self) -> String {
-        format!(
-            "{} processors, {} MiB of {} MiB RAM, {} MiB changed on the disk {}",
+        let mut out = String::new();
+        write_stored_guest_describe_into(
+            &mut out,
             self.processors(),
-            self.ram.len() * 2,
+            self.ram.len(),
             self.manifest.source.mem_mib,
-            self.changed_pages() / 256,
-            self.manifest.source.disk_rev_tag,
-        )
+            self.changed_pages(),
+            &self.manifest.source.disk_rev_tag,
+        );
+        out
     }
 
     /// One number for all bytes of the copy. A test proves with it that no container writes here.
@@ -501,7 +519,9 @@ impl StoredGuest {
 }
 
 fn damaged(why: &'static str) -> String {
-    format!("the stored guest is damaged: {why}")
+    let mut out = String::new();
+    write_prefixed_err_into(&mut out, "the stored guest is damaged: ", why);
+    out
 }
 
 /// The part of a control block that holds the registers of the guest.
@@ -564,21 +584,25 @@ pub fn forget() -> bool {
 
 pub fn status_json(with_hash: bool) -> String {
     let copy = STORED.lock().clone();
-    let mut out = serde_json::json!({ "ok": true, "present": copy.is_some() });
-    if let (Some(copy), Some(out)) = (copy, out.as_object_mut()) {
-        out.insert(String::from("about"), serde_json::json!(copy.describe()));
-        out.insert(String::from("processors"), serde_json::json!(copy.processors()));
-        out.insert(String::from("ram_bytes"), serde_json::json!(copy.ram.len() as u64 * PAGE_2M));
-        out.insert(String::from("disk_bytes"), serde_json::json!(copy.changed_pages() as u64 * 4096));
-        out.insert(String::from("quiet"), serde_json::json!(copy.quiet));
-        out.insert(String::from("disk"), serde_json::json!(disk::state()));
-        let pages = copy.start_pages.lock().known().count();
-        out.insert(String::from("start_pages"), serde_json::json!(pages));
-        out.insert(String::from("starts"), serde_json::json!(copy.starts.load(Ordering::Relaxed)));
-        if with_hash {
-            let hash = copy.hash().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            out.insert(String::from("hash"), serde_json::json!(hash));
+    let mut out = String::with_capacity(if copy.is_some() { 384 } else { 32 });
+    match copy {
+        None => write_stored_guest_status_json_into(&mut out, None),
+        Some(copy) => {
+            let about = copy.describe();
+            let start_pages = copy.start_pages.lock().known().count();
+            let view = StoredGuestStatusView {
+                about: &about,
+                processors: copy.processors(),
+                ram_bytes: copy.ram.len() as u64 * PAGE_2M,
+                disk_bytes: copy.changed_pages() as u64 * 4096,
+                quiet: copy.quiet,
+                disk: disk::state(),
+                start_pages,
+                starts: copy.starts.load(Ordering::Relaxed),
+                hash: with_hash.then(|| copy.hash()),
+            };
+            write_stored_guest_status_json_into(&mut out, Some(&view));
         }
     }
-    format!("{out}\n")
+    out
 }

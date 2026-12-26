@@ -11,6 +11,7 @@ use super::device::{
 use crate::blk_channel::{ApBlkChannel, Reply, Request};
 use crate::guest_volume::Volume;
 use cranos_runtime::guest_mem::GuestMemTable;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{InlineBlkDescChain, InlineBlkId};
 use cranos_runtime::virtio_blk::{self, Descriptor, Disk, Header, Pace, Step};
 use cranos_runtime::vm_snapshot::VirtioDevSnapshot;
 
@@ -150,7 +151,7 @@ struct Active {
 pub(super) struct BlkDevice<'a> {
     pub dev: VirtioMmioDev,
     pub backing: BlkBacking<'a>,
-    id: Vec<u8>,
+    id: InlineBlkId,
     active: Option<Active>,
     pace: Pace,
     /// The queue can hold a request. The guest sends no other notification for it.
@@ -167,7 +168,7 @@ impl<'a> BlkDevice<'a> {
         Self {
             dev,
             backing,
-            id: [id.as_bytes(), &[0]].concat(),
+            id: InlineBlkId::new(id),
             active: None,
             pace: Pace::default(),
             unread: false,
@@ -263,7 +264,7 @@ impl<'a> BlkDevice<'a> {
     unsafe fn next(&mut self, mem: &GuestMemTable) -> Option<virtio_blk::Request> {
         let queue = &mut self.dev.queues[0];
         let head = unsafe { queue.pop_avail(mem) }?;
-        let mut chain = Vec::new();
+        let mut chain = InlineBlkDescChain::new();
         let mut index = head;
         while chain.len() < QUEUE_SIZE as usize {
             let Some((addr, len, flags, next)) = (unsafe { queue.read_desc(mem, index) }) else {
@@ -280,7 +281,7 @@ impl<'a> BlkDevice<'a> {
             Some(Header { kind: mem.read_u32(addr)?, sector: mem.read_u64(addr.checked_add(8)?)? })
         };
         let exists = |addr, len| mem.layout().gpa_to_offset(addr, len).is_some();
-        Some(virtio_blk::Request::new(head, &chain, disk, header, exists))
+        Some(virtio_blk::Request::new(head, chain.as_slice(), disk, header, exists))
     }
 
     /// Returns `false` while the desktop core works on the request.
@@ -296,9 +297,9 @@ impl<'a> BlkDevice<'a> {
             } else {
                 let request = match step {
                     Step::Identify { len } => {
-                        let id = self.id[..self.id.len().min(len)].to_vec();
+                        let id = self.id.as_slice_bounded(len);
                         let len = id.len();
-                        let ok = unsafe { put(&active.request, &id, mem, ensure_ram) };
+                        let ok = unsafe { put(&active.request, id, mem, ensure_ram) };
                         active.request.advance(len, ok);
                         continue;
                     }

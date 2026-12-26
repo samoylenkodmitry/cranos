@@ -1,14 +1,17 @@
 //! Live bare-metal multi-head display topology manager backed by
 //! [`cranos_runtime::display_topology`] and read-only `gpu_bridge` display inventories.
 
-use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use cranos_runtime::display_topology::{
     ConnectedOutput, ConnectorMode, DisplayProfileStore, DisplayTopology, LayoutArrangement,
     MonitorConfigPatch, TopologyUpdate,
+};
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    clamp_scale_pct_u16, find_monitors_array_body, hz_to_refresh_mhz, next_json_monitor_object,
+    write_invalid_arrangement_err_into,
 };
 use cranos_runtime::kernel_policy_tail_hotpath::{
     DisplayTopologyStatusView, json_extract_i32, query_param, query_param_bool, query_param_i32,
@@ -149,7 +152,9 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
     };
     if let Some(arr_raw) = arr_opt {
         let Some(arr) = LayoutArrangement::parse(arr_raw) else {
-            return Err(format!("invalid display arrangement '{arr_raw}'"));
+            let mut msg = String::new();
+            write_invalid_arrangement_err_into(&mut msg, arr_raw);
+            return Err(msg);
         };
         update.arrangement = Some(arr);
     }
@@ -180,13 +185,13 @@ pub fn apply_http_update(query_path: &str, body: &str) -> Result<String, String>
     let vram_bytes = vram_arbiter::current_ui_vram_budget().total_vram_bytes;
     let topo =
         DisplayTopology::apply_update(&state.outputs, &mut state.store, &update, Some(vram_bytes))
-            .map_err(|e| format!("{e}"))?;
+            .map_err(|e| e.to_string())?;
     state.topology = Some(topo);
     Ok(format_state_json(state))
 }
 
 fn format_state_json(state: &KernelDisplayTopologyState) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(512);
     write_display_topology_status_json(
         &mut out,
         &DisplayTopologyStatusView {
@@ -211,11 +216,11 @@ fn parse_monitor_patch(query_path: &str, obj: &str, name: String) -> MonitorConf
         .or_else(|| {
             query_param_u32(query_path, "hz")
                 .or_else(|| tools::extract_json_u64(obj, "hz").map(|v| v as u32))
-                .map(|hz| hz.saturating_mul(1000))
+                .map(hz_to_refresh_mhz)
         });
     let scale_pct = query_param_u32(query_path, "scale_pct")
         .or_else(|| tools::extract_json_u64(obj, "scale_pct").map(|v| v as u32))
-        .map(|v| v.min(u16::MAX as u32) as u16);
+        .map(clamp_scale_pct_u16);
     let x = query_param_i32(query_path, "x").or_else(|| json_extract_i32(obj, "x"));
     let y = query_param_i32(query_path, "y").or_else(|| json_extract_i32(obj, "y"));
     let enabled = query_param_bool(query_path, "enabled")
@@ -238,31 +243,16 @@ fn parse_monitor_patch(query_path: &str, obj: &str, name: String) -> MonitorConf
 
 fn extract_json_monitor_patches(json: &str) -> Vec<MonitorConfigPatch> {
     let mut patches = Vec::new();
-    let Some(pos) = json.find("\"monitors\"") else {
+    let Some(mut slice) = find_monitors_array_body(json) else {
         return patches;
     };
-    let rest = &json[pos + "\"monitors\"".len()..];
-    let Some(open) = rest.find('[') else {
-        return patches;
-    };
-    let mut slice = &rest[open + 1..];
-    while let Some(obj_start) = slice.find('{') {
-        if let Some(arr_end) = slice.find(']')
-            && arr_end < obj_start
-        {
-            break;
-        }
-        let body = &slice[obj_start..];
-        let Some(obj_end) = body.find('}') else {
-            break;
-        };
-        let obj = &body[..=obj_end];
+    while let Some((obj, rest)) = next_json_monitor_object(slice) {
         if let Some(name) = tools::extract_json_str(obj, "name")
             .or_else(|| tools::extract_json_str(obj, "connector"))
         {
             patches.push(parse_monitor_patch("", obj, name));
         }
-        slice = &body[obj_end + 1..];
+        slice = rest;
     }
     patches
 }

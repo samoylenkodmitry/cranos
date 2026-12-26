@@ -11,7 +11,6 @@
 //! A copy without a free place stays where it is, and CranOS tries it again after the next change of the store. A
 //! save ends this work. It begins again with the first old copy, and each try takes a new key.
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -21,6 +20,9 @@ use core::task::{Context, Poll, Waker};
 
 use cranos_runtime::checkpoint;
 use cranos_runtime::kept_memory;
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    close_work_is_known, write_close_mark_text_into, write_close_open_copies_msg_into,
+};
 use cranos_runtime::packed_chunk::BLOCK;
 use cranos_runtime::sealed::{self, Block};
 use cranos_runtime::store_keys::{Found, Id, Kind};
@@ -71,8 +73,14 @@ fn store_now() -> Option<(u64, u64)> {
 fn due(key: Id) -> Option<u64> {
     let (number, changes) = store_now()?;
     let is_known = LOOKED.lock().as_ref().is_some_and(|looked| {
-        let is_done = looked.open.as_ref().is_some_and(Vec::is_empty);
-        (looked.number, looked.key) == (number, key) && (is_done || looked.changes == changes)
+        close_work_is_known(
+            looked.number,
+            looked.key == key,
+            looked.open.as_ref().is_some_and(Vec::is_empty),
+            looked.changes,
+            number,
+            changes,
+        )
     });
     (!is_known).then_some(number)
 }
@@ -90,8 +98,13 @@ fn ask<T>(question: impl FnOnce(&Id, &[SnapshotStoreSlot]) -> T) -> Option<T> {
 /// open, because their blocks become free later.
 pub(super) fn mark() -> Option<u64> {
     ask(|key, open| {
-        let open: Vec<_> = open.iter().map(|slot| (slot.offset, slot.generation)).collect();
-        kept_memory::mark(&format!("closed with {key:02x?} but not {open:?}"))
+        let mut text = String::with_capacity(96 + open.len() * 16);
+        write_close_mark_text_into(
+            &mut text,
+            key,
+            open.iter().map(|slot| (slot.offset, slot.generation)),
+        );
+        kept_memory::mark(&text)
     })
 }
 
@@ -122,13 +135,11 @@ pub fn progress() -> Option<(&'static str, String)> {
         ),
         Some(0) if wipe::is_due() => ("Working", "CranOS overwrites the old places of this memory.".into()),
         Some(0) => ("Encrypted", "The memory of all closed programs is encrypted.".into()),
-        Some(open) => (
-            "Not encrypted",
-            format!(
-                "Programs with memory that is not encrypted: {open}. CranOS has no free place for a new copy, or it \
-                 cannot read the old one. Start and close such a program, or quit it."
-            ),
-        ),
+        Some(open) => {
+            let mut msg = String::new();
+            write_close_open_copies_msg_into(&mut msg, open);
+            ("Not encrypted", msg)
+        }
     })
 }
 

@@ -5,13 +5,18 @@
 //! hardware recommendation presets as macOS `cranvr-app`.
 
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use std::net::Ipv4Addr;
 
 use cranos_runtime::audio::{AudioConfig, OutputSink};
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    vr_floor_height_cm_from_offset_mm, vr_scale_pct_from_f32, write_prefixed_err_into,
+    write_vr_desktop_label_into, write_vr_lan_label_into, write_vr_pairing_title_into,
+    write_vr_primary_display_label_into, write_vr_quest_headset_label_into,
+    write_vr_storage_detail_into,
+};
 use cranos_runtime::system_config::VrConfig;
 use cranos_runtime::vr_bus::Codec as BusCodec;
 use cranos_runtime::vr_presentation::{REFRESH_PRESETS, StreamPreferences};
@@ -82,7 +87,7 @@ pub fn load_vr_settings(sys_vr: &VrConfig) -> AppSettings {
     let mut settings = AppSettings::default();
     sync_stream_prefs_to_settings(sys_vr.stream, &mut settings);
     if sys_vr.floor_offset_mm != 0 {
-        settings.floor_height_cm = Some((175 + sys_vr.floor_offset_mm / 10).clamp(120, 220));
+        settings.floor_height_cm = Some(vr_floor_height_cm_from_offset_mm(sys_vr.floor_offset_mm));
     }
     settings
 }
@@ -93,8 +98,11 @@ pub fn save_vr_settings(settings: &AppSettings) -> Result<(), String> {
         .ok()
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let text = settings.file_text(existing.as_deref())?;
-    fat32::save(VR_SETTINGS_ESP_PATH, text.as_bytes())
-        .map_err(|e| format!("ESP CranVR settings write failed: {e}"))
+    fat32::save(VR_SETTINGS_ESP_PATH, text.as_bytes()).map_err(|e| {
+        let mut msg = String::new();
+        write_prefixed_err_into(&mut msg, "ESP CranVR settings write failed: ", e);
+        msg
+    })
 }
 
 /// Maps `AppSettings` stream preferences into CranOS's bare-metal `StreamPreferences`.
@@ -104,7 +112,7 @@ pub fn sync_settings_to_stream_prefs(settings: &AppSettings, prefs: &mut StreamP
     } else {
         120
     };
-    let pct = (settings.game_scale * 100.0 + 0.5).clamp(0.0, 255.0) as u8;
+    let pct = vr_scale_pct_from_f32(settings.game_scale);
     prefs.scale_pct = StreamPreferences::snap_scale_pct(pct);
     prefs.bitrate_mbps = if settings.mbps == 0 {
         None
@@ -232,15 +240,26 @@ pub fn build_app_model(
         {
             String::from(live_name)
         } else {
-            format!("Quest Headset ({})", &hex[..hex.len().min(8)])
+            let mut label = String::new();
+            write_vr_quest_headset_label_into(&mut label, &hex);
+            label
         };
         paired.push(PairedHeadset { key: hex, name });
     }
 
     let recording_storage_detail = match vr_captures::active_storage_root() {
-        Some(root) => format!("Saves to {root}/Pictures/Screenshots & Videos/Recordings"),
+        Some(root) => {
+            let mut detail = String::new();
+            write_vr_storage_detail_into(&mut detail, &root);
+            detail
+        }
         None => String::from("RAM-only (no writable FAT32 storage with required free headroom)"),
     };
+
+    let mut desktop_label = String::new();
+    write_vr_desktop_label_into(&mut desktop_label, disp_w, disp_h);
+    let mut desktop_display_label = String::new();
+    write_vr_primary_display_label_into(&mut desktop_display_label, disp_w, disp_h);
 
     let mut model = AppModel {
         platform: HostPlatform::CranOs,
@@ -257,11 +276,8 @@ pub fn build_app_model(
         },
         game_program,
         game_drew_frame: rt.eye_frames_submitted > 0,
-        desktop: Some((
-            sess.desktop_enabled.unwrap_or(true),
-            format!("Bare-metal CranOS desktop ({disp_w}x{disp_h})"),
-        )),
-        desktop_display_label: format!("Primary desktop: {disp_w}x{disp_h} px"),
+        desktop: Some((sess.desktop_enabled.unwrap_or(true), desktop_label)),
+        desktop_display_label,
         desktop_windows,
         desktop_layout_controls: true,
         audio: Some((true, String::from("Bare-metal HDA & VR audio bus"))),
@@ -304,7 +320,9 @@ pub fn build_app_model(
         ..Default::default()
     };
     if let Some(ip) = model.lan.first() {
-        model.network.push(format!("Ethernet / LAN: {ip}:{DEFAULT_PORT}"));
+        let mut lan_label = String::new();
+        write_vr_lan_label_into(&mut lan_label, ip.octets(), DEFAULT_PORT);
+        model.network.push(lan_label);
     }
     model
 }
@@ -320,10 +338,12 @@ pub fn build_pages(
     if let Some((headset_name, code)) = pending_approval
         && let Some(play) = pages.iter_mut().find(|p| p.id == cranvr_host_core::pages::PLAY)
     {
+        let mut title = String::new();
+        write_vr_pairing_title_into(&mut title, headset_name, code);
         play.items.insert(
             0,
             Item::Buttons(Buttons {
-                title: format!("{headset_name} · Code {code}"),
+                title,
                 detail: String::from("Verify this code matches the headset before approving."),
                 hint: String::new(),
                 buttons: vec![

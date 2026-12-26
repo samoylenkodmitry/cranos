@@ -184,6 +184,7 @@ pub mod power_policy;
 pub mod old_memory;
 pub mod package_update_policy;
 pub mod packed_chunk;
+pub mod page_change;
 pub mod page_copies;
 pub mod prepare;
 pub mod print_spool_policy;

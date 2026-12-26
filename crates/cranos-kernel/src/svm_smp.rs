@@ -23,6 +23,7 @@ use cranos_runtime::frame_pool::SparseVmId;
 use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
+use cranos_runtime::page_change::{Changes, Inside};
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
@@ -266,6 +267,37 @@ fn format_exit_stats_json(stats: &AtomicExitStats, extra_ipi_skipped: u64) -> St
         stats.load(ExitStat::IpiSkipped).saturating_add(extra_ipi_skipped),
         stats.load(ExitStat::HaltWake),
     )
+}
+
+/// The waits for the processors inside a guest after a change of its page table. The start of a program begins
+/// a new count.
+struct PageWaits {
+    count: AtomicU64,
+    ticks: AtomicU64,
+    most: AtomicU64,
+}
+
+static PAGE_WAITS: PageWaits =
+    PageWaits { count: AtomicU64::new(0), ticks: AtomicU64::new(0), most: AtomicU64::new(0) };
+
+impl PageWaits {
+    fn reset(&self) {
+        for number in [&self.count, &self.ticks, &self.most] {
+            number.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn record(&self, ticks: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.ticks.fetch_add(ticks, Ordering::Relaxed);
+        self.most.fetch_max(ticks, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn page_waits_json() -> String {
+    let us = |ticks: &AtomicU64| ticks.load(Ordering::Relaxed).saturating_mul(1_000_000) / crate::cpu::tsc_hz().max(1);
+    let PageWaits { count, ticks, most } = &PAGE_WAITS;
+    format!("{{\"count\":{},\"us\":{},\"most_us\":{}}}", count.load(Ordering::Relaxed), us(ticks), us(most))
 }
 
 pub(crate) fn exit_stats_json() -> String {
@@ -512,7 +544,9 @@ struct VcpuNotify {
     sipi_vector: AtomicU32,
     ldr: AtomicU32,
     polling: AtomicBool,
+    /// The change of the page table that this processor saw in its slice. `u64::MAX` without a slice.
     seen_npt_gen: AtomicU64,
+    inside: Inside,
     irr: [AtomicU64; 4],
 }
 
@@ -524,6 +558,7 @@ impl VcpuNotify {
             ldr: AtomicU32::new(0),
             polling: AtomicBool::new(false),
             seen_npt_gen: AtomicU64::new(u64::MAX),
+            inside: Inside::new(),
             irr: [const { AtomicU64::new(0) }; 4],
         }
     }
@@ -1004,7 +1039,7 @@ pub(super) struct SmpShared<'a> {
     pub(crate) npt: SpinMutex<Option<NptTable>>,
     pub(crate) demand_bitmap: Option<Arc<DemandRamBitmap>>,
     pub(crate) cow_bitmap: Option<Arc<DemandRamBitmap>>,
-    pub(crate) npt_gen: AtomicU64,
+    npt_gen: Changes,
     has_deferred_frees: AtomicBool,
     deferred_frees: SpinMutex<Vec<(u64, u64)>>,
     /// The old timer of the guest will give an interrupt. vCPU 0 looks at it each millisecond.
@@ -1074,24 +1109,15 @@ impl<'a> SmpShared<'a> {
             if !need_cow && !need_demand {
                 return true;
             }
-            let mut upgraded = false;
-            let writable = {
-                let mut guard = self.npt.lock();
-                guard.as_mut().is_some_and(|npt| {
-                    npt.ensure_ram_range_writable_with(
-                        gpa,
-                        len,
-                        || self.alloc_sparse_frame(),
-                        || {
-                            upgraded = true;
-                        },
-                    ).is_ok()
-                })
-            };
-            if upgraded {
-                let _ = self.bump_npt_gen(u8::MAX);
-            }
-            return writable;
+            return self.npt.lock().as_mut().is_some_and(|npt| {
+                npt.ensure_ram_range_writable_with(
+                    gpa,
+                    len,
+                    || self.alloc_sparse_frame(),
+                    || _ = self.leave_old_pages(),
+                )
+                .is_ok()
+            });
         }
         if let Some(ref bm) = self.demand_bitmap
             && !bm.is_range_mapped(gpa, len)
@@ -1123,18 +1149,33 @@ impl<'a> SmpShared<'a> {
         }
     }
 
-    fn bump_npt_gen(&self, sender_vcpu: u8) -> u64 {
-        let new_gen = self.npt_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(slot_idx) = self.pooled_slot {
-            pool::wake_running_vm_vcpus(slot_idx, Some(sender_vcpu));
-        } else {
-            for i in 0..self.vcpu_count {
-                if i != sender_vcpu {
-                    crate::smp::wake_ap(self.notify[i as usize].host_apic_id.load(Ordering::Acquire));
-                }
-            }
-        }
-        new_gen
+    /// The caller took entries out of the page table. When this returns, no processor of the guest uses them.
+    /// The caller can hold `devices` and `npt`, because a processor inside the guest leaves without a lock.
+    fn leave_old_pages(&self) -> u64 {
+        let processors = &self.notify[..self.vcpu_count as usize];
+        // SAFETY: the instruction only reads the clock of this processor.
+        let clock = || unsafe { core::arch::x86_64::_rdtsc() };
+        let began = clock();
+        let change = self.npt_gen.leave_old(processors.iter().map(|processor| &processor.inside), |index| {
+            crate::smp::wake_ap(processors[index].host_apic_id.load(Ordering::Acquire));
+        });
+        PAGE_WAITS.record(clock().saturating_sub(began));
+        change
+    }
+
+    /// [`Self::leave_old_pages`] for a processor of the guest. It flushes its own TLB with its next run.
+    unsafe fn leave_old_pages_from(
+        &self,
+        vcpu_id: u8,
+        vmcb: u64,
+        flush: u8,
+        vmcb_clean: &mut u32,
+        local_npt_gen: &mut u64,
+    ) {
+        unsafe { wr_u8(vmcb, VMCB_TLB_CONTROL, flush) };
+        *vmcb_clean &= !VMCB_CLEAN_NP;
+        *local_npt_gen = self.leave_old_pages();
+        self.notify[vcpu_id as usize].seen_npt_gen.store(*local_npt_gen, Ordering::Release);
     }
 
     /// Queues sparse 2 MiB frames reclaimed via `virtio-balloon` to return to `FramePool`
@@ -1150,6 +1191,10 @@ impl<'a> SmpShared<'a> {
                 q.push((required_npt_gen, hpa));
             }
             self.has_deferred_frees.store(true, Ordering::SeqCst);
+        }
+        if self.pooled_slot.is_none() {
+            // A processor with its own core keeps its slice while it sleeps. It must see the change first.
+            self.wake_all_aps();
         }
         self.drain_deferred_frees();
     }
@@ -1759,7 +1804,7 @@ impl VcpuExecContext {
                 );
             }
         }
-        self.local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
+        self.local_npt_gen = shared.npt_gen.newest();
         self.vmcb_asid = self.asid.max(1);
         self.vmcb_clean = 0;
         self.initialized = true;
@@ -1831,7 +1876,7 @@ impl VcpuExecContext {
                 now_tsc,
             );
         }
-        ctx.local_npt_gen = shared.npt_gen.load(Ordering::Acquire);
+        ctx.local_npt_gen = shared.npt_gen.newest();
         ctx.vmcb_asid = ctx.asid.max(1);
         ctx.vmcb_clean = 0;
         ctx.initialized = true;
@@ -1915,6 +1960,7 @@ pub(super) unsafe fn run_vcpu_slice(
             }
         }
         vc.last_host_apic_id = ap.host_apic_id;
+        notify.host_apic_id.store(ap.host_apic_id, Ordering::Release);
     }
     if ap.last_vmcb_pa != v {
         vc.vmcb_clean = 0;
@@ -1960,7 +2006,7 @@ pub(super) unsafe fn run_vcpu_slice(
 
     unsafe {
         while !shared.stop.load(Ordering::Acquire) {
-            let cur_gen = shared.npt_gen.load(Ordering::SeqCst);
+            let cur_gen = shared.npt_gen.newest();
             if cur_gen != local_npt_gen {
                 wr_u8(v, VMCB_TLB_CONTROL, 1);
                 vmcb_clean &= !VMCB_CLEAN_NP;
@@ -2098,22 +2144,20 @@ pub(super) unsafe fn run_vcpu_slice(
                     if dev.mmio_bus.venus_grant().is_some() {
                         let mut npt_guard = shared.npt.lock();
                         if let Some(npt) = npt_guard.as_mut() {
-                            let mut flushed = false;
                             let _ = dev.mmio_bus.pump_venus_completions(
                                 npt,
                                 || {
-                                    flushed = true;
-                                    wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                    vmcb_clean &= !VMCB_CLEAN_NP;
+                                    shared.leave_old_pages_from(
+                                        vcpu_id,
+                                        v,
+                                        1,
+                                        &mut vmcb_clean,
+                                        &mut local_npt_gen,
+                                    );
                                 },
                                 || shared.alloc_sparse_frame(),
                                 &shared.mem,
                             );
-                            if flushed {
-                                let new_gen = shared.bump_npt_gen(vcpu_id);
-                                local_npt_gen = new_gen;
-                                notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                            }
                         }
                     }
                     // Deliver legacy PIT IRQ 0 and PIC device IRQs when EVENTINJ is still empty.
@@ -2194,7 +2238,7 @@ pub(super) unsafe fn run_vcpu_slice(
                     let check_wake = |ts: u64| -> bool {
                         notify.has_any_irr()
                             || vlapic.timer_due(ts)
-                            || shared.npt_gen.load(Ordering::Acquire) != local_npt_gen
+                            || shared.npt_gen.newest() != local_npt_gen
                             || (vcpu_id == 0
                                 && (((shared.direct_gpu || shared.gpu_service_ctrl)
                                     && crate::idt::has_gpu_msi_pending())
@@ -2330,17 +2374,6 @@ pub(super) unsafe fn run_vcpu_slice(
                 halted = false;
             }
 
-            let cur_gen = shared.npt_gen.load(Ordering::SeqCst);
-            if cur_gen != local_npt_gen {
-                wr_u8(v, VMCB_TLB_CONTROL, 1);
-                vmcb_clean &= !VMCB_CLEAN_NP;
-                local_npt_gen = cur_gen;
-                notify.seen_npt_gen.store(cur_gen, Ordering::SeqCst);
-                if shared.has_deferred_frees.load(Ordering::SeqCst) {
-                    shared.drain_deferred_frees();
-                }
-            }
-
             sync_ap_host_timer(
                 vlapic,
                 now,
@@ -2351,6 +2384,13 @@ pub(super) unsafe fn run_vcpu_slice(
                 pool_ap_idx.is_some(),
                 &mut host_timer,
             );
+            // Another processor waits from here to `leave`, so nothing between them takes a lock.
+            let pages_changed = notify.inside.enter(&shared.npt_gen, &mut local_npt_gen);
+            if pages_changed {
+                wr_u8(v, VMCB_TLB_CONTROL, 1);
+                vmcb_clean &= !VMCB_CLEAN_NP;
+                notify.seen_npt_gen.store(local_npt_gen, Ordering::SeqCst);
+            }
             wr_u32(v, VMCB_CLEAN, if vmcb_clean_supported { vmcb_clean } else { 0 });
             run_vmrun_with_state(
                 v,
@@ -2361,6 +2401,10 @@ pub(super) unsafe fn run_vcpu_slice(
                 host_xsave,
                 guest_xcr0,
             );
+            notify.inside.leave();
+            if pages_changed && shared.has_deferred_frees.load(Ordering::SeqCst) {
+                shared.drain_deferred_frees();
+            }
             wr_u8(v, VMCB_TLB_CONTROL, 0);
             vmcb_clean = VMCB_CLEAN_ALL;
 
@@ -2645,18 +2689,15 @@ pub(super) unsafe fn run_vcpu_slice(
                                         let prev_syncs = pci.npt_sync_count();
                                         let mut npt_guard = shared.npt.lock();
                                         let res = if let Some(npt) = npt_guard.as_mut() {
-                                            let mut flushed = false;
-                                            let out = pci.io_write(port, width, rax as u32, npt, || {
-                                                flushed = true;
-                                                wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                                vmcb_clean &= !VMCB_CLEAN_NP;
-                                            });
-                                            if flushed {
-                                                let new_gen = shared.bump_npt_gen(vcpu_id);
-                                                local_npt_gen = new_gen;
-                                                notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                                            }
-                                            out
+                                            pci.io_write(port, width, rax as u32, npt, || {
+                                                shared.leave_old_pages_from(
+                                                    vcpu_id,
+                                                    v,
+                                                    1,
+                                                    &mut vmcb_clean,
+                                                    &mut local_npt_gen,
+                                                );
+                                            })
                                         } else {
                                             Ok(false)
                                         };
@@ -2730,7 +2771,6 @@ pub(super) unsafe fn run_vcpu_slice(
                     if let Some(ref demand_bm) = shared.demand_bitmap
                         && let Some(ram_off) = shared.mem.layout().gpa_to_offset(exit_info2, 1)
                     {
-                        let mut cow_upgraded = false;
                         let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
                         let handled = if (exit_info1 & 0x03) == 0x03 {
                             let cow_src = shared
@@ -2751,15 +2791,17 @@ pub(super) unsafe fn run_vcpu_slice(
                                         );
                                         let commit = shared.npt.lock().as_mut().map(|npt| {
                                             npt.commit_cow_frame(exit_info2, dst_hpa, || {
-                                                wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
-                                                vmcb_clean &= !VMCB_CLEAN_NP;
+                                                shared.leave_old_pages_from(
+                                                    vcpu_id,
+                                                    v,
+                                                    flush_ctrl,
+                                                    &mut vmcb_clean,
+                                                    &mut local_npt_gen,
+                                                );
                                             })
                                         });
                                         match commit {
-                                            Some(Ok(true)) => {
-                                                cow_upgraded = true;
-                                                true
-                                            }
+                                            Some(Ok(true)) => true,
                                             Some(Ok(false)) => {
                                                 shared.free_sparse_frame(dst_hpa);
                                                 wr_u8(v, VMCB_TLB_CONTROL, flush_ctrl);
@@ -2847,11 +2889,6 @@ pub(super) unsafe fn run_vcpu_slice(
                                 false
                             }
                         };
-                        if cow_upgraded {
-                            let new_gen = shared.bump_npt_gen(vcpu_id);
-                            local_npt_gen = new_gen;
-                            notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                        }
                         if handled {
                             continue;
                         }
@@ -2911,8 +2948,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             let prev_syncs = pci.npt_sync_count();
                             let mut npt_guard = shared.npt.lock();
                             let ilen = if let Some(npt) = npt_guard.as_mut() {
-                                let mut flushed = false;
-                                let res = crate::svm_mmio::emulate_npf_access(
+                                crate::svm_mmio::emulate_npf_access(
                                     &shared.mem,
                                     cr3,
                                     rip,
@@ -2929,9 +2965,13 @@ pub(super) unsafe fn run_vcpu_slice(
                                             }
                                             if pci
                                                 .mmio_write(addr, width, val, npt, || {
-                                                    flushed = true;
-                                                    wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                                    vmcb_clean &= !VMCB_CLEAN_NP;
+                                                    shared.leave_old_pages_from(
+                                                        vcpu_id,
+                                                        v,
+                                                        1,
+                                                        &mut vmcb_clean,
+                                                        &mut local_npt_gen,
+                                                    );
                                                 })
                                                 .is_err()
                                             {
@@ -2941,13 +2981,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                             Some(0)
                                         }
                                     },
-                                );
-                                if flushed {
-                                    let new_gen = shared.bump_npt_gen(vcpu_id);
-                                    local_npt_gen = new_gen;
-                                    notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                                }
-                                res
+                                )
                             } else {
                                 None
                             };
@@ -2997,22 +3031,20 @@ pub(super) unsafe fn run_vcpu_slice(
                             if dev.mmio_bus.venus_grant().is_some() {
                                 let mut npt_guard = shared.npt.lock();
                                 if let Some(npt) = npt_guard.as_mut() {
-                                    let mut flushed = false;
                                     let _ = dev.mmio_bus.pump_venus_completions(
                                         npt,
                                         || {
-                                            flushed = true;
-                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                            vmcb_clean &= !VMCB_CLEAN_NP;
+                                            shared.leave_old_pages_from(
+                                                vcpu_id,
+                                                v,
+                                                1,
+                                                &mut vmcb_clean,
+                                                &mut local_npt_gen,
+                                            );
                                         },
                                         || shared.alloc_sparse_frame(),
                                         &shared.mem,
                                     );
-                                    if flushed {
-                                        let new_gen = shared.bump_npt_gen(vcpu_id);
-                                        local_npt_gen = new_gen;
-                                        notify.seen_npt_gen.store(new_gen, Ordering::Release);
-                                    }
                                 }
                             }
                             let mut deferred_reclaim: Option<(u64, Vec<u64>)> = None;
@@ -3022,20 +3054,23 @@ pub(super) unsafe fn run_vcpu_slice(
                                     let mut flushed = false;
                                     let mut reclaimed_hpas = Vec::new();
                                     for chunk_gpa in dev.mmio_bus.drain_balloon_reclaims() {
-                                        if let Some(hpa) = npt.reclaim_demand_chunk(chunk_gpa, || {
-                                            flushed = true;
-                                            wr_u8(v, VMCB_TLB_CONTROL, 1);
-                                            vmcb_clean &= !VMCB_CLEAN_NP;
-                                        }) {
+                                        if let Some(hpa) =
+                                            npt.reclaim_demand_chunk(chunk_gpa, || flushed = true)
+                                        {
                                             reclaimed_hpas.push(hpa);
                                         }
                                     }
+                                    // One wait serves all pieces. Until then `npt` keeps each new use out.
                                     if flushed {
-                                        let new_gen = shared.bump_npt_gen(vcpu_id);
-                                        local_npt_gen = new_gen;
-                                        notify.seen_npt_gen.store(new_gen, Ordering::Release);
+                                        shared.leave_old_pages_from(
+                                            vcpu_id,
+                                            v,
+                                            1,
+                                            &mut vmcb_clean,
+                                            &mut local_npt_gen,
+                                        );
                                         if !reclaimed_hpas.is_empty() {
-                                            deferred_reclaim = Some((new_gen, reclaimed_hpas));
+                                            deferred_reclaim = Some((local_npt_gen, reclaimed_hpas));
                                         }
                                     }
                                 }
@@ -4356,6 +4391,7 @@ pub(crate) async fn run_smp_guest<'a>(
     match slot {
         SmpSlot::App(i) => {
             SMP_EXIT_STATS.reset();
+            PAGE_WAITS.reset();
             SMP_APP_BLK_CHANNELS[i].reset();
             SMP_APP_VOL_CHANNELS[i].reset();
         }
@@ -4432,7 +4468,7 @@ pub(crate) async fn run_smp_guest<'a>(
         npt: SpinMutex::new(args.npt),
         demand_bitmap,
         cow_bitmap,
-        npt_gen: AtomicU64::new(0),
+        npt_gen: Changes::new(),
         has_deferred_frees: AtomicBool::new(false),
         deferred_frees: SpinMutex::new(Vec::new()),
         vcpu0_pit_runs: AtomicBool::new(args.devices.pit_runs()),

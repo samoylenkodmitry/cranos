@@ -40,6 +40,12 @@ use cranos_runtime::kernel_services_hotpath::{
     write_driver_service_status_item_json, write_driver_service_stop_ok_json,
     write_driver_service_unknown_reply_json,
 };
+use cranos_runtime::kernel_vr_drv_build_desk_hotpath::{
+    format_driver_iommu_quarantine_detail, format_driver_service_fault_detail,
+    format_driver_service_stop_detail, format_service_instance_detail,
+    parse_driver_service_call_request, parse_driver_service_cancel_request,
+    parse_named_driver_request,
+};
 use cranos_runtime::worker::{DEFAULT_MEMORY_LIMIT, Workspace};
 
 use crate::driver_host::{
@@ -269,9 +275,10 @@ fn handle_iommu_fault_if_detected(svc: &mut ManagedService, name: &str, now_ns: 
             &manifest,
             false,
             Some(0xFE),
-            format!(
-                "quarantined on hardware IOMMU fault (evts={} revoked={} leaked={})",
-                snap.iommu_evt_count, snap.total_revoked, snap.leaked_bytes
+            format_driver_iommu_quarantine_detail(
+                snap.iommu_evt_count,
+                snap.total_revoked,
+                snap.leaked_bytes,
             ),
         );
     }
@@ -283,6 +290,7 @@ struct ServiceSupervisor {
     boot_queue: VecDeque<BootServiceTarget>,
     retired_replies: VecDeque<(String, ServiceReply)>,
     hex_scratch: Vec<u8>,
+    due_scratch: Vec<String>,
     rr_cursor: usize,
 }
 
@@ -293,6 +301,7 @@ impl ServiceSupervisor {
             boot_queue: VecDeque::new(),
             retired_replies: VecDeque::new(),
             hex_scratch: Vec::new(),
+            due_scratch: Vec::new(),
             rr_cursor: 0,
         }
     }
@@ -574,7 +583,7 @@ pub(crate) fn poll() -> bool {
                             &manifest,
                             true,
                             None,
-                            format!("persistent service started (instance={inst})"),
+                            format_service_instance_detail("persistent service started", inst),
                         );
                         busy = true;
                     }
@@ -605,18 +614,15 @@ pub(crate) fn poll() -> bool {
     }
 
     // 2. Collect due backoff restarts only when at least one service is due.
-    if sup
-        .services
-        .values()
-        .any(|s| s.running.is_none() && s.policy.restart_due(now_ns))
-    {
-        let due_names: Vec<String> = sup
-            .services
-            .iter()
-            .filter(|(_, s)| s.running.is_none() && s.policy.restart_due(now_ns))
-            .map(|(n, _)| n.clone())
-            .collect();
-        for name in due_names {
+    let mut due_names = core::mem::take(&mut sup.due_scratch);
+    due_names.clear();
+    for (n, s) in &sup.services {
+        if s.running.is_none() && s.policy.restart_due(now_ns) {
+            due_names.push(n.clone());
+        }
+    }
+    if !due_names.is_empty() {
+        for name in due_names.drain(..) {
             let expected = sup
                 .services
                 .get(&name)
@@ -670,6 +676,7 @@ pub(crate) fn poll() -> bool {
             }
         }
     }
+    sup.due_scratch = due_names;
 
     // 3. Round-robin step running services without allocating a key vector on every tick.
     let total = sup.services.len();
@@ -763,12 +770,12 @@ fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mu
                     &manifest,
                     false,
                     fault_vector,
-                    format!(
-                        "{reason}; revoked={} active_grants={} leaked={} state={}",
+                    format_driver_service_fault_detail(
+                        &reason,
                         snap.total_revoked,
                         snap.active_grants_after,
                         snap.leaked_bytes,
-                        svc.policy.state.as_str()
+                        svc.policy.state.as_str(),
                     ),
                 );
             }
@@ -822,7 +829,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
         &manifest,
         true,
         None,
-        format!("started persistent service (instance={instance_id})"),
+        format_service_instance_detail("started persistent service", instance_id),
     );
     kprintln!(
         "[driver] Persistent service '{}' rev={} started (instance={})",
@@ -845,12 +852,13 @@ pub fn start_json(body: &str) -> Result<String, String> {
 /// Stops a running or backoff-scheduled persistent Ring-3 driver service cleanly, revoking every
 /// capability grant and releasing all hardware leases and Ring-3 pages immediately.
 pub fn stop_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid service_stop JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("service_stop payload must be a JSON object"));
-    }
-    let name = driver_host::req_str(&parsed, "name")?;
+    let mut scratch = String::new();
+    let name = parse_named_driver_request(
+        body,
+        &mut scratch,
+        "invalid service_stop JSON",
+        "service_stop payload must be a JSON object",
+    )?;
 
     let mut sup = supervisor();
     let before_q = sup.boot_queue.len();
@@ -890,9 +898,13 @@ pub fn stop_json(body: &str) -> Result<String, String> {
             &manifest,
             true,
             None,
-            format!(
-                "stopped (was_running={was_running} cancelled_queued={cancelled_queued} revoked={} active_grants={} leaked={} state={final_state})",
-                snap.total_revoked, snap.active_grants_after, snap.leaked_bytes
+            format_driver_service_stop_detail(
+                was_running,
+                cancelled_queued,
+                snap.total_revoked,
+                snap.active_grants_after,
+                snap.leaked_bytes,
+                final_state,
             ),
         );
     }
@@ -930,14 +942,11 @@ pub fn stop_json(body: &str) -> Result<String, String> {
 
 /// Enqueues a live IPC request into a running persistent Ring-3 driver service without respawning.
 pub fn call_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid service_call JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from("service_call payload must be a JSON object"));
-    }
-    let name = driver_host::req_str(&parsed, "name")?;
-    let payload_text = driver_host::opt_str(&parsed, "payload")?;
-    let payload_hex = driver_host::opt_str(&parsed, "payload_hex")?;
+    let mut scratch = String::new();
+    let req = parse_driver_service_call_request(body, &mut scratch)?;
+    let name = req.name;
+    let payload_text = req.payload;
+    let payload_hex = req.payload_hex;
 
     let mut sup_guard = supervisor();
     let sup = &mut *sup_guard;
@@ -1021,17 +1030,10 @@ pub fn reply_json(name: &str, req_id: u64) -> String {
 
 /// Cancels a queued or in-flight IPC request on a running persistent Ring-3 driver service.
 pub fn cancel_call_json(body: &str) -> Result<String, String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid service_cancel_call JSON"))?;
-    if !parsed.is_object() {
-        return Err(String::from(
-            "service_cancel_call payload must be a JSON object",
-        ));
-    }
-    let name = driver_host::req_str(&parsed, "name")?;
-    let req_id = driver_host::opt_u64_absent_only(&parsed, "id")?
-        .or(driver_host::opt_u64_absent_only(&parsed, "req_id")?)
-        .ok_or_else(|| String::from("'id' or 'req_id' required"))?;
+    let mut scratch = String::new();
+    let req = parse_driver_service_cancel_request(body, &mut scratch)?;
+    let name = req.name;
+    let req_id = req.req_id;
     let mut sup = supervisor();
     let cancelled = sup
         .services
@@ -1044,14 +1046,23 @@ pub fn cancel_call_json(body: &str) -> Result<String, String> {
     Ok(out)
 }
 
-/// Formats JSON telemetry for all managed persistent Ring-3 driver services (called BEFORE
-/// acquiring `HOST` in `driver_host::status_json`).
-pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
+/// Returns active running persistent driver service count without serializing telemetry JSON.
+pub(crate) fn running_count_snapshot() -> usize {
+    supervisor().running_count()
+}
+
+/// Streams JSON telemetry array elements for all managed persistent Ring-3 driver services into
+/// `items_out` with zero per-service intermediate `String` or `Vec<String>` allocations.
+/// Called BEFORE acquiring `HOST` in `driver_host::status_json`.
+pub(crate) fn status_snapshot_into(items_out: &mut String) -> (usize, usize) {
     let sup = supervisor();
     let autostart_pending = sup.boot_queue.len();
     let running_count = sup.running_count();
-    let mut items = Vec::with_capacity(sup.services.len());
-    for s in sup.services.values() {
+    items_out.reserve(sup.services.len() * 384);
+    for (idx, s) in sup.services.values().enumerate() {
+        if idx > 0 {
+            items_out.push(',');
+        }
         let (
             running,
             instance_id,
@@ -1089,8 +1100,6 @@ pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
                 0,
             ),
         };
-        let err_len = s.last_error.as_deref().map_or(4, |e| e.len() + 2);
-        let mut item = String::with_capacity(384 + s.name.len() + err_len);
         write_driver_service_status_item_json(
             &DriverServiceStatusView {
                 name: &s.name,
@@ -1119,9 +1128,8 @@ pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
                 last_flr_ok: s.last_teardown.iommu_flr_ok,
                 last_error: s.last_error.as_deref(),
             },
-            &mut item,
+            items_out,
         );
-        items.push(item);
     }
-    (running_count, autostart_pending, items)
+    (running_count, autostart_pending)
 }

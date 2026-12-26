@@ -105,6 +105,7 @@ pub mod kernel_net_process_hotpath;
 pub mod kernel_services_hotpath;
 pub mod kernel_tail_apps_pol_hotpath;
 pub mod kernel_svm_smp_uefi_hotpath;
+pub mod kernel_vr_drv_build_desk_hotpath;
 pub mod ld_userdrv_zygote_hotpath;
 pub mod nvenc_bridge;
 pub mod nvgpu_host_hotpath;

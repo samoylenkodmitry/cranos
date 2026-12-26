@@ -181,6 +181,7 @@ pub mod packed_chunk;
 pub mod page_copies;
 pub mod prepare;
 pub mod print_spool_policy;
+pub mod proc_macro_sandbox;
 pub mod process;
 pub mod program_note;
 pub mod program_types;

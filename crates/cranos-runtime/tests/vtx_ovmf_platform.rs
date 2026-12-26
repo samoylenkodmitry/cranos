@@ -7,7 +7,6 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::virtual_nvme::{NvmeBackend, NvmeGuestMem};
 use cranos_runtime::vtx_ept::{
@@ -42,8 +41,6 @@ use cranos_runtime::win_platform::RtcUtc;
 
 struct CountingAlloc;
 
-static TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
-
 thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -54,12 +51,8 @@ static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed) {
-            let _ = TRACK_THIS_THREAD.try_with(|flag| {
-                if flag.get() {
-                    let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
@@ -72,7 +65,6 @@ unsafe impl GlobalAlloc for CountingAlloc {
 fn measure_allocs<F: FnOnce()>(f: F) -> usize {
     THREAD_ALLOC_COUNT.with(|c| c.set(0));
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
-    TRACKING_ACTIVE.store(true, Ordering::SeqCst);
     f();
     TRACK_THIS_THREAD.with(|flag| flag.set(false));
     THREAD_ALLOC_COUNT.with(|c| c.get())

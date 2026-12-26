@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
 use cranos_runtime::nvme_health_policy::{
@@ -11,21 +10,18 @@ use cranos_runtime::nvme_health_policy::{
 
 struct CountingAlloc;
 
-static THREAD_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static THREAD_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 std::thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static THREAD_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -34,12 +30,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                THREAD_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                THREAD_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = THREAD_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -420,8 +414,8 @@ fn adversarial_1200_probes_codec_tamper_and_zero_alloc_hot_path() {
     hot.ingest_smart_sample(NvmeSmartSample::healthy_default(DriveId(1), 1))
         .unwrap();
 
-    THREAD_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    THREAD_ALLOC_BYTES.store(0, Ordering::SeqCst);
+    THREAD_ALLOC_CALLS.with(|c| c.set(0));
+    THREAD_ALLOC_BYTES.with(|b| b.set(0));
     TRACK_THIS_THREAD.with(|active| active.set(true));
 
     for step in 0..5_000u64 {
@@ -435,12 +429,12 @@ fn adversarial_1200_probes_codec_tamper_and_zero_alloc_hot_path() {
 
     TRACK_THIS_THREAD.with(|active| active.set(false));
     assert_eq!(
-        THREAD_ALLOC_CALLS.load(Ordering::SeqCst),
+        THREAD_ALLOC_CALLS.with(Cell::get),
         0,
         "ingest_smart_sample hot path must allocate 0 bytes"
     );
     assert_eq!(
-        THREAD_ALLOC_BYTES.load(Ordering::SeqCst),
+        THREAD_ALLOC_BYTES.with(Cell::get),
         0,
         "ingest_smart_sample hot path must allocate 0 bytes"
     );

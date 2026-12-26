@@ -1,6 +1,5 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
 
 use cranos_runtime::proc_macro_sandbox::{
@@ -14,21 +13,18 @@ use cranos_runtime::proc_macro_sandbox::{
 
 struct CountingAlloc;
 
-static TRACKED_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static TRACKED_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
 std::thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static TRACKED_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static TRACKED_ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                TRACKED_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                TRACKED_ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = TRACKED_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = TRACKED_ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -37,12 +33,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        TRACK_THIS_THREAD.with(|active| {
-            if active.get() {
-                TRACKED_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
-                TRACKED_ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-        });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = TRACKED_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
+            let _ = TRACKED_ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -477,8 +471,8 @@ fn hot_path_zero_allocations_over_5000_io_and_cache_checks() {
 
     // Touch thread-local storage before activating strict zero-allocation tracking.
     TRACK_THIS_THREAD.with(|active| active.set(false));
-    let before_calls = TRACKED_ALLOC_CALLS.load(Ordering::SeqCst);
-    let before_bytes = TRACKED_ALLOC_BYTES.load(Ordering::SeqCst);
+    let before_calls = TRACKED_ALLOC_CALLS.with(Cell::get);
+    let before_bytes = TRACKED_ALLOC_BYTES.with(Cell::get);
 
     TRACK_THIS_THREAD.with(|active| active.set(true));
     let mut cache_hits = 0u32;
@@ -529,8 +523,8 @@ fn hot_path_zero_allocations_over_5000_io_and_cache_checks() {
     }
     TRACK_THIS_THREAD.with(|active| active.set(false));
 
-    let alloc_calls = TRACKED_ALLOC_CALLS.load(Ordering::SeqCst) - before_calls;
-    let alloc_bytes = TRACKED_ALLOC_BYTES.load(Ordering::SeqCst) - before_bytes;
+    let alloc_calls = TRACKED_ALLOC_CALLS.with(Cell::get) - before_calls;
+    let alloc_bytes = TRACKED_ALLOC_BYTES.with(Cell::get) - before_bytes;
     assert_eq!(cache_hits, 1_000);
     assert_eq!(
         alloc_calls, 0,

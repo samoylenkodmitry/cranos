@@ -1,6 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cranos_runtime::vtx_ept::{
@@ -45,8 +44,6 @@ use cranos_runtime::vtx_virtio_dual_os::{
 
 struct CountingAlloc;
 
-static TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
-
 thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -54,12 +51,8 @@ thread_local! {
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed) {
-            let _ = TRACK_THIS_THREAD.try_with(|flag| {
-                if flag.get() {
-                    let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
@@ -69,12 +62,8 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed) {
-            let _ = TRACK_THIS_THREAD.try_with(|flag| {
-                if flag.get() {
-                    let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
-                }
-            });
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -86,7 +75,6 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 fn measure_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
     THREAD_ALLOC_COUNT.with(|c| c.set(0));
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
-    TRACKING_ACTIVE.store(true, Ordering::SeqCst);
     let r = f();
     TRACK_THIS_THREAD.with(|flag| flag.set(false));
     (THREAD_ALLOC_COUNT.with(Cell::get), r)

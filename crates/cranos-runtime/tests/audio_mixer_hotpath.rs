@@ -1,7 +1,6 @@
 use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cranos_runtime::audio::FRAME_BYTES;
 use cranos_runtime::audio::mic::{MIC_CAPACITY_BYTES, MicBuffer};
@@ -11,15 +10,14 @@ struct CountingAllocator;
 
 thread_local! {
     static COUNT_HOT_ALLOCS: Cell<bool> = const { Cell::new(false) };
+    static HOT_ALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
+    static HOT_REALLOC_CALLS: Cell<usize> = const { Cell::new(0) };
 }
-
-static HOT_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
-static HOT_REALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            let _ = HOT_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
@@ -30,14 +28,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            let _ = HOT_ALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if COUNT_HOT_ALLOCS.try_with(Cell::get).unwrap_or(false) {
-            HOT_REALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+            let _ = HOT_REALLOC_CALLS.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -344,8 +342,8 @@ fn zero_heap_allocations_in_steady_state_mixing_and_mic() {
 
     // Ensure TLS gate slot is materialized before counting.
     COUNT_HOT_ALLOCS.with(|c| c.set(false));
-    HOT_ALLOC_CALLS.store(0, Ordering::SeqCst);
-    HOT_REALLOC_CALLS.store(0, Ordering::SeqCst);
+    HOT_ALLOC_CALLS.with(|c| c.set(0));
+    HOT_REALLOC_CALLS.with(|c| c.set(0));
     COUNT_HOT_ALLOCS.with(|c| c.set(true));
 
     for tick in 1..=10_000u64 {
@@ -363,12 +361,12 @@ fn zero_heap_allocations_in_steady_state_mixing_and_mic() {
 
     COUNT_HOT_ALLOCS.with(|c| c.set(false));
     assert_eq!(
-        HOT_ALLOC_CALLS.load(Ordering::SeqCst),
+        HOT_ALLOC_CALLS.with(Cell::get),
         0,
         "unexpected hot-path heap allocs"
     );
     assert_eq!(
-        HOT_REALLOC_CALLS.load(Ordering::SeqCst),
+        HOT_REALLOC_CALLS.with(Cell::get),
         0,
         "unexpected hot-path reallocs"
     );

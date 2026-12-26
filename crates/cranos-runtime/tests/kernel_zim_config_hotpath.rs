@@ -3,7 +3,6 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cranos_runtime::block_volume::Id;
@@ -38,11 +37,10 @@ use cranos_runtime::zim_core;
 
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static REALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static ALLOC_BYTES: Cell<usize> = const { Cell::new(0) };
 }
-
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static REALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
@@ -52,12 +50,10 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        COUNTING.with(|c| {
-            if c.get() {
-                ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-                ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-            }
-        });
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+            let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + layout.size()));
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -66,27 +62,25 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        COUNTING.with(|c| {
-            if c.get() {
-                REALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-                ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-            }
-        });
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            let _ = REALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
+            let _ = ALLOC_BYTES.try_with(|b| b.set(b.get() + new_size));
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
 fn measure_allocs<F: FnOnce()>(f: F) -> (usize, usize, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    REALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
+    REALLOC_COUNT.with(|c| c.set(0));
+    ALLOC_BYTES.with(|b| b.set(0));
     COUNTING.with(|c| c.set(true));
     f();
     COUNTING.with(|c| c.set(false));
     (
-        ALLOC_COUNT.load(Ordering::SeqCst),
-        REALLOC_COUNT.load(Ordering::SeqCst),
-        ALLOC_BYTES.load(Ordering::SeqCst),
+        ALLOC_COUNT.with(Cell::get),
+        REALLOC_COUNT.with(Cell::get),
+        ALLOC_BYTES.with(Cell::get),
     )
 }
 

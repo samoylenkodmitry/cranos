@@ -1,7 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_runtime::perf_profiler_policy::{
     AbabPair, AbabVerdict, CandidatePerfSample, DEFAULT_ABAB_MIN_EFFECT_PPM,
@@ -13,17 +12,15 @@ use cranos_runtime::perf_profiler_policy::{
 
 struct CountingAlloc;
 
-static TRACK_ALLOCS: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static IN_HOT_PATH: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
 fn record_if_hot_path() {
-    if TRACK_ALLOCS.load(Ordering::Acquire) && IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+    if IN_HOT_PATH.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -416,22 +413,19 @@ fn zero_heap_allocations_across_five_thousand_hot_path_iterations() {
     let mut blame = JankAttribution::default();
 
     // Prove the counting allocator actually catches a real heap allocation on this thread.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
     let canary = black_box(Box::new(0xDEAD_BEEFu64));
     drop(canary);
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
     assert!(
-        ALLOC_COUNT.load(Ordering::Acquire) >= 1,
+        ALLOC_COUNT.with(Cell::get) >= 1,
         "counting global allocator must observe intentional canary allocation"
     );
 
     // Now prove 5,000 hot-path record_span + attribute_jank_into + subsystem_stats calls allocate 0 bytes.
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
+    ALLOC_COUNT.with(|c| c.set(0));
     IN_HOT_PATH.with(|c| c.set(true));
-    TRACK_ALLOCS.store(true, Ordering::Release);
 
     for i in 0..5_000u64 {
         let sub = PerfSubsystem::ALL[(i as usize) % PerfSubsystem::ALL.len()];
@@ -451,9 +445,8 @@ fn zero_heap_allocations_across_five_thousand_hot_path_iterations() {
         }
     }
 
-    TRACK_ALLOCS.store(false, Ordering::Release);
     IN_HOT_PATH.with(|c| c.set(false));
-    let allocs = ALLOC_COUNT.load(Ordering::Acquire);
+    let allocs = ALLOC_COUNT.with(Cell::get);
     assert_eq!(
         allocs, 0,
         "hot path record_span + attribute_jank_into + subsystem_stats must perform 0 heap allocations"

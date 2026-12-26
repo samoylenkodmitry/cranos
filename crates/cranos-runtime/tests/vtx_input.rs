@@ -1,6 +1,5 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::vtx_devices::VtxDeviceBus;
 use cranos_runtime::vtx_input::{
@@ -36,8 +35,6 @@ use cranos_runtime::vtx_virtio::{
 
 struct CountingAlloc;
 
-static TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
-
 thread_local! {
     static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
     static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
@@ -48,9 +45,7 @@ static ALLOC: CountingAlloc = CountingAlloc;
 
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING_ACTIVE.load(Ordering::Relaxed)
-            && TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false)
-        {
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
             let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
@@ -245,12 +240,10 @@ fn virtio_input_config_queries_event_delivery_backpressure_and_zero_alloc_hotpat
     // Verify ZERO heap allocations during steady-state event push + split-virtqueue delivery!
     THREAD_ALLOC_COUNT.with(|c| c.set(0));
     TRACK_THIS_THREAD.with(|t| t.set(true));
-    TRACKING_ACTIVE.store(true, Ordering::SeqCst);
     assert!(inp.push_key(KEY_A, true));
     assert!(inp.push_abs_pointer(16_384, 8_192));
     let res =
         inp.deliver_pending_to_eventq(|g, d| mem_read(&ram, g, d), |g, s| mem_write(&ram, g, s));
-    TRACKING_ACTIVE.store(false, Ordering::SeqCst);
     TRACK_THIS_THREAD.with(|t| t.set(false));
     assert_eq!(THREAD_ALLOC_COUNT.with(Cell::get), 0);
 

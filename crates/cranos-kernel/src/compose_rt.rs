@@ -29,6 +29,15 @@ use crate::cranscript::{
     self, ScriptClosure, ScriptHost, ScriptProgram, Val, exec_program_hosted,
     invoke_closure_hosted, parse_program,
 };
+use cranos_runtime::compose_shell_files_hotpath::{
+    ComposeEasingKind, ComposeResizeDir, parse_compose_easing, parse_compose_resize_dir,
+    parse_compose_sensor_key, push_compose_action_line, write_compose_cell_key_into,
+    write_compose_check_ok_into, write_compose_invoke_action_result_into,
+    write_compose_invoke_app_json_into, write_compose_invoke_instance_json_into,
+    write_compose_query_json_into, write_compose_ram_path_into, write_compose_run_ok_into,
+    write_compose_spawn_json_into, write_compose_undo_ok_into, write_prefixed_str_into,
+    write_quoted_field_error_into,
+};
 use cranos_runtime::generated_app::{
     AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec,
     EvaluatedFrame, FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic,
@@ -170,7 +179,9 @@ fn sanitize_name(raw: &str) -> Result<String, String> {
 }
 
 fn app_ram_path(name: &str) -> String {
-    format!("{APP_DIR_PREFIX}{name}{APP_EXT}")
+    let mut out = String::new();
+    write_compose_ram_path_into(name, &mut out);
+    out
 }
 
 /// Lists saved app names stored under `/ram/apps/*.cp.cs`.
@@ -310,10 +321,9 @@ fn undo_app(name: &str) -> Result<String, String> {
     WINDOW_REV.fetch_add(1, Ordering::AcqRel);
     NEEDS_RECOMPOSE.store(true, Ordering::Release);
     let slots = receipt.restored_state.slots.len() + receipt.restored_state.text_fields.len();
-    Ok(format!(
-        "restored '{clean}' to revision {} (state slots={slots})",
-        receipt.restored_revision.0
-    ))
+    let mut out = String::new();
+    write_compose_undo_ok_into(&clean, receipt.restored_revision.0, slots, &mut out);
+    Ok(out)
 }
 
 /// Arguments accepted by the `compose_app` tool dispatcher.
@@ -374,13 +384,15 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 .map(|verified| {
                     let stmts = parse_program(src).map_or(0, |p| p.stmt_count());
                     let r = verified.report();
-                    format!(
-                        "ok: previewed {} top-level statements ({} nodes, {} controls, timers_cancelled={})",
+                    let mut out = String::new();
+                    write_compose_check_ok_into(
                         stmts,
                         r.node_count,
                         r.interactive_controls.len(),
-                        r.timers_cancelled
-                    )
+                        r.timers_cancelled,
+                        &mut out,
+                    );
+                    out
                 })
                 .map_err(|d| d.to_string());
             (res, false)
@@ -388,17 +400,32 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
         "list" => {
             let saved = list_saved_apps();
             let active = active_app_name();
-            let body = if saved.is_empty() {
-                format!("active: {active}\nsaved: (none; built-in 'showcase' available)")
+            let mut body = String::with_capacity(64 + active.len() + saved.len() * 16);
+            body.push_str("active: ");
+            body.push_str(&active);
+            if saved.is_empty() {
+                body.push_str("\nsaved: (none; built-in 'showcase' available)");
             } else {
-                format!("active: {active}\nsaved ({}): {}", saved.len(), saved.join(", "))
-            };
+                body.push_str("\nsaved (");
+                cranos_runtime::openai_sse::push_u64_dec(&mut body, saved.len() as u64);
+                body.push_str("): ");
+                for (i, s) in saved.iter().enumerate() {
+                    if i > 0 {
+                        body.push_str(", ");
+                    }
+                    body.push_str(s);
+                }
+            }
             (Ok(body), false)
         }
         "open" => {
             let target = name.unwrap_or("showcase");
             match select_app(target) {
-                Ok(()) => (Ok(format!("opened compose app '{target}'")), true),
+                Ok(()) => {
+                    let mut out = String::new();
+                    write_quoted_field_error_into("opened compose app '", target, "'", &mut out);
+                    (Ok(out), true)
+                }
                 Err(e) => (Err(e), false),
             }
         }
@@ -421,9 +448,13 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 }
                 WINDOW_REV.fetch_add(1, Ordering::AcqRel);
                 NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                (Ok(format!("removed compose app '{clean}'")), false)
+                let mut out = String::new();
+                write_quoted_field_error_into("removed compose app '", &clean, "'", &mut out);
+                (Ok(out), false)
             } else {
-                (Err(format!("compose app '{clean}' not found")), false)
+                let mut err = String::new();
+                write_quoted_field_error_into("compose app '", &clean, "' not found", &mut err);
+                (Err(err), false)
             }
         }
         "run" => {
@@ -468,12 +499,9 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             SOURCE_REV.fetch_add(1, Ordering::AcqRel);
             WINDOW_REV.fetch_add(1, Ordering::AcqRel);
             NEEDS_RECOMPOSE.store(true, Ordering::Release);
-            (
-                Ok(format!(
-                    "validated '{clean}' ({stmts} statements), saved to {path}, requested Cranpose Apps window."
-                )),
-                true,
-            )
+            let mut out = String::new();
+            write_compose_run_ok_into(&clean, stmts, &path, &mut out);
+            (Ok(out), true)
         }
         "undo" => {
             let target = name.map(String::from).unwrap_or_else(active_app_name);
@@ -486,21 +514,17 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 return (Err(e), false);
             }
             let app = mgr.registry.app(&target).unwrap();
-            let eval = mgr.last_eval(&target);
-            let texts = eval.map_or(Vec::new(), |e| e.texts.clone());
+            let texts: &[String] = mgr.last_eval(&target).map_or(&[], |e| e.texts.as_slice());
             let slots = app.live_state.slots.len() + app.live_state.text_fields.len();
-            let out = format!(
-                "{{\"name\":\"{}\",\"title\":\"{}\",\"revision\":{},\"undo_available\":{},\"state_slots\":{},\"texts\":[{}]}}",
-                crate::tools::json_escape(&app.name),
-                crate::tools::json_escape(&app.title),
+            let mut out = String::new();
+            write_compose_query_json_into(
+                &app.name,
+                &app.title,
                 app.current.id.0,
                 app.previous.is_some() && app.previous_state.is_some(),
                 slots,
-                texts
-                    .iter()
-                    .map(|t| format!("\"{}\"", crate::tools::json_escape(t)))
-                    .collect::<Vec<_>>()
-                    .join(",")
+                texts,
+                &mut out,
             );
             (Ok(out), false)
         }
@@ -515,13 +539,14 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 Ok(st) => {
                     WINDOW_REV.fetch_add(1, Ordering::AcqRel);
                     NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                    let out = format!(
-                        "{{\"handle\":{},\"instance\":{},\"surface\":{},\"name\":\"{}\",\"title\":\"{}\"}}",
+                    let mut out = String::new();
+                    write_compose_spawn_json_into(
                         st.handle,
                         st.run.unwrap_or(0),
                         st.surface.unwrap_or(0),
-                        crate::tools::json_escape(&clean),
-                        crate::tools::json_escape(title.unwrap_or(&clean))
+                        &clean,
+                        title.unwrap_or(&clean),
+                        &mut out,
                     );
                     (Ok(out), false)
                 }
@@ -550,15 +575,13 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     Ok(frame) => {
                         WINDOW_REV.fetch_add(1, Ordering::AcqRel);
                         NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                        let out = format!(
-                            "{{\"instance\":{inst},\"surface\":{surf},\"nodes\":{},\"texts\":[{}]}}",
+                        let mut out = String::new();
+                        write_compose_invoke_instance_json_into(
+                            inst,
+                            surf,
                             frame.node_count,
-                            frame
-                                .texts
-                                .iter()
-                                .map(|t| format!("\"{}\"", crate::tools::json_escape(t)))
-                                .collect::<Vec<_>>()
-                                .join(",")
+                            &frame.texts,
+                            &mut out,
                         );
                         (Ok(out), false)
                     }
@@ -587,53 +610,43 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     Err(diag) => return (Err(diag.to_string()), false),
                 };
                 let _ = mgr.registry.update_live_state(&target, state);
-                mgr.set_last_eval(&target, frame.clone());
+                let mut out = String::new();
+                write_compose_invoke_app_json_into(&target, frame.node_count, &frame.texts, &mut out);
+                mgr.set_last_eval(&target, frame);
                 mgr.state_gen = mgr.state_gen.saturating_add(1);
                 SOURCE_REV.fetch_add(1, Ordering::AcqRel);
                 NEEDS_RECOMPOSE.store(true, Ordering::Release);
-                (
-                    Ok(format!(
-                        "{{\"name\":\"{}\",\"nodes\":{},\"texts\":[{}]}}",
-                        crate::tools::json_escape(&target),
-                        frame.node_count,
-                        frame
-                            .texts
-                            .iter()
-                            .map(|t| format!("\"{}\"", crate::tools::json_escape(t)))
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    )),
-                    false,
-                )
+                (Ok(out), false)
             }
         }
         "actions" => {
             let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-            let task_actions = crate::tasks::handle("actions", "", "").unwrap_or_default();
-            let app_actions = mgr
-                .registry
-                .actions()
-                .iter()
-                .map(|a| format!("action_id={} key={} title='{}'", a.id.0, a.key, a.title))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (Ok(format!("{task_actions}\n{app_actions}")), false)
+            let mut out = crate::tasks::handle("actions", "", "").unwrap_or_default();
+            out.push('\n');
+            for (idx, a) in mgr.registry.actions().iter().enumerate() {
+                if idx > 0 {
+                    out.push('\n');
+                }
+                push_compose_action_line(&mut out, a.id.0, &a.key, &a.title);
+            }
+            (Ok(out), false)
         }
         "invoke_action" => {
             let Some(raw_id) = action_id else {
                 return (Err(String::from("missing 'action_id'")), false);
             };
             match crate::tasks::invoke_action(ActionId(raw_id), ActionCaller::Chat, false) {
-                Ok(launch) => (
-                    Ok(format!(
-                        "action_id={} task={} instance={} reused_sampler={}",
+                Ok(launch) => {
+                    let mut out = String::new();
+                    write_compose_invoke_action_result_into(
                         launch.action_id.0,
-                        launch.task_name,
+                        &launch.task_name,
                         launch.instance.0,
-                        launch.reused_sampler
-                    )),
-                    false,
-                ),
+                        launch.reused_sampler,
+                        &mut out,
+                    );
+                    (Ok(out), false)
+                }
                 Err(e) => (Err(String::from(e)), false),
             }
         }
@@ -779,38 +792,17 @@ fn state_to_val(sv: &StateValue) -> Val {
     }
 }
 
-#[derive(Clone, Copy)]
-enum EasingKind {
-    Linear,
-    Ease,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-    FastOutSlowIn,
-}
+type EasingKind = ComposeEasingKind;
 
-impl EasingKind {
-    fn parse(name: &str) -> Self {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "linear" => Self::Linear,
-            "ease" => Self::Ease,
-            "ease_in" | "easein" => Self::EaseIn,
-            "ease_out" | "easeout" => Self::EaseOut,
-            "ease_in_out" | "easeinout" => Self::EaseInOut,
-            _ => Self::FastOutSlowIn,
-        }
-    }
-
-    fn eval(self, t: f32) -> f32 {
-        let u = t.clamp(0.0, 1.0);
-        match self {
-            Self::Linear => u,
-            Self::Ease => cubic_bezier_y(0.25, 0.1, 0.25, 1.0, u),
-            Self::EaseIn => cubic_bezier_y(0.42, 0.0, 1.0, 1.0, u),
-            Self::EaseOut => cubic_bezier_y(0.0, 0.0, 0.58, 1.0, u),
-            Self::EaseInOut => cubic_bezier_y(0.42, 0.0, 0.58, 1.0, u),
-            Self::FastOutSlowIn => cubic_bezier_y(0.4, 0.0, 0.2, 1.0, u),
-        }
+fn eval_easing(kind: EasingKind, t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    match kind {
+        EasingKind::Linear => u,
+        EasingKind::Ease => cubic_bezier_y(0.25, 0.1, 0.25, 1.0, u),
+        EasingKind::EaseIn => cubic_bezier_y(0.42, 0.0, 1.0, 1.0, u),
+        EasingKind::EaseOut => cubic_bezier_y(0.0, 0.0, 0.58, 1.0, u),
+        EasingKind::EaseInOut => cubic_bezier_y(0.42, 0.0, 0.58, 1.0, u),
+        EasingKind::FastOutSlowIn => cubic_bezier_y(0.4, 0.0, 0.2, 1.0, u),
     }
 }
 
@@ -902,7 +894,7 @@ impl AnimTrack {
                 }
                 self.elapsed_s += dt_s;
                 let t = (self.elapsed_s / duration_s).clamp(0.0, 1.0);
-                self.value = self.start + (self.target - self.start) * easing.eval(t);
+                self.value = self.start + (self.target - self.start) * eval_easing(easing, t);
                 if t >= 1.0 {
                     self.snap_to(self.target);
                 }
@@ -1108,6 +1100,8 @@ struct FrameArena {
     draw_ops: Vec<ScriptDrawOp>,
     draw_size: Size,
     key_prefix: Vec<String>,
+    key_seg_pool: Vec<String>,
+    key_scratch: String,
     slot_seq: u32,
     node_seq: u64,
     first_error: Option<String>,
@@ -1124,22 +1118,55 @@ impl FrameArena {
         self.specs.clear();
         self.draw_ops.clear();
         self.draw_size = draw_size;
-        self.key_prefix.clear();
+        while let Some(mut seg) = self.key_prefix.pop() {
+            seg.clear();
+            self.key_seg_pool.push(seg);
+        }
         self.slot_seq = 0;
         self.node_seq = 0;
         self.first_error = None;
+    }
+
+    fn push_key_index(&mut self, index: usize) {
+        let mut seg = self.key_seg_pool.pop().unwrap_or_else(|| String::with_capacity(12));
+        seg.clear();
+        cranos_runtime::openai_sse::push_u64_dec(&mut seg, index as u64);
+        self.key_prefix.push(seg);
+    }
+
+    fn pop_key_seg(&mut self) {
+        if let Some(mut seg) = self.key_prefix.pop() {
+            seg.clear();
+            self.key_seg_pool.push(seg);
+        }
+    }
+
+    fn take_auto_key_scratch(&mut self, kind: &str) -> String {
+        self.slot_seq = self.slot_seq.wrapping_add(1);
+        let mut out = core::mem::take(&mut self.key_scratch);
+        out.clear();
+        write_scoped_auto_key_into(&mut out, &self.key_prefix, kind, self.slot_seq);
+        out
+    }
+
+    fn take_scoped_key_scratch(&mut self, raw: &str) -> String {
+        let mut out = core::mem::take(&mut self.key_scratch);
+        out.clear();
+        write_scoped_key_into(&mut out, &self.key_prefix, raw);
+        out
+    }
+
+    fn restore_key_scratch(&mut self, mut buf: String) {
+        if buf.capacity() > self.key_scratch.capacity() {
+            buf.clear();
+            self.key_scratch = buf;
+        }
     }
 
     fn next_auto_key(&mut self, kind: &str) -> String {
         self.slot_seq = self.slot_seq.wrapping_add(1);
         let mut out = String::with_capacity(kind.len() + 12 + self.key_prefix.len() * 8);
         write_scoped_auto_key_into(&mut out, &self.key_prefix, kind, self.slot_seq);
-        out
-    }
-
-    fn scoped_key(&self, raw: &str) -> String {
-        let mut out = String::with_capacity(raw.len() + self.key_prefix.len() * 8);
-        write_scoped_key_into(&mut out, &self.key_prefix, raw);
         out
     }
 
@@ -1429,15 +1456,7 @@ struct ComposeHost<'h> {
 }
 
 fn parse_sensor_key(raw: &str) -> Option<Sensor> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cpu_c" | "cpu" => Some(Sensor::Cpu),
-        "gpu_c" | "gpu" => Some(Sensor::Gpu),
-        "cpu_fan_pct" | "cpu_fan" => Some(Sensor::CpuFan),
-        "gpu_fan_pct" | "gpu_fan" => Some(Sensor::GpuFan),
-        "cpu_w" | "power" => Some(Sensor::Power),
-        "cpu_mhz" | "clock" => Some(Sensor::Clock),
-        _ => None,
-    }
+    parse_compose_sensor_key(raw)
 }
 
 impl<'h> ComposeHost<'h> {
@@ -1768,7 +1787,8 @@ impl<'h> ComposeHost<'h> {
                 if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == k) {
                     return Some(existing.clone());
                 }
-                let cell_key = format!("__cell:{k}");
+                let mut cell_key = String::new();
+                write_compose_cell_key_into(k, &mut cell_key);
                 if let Some(sv) = h.snap.slot(&cell_key).cloned() {
                     let idx = h.cells.len();
                     h.cells.push((cell_key, sv));
@@ -1794,7 +1814,8 @@ impl<'h> ComposeHost<'h> {
                     && (id & TAG_MASK) == TAG_STATE
                 {
                     let idx = (id & IDX_MASK) as usize;
-                    let cell_key = format!("__cell:{k}");
+                    let mut cell_key = String::new();
+                    write_compose_cell_key_into(&k, &mut cell_key);
                     let sv = h.cells.get(idx).map(|(_, s)| s.clone()).unwrap_or(StateValue::Null);
                     if let Some(slot) = h.cells.get_mut(idx) {
                         slot.0 = cell_key.clone();
@@ -2181,15 +2202,15 @@ impl<'h> ComposeHost<'h> {
             "window_drag_area" => base.window_drag_area(|| {}, || {}),
             "window_resize_area" => {
                 let dir_s = args.first().map(Val::to_display).unwrap_or_default();
-                let dir = match dir_s.to_ascii_lowercase().as_str() {
-                    "n" | "north" => WindowResizeDirection::North,
-                    "s" | "south" => WindowResizeDirection::South,
-                    "e" | "east" => WindowResizeDirection::East,
-                    "w" | "west" => WindowResizeDirection::West,
-                    "ne" | "northeast" => WindowResizeDirection::NorthEast,
-                    "nw" | "northwest" => WindowResizeDirection::NorthWest,
-                    "sw" | "southwest" => WindowResizeDirection::SouthWest,
-                    _ => WindowResizeDirection::SouthEast,
+                let dir = match parse_compose_resize_dir(&dir_s) {
+                    ComposeResizeDir::North => WindowResizeDirection::North,
+                    ComposeResizeDir::South => WindowResizeDirection::South,
+                    ComposeResizeDir::East => WindowResizeDirection::East,
+                    ComposeResizeDir::West => WindowResizeDirection::West,
+                    ComposeResizeDir::NorthEast => WindowResizeDirection::NorthEast,
+                    ComposeResizeDir::NorthWest => WindowResizeDirection::NorthWest,
+                    ComposeResizeDir::SouthWest => WindowResizeDirection::SouthWest,
+                    ComposeResizeDir::SouthEast => WindowResizeDirection::SouthEast,
                 };
                 base.window_resize_area(dir)
             }
@@ -2314,12 +2335,20 @@ impl<'h> ComposeHost<'h> {
         Ok(Val::Null)
     }
 
-    fn key_and_rest<'a>(&self, kind: &str, args: &'a [Val], min_without_key: usize) -> (String, &'a [Val]) {
+    fn key_and_rest_scratch<'a>(
+        &self,
+        kind: &str,
+        args: &'a [Val],
+        min_without_key: usize,
+    ) -> (String, &'a [Val]) {
         if args.len() > min_without_key && matches!(args.first(), Some(Val::Str(_) | Val::Int(_))) {
-            let k = self.arena.borrow().scoped_key(&args[0].to_display());
+            let k = match &args[0] {
+                Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
+                other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+            };
             (k, &args[1..])
         } else {
-            (self.arena.borrow_mut().next_auto_key(kind), args)
+            (self.arena.borrow_mut().take_auto_key_scratch(kind), args)
         }
     }
 }
@@ -2620,7 +2649,10 @@ impl ScriptHost for ComposeHost<'_> {
                 let duration_ms = args.first().and_then(|v| v.as_f32().ok()).unwrap_or(300.0);
                 let easing = args
                     .get(1)
-                    .map(|v| EasingKind::parse(&v.to_display()))
+                    .map(|v| match v {
+                        Val::Str(s) => parse_compose_easing(s),
+                        other => parse_compose_easing(&other.to_display()),
+                    })
                     .unwrap_or(EasingKind::FastOutSlowIn);
                 Ok(self.arena.borrow_mut().push_spec(AnimSpec::Tween {
                     duration_s: (duration_ms / 1000.0).max(0.0),
@@ -2662,34 +2694,40 @@ impl ScriptHost for ComposeHost<'_> {
                 Ok(handle)
             }
             "remember" => {
-                let (k, rest) = self.key_and_rest("rem", &args, 1);
-                if let Some(existing) = self.lookup_remember(&k) {
+                let (k_buf, rest) = self.key_and_rest_scratch("rem", &args, 1);
+                if let Some(existing) = self.lookup_remember(&k_buf) {
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     Ok(existing)
-                } else if let Some(cl) = rest.first().and_then(Val::as_closure) {
-                    let res = if self.is_headless() {
-                        self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
-                    } else {
-                        let mut child = self.live_child();
-                        invoke_closure_hosted(
-                            &cl,
-                            Vec::new(),
-                            FRAME_STEP_LIMIT,
-                            Rc::clone(&self.steps),
-                            &mut child,
-                        )
-                    };
-                    res.map(|val| {
-                        self.store_remember(k, val.clone());
-                        val
-                    })
                 } else {
-                    let val = rest.first().cloned().unwrap_or(Val::Null);
-                    self.store_remember(k, val.clone());
-                    Ok(val)
+                    let k_owned = String::from(k_buf.as_str());
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
+                    if let Some(cl) = rest.first().and_then(Val::as_closure) {
+                        let res = if self.is_headless() {
+                            self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                        } else {
+                            let mut child = self.live_child();
+                            invoke_closure_hosted(
+                                &cl,
+                                Vec::new(),
+                                FRAME_STEP_LIMIT,
+                                Rc::clone(&self.steps),
+                                &mut child,
+                            )
+                        };
+                        res.map(|val| {
+                            self.store_remember(k_owned, val.clone());
+                            val
+                        })
+                    } else {
+                        let val = rest.first().cloned().unwrap_or(Val::Null);
+                        self.store_remember(k_owned, val.clone());
+                        Ok(val)
+                    }
                 }
             }
             "derived_state" => {
-                let (_, rest) = self.key_and_rest("drv", &args, 1);
+                let (k_buf, rest) = self.key_and_rest_scratch("drv", &args, 1);
+                self.arena.borrow_mut().restore_key_scratch(k_buf);
                 if let Some(cl) = rest.first().and_then(Val::as_closure) {
                     if self.is_headless() {
                         self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
@@ -2709,14 +2747,14 @@ impl ScriptHost for ComposeHost<'_> {
             }
             "launched_effect" => {
                 let (slot_k, dep_val, cl_opt) = if args.len() >= 3 {
-                    (
-                        self.arena.borrow().scoped_key(&args[0].to_display()),
-                        args[1].to_display(),
-                        args[2].as_closure(),
-                    )
+                    let k = match &args[0] {
+                        Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
+                        other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+                    };
+                    (k, args[1].to_display(), args[2].as_closure())
                 } else if args.len() == 2 {
                     (
-                        self.arena.borrow_mut().next_auto_key("eff"),
+                        self.arena.borrow_mut().take_auto_key_scratch("eff"),
                         args[0].to_display(),
                         args[1].as_closure(),
                     )
@@ -2734,18 +2772,19 @@ impl ScriptHost for ComposeHost<'_> {
                                 false
                             }
                         } else {
-                            st.effects.push((slot_k, dep_val));
+                            st.effects.push((String::from(slot_k.as_str()), dep_val));
                             true
                         }
                     }
                     HostBackend::Headless(h) => {
                         let differs = h.snap.effect(&slot_k) != Some(dep_val.as_str());
                         if differs {
-                            h.snap.set_effect(slot_k, dep_val);
+                            h.snap.set_effect(String::from(slot_k.as_str()), dep_val);
                         }
                         differs
                     }
                 };
+                self.arena.borrow_mut().restore_key_scratch(slot_k);
                 if changed && let Some(cl) = cl_opt {
                     if self.is_headless() {
                         self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
@@ -2764,13 +2803,17 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "remember_scroll_state" => {
-                let k = match args.first() {
-                    Some(v) => self.arena.borrow().scoped_key(&v.to_display()),
-                    None => self.arena.borrow_mut().next_auto_key("scr"),
+                let k_buf = match args.first() {
+                    Some(Val::Str(s)) => self.arena.borrow_mut().take_scoped_key_scratch(s),
+                    Some(v) => self.arena.borrow_mut().take_scoped_key_scratch(&v.to_display()),
+                    None => self.arena.borrow_mut().take_auto_key_scratch("scr"),
                 };
-                if let Some(existing) = self.lookup_remember(&k) {
+                if let Some(existing) = self.lookup_remember(&k_buf) {
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     Ok(existing)
                 } else {
+                    let k = String::from(k_buf.as_str());
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     let handle = match &mut self.backend {
                         HostBackend::Live(live) => {
                             let s = ScrollState::new(0.0);
@@ -2796,17 +2839,24 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "remember_text_state" => {
-                let (k, initial) = if args.len() >= 2 {
-                    (self.arena.borrow().scoped_key(&args[0].to_display()), args[1].to_display())
+                let (k_buf, initial) = if args.len() >= 2 {
+                    let k = match &args[0] {
+                        Val::Str(s) => self.arena.borrow_mut().take_scoped_key_scratch(s),
+                        other => self.arena.borrow_mut().take_scoped_key_scratch(&other.to_display()),
+                    };
+                    (k, args[1].to_display())
                 } else {
                     (
-                        self.arena.borrow_mut().next_auto_key("txt"),
+                        self.arena.borrow_mut().take_auto_key_scratch("txt"),
                         args.first().map(Val::to_display).unwrap_or_default(),
                     )
                 };
-                if let Some(existing) = self.lookup_remember(&k) {
+                if let Some(existing) = self.lookup_remember(&k_buf) {
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     Ok(existing)
                 } else {
+                    let k = String::from(k_buf.as_str());
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     let handle = match &mut self.backend {
                         HostBackend::Live(live) => {
                             let ts = TextFieldState::new(initial);
@@ -2832,10 +2882,10 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "animate_float" => {
-                let (k, rest) = if matches!(args.first(), Some(Val::Str(_))) {
-                    (self.arena.borrow().scoped_key(&args[0].to_display()), &args[1..])
+                let (k_buf, rest) = if let Some(Val::Str(s)) = args.first() {
+                    (self.arena.borrow_mut().take_scoped_key_scratch(s), &args[1..])
                 } else {
-                    (self.arena.borrow_mut().next_auto_key("af"), args.as_slice())
+                    (self.arena.borrow_mut().take_auto_key_scratch("af"), args.as_slice())
                 };
                 let target = match rest
                     .first()
@@ -2843,7 +2893,10 @@ impl ScriptHost for ComposeHost<'_> {
                     .and_then(Val::as_f32)
                 {
                     Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
+                    Err(e) => {
+                        self.arena.borrow_mut().restore_key_scratch(k_buf);
+                        return Some(Err(e));
+                    }
                 };
                 let spec = rest
                     .get(1)
@@ -2854,13 +2907,13 @@ impl ScriptHost for ComposeHost<'_> {
                 match &mut self.backend {
                     HostBackend::Live(live) => {
                         let mut st = live.store.borrow_mut();
-                        let handle = if let Some(existing) = st.find_remember(&k) {
+                        let handle = if let Some(existing) = st.find_remember(&k_buf) {
                             existing
                         } else {
                             let idx = st.anims.len();
                             st.anims.push(AnimTrack::new(target));
                             let h = tag_id(TAG_ANIM, idx);
-                            st.put_remember(k, h.clone());
+                            st.put_remember(String::from(k_buf.as_str()), h.clone());
                             h
                         };
                         let idx = (handle.as_opaque().unwrap_or(0) & IDX_MASK) as usize;
@@ -2870,12 +2923,12 @@ impl ScriptHost for ComposeHost<'_> {
                         val_out = a.value;
                     }
                     HostBackend::Headless(h) => {
-                        let idx = if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == &k) {
+                        let idx = if let Some((_, existing)) = h.remembers.iter().find(|(rk, _)| rk == &k_buf) {
                             (existing.as_opaque().unwrap_or(0) & IDX_MASK) as usize
                         } else {
                             let idx = h.anims.len();
                             h.anims.push(AnimTrack::new(target));
-                            h.remembers.push((k, tag_id(TAG_ANIM, idx)));
+                            h.remembers.push((String::from(k_buf.as_str()), tag_id(TAG_ANIM, idx)));
                             idx
                         };
                         let a = &mut h.anims[idx];
@@ -2884,6 +2937,7 @@ impl ScriptHost for ComposeHost<'_> {
                         val_out = a.value;
                     }
                 }
+                self.arena.borrow_mut().restore_key_scratch(k_buf);
                 if started_anim {
                     if let Err(e) = self.schedule_timer_ms(16) {
                         return Some(Err(e));
@@ -2895,12 +2949,13 @@ impl ScriptHost for ComposeHost<'_> {
                 Ok(Val::Float(val_out as f64))
             }
             "animate_color" => {
-                let (k, rest) = if matches!(args.first(), Some(Val::Str(_))) {
-                    (self.arena.borrow().scoped_key(&args[0].to_display()), &args[1..])
+                let (k_buf, rest) = if let Some(Val::Str(s)) = args.first() {
+                    (self.arena.borrow_mut().take_scoped_key_scratch(s), &args[1..])
                 } else {
-                    (self.arena.borrow_mut().next_auto_key("ac"), args.as_slice())
+                    (self.arena.borrow_mut().take_auto_key_scratch("ac"), args.as_slice())
                 };
                 let Some(target) = rest.first().and_then(|v| self.arena.borrow().get_color(v)) else {
+                    self.arena.borrow_mut().restore_key_scratch(k_buf);
                     return Some(Err(String::from("animate_color(color, spec?)")));
                 };
                 let spec = rest
@@ -2915,11 +2970,11 @@ impl ScriptHost for ComposeHost<'_> {
                 let cur = match &mut self.backend {
                     HostBackend::Live(live) => {
                         let mut st = live.store.borrow_mut();
-                        let entry = if let Some(pos) = st.color_anims.iter().position(|(ek, _)| ek == &k) {
+                        let entry = if let Some(pos) = st.color_anims.iter().position(|(ek, _)| ek == &k_buf) {
                             &mut st.color_anims[pos].1
                         } else {
                             st.color_anims.push((
-                                k,
+                                String::from(k_buf.as_str()),
                                 [
                                     AnimTrack::new(tg[0]),
                                     AnimTrack::new(tg[1]),
@@ -2941,11 +2996,11 @@ impl ScriptHost for ComposeHost<'_> {
                         )
                     }
                     HostBackend::Headless(h) => {
-                        let entry = if let Some(pos) = h.color_anims.iter().position(|(ek, _)| ek == &k) {
+                        let entry = if let Some(pos) = h.color_anims.iter().position(|(ek, _)| ek == &k_buf) {
                             &mut h.color_anims[pos].1
                         } else {
                             h.color_anims.push((
-                                k,
+                                String::from(k_buf.as_str()),
                                 [
                                     AnimTrack::new(tg[0]),
                                     AnimTrack::new(tg[1]),
@@ -2967,6 +3022,7 @@ impl ScriptHost for ComposeHost<'_> {
                         )
                     }
                 };
+                self.arena.borrow_mut().restore_key_scratch(k_buf);
                 if started_anim {
                     if let Err(e) = self.schedule_timer_ms(16) {
                         return Some(Err(e));
@@ -3093,22 +3149,27 @@ impl ScriptHost for ComposeHost<'_> {
                 let (mut modifier, bg, border, radius, content) = {
                     let a = self.arena.borrow();
                     let mut m = Modifier::empty();
-                    let mut colors = Vec::new();
+                    let mut first_col = None;
+                    let mut second_col = None;
                     let mut rad = 12.0f32;
                     let mut cl = None;
                     for v in &args {
                         if let Some(mv) = a.get_mod(v) {
                             m = mv;
                         } else if let Some(c) = a.get_color(v) {
-                            colors.push(c);
+                            if first_col.is_none() {
+                                first_col = Some(c);
+                            } else if second_col.is_none() {
+                                second_col = Some(c);
+                            }
                         } else if let Some(c) = v.as_closure() {
                             cl = Some(c);
                         } else if let Ok(r) = v.as_f32() {
                             rad = r;
                         }
                     }
-                    let bg = colors.first().copied().unwrap_or(palette().group);
-                    let bd = colors.get(1).copied().unwrap_or(palette().separator);
+                    let bg = first_col.unwrap_or(palette().group);
+                    let bd = second_col.unwrap_or(palette().separator);
                     (m, bg, bd, rad, cl)
                 };
                 if let HostBackend::Headless(h) = &mut self.backend {
@@ -3232,7 +3293,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Button") {
                     return Some(Err(e));
                 }
-                let mut closures = Vec::new();
+                let mut on_click_cl: Option<ScriptClosure> = None;
+                let mut content_cl: Option<ScriptClosure> = None;
                 let mut label: Option<String> = None;
                 let mut custom_mod: Option<Modifier> = None;
                 let mut bg = palette().accent;
@@ -3241,7 +3303,11 @@ impl ScriptHost for ComposeHost<'_> {
                     let a = self.arena.borrow();
                     for v in &args {
                         if let Some(c) = v.as_closure() {
-                            closures.push(c);
+                            if on_click_cl.is_none() {
+                                on_click_cl = Some(c);
+                            } else if content_cl.is_none() {
+                                content_cl = Some(c);
+                            }
                         } else if let Some(m) = a.get_mod(v) {
                             custom_mod = Some(m);
                         } else if let Some(c) = a.get_color(v) {
@@ -3253,17 +3319,13 @@ impl ScriptHost for ComposeHost<'_> {
                         }
                     }
                 }
-                let on_click_cl = closures.first().cloned();
-                let content_cl = if closures.len() >= 2 {
-                    Some(closures[1].clone())
-                } else {
-                    None
-                };
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
-                    let ctrl_label = label
-                        .clone()
-                        .unwrap_or_else(|| format!("button#{}", h.controls.len() + 1));
+                    let ctrl_label = label.clone().unwrap_or_else(|| {
+                        let mut out = String::with_capacity(16);
+                        write_prefixed_u64_into(&mut out, "button#", (h.controls.len() + 1) as u64);
+                        out
+                    });
                     if let Some(s) = &label {
                         h.texts.push(s.clone());
                     }
@@ -3372,21 +3434,26 @@ impl ScriptHost for ComposeHost<'_> {
                 let (modifier, accent, track, height) = {
                     let a = self.arena.borrow();
                     let mut m = Modifier::empty().fill_max_width();
-                    let mut cols = Vec::new();
+                    let mut first_col = None;
+                    let mut second_col = None;
                     let mut h = 10.0f32;
                     for v in args.iter().skip(1) {
                         if let Some(mv) = a.get_mod(v) {
                             m = mv;
                         } else if let Some(c) = a.get_color(v) {
-                            cols.push(c);
+                            if first_col.is_none() {
+                                first_col = Some(c);
+                            } else if second_col.is_none() {
+                                second_col = Some(c);
+                            }
                         } else if let Ok(fv) = v.as_f32() {
                             h = fv.clamp(2.0, 48.0);
                         }
                     }
                     (
                         m,
-                        cols.first().copied().unwrap_or(palette().accent),
-                        cols.get(1).copied().unwrap_or(palette().control),
+                        first_col.unwrap_or(palette().accent),
+                        second_col.unwrap_or(palette().control),
                         h,
                     )
                 };
@@ -3426,7 +3493,8 @@ impl ScriptHost for ComposeHost<'_> {
                 }
                 let val = args.first().and_then(|v| v.as_f32().ok()).unwrap_or(0.5);
                 let on_change_cl = args.iter().find_map(Val::as_closure);
-                let mut nums = Vec::new();
+                let mut nums = [0.0f32; 3];
+                let mut num_len = 0usize;
                 let (mut accent, track) = (palette().accent, palette().control);
                 let mut custom_mod: Option<Modifier> = None;
                 {
@@ -3436,18 +3504,22 @@ impl ScriptHost for ComposeHost<'_> {
                             custom_mod = Some(m);
                         } else if let Some(c) = a.get_color(v) {
                             accent = c;
-                        } else if let Ok(n) = v.as_f32() {
-                            nums.push(n);
+                        } else if let Ok(n) = v.as_f32()
+                            && num_len < 3
+                        {
+                            nums[num_len] = n;
+                            num_len += 1;
                         }
                     }
                 }
-                let min_v = nums.first().copied().unwrap_or(0.0);
-                let max_v = nums.get(1).copied().unwrap_or(1.0);
-                let width = nums.get(2).copied().unwrap_or(240.0).max(40.0);
+                let min_v = if num_len > 0 { nums[0] } else { 0.0 };
+                let max_v = if num_len > 1 { nums[1] } else { 1.0 };
+                let width = (if num_len > 2 { nums[2] } else { 240.0 }).max(40.0);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(cl) = on_change_cl {
-                        let lbl = format!("slider#{}", h.controls.len() + 1);
+                        let mut lbl = String::with_capacity(16);
+                        write_prefixed_u64_into(&mut lbl, "slider#", (h.controls.len() + 1) as u64);
                         let mid = ((min_v + max_v) * 0.5) as f64;
                         h.controls.push(HeadlessControl {
                             label: lbl,
@@ -3507,7 +3579,8 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(cl) = on_change_cl {
-                        let lbl = format!("switch#{}", h.controls.len() + 1);
+                        let mut lbl = String::with_capacity(16);
+                        write_prefixed_u64_into(&mut lbl, "switch#", (h.controls.len() + 1) as u64);
                         h.controls.push(HeadlessControl {
                             label: lbl,
                             kind: HeadlessControlKind::Toggle { cl, next: !checked },
@@ -3572,9 +3645,15 @@ impl ScriptHost for ComposeHost<'_> {
                         h.texts.push(s.clone());
                     }
                     if let Some(cl) = on_change_cl {
-                        let lbl = label
-                            .clone()
-                            .unwrap_or_else(|| format!("checkbox#{}", h.controls.len() + 1));
+                        let lbl = label.clone().unwrap_or_else(|| {
+                            let mut out = String::with_capacity(20);
+                            write_prefixed_u64_into(
+                                &mut out,
+                                "checkbox#",
+                                (h.controls.len() + 1) as u64,
+                            );
+                            out
+                        });
                         h.controls.push(HeadlessControl {
                             label: lbl,
                             kind: HeadlessControlKind::Toggle { cl, next: !checked },
@@ -3680,13 +3759,13 @@ impl ScriptHost for ComposeHost<'_> {
                     }
                     let mut loop_res = Ok(Val::Null);
                     for i in 0..count.min(8) {
-                        self.arena.borrow_mut().key_prefix.push(format!("{i}"));
+                        self.arena.borrow_mut().push_key_index(i);
                         let res = self.run_headless_closure(
                             &cl,
                             vec![Val::Int(i as i64)],
                             FRAME_STEP_LIMIT,
                         );
-                        self.arena.borrow_mut().key_prefix.pop();
+                        self.arena.borrow_mut().pop_key_seg();
                         if let Err(err) = res {
                             loop_res = Err(err);
                             break;
@@ -3725,7 +3804,7 @@ impl ScriptHost for ComposeHost<'_> {
                                     let cl_i = cl_outer.clone();
                                     let mut hi = h.live_child();
                                     cranpose::key(i as u64, move || {
-                                        hi.arena.borrow_mut().key_prefix.push(format!("{i}"));
+                                        hi.arena.borrow_mut().push_key_index(i);
                                         if let Err(err) = invoke_closure_hosted(
                                             &cl_i,
                                             vec![Val::Int(i as i64)],
@@ -3735,7 +3814,7 @@ impl ScriptHost for ComposeHost<'_> {
                                         ) {
                                             hi.arena.borrow_mut().record_error(err);
                                         }
-                                        hi.arena.borrow_mut().key_prefix.pop();
+                                        hi.arena.borrow_mut().pop_key_seg();
                                     });
                                 }
                             },
@@ -4005,6 +4084,7 @@ pub fn ComposeAppsView(host_rev: u64) {
         }
     }
     let tabs = Rc::new(tabs);
+    let active_rc = Rc::new(active_name);
 
     Column(
         Modifier::empty().fill_max_size().padding(10.0),
@@ -4016,9 +4096,9 @@ pub fn ComposeAppsView(host_rev: u64) {
             crate::tasks::TaskLauncher(crate::tasks::view_revision());
             crate::interactive::Launcher(crate::interactive::revision());
             let tabs_row = Rc::clone(&tabs);
-            let active_row = active_name.clone();
+            let active_row = Rc::clone(&active_rc);
             let store_reset = Rc::clone(&store);
-            let active_for_undo = Rc::new(active_name.clone());
+            let active_for_undo = Rc::clone(&active_rc);
             Row(
                 Modifier::empty().fill_max_width(),
                 RowSpec {
@@ -4027,7 +4107,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                 },
                 move || {
                     let t2 = Rc::clone(&tabs_row);
-                    let a2 = active_row.clone();
+                    let a2 = Rc::clone(&active_row);
                     Row(
                         Modifier::empty(),
                         RowSpec {
@@ -4036,7 +4116,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                         },
                         move || {
                             for app_name in t2.iter().take(10) {
-                                let is_cur = *app_name == a2;
+                                let is_cur = app_name.as_str() == a2.as_str();
                                 let target = app_name.clone();
                                 let mut tag = String::with_capacity(8 + app_name.len());
                                 tag.push_str("compose:");
@@ -4081,7 +4161,7 @@ pub fn ComposeAppsView(host_rev: u64) {
             let arena_box = Rc::clone(&frame_arena);
             let perr_box = parse_err.clone();
             let rights_box = rights.clone();
-            let active_box = active_name.clone();
+            let active_box = Rc::clone(&active_rc);
             Box(
                 Modifier::empty()
                     .fill_max_width()
@@ -4101,7 +4181,7 @@ pub fn ComposeAppsView(host_rev: u64) {
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
                         let rights_c = rights_box.clone();
-                        let name_c = active_box.clone();
+                        let name_c = (*active_box).clone();
                         let top_err_cell: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
                         let tec = Rc::clone(&top_err_cell);
                         cranpose::key((active_rev, state_gen), move || {
@@ -4141,11 +4221,9 @@ pub fn ComposeAppsView(host_rev: u64) {
                                 .padding(space::M),
                             BoxSpec::default(),
                             move || {
-                                Text(
-                                    format!("The program failed: {err}"),
-                                    Modifier::empty(),
-                                    text(palette().red, size::BODY),
-                                );
+                                let mut msg = String::new();
+                                write_prefixed_str_into("The program failed: ", &err, &mut msg);
+                                Text(msg, Modifier::empty(), text(palette().red, size::BODY));
                             },
                         );
                     }
@@ -4292,11 +4370,9 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                         None
                     };
                     if let Some(err) = perr_box.clone().or(runtime_err) {
-                        Text(
-                            format!("The program failed: {err}"),
-                            Modifier::empty(),
-                            text(palette().red, size::BODY),
-                        );
+                        let mut msg = String::new();
+                        write_prefixed_str_into("The program failed: ", &err, &mut msg);
+                        Text(msg, Modifier::empty(), text(palette().red, size::BODY));
                     }
                 },
             );

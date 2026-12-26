@@ -4,16 +4,22 @@
 //! kernel. Each part reads `UiShared` while it composes and compares `rev`, so it follows
 //! each `UiShared::notify`.
 
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 use core::time::Duration;
 
 use cranos_runtime::battery::{self, Battery, Flow, Supply};
 use cranos_runtime::clipboard::ClipboardPolicy;
+use cranos_runtime::compose_shell_files_hotpath::{
+    mark_duplicate_names_in, write_clipboard_about_into, write_container_detail_into,
+    write_end_lines_joined_into, write_end_tag_into, write_ipv4_into, write_perf_facts_into,
+    write_prefixed_str_into, write_quoted_field_error_into, write_suffixed_str_into,
+    write_window_count_hint_into,
+};
 use cranos_runtime::focus_contract::{HostWindowId, V2DockTask};
 use cranos_runtime::hotkeys::HotkeyAction;
 use cranos_runtime::session_end::{Area, Goal, View, panel_corner};
@@ -189,7 +195,7 @@ struct BarSlot {
 const BAR_PAD: f32 = 6.0;
 
 fn bar_slots(s: &UiShared, front: &Front) -> Vec<BarSlot> {
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(4);
     let mut x = BAR_PAD;
     let mut add = |slot, label: String| {
         let width = match slot {
@@ -281,14 +287,6 @@ fn model_activity(s: &UiShared) -> Option<String> {
     let mut out = String::with_capacity(48);
     write_model_activity_into(&mut out, kind);
     Some(out)
-}
-
-fn tenths(value: u64) -> String {
-    let mut out = String::with_capacity(8);
-    cranos_runtime::openai_sse::push_u64_dec(&mut out, value / 10);
-    out.push('.');
-    cranos_runtime::openai_sse::push_u64_dec(&mut out, value % 10);
-    out
 }
 
 /// Menu bar: menus of the front program at the left, state of the system at the right.
@@ -735,14 +733,14 @@ fn system_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
 }
 
 fn workspace_command(shared: &Shared, d: &DesktopState, ws: u8) -> Command {
-    let windows = d.ws_open_count(ws);
-    let hint = match windows {
-        0 => String::new(),
-        1 => String::from("1 window"),
-        n => format!("{n} windows"),
-    };
-    Command::new(format!("Desktop {}", ws + 1), act(shared, UiAction::SwitchWorkspace(ws)))
-        .tag(format!("menu:desktop:{}", ws + 1))
+    let mut hint = String::new();
+    write_window_count_hint_into(d.ws_open_count(ws), &mut hint);
+    let mut label = String::with_capacity(12);
+    write_prefixed_u64_into(&mut label, "Desktop ", u64::from(ws) + 1);
+    let mut tag = String::with_capacity(16);
+    write_prefixed_u64_into(&mut tag, "menu:desktop:", u64::from(ws) + 1);
+    Command::new(label, act(shared, UiAction::SwitchWorkspace(ws)))
+        .tag(tag)
         .hint(hint)
         .checked(d.active_ws == ws)
 }
@@ -793,28 +791,36 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
             let name = front.name();
             let keeps = *id == AppId::Guest
                 && crate::home_mark::can_keep(crate::live_window::common_surface());
+            let mut hide_lbl = String::new();
+            write_prefixed_str_into("Hide ", &name, &mut hide_lbl);
+            let mut quit_lbl = String::new();
+            write_prefixed_str_into("Quit ", &name, &mut quit_lbl);
             vec![
                 MenuItem::Title(String::from(id.summary())),
                 MenuItem::Separator,
-                Command::new(format!("Hide {name}"), act(shared, UiAction::WinMinimize(*id)))
+                Command::new(hide_lbl, act(shared, UiAction::WinMinimize(*id)))
                     .tag("menu:hide")
                     .into(),
-                Command::new(format!("Quit {name}"), act(shared, quit(*id)))
+                Command::new(quit_lbl, act(shared, quit(*id)))
                     .tag("menu:quit")
                     .hint(quit_hint(keeps))
                     .into(),
             ]
         }
-        Front::Guest(window, name) => vec![
-            Command::new("Close Window", act(shared, UiAction::CloseV2Window(*window)))
-                .tag("menu:close")
-                .hint(close_hint(crate::live_window::closes_program(*window).is_some()))
-                .into(),
-            Command::new(format!("Quit {name}"), act(shared, UiAction::QuitProgram(*window)))
-                .tag("menu:quit")
-                .hint(quit_hint(crate::live_window::can_keep_program(*window)))
-                .into(),
-        ],
+        Front::Guest(window, name) => {
+            let mut quit_lbl = String::new();
+            write_prefixed_str_into("Quit ", name, &mut quit_lbl);
+            vec![
+                Command::new("Close Window", act(shared, UiAction::CloseV2Window(*window)))
+                    .tag("menu:close")
+                    .hint(close_hint(crate::live_window::closes_program(*window).is_some()))
+                    .into(),
+                Command::new(quit_lbl, act(shared, UiAction::QuitProgram(*window)))
+                    .tag("menu:quit")
+                    .hint(quit_hint(crate::live_window::can_keep_program(*window)))
+                    .into(),
+            ]
+        }
         _ => vec![
             Command::new("Open Files", act(shared, UiAction::WinOpen(AppId::Files))).into(),
             Command::new("Open Terminal", act(shared, UiAction::WinOpen(AppId::Terminal))).into(),
@@ -827,25 +833,23 @@ fn app_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
 fn window_menu(shared: &Shared, d: &DesktopState, front: &Front) -> Vec<MenuItem> {
     let mut items = Vec::new();
     if let Front::Builtin(id) = *front {
-        let snap = |label: &str, zone: SnapZone| {
-            Command::new(label, change(shared, move |d| d.snap_window(id, zone)))
-                .tag(format!("menu:{}", label.to_lowercase().replace(' ', "-")))
+        let snap = |label: &'static str, tag: &'static str, zone: SnapZone| {
+            Command::new(label, change(shared, move |d| d.snap_window(id, zone))).tag(tag)
         };
         let other = 1 - d.active_ws;
+        let mut move_label = String::with_capacity(20);
+        write_prefixed_u64_into(&mut move_label, "Move to Desktop ", u64::from(other) + 1);
         items.extend([
             Command::new("Minimize", act(shared, UiAction::WinMinimize(id)))
                 .tag("menu:minimize")
                 .into(),
             Command::new("Zoom", act(shared, UiAction::WinMaximize(id))).tag("menu:zoom").into(),
             MenuItem::Separator,
-            snap("Left Half", SnapZone::Left).into(),
-            snap("Right Half", SnapZone::Right).into(),
-            Command::new(
-                format!("Move to Desktop {}", other + 1),
-                change(shared, move |d| d.move_to_workspace(id, other)),
-            )
-            .tag("menu:move")
-            .into(),
+            snap("Left Half", "menu:left-half", SnapZone::Left).into(),
+            snap("Right Half", "menu:right-half", SnapZone::Right).into(),
+            Command::new(move_label, change(shared, move |d| d.move_to_workspace(id, other)))
+                .tag("menu:move")
+                .into(),
             MenuItem::Separator,
         ]);
     }
@@ -902,14 +906,13 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
         return Vec::new();
     };
     let surface = info.binding.surface;
-    let mode = if info.saved { "Saved" } else { "Temporary" };
-    let mut detail = format!("{}, {mode}", info.label);
-    if info.active_windows > 1 {
-        detail.push_str(&format!(", {} windows", info.active_windows));
-    }
+    let mut detail = String::new();
+    write_container_detail_into(&info.label, info.saved, info.active_windows as usize, &mut detail);
     let mut items = vec![MenuItem::Title(detail)];
     if !info.image.is_empty() {
-        items.push(MenuItem::Title(format!("Image {}.img", info.image)));
+        let mut image_title = String::new();
+        write_quoted_field_error_into("Image ", &info.image, ".img", &mut image_title);
+        items.push(MenuItem::Title(image_title));
     }
     let sessions = crate::live_window::active_sessions_info();
     if sessions.len() >= 2 {
@@ -921,12 +924,9 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
             } else {
                 Rc::new(act(shared, UiAction::SelectGuest(surface, other)))
             };
-            items.push(
-                Command::new(label, move || run())
-                    .tag(format!("menu:container:{other}"))
-                    .checked(chosen)
-                    .into(),
-            );
+            let mut tag = String::with_capacity(32);
+            write_prefixed_u64_into(&mut tag, "menu:container:", other);
+            items.push(Command::new(label, move || run()).tag(tag).checked(chosen).into());
         }
     }
     items.push(MenuItem::Separator);
@@ -957,6 +957,8 @@ fn container_menu(shared: &Shared, front: &Front) -> Vec<MenuItem> {
 
 fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
     let other = 1 - d.active_ws;
+    let mut switch_label = String::with_capacity(24);
+    write_prefixed_u64_into(&mut switch_label, "Switch to Desktop ", u64::from(other) + 1);
     vec![
         Command::new("Applications…", change(shared, DesktopState::open_launcher)).into(),
         Command::new(AppId::Models.name(), act(shared, UiAction::WinOpen(AppId::Models))).into(),
@@ -964,11 +966,7 @@ fn desktop_menu(shared: &Shared, d: &DesktopState) -> Vec<MenuItem> {
         MenuItem::Separator,
         tile_command(shared, d),
         Command::new("Show Desktop", act(shared, UiAction::WinMinimizeAll)).into(),
-        Command::new(
-            format!("Switch to Desktop {}", other + 1),
-            act(shared, UiAction::SwitchWorkspace(other)),
-        )
-        .into(),
+        Command::new(switch_label, act(shared, UiAction::SwitchWorkspace(other))).into(),
         MenuItem::Separator,
         Command::new("Restart…", act(shared, UiAction::AskEnd(RESTART))).into(),
         Command::new("Shut Down…", act(shared, UiAction::AskEnd(Goal::PowerOff))).into(),
@@ -1059,14 +1057,21 @@ fn host_entries(
 
 fn shortcut_hint(shortcut: cranpose::menu_host::KeyShortcut) -> String {
     let m = shortcut.modifiers;
-    let mut out = String::new();
+    let mut out = String::with_capacity(24);
     for (held, name) in [(m.ctrl, "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+"), (m.meta, "Super+")] {
         if held {
             out.push_str(name);
         }
     }
-    out.push_str(&format!("{:?}", shortcut.key));
+    let _ = write!(out, "{:?}", shortcut.key);
     out
+}
+
+struct ControlCenterText {
+    network: String,
+    model: String,
+    heat: String,
+    facts: String,
 }
 
 const CONTROL_CENTER_W: f32 = 328.0;
@@ -1090,23 +1095,27 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
         width: CONTROL_CENTER_W,
         height: height.min(d.screen_h - TOP_BAR_H - 2.0 * GAP),
     };
-    let link = s.sys.link.clone().filter(|_| !s.airgap_mode);
-    let network = match &link {
+    let link = s.sys.link.as_ref().filter(|_| !s.airgap_mode);
+    let network = match link {
         _ if s.airgap_mode => String::from("Air gap, off"),
         None => s.sys.net_summary.clone(),
         Some(link) => match link.address {
-            Some([a, b, c, d]) => format!("{a}.{b}.{c}.{d}"),
+            Some(octets) => {
+                let mut ip = String::new();
+                write_ipv4_into(octets, &mut ip);
+                ip
+            }
             None if link.up => String::from("No address"),
             None => String::from("Not connected"),
         },
     };
-    let network_name = match &link {
+    let network_name = match link {
         Some(link) if link.wireless => "Wi-Fi",
         Some(_) => "Ethernet",
         None => "Network",
     };
-    let online = link.as_ref().is_some_and(|link| link.up);
-    let network_symbol = link_symbol(link.as_ref());
+    let online = link.is_some_and(|link| link.up);
+    let network_symbol = link_symbol(link);
     let model = model_activity(s).unwrap_or_else(|| {
         if s.sys.has_model { s.sys.model_name.clone() } else { String::from("Not loaded") }
     });
@@ -1120,22 +1129,23 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
         .iter()
         .position(|name| s.power_label.eq_ignore_ascii_case(name))
         .unwrap_or(usize::MAX);
-    let heat = s.thermal_pill.clone();
-    let facts = if s.perf.last_tok_per_sec_x10 > 0 {
-        format!(
-            "{} tok/s, {} GB/s, context {}",
-            tenths(s.perf.last_tok_per_sec_x10),
-            tenths(s.perf.last_gb_per_sec_x10),
-            s.perf.kv_pos
-        )
-    } else {
-        String::new()
-    };
+    let mut facts = String::new();
+    write_perf_facts_into(
+        s.perf.last_tok_per_sec_x10,
+        s.perf.last_gb_per_sec_x10,
+        s.perf.kv_pos,
+        &mut facts,
+    );
+    let cc_text = Rc::new(ControlCenterText {
+        network,
+        model,
+        heat: s.thermal_pill.clone(),
+        facts,
+    });
     let shared = Rc::clone(shared);
     Popover("__quick_settings", place, move || {
         let p = palette();
-        let (network, model) = (network.clone(), model.clone());
-        let (heat, facts) = (heat.clone(), facts.clone());
+        let cc_text = Rc::clone(&cc_text);
         let shared = Rc::clone(&shared);
         Column(
             Modifier::empty().fill_max_size().padding(space::M),
@@ -1145,8 +1155,8 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     Rc::new(open_settings(&shared, SystemTab::Network)),
                     Rc::new(act(&shared, UiAction::WinOpen(AppId::Models))),
                 );
-                let network = network.clone();
-                let model = model.clone();
+                let net_text = Rc::clone(&cc_text);
+                let model_text = Rc::clone(&cc_text);
                 TilePair(
                     move || {
                         let run = Rc::clone(&net_click);
@@ -1155,7 +1165,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                             network_symbol,
                             online,
                             network_name.into(),
-                            network.clone(),
+                            net_text.network.clone(),
                             move || run(),
                         );
                     },
@@ -1166,7 +1176,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                             Symbol::Pulse,
                             has_model,
                             "AI Model".into(),
-                            model.clone(),
+                            model_text.model.clone(),
                             move || run(),
                         );
                     },
@@ -1200,15 +1210,20 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     },
                 );
                 if let Some(supply) = supply {
-                    let percent = supply.battery.map(|battery| format!("{} %", battery.percent));
-                    ControlGroup("Battery".into(), percent.unwrap_or_default(), move || {
+                    let mut percent = String::new();
+                    if let Some(battery) = supply.battery {
+                        write_percent_into(&mut percent, u64::from(battery.percent));
+                    }
+                    ControlGroup("Battery".into(), percent, move || {
                         let style = text(palette().label_secondary, size::SMALL);
                         Label(battery::describe(supply), style, Modifier::empty().test_tag("control:battery"));
                     });
                 }
                 if let Some(percent) = brightness {
                     let bright = Rc::clone(&shared);
-                    ControlGroup("Brightness".into(), format!("{percent} %"), move || {
+                    let mut pct = String::with_capacity(8);
+                    write_percent_into(&mut pct, u64::from(percent));
+                    ControlGroup("Brightness".into(), pct, move || {
                         let bright = Rc::clone(&bright);
                         let value = f32::from(percent) / 100.0;
                         Slider("control:brightness".into(), "Brightness".into(), value, true, move |value| {
@@ -1218,11 +1233,13 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                     });
                 }
                 let sound = Rc::clone(&shared);
-                ControlGroup("Sound".into(), format!("{} %", audio.volume_pct), move || {
+                let mut vol_pct = String::with_capacity(8);
+                write_percent_into(&mut vol_pct, u64::from(audio.volume_pct));
+                ControlGroup("Sound".into(), vol_pct, move || {
                     SoundRow(&sound, audio);
                 });
                 let power = Rc::clone(&shared);
-                ControlGroup("Performance".into(), heat.clone(), move || {
+                ControlGroup("Performance".into(), cc_text.heat.clone(), move || {
                     let power = Rc::clone(&power);
                     let labels = vec!["Auto".into(), "Quiet".into(), "Turbo".into()];
                     Segments("control:power".into(), labels, profile, move |index| {
@@ -1238,7 +1255,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         act(&spaces, UiAction::SwitchWorkspace(index as u8))();
                     });
                 });
-                let facts = facts.clone();
+                let facts_text = Rc::clone(&cc_text);
                 let restart = Rc::new(act(&shared, UiAction::AskEnd(RESTART)));
                 let shut_down = Rc::new(act(&shared, UiAction::AskEnd(Goal::PowerOff)));
                 Row(
@@ -1248,7 +1265,7 @@ fn ControlCenter(shared: &Shared, s: &UiShared) {
                         .vertical_alignment(VerticalAlignment::CenterVertically),
                     move || {
                         Label(
-                            facts.clone(),
+                            facts_text.facts.clone(),
                             text(p.label_secondary, size::SMALL),
                             Modifier::empty().weight(1.0),
                         );
@@ -1378,23 +1395,46 @@ fn end_symbol(goal: Goal) -> Symbol {
 fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
     let mut about = String::from("Open programs can save their work first.");
     let (width, mut height) = (300.0, 172.0);
-    let mut lost = Vec::new();
+    let mut push_lost = |line: &str| {
+        height += 16.0 * (1.0 + libm::floorf(parts::text_width(line, size::CAPTION) / (width - 3.0 * space::L)));
+        about.push('\n');
+        about.push_str(line);
+    };
     let programs = crate::vm_snapshot_host::only_in_ram();
     if !programs.is_empty() {
-        let names = programs.join(", ");
-        lost.push(format!("{names} will start new, because no disk has a place for the memory."));
+        let mut line = String::with_capacity(64 + programs.len() * 16);
+        for (i, name) in programs.iter().enumerate() {
+            if i > 0 {
+                line.push_str(", ");
+            }
+            line.push_str(name);
+        }
+        line.push_str(" will start new, because no disk has a place for the memory.");
+        push_lost(&line);
     }
     let files = shared.borrow().editor.files_in_memory();
     if let Some((first, more)) = files.split_first() {
-        let names = match more.len() {
-            0..=2 => files.join(", "),
-            count => format!("{first} and {count} more files"),
-        };
-        lost.push(format!("{} keeps files only until the restart. You will lose {names}.", AppId::Editor.name()));
-    }
-    for line in lost {
-        height += 16.0 * (1.0 + libm::floorf(parts::text_width(&line, size::CAPTION) / (width - 3.0 * space::L)));
-        about = format!("{about}\n{line}");
+        let mut line = String::with_capacity(96 + first.len());
+        line.push_str(AppId::Editor.name());
+        line.push_str(" keeps files only until the restart. You will lose ");
+        match more.len() {
+            0..=2 => {
+                for (i, name) in files.iter().enumerate() {
+                    if i > 0 {
+                        line.push_str(", ");
+                    }
+                    line.push_str(name);
+                }
+            }
+            count => {
+                line.push_str(first);
+                line.push_str(" and ");
+                cranos_runtime::openai_sse::push_u64_dec(&mut line, count as u64);
+                line.push_str(" more files");
+            }
+        }
+        line.push('.');
+        push_lost(&line);
     }
     let place = Rect {
         x: libm::roundf((screen.width - width) * 0.5),
@@ -1403,8 +1443,9 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
         height,
     };
     let shared = Rc::clone(shared);
+    let about = Rc::new(about);
     Popover("__restart", place, move || {
-        let (shared, about) = (Rc::clone(&shared), about.clone());
+        let (shared, about) = (Rc::clone(&shared), Rc::clone(&about));
         Column(
             Modifier::empty().fill_max_size().padding(space::L),
             ColumnSpec::default()
@@ -1413,8 +1454,10 @@ fn EndDialog(shared: &Shared, screen: Size, goal: Goal) {
             move || {
                 let p = palette();
                 SymbolView(end_symbol(goal), 36.0, p.label);
-                Label(format!("{} the computer?", goal.verb()), strong(p.label, size::BODY), Modifier::empty());
-                Text(about.clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
+                let mut question = String::new();
+                write_suffixed_str_into(goal.verb(), " the computer?", &mut question);
+                Label(question, strong(p.label, size::BODY), Modifier::empty());
+                Text((*about).clone(), Modifier::empty(), text(p.label_secondary, size::CAPTION));
                 let shared = Rc::clone(&shared);
                 Row(
                     Modifier::empty().padding_each(0.0, space::S, 0.0, 0.0),
@@ -1550,7 +1593,8 @@ fn ClipboardRow(
 ) {
     let shared = Rc::clone(shared);
     let generation = entry.generation;
-    let about = format!("{}, {}, {} B", entry.source, entry.mime_summary, entry.total_bytes);
+    let mut about = String::new();
+    write_clipboard_about_into(&entry.source, &entry.mime_summary, entry.total_bytes, &mut about);
     let preview = entry.preview;
     let fill = if current { palette().group } else { Color::TRANSPARENT };
     Row(
@@ -1576,7 +1620,9 @@ fn ClipboardRow(
             );
             let run = Rc::clone(&shared);
             if !current {
-                PushButton(format!("clipboard:use:{generation}"), "Use".into(), ButtonKind::Normal, true, move || {
+                let mut use_tag = String::with_capacity(32);
+                write_prefixed_u64_into(&mut use_tag, "clipboard:use:", generation);
+                PushButton(use_tag, "Use".into(), ButtonKind::Normal, true, move || {
                     run.borrow_mut().actions.push(UiAction::SelectClipboardEntry(generation));
                 });
             } else if let Some(binding) = container {
@@ -1585,7 +1631,8 @@ fn ClipboardRow(
                 });
             }
             let delete = Rc::clone(&shared);
-            let tag = format!("clipboard:delete:{generation}");
+            let mut tag = String::with_capacity(36);
+            write_prefixed_u64_into(&mut tag, "clipboard:delete:", generation);
             IconButton(tag, "Delete".into(), Symbol::Close, false, true, move || {
                 delete.borrow_mut().actions.push(UiAction::DeleteClipboardEntry(generation));
             });
@@ -1611,15 +1658,16 @@ fn Notifications(shared: &Shared, s: &UiShared) {
     let ends: Vec<_> = crate::session_end::panels()
         .into_iter()
         .map(|(panel, view)| {
-            let lines = end_lines(&view.lines);
-            let rows: usize = lines.iter().map(|line| banner_rows(line)).sum();
-            (panel, view, lines, 64.0 + 17.0 * rows as f32 + 34.0)
+            let mut body = String::new();
+            write_end_lines_joined_into(&view.lines, 6, &mut body);
+            let rows: usize = if body.is_empty() { 0 } else { body.split('\n').map(banner_rows).sum() };
+            (panel, Rc::new((view, body)), 64.0 + 17.0 * rows as f32 + 34.0)
         })
         .collect();
-    let height: f32 = ends.iter().map(|end| end.3 + 2.0 * GAP).sum();
+    let height: f32 = ends.iter().map(|end| end.2 + 2.0 * GAP).sum();
     let (ends_x, mut ends_y) = ends_corner(&s.desktop, height - 2.0 * GAP);
     let usual = (ends_x, ends_y) == (x, TOP_BAR_H + 2.0 * GAP);
-    for (panel, view, lines, height) in ends {
+    for (panel, data, height) in ends {
         let shared = Rc::clone(shared);
         let rect = if usual {
             place(height)
@@ -1629,18 +1677,22 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         ends_y += height + 2.0 * GAP;
         cranpose::key(panel, move || {
             let shared = Rc::clone(&shared);
-            let (view, lines) = (view.clone(), lines.clone());
+            let data = Rc::clone(&data);
             Banner(end_tag(panel, "__session_end"), rect, move || {
-                EndPanel(&shared, panel, view.clone(), lines.clone());
+                EndPanel(&shared, panel, &data);
             });
         });
     }
     for panel in crate::ended_programs::panels() {
         let rect = place(64.0 + 17.0 * banner_rows(&panel.text) as f32 + 34.0);
         let shared = Rc::clone(shared);
-        cranpose::key(("ended", panel.id), move || {
-            let (shared, panel) = (Rc::clone(&shared), panel.clone());
-            Banner(format!("__ended:{}", panel.id), rect, move || EndedPanel(&shared, panel.clone()));
+        let panel_id = panel.id;
+        let panel = Rc::new(panel);
+        cranpose::key(("ended", panel_id), move || {
+            let (shared, panel) = (Rc::clone(&shared), Rc::clone(&panel));
+            let mut banner_name = String::with_capacity(28);
+            write_prefixed_u64_into(&mut banner_name, "__ended:", panel_id);
+            Banner(banner_name, rect, move || EndedPanel(&shared, &panel));
         });
     }
     if s.desktop.has_popover() && s.desktop.launcher.is_none() {
@@ -1665,7 +1717,11 @@ fn Notifications(shared: &Shared, s: &UiShared) {
         let shared = Rc::clone(shared);
         let id = warning.overlay_id;
         let title = String::from(warning.title());
-        let about = format!("{} {}", warning.summary_line(), warning.scope_line());
+        let mut about = warning.summary_line();
+        let scope = warning.scope_line();
+        about.reserve(1 + scope.len());
+        about.push(' ');
+        about.push_str(&scope);
         Banner("__windows_temp_disk".into(), place(136.0), move || {
             let shared = Rc::clone(&shared);
             let (title, about) = (title.clone(), about.clone());
@@ -1707,51 +1763,48 @@ fn banner_rows(line: &str) -> usize {
     (parts::text_width(line, size::BODY) / (BANNER_W - 80.0)) as usize + 1
 }
 
-/// Many programs do not push the buttons off the screen.
-fn end_lines(lines: &[String]) -> Vec<String> {
-    const SHOWN: usize = 6;
-    let mut out: Vec<String> = lines.iter().take(SHOWN).cloned().collect();
-    if lines.len() > SHOWN {
-        out.push(format!("{} more programs still run.", lines.len() - SHOWN));
-    }
-    out
-}
-
 /// The panel of a program has the number of its surface in each tag.
 fn end_tag(panel: u64, name: &str) -> String {
-    if panel == crate::session_end::SESSION { name.into() } else { format!("{name}:{panel}") }
+    let mut out = String::new();
+    write_end_tag_into(panel, crate::session_end::SESSION, name, &mut out);
+    out
 }
 
 /// The programs and the disks that hold a restart, or one program that does not close.
 #[composable(no_skip)]
-fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
+fn EndPanel(shared: &Shared, panel: u64, data: &Rc<(View, String)>) {
     let shared = Rc::clone(shared);
+    let data = Rc::clone(data);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
-        let (title, text) = (view.title.clone(), lines.join("\n"));
-        let symbol = end_symbol(view.goal);
+        let msg_data = Rc::clone(&data);
+        let symbol = end_symbol(data.0.goal);
         Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
-            Message(symbol, title.clone(), text.clone());
+            Message(symbol, msg_data.0.title.clone(), msg_data.1.clone());
         });
         let shared = Rc::clone(&shared);
-        let (show, cancel, anyway) = (view.show.clone(), view.cancel, view.anyway);
+        let btn_data = Rc::clone(&data);
         Row(
             Modifier::empty().fill_max_width().padding_each(0.0, 0.0, space::M, 10.0),
             RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::S)),
             move || {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
-                if let Some(name) = &show {
+                if let Some(name) = &btn_data.0.show {
                     let show = act(&shared, UiAction::ShowWaiting(panel));
-                    let label = format!("Show {name}");
+                    let mut label = String::new();
+                    write_prefixed_str_into("Show ", name, &mut label);
                     let fits = parts::text_width(&label, size::BODY) <= SHOW_W;
-                    let label = if fits { label } else { "Show".into() };
+                    if !fits {
+                        label.clear();
+                        label.push_str("Show");
+                    }
                     PushButton(end_tag(panel, "session-end:show"), label, ButtonKind::Normal, true, show);
                 }
-                if let Some(label) = cancel {
+                if let Some(label) = btn_data.0.cancel {
                     let cancel = act(&shared, UiAction::CancelEnd(panel));
                     let tag = end_tag(panel, "session-end:cancel");
                     PushButton(tag, label.into(), ButtonKind::Normal, true, cancel);
                 }
-                if let Some(label) = anyway {
+                if let Some(label) = btn_data.0.anyway {
                     let anyway = act(&shared, UiAction::EndAnyway(panel));
                     let tag = end_tag(panel, "session-end:anyway");
                     PushButton(tag, label.into(), ButtonKind::Destructive, true, anyway);
@@ -1764,13 +1817,14 @@ fn EndPanel(shared: &Shared, panel: u64, view: View, lines: Vec<String>) {
 /// A program that ended without a wish of the person, or that has a closed home. The panel stays until
 /// a click.
 #[composable(no_skip)]
-fn EndedPanel(shared: &Shared, shown: crate::ended_programs::Shown) {
+fn EndedPanel(shared: &Shared, shown: &Rc<crate::ended_programs::Shown>) {
     let shared = Rc::clone(shared);
+    let shown = Rc::clone(shown);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
         let (panel, button) = (shown.id, shown.button);
-        let (title, body) = (shown.title.clone(), shown.text.clone());
+        let msg_shown = Rc::clone(&shown);
         Box(Modifier::empty().fill_max_width().weight(1.0), BoxSpec::default(), move || {
-            Message(Symbol::Info, title.clone(), body.clone());
+            Message(Symbol::Info, msg_shown.title.clone(), msg_shown.text.clone());
         });
         let shared = Rc::clone(&shared);
         Row(
@@ -1779,10 +1833,14 @@ fn EndedPanel(shared: &Shared, shown: crate::ended_programs::Shown) {
             move || {
                 Box(Modifier::empty().weight(1.0), BoxSpec::default(), || {});
                 let close = act(&shared, UiAction::CloseEnded(panel));
-                PushButton(format!("ended:close:{panel}"), "Close".into(), ButtonKind::Normal, true, close);
+                let mut close_tag = String::with_capacity(32);
+                write_prefixed_u64_into(&mut close_tag, "ended:close:", panel);
+                PushButton(close_tag, "Close".into(), ButtonKind::Normal, true, close);
                 if let Some(button) = button {
                     let open = act(&shared, UiAction::OpenAgain(panel));
-                    PushButton(format!("ended:open:{panel}"), button.into(), ButtonKind::Primary, true, open);
+                    let mut open_tag = String::with_capacity(32);
+                    write_prefixed_u64_into(&mut open_tag, "ended:open:", panel);
+                    PushButton(open_tag, button.into(), ButtonKind::Primary, true, open);
                 }
             },
         );
@@ -1874,24 +1932,24 @@ pub fn guest_name(task: &V2DockTask) -> String {
 /// Programs with a unique name for each one.
 pub fn named_programs(shown: impl Fn(&Entry) -> bool) -> Vec<(Entry, String)> {
     let programs: Vec<Entry> = crate::applications::entries().into_iter().filter(shown).collect();
-    let dup_flags: Vec<bool> = programs
-        .iter()
-        .map(|item| programs.iter().filter(|other| other.name == item.name).count() > 1)
-        .collect();
-    let mut out = Vec::with_capacity(programs.len());
-    for (item, dup) in programs.into_iter().zip(dup_flags) {
-        let label = if dup {
-            let mut s = String::with_capacity(item.name.len() + 24);
-            s.push_str(&item.name);
-            s.push_str(" #");
-            cranos_runtime::openai_sse::push_u64_dec(&mut s, item.status.run.unwrap_or(item.status.handle));
-            s
-        } else {
-            item.name.clone()
-        };
-        out.push((item, label));
-    }
-    out
+    let mut labels: Vec<String> = Vec::with_capacity(programs.len());
+    mark_duplicate_names_in(
+        &programs,
+        |item| item.name.as_str(),
+        |idx, dup| {
+            let item = &programs[idx];
+            if dup {
+                let mut s = String::with_capacity(item.name.len() + 24);
+                s.push_str(&item.name);
+                s.push_str(" #");
+                cranos_runtime::openai_sse::push_u64_dec(&mut s, item.status.run.unwrap_or(item.status.handle));
+                labels.push(s);
+            } else {
+                labels.push(item.name.clone());
+            }
+        },
+    );
+    programs.into_iter().zip(labels).collect()
 }
 
 pub fn running_programs() -> Vec<(Entry, String)> {

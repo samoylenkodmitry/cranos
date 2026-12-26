@@ -17,22 +17,24 @@ use cranos_runtime::app_model::{
     AddedToContainer, AppRecord, ContainerProfile, ContainerTarget, add_app_to_container,
     joins_container, reconcile_promoted_container_config,
 };
-use cranos_runtime::block_volume::Id;
 use cranos_runtime::capture_storage::WritableVolumeInfo;
 use cranos_runtime::desktop_look::{Accent, Appearance, DesktopLook};
 use cranos_runtime::dock::DockItems;
 use cranos_runtime::gpu_startup_policy::GpuModePreference;
 use cranos_runtime::home_volume::HomeVolumeCandidate;
 use cranos_runtime::hotkeys::{HotkeyBinding, KeyboardSwitch};
-use cranos_runtime::keyboard::Layout;
 use cranos_runtime::idle::IdleConfig;
 use cranos_runtime::intent::{IntentTarget, IntentVerb, MediaType};
-use cranos_runtime::linux_app::{Entry, InstalledEntry, OpenVrRuntime, register_install};
-use cranos_runtime::render::Backend;
+use cranos_runtime::kernel_zim_config_hotpath::{
+    ConfigPatchScratch, ContainerActionKind, ContainerUpsertPatch, JsonNullable,
+    entry_changed_beyond_label_and_memory, parse_config_patch, parse_container_action_into,
+};
+use cranos_runtime::keyboard::Layout;
+use cranos_runtime::linux_app::{Entry, InstalledEntry, register_install};
 use cranos_runtime::storage_service::{FsKind, PartitionOwner};
 use cranos_runtime::system_config::{
     BootApp, DisplayOutputPref, LaunchPersistence, MAX_BYTES, STORE_PATH, SystemConfig,
-    VrRuntimePref, container_key, parse_codec,
+    VrRuntimePref, container_key,
 };
 use cranos_runtime::time_zone::{ClockStyle, TimeConfig, Zone};
 use cranos_runtime::vfs_bridge::{ContainerMount, MountMode};
@@ -392,20 +394,26 @@ pub fn guess(set: impl FnOnce(&mut SystemConfig)) {
 /// Persists updated system audio settings triggered from the Audio panel, CranVR, or `/audio`.
 pub fn save_audio_config(audio_cfg: cranos_runtime::audio::AudioConfig) -> Result<(), String> {
     audio_cfg.validate().map_err(String::from)?;
-    let mut next = CONFIG.lock().clone();
-    if next.audio == audio_cfg {
-        return Ok(());
-    }
+    let mut next = {
+        let guard = CONFIG.lock();
+        if guard.audio == audio_cfg {
+            return Ok(());
+        }
+        guard.clone()
+    };
     next.audio = audio_cfg;
     persist_config_in_place(next)
 }
 
 /// Persists updated VR stream preferences triggered from the in-headset CranVR menu or `/vr/stream`.
 pub fn save_vr_stream(stream: StreamPreferences) -> Result<(), String> {
-    let mut next = CONFIG.lock().clone();
-    if next.vr.stream == stream {
-        return Ok(());
-    }
+    let mut next = {
+        let guard = CONFIG.lock();
+        if guard.vr.stream == stream {
+            return Ok(());
+        }
+        guard.clone()
+    };
     next.vr.stream = stream;
     persist_config_in_place(next)
 }
@@ -564,10 +572,7 @@ pub fn upsert_container_entry(index: Option<usize>, entry: Entry) -> Result<(), 
             // the switch for the memory can change while a guest uses the row, see
             // [`live_window::keeps_memory`]. A new home also changes the other rows of the group.
             for (i, (old, new)) in catalog.iter().zip(&next).enumerate() {
-                let mut old = old.clone();
-                old.label.clone_from(&new.label);
-                old.keep_memory = new.keep_memory;
-                if old != *new && live_window::is_in_use(i) {
+                if live_window::is_in_use(i) && entry_changed_beyond_label_and_memory(old, new) {
                     return Err(String::from(
                         "Stop the running container before changing its program or settings",
                     ));
@@ -737,327 +742,93 @@ async fn status_json() -> String {
 
 /// Applies a validated JSON update to `/esp/CRANCFG.DAT` and syncs live VR runtime state.
 pub fn apply_json_patch(body: &str) -> Result<(), String> {
-    let val: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| String::from("expected JSON object"))?;
-    if obj.is_empty() {
-        return Err(String::from("empty config patch"));
-    }
-    for key in obj.keys() {
-        if !matches!(
-            key.as_str(),
-            "vr_runtime"
-                | "vr_fps"
-                | "vr_scale_pct"
-                | "vr_bitrate_mbps"
-                | "vr_codec"
-                | "vr_predict_poses"
-                | "vr_floor_offset_mm"
-                | "container_key"
-                | "persistence"
-                | "boot_app"
-                | "boot_on_start"
-                | "appearance"
-                | "accent"
-                | "dock"
-                | "time_zone"
-                | "clock"
-                | "network_time"
-                | "keyboard_layouts"
-                | "gpu_mode"
-        ) {
-            return Err(format!("unknown config field: {key}"));
-        }
-    }
-    if obj.contains_key("container_key") != obj.contains_key("persistence") {
-        return Err(String::from(
-            "container_key and persistence must be provided together",
-        ));
-    }
-    if obj.contains_key("boot_app") != obj.contains_key("boot_on_start") {
-        return Err(String::from(
-            "boot_app and boot_on_start must be provided together",
-        ));
-    }
-
-    update_and_save(|cfg| {
-        if let Some(v) = obj.get("vr_runtime") {
-            let s = v.as_str().ok_or("invalid vr_runtime")?;
-            cfg.vr.runtime = VrRuntimePref::parse(s).ok_or("unsupported vr_runtime")?;
-        }
-        if let Some(v) = obj.get("vr_fps") {
-            let fps = v.as_u64().ok_or("invalid vr_fps")?;
-            cfg.vr.stream.refresh_hz = u32::try_from(fps).map_err(|_| "invalid vr_fps")?;
-        }
-        if let Some(v) = obj.get("vr_scale_pct") {
-            let pct = v.as_u64().ok_or("invalid vr_scale_pct")?;
-            cfg.vr.stream.scale_pct = u8::try_from(pct).map_err(|_| "invalid vr_scale_pct")?;
-        }
-        if let Some(v) = obj.get("vr_bitrate_mbps") {
-            if v.is_null() || v.as_str() == Some("auto") {
-                cfg.vr.stream.bitrate_mbps = None;
-            } else {
-                let mbps = v.as_u64().ok_or("invalid vr_bitrate_mbps")?;
-                cfg.vr.stream.bitrate_mbps =
-                    Some(u32::try_from(mbps).map_err(|_| "invalid vr_bitrate_mbps")?);
-            }
-        }
-        if let Some(v) = obj.get("vr_codec") {
-            let s = v.as_str().ok_or("invalid vr_codec")?;
-            cfg.vr.stream.preferred_codec = parse_codec(s).ok_or("unsupported vr_codec")?;
-        }
-        if let Some(v) = obj.get("vr_predict_poses") {
-            cfg.vr.stream.predict_poses = v.as_bool().ok_or("invalid vr_predict_poses")?;
-        }
-        if let Some(v) = obj.get("vr_floor_offset_mm") {
-            let mm = v.as_i64().ok_or("invalid vr_floor_offset_mm")?;
-            cfg.vr.floor_offset_mm =
-                i16::try_from(mm).map_err(|_| "vr_floor_offset_mm out of range")?;
-        }
-        if let (Some(k), Some(p)) = (obj.get("container_key"), obj.get("persistence")) {
-            let ckey = k.as_str().ok_or("invalid container_key")?;
-            if p.is_null() || matches!(p.as_str(), Some("default" | "clear")) {
-                cfg.clear_container_persistence(ckey)?;
-            } else {
-                let pstr = p.as_str().ok_or("invalid persistence")?;
-                let mode = LaunchPersistence::parse(pstr).ok_or("invalid persistence")?;
-                cfg.set_container_persistence(ckey, mode)?;
-            }
-        }
-        if let (Some(app_val), Some(en_val)) = (obj.get("boot_app"), obj.get("boot_on_start")) {
-            let app_str = app_val.as_str().ok_or("invalid boot_app")?;
-            let enabled = en_val.as_bool().ok_or("invalid boot_on_start")?;
-            let app = BootApp::parse(app_str)?;
-            cfg.set_boot_on_start(app, enabled)?;
-        }
-        if let Some(v) = obj.get("appearance") {
-            let name = v.as_str().ok_or("invalid appearance")?;
-            cfg.look.appearance = Appearance::parse(name).ok_or("unsupported appearance")?;
-        }
-        if let Some(v) = obj.get("accent") {
-            let name = v.as_str().ok_or("invalid accent")?;
-            cfg.look.accent = Accent::parse(name).ok_or("unsupported accent")?;
-        }
-        if let Some(v) = obj.get("dock") {
-            for app in cfg.dock.programs() {
-                cfg.dock.keep(&app, false)?;
-            }
-            for name in v.as_array().ok_or("invalid dock")? {
-                cfg.dock.keep(&BootApp::parse(name.as_str().ok_or("invalid dock")?)?, true)?;
-            }
-        }
-        if let Some(v) = obj.get("time_zone") {
-            cfg.set_zone(match v.as_str() {
-                Some(name) => Some(Zone::find(name).ok_or("unsupported time_zone")?),
-                None if v.is_null() => None,
-                None => return Err("invalid time_zone"),
-            });
-        }
-        if let Some(v) = obj.get("clock") {
-            let name = v.as_str().ok_or("invalid clock")?;
-            cfg.set_clock(ClockStyle::parse(name).ok_or("unsupported clock")?);
-        }
-        if let Some(v) = obj.get("network_time") {
-            cfg.set_network_time(v.as_bool().ok_or("invalid network_time")?);
-        }
-        if let Some(v) = obj.get("keyboard_layouts") {
-            cfg.set_keyboard_layouts(match v.as_str() {
-                Some(list) => Layout::parse_list(list).ok_or("unsupported keyboard_layouts")?,
-                None if v.is_null() => Vec::new(),
-                None => return Err("invalid keyboard_layouts"),
-            });
-        }
-        if let Some(v) = obj.get("gpu_mode") {
-            let mode = match v.as_str() {
-                Some(s) => GpuModePreference::parse(s).ok_or("unsupported gpu_mode")?,
-                None if v.is_null() => GpuModePreference::Auto,
-                None => return Err("invalid gpu_mode"),
-            };
-            cfg.set_gpu_mode(mode);
-        }
-        cfg.vr.validate()
-    })?;
-
+    let mut scratch = ConfigPatchScratch::new();
+    let patch = parse_config_patch(body, &mut scratch).map_err(|e| e.into_message())?;
+    update_and_save(|cfg| patch.apply(&scratch, cfg))?;
     Ok(())
 }
 
 /// Applies `POST /config/containers` (`{"action":"upsert"|"remove", ...}`) directly to
 /// `/esp/EFI/cranos/LINUX.CFG` with live reload.
 pub fn apply_container_json(body: &str) -> Result<(), String> {
-    let val: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| String::from("invalid JSON payload"))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| String::from("expected JSON object"))?;
-    let action = obj
-        .get("action")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| String::from("missing 'action' ('upsert' or 'remove')"))?;
-
-    match action {
-        "remove" => {
-            let idx = obj
-                .get("index")
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| String::from("missing numeric 'index'"))? as usize;
-            remove_container_entry(idx)?;
+    let mut patch = ContainerUpsertPatch::default();
+    match parse_container_action_into(body, &mut patch)? {
+        ContainerActionKind::Remove { index } => {
+            remove_container_entry(index)?;
             Ok(())
         }
-        "upsert" => {
-            let index = match obj.get("index") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(v) => Some(
-                    v.as_u64()
-                        .ok_or_else(|| String::from("invalid 'index'"))? as usize,
-                ),
-            };
+        ContainerActionKind::Upsert => {
+            let index = patch.index;
             let existing = index.and_then(|i| live_window::catalog().get(i).cloned());
-            let image = obj
-                .get("image")
-                .and_then(|v| v.as_str())
-                .map(String::from)
+            let image = patch
+                .image
                 .or_else(|| existing.as_ref().map(|e| String::from(e.image())))
                 .ok_or_else(|| String::from("missing 'image'"))?;
-            let program = obj
-                .get("program")
-                .and_then(|v| v.as_str())
-                .map(String::from)
+            let program = patch
+                .program
                 .or_else(|| existing.as_ref().map(|e| String::from(e.program())))
                 .ok_or_else(|| String::from("missing 'program'"))?;
-            let label = obj
-                .get("label")
-                .and_then(|v| v.as_str())
-                .map(String::from)
+            let label = patch
+                .label
                 .or_else(|| existing.as_ref().map(|e| e.label.clone()))
                 .ok_or_else(|| String::from("missing 'label'"))?;
-            let web = obj
-                .get("web")
-                .and_then(|v| v.as_bool())
+            let web = patch
+                .web
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.web));
-            let audio = obj
-                .get("audio")
-                .and_then(|v| v.as_bool())
+            let audio = patch
+                .audio
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.audio));
-            let vfs_ro = obj
-                .get("vfs_ro")
-                .and_then(|v| v.as_bool())
+            let vfs_ro = patch
+                .vfs_ro
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vfs_ro));
-            let allow_grants = obj
-                .get("allow_grants")
-                .and_then(|v| v.as_bool())
+            let allow_grants = patch
+                .allow_grants
                 .unwrap_or_else(|| existing.as_ref().map_or(true, |e| e.allow_grants));
-            let share_group = match obj.get("share_group") {
-                None => existing.as_ref().and_then(|e| e.share_group.clone()),
-                Some(serde_json::Value::Null) => None,
-                Some(v) => {
-                    let s = v.as_str().ok_or("invalid 'share_group'")?.trim();
-                    if s.is_empty() || s == "none" {
-                        None
-                    } else {
-                        Some(String::from(s))
-                    }
-                }
+            let share_group = match patch.share_group {
+                JsonNullable::Absent => existing.as_ref().and_then(|e| e.share_group.clone()),
+                JsonNullable::Null => None,
+                JsonNullable::Value(val) => val,
             };
-            let mounts = match obj.get("mounts") {
+            let mounts = match patch.mounts {
                 None => existing.as_ref().map_or_else(Vec::new, |e| e.mounts.clone()),
-                Some(v) => {
-                    let arr = v.as_array().ok_or("invalid 'mounts' array")?;
-                    let mut parsed = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let mobj = item.as_object().ok_or("invalid mount object")?;
-                        let alias = mobj
-                            .get("alias")
-                            .and_then(|x| x.as_str())
-                            .ok_or("mount missing 'alias'")?;
-                        let host_path = mobj
-                            .get("host_path")
-                            .and_then(|x| x.as_str())
-                            .ok_or("mount missing 'host_path'")?;
-                        let mode_s = mobj
-                            .get("mode")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("ro");
-                        let mode = MountMode::parse(mode_s).ok_or("invalid mount 'mode'")?;
-                        let cm = ContainerMount {
-                            alias: String::from(alias),
-                            host_path: String::from(host_path),
-                            mode,
-                        };
-                        cm.validate().map_err(String::from)?;
-                        parsed.push(cm);
-                    }
-                    parsed
-                }
+                Some(parsed) => parsed,
             };
-            let render = match obj.get("render") {
-                None => existing.as_ref().and_then(|e| e.render),
-                Some(serde_json::Value::Null) => None,
-                Some(v) => match v.as_str().ok_or("invalid 'render'")? {
-                    "" | "none" => None,
-                    "venus" => Some(Backend::Venus),
-                    "direct" => Some(Backend::DirectGpu),
-                    "gpu" => Some(Backend::Hardware),
-                    "cpu" => Some(Backend::Reference),
-                    other => return Err(format!("unsupported render backend: {other}")),
-                },
+            let render = match patch.render {
+                JsonNullable::Absent => existing.as_ref().and_then(|e| e.render),
+                JsonNullable::Null => None,
+                JsonNullable::Value(val) => val,
             };
-            let nvenc = obj
-                .get("nvenc")
-                .and_then(|v| v.as_bool())
+            let nvenc = patch
+                .nvenc
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.nvenc));
-            let vrbus = obj
-                .get("vrbus")
-                .and_then(|v| v.as_bool())
+            let vrbus = patch
+                .vrbus
                 .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.vrbus));
-            let openvr = match obj.get("openvr") {
-                None => existing.as_ref().and_then(|e| e.openvr),
-                Some(serde_json::Value::Null) => None,
-                Some(v) => match v.as_str().ok_or("invalid 'openvr'")? {
-                    "" | "none" => None,
-                    "opencomposite" => Some(OpenVrRuntime::OpenComposite),
-                    "steamvr" => Some(OpenVrRuntime::SteamVr),
-                    other => return Err(format!("unsupported openvr runtime: {other}")),
-                },
+            let openvr = match patch.openvr {
+                JsonNullable::Absent => existing.as_ref().and_then(|e| e.openvr),
+                JsonNullable::Null => None,
+                JsonNullable::Value(val) => val,
             };
-            let home = match obj.get("home_id") {
-                None => existing.as_ref().and_then(|e| e.home),
-                Some(serde_json::Value::Null) => None,
-                Some(v) => {
-                    let s = v.as_str().ok_or("invalid 'home_id'")?;
-                    if s.is_empty() || s == "none" {
-                        None
-                    } else {
-                        Some(Id::parse(s).ok_or("invalid 32-hex CRANVOL1 home_id")?)
-                    }
-                }
+            let home = match patch.home_id {
+                JsonNullable::Absent => existing.as_ref().and_then(|e| e.home),
+                JsonNullable::Null => None,
+                JsonNullable::Value(val) => val,
             };
-            let home_dir = match obj.get("home_dir") {
-                None => existing.as_ref().and_then(|e| e.home_dir.clone()),
-                Some(serde_json::Value::Null) => None,
-                Some(v) => {
-                    let s = v.as_str().ok_or("invalid 'home_dir'")?.trim();
-                    if s.is_empty() || s == "none" {
-                        None
-                    } else {
-                        Some(String::from(s))
-                    }
-                }
+            let home_dir = match patch.home_dir {
+                JsonNullable::Absent => existing.as_ref().and_then(|e| e.home_dir.clone()),
+                JsonNullable::Null => None,
+                JsonNullable::Value(val) => val,
             };
             let effective_home = if home_dir.is_some() { None } else { home };
-            let memory_mib = match obj.get("memory_mib") {
-                None => existing.as_ref().map_or(0, |e| e.memory_mib),
-                Some(v) => v.as_u64().ok_or("invalid 'memory_mib'")? as usize,
-            };
-            let vcpus = match obj.get("vcpus") {
-                None => existing.as_ref().map_or(0, |e| e.vcpus),
-                Some(v) => v.as_u64().ok_or("invalid 'vcpus'")? as usize,
-            };
-            let keep_memory = match obj.get("keep_memory") {
-                Some(v) => v.as_bool().ok_or("invalid 'keep_memory'")?,
-                None => existing.as_ref().is_none_or(|e| e.keep_memory),
-            };
+            let memory_mib = patch
+                .memory_mib
+                .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.memory_mib));
+            let vcpus = patch
+                .vcpus
+                .unwrap_or_else(|| existing.as_ref().map_or(0, |e| e.vcpus));
+            let keep_memory = patch
+                .keep_memory
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.keep_memory));
             let extra = existing.as_ref().and_then(|e| e.extra);
             let vr_grant = existing.as_ref().and_then(|e| e.vr_grant);
             let clipboard_policy = existing.map(|e| e.clipboard_policy).unwrap_or_default();
@@ -1086,6 +857,5 @@ pub fn apply_container_json(body: &str) -> Result<(), String> {
             upsert_container_entry(index, entry)?;
             Ok(())
         }
-        other => Err(format!("unknown container action: {other}")),
     }
 }

@@ -168,6 +168,7 @@ pub mod ioapic;
 pub mod iommu_domain;
 pub mod kernel_aux_hotpath;
 pub mod kernel_guest;
+pub mod kernel_zim_config_hotpath;
 pub mod kept_memory;
 pub mod keyboard;
 pub mod lan_discovery_policy;

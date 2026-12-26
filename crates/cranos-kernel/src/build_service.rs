@@ -7,6 +7,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+use cranos_runtime::kernel_zim_config_hotpath::{
+    CargoPipelineProbeView, FrozenProvenance, append_tool_provenance, format_linux_serial_into,
+    write_cargo_pipeline_probe_json, write_frozen_provenance, write_pinned_builds_report,
+};
 use std::sync::Mutex;
 
 use cranos_runtime::builder::{
@@ -190,51 +195,25 @@ pub fn unpin_build(id: u64) -> Result<(), String> {
 pub fn pinned_builds_report() -> String {
     let builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
     let list = builds.pinned_summary();
-    if list.is_empty() {
-        return String::from("pinned_builds=0");
-    }
-    let mut out = format!("pinned_builds={}", list.len());
-    for (id, items) in list {
-        out.push_str(&format!("\n  build_id={id}:"));
-        for (name, bytes, is_kernel) in items {
-            let kind = if is_kernel { "kernel" } else { "elf" };
-            out.push_str(&format!(" {name}({bytes}B,kind={kind})"));
-        }
-    }
+    let mut out = String::new();
+    write_pinned_builds_report(
+        &mut out,
+        list.iter().map(|(id, items)| {
+            (
+                *id,
+                items
+                    .iter()
+                    .map(|(name, bytes, is_kernel)| (*name, *bytes, *is_kernel)),
+            )
+        }),
+    );
     out
 }
 
 fn format_linux_serial(raw: &[u8]) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let body = text
-        .find("CRANOS_BUILDER_INIT")
-        .map_or(text.as_ref(), |i| &text[i..]);
-    let mut lines = Vec::new();
-    for line in body.lines() {
-        let trimmed = line.trim_end_matches('\r');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let cleaned = if trimmed.starts_with('[')
-            && let Some(pos) = trimmed.find("] ")
-            && pos <= 15
-        {
-            &trimmed[pos + 2..]
-        } else {
-            trimmed
-        };
-        lines.push(cleaned);
-    }
-    let joined = lines.join("\n");
-    if joined.len() > 3200 {
-        let mut start = joined.len() - 3200;
-        while !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("...{}", &joined[start..])
-    } else {
-        joined
-    }
+    let mut out = String::new();
+    format_linux_serial_into(raw, &mut out);
+    out
 }
 
 fn from_linux_vm(res: VmExecOutput) -> BuildExecution {
@@ -282,37 +261,30 @@ async fn run_native_workspace(
         let (loaded, mut inputs) = toolchain::load_frozen(source, pin)
             .await
             .map_err(String::from)?;
-        let hex = |id: [u8; 32]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
         let macro_count = loaded.plan.macro_count();
         let inline_count = loaded.plan.inline_macro_workers().len();
-        let mut macro_tag = String::new();
-        if macro_count > 0 {
-            macro_tag.push_str(&format!(" macros={macro_count}"));
-        }
-        if inline_count > 0 {
-            macro_tag.push_str(&format!(" proc_macros={inline_count}"));
-        }
-        if let Some(ref mut scoped_inputs) = inputs {
+        let (generated_files, peak_live_macro_bytes) = if let Some(ref mut scoped_inputs) = inputs {
             let closure = scoped_inputs
                 .verify_closure(&loaded.plan)
                 .await
                 .map_err(|e| format!("frozen build closure verification failed: {e}"))?;
-            if closure.generated_files > 0 {
-                macro_tag.push_str(&format!(" gen_files={}", closure.generated_files));
-            }
-            if closure.peak_live_macro_bytes > 0 {
-                macro_tag.push_str(&format!(
-                    " macro_peak_kib={}",
-                    closure.peak_live_macro_bytes.div_ceil(1024)
-                ));
-            }
-        }
-        let info = format!(
-            " frozen={} snapshot={} toolchain={} units={}{macro_tag}",
-            hex(source),
-            hex(loaded.plan.snapshot),
-            hex(pin),
-            loaded.plan.invocations(spec.layout).len()
+            (closure.generated_files, closure.peak_live_macro_bytes)
+        } else {
+            (0, 0)
+        };
+        let mut info = String::new();
+        write_frozen_provenance(
+            &mut info,
+            &FrozenProvenance {
+                source: &source,
+                snapshot: &loaded.plan.snapshot,
+                pin: &pin,
+                units: loaded.plan.invocations(spec.layout).len(),
+                macro_count,
+                inline_macro_count: inline_count,
+                generated_files,
+                peak_live_macro_bytes,
+            },
         );
         (loaded.workspace, loaded.plan, loaded.macro_workers, info, inputs)
     } else {
@@ -484,10 +456,7 @@ async fn run_native_workspace(
     let (mut ws, rustc_elf, sysroot) = if let Some(cc_build_id) = spec.compiler_build {
         let (elf, sha) = pinned_native_tool_elf(cc_build_id, NativeToolRole::Compiler)
             .map_err(|e| format!("self-hosted compiler load failed: {e}"))?;
-        let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-        provenance.push_str(&format!(
-            " compiler_build={cc_build_id} compiler_sha256={sha_hex}"
-        ));
+        append_tool_provenance(&mut provenance, "compiler", cc_build_id, &sha);
         let (ws, sysroot) = toolchain::load_native_sysroot(pin, &commit, ws, sysroot_grant)
             .await
             .map_err(|e| format!("native sysroot load failed: {e}"))?;
@@ -558,8 +527,8 @@ async fn run_native_workspace(
                 comp.peak_bytes >> 20
             );
         }
-        let comp_err = String::from_utf8_lossy(&comp.stderr).into_owned();
-        let comp_out = String::from_utf8_lossy(&comp.stdout).into_owned();
+        let comp_err = String::from_utf8_lossy(&comp.stderr);
+        let comp_out = String::from_utf8_lossy(&comp.stdout);
         if comp.fault_vector.is_some() || comp.exit_code != 0 {
             let detail = if comp_err.trim().is_empty() {
                 format!(
@@ -567,7 +536,7 @@ async fn run_native_workspace(
                     comp.exit_code, comp.fault_vector, comp.fault_rip
                 )
             } else {
-                comp_err.trim().into()
+                String::from(comp_err.trim())
             };
             let exit_code = if comp.fault_vector.is_some() && comp.exit_code == 0 {
                 1
@@ -592,7 +561,7 @@ async fn run_native_workspace(
             .finish_stage(&ws)
             .map_err(|err| format!("native build stage {i} seal budget failed: {err}"))?;
         const MAX_COMPILER_LOG_BYTES: usize = 256 * 1024;
-        for chunk in [comp_out, comp_err] {
+        for chunk in [comp_out.as_ref(), comp_err.as_ref()] {
             let text = chunk.trim_end();
             let remaining = MAX_COMPILER_LOG_BYTES.saturating_sub(compiler_log.len());
             if !text.is_empty() && remaining > 1 {
@@ -610,8 +579,7 @@ async fn run_native_workspace(
     let (ws, ld_elf) = if let Some(ld_build_id) = spec.linker_build {
         let (elf, sha) = pinned_native_tool_elf(ld_build_id, NativeToolRole::Linker)
             .map_err(|e| format!("self-hosted linker load failed: {e}"))?;
-        let sha_hex: String = sha.iter().map(|b| format!("{b:02x}")).collect();
-        provenance.push_str(&format!(" linker_build={ld_build_id} linker_sha256={sha_hex}"));
+        append_tool_provenance(&mut provenance, "linker", ld_build_id, &sha);
         (ws, elf)
     } else {
         let (ws, ld_elf, _) = toolchain::load_native_step(
@@ -631,11 +599,12 @@ async fn run_native_workspace(
     budget.record_link_prune(&ws);
     if spec.frozen.is_some() {
         let s = budget.summary();
-        provenance.push_str(&format!(
+        let _ = write!(
+            provenance,
             " archive_peak_kib={} archive_reclaimed_kib={}",
             s.peak_archive_bytes.div_ceil(1024),
             s.reclaimed_archive_bytes.div_ceil(1024)
-        ));
+        );
     }
     let mut ld_args = alloc::vec![
         String::from("cranos-ld"),
@@ -678,10 +647,10 @@ async fn run_native_workspace(
     let ld_proc = HeadlessProcess::load(&ld_elf, ld_cfg)?;
     drop(ld_elf);
     let (linked, ws) = worker::run_loaded_worker(ld_proc, ws).await?;
-    let ld_out = String::from_utf8_lossy(&linked.stdout).into_owned();
-    let ld_err = String::from_utf8_lossy(&linked.stderr).into_owned();
+    let ld_out = String::from_utf8_lossy(&linked.stdout);
+    let ld_err = String::from_utf8_lossy(&linked.stderr);
     let mut combined_log = String::new();
-    for chunk in [&compiler_log, &ld_out, &ld_err] {
+    for chunk in [compiler_log.as_str(), ld_out.as_ref(), ld_err.as_ref()] {
         if !chunk.trim().is_empty() {
             if !combined_log.is_empty() {
                 combined_log.push('\n');
@@ -1041,7 +1010,6 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         ArtifactStore, CargoPipeline, MemoryArtifactStore, NeverCancel, PipelineConfig,
     };
     use cranos_runtime::elf_link::{LinkConfig, LinkLayout};
-    use cranos_runtime::wgsl_pipeline::json_escape;
 
     let linux_guest_launches = 0u64;
     let defaults = parse_workspace_defaults(
@@ -1135,7 +1103,7 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
         },
     )
     .map_err(|e| format!("Ring-3 execution failed: {e}"))?;
-    let ring3_stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    let ring3_stdout = String::from_utf8_lossy(&outcome.stdout);
     let allocated_after = process::allocated();
 
     // Persist cache to CRNART01, prove 1-bit tamper rejection, reload, and prove 100% cache hit.
@@ -1160,33 +1128,36 @@ pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
     let elf_sha256_deterministic = bin1.elf_sha256 == bin2.elf_sha256
         && run1.reproducible_sha256 == run2.reproducible_sha256;
 
-    let mut elf_sha_hex = String::with_capacity(64);
-    for b in bin1.elf_sha256 {
-        elf_sha_hex.push_str(&format!("{b:02x}"));
-    }
-    let fault_json = match outcome.fault_vector {
-        Some(v) => format!("{v}"),
-        None => String::from("null"),
-    };
     let archive_members_loaded = bin1
         .link_stats
         .as_ref()
         .map_or(0, |s| s.archive_members_loaded);
 
-    Ok(format!(
-        "{{\"ok\":true,\"linux_guest_launches\":{linux_guest_launches},\"total_units\":{},\"total_waves\":{},\"first_run_compiled_units\":{},\"first_run_cached_units\":{},\"second_run_compiled_units\":{},\"second_run_cached_units\":{},\"archive_members_loaded\":{archive_members_loaded},\"elf_bytes\":{},\"elf_sha256\":\"{elf_sha_hex}\",\"elf_sha256_deterministic\":{elf_sha256_deterministic},\"loader_regions\":{},\"crnart01_bytes\":{},\"crnart01_entries\":{},\"crnart01_tamper_rejected\":{crnart01_tamper_rejected},\"ring3_exit_code\":{},\"ring3_fault_vector\":{fault_json},\"ring3_syscalls\":{},\"allocated_bytes\":{allocated_after},\"ring3_stdout\":\"{}\"}}\n",
-        run1.total_units,
-        run1.total_waves,
-        run1.compiled_units,
-        run1.cached_units,
-        run2.compiled_units,
-        run2.cached_units,
-        bin1.elf_bytes,
-        bin1.loader_plan.region_count,
-        crnart01_blob.len(),
-        reloaded.entry_count(),
-        outcome.exit_code,
-        outcome.syscalls,
-        json_escape(&ring3_stdout),
-    ))
+    let mut out = String::new();
+    write_cargo_pipeline_probe_json(
+        &mut out,
+        &CargoPipelineProbeView {
+            linux_guest_launches,
+            total_units: run1.total_units,
+            total_waves: run1.total_waves,
+            first_run_compiled_units: run1.compiled_units,
+            first_run_cached_units: run1.cached_units,
+            second_run_compiled_units: run2.compiled_units,
+            second_run_cached_units: run2.cached_units,
+            archive_members_loaded,
+            elf_bytes: bin1.elf_bytes,
+            elf_sha256: &bin1.elf_sha256,
+            elf_sha256_deterministic,
+            loader_regions: bin1.loader_plan.region_count,
+            crnart01_bytes: crnart01_blob.len(),
+            crnart01_entries: reloaded.entry_count(),
+            crnart01_tamper_rejected,
+            ring3_exit_code: outcome.exit_code,
+            ring3_fault_vector: outcome.fault_vector,
+            ring3_syscalls: outcome.syscalls,
+            allocated_bytes: allocated_after,
+            ring3_stdout: ring3_stdout.as_ref(),
+        },
+    );
+    Ok(out)
 }

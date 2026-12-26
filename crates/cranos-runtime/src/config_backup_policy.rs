@@ -2,7 +2,8 @@
 //! Portable system configuration backup bundle (`CRNBCK01`), transactional dry-run/rollback
 //! restore engine, and two-step factory-reset confirmation guard (`#7`, `#274`, `#1`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
 use sha2::{Digest, Sha256};
@@ -193,13 +194,48 @@ pub struct ConfigBundle {
 }
 
 impl ConfigBundle {
+    /// Encodes this bundle directly into reusable `out` in `CRNBCK01` wire format with trailing
+    /// CRC32 and zero temporary body allocations.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), BackupError> {
+        validate_bundle_invariants(self.version, self.export_mode, &self.sections)?;
+        if stream_bundle_sha256(
+            self.version,
+            self.export_mode,
+            self.created_epoch_secs,
+            &self.sections,
+        ) != self.bundle_sha256
+        {
+            return Err(BackupError::ChecksumMismatch);
+        }
+        let needed = estimate_encoded_size(&self.sections);
+        out.clear();
+        if out.capacity() < needed {
+            out.reserve(needed - out.capacity());
+        }
+        write_bundle_body(
+            out,
+            self.version,
+            self.export_mode,
+            self.created_epoch_secs,
+            &self.sections,
+        );
+        out.extend_from_slice(&self.bundle_sha256);
+        let crc = crc32_ieee(out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
     /// Encodes this bundle into an authenticated `CRNBCK01` wire buffer with trailing CRC32.
     pub fn encode(&self) -> Result<Vec<u8>, BackupError> {
-        let mut body = verify_bundle_and_encode_body(self)?;
-        body.extend_from_slice(&self.bundle_sha256);
-        let crc = crc32_ieee(&body);
-        body.extend_from_slice(&crc.to_le_bytes());
-        Ok(body)
+        let mut out = Vec::with_capacity(estimate_encoded_size(&self.sections));
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Verifies `CRNBCK01` wire framing, CRC32, outer SHA-256, and per-section SHA-256 digests
+    /// (plus optional `store` schema/magic compatibility) in place with zero heap allocations.
+    pub fn verify_wire(bytes: &[u8], store: Option<&ConfigStore>) -> Result<usize, BackupError> {
+        verify_wire_inner(bytes, store)
     }
 
     /// Decodes and authenticates a `CRNBCK01` wire buffer fail-closed.
@@ -496,15 +532,8 @@ impl ConfigStore {
         }
         validate_bundle_invariants(CONFIG_BACKUP_VERSION, mode, &sections)?;
 
-        let mut body = Vec::with_capacity(estimate_encoded_size(&sections));
-        write_bundle_body(
-            &mut body,
-            CONFIG_BACKUP_VERSION,
-            mode,
-            created_epoch_secs,
-            &sections,
-        );
-        let bundle_sha256 = compute_bundle_sha256(&body);
+        let bundle_sha256 =
+            stream_bundle_sha256(CONFIG_BACKUP_VERSION, mode, created_epoch_secs, &sections);
         Ok(ConfigBundle {
             version: CONFIG_BACKUP_VERSION,
             export_mode: mode,
@@ -517,7 +546,7 @@ impl ConfigStore {
     /// Previews what `apply_restore_atomic` would add, update, skip, or reject without mutating state.
     pub fn preview_restore(&self, bundle: &ConfigBundle) -> DryRunDiff {
         let mut diff = DryRunDiff::default();
-        if verify_bundle_and_encode_body(bundle).is_err() {
+        if verify_bundle_integrity(bundle).is_err() {
             for sec in &bundle.sections {
                 diff.rejected_incompatible.push(sec.domain);
             }
@@ -548,26 +577,25 @@ impl ConfigStore {
     where
         F: FnMut(&ConfigSection) -> Result<(), &'static str>,
     {
-        let _ = verify_bundle_and_encode_body(bundle)?;
+        verify_bundle_integrity(bundle)?;
         for sec in &bundle.sections {
             self.check_section_compatible(sec)?;
         }
+        for sec in &bundle.sections {
+            if let Err(reason) = validator(sec) {
+                return Err(BackupError::ValidationFailed(sec.domain, reason));
+            }
+        }
 
-        let rollback_snapshot = self.sections.clone();
-        let mut applied = Vec::new();
-        let mut unchanged = Vec::new();
-
+        let mut applied = Vec::with_capacity(bundle.sections.len());
+        let mut unchanged = Vec::with_capacity(bundle.sections.len());
         for sec in &bundle.sections {
             let slot = sec.domain.index();
             let same = self.sections[slot].as_ref().is_some_and(|cur| cur == sec);
-            self.sections[slot] = Some(sec.clone());
-            if let Err(reason) = validator(sec) {
-                self.sections = rollback_snapshot;
-                return Err(BackupError::ValidationFailed(sec.domain, reason));
-            }
             if same {
                 unchanged.push(sec.domain);
             } else {
+                self.sections[slot] = Some(sec.clone());
                 applied.push(sec.domain);
             }
         }
@@ -781,16 +809,26 @@ pub struct ConfigBackupSelftestReport {
 }
 
 impl ConfigBackupSelftestReport {
+    /// Appends deterministic compact JSON directly into `out` without allocating.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.push_str("{\"ok\":");
+        push_bool(out, self.ok);
+        out.push_str(",\"codec_integrity_ok\":");
+        push_bool(out, self.codec_integrity_ok);
+        out.push_str(",\"secret_guard_ok\":");
+        push_bool(out, self.secret_guard_ok);
+        out.push_str(",\"atomic_rollback_ok\":");
+        push_bool(out, self.atomic_rollback_ok);
+        out.push_str(",\"reset_guard_ok\":");
+        push_bool(out, self.reset_guard_ok);
+        out.push_str("}\n");
+    }
+
     /// Serializes this report as deterministic compact JSON.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"ok\":{},\"codec_integrity_ok\":{},\"secret_guard_ok\":{},\"atomic_rollback_ok\":{},\"reset_guard_ok\":{}}}\n",
-            self.ok,
-            self.codec_integrity_ok,
-            self.secret_guard_ok,
-            self.atomic_rollback_ok,
-            self.reset_guard_ok,
-        )
+        let mut out = String::with_capacity(144);
+        self.write_json_into(&mut out);
+        out
     }
 }
 
@@ -935,20 +973,69 @@ fn validate_export_mode(mode: ExportMode) -> Result<(), BackupError> {
     Ok(())
 }
 
-fn verify_bundle_and_encode_body(bundle: &ConfigBundle) -> Result<Vec<u8>, BackupError> {
+fn verify_bundle_integrity(bundle: &ConfigBundle) -> Result<(), BackupError> {
     validate_bundle_invariants(bundle.version, bundle.export_mode, &bundle.sections)?;
-    let mut body = Vec::with_capacity(estimate_encoded_size(&bundle.sections));
-    write_bundle_body(
-        &mut body,
+    if stream_bundle_sha256(
         bundle.version,
         bundle.export_mode,
         bundle.created_epoch_secs,
         &bundle.sections,
-    );
-    if compute_bundle_sha256(&body) != bundle.bundle_sha256 {
+    ) != bundle.bundle_sha256
+    {
         return Err(BackupError::ChecksumMismatch);
     }
-    Ok(body)
+    Ok(())
+}
+
+fn fill_bundle_header(
+    hdr: &mut [u8; BUNDLE_HEADER_LEN],
+    version: u16,
+    mode: ExportMode,
+    created_epoch_secs: u64,
+    section_count: usize,
+) {
+    hdr[0..8].copy_from_slice(CONFIG_BACKUP_MAGIC);
+    hdr[8..10].copy_from_slice(&version.to_le_bytes());
+    let (mode_tag, salt, auth_tag) = match mode {
+        ExportMode::PortableNoSecrets => (1u8, [0u8; 16], [0u8; 32]),
+        ExportMode::EncryptedOwnerArchive { salt, auth_tag } => (2u8, salt, auth_tag),
+    };
+    hdr[10] = mode_tag;
+    hdr[11] = 0;
+    hdr[12..20].copy_from_slice(&created_epoch_secs.to_le_bytes());
+    hdr[20..36].copy_from_slice(&salt);
+    hdr[36..68].copy_from_slice(&auth_tag);
+    hdr[68..70].copy_from_slice(&(section_count as u16).to_le_bytes());
+    hdr[70..72].copy_from_slice(&0u16.to_le_bytes());
+}
+
+fn fill_section_header(hdr: &mut [u8; SECTION_HEADER_LEN], sec: &ConfigSection) {
+    hdr[0] = sec.domain.as_u8();
+    hdr[1] = u8::from(sec.contains_secrets);
+    hdr[2..4].copy_from_slice(&sec.schema_version.to_le_bytes());
+    hdr[4..12].copy_from_slice(&sec.magic);
+    hdr[12..16].copy_from_slice(&(sec.payload.len() as u32).to_le_bytes());
+    hdr[16..48].copy_from_slice(&sec.payload_sha256);
+}
+
+fn stream_bundle_sha256(
+    version: u16,
+    mode: ExportMode,
+    created_epoch_secs: u64,
+    sections: &[ConfigSection],
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(BUNDLE_HASH_DOMAIN);
+    let mut hdr = [0u8; BUNDLE_HEADER_LEN];
+    fill_bundle_header(&mut hdr, version, mode, created_epoch_secs, sections.len());
+    h.update(hdr);
+    let mut sec_hdr = [0u8; SECTION_HEADER_LEN];
+    for sec in sections {
+        fill_section_header(&mut sec_hdr, sec);
+        h.update(sec_hdr);
+        h.update(&sec.payload);
+    }
+    h.finalize().into()
 }
 
 fn validate_bundle_invariants(
@@ -1007,29 +1094,20 @@ fn write_bundle_body(
     created_epoch_secs: u64,
     sections: &[ConfigSection],
 ) {
-    out.extend_from_slice(CONFIG_BACKUP_MAGIC);
-    out.extend_from_slice(&version.to_le_bytes());
-    let (mode_tag, salt, auth_tag) = match mode {
-        ExportMode::PortableNoSecrets => (1u8, [0u8; 16], [0u8; 32]),
-        ExportMode::EncryptedOwnerArchive { salt, auth_tag } => (2u8, salt, auth_tag),
-    };
-    out.push(mode_tag);
-    out.push(0); // reserved flags
-    out.extend_from_slice(&created_epoch_secs.to_le_bytes());
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&auth_tag);
-    out.extend_from_slice(&(sections.len() as u16).to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    let mut hdr = [0u8; BUNDLE_HEADER_LEN];
+    fill_bundle_header(&mut hdr, version, mode, created_epoch_secs, sections.len());
+    out.extend_from_slice(&hdr);
 
+    let mut sec_hdr = [0u8; SECTION_HEADER_LEN];
     for sec in sections {
-        out.push(sec.domain.as_u8());
-        out.push(u8::from(sec.contains_secrets));
-        out.extend_from_slice(&sec.schema_version.to_le_bytes());
-        out.extend_from_slice(&sec.magic);
-        out.extend_from_slice(&(sec.payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&sec.payload_sha256);
+        fill_section_header(&mut sec_hdr, sec);
+        out.extend_from_slice(&sec_hdr);
         out.extend_from_slice(&sec.payload);
     }
+}
+
+fn push_bool(out: &mut String, b: bool) {
+    out.push_str(if b { "true" } else { "false" });
 }
 
 fn compute_bundle_sha256(body: &[u8]) -> [u8; 32] {
@@ -1039,10 +1117,18 @@ fn compute_bundle_sha256(body: &[u8]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn decode_bundle_inner(
-    bytes: &[u8],
+fn parse_bundle_wire_sections<'a>(
+    bytes: &'a [u8],
     store: Option<&ConfigStore>,
-) -> Result<ConfigBundle, BackupError> {
+    mut on_section: impl FnMut(
+        ConfigDomain,
+        [u8; 8],
+        u16,
+        bool,
+        [u8; 32],
+        &'a [u8],
+    ) -> Result<(), BackupError>,
+) -> Result<(u16, ExportMode, u64, usize, [u8; 32]), BackupError> {
     if bytes.len() < BUNDLE_HEADER_LEN + BUNDLE_TRAILER_LEN {
         return Err(BackupError::InvalidCodecLength);
     }
@@ -1105,7 +1191,6 @@ fn decode_bundle_inner(
     }
 
     let mut pos = BUNDLE_HEADER_LEN;
-    let mut sections = Vec::with_capacity(section_count);
     let mut seen = [false; MAX_DOMAINS];
     let mut total_payload = 0usize;
 
@@ -1151,31 +1236,71 @@ fn decode_bundle_inner(
         if matches!(export_mode, ExportMode::PortableNoSecrets) && contains_secrets {
             return Err(BackupError::PlaintextSecretExportForbidden);
         }
+        if let Some(target_store) = store {
+            if schema_version > target_store.max_schemas[domain.index()] {
+                return Err(BackupError::IncompatibleSchema);
+            }
+            if let Some(expected) = target_store.expected_magics[domain.index()]
+                && magic != expected
+            {
+                return Err(BackupError::IncompatibleSchema);
+            }
+        }
 
-        let payload = bytes[pos..pos + payload_len].to_vec();
+        let payload_slice = &bytes[pos..pos + payload_len];
         pos += payload_len;
-        let actual: [u8; 32] = Sha256::digest(&payload).into();
+        let actual: [u8; 32] = Sha256::digest(payload_slice).into();
         if actual != payload_sha256 {
             return Err(BackupError::ChecksumMismatch);
         }
-        let sec = ConfigSection {
+        on_section(
             domain,
             magic,
             schema_version,
             contains_secrets,
-            payload,
             payload_sha256,
-        };
-        if let Some(target_store) = store {
-            target_store.check_section_compatible(&sec)?;
-        }
-        sections.push(sec);
+            payload_slice,
+        )?;
     }
 
     if pos != sha_off {
         return Err(BackupError::InvalidCodecLength);
     }
 
+    Ok((
+        version,
+        export_mode,
+        created_epoch_secs,
+        section_count,
+        bundle_sha256,
+    ))
+}
+
+fn verify_wire_inner(bytes: &[u8], store: Option<&ConfigStore>) -> Result<usize, BackupError> {
+    let (_, _, _, count, _) = parse_bundle_wire_sections(bytes, store, |_, _, _, _, _, _| Ok(()))?;
+    Ok(count)
+}
+
+fn decode_bundle_inner(
+    bytes: &[u8],
+    store: Option<&ConfigStore>,
+) -> Result<ConfigBundle, BackupError> {
+    let mut sections = Vec::with_capacity(MAX_DOMAINS);
+    let (version, export_mode, created_epoch_secs, _, bundle_sha256) = parse_bundle_wire_sections(
+        bytes,
+        store,
+        |domain, magic, schema_version, contains_secrets, payload_sha256, payload_slice| {
+            sections.push(ConfigSection {
+                domain,
+                magic,
+                schema_version,
+                contains_secrets,
+                payload: payload_slice.to_vec(),
+                payload_sha256,
+            });
+            Ok(())
+        },
+    )?;
     Ok(ConfigBundle {
         version,
         export_mode,

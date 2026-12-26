@@ -1,8 +1,12 @@
 //! Adapters for compiled controls. The host runs an executable and displays
 //! a view. Only an adapter interprets an application's private payload.
+
+#![forbid(unsafe_code)]
+
 use crate::interactive::{Clock, Program, State};
 use crate::saved_apps::{LEGACY_SCHEMA, PAYLOAD_MAX, Snapshot};
-use alloc::{format, string::String, vec};
+use alloc::{string::String, vec, vec::Vec};
+use core::fmt::Write;
 
 /// A nonempty exchange replaces argument 1 with its user-space address.
 /// No address supplied by a program is dereferenced by the host.
@@ -24,6 +28,42 @@ pub struct View {
     pub status: &'static str,
     pub detail: String,
     pub active: bool,
+}
+
+/// Reusable `3 * PAYLOAD_MAX` exchange buffer avoiding repeated `48 KiB` heap allocations across
+/// interactive button presses, upgrades, and multi-call `Package::preview` runs.
+#[derive(Clone, Debug)]
+pub struct AppExchangeScratch {
+    frame: Vec<u8>,
+    text_scratch: String,
+}
+
+impl Default for AppExchangeScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AppExchangeScratch {
+    /// Pre-allocates a single `3 * PAYLOAD_MAX` host-guest exchange frame.
+    pub fn new() -> Self {
+        Self {
+            frame: vec![0u8; 3 * PAYLOAD_MAX],
+            text_scratch: String::with_capacity(256),
+        }
+    }
+
+    fn parts_mut(&mut self) -> (&mut [u8], &mut String) {
+        let need = 3 * PAYLOAD_MAX;
+        if self.frame.len() != need {
+            self.frame.resize(need, 0);
+        }
+        (&mut self.frame, &mut self.text_scratch)
+    }
+
+    fn frame_mut(&mut self) -> &mut [u8] {
+        self.parts_mut().0
+    }
 }
 
 fn valid_text(text: &str) -> bool {
@@ -73,16 +113,23 @@ impl Session {
         }
     }
     pub fn ticking(&self, now: u64) -> bool {
-        matches!(self,Self::Clock(clock) if clock.read(now).running)
+        matches!(self, Self::Clock(clock) if clock.read(now).running)
     }
     pub fn view(&self, now: u64, metadata: &str) -> View {
         match self {
             Self::Clock(clock) => {
                 let state = clock.read(now);
                 let detail = if !metadata.is_empty() {
-                    format!("{}   {}", metadata, state.count)
+                    let mut s = String::with_capacity(metadata.len() + 24);
+                    s.push_str(metadata);
+                    s.push_str("   ");
+                    push_u64(&mut s, state.count);
+                    s
                 } else if state.count > 0 {
-                    format!("Count   {}", state.count)
+                    let mut s = String::with_capacity(28);
+                    s.push_str("Count   ");
+                    push_u64(&mut s, state.count);
+                    s
                 } else {
                     String::new()
                 };
@@ -100,30 +147,56 @@ impl Session {
                     active: state.running,
                 }
             }
-            Self::Field { text, .. } => View {
-                content: Content::Input(text.clone()),
-                detail: format!("{} bytes", text.len()),
-                status: "Ready",
-                active: false,
-            },
+            Self::Field { text, .. } => {
+                let mut detail = String::with_capacity(24);
+                push_u64(&mut detail, text.len() as u64);
+                detail.push_str(" bytes");
+                View {
+                    content: Content::Input(text.clone()),
+                    detail,
+                    status: "Ready",
+                    active: false,
+                }
+            }
         }
     }
-    pub fn fields(&self, now: u64, metadata: &str, escape: fn(&str) -> String) -> String {
+
+    /// Appends serialized JSON session fields directly into `out`, using `escape_into` for zero
+    /// intermediate string allocations.
+    pub fn write_fields_into(
+        &self,
+        now: u64,
+        metadata: &str,
+        escape_into: impl FnOnce(&str, &mut String),
+        out: &mut String,
+    ) {
         match self {
             Self::Clock(clock) => {
                 let s = clock.read(now);
-                format!(
-                    r#""running":{},"ms":{},"count":{},"counter":"{}""#,
-                    s.running,
-                    s.ms,
-                    s.count,
-                    escape(metadata)
-                )
+                out.push_str(r#""running":"#);
+                out.push_str(if s.running { "true" } else { "false" });
+                out.push_str(r#","ms":"#);
+                push_u64(out, s.ms);
+                out.push_str(r#","count":"#);
+                push_u64(out, s.count);
+                out.push_str(r#","counter":""#);
+                escape_into(metadata, out);
+                out.push('"');
             }
             Self::Field { schema, text } => {
-                format!(r#""schema":{},"text":"{}""#, schema, escape(text))
+                out.push_str(r#""schema":"#);
+                push_u64(out, *schema);
+                out.push_str(r#","text":""#);
+                escape_into(text, out);
+                out.push('"');
             }
         }
+    }
+
+    pub fn fields(&self, now: u64, metadata: &str, escape: fn(&str) -> String) -> String {
+        let mut out = String::with_capacity(64 + metadata.len());
+        self.write_fields_into(now, metadata, |s, dst| dst.push_str(&escape(s)), &mut out);
+        out
     }
 }
 
@@ -147,16 +220,22 @@ fn scalar(step: &mut Invoke<'_>, index: usize, s: State) -> Result<State, String
 const RESPONSE: u64 = 0x4352_4601_0000_0000;
 const MAX_SCHEMA: u64 = u32::MAX as u64;
 
-fn submit(step: &mut Invoke<'_>, index: usize, old: &str, input: &str) -> Result<String, String> {
+fn submit_in_frame<'a>(
+    step: &mut Invoke<'_>,
+    index: usize,
+    old: &str,
+    input: &str,
+    frame: &'a mut [u8],
+) -> Result<&'a str, String> {
     if !valid_text(old) || !valid_text(input) {
-        return Err("invalid or oversized input".into());
+        return Err(String::from("invalid or oversized input"));
     }
-    let mut frame = vec![0u8; 3 * PAYLOAD_MAX];
+    frame.fill(0);
     frame[..old.len()].copy_from_slice(old.as_bytes());
     frame[PAYLOAD_MAX..PAYLOAD_MAX + input.len()].copy_from_slice(input.as_bytes());
     let result = step(
         [index as u64, 0, old.len() as u64, input.len() as u64],
-        &mut frame,
+        frame,
     )?;
     let len = (result ^ RESPONSE) as usize;
     let bytes = frame[2 * PAYLOAD_MAX..]
@@ -164,9 +243,9 @@ fn submit(step: &mut Invoke<'_>, index: usize, old: &str, input: &str) -> Result
         .ok_or("invalid application reply")?;
     let text = core::str::from_utf8(bytes).map_err(|_| "invalid application UTF-8")?;
     if !valid_text(text) {
-        return Err("unsupported control in application reply".into());
+        return Err(String::from("unsupported control in application reply"));
     }
-    Ok(text.into())
+    Ok(text)
 }
 
 impl Package {
@@ -218,11 +297,20 @@ impl Package {
         let source = if schema == LEGACY_SCHEMA {
             controls.source.clone()
         } else {
-            let directive = migration
-                .as_ref()
-                .map(|(from, expr)| format!("@migrate {from}: {expr}\n"))
-                .unwrap_or_default();
-            format!("@field {schema}\n{directive}{}", controls.source)
+            let extra = migration.as_ref().map_or(0, |(_, e)| e.len() + 32);
+            let mut out = String::with_capacity(controls.source.len() + extra + 32);
+            out.push_str("@field ");
+            push_u64(&mut out, schema);
+            out.push('\n');
+            if let Some((from, expr)) = &migration {
+                out.push_str("@migrate ");
+                push_u64(&mut out, *from);
+                out.push_str(": ");
+                out.push_str(expr);
+                out.push('\n');
+            }
+            out.push_str(&controls.source);
+            out
         };
         Ok(Self {
             source,
@@ -262,22 +350,67 @@ impl Package {
         Ok(())
     }
 
-    pub fn upgrade(
+    /// Runs schema upgrade using reusable `scratch` exchange memory without `48 KiB` heap churn.
+    pub fn upgrade_with_scratch(
         &self,
         session: &Session,
         draft: bool,
         step: &mut Invoke<'_>,
+        scratch: &mut AppExchangeScratch,
     ) -> Result<Session, String> {
         self.check_upgrade(session, draft)?;
         if session.schema() == self.schema {
             return Ok(session.clone());
         }
         let old = session.input().ok_or("missing source payload")?;
-        let text = submit(step, usize::MAX, old, "")?;
+        let text = submit_in_frame(step, usize::MAX, old, "", scratch.frame_mut())?;
         Ok(Session::Field {
             schema: self.schema,
-            text,
+            text: String::from(text),
         })
+    }
+
+    pub fn upgrade(
+        &self,
+        session: &Session,
+        draft: bool,
+        step: &mut Invoke<'_>,
+    ) -> Result<Session, String> {
+        let mut scratch = AppExchangeScratch::new();
+        self.upgrade_with_scratch(session, draft, step, &mut scratch)
+    }
+
+    /// Runs read-only determinism preview reusing `scratch` exchange memory across every probe.
+    pub fn preview_with_scratch(
+        &self,
+        session: &Session,
+        now: u64,
+        step: &mut Invoke<'_>,
+        scratch: &mut AppExchangeScratch,
+    ) -> Result<(), String> {
+        self.check(session)?;
+        match session {
+            Session::Clock(clock) => self
+                .controls
+                .preview(clock.read(now), |i, s| scalar(step, i, s)),
+            Session::Field { text, .. } => {
+                let (frame, next_buf) = scratch.parts_mut();
+                for sample in ["", "Aβ\n☀", text.as_str()] {
+                    if submit_in_frame(step, 0, sample, "", frame)? != sample {
+                        return Err(String::from("read changed state"));
+                    }
+                    for index in 1..=self.controls.labels.len() {
+                        let next = submit_in_frame(step, index, sample, "draft λ", frame)?;
+                        next_buf.clear();
+                        next_buf.push_str(next);
+                        if submit_in_frame(step, 0, next_buf, "", frame)? != next_buf {
+                            return Err(String::from("read changed result"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     pub fn preview(
@@ -287,26 +420,54 @@ impl Package {
         step: &mut Invoke<'_>,
     ) -> Result<(), String> {
         self.check(session)?;
+        if matches!(session, Session::Clock(_)) {
+            return match session {
+                Session::Clock(clock) => self
+                    .controls
+                    .preview(clock.read(now), |i, s| scalar(step, i, s)),
+                _ => Ok(()),
+            };
+        }
+        let mut scratch = AppExchangeScratch::new();
+        self.preview_with_scratch(session, now, step, &mut scratch)
+    }
+
+    /// Invokes a control action reusing `scratch` exchange memory and existing `Field` string capacity.
+    pub fn press_into_with_scratch(
+        &self,
+        session: &mut Session,
+        now: u64,
+        index: usize,
+        input: Option<&str>,
+        step: &mut Invoke<'_>,
+        scratch: &mut AppExchangeScratch,
+    ) -> Result<(), String> {
+        self.check(session)?;
+        if index >= self.controls.labels.len() {
+            return Err(String::from("unknown button"));
+        }
         match session {
-            Session::Clock(clock) => self
-                .controls
-                .preview(clock.read(now), |i, s| scalar(step, i, s)),
-            Session::Field { text, .. } => {
-                for sample in ["", "Aβ\n☀", text] {
-                    if submit(step, 0, sample, "")? != sample {
-                        return Err("read changed state".into());
-                    }
-                    for index in 1..=self.controls.labels.len() {
-                        let next = submit(step, index, sample, "draft λ")?;
-                        if submit(step, 0, &next, "")? != next {
-                            return Err("read changed result".into());
-                        }
-                    }
+            Session::Clock(clock) => {
+                if input.is_some() {
+                    return Err(String::from("unexpected text input"));
                 }
+                clock.press(now, |s| scalar(step, index + 1, s))
+            }
+            Session::Field { text, .. } => {
+                let next = submit_in_frame(
+                    step,
+                    index + 1,
+                    text.as_str(),
+                    input.unwrap_or(text.as_str()),
+                    scratch.frame_mut(),
+                )?;
+                text.clear();
+                text.push_str(next);
                 Ok(())
             }
         }
     }
+
     pub fn press(
         &self,
         session: &Session,
@@ -317,65 +478,81 @@ impl Package {
     ) -> Result<Session, String> {
         self.check(session)?;
         if index >= self.controls.labels.len() {
-            return Err("unknown button".into());
+            return Err(String::from("unknown button"));
         }
         match session {
             Session::Clock(clock) => {
                 if input.is_some() {
-                    return Err("unexpected text input".into());
+                    return Err(String::from("unexpected text input"));
                 }
                 let mut next = *clock;
                 next.press(now, |s| scalar(step, index + 1, s))?;
                 Ok(Session::Clock(next))
             }
             Session::Field { schema, text } => {
-                let next = submit(step, index + 1, text, input.unwrap_or(text))?;
+                let mut scratch = AppExchangeScratch::new();
+                let next = submit_in_frame(
+                    step,
+                    index + 1,
+                    text.as_str(),
+                    input.unwrap_or(text.as_str()),
+                    scratch.frame_mut(),
+                )?;
                 Ok(Session::Field {
                     schema: *schema,
-                    text: next,
+                    text: String::from(next),
                 })
             }
         }
+    }
+
+    /// Writes generated application Rust handler source directly into `out` without intermediate
+    /// allocations per arm.
+    pub fn write_rust_into(&self, out: &mut String) {
+        if self.schema == LEGACY_SCHEMA {
+            out.push_str(&self.controls.rust());
+            return;
+        }
+        out.push_str(
+            "#![no_std]\n#[forbid(unsafe_code)]\nfn handle<'a>(button:u64,state:&'a str,input:&'a str)->&'a str {\n    match button {\n        ",
+        );
+        if let Some((_, expr)) = &self.migration {
+            out.push_str("u64::MAX => { ");
+            out.push_str(expr);
+            out.push_str("\n},\n");
+        }
+        for (i, line) in self.controls.source.lines().enumerate() {
+            let body = line.split_once(':').unwrap().1;
+            let _ = writeln!(out, "{} => {{ {body}\n}},", i + 1);
+        }
+        let _ = writeln!(
+            out,
+            "\n        _ => state,\n    }}\n}}\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn _start(button:u64, base:*mut u8, old:usize, len:usize)->u64 {{\n    const CAP:usize={PAYLOAD_MAX};\n    if old>CAP || len>CAP {{ return 0; }}\n    // The host supplies validated UTF-8 in two non-overlapping input regions.\n    unsafe {{\n        let state=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base,old));\n        let input=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base.add(CAP),len));\n        let out=handle(button,state,input).as_bytes();\n        if out.len()>CAP {{return 0;}}\n        for (i,b) in out.iter().enumerate() {{\n            base.add(2*CAP+i).write_volatile(*b);\n        }}\n        {RESPONSE}u64 | out.len() as u64\n    }}\n}}"
+        );
     }
 
     pub fn rust(&self) -> String {
         if self.schema == LEGACY_SCHEMA {
             return self.controls.rust();
         }
-        let mut arms = String::new();
-        if let Some((_, expr)) = &self.migration {
-            arms.push_str(&format!("u64::MAX => {{ {expr}\n}},\n"));
+        let mut out = String::with_capacity(self.controls.source.len() + 768);
+        self.write_rust_into(&mut out);
+        out
+    }
+}
+
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
         }
-        for (i, line) in self.controls.source.lines().enumerate() {
-            let body = line.split_once(':').unwrap().1;
-            arms.push_str(&format!("{} => {{ {body}\n}},\n", i + 1));
-        }
-        format!(
-            r#"#![no_std]
-#[forbid(unsafe_code)]
-fn handle<'a>(button:u64,state:&'a str,input:&'a str)->&'a str {{
-    match button {{
-        {arms}
-        _ => state,
-    }}
-}}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn _start(button:u64, base:*mut u8, old:usize, len:usize)->u64 {{
-    const CAP:usize={PAYLOAD_MAX};
-    if old>CAP || len>CAP {{ return 0; }}
-    // The host supplies validated UTF-8 in two non-overlapping input regions.
-    unsafe {{
-        let state=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base,old));
-        let input=core::str::from_utf8_unchecked(core::slice::from_raw_parts(base.add(CAP),len));
-        let out=handle(button,state,input).as_bytes();
-        if out.len()>CAP {{return 0;}}
-        for (i,b) in out.iter().enumerate() {{
-            base.add(2*CAP+i).write_volatile(*b);
-        }}
-        {RESPONSE}u64 | out.len() as u64
-    }}
-}}
-"#
-        )
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
     }
 }

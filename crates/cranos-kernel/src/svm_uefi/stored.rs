@@ -66,28 +66,16 @@ impl Drop for StoredGuest {
 
 /// The parts of a stopped guest that its loop owns.
 pub(super) struct Stopped<'a> {
-    pub vmcb: u64,
     pub vm_id: SparseVmId,
     pub npt: &'a NptTable,
     pub exec: &'a UefiExecBox,
+    pub processor: &'a Processor,
     pub picture: &'a [u64; BOCHS_FB_FRAMES],
     pub picture_gpa: u64,
     pub varstore: Vec<u8>,
     pub now_ns: u64,
     pub now_tsc: u64,
-    pub registers: Registers,
     pub agent: Option<LocalTcpServer>,
-}
-
-/// Registers that live outside the control block of the processor.
-#[derive(Clone, Copy)]
-pub(super) struct Registers {
-    pub xcr0: u64,
-    pub tsc_aux: u64,
-    pub spec_ctrl: u64,
-    pub apic_base: u64,
-    pub irr: [u64; 4],
-    pub halted: bool,
 }
 
 /// Names everything on which the memory of a guest depends.
@@ -194,16 +182,17 @@ pub(super) fn keep(
     source: WinSourceFingerprint,
     quiet: bool,
 ) -> Result<(), String> {
-    let Stopped { vmcb, exec, now_ns, now_tsc, registers, .. } = guest;
+    let Stopped { exec, processor, now_ns, now_tsc, .. } = guest;
+    let vmcb = processor.vmcb;
     let kernel_devices = {
         let mut blob = BinWriter::new();
         exec.legacy.save(&mut blob);
-        exec.mtrrs.save(&mut blob);
+        processor.mtrrs.save(&mut blob);
         let (ier, lcr, mcr, scr) = exec.uart.snapshot_state();
         blob.put_raw(&[ier, lcr, mcr, scr]);
         blob.into_vec()
     };
-    let regs = &exec.regs;
+    let regs = &processor.regs;
     let mapped = guest.npt.mapped_chunks();
     let ram: Vec<_> = mapped.iter().map(|&(index, _, hpa)| (index, hpa)).collect();
     let picture: Vec<_> = guest.picture.iter().copied().enumerate().collect();
@@ -238,15 +227,15 @@ pub(super) fn keep(
             r14: regs.r14,
             r15: regs.r15,
             vmcb_save: unsafe { save_area(vmcb) }.to_vec(),
-            xcr0: registers.xcr0,
-            xsave: exec.guest_xs.as_bytes().to_vec(),
-            tsc_aux: registers.tsc_aux,
-            spec_ctrl: registers.spec_ctrl,
-            apic_base_msr: registers.apic_base,
-            lapic_irr: registers.irr,
-            halted: registers.halted,
+            xcr0: processor.xcr0,
+            xsave: processor.guest_xs.as_bytes().to_vec(),
+            tsc_aux: processor.tsc_aux,
+            spec_ctrl: processor.spec_ctrl,
+            apic_base_msr: processor.apic_base,
+            lapic_irr: processor.irr,
+            halted: processor.hlt.is_halted(),
         },
-        lapic: exec.lapic.snapshot_state(now_tsc),
+        lapic: processor.lapic.snapshot_state(now_tsc),
         bochs_fb_gpa: guest.picture_gpa,
         fw_varstore: guest.varstore,
         pci_blob: exec.pci.encode_snapshot(),
@@ -345,11 +334,24 @@ impl StoredGuest {
     }
 
     /// Puts the devices back. Their clocks go on where they stopped.
-    pub(super) fn load_devices(&self, exec: &mut UefiExecBox, now_ns: u64, now_tsc: u64) -> Result<(), String> {
-        self.try_load_devices(exec, now_ns, now_tsc).map_err(|why| format!("the stored guest is damaged: {why}"))
+    pub(super) fn load_devices(
+        &self,
+        exec: &mut UefiExecBox,
+        processor: &mut Processor,
+        now_ns: u64,
+        now_tsc: u64,
+    ) -> Result<(), String> {
+        self.try_load_devices(exec, processor, now_ns, now_tsc)
+            .map_err(|why| format!("the stored guest is damaged: {why}"))
     }
 
-    fn try_load_devices(&self, exec: &mut UefiExecBox, now_ns: u64, now_tsc: u64) -> Result<(), &'static str> {
+    fn try_load_devices(
+        &self,
+        exec: &mut UefiExecBox,
+        processor: &mut Processor,
+        now_ns: u64,
+        now_tsc: u64,
+    ) -> Result<(), &'static str> {
         let copy = &self.manifest;
         exec.pci = VirtualPciBus::decode_snapshot(&copy.pci_blob)?;
         exec.vbe = BochsVbe::decode_snapshot(&copy.vbe_blob)?;
@@ -357,7 +359,7 @@ impl StoredGuest {
         exec.xhci = VirtualXhci::decode_snapshot(&copy.xhci_blob)?;
         exec.eth_bridge = GuestEthBridge::decode_snapshot(&copy.eth_bridge_blob)?;
         exec.ioapic = VirtualIoapic::decode_snapshot(&copy.ioapic_blob)?;
-        exec.lapic.restore_state(&copy.lapic, now_tsc);
+        processor.lapic.restore_state(&copy.lapic, now_tsc);
         exec.hpet = VirtualHpet::decode_snapshot(&copy.hpet_blob, now_ns)?;
         exec.acpi_pm = AcpiPm::decode_snapshot(&copy.acpi_pm_blob, now_ns)?;
         exec.cmos = VirtualCmos::decode_snapshot(&copy.cmos_blob)?;
@@ -367,7 +369,7 @@ impl StoredGuest {
         let mut blob = BinReader::new(&copy.legacy_misc_blob);
         exec.legacy.load(&mut blob)?;
         exec.legacy.ps2 = Ps2Controller::decode_snapshot(&copy.ps2_blob)?;
-        exec.mtrrs.load(&mut blob)?;
+        processor.mtrrs.load(&mut blob)?;
         let [ier, lcr, mcr, scr] = blob.take_array()?;
         exec.uart.restore_state(ier, lcr, mcr, scr);
         blob.finish()?;
@@ -383,11 +385,12 @@ impl StoredGuest {
     /// Puts the processor back as it was.
     ///
     /// # Safety
-    /// `vmcb` is the control block of a guest that has not run yet. Its control fields are set.
-    pub(super) unsafe fn load_processor(&self, vmcb: u64, exec: &mut UefiExecBox, now_tsc: u64) -> Registers {
+    /// The control block of `processor` is the one of a guest that has not run yet. Its control fields are set.
+    pub(super) unsafe fn load_processor(&self, processor: &mut Processor, now_tsc: u64) {
+        let vmcb = processor.vmcb;
         let cpu = &self.manifest.vcpu;
         let clock = &self.manifest.clock;
-        exec.regs = GuestRegs {
+        processor.regs = GuestRegs {
             rbx: cpu.rbx,
             rcx: cpu.rcx,
             rdx: cpu.rdx,
@@ -403,7 +406,7 @@ impl StoredGuest {
             r14: cpu.r14,
             r15: cpu.r15,
         };
-        exec.guest_xs.load_bytes(&cpu.xsave);
+        processor.guest_xs.load_bytes(&cpu.xsave);
         unsafe {
             save_area(vmcb).copy_from_slice(&cpu.vmcb_save);
             // The loop takes the task priority from the control block before each entry.
@@ -411,13 +414,13 @@ impl StoredGuest {
             wr_u32(vmcb, VMCB_INT_CTL, (rd_u32(vmcb, VMCB_INT_CTL) & !0xFF) | priority);
             crate::guest_clock::resume(vmcb, clock.guest_tsc, clock.tsc_hz, now_tsc);
         }
-        Registers {
-            xcr0: cpu.xcr0,
-            tsc_aux: cpu.tsc_aux,
-            spec_ctrl: cpu.spec_ctrl,
-            apic_base: cpu.apic_base_msr,
-            irr: cpu.lapic_irr,
-            halted: cpu.halted,
+        processor.xcr0 = cpu.xcr0;
+        processor.tsc_aux = cpu.tsc_aux;
+        processor.spec_ctrl = cpu.spec_ctrl;
+        processor.apic_base = cpu.apic_base_msr;
+        processor.irr = cpu.lapic_irr;
+        if cpu.halted {
+            processor.hlt.on_vmexit_hlt();
         }
     }
 

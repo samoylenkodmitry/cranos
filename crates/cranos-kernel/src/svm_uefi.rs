@@ -74,10 +74,10 @@ use cranos_runtime::win_platform::{
 use crate::ended_programs::MemoryQuestion;
 use crate::npt::NptTable;
 use crate::svm::{
-    ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, INTERCEPT_XSETBV, MSR_EFER,
+    ControlPagesLease, EFER_LMA, EFER_SVME, GuestRegs, HostXsaveCaps, INTERCEPT_XSETBV, MSR_EFER,
     MSR_VM_HSAVE_PA, SAVE_CPL, SAVE_CR0, SAVE_CR3, SAVE_CR4, SAVE_CS, SAVE_DR6, SAVE_DR7,
     SAVE_DS, SAVE_EFER, SAVE_ES, SAVE_FS, SAVE_G_PAT, SAVE_GDTR, SAVE_GS, SAVE_IDTR, SAVE_LDTR,
-    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, SAVE_TR, Uart16550, V_INTR_MASKING,
+    SAVE_RAX, SAVE_RFLAGS, SAVE_RIP, SAVE_RSP, SAVE_SS, SAVE_TR, SvmProbePages, Uart16550, V_INTR_MASKING,
     VMCB_CLEAN, VMCB_EVENTINJ, VMCB_EXITCODE, VMCB_EXITINFO1, VMCB_EXITINFO2, VMCB_EXITINTINFO,
     VMCB_GUEST_ASID, VMCB_INT_CTL, VMCB_INT_SHADOW, VMCB_INTERCEPT_EXCEPTIONS,
     VMCB_INTERCEPT_MISC1, VMCB_INTERCEPT_MISC2, VMCB_IOPM_BASE_PA, VMCB_MSRPM_BASE_PA, VMCB_N_CR3,
@@ -90,7 +90,9 @@ use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::system::Missing;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
 use crate::{cpu, kprintln, live_window, mem, own_core};
+use device_events::*;
 
+mod device_events;
 mod settings;
 pub mod stored;
 pub mod windows_base;
@@ -904,13 +906,139 @@ impl Drop for SvmEferGuard {
     }
 }
 
-/// Heap-allocated 64-byte-aligned execution state so `boot_uefi_vm_http`'s `async` frame stays
-/// tiny on the kernel stack and `XSAVEOPT64`/`XSAVE64` pointers are strictly 64-byte aligned.
+/// The part of a guest that belongs to its processor. Only the core that runs the processor touches it.
+///
+/// `XSAVEOPT64` and `XSAVE64` need an address on a line of 64 bytes.
 #[repr(C, align(64))]
-struct UefiExecBox {
+struct Processor {
     host_xs: XsaveState,
     guest_xs: XsaveState,
     regs: GuestRegs,
+    vmcb: u64,
+    lapic: VirtualLapic,
+    /// The interrupts that wait for the processor.
+    irr: [u64; 4],
+    apic_base: u64,
+    mtrrs: ShadowMtrrs,
+    xcr0: u64,
+    tsc_aux: u64,
+    spec_ctrl: u64,
+    hlt: VcpuHltController,
+    /// The moves of guest memory after which this processor forgot its old addresses.
+    flushed_moves: u64,
+}
+
+/// One start of a guest, from the firmware or from the copy until a reset or the end.
+///
+/// Rust drops the fields in this order. So the memory goes after its users. The copy goes last, because the
+/// memory of the guest can still use it.
+struct Boot {
+    exec: Box<UefiExecBox>,
+    guest_mem: Arc<GuestMemTable>,
+    npt: NptTable,
+    flash_frames: Vec<u64>,
+    fb_frames: [u64; BOCHS_FB_FRAMES],
+    bochs_fb_gpa: u64,
+    vm_id: SparseVmId,
+    boot_start_ns: u64,
+    fb_buf: BochsFbBuffer,
+    last_fb_present_ns: u64,
+    last_net_rx_poll_ns: u64,
+    logged_vbe: bool,
+    logged_nvme: bool,
+    logged_tablet: bool,
+    logged_e1000: bool,
+    looks_at_start: bool,
+    shutdown_reason: String,
+    reset_req: Option<WarmResetSource>,
+    _frames: SparseVmFramesGuard,
+    copy: Option<Arc<stored::StoredGuest>>,
+}
+
+/// The part of a guest that stays over a reset.
+struct Guest<'a> {
+    cfg: &'a UefiVmLaunchConfig,
+    fw_path: &'a str,
+    fw_bytes: Vec<u8>,
+    disk: UefiDiskSet,
+    mem_mib: usize,
+    ram_bytes: usize,
+    ram_layout: GuestRamLayout,
+    acpi_cfg: GuestAcpiConfig,
+    pages: &'static SvmProbePages,
+    base_int_ctl: u32,
+    host_xsave: Option<HostXsaveCaps>,
+    host_ucode_rev: u64,
+    tsc_hz: u64,
+    flash_gpa: u64,
+    fw_frame_count: usize,
+    fw_start_off: usize,
+    fw_varstore_len: usize,
+    fw_varstore: Vec<u8>,
+    overlay_id: TempDiskOverlayId,
+    session_id: u64,
+    started_from: &'static str,
+    copy_refused: String,
+    called_ns: u64,
+    start_ns: u64,
+    deadline_ns: Option<u64>,
+    win_title: String,
+    window_sess: Option<live_window::Lease>,
+    net_binding: Binding,
+    win_binding: Option<Binding>,
+    agent_host: WinAgentHost,
+    preparation: Preparation,
+    give_way: GiveWay,
+    quiet: bool,
+    has_memory: bool,
+    may_leave: bool,
+    net_lease: Option<crate::net::guest::Lease>,
+    net_recovery: GuestNetRecovery,
+    rx_ip_scratch: [u8; GUEST_NET_MTU],
+    fb_publish_buf: Vec<u8>,
+    serial_out: Vec<u8>,
+    debug_out: Vec<u8>,
+    trace_log: Vec<String>,
+    nvme_trace: Vec<String>,
+    frames_presented: u64,
+    fb_blits_skipped: u64,
+    exits: u64,
+    slice_exits: u32,
+    slice_start_ns: u64,
+    /// The processor stopped at this time, for a rest or for other work of the core.
+    yielded_ns: Option<u64>,
+    /// The preparation stands still since this time, because a program starts.
+    stood_ns: Option<u64>,
+    hlt_count_base: u64,
+    hlt_imm_base: u64,
+    yield_count: u64,
+    yield_wait_ns: u64,
+    max_yield_gap_ns: u64,
+    last_debug_snap_ns: u64,
+    last_error: String,
+    last_exit_code: u64,
+    last_rip: u64,
+    /// The last places in the memory of devices that the guest used. A driver that waits forever shows its
+    /// device here.
+    device_places: [u64; 8],
+    device_uses: usize,
+    cow_budget_configured: bool,
+    memory_question: Option<MemoryQuestion>,
+    warm_resets: WarmResetBudget,
+}
+
+/// Why a processor gives its core back.
+enum Slice {
+    /// It can go on at once.
+    Preempted,
+    /// It needs no core before this time.
+    Rest { until_ns: u64 },
+    /// [`Boot::reset_req`] or [`Boot::shutdown_reason`] says why.
+    Ended,
+}
+
+/// The emulated devices of a guest.
+struct UefiExecBox {
     pci: VirtualPciBus,
     vbe: BochsVbe,
     nvme: VirtualNvme,
@@ -919,13 +1047,11 @@ struct UefiExecBox {
     eth_bridge: GuestEthBridge,
     pointer_route: WinPointerRouter,
     ioapic: VirtualIoapic,
-    lapic: VirtualLapic,
     hpet: VirtualHpet,
     acpi_pm: AcpiPm,
     cmos: VirtualCmos,
     hyperv: HyperVState,
     legacy: LegacyPcState,
-    mtrrs: ShadowMtrrs,
     uart: Uart16550,
     fw_cfg: FwCfg,
 }
@@ -2118,6 +2244,7 @@ struct UefiScalarSnap {
 
 struct UefiDebugView<'a> {
     vmcb: u64,
+    regs: &'a GuestRegs,
     exec: &'a UefiExecBox,
     disk: &'a UefiDiskSet,
     guest_mem: &'a GuestMemTable,
@@ -2199,11 +2326,11 @@ impl UefiDebugView<'_> {
         let snap_cr4 = unsafe { rd_u64(self.vmcb, SAVE_CR4) };
         let snap_efer = unsafe { rd_u64(self.vmcb, SAVE_EFER) };
         st.last_rax = snap_rax;
-        st.last_rcx = self.exec.regs.rcx;
-        st.last_rdx = self.exec.regs.rdx;
+        st.last_rcx = self.regs.rcx;
+        st.last_rdx = self.regs.rdx;
         st.last_rsp = snap_rsp;
-        st.last_r8 = self.exec.regs.r8;
-        st.last_r9 = self.exec.regs.r9;
+        st.last_r8 = self.regs.r8;
+        st.last_r9 = self.regs.r9;
         st.last_rflags = snap_rflags;
         st.last_cr0 = snap_cr0;
         st.last_cr2 = snap_cr2;
@@ -2487,7 +2614,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         UEFI_NOBODY_WAITS.store(true, Ordering::Release);
         None
     };
-    let mut has_memory = false;
     // A new copy comes from a start of its own, also when an early one is there.
     let found = if cfg.role == Role::Preparation { Ok(None) } else { stored::find(&fw_bytes, &disk, ram_bytes, &cfg) };
     let (mut copy, copy_refused) = match found {
@@ -2507,9 +2633,6 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 
     let control = ControlPagesLease::acquire()?;
     let pages = control.pages;
-    let vmcb = pages.vmcb_pa;
-    let host_vmcb = pages.host_vmcb_pa;
-    let hsave = pages.hsave_pa;
     let host_xsave = probe_host_xsave_avx();
     let use_v_intr_masking = crate::smp::lapic_timer_ready();
     let base_int_ctl = if use_v_intr_masking { V_INTR_MASKING } else { 0 };
@@ -2520,7 +2643,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     let flash_gpa = 0x1_0000_0000u64 - fw_aligned_len;
     let fw_start_off = (fw_aligned_len as usize) - fw_bytes.len();
     let fw_varstore_len = ovmf_varstore_len(&fw_bytes);
-    let mut fw_varstore = match &copy {
+    let fw_varstore = match &copy {
         Some(copy) => copy.varstore().to_vec(),
         None => fw_bytes[..fw_varstore_len].to_vec(),
     };
@@ -2541,7 +2664,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             .unwrap_or("UEFI / Windows 11"),
     );
     // Another program can have taken the last place since the first look.
-    let mut window_sess = if open_window {
+    let window_sess = if open_window {
         Some(live_window::Lease::fixed_mode_group(session_id, win_title.clone(), cfg.role == Role::Programs)?)
     } else {
         None
@@ -2552,684 +2675,159 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     });
     let win_binding = window_sess.as_ref().map(|sess| sess.0);
     let mut agent_host = WinAgentHost::new(session_id, win_binding, agent_mode, cfg.role != Role::Preparation);
-    let mut preparation = Preparation::new(start_ns);
-    let mut give_way = GiveWay::default();
-    let mut quiet = true;
     UEFI_CLOCK_READS.store(0, Ordering::Relaxed);
     UEFI_CLOCK_READ_NS.store(0, Ordering::Relaxed);
     if let Some(tcp) = copy.as_ref().and_then(|copy| copy.agent()) {
         agent_host.start_from_copy(tcp);
     }
     let may_leave = cfg.network == GuestNetwork::Full;
-    let mut net_lease = may_leave
+    let net_lease = may_leave
         .then(|| crate::net::guest::Lease::open_with_grants(net_binding, true, None, None).ok())
         .flatten();
     let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
     net_recovery.note_initial(start_ns, net_lease.is_some());
-    let mut rx_ip_scratch = [0u8; GUEST_NET_MTU];
-    let mut fb_publish_buf = Vec::<u8>::new();
-    let mut serial_out = Vec::<u8>::new();
-    let mut debug_out = Vec::<u8>::new();
-    let mut trace_log = Vec::<String>::new();
-    let mut nvme_trace = Vec::<String>::new();
-    let mut frames_presented = 0u64;
-    let mut fb_blits_skipped = 0u64;
-    let mut exits = 0u64;
-    let mut slice_exits = 0u32;
-    let mut hlt_count_base = 0u64;
-    let mut hlt_imm_base = 0u64;
-    let mut yield_count = 0u64;
-    let mut yield_wait_ns = 0u64;
-    let mut max_yield_gap_ns = 0u64;
-    let mut last_debug_snap_ns = start_ns;
-    let mut last_error = String::new();
-    let mut last_exit_code = 0u64;
-    let mut last_rip = 0xFFF0u64;
-    // The last places in the memory of devices that the guest used. A driver that waits forever shows its
-    // device here.
-    let (mut device_places, mut device_uses) = ([0u64; 8], 0usize);
-    let mut slice_start_ns = start_ns;
-    let mut cow_budget_configured = false;
-    let mut memory_question = None;
-    let mut warm_resets = WarmResetBudget::new(DEFAULT_MAX_WARM_RESETS);
-
-    fn push_trace(log: &mut Vec<String>, line: String) {
-        if log.len() >= 32 {
-            log.remove(0);
-        }
-        log.push(line);
-    }
-    fn push_nvme_trace(log: &mut Vec<String>, line: String) {
-        if log.len() >= 64 {
-            log.remove(0);
-        }
-        log.push(line);
-    }
-    fn apply_e1000_irq(
-        pci: &mut VirtualPciBus,
-        e1000: &mut VirtualE1000,
-        ioapic: &mut VirtualIoapic,
-        lapic_irr: &mut [u64; 4],
-    ) {
-        let level = pci.recompute_e1000_irq(e1000.irq_line(cpu::now_nanos()));
-        if let Some(deliv) = ioapic.set_irq(VIRTUAL_E1000_GSI, level) {
-            set_irr_bit(lapic_irr, deliv.vector);
-        }
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn forward_e1000_tx_frame(
-        frame: &[u8],
-        eth_bridge: &mut GuestEthBridge,
-        agent_host: &mut WinAgentHost,
-        win_binding: Option<Binding>,
-        net_lease: &mut Option<crate::net::guest::Lease>,
-        net_recovery: &mut GuestNetRecovery,
-        now_ns: u64,
-    ) -> bool {
-        let mut lease_lost = false;
-        let tcp_ev = eth_bridge.handle_tx_frame_with_tcp(
-            frame,
-            agent_host.tcp_opt_mut(),
-            now_ns,
-            |ip_pkt| {
-                let Some(lease) = net_lease.as_ref() else {
-                    return false;
-                };
-                match crate::net::guest::transfer(lease.binding(), ip_pkt, true) {
-                    Some(n) => n > 0,
-                    None => {
-                        lease_lost = true;
-                        false
-                    }
-                }
-            },
-        );
-        agent_host.on_tcp_event(tcp_ev, win_binding);
-        if lease_lost {
-            let _ = net_lease.take();
-            net_recovery.note_lost(now_ns);
-        }
-        lease_lost && !agent_host.is_enabled()
-    }
-    fn is_cfc_e1000_write(pci: &VirtualPciBus, port: u16) -> bool {
-        if !(0x0CFC..=0x0CFF).contains(&port) {
-            return false;
-        }
-        let cf8 = pci.read_cf8();
-        (cf8 & 0x8000_0000) != 0
-            && ((cf8 >> 16) & 0xFF) == 0
-            && ((cf8 >> 11) & 0x1F) == 5
-            && ((cf8 >> 8) & 0x07) == 0
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn sync_e1000_pci_write<M: NvmeGuestMem>(
-        pci: &mut VirtualPciBus,
-        e1000: &mut VirtualE1000,
-        eth_bridge: &mut GuestEthBridge,
-        agent_host: &mut WinAgentHost,
-        win_binding: Option<Binding>,
-        net_lease: &mut Option<crate::net::guest::Lease>,
-        net_recovery: &mut GuestNetRecovery,
-        now_ns: u64,
-        mem: &mut M,
-        ioapic: &mut VirtualIoapic,
-        lapic_irr: &mut [u64; 4],
-    ) {
-        let bm = pci.e1000_bus_master();
-        let mut drop_link = false;
-        e1000.set_bus_master(bm, mem, |frame| {
-            if forward_e1000_tx_frame(
-                frame,
-                eth_bridge,
-                agent_host,
-                win_binding,
-                net_lease,
-                net_recovery,
-                now_ns,
-            ) {
-                drop_link = true;
-            }
-        });
-        if drop_link {
-            e1000.set_link_up(false);
-        }
-        apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
-    }
-    #[allow(clippy::too_many_arguments)]
-    fn pump_e1000_rx<M: NvmeGuestMem>(
-        pci: &mut VirtualPciBus,
-        e1000: &mut VirtualE1000,
-        eth_bridge: &mut GuestEthBridge,
-        agent_mode: bool,
-        net_lease: &mut Option<crate::net::guest::Lease>,
-        net_recovery: &mut GuestNetRecovery,
-        now_ns: u64,
-        rx_ip_scratch: &mut [u8; GUEST_NET_MTU],
-        poll_host_net: bool,
-        mem: &mut M,
-        ioapic: &mut VirtualIoapic,
-        lapic_irr: &mut [u64; 4],
-    ) {
-        while e1000.can_receive_frame() {
-            let Some(frame) = e1000.pop_loopback_rx() else {
-                break;
-            };
-            if !e1000.receive_frame(&frame, mem) {
-                break;
-            }
-        }
-        while e1000.can_receive_frame() {
-            let delivered = match eth_bridge.peek_local_rx() {
-                Some(frame) => e1000.receive_frame(frame, mem),
-                None => break,
-            };
-            if delivered {
-                let _ = eth_bridge.pop_local_rx();
-            } else {
-                break;
-            }
-        }
-        if poll_host_net {
-            let mut delivered_count = 0usize;
-            while delivered_count < NET_RX_BURST_MAX && e1000.can_receive_frame() {
-                let Some(binding) = net_lease.as_ref().map(crate::net::guest::Lease::binding)
-                else {
-                    break;
-                };
-                match crate::net::guest::transfer(binding, rx_ip_scratch, false) {
-                    Some(0) => break,
-                    Some(n) => {
-                        if let Some(frame) = eth_bridge.wrap_ipv4_rx(&rx_ip_scratch[..n])
-                            && !e1000.receive_frame(&frame, mem)
-                        {
-                            eth_bridge.requeue_rx(frame);
-                            break;
-                        }
-                        delivered_count += 1;
-                    }
-                    None => {
-                        let _ = net_lease.take();
-                        net_recovery.note_lost(now_ns);
-                        if !agent_mode {
-                            e1000.set_link_up(false);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        apply_e1000_irq(pci, e1000, ioapic, lapic_irr);
-    }
-    struct NvmeIrqCtx<'a> {
-        pci: &'a mut VirtualPciBus,
-        nvme: &'a mut VirtualNvme,
-        xhci: &'a mut VirtualXhci,
-        ioapic: &'a mut VirtualIoapic,
-        lapic: &'a VirtualLapic,
-        apic_base_msr: u64,
-        lapic_irr: &'a mut [u64; 4],
-        nvme_trace: &'a mut Vec<String>,
-        exits: u64,
-    }
-    impl NvmeIrqCtx<'_> {
-        fn apply_update_gsi(&mut self, gsi: u8, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
-            if let Some(deliv) = self.ioapic.set_irq(gsi, upd.ioapic_level) {
-                set_irr_bit(self.lapic_irr, deliv.vector);
-                if gsi == 11 {
-                    push_nvme_trace(
-                        self.nvme_trace,
-                        format!(
-                            "e={} irq_intx gsi={gsi} vec={:#x} lvl=1",
-                            self.exits, deliv.vector
-                        ),
-                    );
-                }
-            }
-            if let Some(msi) = upd.msi {
-                let dest = pci_msi_ipi_dest(
-                    msi.dest_apic_id,
-                    msi.dest_logical,
-                    (self.apic_base_msr & APIC_BASE_EXTD) != 0,
-                );
-                if self.lapic.matches_dest(dest, 0) {
-                    set_irr_bit(self.lapic_irr, msi.vector);
-                    if gsi == 11 {
-                        push_nvme_trace(
-                            self.nvme_trace,
-                            format!(
-                                "e={} irq_msi vec={:#x} dest={} log={}",
-                                self.exits,
-                                msi.vector,
-                                msi.dest_apic_id,
-                                u8::from(msi.dest_logical)
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        fn apply_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
-            self.apply_update_gsi(11, upd);
-        }
-        fn apply_xhci_update(&mut self, upd: cranos_runtime::virtual_pci::NvmeIrqUpdate) {
-            self.apply_update_gsi(10, upd);
-        }
-        fn write_nvme_dword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
-            &mut self,
-            off: u64,
-            val: u32,
-            nvme_mem: &mut M,
-            disk: &mut B,
-        ) {
-            let upd = self.pci.nvme_mmio_write32(self.nvme, off, val, nvme_mem, disk);
-            trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val, self.nvme);
-            self.apply_update(upd);
-        }
-        fn write_nvme_qword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
-            &mut self,
-            off: u64,
-            val: u64,
-            nvme_mem: &mut M,
-            disk: &mut B,
-        ) {
-            let [u0, u1] = self.pci.nvme_mmio_write64(self.nvme, off, val, nvme_mem, disk);
-            trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val as u32, self.nvme);
-            self.apply_update(u0);
-            trace_nvme_mmio_write(
-                self.nvme_trace,
-                self.exits,
-                off + 4,
-                (val >> 32) as u32,
-                self.nvme,
-            );
-            self.apply_update(u1);
-        }
-        fn write_xhci_dword<M: cranos_runtime::virtual_nvme::NvmeGuestMem>(
-            &mut self,
-            off: u64,
-            val: u32,
-            xhci_mem: &mut M,
-        ) {
-            let upd = self.pci.xhci_mmio_write32(self.xhci, off, val, xhci_mem);
-            self.apply_xhci_update(upd);
-        }
-        fn write_xhci_qword<M: cranos_runtime::virtual_nvme::NvmeGuestMem>(
-            &mut self,
-            off: u64,
-            val: u64,
-            xhci_mem: &mut M,
-        ) {
-            let upd = self.pci.xhci_mmio_write64(self.xhci, off, val, xhci_mem);
-            self.apply_xhci_update(upd);
-        }
-        fn flush_xhci_reports<M: cranos_runtime::virtual_nvme::NvmeGuestMem>(
-            &mut self,
-            xhci_mem: &mut M,
-        ) {
-            let upd = self.pci.xhci_flush_reports(self.xhci, xhci_mem);
-            self.apply_xhci_update(upd);
-        }
-        fn after_pci_write(&mut self, tag: &str, reg: u16, width: u8, val: u64) {
-            push_nvme_trace(
-                self.nvme_trace,
-                format!("e={} {tag} reg={reg:#x} w={width} val={val:#x}", self.exits),
-            );
-            let upd = self.pci.recompute_nvme_irq(self.nvme.irq_asserted(), false);
-            self.apply_update(upd);
-        }
-        fn after_xhci_pci_write(&mut self) {
-            let upd = self.pci.recompute_xhci_irq(self.xhci.irq_asserted(), false);
-            self.apply_xhci_update(upd);
-        }
-        fn after_cfc_write(&mut self, port: u16, width: u8, val: u32) {
-            if !(0x0CFC..=0x0CFF).contains(&port) {
-                return;
-            }
-            let cf8 = self.pci.read_cf8();
-            if (cf8 & 0x8000_0000) == 0 || ((cf8 >> 16) & 0xFF) != 0 || ((cf8 >> 8) & 0x07) != 0 {
-                return;
-            }
-            let dev = (cf8 >> 11) & 0x1F;
-            if dev == 3 {
-                let reg = ((cf8 & 0xFC) as u16) + (port - 0x0CFC);
-                self.after_pci_write("cfc_nvme", reg, width, u64::from(val));
-            } else if dev == 4 {
-                self.after_xhci_pci_write();
-            }
-        }
-    }
-    fn trace_nvme_mmio_write(
-        nvme_trace: &mut Vec<String>,
-        exits: u64,
-        off: u64,
-        val: u32,
-        nvme: &VirtualNvme,
-    ) {
-        let tag = match off {
-            0x0C => Some("intms"),
-            0x10 => Some("intmc"),
-            0x14 => Some("cc"),
-            0x24 => Some("aqa"),
-            0x1000..=0x1027 => Some(if ((off - 0x1000) & 4) == 0 {
-                "sq_db"
-            } else {
-                "cq_db"
-            }),
-            _ => None,
-        };
-        if let Some(kind) = tag {
-            push_nvme_trace(
-                nvme_trace,
-                format!(
-                    "e={exits} {kind} off={off:#x} val={val:#x} csts={:#x} intms={:#x} irqp={}",
-                    nvme.read32(0x1C),
-                    nvme.read32(0x0C),
-                    u8::from(nvme.irq_pending)
-                ),
-            );
-        }
-    }
+    let mut guest = Guest {
+        fw_path,
+        fw_bytes,
+        disk,
+        mem_mib,
+        ram_bytes,
+        ram_layout,
+        acpi_cfg,
+        pages,
+        base_int_ctl,
+        host_xsave,
+        host_ucode_rev,
+        tsc_hz,
+        flash_gpa,
+        fw_frame_count,
+        fw_start_off,
+        fw_varstore_len,
+        fw_varstore,
+        overlay_id,
+        session_id,
+        started_from,
+        copy_refused,
+        called_ns,
+        start_ns,
+        deadline_ns,
+        win_title,
+        window_sess,
+        net_binding,
+        win_binding,
+        agent_host,
+        preparation: Preparation::new(start_ns),
+        give_way: GiveWay::default(),
+        quiet: true,
+        has_memory: false,
+        may_leave,
+        net_lease,
+        net_recovery,
+        rx_ip_scratch: [0; GUEST_NET_MTU],
+        fb_publish_buf: Vec::new(),
+        serial_out: Vec::new(),
+        debug_out: Vec::new(),
+        trace_log: Vec::new(),
+        nvme_trace: Vec::new(),
+        frames_presented: 0,
+        fb_blits_skipped: 0,
+        exits: 0,
+        slice_exits: 0,
+        slice_start_ns: start_ns,
+        yielded_ns: None,
+        stood_ns: None,
+        hlt_count_base: 0,
+        hlt_imm_base: 0,
+        yield_count: 0,
+        yield_wait_ns: 0,
+        max_yield_gap_ns: 0,
+        last_debug_snap_ns: start_ns,
+        last_error: String::new(),
+        last_exit_code: 0,
+        last_rip: 0xFFF0,
+        device_places: [0; 8],
+        device_uses: 0,
+        cow_budget_configured: false,
+        memory_question: None,
+        warm_resets: WarmResetBudget::new(DEFAULT_MAX_WARM_RESETS),
+        cfg: &cfg,
+    };
 
     let rest = own_core::Rest::new();
-    let guest = async {
-    let _efer_guard = unsafe { SvmEferGuard::enable(hsave) };
-    UEFI_OWN_CORE.store(!crate::core_tls::is_bsp(), Ordering::Release);
-    'boot: loop {
-        // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
-        // The memory of the guest uses the copy, so the copy goes last.
-        let copy = copy.take();
-        // Fresh sparse VM ID per boot generation; `_frames_guard` is declared BEFORE `npt`,
-        // `guest_mem`, and `exec` so reverse-drop order always releases guest frames last.
-        let vm_id = mem::next_sparse_vm_id();
-        let _frames_guard = SparseVmFramesGuard(vm_id);
-
-        // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
-        let mut npt = match &copy {
-            Some(copy) => copy.memory(vm_id)?,
-            None => NptTable::new_guest_ram_sparse(ram_bytes, 16 << 20, || {
-                mem::alloc_sparse_guest_frame(vm_id)
-            })?,
-        };
-        let guest_mem: Arc<GuestMemTable> = npt.mem_table();
-
-        // 2. Allocate 2 MiB-aligned frames for OVMF firmware flash aligned to end at 4 GiB.
-        //    Preserves same-session OVMF NVRAM (`0..fw_varstore_len`) across warm resets while
-        //    reloading immutable `OVMF_CODE` + reset vector `0xFFFF_FFF0` pristine.
-        let mut flash_frames = Vec::with_capacity(fw_frame_count);
-        for _ in 0..fw_frame_count {
-            let hpa = mem::alloc_sparse_guest_frame(vm_id)
-                .ok_or_else(|| String::from("out of 2 MiB frames for OVMF firmware"))?;
-            unsafe {
-                crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
-            }
-            flash_frames.push(hpa);
-        }
-        unsafe {
-            if !fw_varstore.is_empty() {
-                write_flash_slice(&flash_frames, fw_start_off, &fw_varstore);
-            }
-            write_flash_slice(
-                &flash_frames,
-                fw_start_off + fw_varstore.len(),
-                &fw_bytes[fw_varstore.len()..],
-            );
-        }
-
-        // 3. Allocate 16 MiB (8 x 2 MiB frames) for Bochs VBE linear GOP framebuffer.
-        let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
-        for slot in &mut fb_frames {
-            let hpa = mem::alloc_sparse_guest_frame(vm_id)
-                .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
-            if copy.is_none() {
-                unsafe { crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize) };
-            }
-            *slot = hpa;
-        }
-        if let Some(copy) = &copy {
-            unsafe { copy.draw_picture(&fb_frames) };
-        }
-        let mut bochs_fb_gpa = copy.as_ref().map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
-
-        // Install OVMF flash + the Bochs FB into NPT.
-        {
-            let mut diff = NptDiff::default();
-            for (i, &hpa) in flash_frames.iter().enumerate() {
-                diff.map_spans.push(NptSpan {
-                    guest_gpa: flash_gpa + (i as u64) * PAGE_2M,
-                    host_hpa: hpa,
-                    page_size: NptPageSize::Page2M,
-                    page_count: 1,
-                    memory_type: NptMemoryType::WriteBack,
-                    writable: true,
-                });
-            }
-            for (i, &hpa) in fb_frames.iter().enumerate() {
-                diff.map_spans.push(NptSpan {
-                    guest_gpa: bochs_fb_gpa + (i as u64) * PAGE_2M,
-                    host_hpa: hpa,
-                    page_size: NptPageSize::Page2M,
-                    page_count: 1,
-                    memory_type: NptMemoryType::WriteBack,
-                    writable: true,
-                });
-            }
-            npt.apply_diff(&diff, || {})?;
-        }
-
-        // Compute the shared VM CoW budget ONCE after initial guest RAM, OVMF flash, and Bochs FB
-        // setup so it accounts for post-allocation host heap free space and stays consistent across
-        // in-place guest warm resets.
-        if !cow_budget_configured {
-            disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
-            cow_budget_configured = true;
-            // The disk of a stored container has these settings already.
-            if cfg.role != Role::Desktop && copy.is_none() {
-                disk.write_settings()?;
-            }
-        }
-
-        // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
-        //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
-        let boot_start_ns = cpu::now_nanos();
-        let mut fw_cfg_init = FwCfg::new(&acpi_cfg);
-        // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
-        fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
-        let mut exec = Box::new(UefiExecBox {
-            host_xs: XsaveState::reset_default(),
-            guest_xs: XsaveState::reset_default(),
-            regs: GuestRegs {
-                rdx: 0x0000_0600,
-                ..Default::default()
-            },
-            pci: VirtualPciBus::new(),
-            vbe: BochsVbe::new(),
-            nvme: VirtualNvme::new_namespace_specs(disk.namespace_specs()),
-            xhci: VirtualXhci::new(),
-            e1000: VirtualE1000::new(net_lease.is_some() || agent_mode),
-            eth_bridge: GuestEthBridge::new(GUEST_MAC),
-            pointer_route: WinPointerRouter::new(),
-            ioapic: VirtualIoapic::new(0),
-            lapic: VirtualLapic::for_pc_firmware(0, tsc_hz),
-            hpet: VirtualHpet::new(boot_start_ns),
-            acpi_pm: AcpiPm::new(boot_start_ns),
-            cmos: VirtualCmos::new(ram_layout, 1),
-            hyperv: HyperVState::new(boot_start_ns, tsc_hz),
-            legacy: LegacyPcState::new(),
-            mtrrs: ShadowMtrrs::new(),
-            uart: Uart16550::default(),
-            fw_cfg: fw_cfg_init,
-        });
-        if cfg.network == GuestNetwork::NoCard {
-            exec.pci.remove_network_card();
-        }
-        // One reading of the clocks for all devices and for the processor.
-        let boot_start_tsc = unsafe { _rdtsc() };
-        if let Some(copy) = &copy {
-            copy.load_devices(&mut exec, boot_start_ns, boot_start_tsc)?;
-        }
-        UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
-        if !((&exec.host_xs as *const XsaveState) as usize).is_multiple_of(64)
-            || !((&exec.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
-        {
-            return Err(String::from("internal error: XSAVE state buffer not 64-byte aligned"));
-        }
-        let mut lapic_irr = [0u64; 4];
-        let mut apic_base_msr: u64 = LAPIC_BASE | APIC_BASE_EN | (1 << 8);
-        let mut fb_buf = BochsFbBuffer::new();
-        let mut last_fb_present_ns = 0u64;
-        let mut logged_vbe = false;
-        let mut logged_nvme = false;
-        let mut logged_tablet = false;
-        let mut logged_e1000 = false;
-        let mut last_net_rx_poll_ns = 0u64;
-
-        if warm_resets.count() == 0 {
-            {
-                let mut st = UEFI_STATUS.lock();
-                *st = UefiStatus {
-                    running: true,
-                    firmware: String::from(fw_path),
-                    disk: String::from(disk_spec.unwrap_or("")),
-                    mem_mib,
-                    bochs_fb_gpa,
-                    nvme_bar_gpa: exec.pci.nvme_bar(),
-                    xhci_bar_gpa: exec.pci.xhci_bar(),
-                    e1000_bar_gpa: exec.pci.e1000_bar(),
-                    e1000_io_bar: exec.pci.e1000_io_bar(),
-                    e1000_link_up: exec.e1000.link_up(),
-                    net_lease_active: net_lease.is_some(),
-                    net_lease_recoveries: net_recovery.recoveries(),
-                    cow_cap_pages: disk.cow_cap_pages(),
-                    started_from,
-                    copy_refused: copy_refused.clone(),
-                    ..UefiStatus::default()
-                };
-            }
-            kprintln!(
-                "[uefi] starting AMD SVM UEFI VM from the {started_from} (fw='{}' {} KiB [nvram={} KiB], disk='{}' {} sectors, ram={} MiB, cow_cap={} pages / {} MiB, net_lease={})",
-                fw_path,
-                fw_bytes.len() / 1024,
-                fw_varstore_len / 1024,
-                disk_spec.unwrap_or("none"),
-                disk.total_sectors(),
-                mem_mib,
-                disk.cow_cap_pages(),
-                (disk.cow_cap_pages() * 4) / 1024,
-                net_lease.is_some()
-            );
-        } else {
-            let mut st = UEFI_STATUS.lock();
-            st.bochs_fb_gpa = bochs_fb_gpa;
-            st.nvme_bar_gpa = exec.pci.nvme_bar();
-            st.xhci_bar_gpa = exec.pci.xhci_bar();
-            st.e1000_bar_gpa = exec.pci.e1000_bar();
-            st.e1000_io_bar = exec.pci.e1000_io_bar();
-            st.e1000_link_up = exec.e1000.link_up();
-            st.e1000_tx_frames = 0;
-            st.e1000_rx_frames = 0;
-            st.e1000_irqs = 0;
-            st.e1000_dhcp_acks = 0;
-            st.e1000_arp_replies = 0;
-            st.net_lease_active = net_lease.is_some();
-            st.net_lease_recoveries = net_recovery.recoveries();
-            st.tablet_active = false;
-            st.tablet_reports = 0;
-            st.xhci_cmds = 0;
-            st.xhci_ep0 = 0;
-            st.xhci_port_resets = 0;
-            st.vbe_enabled = false;
-            st.halted = false;
-            st.warm_resets = warm_resets.count();
-            st.last_reset_source.clear();
-            if let Some(src) = warm_resets.last_source() {
-                st.last_reset_source.push_str(src.as_str());
-            }
-        }
-
-        // 5. Initialize IOPM (intercept all ports), MSRPM (intercept everything except fast syscall/FS/GS),
-        //    and VMCB at x86 16-bit hardware reset vector (`VMCB_CLEAN=0`, `VMCB_TLB_CONTROL=1`).
-        unsafe {
-            core::ptr::write_bytes(vmcb as *mut u8, 0, 4096);
-            core::ptr::write_bytes(host_vmcb as *mut u8, 0, 4096);
-            core::ptr::write_bytes(hsave as *mut u8, 0, 4096);
-            core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 3 * 4096);
-            // Use the shared fail-closed MSRPM builder: allows read-only IA32_TSC and VMLOAD/VMSAVE
-            // isolated MSRs, while strictly intercepting IA32_TSC writes and TSC_AUX so a guest can
-            // NEVER overwrite the physical host Ryzen TSC!
-            let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
-            cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
-
-            // Control Area (match svm.rs: intercept #DF, ASID=1, 1-byte TLB_CONTROL, VMCB_CLEAN=0).
-            wr_u32(vmcb, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
-            wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
-            wr_u32(
-                vmcb,
-                VMCB_INTERCEPT_MISC2,
-                (1 << 0) | (1 << 1) | if host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
-            );
-            wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
-            wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
-            wr_u64(vmcb, VMCB_TSC_OFFSET, 0u64.wrapping_sub(_rdtsc()));
-            wr_u32(vmcb, VMCB_GUEST_ASID, 1);
-            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
-            wr_u32(vmcb, VMCB_INT_CTL, base_int_ctl);
-            wr_u64(vmcb, VMCB_NP_ENABLE, 1);
-            wr_u64(vmcb, VMCB_N_CR3, npt.root_pa());
-
-            // x86 16-bit Hardware Reset Vector -> OVMF SEC at 0xFFFF_FFF0
-            write_seg(vmcb, SAVE_CS, 0xF000, 0x009B, 0xFFFF, 0xFFFF_0000);
-            write_seg(vmcb, SAVE_DS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_ES, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_FS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_GS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_SS, 0x0000, 0x0093, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_LDTR, 0x0000, 0x0082, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_TR, 0x0000, 0x008B, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_GDTR, 0, 0, 0xFFFF, 0);
-            write_seg(vmcb, SAVE_IDTR, 0, 0, 0xFFFF, 0);
-            wr_u8(vmcb, SAVE_CPL, 0);
-            wr_u64(vmcb, SAVE_EFER, EFER_SVME);
-            wr_u64(vmcb, SAVE_CR0, 0x0000_0010); // ET=1 (cached WB for fast SEC/PEI)
-            wr_u64(vmcb, SAVE_CR3, 0);
-            wr_u64(vmcb, SAVE_CR4, 0);
-            wr_u64(vmcb, SAVE_DR6, 0xFFFF_0FF0);
-            wr_u64(vmcb, SAVE_DR7, 0x0400);
-            wr_u64(vmcb, SAVE_RFLAGS, 0x2);
-            wr_u64(vmcb, SAVE_RIP, 0xFFF0);
-            wr_u64(vmcb, SAVE_RSP, 0);
-            wr_u64(vmcb, SAVE_RAX, 0);
-            wr_u64(vmcb, SAVE_G_PAT, 0x0007_0406_0007_0406);
-        }
-
-        let mut guest_xcr0 = 1u64;
-        let mut guest_tsc_aux = 0u64;
-        let mut guest_spec_ctrl = 0u64;
-        let mut hlt_ctrl = VcpuHltController::new();
-        if let Some(copy) = &copy {
-            let registers = unsafe { copy.load_processor(vmcb, &mut exec, boot_start_tsc) };
-            guest_xcr0 = registers.xcr0;
-            guest_tsc_aux = registers.tsc_aux;
-            guest_spec_ctrl = registers.spec_ctrl;
-            apic_base_msr = registers.apic_base;
-            lapic_irr = registers.irr;
-            if registers.halted {
-                hlt_ctrl.on_vmexit_hlt();
-            }
-        }
-        let mut flushed_moves = 0u64;
-        let mut looks_at_start = copy.is_some();
-        let mut shutdown_reason = String::new();
-        let mut reset_req: Option<WarmResetSource> = None;
-
+    let work = async {
+        let _efer_guard = unsafe { SvmEferGuard::enable(pages.hsave_pa) };
+        UEFI_OWN_CORE.store(!crate::core_tls::is_bsp(), Ordering::Release);
         loop {
+            // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
+            let (mut boot, mut processor) = guest.start(copy.take())?;
+            loop {
+                match run_slice(&mut guest, &mut boot, &mut processor)? {
+                    Slice::Preempted => cranos_runtime::checkpoint().await,
+                    Slice::Rest { until_ns } => rest.until(until_ns).await,
+                    Slice::Ended => break,
+                }
+            }
+            let Some(source) = boot.reset_req else {
+                return Ok(guest.end(&mut boot, &processor));
+            };
+            guest.reset(&boot, &processor, source);
+            // The next start takes the same amount of memory, so this one gives it back before.
+            drop((processor, boot));
+            guest.yielded_ns = Some(cpu::now_nanos());
+            cranos_runtime::checkpoint().await;
+            guest.go_on();
+        }
+    };
+    let result = own_core::run(&rest, work).await;
+    UEFI_OWN_CORE.store(false, Ordering::Release);
+    result
+}
+
+/// Runs the processor until it rests, until other work must have a turn or until the end of this start.
+fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor) -> Result<Slice, String> {
+    let cfg = s.cfg;
+    let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
+    let (host_vmcb, hsave, base_int_ctl) = (s.pages.host_vmcb_pa, s.pages.hsave_pa, s.base_int_ctl);
+    let (host_xsave, host_ucode_rev, tsc_hz) = (s.host_xsave, s.host_ucode_rev, s.tsc_hz);
+    let (flash_gpa, fw_start_off, fw_varstore_len) = (s.flash_gpa, s.fw_start_off, s.fw_varstore_len);
+    let (net_binding, win_binding, agent_mode) = (s.net_binding, s.win_binding, cfg.agent_mode);
+    let (overlay_id, ram_bytes, deadline_ns) = (s.overlay_id, s.ram_bytes, s.deadline_ns);
+    s.go_on();
+    loop {
+        let exits = s.exits;
+        // Each part has a name of its own, so the code can use several of them at a time.
+        let Guest {
+            ref mut agent_host,
+            ref mut debug_out,
+            ref mut device_places,
+            ref mut disk,
+            ref mut fb_publish_buf,
+            ref fw_bytes,
+            ref mut give_way,
+            ref mut last_error,
+            ref mut memory_question,
+            ref mut net_lease,
+            ref mut net_recovery,
+            ref mut nvme_trace,
+            ref mut preparation,
+            ref mut rx_ip_scratch,
+            ref mut serial_out,
+            ref mut trace_log,
+            ref mut warm_resets,
+            ref win_title,
+            ref window_sess,
+            ..
+        } = *s;
+        let Boot { ref mut npt, ref guest_mem, ref mut exec, ref flash_frames, ref fb_frames, ref mut fb_buf, .. } = *b;
+        let exec = &mut **exec;
             if UEFI_STOP_REQ.load(Ordering::Acquire) {
-                shutdown_reason = String::from("stopped by user");
+                b.shutdown_reason = String::from("stopped by user");
                 break;
             }
             if let Some(reject) = disk.fatal_cow_reject() {
-                let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, &disk);
-                shutdown_reason = reason;
-                last_error = diag;
+                let (reason, diag) = record_fatal_cow_stop(overlay_id, reject, disk);
+                b.shutdown_reason = reason;
+                *last_error = diag;
                 break;
             }
         // A program that starts needs this memory. It has no window yet, so the preparation would stand
@@ -3239,42 +2837,38 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
         // A program of the person starts on the same processor, so the preparation stands still.
         if cfg.role == Role::Preparation
-            && slice_exits == 0
+            && s.slice_exits == 0
             && crate::core_tls::is_bsp()
             && !crate::win_agent_host::is_waited_for()
             && give_way.waits(cpu::now_nanos(), live_window::is_starting())
         {
-            let stood_ns = cpu::now_nanos();
-            hlt_ctrl.on_yield();
-            cranos_runtime::checkpoint().await;
-            slice_start_ns = cpu::now_nanos();
-            slice_exits = 0;
-            preparation.stood_still(slice_start_ns.saturating_sub(stood_ns));
-            continue;
+            s.stood_ns = Some(cpu::now_nanos());
+            p.hlt.on_yield();
+            return Ok(Slice::Preempted);
         }
         if UEFI_GRACEFUL_SHUTDOWN_REQ.swap(false, Ordering::AcqRel)
             && exec.acpi_pm.press_power_button()
             && let Some(deliv) = exec.ioapic.pulse_irq(9)
         {
-            set_irr_bit(&mut lapic_irr, deliv.vector);
+            set_irr_bit(&mut p.irr, deliv.vector);
         }
         let now_ns = cpu::now_nanos();
         if deadline_ns.is_some_and(|dl| now_ns >= dl) {
-            shutdown_reason = String::from("timeout");
+            b.shutdown_reason = String::from("timeout");
             break;
         }
-        if looks_at_start && now_ns.saturating_sub(boot_start_ns) >= StartPages::LOOK_NS {
-            looks_at_start = false;
-            if let Some(copy) = &copy {
+        if b.looks_at_start && now_ns.saturating_sub(boot_start_ns) >= StartPages::LOOK_NS {
+            b.looks_at_start = false;
+            if let Some(copy) = &b.copy {
                 copy.learn(npt.changed_pages());
             }
         }
         // Advance the VM-private Windows multi-window agent (TCP framing, DesktopReady gating,
         // queued launches, and Wire ABI v2 window events).
         agent_host.poll(win_binding, &mut exec.eth_bridge, now_ns);
-        if !has_memory && (agent_host.is_ready() || frames_presented > 0) {
-            crate::guest_room::started(session_id);
-            has_memory = true;
+        if !s.has_memory && (agent_host.is_ready() || s.frames_presented > 0) {
+            crate::guest_room::started(s.session_id);
+            s.has_memory = true;
         }
         if cfg.role == Role::Preparation {
             let (reads, writes) = disk.stats();
@@ -3282,25 +2876,27 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             let wanted = crate::win_agent_host::is_waited_for() && !stored::is_there();
             // No program is open, so only the clock service reads this page.
             let asked_ns = UEFI_CLOCK_READ_NS.load(Ordering::Relaxed);
-            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, hlt_ctrl.hlt_count()) {
+            match preparation.look(now_ns, agent_host.is_ready(), asked_ns, wanted, reads + writes, p.hlt.hlt_count()) {
                 Next::Wait => {}
                 Next::Store { quiet: now_quiet } => {
-                    quiet = now_quiet;
+                    s.quiet = now_quiet;
                     if !preparation.clock_works(now_ns, asked_ns) && !UEFI_STORE_REQ.load(Ordering::Acquire) {
                         kprintln!("[windows-base] Windows did not start the clock service");
                     }
                     UEFI_STORE_REQ.store(true, Ordering::Release);
                 }
                 Next::GiveUp => {
-                    shutdown_reason = String::from("the sign-in of Windows did not end");
+                    b.shutdown_reason = String::from("the sign-in of Windows did not end");
                     break;
                 }
                 Next::StandsStill => {
-                    shutdown_reason = String::from(windows_base::STANDS_STILL);
+                    b.shutdown_reason = String::from(windows_base::STANDS_STILL);
+                    let (last_exit_code, last_rip) = (s.last_exit_code, s.last_rip);
+                    let (device_uses, lapic_irr) = (s.device_uses, p.irr);
                     kprintln!(
                         "[windows-base] Windows stands still: exit {last_exit_code:#x} at {last_rip:#x}, halted: {}, {device_uses} uses of devices, the last ones at {device_places:x?}, interrupt in work: {:x?}, interrupts that wait: {lapic_irr:x?}",
-                        hlt_ctrl.is_halted(),
-                        exec.lapic.highest_isr()
+                        p.hlt.is_halted(),
+                        p.lapic.highest_isr()
                     );
                     break;
                 }
@@ -3311,17 +2907,17 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                 && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
             {
-                set_irr_bit(&mut lapic_irr, deliv.vector);
+                set_irr_bit(&mut p.irr, deliv.vector);
             }
         }
 
-        if let Some(ref sess) = window_sess {
+        if let Some(sess) = window_sess {
             // Keep pointer route synchronized (one-shot PS/2 mouse release on USB tablet handoff).
             let _ = exec.pointer_route.sync_route(&mut exec.legacy.ps2, &mut exec.xhci);
             if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                 && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
             {
-                set_irr_bit(&mut lapic_irr, deliv.vector);
+                set_irr_bit(&mut p.irr, deliv.vector);
             }
             let fb_w = u32::from(exec.vbe.xres).clamp(320, 1920);
             let fb_h = u32::from(exec.vbe.yres).clamp(200, 1080);
@@ -3377,13 +2973,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                     && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
                 {
-                    set_irr_bit(&mut lapic_irr, deliv.vector);
+                    set_irr_bit(&mut p.irr, deliv.vector);
                 }
             }
             if exec.xhci.tablet_active() {
                 let mut xhci_mem = SharedNvmeMem {
-                    npt: &mut npt,
-                    mem: &guest_mem,
+                    npt,
+                    mem: guest_mem,
                     vm_id,
                 };
                 NvmeIrqCtx {
@@ -3391,10 +2987,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     nvme: &mut exec.nvme,
                     xhci: &mut exec.xhci,
                     ioapic: &mut exec.ioapic,
-                    lapic: &exec.lapic,
-                    apic_base_msr,
-                    lapic_irr: &mut lapic_irr,
-                    nvme_trace: &mut nvme_trace,
+                    lapic: &p.lapic,
+                    apic_base_msr: p.apic_base,
+                    lapic_irr: &mut p.irr,
+                    nvme_trace,
                     exits,
                 }
                 .flush_xhci_reports(&mut xhci_mem);
@@ -3406,32 +3002,32 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             let shows_screen = cfg.role != Role::Programs || agent_host.shows_desktop();
             if (exec.vbe.enable & 1) == 0 || !shows_screen {
                 fb_buf.invalidate();
-            } else if now_ns.saturating_sub(last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
+            } else if now_ns.saturating_sub(b.last_fb_present_ns) >= FB_PRESENT_INTERVAL_NS {
                 match blit_bochs_fb_to_window(
                     sess.0,
                     &exec.vbe,
-                    &fb_frames,
-                    &mut fb_buf,
-                    &mut fb_publish_buf,
+                    fb_frames,
+                    fb_buf,
+                    fb_publish_buf,
                     now_ns,
                     false,
                 ) {
                     FbBlitOutcome::Presented => {
-                        frames_presented = frames_presented.saturating_add(1);
+                        s.frames_presented = s.frames_presented.saturating_add(1);
                         crate::boot_trace::maybe_record_first_app_pixel(sess.0.surface);
                     }
                     FbBlitOutcome::Unchanged => {
-                        fb_blits_skipped = fb_blits_skipped.saturating_add(1);
+                        s.fb_blits_skipped = s.fb_blits_skipped.saturating_add(1);
                     }
                     FbBlitOutcome::Disabled | FbBlitOutcome::Rejected => {}
                 }
-                last_fb_present_ns = now_ns;
+                b.last_fb_present_ns = now_ns;
             }
         }
 
         // Bounded recovery of the session network lease after a cable change, airgap exit,
         // or late host network startup: re-acquires the same binding and raises `ICR_LSC`.
-        if may_leave
+        if s.may_leave
             && net_lease.is_none()
             && net_recovery.should_retry(now_ns, false)
             && crate::net::guest::can_open(true, None)
@@ -3439,12 +3035,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 crate::net::guest::Lease::open_with_grants(net_binding, true, None, None)
             })
         {
-            net_lease = Some(lease);
+            *net_lease = Some(lease);
             net_recovery.note_recovered();
             if !exec.e1000.link_up() {
                 exec.e1000.set_link_up(true);
             }
-            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut lapic_irr);
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut p.irr);
             kprintln!(
                 "[uefi] Virtual e1000 network lease recovered (#{} on binding {:?})",
                 net_recovery.recoveries(),
@@ -3456,12 +3052,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // independently of window/pointer activity so inbound traffic always wakes a halted vCPU.
         let e1000_rx_refilled = exec.e1000.take_rx_refilled();
         let poll_host_net = net_lease.is_some()
-            && (hlt_ctrl.is_halted()
-                || slice_exits == 0
+            && (p.hlt.is_halted()
+                || s.slice_exits == 0
                 || e1000_rx_refilled
-                || now_ns.saturating_sub(last_net_rx_poll_ns) >= NET_RX_POLL_INTERVAL_NS);
+                || now_ns.saturating_sub(b.last_net_rx_poll_ns) >= NET_RX_POLL_INTERVAL_NS);
         if poll_host_net {
-            last_net_rx_poll_ns = now_ns;
+            b.last_net_rx_poll_ns = now_ns;
         }
         if poll_host_net
             || exec.eth_bridge.has_local_rx()
@@ -3472,8 +3068,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 exec.eth_bridge.drain_local_tcp(tcp);
             }
             let mut e1000_mem = SharedNvmeMem {
-                npt: &mut npt,
-                mem: &guest_mem,
+                npt,
+                mem: guest_mem,
                 vm_id,
             };
             pump_e1000_rx(
@@ -3481,40 +3077,40 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 &mut exec.e1000,
                 &mut exec.eth_bridge,
                 agent_mode,
-                &mut net_lease,
-                &mut net_recovery,
+                net_lease,
+                net_recovery,
                 now_ns,
-                &mut rx_ip_scratch,
+                rx_ip_scratch,
                 poll_host_net,
                 &mut e1000_mem,
                 &mut exec.ioapic,
-                &mut lapic_irr,
+                &mut p.irr,
             );
         }
 
         // An interrupt of the network card that had to wait for its turn.
         if exec.e1000.irq_due_ns().is_some_and(|due_ns| now_ns >= due_ns) {
-            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut lapic_irr);
+            apply_e1000_irq(&mut exec.pci, &mut exec.e1000, &mut exec.ioapic, &mut p.irr);
         }
 
         // Advance Virtual LAPIC + HPET timers, sync guest CR8 (V_TPR), and check pending interrupts.
         let now_tsc = unsafe { _rdtsc() };
         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-        let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
-        if let Some(vec) = exec.lapic.poll_timer(now_tsc) {
-            set_irr_bit(&mut lapic_irr, vec);
+        let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
+        if let Some(vec) = p.lapic.poll_timer(now_tsc) {
+            set_irr_bit(&mut p.irr, vec);
         }
         for gsi in exec.hpet.poll_irqs(now_ns).into_iter().flatten() {
             if let Some(deliv) = exec.ioapic.pulse_irq(gsi) {
-                set_irr_bit(&mut lapic_irr, deliv.vector);
+                set_irr_bit(&mut p.irr, deliv.vector);
             }
         }
         let rflags = unsafe { rd_u64(vmcb, SAVE_RFLAGS) };
         let shadow = unsafe { rd_u64(vmcb, VMCB_INT_SHADOW) };
         let eventinj_valid = (unsafe { rd_u64(vmcb, VMCB_EVENTINJ) } & (1 << 31)) != 0;
-        let entry = hlt_ctrl.prepare_entry(
-            &mut exec.lapic,
-            &mut lapic_irr,
+        let entry = p.hlt.prepare_entry(
+            &mut p.lapic,
+            &mut p.irr,
             rflags,
             shadow,
             eventinj_valid,
@@ -3523,41 +3119,34 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         let between = shadow & 1 == 0 && !eventinj_valid && !matches!(entry, VcpuEntryAction::Run { inject_vector: Some(_), .. });
         if between && UEFI_STORE_REQ.swap(false, Ordering::AcqRel) {
             let mut flash = alloc::vec![0u8; fw_bytes.len()];
-            unsafe { read_flash_slice(&flash_frames, fw_start_off, &mut flash) };
-            let done = if started_from != "firmware" {
+            unsafe { read_flash_slice(flash_frames, fw_start_off, &mut flash) };
+            let done = if s.started_from != "firmware" {
                 Err(String::from("this guest came from a stored one"))
             } else if flash[fw_varstore_len..] != fw_bytes[fw_varstore_len..] {
                 Err(String::from("the guest changed its firmware"))
             } else {
                 flash.truncate(fw_varstore_len);
+                let quiet = s.quiet;
                 let stopped = stored::Stopped {
-                    vmcb,
                     vm_id,
-                    npt: &npt,
-                    exec: &exec,
-                    picture: &fb_frames,
-                    picture_gpa: bochs_fb_gpa,
+                    npt,
+                    exec,
+                    processor: p,
+                    picture: fb_frames,
+                    picture_gpa: b.bochs_fb_gpa,
                     varstore: flash,
                     now_ns,
                     now_tsc,
-                    registers: stored::Registers {
-                        xcr0: guest_xcr0,
-                        tsc_aux: guest_tsc_aux,
-                        spec_ctrl: guest_spec_ctrl,
-                        apic_base: apic_base_msr,
-                        irr: lapic_irr,
-                        halted: hlt_ctrl.is_halted(),
-                    },
                     agent: agent_host.tcp_opt_mut().map(|tcp| tcp.clone()),
                 };
                 own_core::on_desktop(|| {
-                    stored::source_of(&fw_bytes, &disk, ram_bytes)
-                        .and_then(|source| stored::keep(stopped, &mut disk, source, quiet))
+                    stored::source_of(fw_bytes, disk, ram_bytes)
+                        .and_then(|source| stored::keep(stopped, disk, source, quiet))
                 })
             };
             match done {
                 Ok(()) => {
-                    shutdown_reason = String::from("stored");
+                    b.shutdown_reason = String::from("stored");
                     break;
                 }
                 Err(why) => {
@@ -3565,7 +3154,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     UEFI_STATUS.lock().store_error = why.clone();
                     // No later moment helps. The programs that wait get this answer.
                     if cfg.role == Role::Preparation {
-                        shutdown_reason = format!("CranOS cannot store it: {why}");
+                        b.shutdown_reason = format!("CranOS cannot store it: {why}");
                         break;
                     }
                 }
@@ -3573,67 +3162,16 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
         match entry {
             VcpuEntryAction::StayHalted => {
-                let capture_debug =
-                    now_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
-                let snap = UefiScalarSnap {
-                    exits,
-                    elapsed_ms: now_ns.saturating_sub(start_ns) / 1_000_000,
-                    bochs_fb_gpa,
-                    frames_presented,
-                    fb_blits_skipped,
-                    halted: hlt_ctrl.is_halted(),
-                    hlt_count: hlt_count_base.saturating_add(hlt_ctrl.hlt_count()),
-                    hlt_immediate_wakes: hlt_imm_base
-                        .saturating_add(hlt_ctrl.hlt_immediate_wakes()),
-                    yield_count,
-                    yield_wait_us: yield_wait_ns / 1000,
-                    max_yield_gap_us: max_yield_gap_ns / 1000,
-                    warm_resets: warm_resets.count(),
-                    last_reset_source: warm_resets.last_source(),
-                    memory_copies: npt.cow_fault_count(),
-                    memory_copied_bytes: npt.copied_bytes(),
-                    last_exit_code,
-                    last_rip,
-                    net_lease_active: net_lease.is_some(),
-                    net_lease_recoveries: net_recovery.recoveries(),
-                    agent: agent_host.telemetry(),
-                };
-                let dbg_view = UefiDebugView {
-                    vmcb,
-                    exec: &exec,
-                    disk: &disk,
-                    guest_mem: &guest_mem,
-                    flash_gpa,
-                    flash_frames: &flash_frames,
-                    nvme_trace: &nvme_trace,
-                    trace_log: &trace_log,
-                    debug_out: &debug_out,
-                    serial_out: &serial_out,
-                };
-                {
-                    let mut st = UEFI_STATUS.lock();
-                    dbg_view.apply_scalars(&mut st, &snap);
-                    if capture_debug {
-                        dbg_view.apply_debug(&mut st, last_rip);
-                        last_debug_snap_ns = now_ns;
-                    }
-                }
-                sync_temp_disk_tracker(overlay_id, agent_mode, net_binding, &disk);
-                hlt_ctrl.on_yield();
+                s.report(b, p, now_ns, false);
+                p.hlt.on_yield();
                 let yield_t0 = cpu::now_nanos();
-                let timer = exec.lapic.next_timer_deadline().map_or(u64::MAX, |tsc| {
+                s.yielded_ns = Some(yield_t0);
+                let timer = p.lapic.next_timer_deadline().map_or(u64::MAX, |tsc| {
                     let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
                     yield_t0.saturating_add((ticks * 1_000_000_000 / u128::from(tsc_hz)) as u64)
                 });
-                rest.until(timer.min(exec.e1000.irq_due_ns().unwrap_or(u64::MAX))).await;
-                let resume_ns = cpu::now_nanos();
-                let gap_ns = resume_ns.saturating_sub(yield_t0);
-                yield_count = yield_count.saturating_add(1);
-                yield_wait_ns = yield_wait_ns.saturating_add(gap_ns);
-                max_yield_gap_ns = max_yield_gap_ns.max(gap_ns);
-                slice_start_ns = resume_ns;
-                slice_exits = 0;
-                continue;
+                let until_ns = timer.min(b.exec.e1000.irq_due_ns().unwrap_or(u64::MAX));
+                return Ok(Slice::Rest { until_ns });
             }
             VcpuEntryAction::Run {
                 inject_vector,
@@ -3671,27 +3209,28 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             wrmsr(MSR_VM_HSAVE_PA, hsave);
             wr_u32(vmcb, VMCB_CLEAN, 0);
             // A piece of memory moved from the copy to this container. The old place must not stay in use.
-            if npt.cow_fault_count() != flushed_moves {
-                flushed_moves = npt.cow_fault_count();
+            if npt.cow_fault_count() != p.flushed_moves {
+                p.flushed_moves = npt.cow_fault_count();
                 wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
             }
             if exits == 0 {
-                UEFI_STATUS.lock().start_us = cpu::now_nanos().saturating_sub(called_ns) / 1000;
+                UEFI_STATUS.lock().start_us = cpu::now_nanos().saturating_sub(s.called_ns) / 1000;
             }
             run_vmrun_with_state(
                 vmcb,
                 host_vmcb,
-                &mut exec.regs,
-                &mut exec.host_xs,
-                &mut exec.guest_xs,
+                &mut p.regs,
+                &mut p.host_xs,
+                &mut p.guest_xs,
                 host_xsave,
-                guest_xcr0,
+                p.xcr0,
             );
             wr_u8(vmcb, VMCB_TLB_CONTROL, 0);
         }
 
-        exits = exits.saturating_add(1);
-        slice_exits = slice_exits.saturating_add(1);
+        s.exits = s.exits.saturating_add(1);
+        let exits = s.exits;
+        s.slice_exits = s.slice_exits.saturating_add(1);
         let exit_code = unsafe { rd_u64(vmcb, VMCB_EXITCODE) };
         let exit_info1 = unsafe { rd_u64(vmcb, VMCB_EXITINFO1) };
         let exit_info2 = unsafe { rd_u64(vmcb, VMCB_EXITINFO2) };
@@ -3701,8 +3240,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         }
         let rip = unsafe { rd_u64(vmcb, SAVE_RIP) };
         let next_rip = unsafe { rd_u64(vmcb, VMCB_NEXT_RIP) };
-        last_exit_code = exit_code;
-        last_rip = rip;
+        s.last_exit_code = exit_code;
+        s.last_rip = rip;
 
         // The guest or one of its devices can need new memory now. Without memory the guest stands still
         // before this step, so it loses nothing. The step runs again when another program gave memory back.
@@ -3713,14 +3252,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             }
             if memory_question.is_none() {
                 kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
-                memory_question = Some(MemoryQuestion::new(net_binding, &win_title));
+                *memory_question = Some(MemoryQuestion::new(net_binding, win_title));
                 UEFI_STATUS.lock().waits_for_memory = true;
             }
-            hlt_ctrl.on_yield();
-            rest.until(u64::MAX).await;
-            slice_start_ns = cpu::now_nanos();
-            slice_exits = 0;
-            continue;
+            p.hlt.on_yield();
+            return Ok(Slice::Rest { until_ns: u64::MAX });
         }
         if takes_memory && memory_question.take().is_some() {
             kprintln!("[uefi] the guest has memory and goes on");
@@ -3758,22 +3294,22 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     wr_u64(vmcb, VMCB_INT_SHADOW, rd_u64(vmcb, VMCB_INT_SHADOW) & !1);
                     wr_u64(vmcb, SAVE_RIP, adv);
                 }
-                hlt_ctrl.on_vmexit_hlt();
+                p.hlt.on_vmexit_hlt();
             }
             0x48 | VMEXIT_SHUTDOWN => {
                 // 0x48 = #DF intercept (vector 8), 0x7F = SHUTDOWN
                 let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
                 let efer = unsafe { rd_u64(vmcb, SAVE_EFER) };
                 let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
-                last_error = format!(
+                *last_error = format!(
                     "guest fault exit={exit_code:#x} RIP={rip:#x} CS.base={cs_base:#x} CR0={cr0:#x} EFER={efer:#x}"
                 );
-                shutdown_reason = String::from("guest_fault");
+                b.shutdown_reason = String::from("guest_fault");
                 break;
             }
             VMEXIT_CPUID => {
                 let leaf = unsafe { rd_u64(vmcb, SAVE_RAX) } as u32;
-                let sub = exec.regs.rcx as u32;
+                let sub = p.regs.rcx as u32;
                 let (eax, ebx, ecx, edx) = if let Some(hv) = exec.hyperv.cpuid(leaf) {
                     hv
                 } else if leaf == CLOCK_PAGE {
@@ -3827,9 +3363,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 };
                 unsafe {
                     wr_u64(vmcb, SAVE_RAX, u64::from(eax));
-                    exec.regs.rbx = u64::from(ebx);
-                    exec.regs.rcx = u64::from(ecx);
-                    exec.regs.rdx = u64::from(edx);
+                    p.regs.rbx = u64::from(ebx);
+                    p.regs.rcx = u64::from(ecx);
+                    p.regs.rdx = u64::from(edx);
                     let adv = if next_rip != 0 && next_rip != rip {
                         next_rip
                     } else {
@@ -3839,20 +3375,20 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 }
             }
             VMEXIT_XSETBV => unsafe {
-                handle_guest_xsetbv(vmcb, &exec.regs, host_xsave, &mut guest_xcr0);
+                handle_guest_xsetbv(vmcb, &p.regs, host_xsave, &mut p.xcr0);
             },
             VMEXIT_VMMCALL => {
-                let call_code = (exec.regs.rcx & 0xFFFF) as u16;
+                let call_code = (p.regs.rcx & 0xFFFF) as u16;
                 let hv_status: u64 = match call_code {
                     0x0002 | 0x0003 | 0x0008 | 0x0012 | 0x0013 | 0x0014 | 0x0015 | 0x0016 => 0,
                     _ => 0x0002,
                 };
                 if hv_status != 0 {
                     push_trace(
-                        &mut trace_log,
+                        trace_log,
                         format!(
                             "VMMCALL rip={rip:#x} rcx={:#x} rdx={:#x} r8={:#x}",
-                            exec.regs.rcx, exec.regs.rdx, exec.regs.r8
+                            p.regs.rcx, p.regs.rdx, p.regs.r8
                         ),
                     );
                 }
@@ -3868,12 +3404,12 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             }
             VMEXIT_MSR => {
                 let is_write = (exit_info1 & 1) != 0;
-                let msr = exec.regs.rcx as u32;
+                let msr = p.regs.rcx as u32;
                 let now_msr = cpu::now_nanos();
                 let now_tsc = unsafe { _rdtsc() };
                 if is_write {
                     let eax = unsafe { rd_u64(vmcb, SAVE_RAX) } & 0xFFFF_FFFF;
-                    let val = eax | ((exec.regs.rdx & 0xFFFF_FFFF) << 32);
+                    let val = eax | ((p.regs.rdx & 0xFFFF_FFFF) << 32);
                     match msr {
                         0x0010 => unsafe {
                             // Virtualize guest IA32_TSC writes via VMCB_TSC_OFFSET so host physical
@@ -3883,25 +3419,25 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             wr_u64(vmcb, VMCB_TSC_OFFSET, offset.wrapping_add(val.wrapping_sub(shown)));
                         },
                         0xC000_0103 => {
-                            guest_tsc_aux = val & 0xFFFF_FFFF;
+                            p.tsc_aux = val & 0xFFFF_FFFF;
                         }
                         0x1B => {
-                            apic_base_msr = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
-                            exec.lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
+                            p.apic_base = (val & !0xFFF) | (val & (APIC_BASE_EN | APIC_BASE_EXTD | (1 << 8)));
+                            p.lapic.set_x2apic((val & APIC_BASE_EXTD) != 0);
                         }
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                             if msr == 0x80B
-                                && let Some(vec) = exec.lapic.highest_isr()
+                                && let Some(vec) = p.lapic.highest_isr()
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
-                                set_irr_bit(&mut lapic_irr, deliv.vector);
+                                set_irr_bit(&mut p.irr, deliv.vector);
                                 push_nvme_trace(
-                                    &mut nvme_trace,
+                                    nvme_trace,
                                     format!("e={exits} eoi_retrigger(x2) vec={:#x}", deliv.vector),
                                 );
                             }
-                            if let Some(act) = exec.lapic.x2apic_write_msr(msr, val, now_tsc) {
-                                deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                            if let Some(act) = p.lapic.x2apic_write_msr(msr, val, now_tsc) {
+                                deliver_self_ipi(&p.lapic, &mut p.irr, act);
                             }
                             if msr == 0x808 {
                                 unsafe {
@@ -3911,28 +3447,28 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             }
                         }
                         HV_X64_MSR_EOI => {
-                            if let Some(vec) = exec.lapic.highest_isr()
+                            if let Some(vec) = p.lapic.highest_isr()
                                 && let Some(deliv) = exec.ioapic.eoi(vec)
                             {
-                                set_irr_bit(&mut lapic_irr, deliv.vector);
+                                set_irr_bit(&mut p.irr, deliv.vector);
                                 push_nvme_trace(
-                                    &mut nvme_trace,
+                                    nvme_trace,
                                     format!("e={exits} eoi_retrigger(hv) vec={:#x}", deliv.vector),
                                 );
                             }
-                            let _ = exec.lapic.write32(0xB0, 0, now_tsc);
+                            let _ = p.lapic.write32(0xB0, 0, now_tsc);
                         }
                         HV_X64_MSR_TPR => {
-                            let _ = exec.lapic.write32(0x80, val as u32, now_tsc);
+                            let _ = p.lapic.write32(0x80, val as u32, now_tsc);
                             unsafe {
                                 let cur = rd_u32(vmcb, VMCB_INT_CTL);
                                 wr_u32(vmcb, VMCB_INT_CTL, (cur & !0xFF) | (((val as u32) >> 4) & 0xF));
                             }
                         }
                         HV_X64_MSR_ICR => {
-                            let _ = exec.lapic.write32(0x310, (val >> 32) as u32, now_tsc);
-                            let act = exec.lapic.write32(0x300, val as u32, now_tsc);
-                            deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                            let _ = p.lapic.write32(0x310, (val >> 32) as u32, now_tsc);
+                            let act = p.lapic.write32(0x300, val as u32, now_tsc);
+                            deliver_self_ipi(&p.lapic, &mut p.irr, act);
                         }
                         HV_X64_MSR_HYPERCALL => {
                             let _ = exec.hyperv.write_msr(msr, val);
@@ -3941,13 +3477,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 // AMD SVM Hyper-V hypercall thunk: `vmmcall; ret` + INT3 padding.
                                 let mut page = [0xCCu8; 4096];
                                 page[..4].copy_from_slice(&[0x0F, 0x01, 0xD9, 0xC3]);
-                                write_guest(&mut npt, &guest_mem, vm_id, hc_gpa, &page);
+                                write_guest(npt, guest_mem, vm_id, hc_gpa, &page);
                             }
                         }
                         HV_X64_MSR_VP_ASSIST_PAGE => {
                             let _ = exec.hyperv.write_msr(msr, val);
                             if (val & 1) != 0 {
-                                write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &[0u8; 4096]);
+                                write_guest(npt, guest_mem, vm_id, val & !0xFFF, &[0u8; 4096]);
                             }
                         }
                         HV_X64_MSR_REFERENCE_TSC => {
@@ -3955,7 +3491,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             if (val & 1) != 0 {
                                 let guest_tsc = unsafe { crate::guest_clock::guest_tsc(vmcb, now_tsc) };
                                 let page = exec.hyperv.reference_tsc_page(now_msr, guest_tsc);
-                                write_guest(&mut npt, &guest_mem, vm_id, val & !0xFFF, &page);
+                                write_guest(npt, guest_mem, vm_id, val & !0xFFF, &page);
                             }
                         }
                         HV_X64_MSR_CRASH_CTL if (val & CRASH_NOTIFY) != 0 => {
@@ -3964,11 +3500,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             UEFI_STATUS.lock().stop_error = stop_error;
                             // A new start of Windows brings no program back. The next click gets a new container.
                             if cfg.role == Role::Programs {
-                                shutdown_reason = String::from("stop_error");
+                                b.shutdown_reason = String::from("stop_error");
                                 break;
                             }
                         }
-                        0x0048 => guest_spec_ctrl = val & 0x7,
+                        0x0048 => p.spec_ctrl = val & 0x7,
                         0x0049 => {}
                         0xC000_0080 => unsafe {
                             let cur_cr0 = rd_u64(vmcb, SAVE_CR0);
@@ -3980,9 +3516,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             wr_u64(vmcb, SAVE_EFER, val | EFER_SVME | lma);
                         },
                         _ => {
-                            if !exec.hyperv.write_msr(msr, val) && !exec.mtrrs.write(msr, val) {
+                            if !exec.hyperv.write_msr(msr, val) && !p.mtrrs.write(msr, val) {
                                 push_trace(
-                                    &mut trace_log,
+                                    trace_log,
                                     format!("WRMSR {msr:#x}={val:#x} rip={rip:#x}"),
                                 );
                             }
@@ -3991,29 +3527,29 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 } else {
                     let val = match msr {
                         0x0010 => now_tsc.wrapping_add(unsafe { rd_u64(vmcb, VMCB_TSC_OFFSET) }),
-                        0xC000_0103 => guest_tsc_aux,
-                        0x1B => apic_base_msr,
+                        0xC000_0103 => p.tsc_aux,
+                        0x1B => p.apic_base,
                         X2APIC_MSR_BASE..=X2APIC_MSR_END => {
                             if msr == 0x808 {
                                 let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                                let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
+                                let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
                             }
-                            exec.lapic
-                                .x2apic_read_msr(msr, now_tsc, &lapic_irr)
+                            p.lapic
+                                .x2apic_read_msr(msr, now_tsc, &p.irr)
                                 .unwrap_or(0)
                         }
                         HV_X64_MSR_EOI => 0,
                         HV_X64_MSR_TPR => {
                             let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                            let _ = exec.lapic.write32(0x80, v_tpr << 4, now_tsc);
-                            u64::from(exec.lapic.read32(0x80, now_tsc, &lapic_irr))
+                            let _ = p.lapic.write32(0x80, v_tpr << 4, now_tsc);
+                            u64::from(p.lapic.read32(0x80, now_tsc, &p.irr))
                         }
                         HV_X64_MSR_ICR => {
-                            let lo = u64::from(exec.lapic.read32(0x300, now_tsc, &lapic_irr));
-                            let hi = u64::from(exec.lapic.read32(0x310, now_tsc, &lapic_irr));
+                            let lo = u64::from(p.lapic.read32(0x300, now_tsc, &p.irr));
+                            let hi = u64::from(p.lapic.read32(0x310, now_tsc, &p.irr));
                             lo | (hi << 32)
                         }
-                        0x0048 => guest_spec_ctrl,
+                        0x0048 => p.spec_ctrl,
                         0x0049 => 0,
                         0xC000_0080 => unsafe { rd_u64(vmcb, SAVE_EFER) & !EFER_SVME },
                         0x008B => host_ucode_rev,
@@ -4022,11 +3558,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                         _ => match exec
                             .hyperv
                             .read_msr(msr, 0, now_msr)
-                            .or_else(|| exec.mtrrs.read(msr))
+                            .or_else(|| p.mtrrs.read(msr))
                         {
                             Some(v) => v,
                             None => {
-                                push_trace(&mut trace_log, format!("RDMSR {msr:#x} rip={rip:#x}"));
+                                push_trace(trace_log, format!("RDMSR {msr:#x} rip={rip:#x}"));
                                 0
                             }
                         },
@@ -4034,7 +3570,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     unsafe {
                         wr_u64(vmcb, SAVE_RAX, val & 0xFFFF_FFFF);
                     }
-                    exec.regs.rdx = val >> 32;
+                    p.regs.rdx = val >> 32;
                 }
                 unsafe {
                     let adv = if next_rip != 0 && next_rip != rip {
@@ -4076,7 +3612,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     } else {
                         u64::MAX
                     };
-                    let mut rem = if is_rep { exec.regs.rcx & addr_mask } else { 1 };
+                    let mut rem = if is_rep { p.regs.rcx & addr_mask } else { 1 };
                     let count = rem.min(4096);
                     let mut fb_remapped = false;
                     for _ in 0..count {
@@ -4093,7 +3629,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     &mut exec.pci,
                                     &mut exec.e1000,
                                     &mut exec.ioapic,
-                                    &mut lapic_irr,
+                                    &mut p.irr,
                                 );
                                 v
                             } else {
@@ -4111,26 +3647,26 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     &mut exec.legacy,
                                 )
                             };
-                            let idx = exec.regs.rdi & addr_mask;
+                            let idx = p.regs.rdi & addr_mask;
                             let gva = if (efer & EFER_LMA) != 0 {
                                 idx
                             } else {
                                 es_base.wrapping_add(idx)
                             };
                             if let Some(gpa) =
-                                unsafe { translate_any_mode(&guest_mem, cr0, cr3, cr4, efer, gva) }
+                                unsafe { translate_any_mode(guest_mem, cr0, cr3, cr4, efer, gva) }
                             {
                                 let bytes = &val.to_le_bytes()[..usize::from(width)];
-                                write_guest(&mut npt, &guest_mem, vm_id, gpa, bytes);
+                                write_guest(npt, guest_mem, vm_id, gpa, bytes);
                             }
                             let next_idx = if dir_neg {
                                 idx.wrapping_sub(step)
                             } else {
                                 idx.wrapping_add(step)
                             } & addr_mask;
-                            exec.regs.rdi = (exec.regs.rdi & !addr_mask) | next_idx;
+                            p.regs.rdi = (p.regs.rdi & !addr_mask) | next_idx;
                         } else {
-                            let idx = exec.regs.rsi & addr_mask;
+                            let idx = p.regs.rsi & addr_mask;
                             let gva = if (efer & EFER_LMA) != 0 {
                                 idx
                             } else {
@@ -4138,7 +3674,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             };
                             let mut bytes = [0u8; 4];
                             if let Some(gpa) =
-                                unsafe { translate_any_mode(&guest_mem, cr0, cr3, cr4, efer, gva) }
+                                unsafe { translate_any_mode(guest_mem, cr0, cr3, cr4, efer, gva) }
                             {
                                 let _ = unsafe {
                                     guest_mem.read_bytes(gpa, &mut bytes[..usize::from(width)])
@@ -4150,8 +3686,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     .contains(&port)
                             {
                                 let mut e1000_mem = SharedNvmeMem {
-                                    npt: &mut npt,
-                                    mem: &guest_mem,
+                                    npt,
+                                    mem: guest_mem,
                                     vm_id,
                                 };
                                 let mut lease_lost = false;
@@ -4163,10 +3699,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
-                                            &mut agent_host,
+                                            agent_host,
                                             win_binding,
-                                            &mut net_lease,
-                                            &mut net_recovery,
+                                            net_lease,
+                                            net_recovery,
                                             io_now,
                                         ) {
                                             lease_lost = true;
@@ -4180,7 +3716,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     &mut exec.pci,
                                     &mut exec.e1000,
                                     &mut exec.ioapic,
-                                    &mut lapic_irr,
+                                    &mut p.irr,
                                 );
                             } else {
                                 if uefi_io_write(
@@ -4188,40 +3724,40 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     width,
                                     val,
                                     &mut exec.uart,
-                                    &mut serial_out,
-                                    &mut debug_out,
+                                    serial_out,
+                                    debug_out,
                                     &mut exec.cmos,
                                     &mut exec.fw_cfg,
                                     &mut exec.pci,
                                     &mut exec.vbe,
                                     &mut exec.acpi_pm,
                                     &mut exec.legacy,
-                                    &mut npt,
-                                    &guest_mem,
+                                    npt,
+                                    guest_mem,
                                     vm_id,
-                                    &mut bochs_fb_gpa,
-                                    &fb_frames,
+                                    &mut b.bochs_fb_gpa,
+                                    fb_frames,
                                 ) {
                                     fb_remapped = true;
                                 }
                                 if is_cfc_e1000_write(&exec.pci, port) {
                                     let mut e1000_mem = SharedNvmeMem {
-                                        npt: &mut npt,
-                                        mem: &guest_mem,
+                                        npt,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     sync_e1000_pci_write(
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.eth_bridge,
-                                        &mut agent_host,
+                                        agent_host,
                                         win_binding,
-                                        &mut net_lease,
-                                        &mut net_recovery,
+                                        net_lease,
+                                        net_recovery,
                                         io_now,
                                         &mut e1000_mem,
                                         &mut exec.ioapic,
-                                        &mut lapic_irr,
+                                        &mut p.irr,
                                     );
                                 } else {
                                     NvmeIrqCtx {
@@ -4229,10 +3765,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &exec.lapic,
-                                        apic_base_msr,
-                                        lapic_irr: &mut lapic_irr,
-                                        nvme_trace: &mut nvme_trace,
+                                        lapic: &p.lapic,
+                                        apic_base_msr: p.apic_base,
+                                        lapic_irr: &mut p.irr,
+                                        nvme_trace,
                                         exits,
                                     }
                                     .after_cfc_write(port, width, val);
@@ -4243,11 +3779,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             } else {
                                 idx.wrapping_add(step)
                             } & addr_mask;
-                            exec.regs.rsi = (exec.regs.rsi & !addr_mask) | next_idx;
+                            p.regs.rsi = (p.regs.rsi & !addr_mask) | next_idx;
                         }
                         if is_rep {
                             rem = rem.saturating_sub(1);
-                            exec.regs.rcx = (exec.regs.rcx & !addr_mask) | rem;
+                            p.regs.rcx = (p.regs.rcx & !addr_mask) | rem;
                         }
                         if exec.legacy.has_reset_request() || exec.acpi_pm.shutdown_requested {
                             break;
@@ -4276,7 +3812,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             &mut exec.pci,
                             &mut exec.e1000,
                             &mut exec.ioapic,
-                            &mut lapic_irr,
+                            &mut p.irr,
                         );
                         v
                     } else {
@@ -4312,8 +3848,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             .contains(&port)
                     {
                         let mut e1000_mem = SharedNvmeMem {
-                            npt: &mut npt,
-                            mem: &guest_mem,
+                            npt,
+                            mem: guest_mem,
                             vm_id,
                         };
                         let mut lease_lost = false;
@@ -4325,10 +3861,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 if forward_e1000_tx_frame(
                                     frame,
                                     &mut exec.eth_bridge,
-                                    &mut agent_host,
+                                    agent_host,
                                     win_binding,
-                                    &mut net_lease,
-                                    &mut net_recovery,
+                                    net_lease,
+                                    net_recovery,
                                     io_now,
                                 ) {
                                     lease_lost = true;
@@ -4342,7 +3878,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             &mut exec.pci,
                             &mut exec.e1000,
                             &mut exec.ioapic,
-                            &mut lapic_irr,
+                            &mut p.irr,
                         );
                         false
                     } else {
@@ -4351,38 +3887,38 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             width,
                             val,
                             &mut exec.uart,
-                            &mut serial_out,
-                            &mut debug_out,
+                            serial_out,
+                            debug_out,
                             &mut exec.cmos,
                             &mut exec.fw_cfg,
                             &mut exec.pci,
                             &mut exec.vbe,
                             &mut exec.acpi_pm,
                             &mut exec.legacy,
-                            &mut npt,
-                            &guest_mem,
+                            npt,
+                            guest_mem,
                             vm_id,
-                            &mut bochs_fb_gpa,
-                            &fb_frames,
+                            &mut b.bochs_fb_gpa,
+                            fb_frames,
                         );
                         if is_cfc_e1000_write(&exec.pci, port) {
                             let mut e1000_mem = SharedNvmeMem {
-                                npt: &mut npt,
-                                mem: &guest_mem,
+                                npt,
+                                mem: guest_mem,
                                 vm_id,
                             };
                             sync_e1000_pci_write(
                                 &mut exec.pci,
                                 &mut exec.e1000,
                                 &mut exec.eth_bridge,
-                                &mut agent_host,
+                                agent_host,
                                 win_binding,
-                                &mut net_lease,
-                                &mut net_recovery,
+                                net_lease,
+                                net_recovery,
                                 io_now,
                                 &mut e1000_mem,
                                 &mut exec.ioapic,
-                                &mut lapic_irr,
+                                &mut p.irr,
                             );
                         } else {
                             NvmeIrqCtx {
@@ -4390,10 +3926,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 nvme: &mut exec.nvme,
                                 xhci: &mut exec.xhci,
                                 ioapic: &mut exec.ioapic,
-                                lapic: &exec.lapic,
-                                apic_base_msr,
-                                lapic_irr: &mut lapic_irr,
-                                nvme_trace: &mut nvme_trace,
+                                lapic: &p.lapic,
+                                apic_base_msr: p.apic_base,
+                                lapic_irr: &mut p.irr,
+                                nvme_trace,
                                 exits,
                             }
                             .after_cfc_write(port, width, val);
@@ -4413,37 +3949,37 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     let timed_out = deadline_ns.is_some_and(|dl| cpu::now_nanos() >= dl);
                     match warm_resets.decide(source, stop_req, fatal_cow.is_some(), timed_out) {
                         WarmResetOutcome::StopRequested => {
-                            shutdown_reason = String::from("stopped by user");
+                            b.shutdown_reason = String::from("stopped by user");
                             break;
                         }
                         WarmResetOutcome::FatalCow => {
                             if let Some(reject) = fatal_cow {
                                 let (reason, diag) =
-                                    record_fatal_cow_stop(overlay_id, reject, &disk);
-                                shutdown_reason = reason;
-                                last_error = diag;
+                                    record_fatal_cow_stop(overlay_id, reject, disk);
+                                b.shutdown_reason = reason;
+                                *last_error = diag;
                             } else {
-                                shutdown_reason = String::from("cow_overlay_full");
+                                b.shutdown_reason = String::from("cow_overlay_full");
                             }
                             break;
                         }
                         WarmResetOutcome::TimedOut => {
-                            shutdown_reason = String::from("timeout");
+                            b.shutdown_reason = String::from("timeout");
                             break;
                         }
                         WarmResetOutcome::ResetInPlace { .. } => {
-                            reset_req = Some(source);
+                            b.reset_req = Some(source);
                             break;
                         }
                         WarmResetOutcome::LimitReached { limit, source } => {
-                            last_error = format!(
+                            *last_error = format!(
                                 "Windows guest exceeded warm reset limit ({limit} resets; last={})",
                                 source.as_str()
                             );
                             if cfg.role != Role::Programs {
                                 *UEFI_PENDING_TOAST_ERR.lock() = Some(last_error.clone());
                             }
-                            shutdown_reason = String::from("warm_reset_limit");
+                            b.shutdown_reason = String::from("warm_reset_limit");
                             break;
                         }
                     }
@@ -4451,10 +3987,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 if let Some(gsi) = exec.legacy.ps2.take_pending_irq()
                     && let Some(deliv) = exec.ioapic.pulse_irq(gsi)
                 {
-                    set_irr_bit(&mut lapic_irr, deliv.vector);
+                    set_irr_bit(&mut p.irr, deliv.vector);
                 }
                 if exec.acpi_pm.shutdown_requested {
-                    shutdown_reason = String::from("ACPI S5 shutdown");
+                    b.shutdown_reason = String::from("ACPI S5 shutdown");
                     break;
                 }
             }
@@ -4471,8 +4007,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                     Ok(false)
                 };
                 if let Err(why) = &handled {
-                    last_error = format!("no memory for the guest at {gpa:#x}: {why}");
-                    shutdown_reason = String::from("guest_memory");
+                    *last_error = format!("no memory for the guest at {gpa:#x}: {why}");
+                    b.shutdown_reason = String::from("guest_memory");
                     break;
                 }
                 if handled == Ok(true) {
@@ -4482,14 +4018,14 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 } else if (exit_info1 & (1 << 4)) != 0 {
                     // Instruction-fetch NPF to unmapped physical memory — fail closed cleanly!
                     let cs_base = unsafe { rd_u64(vmcb, SAVE_CS + 8) };
-                    last_error = format!(
+                    *last_error = format!(
                         "NPF exec fault at RIP={rip:#x} CS.base={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
                     );
-                    shutdown_reason = String::from("npf_exec_fault");
+                    b.shutdown_reason = String::from("npf_exec_fault");
                     break;
                 } else {
-                    device_places[device_uses % device_places.len()] = gpa;
-                    device_uses += 1;
+                    device_places[s.device_uses % device_places.len()] = gpa;
+                    s.device_uses += 1;
                     // Emulate MMIO trap across 16-bit Real, 32-bit PEI, and 64-bit DXE/Windows!
                     let cr0 = unsafe { rd_u64(vmcb, SAVE_CR0) };
                     let cr3 = unsafe { rd_u64(vmcb, SAVE_CR3) };
@@ -4503,9 +4039,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 
                     let Some(code) = (unsafe {
                         fetch_uefi_insn(
-                            &guest_mem,
+                            guest_mem,
                             flash_gpa,
-                            &flash_frames,
+                            flash_frames,
                             cr0,
                             cr3,
                             cr4,
@@ -4514,10 +4050,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             rip,
                         )
                     }) else {
-                        last_error = format!(
+                        *last_error = format!(
                             "NPF insn fetch failed at RIP={rip:#x} CS={cs_base:#x} GPA={gpa:#x} info1={exit_info1:#x}"
                         );
-                        shutdown_reason = String::from("npf_fetch_error");
+                        b.shutdown_reason = String::from("npf_fetch_error");
                         break;
                     };
 
@@ -4550,11 +4086,11 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                         fs_base,
                         gs_base,
                     };
-                    let mut gprs = regs_to_array(rax, rsp, &exec.regs);
+                    let mut gprs = regs_to_array(rax, rsp, &p.regs);
                     let (decoded_len, ram_tlb_flush) = {
                         let mut mmio_bus = SvmUefiMmioBus {
-                            npt: &mut npt,
-                            guest_mem: &guest_mem,
+                            npt,
+                            guest_mem,
                             vm_id,
                             cr0,
                             cr3,
@@ -4594,7 +4130,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut lapic_irr,
+                                        &mut p.irr,
                                     );
                                     Some((hi << 32) | lo)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
@@ -4619,7 +4155,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - nvme_bar) & !3;
                                     let mut nvme_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     NvmeIrqCtx {
@@ -4627,13 +4163,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &exec.lapic,
-                                        apic_base_msr,
-                                        lapic_irr: &mut lapic_irr,
-                                        nvme_trace: &mut nvme_trace,
+                                        lapic: &p.lapic,
+                                        apic_base_msr: p.apic_base,
+                                        lapic_irr: &mut p.irr,
+                                        nvme_trace,
                                         exits,
                                     }
-                                    .write_nvme_qword(off, val64, &mut nvme_mem, &mut disk);
+                                    .write_nvme_qword(off, val64, &mut nvme_mem, &mut *disk);
                                     Some(0)
                                 } else if xhci_bar != 0
                                     && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
@@ -4642,7 +4178,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - xhci_bar) & !7;
                                     let mut xhci_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     NvmeIrqCtx {
@@ -4650,10 +4186,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &exec.lapic,
-                                        apic_base_msr,
-                                        lapic_irr: &mut lapic_irr,
-                                        nvme_trace: &mut nvme_trace,
+                                        lapic: &p.lapic,
+                                        apic_base_msr: p.apic_base,
+                                        lapic_irr: &mut p.irr,
+                                        nvme_trace,
                                         exits,
                                     }
                                     .write_xhci_qword(off, val64, &mut xhci_mem);
@@ -4665,7 +4201,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - e1000_bar) & !3;
                                     let mut e1000_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     let mut lease_lost = false;
@@ -4673,10 +4209,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
-                                            &mut agent_host,
+                                            agent_host,
                                             win_binding,
-                                            &mut net_lease,
-                                            &mut net_recovery,
+                                            net_lease,
+                                            net_recovery,
                                             mmio_now,
                                         ) {
                                             lease_lost = true;
@@ -4696,7 +4232,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut lapic_irr,
+                                        &mut p.irr,
                                     );
                                     Some(0)
                                 } else if (ecam_base..ecam_base + ecam_size).contains(&addr) {
@@ -4710,21 +4246,21 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     if bus == 0 && func == 0 && dev == 5 {
                                         let mut e1000_mem = SharedNvmeMem {
                                             npt,
-                                            mem: &guest_mem,
+                                            mem: guest_mem,
                                             vm_id,
                                         };
                                         sync_e1000_pci_write(
                                             &mut exec.pci,
                                             &mut exec.e1000,
                                             &mut exec.eth_bridge,
-                                            &mut agent_host,
+                                            agent_host,
                                             win_binding,
-                                            &mut net_lease,
-                                            &mut net_recovery,
+                                            net_lease,
+                                            net_recovery,
                                             mmio_now,
                                             &mut e1000_mem,
                                             &mut exec.ioapic,
-                                            &mut lapic_irr,
+                                            &mut p.irr,
                                         );
                                     } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
@@ -4732,10 +4268,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
                                             ioapic: &mut exec.ioapic,
-                                            lapic: &exec.lapic,
-                                            apic_base_msr,
-                                            lapic_irr: &mut lapic_irr,
-                                            nvme_trace: &mut nvme_trace,
+                                            lapic: &p.lapic,
+                                            apic_base_msr: p.apic_base,
+                                            lapic_irr: &mut p.irr,
+                                            nvme_trace,
                                             exits,
                                         };
                                         if dev == 3 {
@@ -4787,7 +4323,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut lapic_irr,
+                                        &mut p.irr,
                                     );
                                     v
                                 } else if bochs_mmio_bar != 0
@@ -4820,9 +4356,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - LAPIC_BASE) as u32;
                                     if off == 0x80 {
                                         let v_tpr = unsafe { rd_u32(vmcb, VMCB_INT_CTL) } & 0xF;
-                                        let _ = exec.lapic.write32(0x80, v_tpr << 4, mmio_tsc);
+                                        let _ = p.lapic.write32(0x80, v_tpr << 4, mmio_tsc);
                                     }
-                                    exec.lapic.read32(off, mmio_tsc, &lapic_irr)
+                                    p.lapic.read32(off, mmio_tsc, &p.irr)
                                 } else if (0x000A_0000..0x000C_0000).contains(&addr) {
                                     0
                                 } else {
@@ -4846,21 +4382,21 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     if bus == 0 && func == 0 && dev == 5 {
                                         let mut e1000_mem = SharedNvmeMem {
                                             npt,
-                                            mem: &guest_mem,
+                                            mem: guest_mem,
                                             vm_id,
                                         };
                                         sync_e1000_pci_write(
                                             &mut exec.pci,
                                             &mut exec.e1000,
                                             &mut exec.eth_bridge,
-                                            &mut agent_host,
+                                            agent_host,
                                             win_binding,
-                                            &mut net_lease,
-                                            &mut net_recovery,
+                                            net_lease,
+                                            net_recovery,
                                             mmio_now,
                                             &mut e1000_mem,
                                             &mut exec.ioapic,
-                                            &mut lapic_irr,
+                                            &mut p.irr,
                                         );
                                     } else if bus == 0 && func == 0 && (dev == 3 || dev == 4) {
                                         let mut ctx = NvmeIrqCtx {
@@ -4868,10 +4404,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                             nvme: &mut exec.nvme,
                                             xhci: &mut exec.xhci,
                                             ioapic: &mut exec.ioapic,
-                                            lapic: &exec.lapic,
-                                            apic_base_msr,
-                                            lapic_irr: &mut lapic_irr,
-                                            nvme_trace: &mut nvme_trace,
+                                            lapic: &p.lapic,
+                                            apic_base_msr: p.apic_base,
+                                            lapic_irr: &mut p.irr,
+                                            nvme_trace,
                                             exits,
                                         };
                                         if dev == 3 {
@@ -4893,7 +4429,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - nvme_bar) & !3;
                                     let mut nvme_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     NvmeIrqCtx {
@@ -4901,13 +4437,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &exec.lapic,
-                                        apic_base_msr,
-                                        lapic_irr: &mut lapic_irr,
-                                        nvme_trace: &mut nvme_trace,
+                                        lapic: &p.lapic,
+                                        apic_base_msr: p.apic_base,
+                                        lapic_irr: &mut p.irr,
+                                        nvme_trace,
                                         exits,
                                     }
-                                    .write_nvme_dword(off, val, &mut nvme_mem, &mut disk);
+                                    .write_nvme_dword(off, val, &mut nvme_mem, &mut *disk);
                                     Some(0)
                                 } else if xhci_bar != 0
                                     && (xhci_bar..xhci_bar + VIRTUAL_XHCI_BAR0_SIZE)
@@ -4916,7 +4452,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     let off = (addr - xhci_bar) & !3;
                                     let mut xhci_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     NvmeIrqCtx {
@@ -4924,10 +4460,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         nvme: &mut exec.nvme,
                                         xhci: &mut exec.xhci,
                                         ioapic: &mut exec.ioapic,
-                                        lapic: &exec.lapic,
-                                        apic_base_msr,
-                                        lapic_irr: &mut lapic_irr,
-                                        nvme_trace: &mut nvme_trace,
+                                        lapic: &p.lapic,
+                                        apic_base_msr: p.apic_base,
+                                        lapic_irr: &mut p.irr,
+                                        nvme_trace,
                                         exits,
                                     }
                                     .write_xhci_dword(off, val, &mut xhci_mem);
@@ -4966,7 +4502,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     };
                                     let mut e1000_mem = SharedNvmeMem {
                                         npt,
-                                        mem: &guest_mem,
+                                        mem: guest_mem,
                                         vm_id,
                                     };
                                     let mut lease_lost = false;
@@ -4974,10 +4510,10 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         if forward_e1000_tx_frame(
                                             frame,
                                             &mut exec.eth_bridge,
-                                            &mut agent_host,
+                                            agent_host,
                                             win_binding,
-                                            &mut net_lease,
-                                            &mut net_recovery,
+                                            net_lease,
+                                            net_recovery,
                                             mmio_now,
                                         ) {
                                             lease_lost = true;
@@ -4990,7 +4526,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                         &mut exec.pci,
                                         &mut exec.e1000,
                                         &mut exec.ioapic,
-                                        &mut lapic_irr,
+                                        &mut p.irr,
                                     );
                                     Some(0)
                                 } else if bochs_mmio_bar != 0
@@ -5010,7 +4546,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                     if let Some(deliv) =
                                         exec.ioapic.write32(addr - IOAPIC_MMIO_BASE, val)
                                     {
-                                        set_irr_bit(&mut lapic_irr, deliv.vector);
+                                        set_irr_bit(&mut p.irr, deliv.vector);
                                     }
                                     Some(0)
                                 } else if (HPET_MMIO_BASE..HPET_MMIO_BASE + HPET_MMIO_SIZE)
@@ -5022,17 +4558,17 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                                 } else if (LAPIC_BASE..LAPIC_END).contains(&addr) {
                                     let off = (addr - LAPIC_BASE) as u32;
                                     if off == 0xB0
-                                        && let Some(vec) = exec.lapic.highest_isr()
+                                        && let Some(vec) = p.lapic.highest_isr()
                                         && let Some(deliv) = exec.ioapic.eoi(vec)
                                     {
-                                        set_irr_bit(&mut lapic_irr, deliv.vector);
+                                        set_irr_bit(&mut p.irr, deliv.vector);
                                         push_nvme_trace(
-                                            &mut nvme_trace,
+                                            nvme_trace,
                                             format!("e={exits} eoi_retrigger(mmio) vec={:#x}", deliv.vector),
                                         );
                                     }
-                                    let act = exec.lapic.write32(off, val, mmio_tsc);
-                                    deliver_self_ipi(&exec.lapic, &mut lapic_irr, act);
+                                    let act = p.lapic.write32(off, val, mmio_tsc);
+                                    deliver_self_ipi(&p.lapic, &mut p.irr, act);
                                     if off == 0x80 {
                                         unsafe {
                                             let cur = rd_u32(vmcb, VMCB_INT_CTL);
@@ -5053,7 +4589,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                         let len = emulate_uefi_mmio(&code, &mmio_ctx, &mut gprs, &mut mmio_bus);
                         (len, mmio_bus.ram_tlb_flush)
                     };
-                    array_to_regs(&gprs, &mut rax, &mut rsp, &mut exec.regs);
+                    array_to_regs(&gprs, &mut rax, &mut rsp, &mut p.regs);
                     if ram_tlb_flush {
                         unsafe {
                             wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
@@ -5067,13 +4603,13 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             .pciexbar()
                             .is_some_and(|(eb, es)| new_fb < eb + es && new_fb + BOCHS_FB_SIZE > eb);
                         if !ecam_hit
-                            && new_fb != bochs_fb_gpa
+                            && new_fb != b.bochs_fb_gpa
                             && new_fb != 0
                             && new_fb.is_multiple_of(PAGE_2M)
                         {
-                            if remap_bochs_fb(&mut npt, bochs_fb_gpa, new_fb, &fb_frames).is_ok() {
-                                kprintln!("[uefi] Bochs FB BAR0 remapped {:#x} -> {:#x}", bochs_fb_gpa, new_fb);
-                                bochs_fb_gpa = new_fb;
+                            if remap_bochs_fb(npt, b.bochs_fb_gpa, new_fb, fb_frames).is_ok() {
+                                kprintln!("[uefi] Bochs FB BAR0 remapped {:#x} -> {:#x}", b.bochs_fb_gpa, new_fb);
+                                b.bochs_fb_gpa = new_fb;
                                 unsafe {
                                     wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
                                 }
@@ -5088,37 +4624,37 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                             wr_u64(vmcb, SAVE_RIP, rip.wrapping_add(ilen));
                         }
                     } else {
-                        last_error = format!(
+                        *last_error = format!(
                             "unsupported MMIO insn {:02x} {:02x} {:02x} {:02x} at RIP={rip:#x} GPA={gpa:#x} (LM={long_mode}, D32={cs_default_32})",
                             code[0], code[1], code[2], code[3]
                         );
-                        shutdown_reason = String::from("unsupported_mmio_insn");
+                        b.shutdown_reason = String::from("unsupported_mmio_insn");
                         break;
                     }
                 }
             }
             other => {
-                last_error = format!(
+                *last_error = format!(
                     "unexpected SVM exit {other:#x} info1={exit_info1:#x} info2={exit_info2:#x} RIP={rip:#x}"
                 );
-                shutdown_reason = format!("vmexit_{other:#x}");
+                b.shutdown_reason = format!("vmexit_{other:#x}");
                 break;
             }
         }
 
-        if !logged_vbe && (exec.vbe.enable & 1) != 0 {
-            logged_vbe = true;
+        if !b.logged_vbe && (exec.vbe.enable & 1) != 0 {
+            b.logged_vbe = true;
             kprintln!(
                 "[uefi] Bochs VBE GOP enabled: {}x{}x{} @ {:#x} (exit #{})",
                 exec.vbe.xres,
                 exec.vbe.yres,
                 exec.vbe.bpp,
-                bochs_fb_gpa,
+                b.bochs_fb_gpa,
                 exits
             );
         }
-        if !logged_nvme && disk.stats().0 > 0 {
-            logged_nvme = true;
+        if !b.logged_nvme && disk.stats().0 > 0 {
+            b.logged_nvme = true;
             kprintln!(
                 "[uefi] Virtual NVMe active: reads={} writes={} bar0={:#x} (exit #{})",
                 disk.stats().0,
@@ -5127,8 +4663,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 exits
             );
         }
-        if !logged_tablet && exec.xhci.tablet_active() {
-            logged_tablet = true;
+        if !b.logged_tablet && exec.xhci.tablet_active() {
+            b.logged_tablet = true;
             kprintln!(
                 "[uefi] Virtual xHCI USB HID Absolute Tablet active: bar0={:#x} cmds={} ep0={} resets={} (exit #{})",
                 exec.pci.xhci_bar(),
@@ -5138,8 +4674,8 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
                 exits
             );
         }
-        if !logged_e1000 && exec.eth_bridge.stats().dhcp_acks > 0 {
-            logged_e1000 = true;
+        if !b.logged_e1000 && exec.eth_bridge.stats().dhcp_acks > 0 {
+            b.logged_e1000 = true;
             kprintln!(
                 "[uefi] Virtual e1000 active: bar0={:#x} io={:#x} link={} tx={} rx={} dhcp_acks={} arp={} (exit #{})",
                 exec.pci.e1000_bar(),
@@ -5155,221 +4691,491 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         // Cooperative yield every 4 ms OR 2,048 exits so CranOS UI, networking, audio, and CranVR
         // stay responsive even under tight guest spin/MMIO loops.
         let post_ns = cpu::now_nanos();
-        if slice_exits >= SLICE_MAX_EXITS
-            || post_ns.saturating_sub(slice_start_ns) >= SLICE_BUDGET_NS
+        if s.slice_exits >= SLICE_MAX_EXITS
+            || post_ns.saturating_sub(s.slice_start_ns) >= SLICE_BUDGET_NS
         {
-            let capture_debug =
-                post_ns.saturating_sub(last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS;
-            let snap = UefiScalarSnap {
-                exits,
-                elapsed_ms: post_ns.saturating_sub(start_ns) / 1_000_000,
-                bochs_fb_gpa,
-                frames_presented,
-                fb_blits_skipped,
-                halted: hlt_ctrl.is_halted(),
-                hlt_count: hlt_count_base.saturating_add(hlt_ctrl.hlt_count()),
-                hlt_immediate_wakes: hlt_imm_base
-                    .saturating_add(hlt_ctrl.hlt_immediate_wakes()),
-                yield_count,
-                yield_wait_us: yield_wait_ns / 1000,
-                max_yield_gap_us: max_yield_gap_ns / 1000,
-                warm_resets: warm_resets.count(),
-                last_reset_source: warm_resets.last_source(),
-                memory_copies: npt.cow_fault_count(),
-                memory_copied_bytes: npt.copied_bytes(),
-                last_exit_code,
-                last_rip,
-                net_lease_active: net_lease.is_some(),
-                net_lease_recoveries: net_recovery.recoveries(),
-                agent: agent_host.telemetry(),
-            };
-            let dbg_view = UefiDebugView {
-                vmcb,
-                exec: &exec,
-                disk: &disk,
-                guest_mem: &guest_mem,
-                flash_gpa,
-                flash_frames: &flash_frames,
-                nvme_trace: &nvme_trace,
-                trace_log: &trace_log,
-                debug_out: &debug_out,
-                serial_out: &serial_out,
-            };
-            {
-                let mut st = UEFI_STATUS.lock();
-                dbg_view.apply_scalars(&mut st, &snap);
-                if capture_debug {
-                    dbg_view.apply_debug(&mut st, last_rip);
-                    last_debug_snap_ns = post_ns;
-                }
-            }
-            sync_temp_disk_tracker(overlay_id, agent_mode, net_binding, &disk);
-            if slice_exits > 0 {
+            s.report(b, p, post_ns, false);
+            if s.slice_exits > 0 {
                 crate::power::note_guest_activity(false);
             }
-            hlt_ctrl.on_yield();
-            let yield_t0 = cpu::now_nanos();
-            cranos_runtime::checkpoint().await;
-            let resume_ns = cpu::now_nanos();
-            let gap_ns = resume_ns.saturating_sub(yield_t0);
-            yield_count = yield_count.saturating_add(1);
-            yield_wait_ns = yield_wait_ns.saturating_add(gap_ns);
-            max_yield_gap_ns = max_yield_gap_ns.max(gap_ns);
-            slice_start_ns = resume_ns;
-            slice_exits = 0;
+            p.hlt.on_yield();
+            s.yielded_ns = Some(cpu::now_nanos());
+            return Ok(Slice::Preempted);
+        }
+    }
+    Ok(Slice::Ended)
+}
+
+impl Guest<'_> {
+    /// Builds the computer of the guest. With a copy the guest goes on where the copy stopped. Without one its
+    /// processor stands at the reset vector.
+    fn start(&mut self, copy: Option<Arc<stored::StoredGuest>>) -> Result<(Boot, Box<Processor>), String> {
+        // Fresh sparse VM ID per boot generation. An error below frees the frames last, because the guard is
+        // the first one here.
+        let vm_id = mem::next_sparse_vm_id();
+        let frames_guard = SparseVmFramesGuard(vm_id);
+        let pages = self.pages;
+        let (vmcb, host_vmcb, hsave) = (pages.vmcb_pa, pages.host_vmcb_pa, pages.hsave_pa);
+        let (cfg, flash_gpa, fw_start_off, started_from) =
+            (self.cfg, self.flash_gpa, self.fw_start_off, self.started_from);
+
+        // 1. Build sparse 2 MiB demand-paged NPT (only 16 MiB pre-mapped upfront).
+        let mut npt = match &copy {
+            Some(copy) => copy.memory(vm_id)?,
+            None => NptTable::new_guest_ram_sparse(self.ram_bytes, 16 << 20, || {
+                mem::alloc_sparse_guest_frame(vm_id)
+            })?,
+        };
+        let guest_mem: Arc<GuestMemTable> = npt.mem_table();
+
+        // 2. Allocate 2 MiB-aligned frames for OVMF firmware flash aligned to end at 4 GiB.
+        //    Preserves same-session OVMF NVRAM (`0..fw_varstore_len`) across warm resets while
+        //    reloading immutable `OVMF_CODE` + reset vector `0xFFFF_FFF0` pristine.
+        let mut flash_frames = Vec::with_capacity(self.fw_frame_count);
+        for _ in 0..self.fw_frame_count {
+            let hpa = mem::alloc_sparse_guest_frame(vm_id)
+                .ok_or_else(|| String::from("out of 2 MiB frames for OVMF firmware"))?;
+            unsafe {
+                crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize);
+            }
+            flash_frames.push(hpa);
+        }
+        unsafe {
+            if !self.fw_varstore.is_empty() {
+                write_flash_slice(&flash_frames, fw_start_off, &self.fw_varstore);
+            }
+            write_flash_slice(
+                &flash_frames,
+                fw_start_off + self.fw_varstore.len(),
+                &self.fw_bytes[self.fw_varstore.len()..],
+            );
+        }
+
+        // 3. Allocate 16 MiB (8 x 2 MiB frames) for Bochs VBE linear GOP framebuffer.
+        let mut fb_frames = [0u64; BOCHS_FB_FRAMES];
+        for slot in &mut fb_frames {
+            let hpa = mem::alloc_sparse_guest_frame(vm_id)
+                .ok_or_else(|| String::from("out of 2 MiB frames for Bochs VBE framebuffer"))?;
+            if copy.is_none() {
+                unsafe { crate::mem::zero_bytes_fast(hpa as *mut u8, PAGE_2M as usize) };
+            }
+            *slot = hpa;
+        }
+        if let Some(copy) = &copy {
+            unsafe { copy.draw_picture(&fb_frames) };
+        }
+        let bochs_fb_gpa = copy.as_ref().map_or(BOCHS_FB_GPA, |copy| copy.picture_gpa());
+
+        // Install OVMF flash + the Bochs FB into NPT.
+        {
+            let mut diff = NptDiff::default();
+            for (i, &hpa) in flash_frames.iter().enumerate() {
+                diff.map_spans.push(NptSpan {
+                    guest_gpa: flash_gpa + (i as u64) * PAGE_2M,
+                    host_hpa: hpa,
+                    page_size: NptPageSize::Page2M,
+                    page_count: 1,
+                    memory_type: NptMemoryType::WriteBack,
+                    writable: true,
+                });
+            }
+            for (i, &hpa) in fb_frames.iter().enumerate() {
+                diff.map_spans.push(NptSpan {
+                    guest_gpa: bochs_fb_gpa + (i as u64) * PAGE_2M,
+                    host_hpa: hpa,
+                    page_size: NptPageSize::Page2M,
+                    page_count: 1,
+                    memory_type: NptMemoryType::WriteBack,
+                    writable: true,
+                });
+            }
+            npt.apply_diff(&diff, || {})?;
+        }
+
+        // Compute the shared VM CoW budget ONCE after initial guest RAM, OVMF flash, and Bochs FB
+        // setup so it accounts for post-allocation host heap free space and stays consistent across
+        // in-place guest warm resets.
+        if !self.cow_budget_configured {
+            self.disk.configure_budget(CowBudget::for_host_heap(mem::heap_free_bytes()));
+            self.cow_budget_configured = true;
+            // The disk of a stored container has these settings already.
+            if cfg.role != Role::Desktop && copy.is_none() {
+                self.disk.write_settings()?;
+            }
+        }
+
+        // 4. Construct fresh virtual UEFI/Windows 11 platform devices & 64-byte-aligned XSAVE
+        //    buffers on the heap (never on the kernel stack inside an `async fn` polled via `pin!`).
+        let boot_start_ns = cpu::now_nanos();
+        let mut fw_cfg_init = FwCfg::new(&self.acpi_cfg);
+        // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
+        fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
+        let mut p = Box::new(Processor {
+            host_xs: XsaveState::reset_default(),
+            guest_xs: XsaveState::reset_default(),
+            regs: GuestRegs {
+                rdx: 0x0000_0600,
+                ..Default::default()
+            },
+            vmcb,
+            lapic: VirtualLapic::for_pc_firmware(0, self.tsc_hz),
+            irr: [0; 4],
+            apic_base: LAPIC_BASE | APIC_BASE_EN | (1 << 8),
+            mtrrs: ShadowMtrrs::new(),
+            xcr0: 1,
+            tsc_aux: 0,
+            spec_ctrl: 0,
+            hlt: VcpuHltController::new(),
+            flushed_moves: 0,
+        });
+        let mut exec = Box::new(UefiExecBox {
+            pci: VirtualPciBus::new(),
+            vbe: BochsVbe::new(),
+            nvme: VirtualNvme::new_namespace_specs(self.disk.namespace_specs()),
+            xhci: VirtualXhci::new(),
+            e1000: VirtualE1000::new(self.net_lease.is_some() || cfg.agent_mode),
+            eth_bridge: GuestEthBridge::new(GUEST_MAC),
+            pointer_route: WinPointerRouter::new(),
+            ioapic: VirtualIoapic::new(0),
+            hpet: VirtualHpet::new(boot_start_ns),
+            acpi_pm: AcpiPm::new(boot_start_ns),
+            cmos: VirtualCmos::new(self.ram_layout, 1),
+            hyperv: HyperVState::new(boot_start_ns, self.tsc_hz),
+            legacy: LegacyPcState::new(),
+            uart: Uart16550::default(),
+            fw_cfg: fw_cfg_init,
+        });
+        if cfg.network == GuestNetwork::NoCard {
+            exec.pci.remove_network_card();
+        }
+        // One reading of the clocks for all devices and for the processor.
+        let boot_start_tsc = unsafe { _rdtsc() };
+        if let Some(copy) = &copy {
+            copy.load_devices(&mut exec, &mut p, boot_start_ns, boot_start_tsc)?;
+        }
+        UEFI_ACPI_POWER_BUTTON_READY.store(exec.acpi_pm.power_button_enabled(), Ordering::Release);
+        if !((&p.host_xs as *const XsaveState) as usize).is_multiple_of(64)
+            || !((&p.guest_xs as *const XsaveState) as usize).is_multiple_of(64)
+        {
+            return Err(String::from("internal error: XSAVE state buffer not 64-byte aligned"));
+        }
+        if self.warm_resets.count() == 0 {
+            {
+                let mut st = UEFI_STATUS.lock();
+                *st = UefiStatus {
+                    running: true,
+                    firmware: String::from(self.fw_path),
+                    disk: String::from(cfg.disk_spec.as_deref().unwrap_or("")),
+                    mem_mib: self.mem_mib,
+                    bochs_fb_gpa,
+                    nvme_bar_gpa: exec.pci.nvme_bar(),
+                    xhci_bar_gpa: exec.pci.xhci_bar(),
+                    e1000_bar_gpa: exec.pci.e1000_bar(),
+                    e1000_io_bar: exec.pci.e1000_io_bar(),
+                    e1000_link_up: exec.e1000.link_up(),
+                    net_lease_active: self.net_lease.is_some(),
+                    net_lease_recoveries: self.net_recovery.recoveries(),
+                    cow_cap_pages: self.disk.cow_cap_pages(),
+                    started_from,
+                    copy_refused: self.copy_refused.clone(),
+                    ..UefiStatus::default()
+                };
+            }
+            kprintln!(
+                "[uefi] starting AMD SVM UEFI VM from the {started_from} (fw='{}' {} KiB [nvram={} KiB], disk='{}' {} sectors, ram={} MiB, cow_cap={} pages / {} MiB, net_lease={})",
+                self.fw_path,
+                self.fw_bytes.len() / 1024,
+                self.fw_varstore_len / 1024,
+                cfg.disk_spec.as_deref().unwrap_or("none"),
+                self.disk.total_sectors(),
+                self.mem_mib,
+                self.disk.cow_cap_pages(),
+                (self.disk.cow_cap_pages() * 4) / 1024,
+                self.net_lease.is_some()
+            );
+        } else {
+            let mut st = UEFI_STATUS.lock();
+            st.bochs_fb_gpa = bochs_fb_gpa;
+            st.nvme_bar_gpa = exec.pci.nvme_bar();
+            st.xhci_bar_gpa = exec.pci.xhci_bar();
+            st.e1000_bar_gpa = exec.pci.e1000_bar();
+            st.e1000_io_bar = exec.pci.e1000_io_bar();
+            st.e1000_link_up = exec.e1000.link_up();
+            st.e1000_tx_frames = 0;
+            st.e1000_rx_frames = 0;
+            st.e1000_irqs = 0;
+            st.e1000_dhcp_acks = 0;
+            st.e1000_arp_replies = 0;
+            st.net_lease_active = self.net_lease.is_some();
+            st.net_lease_recoveries = self.net_recovery.recoveries();
+            st.tablet_active = false;
+            st.tablet_reports = 0;
+            st.xhci_cmds = 0;
+            st.xhci_ep0 = 0;
+            st.xhci_port_resets = 0;
+            st.vbe_enabled = false;
+            st.halted = false;
+            st.warm_resets = self.warm_resets.count();
+            st.last_reset_source.clear();
+            if let Some(src) = self.warm_resets.last_source() {
+                st.last_reset_source.push_str(src.as_str());
+            }
+        }
+
+        // 5. Initialize IOPM (intercept all ports), MSRPM (intercept everything except fast syscall/FS/GS),
+        //    and VMCB at x86 16-bit hardware reset vector (`VMCB_CLEAN=0`, `VMCB_TLB_CONTROL=1`).
+        unsafe {
+            core::ptr::write_bytes(vmcb as *mut u8, 0, 4096);
+            core::ptr::write_bytes(host_vmcb as *mut u8, 0, 4096);
+            core::ptr::write_bytes(hsave as *mut u8, 0, 4096);
+            core::ptr::write_bytes(pages.iopm_pa as *mut u8, 0xFF, 3 * 4096);
+            // Use the shared fail-closed MSRPM builder: allows read-only IA32_TSC and VMLOAD/VMSAVE
+            // isolated MSRs, while strictly intercepting IA32_TSC writes and TSC_AUX so a guest can
+            // NEVER overwrite the physical host Ryzen TSC!
+            let msrpm = &mut *(pages.msrpm_pa as *mut [u8; cranos_runtime::svm_msrpm::MSRPM_BYTES]);
+            cranos_runtime::svm_msrpm::init_guest_msrpm(msrpm);
+
+            // Control Area (match svm.rs: intercept #DF, ASID=1, 1-byte TLB_CONTROL, VMCB_CLEAN=0).
+            wr_u32(vmcb, VMCB_INTERCEPT_EXCEPTIONS, 1 << 8);
+            wr_u32(vmcb, VMCB_INTERCEPT_MISC1, BASE_MISC1_INTERCEPTS);
+            wr_u32(
+                vmcb,
+                VMCB_INTERCEPT_MISC2,
+                (1 << 0) | (1 << 1) | if self.host_xsave.is_some() { INTERCEPT_XSETBV } else { 0 },
+            );
+            wr_u64(vmcb, VMCB_IOPM_BASE_PA, pages.iopm_pa);
+            wr_u64(vmcb, VMCB_MSRPM_BASE_PA, pages.msrpm_pa);
+            wr_u64(vmcb, VMCB_TSC_OFFSET, 0u64.wrapping_sub(_rdtsc()));
+            wr_u32(vmcb, VMCB_GUEST_ASID, 1);
+            wr_u8(vmcb, VMCB_TLB_CONTROL, 1);
+            wr_u32(vmcb, VMCB_INT_CTL, self.base_int_ctl);
+            wr_u64(vmcb, VMCB_NP_ENABLE, 1);
+            wr_u64(vmcb, VMCB_N_CR3, npt.root_pa());
+
+            // x86 16-bit Hardware Reset Vector -> OVMF SEC at 0xFFFF_FFF0
+            write_seg(vmcb, SAVE_CS, 0xF000, 0x009B, 0xFFFF, 0xFFFF_0000);
+            write_seg(vmcb, SAVE_DS, 0x0000, 0x0093, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_ES, 0x0000, 0x0093, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_FS, 0x0000, 0x0093, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_GS, 0x0000, 0x0093, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_SS, 0x0000, 0x0093, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_LDTR, 0x0000, 0x0082, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_TR, 0x0000, 0x008B, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_GDTR, 0, 0, 0xFFFF, 0);
+            write_seg(vmcb, SAVE_IDTR, 0, 0, 0xFFFF, 0);
+            wr_u8(vmcb, SAVE_CPL, 0);
+            wr_u64(vmcb, SAVE_EFER, EFER_SVME);
+            wr_u64(vmcb, SAVE_CR0, 0x0000_0010); // ET=1 (cached WB for fast SEC/PEI)
+            wr_u64(vmcb, SAVE_CR3, 0);
+            wr_u64(vmcb, SAVE_CR4, 0);
+            wr_u64(vmcb, SAVE_DR6, 0xFFFF_0FF0);
+            wr_u64(vmcb, SAVE_DR7, 0x0400);
+            wr_u64(vmcb, SAVE_RFLAGS, 0x2);
+            wr_u64(vmcb, SAVE_RIP, 0xFFF0);
+            wr_u64(vmcb, SAVE_RSP, 0);
+            wr_u64(vmcb, SAVE_RAX, 0);
+            wr_u64(vmcb, SAVE_G_PAT, 0x0007_0406_0007_0406);
+        }
+
+        if let Some(copy) = &copy {
+            unsafe { copy.load_processor(&mut p, boot_start_tsc) };
+        }
+        let boot = Boot {
+            exec,
+            npt,
+            guest_mem,
+            flash_frames,
+            fb_frames,
+            bochs_fb_gpa,
+            vm_id,
+            boot_start_ns,
+            fb_buf: BochsFbBuffer::new(),
+            last_fb_present_ns: 0,
+            last_net_rx_poll_ns: 0,
+            logged_vbe: false,
+            logged_nvme: false,
+            logged_tablet: false,
+            logged_e1000: false,
+            looks_at_start: copy.is_some(),
+            shutdown_reason: String::new(),
+            reset_req: None,
+            _frames: frames_guard,
+            copy,
+        };
+        Ok((boot, p))
+    }
+
+    /// The processor goes on after a rest or after other work of the core.
+    fn go_on(&mut self) {
+        let now_ns = cpu::now_nanos();
+        if let Some(since) = self.yielded_ns.take() {
+            let gap_ns = now_ns.saturating_sub(since);
+            self.yield_count = self.yield_count.saturating_add(1);
+            self.yield_wait_ns = self.yield_wait_ns.saturating_add(gap_ns);
+            self.max_yield_gap_ns = self.max_yield_gap_ns.max(gap_ns);
+        }
+        if let Some(since) = self.stood_ns.take() {
+            self.preparation.stood_still(now_ns.saturating_sub(since));
+        }
+        self.slice_start_ns = now_ns;
+        self.slice_exits = 0;
+    }
+
+    /// Writes the state of the guest for `/vm/uefi/status`. The parts from the memory of the guest take
+    /// longer, so without `all` they come only from time to time.
+    fn report(&mut self, b: &Boot, p: &Processor, now_ns: u64, all: bool) {
+        let snap = UefiScalarSnap {
+            exits: self.exits,
+            elapsed_ms: now_ns.saturating_sub(self.start_ns) / 1_000_000,
+            bochs_fb_gpa: b.bochs_fb_gpa,
+            frames_presented: self.frames_presented,
+            fb_blits_skipped: self.fb_blits_skipped,
+            halted: p.hlt.is_halted(),
+            hlt_count: self.hlt_count_base.saturating_add(p.hlt.hlt_count()),
+            hlt_immediate_wakes: self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes()),
+            yield_count: self.yield_count,
+            yield_wait_us: self.yield_wait_ns / 1000,
+            max_yield_gap_us: self.max_yield_gap_ns / 1000,
+            warm_resets: self.warm_resets.count(),
+            last_reset_source: self.warm_resets.last_source(),
+            memory_copies: b.npt.cow_fault_count(),
+            memory_copied_bytes: b.npt.copied_bytes(),
+            last_exit_code: self.last_exit_code,
+            last_rip: self.last_rip,
+            net_lease_active: self.net_lease.is_some(),
+            net_lease_recoveries: self.net_recovery.recoveries(),
+            agent: self.agent_host.telemetry(),
+        };
+        let view = UefiDebugView {
+            vmcb: p.vmcb,
+            regs: &p.regs,
+            exec: &b.exec,
+            disk: &self.disk,
+            guest_mem: &b.guest_mem,
+            flash_gpa: self.flash_gpa,
+            flash_frames: &b.flash_frames,
+            nvme_trace: &self.nvme_trace,
+            trace_log: &self.trace_log,
+            debug_out: &self.debug_out,
+            serial_out: &self.serial_out,
+        };
+        {
+            let mut st = UEFI_STATUS.lock();
+            view.apply_scalars(&mut st, &snap);
+            if all || now_ns.saturating_sub(self.last_debug_snap_ns) >= DEBUG_SNAPSHOT_INTERVAL_NS {
+                view.apply_debug(&mut st, self.last_rip);
+                self.last_debug_snap_ns = now_ns;
+            }
+        }
+        if !all {
+            sync_temp_disk_tracker(self.overlay_id, self.cfg.agent_mode, self.net_binding, &self.disk);
         }
     }
 
-        if let Some(source) = reset_req {
-            let mut preserved_nvram_len = 0usize;
-            if !fw_varstore.is_empty() {
-                let mut hdr = [0u8; 256];
+    /// Ends one start of the guest before the next one. The disk, the settings of the firmware and the place in
+    /// the network stay.
+    fn reset(&mut self, b: &Boot, p: &Processor, source: WarmResetSource) {
+        let exits = self.exits;
+        let mut preserved_nvram_len = 0usize;
+        if !self.fw_varstore.is_empty() {
+            let mut hdr = [0u8; 256];
+            unsafe {
+                read_flash_slice(&b.flash_frames, self.fw_start_off, &mut hdr);
+            }
+            if ovmf_varstore_header_len(&hdr) == Some(self.fw_varstore_len) {
                 unsafe {
-                    read_flash_slice(&flash_frames, fw_start_off, &mut hdr);
+                    read_flash_slice(&b.flash_frames, self.fw_start_off, &mut self.fw_varstore);
                 }
-                if ovmf_varstore_header_len(&hdr) == Some(fw_varstore_len) {
-                    unsafe {
-                        read_flash_slice(&flash_frames, fw_start_off, &mut fw_varstore);
-                    }
-                    preserved_nvram_len = fw_varstore_len;
-                }
+                preserved_nvram_len = self.fw_varstore_len;
             }
-            if serial_out.len() > MAX_DEBUG_LOG_BYTES {
-                let keep = serial_out.len() - MAX_DEBUG_LOG_BYTES;
-                serial_out.drain(..keep);
-            }
-            hlt_count_base = hlt_count_base.saturating_add(hlt_ctrl.hlt_count());
-            hlt_imm_base = hlt_imm_base.saturating_add(hlt_ctrl.hlt_immediate_wakes());
-            let reset_ns = cpu::now_nanos();
-            let (nr, nw) = disk.stats();
-            kprintln!(
-                "[uefi] guest warm reset #{}/{} (source={}, preserving {} CoW pages / {} MiB, {} KiB OVMF NVRAM, nvme r={} w={}, elapsed={} ms)",
-                warm_resets.count(),
-                warm_resets.max_resets(),
-                source.as_str(),
-                disk.cow_pages(),
-                disk.cow_allocated_bytes() / (1024 * 1024),
-                preserved_nvram_len / 1024,
-                nr,
-                nw,
-                reset_ns.saturating_sub(start_ns) / 1_000_000
-            );
-            push_trace(
-                &mut trace_log,
-                format!("--- warm reset #{} ({}) ---", warm_resets.count(), source.as_str()),
-            );
-            push_nvme_trace(
-                &mut nvme_trace,
-                format!("e={exits} warm_reset #{} ({})", warm_resets.count(), source.as_str()),
-            );
-            {
-                let mut st = UEFI_STATUS.lock();
-                st.warm_resets = warm_resets.count();
-                st.last_reset_source.clear();
-                st.last_reset_source.push_str(source.as_str());
-                st.bochs_fb_gpa = BOCHS_FB_GPA;
-                st.vbe_enabled = false;
-                st.halted = false;
-            }
-            // Drop all old sparse guest allocations BEFORE yielding and BEFORE the next boot
-            // iteration allocates so guest RAM never double-allocates across a warm reset.
-            // Keep the host `net::guest::Lease` slot reserved across the warm reset, but clear
-            // all pre-reset NAT flows and queued RX replies so nothing leaks into the next boot.
-            if let Some(ref lease) = net_lease {
-                lease.reset_session();
-            }
-            agent_host.on_warm_reset(win_binding);
-            drop(exec);
-            drop(guest_mem);
-            drop(npt);
-            drop(_frames_guard);
-            let yield_t0 = cpu::now_nanos();
-            cranos_runtime::checkpoint().await;
-            let resume_ns = cpu::now_nanos();
-            let gap_ns = resume_ns.saturating_sub(yield_t0);
-            yield_count = yield_count.saturating_add(1);
-            yield_wait_ns = yield_wait_ns.saturating_add(gap_ns);
-            max_yield_gap_ns = max_yield_gap_ns.max(gap_ns);
-            slice_start_ns = resume_ns;
-            slice_exits = 0;
-            continue 'boot;
         }
+        if self.serial_out.len() > MAX_DEBUG_LOG_BYTES {
+            let keep = self.serial_out.len() - MAX_DEBUG_LOG_BYTES;
+            self.serial_out.drain(..keep);
+        }
+        self.hlt_count_base = self.hlt_count_base.saturating_add(p.hlt.hlt_count());
+        self.hlt_imm_base = self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes());
+        let reset_ns = cpu::now_nanos();
+        let (nr, nw) = self.disk.stats();
+        kprintln!(
+            "[uefi] guest warm reset #{}/{} (source={}, preserving {} CoW pages / {} MiB, {} KiB OVMF NVRAM, nvme r={} w={}, elapsed={} ms)",
+            self.warm_resets.count(),
+            self.warm_resets.max_resets(),
+            source.as_str(),
+            self.disk.cow_pages(),
+            self.disk.cow_allocated_bytes() / (1024 * 1024),
+            preserved_nvram_len / 1024,
+            nr,
+            nw,
+            reset_ns.saturating_sub(self.start_ns) / 1_000_000
+        );
+        push_trace(
+            &mut self.trace_log,
+            format!("--- warm reset #{} ({}) ---", self.warm_resets.count(), source.as_str()),
+        );
+        push_nvme_trace(
+            &mut self.nvme_trace,
+            format!("e={exits} warm_reset #{} ({})", self.warm_resets.count(), source.as_str()),
+        );
+        {
+            let mut st = UEFI_STATUS.lock();
+            st.warm_resets = self.warm_resets.count();
+            st.last_reset_source.clear();
+            st.last_reset_source.push_str(source.as_str());
+            st.bochs_fb_gpa = BOCHS_FB_GPA;
+            st.vbe_enabled = false;
+            st.halted = false;
+        }
+        // Keep the host `net::guest::Lease` slot reserved across the warm reset, but clear
+        // all pre-reset NAT flows and queued RX replies so nothing leaks into the next boot.
+        if let Some(lease) = &self.net_lease {
+            lease.reset_session();
+        }
+        self.agent_host.on_warm_reset(self.win_binding);
+    }
 
+    /// Closes the windows of the guest and returns its last state as JSON.
+    fn end(&mut self, b: &mut Boot, p: &Processor) -> String {
         // Final framebuffer blit before teardown if VBE was enabled.
         let end_ns = cpu::now_nanos();
-        if let Some(ref sess) = window_sess
-            && (exec.vbe.enable & 1) != 0
-            && cfg.role != Role::Programs
+        if let Some(sess) = &self.window_sess
+            && (b.exec.vbe.enable & 1) != 0
+            && self.cfg.role != Role::Programs
             && blit_bochs_fb_to_window(
                 sess.0,
-                &exec.vbe,
-                &fb_frames,
-                &mut fb_buf,
-                &mut fb_publish_buf,
+                &b.exec.vbe,
+                &b.fb_frames,
+                &mut b.fb_buf,
+                &mut self.fb_publish_buf,
                 end_ns,
                 true,
             ) == FbBlitOutcome::Presented
         {
-            frames_presented = frames_presented.saturating_add(1);
+            self.frames_presented = self.frames_presented.saturating_add(1);
         }
         // Unmap only this departing Windows VM binding's v2 windows & labels before dropping
         // the window lease and reporting final telemetry so `cow_overlay_full`, stop, timeout,
         // or error exits leave zero stale floating windows or Dock tasks while preserving any
         // sibling guest's windows intact.
         own_core::on_desktop(|| {
-            agent_host.shutdown_cleanup();
-            let _ = window_sess.take();
-            let _ = net_lease.take();
+            self.agent_host.shutdown_cleanup();
+            let _ = self.window_sess.take();
+            let _ = self.net_lease.take();
         });
 
-        let (nr, nw) = disk.stats();
-        let (nr_us, nw_us) = disk.io_timing_us();
-        let elapsed_ms = end_ns.saturating_sub(start_ns) / 1_000_000;
-        let total_hlt_count = hlt_count_base.saturating_add(hlt_ctrl.hlt_count());
-        let total_hlt_imm = hlt_imm_base.saturating_add(hlt_ctrl.hlt_immediate_wakes());
-        let debug_tail = tail_string(&debug_out, 4096);
-        let serial_tail = tail_string(&serial_out, 2048);
+        let (nr, nw) = self.disk.stats();
+        let (nr_us, nw_us) = self.disk.io_timing_us();
+        let elapsed_ms = end_ns.saturating_sub(self.start_ns) / 1_000_000;
+        let total_hlt_count = self.hlt_count_base.saturating_add(p.hlt.hlt_count());
+        let total_hlt_imm = self.hlt_imm_base.saturating_add(p.hlt.hlt_immediate_wakes());
+        let debug_tail = tail_string(&self.debug_out, 4096);
+        let serial_tail = tail_string(&self.serial_out, 2048);
+        self.report(b, p, end_ns, true);
         {
-            let snap = UefiScalarSnap {
-                exits,
-                elapsed_ms,
-                bochs_fb_gpa,
-                frames_presented,
-                fb_blits_skipped,
-                halted: hlt_ctrl.is_halted(),
-                hlt_count: total_hlt_count,
-                hlt_immediate_wakes: total_hlt_imm,
-                yield_count,
-                yield_wait_us: yield_wait_ns / 1000,
-                max_yield_gap_us: max_yield_gap_ns / 1000,
-                warm_resets: warm_resets.count(),
-                last_reset_source: warm_resets.last_source(),
-                memory_copies: npt.cow_fault_count(),
-                memory_copied_bytes: npt.copied_bytes(),
-                last_exit_code,
-                last_rip,
-                net_lease_active: net_lease.is_some(),
-                net_lease_recoveries: net_recovery.recoveries(),
-                agent: agent_host.telemetry(),
-            };
-            let dbg_view = UefiDebugView {
-                vmcb,
-                exec: &exec,
-                disk: &disk,
-                guest_mem: &guest_mem,
-                flash_gpa,
-                flash_frames: &flash_frames,
-                nvme_trace: &nvme_trace,
-                trace_log: &trace_log,
-                debug_out: &debug_out,
-                serial_out: &serial_out,
-            };
             let mut st = UEFI_STATUS.lock();
             st.running = false;
-            dbg_view.apply_scalars(&mut st, &snap);
-            dbg_view.apply_debug(&mut st, last_rip);
-            st.shutdown_reason = shutdown_reason.clone();
-            st.last_error = last_error.clone();
+            st.shutdown_reason = b.shutdown_reason.clone();
+            st.last_error = self.last_error.clone();
             st.debug_tail = debug_tail.clone();
             st.serial_tail = serial_tail.clone();
         }
@@ -5377,108 +5183,108 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         kprintln!(
             "[uefi] exited after {} ms ({} exits, resets={}, hlt={}/imm={}, yields={}/{}ms, vbe={}x{}x{} en={}, nvme r={}/{}ms w={}/{}ms, reason='{}')",
             elapsed_ms,
-            exits,
-            warm_resets.count(),
+            self.exits,
+            self.warm_resets.count(),
             total_hlt_count,
             total_hlt_imm,
-            yield_count,
-            yield_wait_ns / 1_000_000,
-            exec.vbe.xres,
-            exec.vbe.yres,
-            exec.vbe.bpp,
-            (exec.vbe.enable & 1) != 0,
+            self.yield_count,
+            self.yield_wait_ns / 1_000_000,
+            b.exec.vbe.xres,
+            b.exec.vbe.yres,
+            b.exec.vbe.bpp,
+            (b.exec.vbe.enable & 1) != 0,
             nr,
             nr_us / 1000,
             nw,
             nw_us / 1000,
-            shutdown_reason
+            b.shutdown_reason
         );
 
         let vbe = serde_json::json!({
-            "enabled": (exec.vbe.enable & 1) != 0,
-            "width": exec.vbe.xres,
-            "height": exec.vbe.yres,
-            "bpp": exec.vbe.bpp,
+            "enabled": (b.exec.vbe.enable & 1) != 0,
+            "width": b.exec.vbe.xres,
+            "height": b.exec.vbe.yres,
+            "bpp": b.exec.vbe.bpp,
         });
         let mut out = serde_json::json!({
-            "ok": last_error.is_empty(),
-            "firmware": fw_path,
-            "disk": disk_spec.unwrap_or(""),
-            "mem_mib": mem_mib,
+            "ok": self.last_error.is_empty(),
+            "firmware": self.fw_path,
+            "disk": self.cfg.disk_spec.as_deref().unwrap_or(""),
+            "mem_mib": self.mem_mib,
             "elapsed_ms": elapsed_ms,
-            "exits": exits,
+            "exits": self.exits,
             "vbe": vbe,
-            "bochs_fb_gpa": format!("{:#x}", bochs_fb_gpa),
-            "nvme_bar_gpa": format!("{:#x}", exec.pci.nvme_bar()),
+            "bochs_fb_gpa": format!("{:#x}", b.bochs_fb_gpa),
+            "nvme_bar_gpa": format!("{:#x}", b.exec.pci.nvme_bar()),
             "nvme_reads": nr,
             "nvme_writes": nw,
             "nvme_read_us": nr_us,
             "nvme_write_us": nw_us,
-            "cow_pages": disk.cow_pages(),
-            "cow_cap_pages": disk.cow_cap_pages(),
-            "cow_allocated_bytes": disk.cow_allocated_bytes(),
-            "cow_overflows": disk.cow_overflows(),
-            "cow_first_reject": disk.cow_first_reject().map(cow_reject_json),
-            "frames_presented": frames_presented,
-            "fb_blits_skipped": fb_blits_skipped,
-            "halted": hlt_ctrl.is_halted(),
+            "cow_pages": self.disk.cow_pages(),
+            "cow_cap_pages": self.disk.cow_cap_pages(),
+            "cow_allocated_bytes": self.disk.cow_allocated_bytes(),
+            "cow_overflows": self.disk.cow_overflows(),
+            "cow_first_reject": self.disk.cow_first_reject().map(cow_reject_json),
+            "frames_presented": self.frames_presented,
+            "fb_blits_skipped": self.fb_blits_skipped,
+            "halted": p.hlt.is_halted(),
             "hlt_count": total_hlt_count,
             "hlt_immediate_wakes": total_hlt_imm,
-            "yield_count": yield_count,
-            "yield_wait_us": yield_wait_ns / 1000,
-            "max_yield_gap_us": max_yield_gap_ns / 1000,
-            "warm_resets": warm_resets.count(),
-            "last_reset_source": warm_resets.last_source().map(WarmResetSource::as_str).unwrap_or(""),
-            "shutdown_reason": shutdown_reason,
-            "last_error": last_error,
-            "last_exit_code": format!("{:#x}", last_exit_code),
-            "last_rip": format!("{:#x}", last_rip),
+            "yield_count": self.yield_count,
+            "yield_wait_us": self.yield_wait_ns / 1000,
+            "max_yield_gap_us": self.max_yield_gap_ns / 1000,
+            "warm_resets": self.warm_resets.count(),
+            "last_reset_source": self.warm_resets.last_source().map(WarmResetSource::as_str).unwrap_or(""),
+            "shutdown_reason": b.shutdown_reason,
+            "last_error": self.last_error,
+            "last_exit_code": format!("{:#x}", self.last_exit_code),
+            "last_rip": format!("{:#x}", self.last_rip),
         });
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 String::from("xhci_bar_gpa"),
-                serde_json::json!(format!("{:#x}", exec.pci.xhci_bar())),
+                serde_json::json!(format!("{:#x}", b.exec.pci.xhci_bar())),
             );
             obj.insert(
                 String::from("tablet_active"),
-                serde_json::json!(exec.xhci.tablet_active()),
+                serde_json::json!(b.exec.xhci.tablet_active()),
             );
             obj.insert(
                 String::from("tablet_reports"),
-                serde_json::json!(exec.xhci.total_reports()),
+                serde_json::json!(b.exec.xhci.total_reports()),
             );
             obj.insert(
                 String::from("xhci_cmds"),
-                serde_json::json!(exec.xhci.total_commands()),
+                serde_json::json!(b.exec.xhci.total_commands()),
             );
             obj.insert(
                 String::from("xhci_ep0"),
-                serde_json::json!(exec.xhci.total_ep0_transfers()),
+                serde_json::json!(b.exec.xhci.total_ep0_transfers()),
             );
             obj.insert(
                 String::from("xhci_port_resets"),
-                serde_json::json!(exec.xhci.port_reset_count()),
+                serde_json::json!(b.exec.xhci.port_reset_count()),
             );
-            let eth_stats = exec.eth_bridge.stats();
+            let eth_stats = b.exec.eth_bridge.stats();
             obj.insert(
                 String::from("e1000_bar_gpa"),
-                serde_json::json!(format!("{:#x}", exec.pci.e1000_bar())),
+                serde_json::json!(format!("{:#x}", b.exec.pci.e1000_bar())),
             );
             obj.insert(
                 String::from("e1000_io_bar"),
-                serde_json::json!(format!("{:#x}", exec.pci.e1000_io_bar())),
+                serde_json::json!(format!("{:#x}", b.exec.pci.e1000_io_bar())),
             );
             obj.insert(
                 String::from("e1000_link_up"),
-                serde_json::json!(exec.e1000.link_up()),
+                serde_json::json!(b.exec.e1000.link_up()),
             );
             obj.insert(
                 String::from("e1000_tx_frames"),
-                serde_json::json!(exec.e1000.total_tx_frames()),
+                serde_json::json!(b.exec.e1000.total_tx_frames()),
             );
             obj.insert(
                 String::from("e1000_rx_frames"),
-                serde_json::json!(exec.e1000.total_rx_frames()),
+                serde_json::json!(b.exec.e1000.total_rx_frames()),
             );
             obj.insert(
                 String::from("e1000_dhcp_acks"),
@@ -5490,21 +5296,17 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             );
             obj.insert(
                 String::from("net_lease_active"),
-                serde_json::json!(net_lease.is_some()),
+                serde_json::json!(self.net_lease.is_some()),
             );
             obj.insert(
                 String::from("net_lease_recoveries"),
-                serde_json::json!(net_recovery.recoveries()),
+                serde_json::json!(self.net_recovery.recoveries()),
             );
             obj.insert(String::from("debug_tail"), serde_json::json!(debug_tail));
             obj.insert(String::from("serial_tail"), serde_json::json!(serial_tail));
         }
-        return Ok(out.to_string() + "\n");
+        out.to_string() + "\n"
     }
-    };
-    let result = own_core::run(&rest, guest).await;
-    UEFI_OWN_CORE.store(false, Ordering::Release);
-    result
 }
 
 /// The zone of the clock of the computer. Windows reads this clock as local time in its normal settings, and

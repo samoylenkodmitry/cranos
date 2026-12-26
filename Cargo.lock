@@ -735,6 +735,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "coroflow"
+version = "0.33.1"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=89c5a306b505351e902aa01e695632a29c87a05f#89c5a306b505351e902aa01e695632a29c87a05f"
+dependencies = [
+ "futures-core",
+ "log",
+ "thiserror 2.0.24",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "web-time",
+]
+
+[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -761,7 +775,7 @@ dependencies = [
 [[package]]
 name = "crangram-client"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "crangram-crypto",
  "crangram-mtproto",
@@ -778,7 +792,7 @@ dependencies = [
 [[package]]
 name = "crangram-crypto"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "aes 0.8.4",
  "hmac 0.12.1",
@@ -796,7 +810,7 @@ dependencies = [
 [[package]]
 name = "crangram-mtproto"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -808,7 +822,7 @@ dependencies = [
 [[package]]
 name = "crangram-secret"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "crangram-crypto",
  "crangram-tl",
@@ -820,7 +834,7 @@ dependencies = [
 [[package]]
 name = "crangram-tl"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "miniz_oxide 0.8.9",
  "thiserror 2.0.24",
@@ -829,14 +843,17 @@ dependencies = [
 [[package]]
 name = "crangram-ui"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
+ "coroflow",
  "crangram-client",
  "crangram-mtproto",
  "crangram-secret",
  "crangram-tl",
  "crangram-voip",
  "cranpose",
+ "cranpose-coroflow",
+ "cranpose-navigation",
  "cranpose-services",
  "log",
 ]
@@ -844,7 +861,7 @@ dependencies = [
 [[package]]
 name = "crangram-voip"
 version = "0.1.0"
-source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=85edc73014f35183f84b369228ec1e49ade2241a#85edc73014f35183f84b369228ec1e49ade2241a"
+source = "git+https://github.com/samoylenkodmitry/crangram.git?rev=4f079d6ab22ed0a07a7210a0b191590ef65b969c#4f079d6ab22ed0a07a7210a0b191590ef65b969c"
 dependencies = [
  "aes 0.8.4",
  "crangram-crypto",
@@ -1097,6 +1114,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cranpose-coroflow"
+version = "0.33.1"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=89c5a306b505351e902aa01e695632a29c87a05f#89c5a306b505351e902aa01e695632a29c87a05f"
+dependencies = [
+ "coroflow",
+ "cranpose-core",
+ "cranpose-services",
+ "log",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "cranpose-foundation"
 version = "0.33.1"
 source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=89c5a306b505351e902aa01e695632a29c87a05f#89c5a306b505351e902aa01e695632a29c87a05f"
@@ -1171,6 +1200,18 @@ dependencies = [
  "spirv",
  "thiserror 2.0.24",
  "unicode-ident",
+]
+
+[[package]]
+name = "cranpose-navigation"
+version = "0.33.1"
+source = "git+https://github.com/samoylenkodmitry/Cranpose.git?rev=89c5a306b505351e902aa01e695632a29c87a05f#89c5a306b505351e902aa01e695632a29c87a05f"
+dependencies = [
+ "cranpose-animation",
+ "cranpose-core",
+ "cranpose-coroflow",
+ "cranpose-services",
+ "cranpose-ui",
 ]
 
 [[package]]

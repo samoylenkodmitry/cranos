@@ -3,12 +3,13 @@
 use crate::applications::Entry;
 use crate::{
     app_window::{AppWindow, first_place},
-    build_service, cpu,
-    elf_loader, sandbox,
-    tools::json_escape,
+    build_service, cpu, elf_loader, sandbox,
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
+use cranos_runtime::kernel_services_hotpath::{
+    InteractiveAppReportView, write_interactive_app_report_into,
+};
 use cranos_runtime::lifecycle::{Command, Lifecycle};
 use cranos_runtime::saved_apps::{Disk, ELF_MAX, Image, Journal, Rollback, SLOTS};
 use cranos_shell::controls::{Action, ButtonKind, PushButton, ToggleButton};
@@ -277,22 +278,34 @@ impl App {
         Ok(())
     }
 
+    fn write_report_into(&self, now_ms: u64, out: &mut String) {
+        write_interactive_app_report_into(
+            &InteractiveAppReportView {
+                name: &self.name,
+                instance: self.instance,
+                build_id: self.current.build,
+                surface: self.life.status().surface.unwrap_or(0),
+                draft: self.draft.is_some(),
+                session: &self.session,
+                now_ms,
+                metadata: self.current.program.metadata(),
+                source: &self.current.program.source,
+                fault: self.fault,
+                saved: self.saved.is_some(),
+                undo_build_id: self.previous.as_ref().map_or(0, |r| r.build),
+            },
+            out,
+        );
+    }
+
     fn report(&self) -> String {
-        let fields = self
-            .session
-            .fields(now(), self.current.program.metadata(), json_escape);
-        format!(
-            r#"{{"name":"{}","instance":{},"build_id":{},"surface":{},"draft":{},{fields},"source":"{}","fault":{},"saved":{},"undo_build_id":{}}}"#,
-            self.name,
-            self.instance,
-            self.current.build,
-            self.life.status().surface.unwrap_or(0),
-            self.draft.is_some(),
-            json_escape(&self.current.program.source),
-            self.fault,
-            self.saved.is_some(),
-            self.previous.as_ref().map_or(0, |r| r.build)
-        )
+        let mut out = String::with_capacity(
+            160 + self.name.len()
+                + self.current.program.metadata().len()
+                + self.current.program.source.len(),
+        );
+        self.write_report_into(now(), &mut out);
+        out
     }
 
     fn press(&mut self, index: usize, input: Option<&str>) -> Result<(), String> {
@@ -343,9 +356,17 @@ impl App {
 }
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
+static HAS_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static REV: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
+
+fn sync_visible(list: &[App]) {
+    HAS_VISIBLE.store(
+        list.iter().any(|a| a.life.status().surface.is_some()),
+        Ordering::Release,
+    );
+}
 
 fn apps() -> MutexGuard<'static, Vec<App>> {
     APPS.lock().unwrap_or_else(|e| e.into_inner())
@@ -363,7 +384,7 @@ pub fn revision() -> u64 {
 pub fn poll() -> bool {
     let t = now();
     let mut changed = DIRTY.swap(false, Ordering::AcqRel);
-    if t.saturating_sub(LAST.load(Ordering::Relaxed)) >= 50 {
+    if HAS_VISIBLE.load(Ordering::Acquire) && t.saturating_sub(LAST.load(Ordering::Relaxed)) >= 50 {
         LAST.store(t, Ordering::Relaxed);
         changed |= apps()
             .iter()
@@ -392,15 +413,18 @@ pub fn prepare(
     if old.is_none() && list.len() >= SLOTS {
         return Err("four apps already installed".into());
     }
-    let mut text = String::new();
-    if append {
+    let mut text = if append {
         let app = old.ok_or("unknown app, use list")?;
         if source.trim().is_empty() {
             return Err("missing additional button".into());
         }
-        text.push_str(&app.current.program.source);
-        text.push('\n');
-    }
+        let mut buf = String::with_capacity(app.current.program.source.len() + 1 + source.len());
+        buf.push_str(&app.current.program.source);
+        buf.push('\n');
+        buf
+    } else {
+        String::with_capacity(source.len())
+    };
     text.push_str(source);
     let label = counter
         .or_else(|| old.map(|a| a.current.program.metadata()))
@@ -502,10 +526,12 @@ pub async fn install(
     };
     app.show();
     let report = app.report();
+    let elf_bytes = app.current.bytes.len();
+    sync_visible(&list);
     crate::kprintln!(
         "[rust_app] verified build={} bytes={} arena_bytes_after={}",
         id,
-        app.current.bytes.len(),
+        elf_bytes,
         result.arena_bytes_after
     );
     Ok(report)
@@ -519,10 +545,17 @@ pub fn action_with_input(
 ) -> Result<String, String> {
     let mut list = apps();
     if action == "list" {
-        return Ok(format!(
-            "[{}]",
-            list.iter().map(App::report).collect::<Vec<_>>().join(",")
-        ));
+        let t = now();
+        let mut out = String::with_capacity(2 + list.len() * 256);
+        out.push('[');
+        for (idx, app) in list.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            app.write_report_into(t, &mut out);
+        }
+        out.push(']');
+        return Ok(out);
     }
     let pos = list
         .iter()
@@ -534,6 +567,7 @@ pub fn action_with_input(
         }
         list[pos].unpin()?;
         list.remove(pos);
+        sync_visible(&list);
         dirty();
         return Ok(format!("removed {name}"));
     }
@@ -548,7 +582,9 @@ pub fn action_with_input(
         "press" => app.invoke_control(button, input)?,
         _ => return Err("unknown rust_app action".into()),
     }
-    Ok(app.report())
+    let report = app.report();
+    sync_visible(&list);
+    Ok(report)
 }
 
 enum Control {
@@ -604,6 +640,7 @@ fn click(surface: u64, control: Control) {
     if let Err(e) = result {
         crate::kprintln!("[rust_app] {}: {}", app.name, e);
     }
+    sync_visible(&list);
     // Updating the editor triggers its listener synchronously.
     drop(list);
     if let Some((editor, value)) = replace {
@@ -618,8 +655,10 @@ pub fn entries() -> Vec<Entry> {
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
     let mut list = apps();
-    let app = list.iter_mut().find(|a| a.life.status().handle == handle)?;
-    Some(app.control(cmd).map(|()| app.entry()))
+    let pos = list.iter().position(|a| a.life.status().handle == handle)?;
+    let res = list[pos].control(cmd).map(|()| list[pos].entry());
+    sync_visible(&list);
+    Some(res)
 }
 
 pub fn window_state(handle: u64) -> Option<WindowState> {

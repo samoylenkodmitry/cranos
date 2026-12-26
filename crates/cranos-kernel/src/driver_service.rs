@@ -31,8 +31,14 @@ use cranos_runtime::driver_sdk::{
 };
 use cranos_runtime::driver_service::{
     MAX_DRIVER_SERVICES, MAX_SERVICE_RESTARTS, SVC_MAX_COMPLETED_REPLIES, SVC_MAX_PAYLOAD_LEN,
-    ServiceChannel, ServiceReply, ServiceRestartPolicy, ServiceRunState, decode_hex_bytes,
-    encode_hex_bytes,
+    ServiceChannel, ServiceReply, ServiceRestartPolicy, ServiceRunState, decode_hex_bytes_into,
+};
+use cranos_runtime::kernel_services_hotpath::{
+    DriverServiceStatusView, DriverServiceStopView, write_driver_service_call_ok_json,
+    write_driver_service_cancel_ok_json, write_driver_service_pending_reply_json,
+    write_driver_service_reply_json, write_driver_service_start_ok_json,
+    write_driver_service_status_item_json, write_driver_service_stop_ok_json,
+    write_driver_service_unknown_reply_json,
 };
 use cranos_runtime::worker::{DEFAULT_MEMORY_LIMIT, Workspace};
 
@@ -150,18 +156,17 @@ impl ManagedService {
         self.archived_replies.push_back(reply);
     }
 
-    fn find_reply(&self, req_id: u64) -> Option<ServiceReply> {
+    fn find_reply(&self, req_id: u64) -> Option<&ServiceReply> {
         if let Some(ref run) = self.running
             && let Some(ch) = run.proc.service_ipc()
             && let Some(rep) = ch.peek_reply(req_id)
         {
-            return Some(rep.clone());
+            return Some(rep);
         }
         self.archived_replies
             .iter()
             .rev()
             .find(|r| r.req_id == req_id)
-            .cloned()
     }
 
     fn is_req_pending(&self, req_id: u64) -> bool {
@@ -198,8 +203,10 @@ impl ManagedService {
             self.total_requests_handled = self
                 .total_requests_handled
                 .saturating_add(ch.requests_handled());
-            let _ = ch.abort_all(abort_reason);
-            for rep in ch.drain_completed() {
+            let mut scratch = Vec::new();
+            ch.abort_all_into(abort_reason, &mut scratch);
+            ch.drain_completed_into(&mut scratch);
+            for rep in scratch {
                 self.push_archived_reply(rep);
             }
         }
@@ -275,6 +282,7 @@ struct ServiceSupervisor {
     services: BTreeMap<String, ManagedService>,
     boot_queue: VecDeque<BootServiceTarget>,
     retired_replies: VecDeque<(String, ServiceReply)>,
+    hex_scratch: Vec<u8>,
     rr_cursor: usize,
 }
 
@@ -284,6 +292,7 @@ impl ServiceSupervisor {
             services: BTreeMap::new(),
             boot_queue: VecDeque::new(),
             retired_replies: VecDeque::new(),
+            hex_scratch: Vec::new(),
             rr_cursor: 0,
         }
     }
@@ -296,12 +305,12 @@ impl ServiceSupervisor {
             .push_back((String::from(name), reply));
     }
 
-    fn find_retired_reply(&self, name: &str, req_id: u64) -> Option<ServiceReply> {
+    fn find_retired_reply(&self, name: &str, req_id: u64) -> Option<&ServiceReply> {
         self.retired_replies
             .iter()
             .rev()
             .find(|(n, r)| n == name && r.req_id == req_id)
-            .map(|(_, r)| r.clone())
+            .map(|(_, r)| r)
     }
 
     fn prune_inactive_history(&mut self, preserve_name: Option<&str>) {
@@ -595,179 +604,183 @@ pub(crate) fn poll() -> bool {
         }
     }
 
-    // 2. Collect due backoff restarts.
-    let due_names: Vec<String> = sup
+    // 2. Collect due backoff restarts only when at least one service is due.
+    if sup
         .services
-        .iter()
-        .filter(|(_, s)| s.running.is_none() && s.policy.restart_due(now_ns))
-        .map(|(n, _)| n.clone())
-        .collect();
-    for name in due_names {
-        let expected = sup
+        .values()
+        .any(|s| s.running.is_none() && s.policy.restart_due(now_ns))
+    {
+        let due_names: Vec<String> = sup
             .services
-            .get(&name)
-            .map(|s| (s.revision, s.elf_sha256, s.args.clone()));
-        let Some((rev, sha, args)) = expected else {
-            continue;
-        };
-        let launch_res = load_verified_service_manifest_and_elf(&name, Some((rev, sha)))
-            .and_then(|(manifest, elf)| {
-                let run = spawn_service_process(&sup, &manifest, &elf, args.clone())?;
-                Ok((manifest, run))
-            });
-        if let Some(svc) = sup.services.get_mut(&name) {
-            match launch_res {
-                Ok((manifest, run)) => {
-                    let inst = run.instance_id;
-                    svc.policy.on_restart_launched();
-                    svc.last_instance_id = inst;
-                    svc.last_error = None;
-                    svc.running = Some(run);
-                    kprintln!(
-                        "[driver] service '{}' restarted (attempt={}/{}, instance={})",
-                        name,
-                        svc.policy.restarts,
-                        svc.policy.max_restarts,
-                        inst
-                    );
-                    driver_host::record_service_receipt(
-                        "service_restart",
-                        &manifest,
-                        true,
-                        None,
-                        format!(
-                            "restarted attempt {}/{} (instance={inst})",
-                            svc.policy.restarts, svc.policy.max_restarts
-                        ),
-                    );
-                    busy = true;
-                }
-                Err(err) => {
-                    svc.last_error = Some(err.clone());
-                    let dec = svc.policy.on_restart_failed(now_ns, false);
-                    kprintln!(
-                        "[driver] service '{}' restart failed: {} -> {:?}",
-                        name,
-                        err,
-                        dec
-                    );
+            .iter()
+            .filter(|(_, s)| s.running.is_none() && s.policy.restart_due(now_ns))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in due_names {
+            let expected = sup
+                .services
+                .get(&name)
+                .map(|s| (s.revision, s.elf_sha256, s.args.clone()));
+            let Some((rev, sha, args)) = expected else {
+                continue;
+            };
+            let launch_res = load_verified_service_manifest_and_elf(&name, Some((rev, sha)))
+                .and_then(|(manifest, elf)| {
+                    let run = spawn_service_process(&sup, &manifest, &elf, args.clone())?;
+                    Ok((manifest, run))
+                });
+            if let Some(svc) = sup.services.get_mut(&name) {
+                match launch_res {
+                    Ok((manifest, run)) => {
+                        let inst = run.instance_id;
+                        svc.policy.on_restart_launched();
+                        svc.last_instance_id = inst;
+                        svc.last_error = None;
+                        svc.running = Some(run);
+                        kprintln!(
+                            "[driver] service '{}' restarted (attempt={}/{}, instance={})",
+                            name,
+                            svc.policy.restarts,
+                            svc.policy.max_restarts,
+                            inst
+                        );
+                        driver_host::record_service_receipt(
+                            "service_restart",
+                            &manifest,
+                            true,
+                            None,
+                            format!(
+                                "restarted attempt {}/{} (instance={inst})",
+                                svc.policy.restarts, svc.policy.max_restarts
+                            ),
+                        );
+                        busy = true;
+                    }
+                    Err(err) => {
+                        svc.last_error = Some(err.clone());
+                        let dec = svc.policy.on_restart_failed(now_ns, false);
+                        kprintln!(
+                            "[driver] service '{}' restart failed: {} -> {:?}",
+                            name,
+                            err,
+                            dec
+                        );
+                    }
                 }
             }
         }
     }
 
-    // 3. Round-robin step running services that have IPC work, startup burst, pending MSI, or
-    //    reached the 100 Hz background poll cadence.
-    let names: Vec<String> = sup.services.keys().cloned().collect();
-    let total = names.len();
+    // 3. Round-robin step running services without allocating a key vector on every tick.
+    let total = sup.services.len();
     if total == 0 {
         return busy;
     }
     let start_idx = sup.rr_cursor % total;
     sup.rr_cursor = sup.rr_cursor.wrapping_add(1);
 
-    for offset in 0..total {
-        let name = &names[(start_idx + offset) % total];
-        let Some(svc) = sup.services.get_mut(name) else {
-            continue;
-        };
-        // Proactive kernel hardware-IOMMU fault check: kill a hostile persistent PCI driver even
-        // if it never voluntarily exits after firing out-of-bounds DMA.
-        if handle_iommu_fault_if_detected(svc, name, now_ns) {
-            continue;
-        }
-        let Some(run) = svc.running.as_mut() else {
-            continue;
-        };
-
-        let has_ipc = run.proc.service_ipc().is_some_and(ServiceChannel::has_work);
-        let has_irq = run.proc.pci_has_pending_irq();
-        let startup_burst = run.startup_slices < SERVICE_STARTUP_BURST_SLICES && !run.idle_yielded;
-        let poll_due = !run.idle_yielded
-            || now_ns.saturating_sub(run.last_step_ns) >= SERVICE_IDLE_POLL_NS;
-
-        if !has_ipc && !has_irq && !startup_burst && !poll_due {
-            continue;
-        }
-
-        run.last_step_ns = now_ns;
-        run.startup_slices = run.startup_slices.saturating_add(1);
-        let step_res = run
-            .proc
-            .step_service_slice(&mut run.workspace, SERVICE_SLICE_MS);
-        match step_res {
-            Ok(ServiceStepOutcome::IdleYielded) => {
-                run.idle_yielded = true;
-                let _ = handle_iommu_fault_if_detected(svc, name, now_ns);
-            }
-            Ok(ServiceStepOutcome::Running) => {
-                run.idle_yielded = false;
-                let keep_busy =
-                    has_ipc || has_irq || run.startup_slices < SERVICE_STARTUP_BURST_SLICES;
-                if handle_iommu_fault_if_detected(svc, name, now_ns) {
-                    continue;
-                }
-                if keep_busy {
-                    busy = true;
-                }
-            }
-            Ok(ServiceStepOutcome::Exited {
-                exit_code,
-                fault_vector,
-                fault_rip,
-            }) => {
-                let reason = match fault_vector {
-                    Some(v) => format!("service crashed (fault vector {v})"),
-                    None => format!("service exited (code {exit_code})"),
-                };
-                // CRITICAL: teardown_running revokes every grant, tears down PCI/IOMMU/MSI,
-                // quiesces USB, and frees all Ring-3 pages BEFORE restart policy runs.
-                let snap = svc
-                    .teardown_running(exit_code, fault_vector, fault_rip, &reason)
-                    .unwrap_or_default();
-                let hw_quarantined = snap.hardware_quarantined();
-                let dec = svc.policy.on_unexpected_exit(now_ns, hw_quarantined);
-                svc.last_error = Some(reason.clone());
-                kprintln!(
-                    "[driver] service '{}' terminated exit={} fault={:?} revoked={} active_grants_after={} leaked={} hw_quarantined={} -> {:?}",
-                    name,
-                    exit_code,
-                    fault_vector,
-                    snap.total_revoked,
-                    snap.active_grants_after,
-                    snap.leaked_bytes,
-                    hw_quarantined,
-                    dec
-                );
-                if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
-                    driver_host::record_service_receipt(
-                        "service_fault",
-                        &manifest,
-                        false,
-                        fault_vector,
-                        format!(
-                            "{reason}; revoked={} active_grants={} leaked={} state={}",
-                            snap.total_revoked,
-                            snap.active_grants_after,
-                            snap.leaked_bytes,
-                            svc.policy.state.as_str()
-                        ),
-                    );
-                }
-            }
-            Err(err) => {
-                let snap = svc
-                    .teardown_running(-1, None, 0, &err)
-                    .unwrap_or_default();
-                let _ = svc
-                    .policy
-                    .on_unexpected_exit(now_ns, snap.hardware_quarantined());
-                svc.last_error = Some(err);
-            }
-        }
+    for (name, svc) in sup.services.iter_mut().skip(start_idx) {
+        step_one_service(name, svc, now_ns, &mut busy);
+    }
+    for (name, svc) in sup.services.iter_mut().take(start_idx) {
+        step_one_service(name, svc, now_ns, &mut busy);
     }
 
     busy
+}
+
+fn step_one_service(name: &str, svc: &mut ManagedService, now_ns: u64, busy: &mut bool) {
+    // Proactive kernel hardware-IOMMU fault check: kill a hostile persistent PCI driver even
+    // if it never voluntarily exits after firing out-of-bounds DMA.
+    if handle_iommu_fault_if_detected(svc, name, now_ns) {
+        return;
+    }
+    let Some(run) = svc.running.as_mut() else {
+        return;
+    };
+
+    let has_ipc = run.proc.service_ipc().is_some_and(ServiceChannel::has_work);
+    let has_irq = run.proc.pci_has_pending_irq();
+    let startup_burst = run.startup_slices < SERVICE_STARTUP_BURST_SLICES && !run.idle_yielded;
+    let poll_due =
+        !run.idle_yielded || now_ns.saturating_sub(run.last_step_ns) >= SERVICE_IDLE_POLL_NS;
+
+    if !has_ipc && !has_irq && !startup_burst && !poll_due {
+        return;
+    }
+
+    run.last_step_ns = now_ns;
+    run.startup_slices = run.startup_slices.saturating_add(1);
+    let step_res = run
+        .proc
+        .step_service_slice(&mut run.workspace, SERVICE_SLICE_MS);
+    match step_res {
+        Ok(ServiceStepOutcome::IdleYielded) => {
+            run.idle_yielded = true;
+            let _ = handle_iommu_fault_if_detected(svc, name, now_ns);
+        }
+        Ok(ServiceStepOutcome::Running) => {
+            run.idle_yielded = false;
+            let keep_busy = has_ipc || has_irq || run.startup_slices < SERVICE_STARTUP_BURST_SLICES;
+            if handle_iommu_fault_if_detected(svc, name, now_ns) {
+                return;
+            }
+            if keep_busy {
+                *busy = true;
+            }
+        }
+        Ok(ServiceStepOutcome::Exited {
+            exit_code,
+            fault_vector,
+            fault_rip,
+        }) => {
+            let reason = match fault_vector {
+                Some(v) => format!("service crashed (fault vector {v})"),
+                None => format!("service exited (code {exit_code})"),
+            };
+            // CRITICAL: teardown_running revokes every grant, tears down PCI/IOMMU/MSI,
+            // quiesces USB, and frees all Ring-3 pages BEFORE restart policy runs.
+            let snap = svc
+                .teardown_running(exit_code, fault_vector, fault_rip, &reason)
+                .unwrap_or_default();
+            let hw_quarantined = snap.hardware_quarantined();
+            let dec = svc.policy.on_unexpected_exit(now_ns, hw_quarantined);
+            svc.last_error = Some(reason.clone());
+            kprintln!(
+                "[driver] service '{}' terminated exit={} fault={:?} revoked={} active_grants_after={} leaked={} hw_quarantined={} -> {:?}",
+                name,
+                exit_code,
+                fault_vector,
+                snap.total_revoked,
+                snap.active_grants_after,
+                snap.leaked_bytes,
+                hw_quarantined,
+                dec
+            );
+            if let Some(manifest) = driver_host::installed_manifest_for_service(name) {
+                driver_host::record_service_receipt(
+                    "service_fault",
+                    &manifest,
+                    false,
+                    fault_vector,
+                    format!(
+                        "{reason}; revoked={} active_grants={} leaked={} state={}",
+                        snap.total_revoked,
+                        snap.active_grants_after,
+                        snap.leaked_bytes,
+                        svc.policy.state.as_str()
+                    ),
+                );
+            }
+        }
+        Err(err) => {
+            let snap = svc.teardown_running(-1, None, 0, &err).unwrap_or_default();
+            let _ = svc
+                .policy
+                .on_unexpected_exit(now_ns, snap.hardware_quarantined());
+            svc.last_error = Some(err);
+        }
+    }
 }
 
 /// Starts a persistent Ring-3 driver service for an installed `launch_mode == Service` driver.
@@ -817,15 +830,16 @@ pub fn start_json(body: &str) -> Result<String, String> {
         manifest.revision,
         instance_id
     );
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"revision\":{},\"instance_id\":{},\"active_grants\":{},\"allocated_bytes\":{}}}\n",
-        esc(&manifest.name),
+    let mut out = String::with_capacity(128 + manifest.name.len());
+    write_driver_service_start_ok_json(
+        &manifest.name,
         manifest.revision,
         instance_id,
         active_grants,
-        process::allocated()
-    ))
+        process::allocated(),
+        &mut out,
+    );
+    Ok(out)
 }
 
 /// Stops a running or backoff-scheduled persistent Ring-3 driver service cleanly, revoking every
@@ -892,23 +906,26 @@ pub fn stop_json(body: &str) -> Result<String, String> {
         snap.leaked_bytes,
         final_state
     );
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"was_running\":{},\"cancelled_queued\":{},\"instance_id\":{},\"state\":\"{}\",\"exit_code\":{},\"total_revoked\":{},\"active_grants_after\":{},\"leaked_bytes\":{},\"iommu_quarantined\":{},\"flr_attempted\":{},\"flr_ok\":{},\"allocated_bytes\":{}}}\n",
-        esc(name),
-        was_running,
-        cancelled_queued,
-        inst,
-        final_state,
-        snap.exit_code,
-        snap.total_revoked,
-        snap.active_grants_after,
-        snap.leaked_bytes,
-        hw_quarantined,
-        snap.iommu_flr_attempted,
-        snap.iommu_flr_ok,
-        process::allocated()
-    ))
+    let mut out = String::with_capacity(256 + name.len());
+    write_driver_service_stop_ok_json(
+        &DriverServiceStopView {
+            name,
+            was_running,
+            cancelled_queued,
+            instance_id: inst,
+            state: final_state,
+            exit_code: snap.exit_code,
+            total_revoked: snap.total_revoked,
+            active_grants_after: snap.active_grants_after,
+            leaked_bytes: snap.leaked_bytes,
+            iommu_quarantined: hw_quarantined,
+            flr_attempted: snap.iommu_flr_attempted,
+            flr_ok: snap.iommu_flr_ok,
+            allocated_bytes: process::allocated(),
+        },
+        &mut out,
+    );
+    Ok(out)
 }
 
 /// Enqueues a live IPC request into a running persistent Ring-3 driver service without respawning.
@@ -921,9 +938,15 @@ pub fn call_json(body: &str) -> Result<String, String> {
     let name = driver_host::req_str(&parsed, "name")?;
     let payload_text = driver_host::opt_str(&parsed, "payload")?;
     let payload_hex = driver_host::opt_str(&parsed, "payload_hex")?;
-    let payload_bytes = match (payload_text, payload_hex) {
-        (Some(text), None) => text.as_bytes().to_vec(),
-        (None, Some(hex)) => decode_hex_bytes(hex, SVC_MAX_PAYLOAD_LEN)?,
+
+    let mut sup_guard = supervisor();
+    let sup = &mut *sup_guard;
+    let payload_slice: &[u8] = match (payload_text, payload_hex) {
+        (Some(text), None) => text.as_bytes(),
+        (None, Some(hex)) => {
+            decode_hex_bytes_into(hex, SVC_MAX_PAYLOAD_LEN, &mut sup.hex_scratch)?;
+            sup.hex_scratch.as_slice()
+        }
         (Some(_), Some(_)) => {
             return Err(String::from(
                 "specify either 'payload' or 'payload_hex', not both",
@@ -934,7 +957,6 @@ pub fn call_json(body: &str) -> Result<String, String> {
         }
     };
 
-    let mut sup = supervisor();
     let Some(svc) = sup.services.get_mut(name) else {
         return Err(format!("driver service '{name}' is not running"));
     };
@@ -949,77 +971,52 @@ pub fn call_json(body: &str) -> Result<String, String> {
         .proc
         .service_ipc_mut()
         .ok_or_else(|| String::from("service IPC channel unavailable"))?;
-    ch.enqueue_request(req_id, payload_bytes)
+    ch.enqueue_request_slice(req_id, payload_slice)
         .map_err(String::from)?;
     run.idle_yielded = false;
     let instance_id = run.instance_id;
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{}}}\n",
-        esc(name),
-        req_id,
-        instance_id
-    ))
+    let mut out = String::with_capacity(80 + name.len());
+    write_driver_service_call_ok_json(name, req_id, instance_id, &mut out);
+    Ok(out)
 }
 
 fn format_completed_reply_json(name: &str, rep: &ServiceReply) -> String {
-    let esc = crate::tools::json_escape;
-    let payload_str = String::from_utf8_lossy(&rep.payload);
-    let payload_hex = encode_hex_bytes(&rep.payload);
-    let err_json = match rep.error.as_deref() {
-        Some(e) => format!("\"{}\"", esc(e)),
-        None => String::from("null"),
-    };
-    format!(
-        "{{\"ok\":{},\"pending\":false,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"status\":{},\"payload\":\"{}\",\"payload_hex\":\"{}\",\"error\":{}}}\n",
-        rep.ok,
-        esc(name),
-        rep.req_id,
-        rep.instance_id,
-        rep.status,
-        esc(&payload_str),
-        payload_hex,
-        err_json
-    )
+    let err_len = rep.error.as_deref().map_or(4, |e| e.len() + 2);
+    let mut out = String::with_capacity(140 + name.len() + rep.payload.len() * 3 + err_len);
+    write_driver_service_reply_json(name, rep, &mut out);
+    out
 }
 
 /// Polls the status or completed reply for an IPC request previously submitted via `service_call`.
 pub fn reply_json(name: &str, req_id: u64) -> String {
-    let esc = crate::tools::json_escape;
     let sup = supervisor();
     if let Some(svc) = sup.services.get(name) {
         if let Some(rep) = svc.find_reply(req_id) {
-            return format_completed_reply_json(name, &rep);
+            return format_completed_reply_json(name, rep);
         }
         if svc.is_req_pending(req_id) {
             let inst = svc
                 .running
                 .as_ref()
                 .map_or(svc.last_instance_id, |r| r.instance_id);
-            return format!(
-                "{{\"ok\":true,\"pending\":true,\"name\":\"{}\",\"req_id\":{},\"instance_id\":{},\"state\":\"{}\"}}\n",
-                esc(name),
+            let mut out = String::with_capacity(112 + name.len());
+            write_driver_service_pending_reply_json(
+                name,
                 req_id,
                 inst,
-                svc.policy.state.as_str()
+                svc.policy.state.as_str(),
+                &mut out,
             );
+            return out;
         }
     }
     if let Some(rep) = sup.find_retired_reply(name, req_id) {
-        return format_completed_reply_json(name, &rep);
+        return format_completed_reply_json(name, rep);
     }
-    if !sup.services.contains_key(name) {
-        return format!(
-            "{{\"ok\":false,\"pending\":false,\"error\":\"unknown driver service '{}'\",\"req_id\":{}}}\n",
-            esc(name),
-            req_id
-        );
-    }
-    format!(
-        "{{\"ok\":false,\"pending\":false,\"error\":\"unknown request id\",\"name\":\"{}\",\"req_id\":{}}}\n",
-        esc(name),
-        req_id
-    )
+    let known = sup.services.contains_key(name);
+    let mut out = String::with_capacity(96 + name.len());
+    write_driver_service_unknown_reply_json(name, req_id, known, &mut out);
+    out
 }
 
 /// Cancels a queued or in-flight IPC request on a running persistent Ring-3 driver service.
@@ -1042,90 +1039,89 @@ pub fn cancel_call_json(body: &str) -> Result<String, String> {
         .and_then(|s| s.running.as_mut())
         .and_then(|r| r.proc.service_ipc_mut())
         .is_some_and(|ch| ch.cancel_request(req_id));
-    let esc = crate::tools::json_escape;
-    Ok(format!(
-        "{{\"ok\":true,\"name\":\"{}\",\"req_id\":{},\"cancelled\":{}}}\n",
-        esc(name),
-        req_id,
-        cancelled
-    ))
+    let mut out = String::with_capacity(80 + name.len());
+    write_driver_service_cancel_ok_json(name, req_id, cancelled, &mut out);
+    Ok(out)
 }
 
 /// Formats JSON telemetry for all managed persistent Ring-3 driver services (called BEFORE
 /// acquiring `HOST` in `driver_host::status_json`).
 pub(crate) fn status_snapshot() -> (usize, usize, Vec<String>) {
-    let esc = crate::tools::json_escape;
     let sup = supervisor();
     let autostart_pending = sup.boot_queue.len();
     let running_count = sup.running_count();
-    let items: Vec<String> = sup
-        .services
-        .values()
-        .map(|s| {
-            let (running, instance_id, active_grants, granted_ops, denied, cpu_ns, slices, pending_reqs, iommu_active, proc_bytes) =
-                match s.running.as_ref() {
-                    Some(r) => (
-                        true,
-                        r.instance_id,
-                        r.proc.active_grant_count(),
-                        r.proc.granted_ops(),
-                        r.proc.unauthorized_attempts(),
-                        r.proc.cpu_ns(),
-                        r.proc.slices(),
-                        r.proc.service_ipc().map_or(0, ServiceChannel::pending_len),
-                        r.proc.pci_active_iommu(),
-                        r.proc.bytes(),
-                    ),
-                    None => (
-                        false,
-                        s.last_instance_id,
-                        0,
-                        s.last_teardown.granted_ops,
-                        s.last_teardown.unauthorized_attempts,
-                        0,
-                        0,
-                        0,
-                        false,
-                        0,
-                    ),
-                };
-            let err_json = match s.last_error.as_deref() {
-                Some(e) => format!("\"{}\"", esc(e)),
-                None => String::from("null"),
-            };
-            let fault_json = s
-                .last_teardown
-                .fault_vector
-                .map_or_else(|| String::from("null"), |v| format!("{v}"));
-            format!(
-                "{{\"name\":\"{}\",\"revision\":{},\"state\":\"{}\",\"running\":{},\"instance_id\":{},\"restarts\":{},\"max_restarts\":{},\"faults\":{},\"requests_handled\":{},\"pending_requests\":{},\"active_grants\":{},\"granted_ops\":{},\"unauthorized_attempts\":{},\"iommu_active\":{},\"process_bytes\":{},\"cpu_ns\":{},\"slices\":{},\"last_exit_code\":{},\"last_fault_vector\":{},\"last_revoked\":{},\"last_leaked_bytes\":{},\"last_iommu_quarantined\":{},\"last_flr_attempted\":{},\"last_flr_ok\":{},\"last_error\":{}}}",
-                esc(&s.name),
-                s.revision,
-                s.policy.state.as_str(),
+    let mut items = Vec::with_capacity(sup.services.len());
+    for s in sup.services.values() {
+        let (
+            running,
+            instance_id,
+            active_grants,
+            granted_ops,
+            denied,
+            cpu_ns,
+            slices,
+            pending_reqs,
+            iommu_active,
+            proc_bytes,
+        ) = match s.running.as_ref() {
+            Some(r) => (
+                true,
+                r.instance_id,
+                r.proc.active_grant_count(),
+                r.proc.granted_ops(),
+                r.proc.unauthorized_attempts(),
+                r.proc.cpu_ns(),
+                r.proc.slices(),
+                r.proc.service_ipc().map_or(0, ServiceChannel::pending_len),
+                r.proc.pci_active_iommu(),
+                r.proc.bytes(),
+            ),
+            None => (
+                false,
+                s.last_instance_id,
+                0,
+                s.last_teardown.granted_ops,
+                s.last_teardown.unauthorized_attempts,
+                0,
+                0,
+                0,
+                false,
+                0,
+            ),
+        };
+        let err_len = s.last_error.as_deref().map_or(4, |e| e.len() + 2);
+        let mut item = String::with_capacity(384 + s.name.len() + err_len);
+        write_driver_service_status_item_json(
+            &DriverServiceStatusView {
+                name: &s.name,
+                revision: s.revision,
+                state: s.policy.state.as_str(),
                 running,
                 instance_id,
-                s.policy.restarts,
-                s.policy.max_restarts,
-                s.policy.faults,
-                s.current_requests_handled(),
-                pending_reqs,
+                restarts: s.policy.restarts,
+                max_restarts: s.policy.max_restarts,
+                faults: s.policy.faults,
+                requests_handled: s.current_requests_handled(),
+                pending_requests: pending_reqs,
                 active_grants,
                 granted_ops,
-                denied,
+                unauthorized_attempts: denied,
                 iommu_active,
-                proc_bytes,
+                process_bytes: proc_bytes,
                 cpu_ns,
                 slices,
-                s.last_teardown.exit_code,
-                fault_json,
-                s.last_teardown.total_revoked,
-                s.last_teardown.leaked_bytes,
-                s.last_teardown.hardware_quarantined(),
-                s.last_teardown.iommu_flr_attempted,
-                s.last_teardown.iommu_flr_ok,
-                err_json
-            )
-        })
-        .collect();
+                last_exit_code: s.last_teardown.exit_code,
+                last_fault_vector: s.last_teardown.fault_vector,
+                last_revoked: s.last_teardown.total_revoked,
+                last_leaked_bytes: s.last_teardown.leaked_bytes,
+                last_iommu_quarantined: s.last_teardown.hardware_quarantined(),
+                last_flr_attempted: s.last_teardown.iommu_flr_attempted,
+                last_flr_ok: s.last_teardown.iommu_flr_ok,
+                last_error: s.last_error.as_deref(),
+            },
+            &mut item,
+        );
+        items.push(item);
+    }
     (running_count, autostart_pending, items)
 }

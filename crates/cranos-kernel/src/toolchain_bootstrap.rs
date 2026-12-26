@@ -7,14 +7,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use std::sync::Mutex;
 
-use cranos_runtime::dev_loop::{hex_decode_32, hex_encode_32};
-use cranos_runtime::toolchain_bootstrap::{
-    BOOTSTRAP_STORE_BANKS, BootstrapChain, BootstrapError, BootstrapPersistError, BootstrapReceipt,
-    BootstrapStage, BootstrapStoreIo, DifferentialCase, DifferentialCorpus,
-    MAX_BOOTSTRAP_STORE_BYTES, StageProvenance, ToolchainBootstrapStore, ToolchainRecord,
-    commit_store_to, restore_store_from,
+use cranos_runtime::dev_loop::hex_decode_32;
+use cranos_runtime::kernel_services_hotpath::{
+    write_bootstrap_error_json, write_bootstrap_init_recovery_json, write_bootstrap_promote_json,
+    write_bootstrap_rollback_json, write_bootstrap_status_json, write_bootstrap_verify_json,
 };
-use serde_json::{Map, Value, json};
+use cranos_runtime::toolchain_bootstrap::{
+    BootstrapChain, BootstrapError, BootstrapPersistError, BootstrapStage, BootstrapStoreIo,
+    DifferentialCase, DifferentialCorpus, MAX_BOOTSTRAP_STORE_BYTES, StageProvenance,
+    ToolchainBootstrapStore, ToolchainRecord, commit_store_to, restore_store_from,
+};
+use serde_json::{Map, Value};
 
 use crate::cpu;
 use crate::fat32;
@@ -82,13 +85,10 @@ fn snapshot_for_commit() -> Result<(ToolchainBootstrapStore, u64, Option<usize>)
 }
 
 fn err_json(code: u16, error_code: &str, message: impl AsRef<str>) -> (u16, String) {
-    let body = json!({
-        "ok": false,
-        "error_code": error_code,
-        "error": message.as_ref(),
-    })
-    .to_string();
-    (code, format!("{body}\n"))
+    let msg = message.as_ref();
+    let mut out = String::with_capacity(48 + error_code.len() + msg.len());
+    write_bootstrap_error_json(error_code, msg, &mut out);
+    (code, out)
 }
 
 fn bootstrap_err_http(err: &BootstrapError) -> (u16, String) {
@@ -143,46 +143,6 @@ fn commit_staged(
             ))
         }
     }
-}
-
-fn opt_hex_32(h: Option<[u8; 32]>) -> Value {
-    match h {
-        Some(bytes) => Value::String(hex_encode_32(&bytes)),
-        None => Value::Null,
-    }
-}
-
-fn record_json(rec: &ToolchainRecord) -> Value {
-    json!({
-        "generation": rec.generation,
-        "provenance_hash": hex_encode_32(&rec.provenance_hash),
-        "compiler_sha256": hex_encode_32(&rec.compiler_sha256),
-        "linker_sha256": hex_encode_32(&rec.linker_sha256),
-        "sysroot_manifest_sha256": hex_encode_32(&rec.sysroot_manifest_sha256),
-        "source_closure_sha256": hex_encode_32(&rec.source_closure_sha256),
-        "built_artifact_sha256": hex_encode_32(&rec.built_artifact_sha256),
-        "built_kernel_sha256": opt_hex_32(rec.built_kernel_sha256),
-        "differential_corpus_sha256": opt_hex_32(rec.differential_corpus_sha256),
-        "target_triple": rec.target_triple,
-        "deterministic_flags": rec.deterministic_flags,
-        "verified_equivalence": rec.verified_equivalence,
-        "verified_differential": rec.verified_differential,
-    })
-}
-
-fn receipt_json(rcpt: &BootstrapReceipt) -> Value {
-    json!({
-        "id": rcpt.id,
-        "timestamp_ns": rcpt.timestamp_ns,
-        "action": rcpt.action.as_str(),
-        "resulting_slot": rcpt.resulting_slot.as_str(),
-        "ok": rcpt.ok,
-        "provenance_hash": opt_hex_32(rcpt.provenance_hash),
-        "compiler_sha256": opt_hex_32(rcpt.compiler_sha256),
-        "detail": rcpt.detail,
-        "prev_hash": hex_encode_32(&rcpt.prev_hash),
-        "entry_hash": hex_encode_32(&rcpt.entry_hash),
-    })
 }
 
 fn parse_object(body: &str, allow_empty: bool) -> Result<Map<String, Value>, (u16, String)> {
@@ -387,34 +347,15 @@ pub fn restore() {
 /// Returns the structured JSON status of the 3-generation compiler bootstrap store
 /// (`GET /build/bootstrap/status`).
 pub fn status_json() -> String {
-    let (store, active_bank, store_unavailable) = {
-        let st = BOOTSTRAP_STATE.lock();
-        (
-            st.store.clone(),
-            st.active_bank,
-            st.store_unavailable.clone(),
-        )
-    };
-    let receipts: Vec<Value> = store.receipts().iter().map(receipt_json).collect();
-    let body = json!({
-        "ok": true,
-        "store_available": store_unavailable.is_none(),
-        "store_error": store_unavailable,
-        "active_bank": active_bank,
-        "banks": BOOTSTRAP_STORE_BANKS,
-        "ledger_generation": store.ledger_generation(),
-        "toolchain_generation": store.toolchain_generation(),
-        "active_slot": store.active_slot().as_str(),
-        "active": store.active_record().map(record_json),
-        "recovery": store.recovery().map(record_json),
-        "stable": store.stable().map(record_json),
-        "previous_stable": store.previous_stable().map(record_json),
-        "candidate": store.candidate().map(record_json),
-        "receipt_count": receipts.len(),
-        "receipts": receipts,
-    })
-    .to_string();
-    format!("{body}\n")
+    let st = BOOTSTRAP_STATE.lock();
+    let mut out = String::with_capacity(2048 + st.store.receipts().len() * 448);
+    write_bootstrap_status_json(
+        &st.store,
+        st.active_bank,
+        st.store_unavailable.as_deref(),
+        &mut out,
+    );
+    out
 }
 
 /// Verifies an A -> B -> C compiler bootstrap chain and differential corpus (or initializes
@@ -443,22 +384,14 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
         let rec = ToolchainRecord::from_recovery_seed(&seed).map_err(|e| bootstrap_err_http(&e))?;
         let _persist = persist_lock();
         let (mut staged, prev_gen, active_bank) = snapshot_for_commit()?;
-        let receipt = staged
+        let receipt_id = staged
             .initialize_recovery(rec, now)
             .map_err(|e| bootstrap_err_http(&e))?
-            .clone();
+            .id;
         let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-        let out = json!({
-            "ok": true,
-            "action": "initialize_recovery",
-            "active_slot": staged.active_slot().as_str(),
-            "recovery": staged.recovery().map(record_json),
-            "receipt_id": receipt.id,
-            "bank": bank,
-            "ledger_generation": ledger_gen,
-        })
-        .to_string();
-        return Ok(format!("{out}\n"));
+        let mut out = String::with_capacity(1024);
+        write_bootstrap_init_recovery_json(&staged, receipt_id, bank, ledger_gen, &mut out);
+        return Ok(out);
     }
 
     let stage_a = parse_stage(
@@ -502,27 +435,9 @@ pub fn verify_json(body: &str) -> Result<String, (u16, String)> {
         Ok((verdict, receipt)) => {
             let receipt_id = receipt.id;
             let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
-            let out = json!({
-                "ok": true,
-                "verified_equivalence": true,
-                "verified_differential": true,
-                "candidate_provenance_hash": hex_encode_32(&verdict.candidate_provenance_hash),
-                "stage_a_hash": hex_encode_32(&verdict.stage_a_hash),
-                "stage_b_hash": hex_encode_32(&verdict.stage_b_hash),
-                "stage_c_hash": hex_encode_32(&verdict.stage_c_hash),
-                "compiler_sha256": hex_encode_32(&verdict.compiler_sha256),
-                "built_artifact_sha256": hex_encode_32(&verdict.built_artifact_sha256),
-                "built_kernel_sha256": opt_hex_32(verdict.built_kernel_sha256),
-                "differential_corpus_sha256": hex_encode_32(&verdict.differential_corpus_sha256),
-                "differential_case_count": verdict.differential_case_count,
-                "active_slot": staged.active_slot().as_str(),
-                "candidate": staged.candidate().map(record_json),
-                "receipt_id": receipt_id,
-                "bank": bank,
-                "ledger_generation": ledger_gen,
-            })
-            .to_string();
-            Ok(format!("{out}\n"))
+            let mut out = String::with_capacity(2048);
+            write_bootstrap_verify_json(&staged, &verdict, receipt_id, bank, ledger_gen, &mut out);
+            Ok(out)
         }
         Err(err) => {
             if base_store.recovery().is_some() {
@@ -550,25 +465,18 @@ pub fn promote_json(body: &str) -> Result<String, (u16, String)> {
 
     let _persist = persist_lock();
     let (mut staged, prev_gen, active_bank) = snapshot_for_commit()?;
-    let (promoted, receipt) = staged
+    let (_, receipt) = staged
         .promote_candidate(expected_hash, now)
         .map_err(|e| bootstrap_err_http(&e))?;
-    let promoted_val = record_json(promoted);
     let receipt_id = receipt.id;
     let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
 
-    let out = json!({
-        "ok": true,
-        "active_slot": staged.active_slot().as_str(),
-        "toolchain_generation": staged.toolchain_generation(),
-        "promoted": promoted_val,
-        "previous_stable": staged.previous_stable().map(record_json),
-        "receipt_id": receipt_id,
-        "bank": bank,
-        "ledger_generation": ledger_gen,
-    })
-    .to_string();
-    Ok(format!("{out}\n"))
+    let Some(promoted) = staged.stable() else {
+        return Err(err_json(500, "internal_error", "promoted stable record missing"));
+    };
+    let mut out = String::with_capacity(2048);
+    write_bootstrap_promote_json(&staged, promoted, receipt_id, bank, ledger_gen, &mut out);
+    Ok(out)
 }
 
 /// Performs atomic rollback (`Candidate -> Stable -> Recovery`) or explicit `Stable` invalidation
@@ -610,16 +518,7 @@ pub fn rollback_json(body: &str) -> Result<String, (u16, String)> {
     let receipt_id = receipt.id;
     let (bank, ledger_gen) = commit_staged(&mut staged, prev_gen, active_bank)?;
 
-    let out = json!({
-        "ok": true,
-        "active_slot": new_slot.as_str(),
-        "active": staged.active_record().map(record_json),
-        "stable": staged.stable().map(record_json),
-        "candidate": staged.candidate().map(record_json),
-        "receipt_id": receipt_id,
-        "bank": bank,
-        "ledger_generation": ledger_gen,
-    })
-    .to_string();
-    Ok(format!("{out}\n"))
+    let mut out = String::with_capacity(2048);
+    write_bootstrap_rollback_json(&staged, new_slot, receipt_id, bank, ledger_gen, &mut out);
+    Ok(out)
 }

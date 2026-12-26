@@ -6,6 +6,10 @@ use cranos_shell::controls::ToggleButton;
 use crate::{cpu, fat32, persist, power};
 use alloc::rc::Rc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use cranos_runtime::kernel_services_hotpath::{
+    truncate_task_label_prefix, write_task_actions_into, write_task_list_into,
+    write_task_sources_into, write_task_window_numbers_into,
+};
 use cranos_runtime::lifecycle::{ActionId, Command};
 use cranos_runtime::tasks::{Action, ActionCaller, ActionLaunch, Plot, Registry, Sensor, Task};
 use cranos_shell::controls::{Action as Click, IconButton};
@@ -27,7 +31,8 @@ fn registry() -> MutexGuard<'static, Registry> {
 }
 
 fn save(data: &str) -> Result<(), &'static str> {
-    let mut bytes = persist::crc32_ieee(data.as_bytes()).to_le_bytes().to_vec();
+    let mut bytes = Vec::with_capacity(4 + data.len());
+    bytes.extend_from_slice(&persist::crc32_ieee(data.as_bytes()).to_le_bytes());
     bytes.extend_from_slice(data.as_bytes());
     fat32::save(FILE, &bytes)
 }
@@ -139,13 +144,24 @@ pub fn view_revision() -> u64 {
 // Pending callbacks from a retired view must not affect a replacement with the same name.
 fn view_action(surface: u64, action: Action<'_>) {
     let mut r = registry();
-    let name = r
+    let Some(name_ref) = r
         .tasks()
         .iter()
         .find(|t| t.surface() == Some(surface))
-        .map(|t| t.name().to_owned());
-    if let Some(name) = name {
-        let _ = apply(&mut r, &name, action);
+        .map(Task::name)
+    else {
+        return;
+    };
+    let mut name_buf = [0u8; 64];
+    if name_ref.len() <= name_buf.len() {
+        let len = name_ref.len();
+        name_buf[..len].copy_from_slice(name_ref.as_bytes());
+        if let Ok(name) = core::str::from_utf8(&name_buf[..len]) {
+            let _ = apply_only(&mut r, name, action);
+        }
+    } else {
+        let name = name_ref.to_owned();
+        let _ = apply_only(&mut r, &name, action);
     }
 }
 
@@ -153,7 +169,7 @@ fn change(name: &str, action: Action<'_>) -> Result<String, &'static str> {
     apply(&mut registry(), name, action)
 }
 
-fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'static str> {
+fn apply_only(r: &mut Registry, name: &str, action: Action<'_>) -> Result<(), &'static str> {
     let now = now_ms();
     r.apply(name, action, now, save)?;
     ACTIVE.store(
@@ -161,6 +177,11 @@ fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'s
         Ordering::Release,
     );
     DIRTY.store(true, Ordering::Release);
+    Ok(())
+}
+
+fn apply(r: &mut Registry, name: &str, action: Action<'_>) -> Result<String, &'static str> {
+    apply_only(r, name, action)?;
     Ok(r.get(name)
         .map(Task::report)
         .unwrap_or_else(|_| format!("removed {name}")))
@@ -222,7 +243,6 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
     if let Err(e) = task.status().validate(cmd) {
         return Some(Err(e.into()));
     }
-    let name = task.name().to_owned();
     let action = match cmd {
         Command::Open => Action::Open,
         Command::Start => Action::Start,
@@ -230,11 +250,20 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
         Command::Stop { .. } => Action::Stop,
         Command::Invoke { .. } => return Some(Err("unknown control".into())),
     };
-    Some(
-        apply(&mut r, &name, action)
-            .and_then(|_| r.get(&name).map(entry))
-            .map_err(String::from),
-    )
+    let name_ref = task.name();
+    let mut name_buf = [0u8; 64];
+    let res = if name_ref.len() <= name_buf.len() {
+        let len = name_ref.len();
+        name_buf[..len].copy_from_slice(name_ref.as_bytes());
+        match core::str::from_utf8(&name_buf[..len]) {
+            Ok(name) => apply_only(&mut r, name, action).and_then(|()| r.get(name).map(entry)),
+            Err(_) => Err("invalid task name"),
+        }
+    } else {
+        let name = name_ref.to_owned();
+        apply_only(&mut r, &name, action).and_then(|()| r.get(&name).map(entry))
+    };
+    Some(res.map_err(String::from))
 }
 
 pub fn value(name: &str, field: &str) -> Result<Option<u32>, &'static str> {
@@ -244,58 +273,29 @@ pub fn value(name: &str, field: &str) -> Result<Option<u32>, &'static str> {
 pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static str> {
     let cmd = match action {
         "sources" => {
-            let sensors = [
-                Sensor::Cpu,
-                Sensor::Gpu,
-                Sensor::Clock,
-                Sensor::Power,
-                Sensor::CpuFan,
-                Sensor::GpuFan,
+            let readings = [
+                (Sensor::Cpu, sensor(Sensor::Cpu)),
+                (Sensor::Gpu, sensor(Sensor::Gpu)),
+                (Sensor::Clock, sensor(Sensor::Clock)),
+                (Sensor::Power, sensor(Sensor::Power)),
+                (Sensor::CpuFan, sensor(Sensor::CpuFan)),
+                (Sensor::GpuFan, sensor(Sensor::GpuFan)),
             ];
-            return Ok(sensors
-                .into_iter()
-                .map(|s| {
-                    let reading = sensor(s).map_or_else(
-                        || String::from("unavailable"),
-                        |v| format!("{v} {}", s.unit()),
-                    );
-                    format!("{}={reading}", s.key())
-                })
-                .collect::<Vec<_>>()
-                .join("\n"));
+            let mut out = String::with_capacity(128);
+            write_task_sources_into(readings, &mut out);
+            return Ok(out);
         }
         "list" => {
             let r = registry();
-            if r.tasks().is_empty() {
-                return Ok("no tasks".into());
-            }
-            return Ok(r
-                .tasks()
-                .iter()
-                .map(Task::report)
-                .collect::<Vec<_>>()
-                .join("\n"));
+            let mut out = String::with_capacity(r.tasks().len().saturating_mul(224).max(16));
+            write_task_list_into(r.tasks(), &mut out);
+            return Ok(out);
         }
         "actions" => {
             let r = registry();
-            if r.actions().is_empty() {
-                return Ok("no published task actions".into());
-            }
-            return Ok(r
-                .actions()
-                .iter()
-                .map(|a| {
-                    format!(
-                        "action_id={} key={} task={} source='{}' share_sampler={}",
-                        a.id.0,
-                        a.key,
-                        a.task_name,
-                        a.program.source(),
-                        a.share_sampler
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"));
+            let mut out = String::with_capacity(r.actions().len().saturating_mul(96).max(32));
+            write_task_actions_into(r.actions(), &mut out);
+            return Ok(out);
         }
         "publish_action" => {
             let key = if name.is_empty() { "default" } else { name };
@@ -323,7 +323,8 @@ pub fn handle(action: &str, name: &str, source: &str) -> Result<String, &'static
         }
         "query" => return registry().get(name).map(Task::report),
         "run" => {
-            let _ = registry().preview_run(name, source)?;
+            let mut preview = String::new();
+            registry().preview_run_into(name, source, &mut preview)?;
             Action::Run(source)
         }
         "open" => Action::Open,
@@ -352,9 +353,14 @@ pub fn TaskLauncher(revision: u64) {
             move || {
                 for (name, visible, handle) in &row {
                     let handle = *handle;
-                    let label = match name.char_indices().nth(15) {
-                        Some((cut, _)) if name.chars().count() > 16 => format!("{}…", &name[..cut]),
-                        _ => name.clone(),
+                    let label = match truncate_task_label_prefix(name) {
+                        Some(prefix) => {
+                            let mut s = String::with_capacity(prefix.len() + 3);
+                            s.push_str(prefix);
+                            s.push('…');
+                            s
+                        }
+                        None => name.clone(),
                     };
                     ToggleButton(format!("task:{handle}"), label, *visible, move || {
                         let _ = crate::applications::open(handle);
@@ -394,13 +400,8 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
             let series = Rc::clone(&series);
             let p = palette();
             let accent = p.teal;
-            let value = |v: Option<u32>| {
-                v.map_or_else(
-                    || String::from("—"),
-                    |v| format!("{} {}", v, program.sensor.unit()),
-                )
-            };
-            let numbers = format!("Raw {}     Peak {}", value(latest), value(peak));
+            let mut numbers = String::with_capacity(48);
+            write_task_window_numbers_into(latest, peak, program.sensor.unit(), &mut numbers);
             let stop = Rc::new(move || view_action(id, Action::Stop));
             let window = AppWindow {
                 id: name.clone(),
@@ -431,9 +432,7 @@ pub fn TaskWindows(revision: u64, front: Option<WindowState>) {
                         Modifier::empty().fill_max_size().padding(space::M),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
                         move || {
-                            let numbers =
-                                if latest.is_none() { "Sensor unavailable".into() } else { numbers.clone() };
-                            Text(numbers, Modifier::empty(), strong(p.label, size::HEADING));
+                            Text(numbers.clone(), Modifier::empty(), strong(p.label, size::HEADING));
                             let points = Rc::clone(&series);
                             Box(
                                 Modifier::empty()

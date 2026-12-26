@@ -1,16 +1,14 @@
 use alloc::vec::Vec;
 
 use crate::gguf::GgmlType;
-use crate::math::{e8m0_to_fp32_half, f16_to_f32, f32_round};
+use crate::math::{e8m0_to_fp32_half, f16_to_f32};
 
 pub const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 
 /// Doubled OCP MXFP4 E2M1 table (matches `kvalues_mxfp4` in ggml).
-pub const KVALUES_MXFP4: [i8; 16] = [
-    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
-];
+pub const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SimdCaps {
@@ -109,8 +107,8 @@ impl QuantInput {
     pub fn with_max_dim(max_dim: usize) -> Self {
         Self {
             f32_len: 0,
-            q8_0: Vec::with_capacity((max_dim + 31) / 32),
-            q8_k: Vec::with_capacity((max_dim + 255) / 256),
+            q8_0: Vec::with_capacity(max_dim.div_ceil(32)),
+            q8_k: Vec::with_capacity(max_dim.div_ceil(256)),
         }
     }
 
@@ -118,24 +116,52 @@ impl QuantInput {
         self.f32_len = x.len();
         let nb = x.len() / 32;
         self.q8_0.clear();
-        for b in 0..nb {
-            let src = &x[b * 32..b * 32 + 32];
-            let mut amax = 0.0f32;
-            for &v in src {
-                let a = if v < 0.0 { -v } else { v };
-                if a > amax {
-                    amax = a;
+        self.q8_0.reserve(nb);
+        for src in x.as_chunks::<32>().0 {
+            let (mut m0, mut m1, mut m2, mut m3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            for c in src.as_chunks::<4>().0 {
+                let a0 = c[0].abs();
+                let a1 = c[1].abs();
+                let a2 = c[2].abs();
+                let a3 = c[3].abs();
+                if a0 > m0 {
+                    m0 = a0;
+                }
+                if a1 > m1 {
+                    m1 = a1;
+                }
+                if a2 > m2 {
+                    m2 = a2;
+                }
+                if a3 > m3 {
+                    m3 = a3;
                 }
             }
+            let amax = m0.max(m1).max(m2.max(m3));
             let d = amax / 127.0;
             let id = if d != 0.0 { 1.0 / d } else { 0.0 };
             let mut qs = [0i8; 32];
-            let mut sum_q = 0i32;
-            for i in 0..32 {
-                let q = f32_round(src[i] * id).clamp(-127.0, 127.0) as i8;
-                qs[i] = q;
-                sum_q += q as i32;
+            let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+            for (dst4, src4) in qs
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+            {
+                let q0 = round_f32_to_i8_q8(src4[0] * id);
+                let q1 = round_f32_to_i8_q8(src4[1] * id);
+                let q2 = round_f32_to_i8_q8(src4[2] * id);
+                let q3 = round_f32_to_i8_q8(src4[3] * id);
+                dst4[0] = q0;
+                dst4[1] = q1;
+                dst4[2] = q2;
+                dst4[3] = q3;
+                s0 += q0 as i32;
+                s1 += q1 as i32;
+                s2 += q2 as i32;
+                s3 += q3 as i32;
             }
+            let sum_q = (s0 + s1) + (s2 + s3);
             self.q8_0.push(BlockQ8_0 { d, qs, sum_q });
         }
     }
@@ -155,12 +181,12 @@ impl QuantInput {
         self.f32_len = x.len();
         let nb = x.len() / 256;
         self.q8_k.clear();
-        for b in 0..nb {
-            let src = &x[b * 256..b * 256 + 256];
+        self.q8_k.reserve(nb);
+        for src in x.as_chunks::<256>().0 {
             let mut max_v = 0.0f32;
             let mut amax = 0.0f32;
             for &v in src {
-                let a = if v < 0.0 { -v } else { v };
+                let a = v.abs();
                 if a > amax {
                     amax = a;
                     max_v = v;
@@ -178,24 +204,38 @@ impl QuantInput {
             let d = 1.0 / iscale;
             let mut qs = [0i8; 256];
             let mut bsums = [0i16; 16];
-            for j in 0..16 {
-                let mut s = 0i32;
-                let base = j * 16;
-                for l in 0..16 {
-                    let q = f32_round(src[base + l] * iscale).clamp(-127.0, 127.0) as i8;
-                    qs[base + l] = q;
-                    s += q as i32;
+            for ((dst16, src16), bsum) in qs
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<16>().0)
+                .zip(bsums.iter_mut())
+            {
+                let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+                for (d4, s4) in dst16
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src16.as_chunks::<4>().0)
+                {
+                    let q0 = round_f32_to_i8_q8(s4[0] * iscale);
+                    let q1 = round_f32_to_i8_q8(s4[1] * iscale);
+                    let q2 = round_f32_to_i8_q8(s4[2] * iscale);
+                    let q3 = round_f32_to_i8_q8(s4[3] * iscale);
+                    d4[0] = q0;
+                    d4[1] = q1;
+                    d4[2] = q2;
+                    d4[3] = q3;
+                    s0 += q0 as i32;
+                    s1 += q1 as i32;
+                    s2 += q2 as i32;
+                    s3 += q3 as i32;
                 }
-                bsums[j] = s as i16;
+                *bsum = ((s0 + s1) + (s2 + s3)) as i16;
             }
             self.q8_k.push(BlockQ8K { d, qs, bsums });
         }
     }
-}
-
-#[inline]
-fn read_f16_le(bytes: &[u8], off: usize) -> f32 {
-    f16_to_f32(u16::from_le_bytes([bytes[off], bytes[off + 1]]))
 }
 
 #[inline]
@@ -210,125 +250,169 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
+#[inline(always)]
+fn unpack_q6_k_block(blk: &[u8; 210], dst: &mut [i8; 256]) {
+    let ql = &blk[0..128];
+    let qh = &blk[128..192];
+    for half in 0..2 {
+        let ql_h = &ql[half * 64..half * 64 + 64];
+        let qh_h = &qh[half * 32..half * 32 + 32];
+        let dst_h = &mut dst[half * 128..half * 128 + 128];
+        for l in 0..32 {
+            let hb = qh_h[l];
+            let a = ql_h[l];
+            let b = ql_h[l + 32];
+            dst_h[l] = (((a & 0xF) | ((hb & 3) << 4)) as i32 - 32) as i8;
+            dst_h[l + 32] = (((b & 0xF) | (((hb >> 2) & 3) << 4)) as i32 - 32) as i8;
+            dst_h[l + 64] = (((a >> 4) | (((hb >> 4) & 3) << 4)) as i32 - 32) as i8;
+            dst_h[l + 96] = (((b >> 4) | (((hb >> 6) & 3) << 4)) as i32 - 32) as i8;
+        }
+    }
+}
+
 /// Dequantizes a single row of `cols` elements from `row_bytes` into `out`.
 pub fn dequantize_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
     let cols = out.len();
+    if cols == 0 {
+        return;
+    }
+    if row_bytes.len() < ty.row_bytes(cols) {
+        out.fill(0.0);
+        return;
+    }
     match ty {
         GgmlType::F32 => {
-            for i in 0..cols {
-                let o = i * 4;
-                out[i] = f32::from_le_bytes([
-                    row_bytes[o],
-                    row_bytes[o + 1],
-                    row_bytes[o + 2],
-                    row_bytes[o + 3],
-                ]);
+            for (dst, src) in out.iter_mut().zip(row_bytes.as_chunks::<4>().0) {
+                *dst = f32::from_le_bytes(*src);
             }
         }
         GgmlType::F16 => {
-            for i in 0..cols {
-                out[i] = read_f16_le(row_bytes, i * 2);
+            for (dst, src) in out.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
+                *dst = f16_to_f32(u16::from_le_bytes(*src));
             }
         }
         GgmlType::Bf16 => {
-            for i in 0..cols {
-                let hi = u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]) as u32;
-                out[i] = f32::from_bits(hi << 16);
+            for (dst, src) in out.iter_mut().zip(row_bytes.as_chunks::<2>().0) {
+                *dst = f32::from_bits((u16::from_le_bytes(*src) as u32) << 16);
             }
         }
         GgmlType::Q8_0 => {
-            let nb = cols / 32;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 34..b * 34 + 34];
-                let d = read_f16_le(blk, 0);
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for i in 0..32 {
-                    dst[i] = d * (blk[2 + i] as i8 as f32);
+            for (blk, dst) in row_bytes
+                .as_chunks::<34>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                for (o, &q) in dst.iter_mut().zip(&blk[2..34]) {
+                    *o = d * (q as i8 as f32);
                 }
             }
         }
         GgmlType::Q4_0 => {
-            let nb = cols / 32;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 18..b * 18 + 18];
-                let d = read_f16_le(blk, 0);
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for i in 0..16 {
-                    let byte = blk[2 + i];
-                    dst[i] = d * ((byte & 0xF) as i32 - 8) as f32;
-                    dst[i + 16] = d * ((byte >> 4) as i32 - 8) as f32;
+            for (blk, dst) in row_bytes
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let (d_lo, d_hi) = dst.split_at_mut(16);
+                for ((o0, o1), &byte) in d_lo.iter_mut().zip(d_hi.iter_mut()).zip(&blk[2..18]) {
+                    *o0 = d * ((byte & 0xF) as i32 - 8) as f32;
+                    *o1 = d * ((byte >> 4) as i32 - 8) as f32;
                 }
             }
         }
         GgmlType::Q5_0 => {
-            let nb = cols / 32;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 22..b * 22 + 22];
-                let d = read_f16_le(blk, 0);
+            for (blk, dst) in row_bytes
+                .as_chunks::<22>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for j in 0..16 {
+                let (d_lo, d_hi) = dst.split_at_mut(16);
+                for (j, ((o0, o1), &byte)) in d_lo
+                    .iter_mut()
+                    .zip(d_hi.iter_mut())
+                    .zip(&blk[6..22])
+                    .enumerate()
+                {
                     let xh_0 = ((qh >> j) << 4) & 0x10;
                     let xh_1 = (qh >> (j + 12)) & 0x10;
-                    let byte = blk[6 + j] as u32;
-                    let x0 = ((byte & 0x0F) | xh_0) as i32 - 16;
-                    let x1 = ((byte >> 4) | xh_1) as i32 - 16;
-                    dst[j] = d * (x0 as f32);
-                    dst[j + 16] = d * (x1 as f32);
+                    let b = byte as u32;
+                    *o0 = d * (((b & 0x0F) | xh_0) as i32 - 16) as f32;
+                    *o1 = d * (((b >> 4) | xh_1) as i32 - 16) as f32;
                 }
             }
         }
         GgmlType::Q4K => {
-            let nb = cols / 256;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 144..b * 144 + 144];
-                let d = read_f16_le(blk, 0);
-                let dmin = read_f16_le(blk, 2);
+            for (blk, dst) in row_bytes
+                .as_chunks::<144>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
                 let scales = &blk[4..16];
-                let qs = &blk[16..144];
-                let dst = &mut out[b * 256..b * 256 + 256];
-                for j in 0..4 {
+                for (j, (q_slice, d64)) in blk[16..144]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<64>().0)
+                    .enumerate()
+                {
                     let (sc1, m1) = get_scale_min_k4(2 * j, scales);
                     let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
                     let d1 = d * (sc1 as f32);
                     let min1 = dmin * (m1 as f32);
                     let d2 = d * (sc2 as f32);
                     let min2 = dmin * (m2 as f32);
-                    let q_slice = &qs[j * 32..j * 32 + 32];
-                    let base = j * 64;
-                    for l in 0..32 {
-                        dst[base + l] = d1 * (q_slice[l] & 0xF) as f32 - min1;
-                        dst[base + 32 + l] = d2 * (q_slice[l] >> 4) as f32 - min2;
+                    let (d_lo, d_hi) = d64.split_at_mut(32);
+                    for ((o0, o1), &q) in d_lo.iter_mut().zip(d_hi.iter_mut()).zip(q_slice) {
+                        *o0 = d1 * (q & 0xF) as f32 - min1;
+                        *o1 = d2 * (q >> 4) as f32 - min2;
                     }
                 }
             }
         }
         GgmlType::Q5K => {
-            let nb = cols / 256;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 176..b * 176 + 176];
-                let d = read_f16_le(blk, 0);
-                let dmin = read_f16_le(blk, 2);
+            for (blk, dst) in row_bytes
+                .as_chunks::<176>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
                 let scales = &blk[4..16];
                 let qh = &blk[16..48];
-                let qs = &blk[48..176];
-                let dst = &mut out[b * 256..b * 256 + 256];
                 let mut u1 = 1u8;
                 let mut u2 = 2u8;
-                for j in 0..4 {
+                for (j, (q_slice, d64)) in blk[48..176]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<64>().0)
+                    .enumerate()
+                {
                     let (sc1, m1) = get_scale_min_k4(2 * j, scales);
                     let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
                     let d1 = d * (sc1 as f32);
                     let min1 = dmin * (m1 as f32);
                     let d2 = d * (sc2 as f32);
                     let min2 = dmin * (m2 as f32);
-                    let q_slice = &qs[j * 32..j * 32 + 32];
-                    let base = j * 64;
-                    for l in 0..32 {
-                        let h1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
-                        let h2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
-                        dst[base + l] = d1 * ((q_slice[l] & 0xF) + h1) as f32 - min1;
-                        dst[base + 32 + l] = d2 * ((q_slice[l] >> 4) + h2) as f32 - min2;
+                    let (d_lo, d_hi) = d64.split_at_mut(32);
+                    for (((o0, o1), &q), &hb) in
+                        d_lo.iter_mut().zip(d_hi.iter_mut()).zip(q_slice).zip(qh)
+                    {
+                        let h1 = if (hb & u1) != 0 { 16 } else { 0 };
+                        let h2 = if (hb & u2) != 0 { 16 } else { 0 };
+                        *o0 = d1 * ((q & 0xF) + h1) as f32 - min1;
+                        *o1 = d2 * ((q >> 4) + h2) as f32 - min2;
                     }
                     u1 <<= 2;
                     u2 <<= 2;
@@ -336,111 +420,149 @@ pub fn dequantize_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
             }
         }
         GgmlType::Q2K => {
-            let nb = cols / 256;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 84..b * 84 + 84];
+            for (blk, dst) in row_bytes
+                .as_chunks::<84>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0)
+            {
                 let sc = &blk[0..16];
-                let qs = &blk[16..80];
-                let d = read_f16_le(blk, 80);
-                let dmin = read_f16_le(blk, 82);
-                let dst = &mut out[b * 256..b * 256 + 256];
+                let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));
+                let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]]));
                 let mut is = 0usize;
-                let mut di = 0usize;
-                for half in 0..2 {
-                    let qh = &qs[half * 32..half * 32 + 32];
-                    for shift in (0..8).step_by(2) {
-                        let dl = d * (sc[is] & 0x0F) as f32;
-                        let ml = dmin * (sc[is] >> 4) as f32;
+                for (qh, dst_half) in blk[16..80]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<128>().0)
+                {
+                    let (qh0, qh1) = qh.split_at(16);
+                    for (shift, d32) in (0..8).step_by(2).zip(dst_half.as_chunks_mut::<32>().0) {
+                        let (d0, d1) = d32.split_at_mut(16);
+                        let dl0 = d * (sc[is] & 0x0F) as f32;
+                        let ml0 = dmin * (sc[is] >> 4) as f32;
                         is += 1;
-                        for l in 0..16 {
-                            dst[di + l] = dl * ((qh[l] >> shift) & 3) as f32 - ml;
+                        for (o, &q) in d0.iter_mut().zip(qh0) {
+                            *o = dl0 * ((q >> shift) & 3) as f32 - ml0;
                         }
-                        di += 16;
-                        let dl = d * (sc[is] & 0x0F) as f32;
-                        let ml = dmin * (sc[is] >> 4) as f32;
+                        let dl1 = d * (sc[is] & 0x0F) as f32;
+                        let ml1 = dmin * (sc[is] >> 4) as f32;
                         is += 1;
-                        for l in 0..16 {
-                            dst[di + l] = dl * ((qh[l + 16] >> shift) & 3) as f32 - ml;
+                        for (o, &q) in d1.iter_mut().zip(qh1) {
+                            *o = dl1 * ((q >> shift) & 3) as f32 - ml1;
                         }
-                        di += 16;
                     }
                 }
             }
         }
         GgmlType::Q6K => {
-            let nb = cols / 256;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 210..b * 210 + 210];
+            for (blk, dst) in row_bytes
+                .as_chunks::<210>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0)
+            {
                 let ql = &blk[0..128];
                 let qh = &blk[128..192];
                 let sc = &blk[192..208];
-                let d = read_f16_le(blk, 208);
-                let dst = &mut out[b * 256..b * 256 + 256];
-
-                for half in 0..2 {
-                    let ql_h = &ql[half * 64..half * 64 + 64];
-                    let qh_h = &qh[half * 32..half * 32 + 32];
-                    let sc_h = &sc[half * 8..half * 8 + 8];
-                    let base = half * 128;
-                    for l in 0..32 {
-                        let is = l / 16;
-                        let q1 = ((ql_h[l] & 0xF) | ((qh_h[l] & 3) << 4)) as i32 - 32;
-                        let q2 = ((ql_h[l + 32] & 0xF) | (((qh_h[l] >> 2) & 3) << 4)) as i32 - 32;
-                        let q3 = ((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i32 - 32;
-                        let q4 = ((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i32 - 32;
-                        dst[base + l] = d * (sc_h[is] as i8 as f32) * (q1 as f32);
-                        dst[base + l + 32] = d * (sc_h[is + 2] as i8 as f32) * (q2 as f32);
-                        dst[base + l + 64] = d * (sc_h[is + 4] as i8 as f32) * (q3 as f32);
-                        dst[base + l + 96] = d * (sc_h[is + 6] as i8 as f32) * (q4 as f32);
+                let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
+                for (((ql_h, qh_h), sc_h), dst_h) in ql
+                    .as_chunks::<64>()
+                    .0
+                    .iter()
+                    .zip(qh.as_chunks::<32>().0)
+                    .zip(sc.as_chunks::<8>().0)
+                    .zip(dst.as_chunks_mut::<128>().0)
+                {
+                    let (ql0, ql1) = ql_h.split_at(32);
+                    let (d01, d23) = dst_h.split_at_mut(64);
+                    let (d0, d1) = d01.split_at_mut(32);
+                    let (d2, d3) = d23.split_at_mut(32);
+                    // Hoist the 8 unique scales per half out of the 16-element inner loops.
+                    for is in 0..2usize {
+                        let off = is * 16;
+                        let s0 = d * (sc_h[is] as i8 as f32);
+                        let s1 = d * (sc_h[is + 2] as i8 as f32);
+                        let s2 = d * (sc_h[is + 4] as i8 as f32);
+                        let s3 = d * (sc_h[is + 6] as i8 as f32);
+                        let o0 = &mut d0[off..off + 16];
+                        let o1 = &mut d1[off..off + 16];
+                        let o2 = &mut d2[off..off + 16];
+                        let o3 = &mut d3[off..off + 16];
+                        let l0 = &ql0[off..off + 16];
+                        let l1 = &ql1[off..off + 16];
+                        let h = &qh_h[off..off + 16];
+                        for l in 0..16 {
+                            let hb = h[l];
+                            let a = l0[l];
+                            let b = l1[l];
+                            let q1 = ((a & 0xF) | ((hb & 3) << 4)) as i32 - 32;
+                            let q2 = ((b & 0xF) | (((hb >> 2) & 3) << 4)) as i32 - 32;
+                            let q3 = ((a >> 4) | (((hb >> 4) & 3) << 4)) as i32 - 32;
+                            let q4 = ((b >> 4) | (((hb >> 6) & 3) << 4)) as i32 - 32;
+                            o0[l] = s0 * (q1 as f32);
+                            o1[l] = s1 * (q2 as f32);
+                            o2[l] = s2 * (q3 as f32);
+                            o3[l] = s3 * (q4 as f32);
+                        }
                     }
                 }
             }
         }
         GgmlType::Iq4Nl => {
-            let nb = cols / 32;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 18..b * 18 + 18];
-                let d = read_f16_le(blk, 0);
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for i in 0..16 {
-                    let byte = blk[2 + i];
-                    dst[i] = d * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
-                    dst[i + 16] = d * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
+            for (blk, dst) in row_bytes
+                .as_chunks::<18>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let (d_lo, d_hi) = dst.split_at_mut(16);
+                for ((o0, o1), &byte) in d_lo.iter_mut().zip(d_hi.iter_mut()).zip(&blk[2..18]) {
+                    *o0 = d * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
+                    *o1 = d * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
                 }
             }
         }
         GgmlType::Mxfp4 => {
-            let nb = cols / 32;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 17..b * 17 + 17];
+            for (blk, dst) in row_bytes
+                .as_chunks::<17>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<32>().0)
+            {
                 let d = e8m0_to_fp32_half(blk[0]);
-                let dst = &mut out[b * 32..b * 32 + 32];
-                for i in 0..16 {
-                    let byte = blk[1 + i];
-                    dst[i] = d * (KVALUES_MXFP4[(byte & 0x0F) as usize] as f32);
-                    dst[i + 16] = d * (KVALUES_MXFP4[(byte >> 4) as usize] as f32);
+                let (d_lo, d_hi) = dst.split_at_mut(16);
+                for ((o0, o1), &byte) in d_lo.iter_mut().zip(d_hi.iter_mut()).zip(&blk[1..17]) {
+                    *o0 = d * (KVALUES_MXFP4[(byte & 0x0F) as usize] as f32);
+                    *o1 = d * (KVALUES_MXFP4[(byte >> 4) as usize] as f32);
                 }
             }
         }
         GgmlType::Iq4Xs => {
-            let nb = cols / 256;
-            for b in 0..nb {
-                let blk = &row_bytes[b * 136..b * 136 + 136];
-                let d = read_f16_le(blk, 0);
+            for (blk, dst) in row_bytes
+                .as_chunks::<136>()
+                .0
+                .iter()
+                .zip(out.as_chunks_mut::<256>().0)
+            {
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
                 let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
                 let scales_l = &blk[4..8];
-                let qs = &blk[8..136];
-                let dst = &mut out[b * 256..b * 256 + 256];
-                for ib in 0..8 {
+                for (ib, (q_slice, d32)) in blk[8..136]
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(dst.as_chunks_mut::<32>().0)
+                    .enumerate()
+                {
                     let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
                         | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
                     let dl = d * ((ls - 32) as f32);
-                    let q_slice = &qs[ib * 16..ib * 16 + 16];
-                    let base = ib * 32;
-                    for j in 0..16 {
-                        let byte = q_slice[j];
-                        dst[base + j] = dl * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
-                        dst[base + j + 16] = dl * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
+                    let (d_lo, d_hi) = d32.split_at_mut(16);
+                    for ((o0, o1), &byte) in d_lo.iter_mut().zip(d_hi.iter_mut()).zip(q_slice) {
+                        *o0 = dl * (KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32);
+                        *o1 = dl * (KVALUES_IQ4NL[(byte >> 4) as usize] as f32);
                     }
                 }
             }
@@ -452,34 +574,80 @@ pub fn dequantize_row(ty: GgmlType, row_bytes: &[u8], out: &mut [f32]) {
 }
 
 // ---------------------------------------------------------------------------
-// Scalar dot-product kernels (reference & fallback)
+// Scalar dot-product kernels (reference & portable auto-vectorizable fallback)
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn dot_q8_0_block_i32(qs: &[u8; 32], xqs: &[i8; 32]) -> i32 {
+    let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+    for (qc, xc) in qs.as_chunks::<4>().0.iter().zip(xqs.as_chunks::<4>().0) {
+        s0 += (qc[0] as i8 as i32) * (xc[0] as i32);
+        s1 += (qc[1] as i8 as i32) * (xc[1] as i32);
+        s2 += (qc[2] as i8 as i32) * (xc[2] as i32);
+        s3 += (qc[3] as i8 as i32) * (xc[3] as i32);
+    }
+    (s0 + s1) + (s2 + s3)
+}
 
 fn dot_q8_0_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 34..b * 34 + 34];
-        let dw = read_f16_le(blk, 0);
-        let mut isum = 0i32;
-        for i in 0..32 {
-            isum += (blk[2 + i] as i8 as i32) * (xb.qs[i] as i32);
+    for (blk, xb) in w_row.as_chunks::<34>().0.iter().zip(x_q) {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let (mut s0, mut s1, mut s2, mut s3) = (0i32, 0i32, 0i32, 0i32);
+        for (qc, xc) in blk[2..34]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(xb.qs.as_chunks::<4>().0)
+        {
+            s0 += (qc[0] as i8 as i32) * (xc[0] as i32);
+            s1 += (qc[1] as i8 as i32) * (xc[1] as i32);
+            s2 += (qc[2] as i8 as i32) * (xc[2] as i32);
+            s3 += (qc[3] as i8 as i32) * (xc[3] as i32);
         }
-        sum += (dw * xb.d) * (isum as f32);
+        sum += (dw * xb.d) * (((s0 + s1) + (s2 + s3)) as f32);
     }
     sum
 }
 
+fn matvec4_q8_0_scalar(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x_q: &[BlockQ8_0]) -> [f32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for ((((b0, b1), b2), b3), xb) in w0
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(w1.as_chunks::<34>().0)
+        .zip(w2.as_chunks::<34>().0)
+        .zip(w3.as_chunks::<34>().0)
+        .zip(x_q)
+    {
+        let dx = xb.d;
+        let q0: &[u8; 32] = b0[2..34].try_into().unwrap();
+        let q1: &[u8; 32] = b1[2..34].try_into().unwrap();
+        let q2: &[u8; 32] = b2[2..34].try_into().unwrap();
+        let q3: &[u8; 32] = b3[2..34].try_into().unwrap();
+        a0 += (f16_to_f32(u16::from_le_bytes([b0[0], b0[1]])) * dx)
+            * (dot_q8_0_block_i32(q0, &xb.qs) as f32);
+        a1 += (f16_to_f32(u16::from_le_bytes([b1[0], b1[1]])) * dx)
+            * (dot_q8_0_block_i32(q1, &xb.qs) as f32);
+        a2 += (f16_to_f32(u16::from_le_bytes([b2[0], b2[1]])) * dx)
+            * (dot_q8_0_block_i32(q2, &xb.qs) as f32);
+        a3 += (f16_to_f32(u16::from_le_bytes([b3[0], b3[1]])) * dx)
+            * (dot_q8_0_block_i32(q3, &xb.qs) as f32);
+    }
+    [a0, a1, a2, a3]
+}
+
 fn dot_q4_0_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 18..b * 18 + 18];
-        let dw = read_f16_le(blk, 0);
+    for (blk, xb) in w_row.as_chunks::<18>().0.iter().zip(x_q) {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let (x_lo, x_hi) = xb.qs.split_at(16);
         let mut isum = 0i32;
-        for i in 0..16 {
-            let byte = blk[2 + i];
+        for ((&byte, &xl), &xh) in blk[2..18].iter().zip(x_lo).zip(x_hi) {
             let lo = (byte & 0xF) as i32 - 8;
             let hi = (byte >> 4) as i32 - 8;
-            isum += lo * (xb.qs[i] as i32) + hi * (xb.qs[i + 16] as i32);
+            isum += lo * (xl as i32) + hi * (xh as i32);
         }
         sum += (dw * xb.d) * (isum as f32);
     }
@@ -488,111 +656,137 @@ fn dot_q4_0_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
 
 fn dot_q2_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 84..b * 84 + 84];
+    for (blk, xb) in w_row.as_chunks::<84>().0.iter().zip(x_q) {
         let sc = &blk[0..16];
-        let qs = &blk[16..80];
-        let d = read_f16_le(blk, 80) * xb.d;
-        let dmin = read_f16_le(blk, 82) * xb.d;
+        let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]])) * xb.d;
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[82], blk[83]])) * xb.d;
 
         let mut isum = 0i32;
         let mut min_sum = 0i32;
         let mut is = 0usize;
-        let mut xi = 0usize;
-        for half in 0..2 {
-            let qh = &qs[half * 32..half * 32 + 32];
+        let mut x_chunks = xb.qs.as_chunks::<16>().0.iter();
+        for qh in blk[16..80].as_chunks::<32>().0 {
+            let (qh0, qh1) = qh.split_at(16);
             for shift in (0..8).step_by(2) {
                 let s0 = (sc[is] & 0x0F) as i32;
                 let m0 = (sc[is] >> 4) as i32;
                 min_sum += m0 * (xb.bsums[is] as i32);
+                let x0 = x_chunks.next().unwrap();
                 let mut acc0 = 0i32;
-                for l in 0..16 {
-                    acc0 += ((qh[l] >> shift) & 3) as i32 * (xb.qs[xi + l] as i32);
+                for (&q, &xv) in qh0.iter().zip(x0) {
+                    acc0 += ((q >> shift) & 3) as i32 * (xv as i32);
                 }
                 isum += s0 * acc0;
                 is += 1;
-                xi += 16;
 
                 let s1 = (sc[is] & 0x0F) as i32;
                 let m1 = (sc[is] >> 4) as i32;
                 min_sum += m1 * (xb.bsums[is] as i32);
+                let x1 = x_chunks.next().unwrap();
                 let mut acc1 = 0i32;
-                for l in 0..16 {
-                    acc1 += ((qh[l + 16] >> shift) & 3) as i32 * (xb.qs[xi + l] as i32);
+                for (&q, &xv) in qh1.iter().zip(x1) {
+                    acc1 += ((q >> shift) & 3) as i32 * (xv as i32);
                 }
                 isum += s1 * acc1;
                 is += 1;
-                xi += 16;
             }
         }
         sum += d * (isum as f32) - dmin * (min_sum as f32);
     }
     sum
+}
+
+#[inline]
+fn dot_q4_k_block_scalar(blk: &[u8; 144], xb: &BlockQ8K) -> f32 {
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * xb.d;
+    let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) * xb.d;
+    let scales = &blk[4..16];
+
+    let mut isum = 0i32;
+    let mut min_sum = 0i32;
+    for (j, (q_slice, x64)) in blk[16..144]
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(xb.qs.as_chunks::<64>().0)
+        .enumerate()
+    {
+        let (sc1, m1) = get_scale_min_k4(2 * j, scales);
+        let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
+        min_sum += (m1 as i32) * (xb.bsums[4 * j] as i32 + xb.bsums[4 * j + 1] as i32);
+        min_sum += (m2 as i32) * (xb.bsums[4 * j + 2] as i32 + xb.bsums[4 * j + 3] as i32);
+
+        let (x1, x2) = x64.split_at(32);
+        let mut s1 = 0i32;
+        let mut s2 = 0i32;
+        for ((&q, &a), &b) in q_slice.iter().zip(x1).zip(x2) {
+            s1 += (q & 0xF) as i32 * (a as i32);
+            s2 += (q >> 4) as i32 * (b as i32);
+        }
+        isum += (sc1 as i32) * s1 + (sc2 as i32) * s2;
+    }
+    d * (isum as f32) - dmin * (min_sum as f32)
 }
 
 fn dot_q4_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 144..b * 144 + 144];
-        let d = read_f16_le(blk, 0) * xb.d;
-        let dmin = read_f16_le(blk, 2) * xb.d;
-        let scales = &blk[4..16];
-        let qs = &blk[16..144];
-
-        let mut isum = 0i32;
-        let mut min_sum = 0i32;
-        for j in 0..4 {
-            let (sc1, m1) = get_scale_min_k4(2 * j, scales);
-            let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
-            min_sum += (m1 as i32) * (xb.bsums[4 * j] as i32 + xb.bsums[4 * j + 1] as i32);
-            min_sum += (m2 as i32) * (xb.bsums[4 * j + 2] as i32 + xb.bsums[4 * j + 3] as i32);
-
-            let q_slice = &qs[j * 32..j * 32 + 32];
-            let x1 = &xb.qs[j * 64..j * 64 + 32];
-            let x2 = &xb.qs[j * 64 + 32..j * 64 + 64];
-            let mut s1 = 0i32;
-            let mut s2 = 0i32;
-            for l in 0..32 {
-                s1 += (q_slice[l] & 0xF) as i32 * (x1[l] as i32);
-                s2 += (q_slice[l] >> 4) as i32 * (x2[l] as i32);
-            }
-            isum += (sc1 as i32) * s1 + (sc2 as i32) * s2;
-        }
-        sum += d * (isum as f32) - dmin * (min_sum as f32);
+    for (blk, xb) in w_row.as_chunks::<144>().0.iter().zip(x_q) {
+        sum += dot_q4_k_block_scalar(blk, xb);
     }
     sum
 }
 
+fn matvec4_q4_k_scalar(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x_q: &[BlockQ8K]) -> [f32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for ((((b0, b1), b2), b3), xb) in w0
+        .as_chunks::<144>()
+        .0
+        .iter()
+        .zip(w1.as_chunks::<144>().0)
+        .zip(w2.as_chunks::<144>().0)
+        .zip(w3.as_chunks::<144>().0)
+        .zip(x_q)
+    {
+        a0 += dot_q4_k_block_scalar(b0, xb);
+        a1 += dot_q4_k_block_scalar(b1, xb);
+        a2 += dot_q4_k_block_scalar(b2, xb);
+        a3 += dot_q4_k_block_scalar(b3, xb);
+    }
+    [a0, a1, a2, a3]
+}
+
 fn dot_q5_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 176..b * 176 + 176];
-        let d = read_f16_le(blk, 0) * xb.d;
-        let dmin = read_f16_le(blk, 2) * xb.d;
+    for (blk, xb) in w_row.as_chunks::<176>().0.iter().zip(x_q) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * xb.d;
+        let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) * xb.d;
         let scales = &blk[4..16];
         let qh = &blk[16..48];
-        let qs = &blk[48..176];
 
         let mut isum = 0i32;
         let mut min_sum = 0i32;
         let mut u1 = 1u8;
         let mut u2 = 2u8;
-        for j in 0..4 {
+        for (j, (q_slice, x64)) in blk[48..176]
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .zip(xb.qs.as_chunks::<64>().0)
+            .enumerate()
+        {
             let (sc1, m1) = get_scale_min_k4(2 * j, scales);
             let (sc2, m2) = get_scale_min_k4(2 * j + 1, scales);
             min_sum += (m1 as i32) * (xb.bsums[4 * j] as i32 + xb.bsums[4 * j + 1] as i32);
             min_sum += (m2 as i32) * (xb.bsums[4 * j + 2] as i32 + xb.bsums[4 * j + 3] as i32);
 
-            let q_slice = &qs[j * 32..j * 32 + 32];
-            let x1 = &xb.qs[j * 64..j * 64 + 32];
-            let x2 = &xb.qs[j * 64 + 32..j * 64 + 64];
+            let (x1, x2) = x64.split_at(32);
             let mut s1 = 0i32;
             let mut s2 = 0i32;
-            for l in 0..32 {
-                let h1 = if (qh[l] & u1) != 0 { 16 } else { 0 };
-                let h2 = if (qh[l] & u2) != 0 { 16 } else { 0 };
-                s1 += ((q_slice[l] & 0xF) + h1) as i32 * (x1[l] as i32);
-                s2 += ((q_slice[l] >> 4) + h2) as i32 * (x2[l] as i32);
+            for (((&q, &hb), &a), &b) in q_slice.iter().zip(qh).zip(x1).zip(x2) {
+                let h1 = if (hb & u1) != 0 { 16 } else { 0 };
+                let h2 = if (hb & u2) != 0 { 16 } else { 0 };
+                s1 += ((q & 0xF) + h1) as i32 * (a as i32);
+                s2 += ((q >> 4) + h2) as i32 * (b as i32);
             }
             isum += (sc1 as i32) * s1 + (sc2 as i32) * s2;
             u1 <<= 2;
@@ -603,119 +797,228 @@ fn dot_q5_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     sum
 }
 
+// Two-pass contiguous Q6_K x Q8_K block dot: pure 8-bit unpack into L1 stack followed by
+// bounds-check-free 16-element contiguous i8*i8 dot loops so LLVM emits NEON sdot / SIMD.
+#[inline]
+fn dot_q6_k_block_scalar(blk: &[u8; 210], xb: &BlockQ8K) -> f32 {
+    let sc = &blk[192..208];
+    let d = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]])) * xb.d;
+    let mut q_unpacked = [0i8; 256];
+    unpack_q6_k_block(blk, &mut q_unpacked);
+
+    let mut isum = 0i32;
+    for j in 0..16 {
+        let qg = &q_unpacked[j * 16..j * 16 + 16];
+        let xg = &xb.qs[j * 16..j * 16 + 16];
+        let mut sg = 0i32;
+        for l in 0..16 {
+            sg += (qg[l] as i32) * (xg[l] as i32);
+        }
+        isum += (sc[j] as i8 as i32) * sg;
+    }
+    d * (isum as f32)
+}
+
 fn dot_q6_k_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 210..b * 210 + 210];
-        let ql = &blk[0..128];
-        let qh = &blk[128..192];
-        let sc = &blk[192..208];
-        let d = read_f16_le(blk, 208) * xb.d;
-
-        let mut q_unpacked = [0i8; 256];
-        for half in 0..2 {
-            let ql_h = &ql[half * 64..half * 64 + 64];
-            let qh_h = &qh[half * 32..half * 32 + 32];
-            let base = half * 128;
-            for l in 0..32 {
-                q_unpacked[base + l] = ((ql_h[l] & 0xF) | ((qh_h[l] & 3) << 4)) as i8 - 32;
-                q_unpacked[base + l + 32] =
-                    ((ql_h[l + 32] & 0xF) | (((qh_h[l] >> 2) & 3) << 4)) as i8 - 32;
-                q_unpacked[base + l + 64] =
-                    ((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i8 - 32;
-                q_unpacked[base + l + 96] =
-                    ((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i8 - 32;
-            }
-        }
-
-        let mut isum = 0i32;
-        for g in 0..16 {
-            let qg = &q_unpacked[g * 16..g * 16 + 16];
-            let xg = &xb.qs[g * 16..g * 16 + 16];
-            let mut sg = 0i32;
-            for l in 0..16 {
-                sg += (qg[l] as i32) * (xg[l] as i32);
-            }
-            isum += (sc[g] as i8 as i32) * sg;
-        }
-        sum += d * (isum as f32);
+    for (blk, xb) in w_row.as_chunks::<210>().0.iter().zip(x_q) {
+        sum += dot_q6_k_block_scalar(blk, xb);
     }
     sum
 }
 
 fn dot_f32_scalar(w_row: &[u8], x: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (i, &xv) in x.iter().enumerate() {
-        let o = i * 4;
-        let w = f32::from_le_bytes([w_row[o], w_row[o + 1], w_row[o + 2], w_row[o + 3]]);
-        sum += w * xv;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let len = x.len().min(w_row.len() / 4);
+    let (wc, wr) = w_row[..len * 4].as_chunks::<16>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    for (w4, x4) in wc.iter().zip(xc) {
+        s0 += f32::from_le_bytes([w4[0], w4[1], w4[2], w4[3]]) * x4[0];
+        s1 += f32::from_le_bytes([w4[4], w4[5], w4[6], w4[7]]) * x4[1];
+        s2 += f32::from_le_bytes([w4[8], w4[9], w4[10], w4[11]]) * x4[2];
+        s3 += f32::from_le_bytes([w4[12], w4[13], w4[14], w4[15]]) * x4[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (w1, &xv) in wr.as_chunks::<4>().0.iter().zip(xr) {
+        sum += f32::from_le_bytes(*w1) * xv;
     }
     sum
 }
 
+fn matvec4_f32_scalar(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x: &[f32]) -> [f32; 4] {
+    let len = x
+        .len()
+        .min(w0.len() / 4)
+        .min(w1.len() / 4)
+        .min(w2.len() / 4)
+        .min(w3.len() / 4);
+    let mut a0 = [0.0f32; 4];
+    let mut a1 = [0.0f32; 4];
+    let mut a2 = [0.0f32; 4];
+    let mut a3 = [0.0f32; 4];
+    let (c0, r0) = w0[..len * 4].as_chunks::<16>();
+    let (c1, r1) = w1[..len * 4].as_chunks::<16>();
+    let (c2, r2) = w2[..len * 4].as_chunks::<16>();
+    let (c3, r3) = w3[..len * 4].as_chunks::<16>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    for ((((b0, b1), b2), b3), x4) in c0.iter().zip(c1).zip(c2).zip(c3).zip(xc) {
+        for j in 0..4 {
+            let o = j * 4;
+            let xv = x4[j];
+            a0[j] += f32::from_le_bytes([b0[o], b0[o + 1], b0[o + 2], b0[o + 3]]) * xv;
+            a1[j] += f32::from_le_bytes([b1[o], b1[o + 1], b1[o + 2], b1[o + 3]]) * xv;
+            a2[j] += f32::from_le_bytes([b2[o], b2[o + 1], b2[o + 2], b2[o + 3]]) * xv;
+            a3[j] += f32::from_le_bytes([b3[o], b3[o + 1], b3[o + 2], b3[o + 3]]) * xv;
+        }
+    }
+    let mut s0 = (a0[0] + a0[1]) + (a0[2] + a0[3]);
+    let mut s1 = (a1[0] + a1[1]) + (a1[2] + a1[3]);
+    let mut s2 = (a2[0] + a2[1]) + (a2[2] + a2[3]);
+    let mut s3 = (a3[0] + a3[1]) + (a3[2] + a3[3]);
+    for ((((b0, b1), b2), b3), &xv) in r0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(r1.as_chunks::<4>().0)
+        .zip(r2.as_chunks::<4>().0)
+        .zip(r3.as_chunks::<4>().0)
+        .zip(xr)
+    {
+        s0 += f32::from_le_bytes(*b0) * xv;
+        s1 += f32::from_le_bytes(*b1) * xv;
+        s2 += f32::from_le_bytes(*b2) * xv;
+        s3 += f32::from_le_bytes(*b3) * xv;
+    }
+    [s0, s1, s2, s3]
+}
+
 fn dot_f16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (i, &xv) in x.iter().enumerate() {
-        sum += read_f16_le(w_row, i * 2) * xv;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let len = x.len().min(w_row.len() / 2);
+    let (wc, wr) = w_row[..len * 2].as_chunks::<8>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    for (w4, x4) in wc.iter().zip(xc) {
+        s0 += f16_to_f32(u16::from_le_bytes([w4[0], w4[1]])) * x4[0];
+        s1 += f16_to_f32(u16::from_le_bytes([w4[2], w4[3]])) * x4[1];
+        s2 += f16_to_f32(u16::from_le_bytes([w4[4], w4[5]])) * x4[2];
+        s3 += f16_to_f32(u16::from_le_bytes([w4[6], w4[7]])) * x4[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (w1, &xv) in wr.as_chunks::<2>().0.iter().zip(xr) {
+        sum += f16_to_f32(u16::from_le_bytes(*w1)) * xv;
     }
     sum
+}
+
+#[inline]
+fn dot_iq4_nl_block_scalar(blk: &[u8; 18], xb: &BlockQ8_0) -> f32 {
+    let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let (x_lo, x_hi) = xb.qs.split_at(16);
+    let mut isum = 0i32;
+    for ((&byte, &xl), &xh) in blk[2..18].iter().zip(x_lo).zip(x_hi) {
+        let q0 = KVALUES_IQ4NL[(byte & 0x0F) as usize] as i32;
+        let q1 = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
+        isum += q0 * (xl as i32) + q1 * (xh as i32);
+    }
+    (dw * xb.d) * (isum as f32)
 }
 
 fn dot_iq4_nl_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 18..b * 18 + 18];
-        let dw = read_f16_le(blk, 0);
-        let mut isum = 0i32;
-        for i in 0..16 {
-            let byte = blk[2 + i];
-            let q0 = KVALUES_IQ4NL[(byte & 0x0F) as usize] as i32;
-            let q1 = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
-            isum += q0 * (xb.qs[i] as i32) + q1 * (xb.qs[i + 16] as i32);
-        }
-        sum += (dw * xb.d) * (isum as f32);
+    for (blk, xb) in w_row.as_chunks::<18>().0.iter().zip(x_q) {
+        sum += dot_iq4_nl_block_scalar(blk, xb);
     }
     sum
+}
+
+fn matvec4_iq4_nl_scalar(
+    w0: &[u8],
+    w1: &[u8],
+    w2: &[u8],
+    w3: &[u8],
+    x_q: &[BlockQ8_0],
+) -> [f32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for ((((b0, b1), b2), b3), xb) in w0
+        .as_chunks::<18>()
+        .0
+        .iter()
+        .zip(w1.as_chunks::<18>().0)
+        .zip(w2.as_chunks::<18>().0)
+        .zip(w3.as_chunks::<18>().0)
+        .zip(x_q)
+    {
+        a0 += dot_iq4_nl_block_scalar(b0, xb);
+        a1 += dot_iq4_nl_block_scalar(b1, xb);
+        a2 += dot_iq4_nl_block_scalar(b2, xb);
+        a3 += dot_iq4_nl_block_scalar(b3, xb);
+    }
+    [a0, a1, a2, a3]
+}
+
+#[inline]
+fn dot_mxfp4_block_scalar(blk: &[u8; 17], xb: &BlockQ8_0) -> f32 {
+    let dw = e8m0_to_fp32_half(blk[0]);
+    let (x_lo, x_hi) = xb.qs.split_at(16);
+    let mut isum = 0i32;
+    for ((&byte, &xl), &xh) in blk[1..17].iter().zip(x_lo).zip(x_hi) {
+        let q0 = KVALUES_MXFP4[(byte & 0x0F) as usize] as i32;
+        let q1 = KVALUES_MXFP4[(byte >> 4) as usize] as i32;
+        isum += q0 * (xl as i32) + q1 * (xh as i32);
+    }
+    (dw * xb.d) * (isum as f32)
 }
 
 fn dot_mxfp4_q8_0_scalar(w_row: &[u8], x_q: &[BlockQ8_0]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 17..b * 17 + 17];
-        let dw = e8m0_to_fp32_half(blk[0]);
-        let mut isum = 0i32;
-        for i in 0..16 {
-            let byte = blk[1 + i];
-            let q0 = KVALUES_MXFP4[(byte & 0x0F) as usize] as i32;
-            let q1 = KVALUES_MXFP4[(byte >> 4) as usize] as i32;
-            isum += q0 * (xb.qs[i] as i32) + q1 * (xb.qs[i + 16] as i32);
-        }
-        sum += (dw * xb.d) * (isum as f32);
+    for (blk, xb) in w_row.as_chunks::<17>().0.iter().zip(x_q) {
+        sum += dot_mxfp4_block_scalar(blk, xb);
     }
     sum
 }
 
+fn matvec4_mxfp4_scalar(w0: &[u8], w1: &[u8], w2: &[u8], w3: &[u8], x_q: &[BlockQ8_0]) -> [f32; 4] {
+    let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for ((((b0, b1), b2), b3), xb) in w0
+        .as_chunks::<17>()
+        .0
+        .iter()
+        .zip(w1.as_chunks::<17>().0)
+        .zip(w2.as_chunks::<17>().0)
+        .zip(w3.as_chunks::<17>().0)
+        .zip(x_q)
+    {
+        a0 += dot_mxfp4_block_scalar(b0, xb);
+        a1 += dot_mxfp4_block_scalar(b1, xb);
+        a2 += dot_mxfp4_block_scalar(b2, xb);
+        a3 += dot_mxfp4_block_scalar(b3, xb);
+    }
+    [a0, a1, a2, a3]
+}
+
 fn dot_iq4_xs_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
     let mut sum = 0.0f32;
-    for (b, xb) in x_q.iter().enumerate() {
-        let blk = &w_row[b * 136..b * 136 + 136];
-        let d = read_f16_le(blk, 0) * xb.d;
+    for (blk, xb) in w_row.as_chunks::<136>().0.iter().zip(x_q) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * xb.d;
         let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
         let scales_l = &blk[4..8];
-        let qs = &blk[8..136];
         let mut bsum = 0i32;
-        for ib in 0..8 {
+        for (ib, (q_slice, x32)) in blk[8..136]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(xb.qs.as_chunks::<32>().0)
+            .enumerate()
+        {
             let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
                 | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
             let dl = ls - 32;
-            let q_slice = &qs[ib * 16..ib * 16 + 16];
-            let x_base = ib * 32;
+            let (x_lo, x_hi) = x32.split_at(16);
             let mut isum = 0i32;
-            for j in 0..16 {
-                let byte = q_slice[j];
+            for ((&byte, &xl), &xh) in q_slice.iter().zip(x_lo).zip(x_hi) {
                 let q0 = KVALUES_IQ4NL[(byte & 0x0F) as usize] as i32;
                 let q1 = KVALUES_IQ4NL[(byte >> 4) as usize] as i32;
-                isum += q0 * (xb.qs[x_base + j] as i32) + q1 * (xb.qs[x_base + j + 16] as i32);
+                isum += q0 * (xl as i32) + q1 * (xh as i32);
             }
             bsum += dl * isum;
         }
@@ -725,10 +1028,19 @@ fn dot_iq4_xs_q8_k_scalar(w_row: &[u8], x_q: &[BlockQ8K]) -> f32 {
 }
 
 fn dot_bf16_scalar(w_row: &[u8], x: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (i, &xv) in x.iter().enumerate() {
-        let hi = u16::from_le_bytes([w_row[i * 2], w_row[i * 2 + 1]]) as u32;
-        sum += f32::from_bits(hi << 16) * xv;
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let len = x.len().min(w_row.len() / 2);
+    let (wc, wr) = w_row[..len * 2].as_chunks::<8>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    for (w4, x4) in wc.iter().zip(xc) {
+        s0 += f32::from_bits((u16::from_le_bytes([w4[0], w4[1]]) as u32) << 16) * x4[0];
+        s1 += f32::from_bits((u16::from_le_bytes([w4[2], w4[3]]) as u32) << 16) * x4[1];
+        s2 += f32::from_bits((u16::from_le_bytes([w4[4], w4[5]]) as u32) << 16) * x4[2];
+        s3 += f32::from_bits((u16::from_le_bytes([w4[6], w4[7]]) as u32) << 16) * x4[3];
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for (w1, &xv) in wr.as_chunks::<2>().0.iter().zip(xr) {
+        sum += f32::from_bits((u16::from_le_bytes(*w1) as u32) << 16) * xv;
     }
     sum
 }
@@ -739,12 +1051,10 @@ fn dot_q4_k_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8K]], out: &mut [f32]) {
     let batch = x_qs.len();
     out[..batch].fill(0.0);
     let nb = x_qs[0].len();
-    for b in 0..nb {
-        let blk = &w_row[b * 144..b * 144 + 144];
-        let dw = read_f16_le(blk, 0);
-        let dmin_w = read_f16_le(blk, 2);
+    for (b, blk) in w_row.as_chunks::<144>().0.iter().take(nb).enumerate() {
+        let dw = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin_w = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
         let scales = &blk[4..16];
-        let qs = &blk[16..144];
 
         let mut sc = [0i32; 8];
         let mut mn = [0i32; 8];
@@ -756,8 +1066,7 @@ fn dot_q4_k_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8K]], out: &mut [f32]) {
 
         let mut q_lo = [[0u8; 32]; 4];
         let mut q_hi = [[0u8; 32]; 4];
-        for j in 0..4 {
-            let q_slice = &qs[j * 32..j * 32 + 32];
+        for (j, q_slice) in blk[16..144].as_chunks::<32>().0.iter().enumerate() {
             for l in 0..32 {
                 q_lo[j][l] = q_slice[l] & 0x0F;
                 q_hi[j][l] = q_slice[l] >> 4;
@@ -768,11 +1077,10 @@ fn dot_q4_k_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8K]], out: &mut [f32]) {
             let xb = &x_qs[t][b];
             let mut isum = 0i32;
             let mut min_sum = 0i32;
-            for j in 0..4 {
+            for (j, x64) in xb.qs.as_chunks::<64>().0.iter().enumerate() {
                 min_sum += mn[2 * j] * (xb.bsums[4 * j] as i32 + xb.bsums[4 * j + 1] as i32)
                     + mn[2 * j + 1] * (xb.bsums[4 * j + 2] as i32 + xb.bsums[4 * j + 3] as i32);
-                let x1 = &xb.qs[j * 64..j * 64 + 32];
-                let x2 = &xb.qs[j * 64 + 32..j * 64 + 64];
+                let (x1, x2) = x64.split_at(32);
                 let ql = &q_lo[j];
                 let qh = &q_hi[j];
                 let mut s1 = 0i32;
@@ -794,46 +1102,32 @@ fn dot_q6_k_batch_scalar(w_row: &[u8], x_qs: &[&[BlockQ8K]], out: &mut [f32]) {
     let batch = x_qs.len();
     out[..batch].fill(0.0);
     let nb = x_qs[0].len();
-    for b in 0..nb {
-        let blk = &w_row[b * 210..b * 210 + 210];
-        let ql = &blk[0..128];
-        let qh = &blk[128..192];
+    let mut q_unpacked = [0i8; 256];
+    for (b, blk) in w_row.as_chunks::<210>().0.iter().take(nb).enumerate() {
         let sc = &blk[192..208];
-        let dw = read_f16_le(blk, 208);
+        let dw = f16_to_f32(u16::from_le_bytes([blk[208], blk[209]]));
 
         let mut sc_i32 = [0i32; 16];
-        for g in 0..16 {
-            sc_i32[g] = sc[g] as i8 as i32;
+        for (dst, &s) in sc_i32.iter_mut().zip(sc) {
+            *dst = s as i8 as i32;
         }
-
-        let mut q_unpacked = [0i8; 256];
-        for half in 0..2 {
-            let ql_h = &ql[half * 64..half * 64 + 64];
-            let qh_h = &qh[half * 32..half * 32 + 32];
-            let base = half * 128;
-            for l in 0..32 {
-                let q1 = ((ql_h[l] & 0xF) | ((qh_h[l] & 3) << 4)) as i8 - 32;
-                let q2 = ((ql_h[l + 32] & 0xF) | (((qh_h[l] >> 2) & 3) << 4)) as i8 - 32;
-                let q3 = ((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 3) << 4)) as i8 - 32;
-                let q4 = ((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 3) << 4)) as i8 - 32;
-                q_unpacked[base + l] = q1;
-                q_unpacked[base + l + 32] = q2;
-                q_unpacked[base + l + 64] = q3;
-                q_unpacked[base + l + 96] = q4;
-            }
-        }
+        unpack_q6_k_block(blk, &mut q_unpacked);
 
         for t in 0..batch {
             let xb = &x_qs[t][b];
             let mut isum = 0i32;
-            for g in 0..16 {
-                let qg = &q_unpacked[g * 16..g * 16 + 16];
-                let xg = &xb.qs[g * 16..g * 16 + 16];
+            for ((qg, xg), &s) in q_unpacked
+                .as_chunks::<16>()
+                .0
+                .iter()
+                .zip(xb.qs.as_chunks::<16>().0)
+                .zip(&sc_i32)
+            {
                 let mut sg = 0i32;
                 for l in 0..16 {
                     sg += (qg[l] as i32) * (xg[l] as i32);
                 }
-                isum += sc_i32[g] * sg;
+                isum += s * sg;
             }
             out[t] += (dw * xb.d) * (isum as f32);
         }
@@ -850,7 +1144,7 @@ mod simd_x86 {
     use core::arch::x86_64::*;
 
     use super::{
-        BlockQ8K, BlockQ8_0, KVALUES_IQ4NL, KVALUES_MXFP4, QuantInput, e8m0_to_fp32_half,
+        BlockQ8_0, BlockQ8K, KVALUES_IQ4NL, KVALUES_MXFP4, QuantInput, e8m0_to_fp32_half,
         get_scale_min_k4,
     };
 
@@ -959,7 +1253,6 @@ mod simd_x86 {
         _mm_cvtss_f32(_mm_add_ss(s2, sh2))
     }
 
-    /// 32x u8 * i8 -> 8x i32 using AVX2 (vpmaddubsw + vpmaddwd).
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn dot_u8_i8_avx2(u: __m256i, s: __m256i, ones: __m256i) -> __m256i {
@@ -967,8 +1260,6 @@ mod simd_x86 {
         _mm256_madd_epi16(p16, ones)
     }
 
-    /// 32x u8 * i8 -> accumulate into 8x i32 using AVX-VNNI VEX `vpdpbusd`
-    /// (single instruction on Alder Lake i5-12400, zero i16 saturation!).
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn dpbusd_vnni(mut acc: __m256i, u: __m256i, s: __m256i) -> __m256i {
@@ -1226,8 +1517,14 @@ mod simd_x86 {
                         let (s_lo, s_hi) = if use_vnni {
                             let z = _mm256_setzero_si256();
                             (
-                                _mm256_mullo_epi32(dpbusd_vnni(z, q_lo, x_lo), _mm256_set1_epi32(sc[$r][2 * j])),
-                                _mm256_mullo_epi32(dpbusd_vnni(z, q_hi, x_hi), _mm256_set1_epi32(sc[$r][2 * j + 1])),
+                                _mm256_mullo_epi32(
+                                    dpbusd_vnni(z, q_lo, x_lo),
+                                    _mm256_set1_epi32(sc[$r][2 * j]),
+                                ),
+                                _mm256_mullo_epi32(
+                                    dpbusd_vnni(z, q_hi, x_hi),
+                                    _mm256_set1_epi32(sc[$r][2 * j + 1]),
+                                ),
                             )
                         } else {
                             // max |q * x * 2| = 2 * 15 * 128 = 3,840, well within signed i16 range.
@@ -1236,7 +1533,10 @@ mod simd_x86 {
                             let p16_hi = _mm256_maddubs_epi16(q_hi, x_hi);
                             (
                                 _mm256_madd_epi16(p16_lo, _mm256_set1_epi16(sc[$r][2 * j] as i16)),
-                                _mm256_madd_epi16(p16_hi, _mm256_set1_epi16(sc[$r][2 * j + 1] as i16)),
+                                _mm256_madd_epi16(
+                                    p16_hi,
+                                    _mm256_set1_epi16(sc[$r][2 * j + 1] as i16),
+                                ),
                             )
                         };
                         $iacc = _mm256_add_epi32($iacc, _mm256_add_epi32(s_lo, s_hi));
@@ -1409,16 +1709,31 @@ mod simd_x86 {
         let d = f16_bits_to_f32((blk.add(208) as *const u16).read_unaligned());
         let sc_bytes = _mm_loadu_si128(sc_base as *const __m128i);
         let sc16 = _mm256_cvtepi8_epi16(sc_bytes);
-        let mut iacc = _mm256_sub_epi32(_mm256_setzero_si256(), _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc16, bs16)));
+        let mut iacc = _mm256_sub_epi32(
+            _mm256_setzero_si256(),
+            _mm256_slli_epi32::<5>(_mm256_madd_epi16(sc16, bs16)),
+        );
         for half in 0..2usize {
             let ql0 = _mm256_loadu_si256(ql_base.add(half * 64) as *const __m256i);
             let ql1 = _mm256_loadu_si256(ql_base.add(half * 64 + 32) as *const __m256i);
             let qh = _mm256_loadu_si256(qh_base.add(half * 32) as *const __m256i);
             let qs_arr = [
-                _mm256_or_si256(_mm256_and_si256(ql0, mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(qh, mask_hi2))),
-                _mm256_or_si256(_mm256_and_si256(ql1, mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_hi2))),
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), mask_hi2))),
-                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_lo4), _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), mask_hi2))),
+                _mm256_or_si256(
+                    _mm256_and_si256(ql0, mask_lo4),
+                    _mm256_slli_epi16::<4>(_mm256_and_si256(qh, mask_hi2)),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(ql1, mask_lo4),
+                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_hi2)),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_lo4),
+                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<4>(qh), mask_hi2)),
+                ),
+                _mm256_or_si256(
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_lo4),
+                    _mm256_slli_epi16::<4>(_mm256_and_si256(_mm256_srli_epi16::<6>(qh), mask_hi2)),
+                ),
             ];
             let sc_off = half * 8;
             let x_off = half * 4;
@@ -1516,7 +1831,8 @@ mod simd_x86 {
                 let h2 = _mm256_slli_epi16::<4>(_mm256_and_si256(qh, bit1));
                 qh = _mm256_srli_epi16::<1>(qh);
                 let q1 = _mm256_or_si256(_mm256_and_si256(qb, mask_low), h1);
-                let q2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(qb), mask_low), h2);
+                let q2 =
+                    _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(qb), mask_low), h2);
                 let p1 = _mm256_maddubs_epi16(q1, _mm256_load_si256(x_ptr.add(2 * j)));
                 let p2 = _mm256_maddubs_epi16(q2, _mm256_load_si256(x_ptr.add(2 * j + 1)));
                 iacc = _mm256_add_epi32(iacc, _mm256_madd_epi16(p1, _mm256_set1_epi16(sc1 as i16)));
@@ -1809,10 +2125,8 @@ mod simd_x86 {
                 } else {
                     dot_u8_i8_avx2(a, s, ones)
                 };
-                acc_i32 = _mm256_add_epi32(
-                    acc_i32,
-                    _mm256_mullo_epi32(prod, _mm256_set1_epi32(dl)),
-                );
+                acc_i32 =
+                    _mm256_add_epi32(acc_i32, _mm256_mullo_epi32(prod, _mm256_set1_epi32(dl)));
             }
             total += d * (hsum_epi32(acc_i32) as f32);
         }
@@ -2291,7 +2605,8 @@ mod simd_x86 {
 
                 macro_rules! step_tok {
                     ($iacc:ident, $t:literal) => {
-                        let xp = x_qs.get_unchecked($t).get_unchecked(b).qs.as_ptr() as *const __m256i;
+                        let xp =
+                            x_qs.get_unchecked($t).get_unchecked(b).qs.as_ptr() as *const __m256i;
                         let x_lo = _mm256_load_si256(xp.add(2 * j));
                         let x_hi = _mm256_load_si256(xp.add(2 * j + 1));
                         let (s_lo, s_hi) = if use_vnni {
@@ -2432,7 +2747,8 @@ mod simd_x86 {
 
             for t in 0..b_cnt {
                 let d_tot = dw * x_qs.get_unchecked(t).get_unchecked(b).d;
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_tot), _mm256_cvtepi32_ps(iacc[t]), acc[t]);
+                acc[t] =
+                    _mm256_fmadd_ps(_mm256_set1_ps(d_tot), _mm256_cvtepi32_ps(iacc[t]), acc[t]);
             }
         }
         for t in 0..b_cnt {
@@ -2483,21 +2799,24 @@ mod simd_x86 {
                     ),
                     _mm256_or_si256(
                         _mm256_and_si256(ql1, mask_lo4),
-                        _mm256_slli_epi16::<4>(
-                            _mm256_and_si256(_mm256_srli_epi16::<2>(qh), mask_hi2),
-                        ),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(
+                            _mm256_srli_epi16::<2>(qh),
+                            mask_hi2,
+                        )),
                     ),
                     _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), mask_lo4),
-                        _mm256_slli_epi16::<4>(
-                            _mm256_and_si256(_mm256_srli_epi16::<4>(qh), mask_hi2),
-                        ),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(
+                            _mm256_srli_epi16::<4>(qh),
+                            mask_hi2,
+                        )),
                     ),
                     _mm256_or_si256(
                         _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), mask_lo4),
-                        _mm256_slli_epi16::<4>(
-                            _mm256_and_si256(_mm256_srli_epi16::<6>(qh), mask_hi2),
-                        ),
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(
+                            _mm256_srli_epi16::<6>(qh),
+                            mask_hi2,
+                        )),
                     ),
                 ];
                 let sc_off = half * 8;
@@ -2518,7 +2837,8 @@ mod simd_x86 {
 
             for t in 0..b_cnt {
                 let d_tot = dw * x_qs.get_unchecked(t).get_unchecked(b).d;
-                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d_tot), _mm256_cvtepi32_ps(iacc[t]), acc[t]);
+                acc[t] =
+                    _mm256_fmadd_ps(_mm256_set1_ps(d_tot), _mm256_cvtepi32_ps(iacc[t]), acc[t]);
             }
         }
         for t in 0..b_cnt {
@@ -2564,7 +2884,11 @@ mod simd_x86 {
         let mut i = 0usize;
         while i + 16 <= len {
             acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w.add(i)), _mm256_loadu_ps(x.add(i)), acc0);
-            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w.add(i + 8)), _mm256_loadu_ps(x.add(i + 8)), acc1);
+            acc1 = _mm256_fmadd_ps(
+                _mm256_loadu_ps(w.add(i + 8)),
+                _mm256_loadu_ps(x.add(i + 8)),
+                acc1,
+            );
             i += 16;
         }
         while i + 8 <= len {
@@ -2880,8 +3204,8 @@ mod simd_x86 {
         let c_one = _mm256_set1_epi32(1);
         let c_qnan = _mm256_set1_epi32(0x0040);
         let shuf = _mm256_setr_epi8(
-            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13,
-            -1, -1, -1, -1, -1, -1, -1, -1,
+            0, 1, 4, 5, 8, 9, 12, 13, -1, -1, -1, -1, -1, -1, -1, -1, 0, 1, 4, 5, 8, 9, 12, 13, -1,
+            -1, -1, -1, -1, -1, -1, -1,
         );
         let mut i = 0usize;
         while i + 8 <= len {
@@ -2890,13 +3214,17 @@ mod simd_x86 {
             let is_nan = _mm256_cmpgt_epi32(abs, inf_bits);
             let hi = _mm256_srli_epi32::<16>(v);
             let lsb = _mm256_and_si256(hi, c_one);
-            let rounded = _mm256_srli_epi32::<16>(_mm256_add_epi32(_mm256_add_epi32(v, c_7fff), lsb));
+            let rounded =
+                _mm256_srli_epi32::<16>(_mm256_add_epi32(_mm256_add_epi32(v, c_7fff), lsb));
             let nan_val = _mm256_or_si256(hi, c_qnan);
             let res32 = _mm256_blendv_epi8(rounded, nan_val, is_nan);
             let packed = _mm256_shuffle_epi8(res32, shuf);
             let lo64 = _mm256_castsi256_si128(packed);
             let hi64 = _mm256_extracti128_si256::<1>(packed);
-            _mm_storeu_si128(dst.add(i * 2) as *mut __m128i, _mm_unpacklo_epi64(lo64, hi64));
+            _mm_storeu_si128(
+                dst.add(i * 2) as *mut __m128i,
+                _mm_unpacklo_epi64(lo64, hi64),
+            );
             i += 8;
         }
         while i < len {
@@ -2959,6 +3287,7 @@ mod simd_x86 {
 }
 
 /// Computes `out[r - row_start] = dot(W[r], x)` for rows `row_start..row_end`.
+#[allow(clippy::too_many_arguments)]
 pub fn matvec_row_range(
     ty: GgmlType,
     weights: &[u8],
@@ -2971,10 +3300,41 @@ pub fn matvec_row_range(
     caps: SimdCaps,
 ) {
     let row_stride = ty.row_bytes(cols);
-    let mut r = row_start;
+    let n_rows = row_end.saturating_sub(row_start);
+    if n_rows == 0 || row_stride == 0 || out.len() < n_rows {
+        return;
+    }
+    let Some(need_bytes) = row_end.checked_mul(row_stride) else {
+        return;
+    };
+    if weights.len() < need_bytes {
+        return;
+    }
+    let need_q8_k = cols / 256;
+    let need_q8_0 = cols / 32;
+    if needs_q8_k(ty) {
+        if x_q.q8_k.len() < need_q8_k {
+            return;
+        }
+    } else if needs_q8_0(ty) {
+        if x_q.q8_0.len() < need_q8_0 {
+            return;
+        }
+    } else if matches!(ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32) && x_f32.len() < cols {
+        return;
+    }
 
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
-    if caps.avx2 && caps.fma && caps.f16c {
+    let avx_len_ok = if needs_q8_k(ty) {
+        x_q.q8_k.len() == need_q8_k
+    } else if needs_q8_0(ty) {
+        x_q.q8_0.len() == need_q8_0
+    } else {
+        true
+    };
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma && caps.f16c && avx_len_ok {
+        let mut r = row_start;
         let use_vnni = caps.avx_vnni;
         match ty {
             GgmlType::Q8_0 => {
@@ -3202,25 +3562,151 @@ pub fn matvec_row_range(
     }
     let _ = caps;
 
-    // Scalar fallback for all types
-    while r < row_end {
-        let row = &weights[r * row_stride..(r + 1) * row_stride];
-        out[r - row_start] = match ty {
-            GgmlType::Q8_0 => dot_q8_0_q8_0_scalar(row, &x_q.q8_0),
-            GgmlType::Q4_0 => dot_q4_0_q8_0_scalar(row, &x_q.q8_0),
-            GgmlType::Q2K => dot_q2_k_q8_k_scalar(row, &x_q.q8_k),
-            GgmlType::Q4K => dot_q4_k_q8_k_scalar(row, &x_q.q8_k),
-            GgmlType::Q5K => dot_q5_k_q8_k_scalar(row, &x_q.q8_k),
-            GgmlType::Q6K => dot_q6_k_q8_k_scalar(row, &x_q.q8_k),
-            GgmlType::Iq4Nl => dot_iq4_nl_q8_0_scalar(row, &x_q.q8_0),
-            GgmlType::Mxfp4 => dot_mxfp4_q8_0_scalar(row, &x_q.q8_0),
-            GgmlType::Iq4Xs => dot_iq4_xs_q8_k_scalar(row, &x_q.q8_k),
-            GgmlType::F16 => dot_f16_scalar(row, x_f32),
-            GgmlType::Bf16 => dot_bf16_scalar(row, x_f32),
-            GgmlType::F32 => dot_f32_scalar(row, x_f32),
-            _ => 0.0,
-        };
-        r += 1;
+    // Portable fallback with hoisted type dispatch and 4-row activation reuse.
+    let active_w = &weights[row_start * row_stride..row_end * row_stride];
+    let dst = &mut out[..n_rows];
+    match ty {
+        GgmlType::Q8_0 => {
+            let xq = &x_q.q8_0[..need_q8_0];
+            let mut i = 0usize;
+            while i + 4 <= n_rows {
+                let res = matvec4_q8_0_scalar(
+                    &active_w[i * row_stride..(i + 1) * row_stride],
+                    &active_w[(i + 1) * row_stride..(i + 2) * row_stride],
+                    &active_w[(i + 2) * row_stride..(i + 3) * row_stride],
+                    &active_w[(i + 3) * row_stride..(i + 4) * row_stride],
+                    xq,
+                );
+                dst[i..i + 4].copy_from_slice(&res);
+                i += 4;
+            }
+            while i < n_rows {
+                dst[i] = dot_q8_0_q8_0_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+                i += 1;
+            }
+        }
+        GgmlType::Q4_0 => {
+            let xq = &x_q.q8_0[..need_q8_0];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_q4_0_q8_0_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+            }
+        }
+        GgmlType::Q2K => {
+            let xq = &x_q.q8_k[..need_q8_k];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_q2_k_q8_k_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+            }
+        }
+        GgmlType::Q4K => {
+            let xq = &x_q.q8_k[..need_q8_k];
+            let mut i = 0usize;
+            while i + 4 <= n_rows {
+                let res = matvec4_q4_k_scalar(
+                    &active_w[i * row_stride..(i + 1) * row_stride],
+                    &active_w[(i + 1) * row_stride..(i + 2) * row_stride],
+                    &active_w[(i + 2) * row_stride..(i + 3) * row_stride],
+                    &active_w[(i + 3) * row_stride..(i + 4) * row_stride],
+                    xq,
+                );
+                dst[i..i + 4].copy_from_slice(&res);
+                i += 4;
+            }
+            while i < n_rows {
+                dst[i] = dot_q4_k_q8_k_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+                i += 1;
+            }
+        }
+        GgmlType::Q5K => {
+            let xq = &x_q.q8_k[..need_q8_k];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_q5_k_q8_k_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+            }
+        }
+        GgmlType::Q6K => {
+            let xq = &x_q.q8_k[..need_q8_k];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_q6_k_q8_k_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+            }
+        }
+        GgmlType::Iq4Nl => {
+            let xq = &x_q.q8_0[..need_q8_0];
+            let mut i = 0usize;
+            while i + 4 <= n_rows {
+                let res = matvec4_iq4_nl_scalar(
+                    &active_w[i * row_stride..(i + 1) * row_stride],
+                    &active_w[(i + 1) * row_stride..(i + 2) * row_stride],
+                    &active_w[(i + 2) * row_stride..(i + 3) * row_stride],
+                    &active_w[(i + 3) * row_stride..(i + 4) * row_stride],
+                    xq,
+                );
+                dst[i..i + 4].copy_from_slice(&res);
+                i += 4;
+            }
+            while i < n_rows {
+                dst[i] =
+                    dot_iq4_nl_q8_0_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+                i += 1;
+            }
+        }
+        GgmlType::Mxfp4 => {
+            let xq = &x_q.q8_0[..need_q8_0];
+            let mut i = 0usize;
+            while i + 4 <= n_rows {
+                let res = matvec4_mxfp4_scalar(
+                    &active_w[i * row_stride..(i + 1) * row_stride],
+                    &active_w[(i + 1) * row_stride..(i + 2) * row_stride],
+                    &active_w[(i + 2) * row_stride..(i + 3) * row_stride],
+                    &active_w[(i + 3) * row_stride..(i + 4) * row_stride],
+                    xq,
+                );
+                dst[i..i + 4].copy_from_slice(&res);
+                i += 4;
+            }
+            while i < n_rows {
+                dst[i] = dot_mxfp4_q8_0_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+                i += 1;
+            }
+        }
+        GgmlType::Iq4Xs => {
+            let xq = &x_q.q8_k[..need_q8_k];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_iq4_xs_q8_k_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xq);
+            }
+        }
+        GgmlType::F16 => {
+            let xf = &x_f32[..cols];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_f16_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xf);
+            }
+        }
+        GgmlType::Bf16 => {
+            let xf = &x_f32[..cols];
+            for (i, slot) in dst.iter_mut().enumerate() {
+                *slot = dot_bf16_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xf);
+            }
+        }
+        GgmlType::F32 => {
+            let xf = &x_f32[..cols];
+            let mut i = 0usize;
+            while i + 4 <= n_rows {
+                let res = matvec4_f32_scalar(
+                    &active_w[i * row_stride..(i + 1) * row_stride],
+                    &active_w[(i + 1) * row_stride..(i + 2) * row_stride],
+                    &active_w[(i + 2) * row_stride..(i + 3) * row_stride],
+                    &active_w[(i + 3) * row_stride..(i + 4) * row_stride],
+                    xf,
+                );
+                dst[i..i + 4].copy_from_slice(&res);
+                i += 4;
+            }
+            while i < n_rows {
+                dst[i] = dot_f32_scalar(&active_w[i * row_stride..(i + 1) * row_stride], xf);
+                i += 1;
+            }
+        }
+        _ => {
+            dst.fill(0.0);
+        }
     }
 }
 
@@ -3251,15 +3737,7 @@ pub unsafe fn matmul_batch_row_range_ptr(
         let len = row_end - row_start;
         let dst = unsafe { core::slice::from_raw_parts_mut(out_ptr.add(row_start), len) };
         matvec_row_range(
-            ty,
-            weights,
-            cols,
-            row_start,
-            row_end,
-            x_f32s[0],
-            x_qs[0],
-            dst,
-            caps,
+            ty, weights, cols, row_start, row_end, x_f32s[0], x_qs[0], dst, caps,
         );
         return;
     }
@@ -3302,9 +3780,10 @@ pub unsafe fn matmul_batch_row_range_ptr(
                 continue;
             }
             if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+                let nb_k = cols / 256;
                 let mut slices: [&[BlockQ8K]; 8] = [&[]; 8];
                 for i in 0..chunk {
-                    slices[i] = &x_qs[t_base + i].q8_k;
+                    slices[i] = &x_qs[t_base + i].q8_k[..nb_k];
                 }
                 let active = &slices[..chunk];
                 if ty == GgmlType::Q6K {
@@ -3342,9 +3821,10 @@ pub unsafe fn matmul_batch_row_range_ptr(
                     }
                 }
             } else if chunk <= 4 {
+                let nb_0 = cols / 32;
                 let mut slices: [&[BlockQ8_0]; 4] = [&[]; 4];
                 for i in 0..chunk {
-                    slices[i] = &x_qs[t_base + i].q8_0;
+                    slices[i] = &x_qs[t_base + i].q8_0[..nb_0];
                 }
                 let active = &slices[..chunk];
                 let mut tmp = [0.0f32; 4];
@@ -3352,9 +3832,15 @@ pub unsafe fn matmul_batch_row_range_ptr(
                     let w = unsafe { weights.as_ptr().add(r * row_stride) };
                     unsafe {
                         match ty {
-                            GgmlType::Iq4Nl => simd_x86::dot_iq4_nl_batch4(w, active, &mut tmp, use_vnni),
-                            GgmlType::Mxfp4 => simd_x86::dot_mxfp4_batch4(w, active, &mut tmp, use_vnni),
-                            GgmlType::Q8_0 => simd_x86::dot_q8_0_batch4(w, active, &mut tmp, use_vnni),
+                            GgmlType::Iq4Nl => {
+                                simd_x86::dot_iq4_nl_batch4(w, active, &mut tmp, use_vnni)
+                            }
+                            GgmlType::Mxfp4 => {
+                                simd_x86::dot_mxfp4_batch4(w, active, &mut tmp, use_vnni)
+                            }
+                            GgmlType::Q8_0 => {
+                                simd_x86::dot_q8_0_batch4(w, active, &mut tmp, use_vnni)
+                            }
                             _ => unreachable!(),
                         }
                         for i in 0..chunk {
@@ -3363,9 +3849,10 @@ pub unsafe fn matmul_batch_row_range_ptr(
                     }
                 }
             } else {
+                let nb_0 = cols / 32;
                 let mut slices: [&[BlockQ8_0]; 8] = [&[]; 8];
                 for i in 0..chunk {
-                    slices[i] = &x_qs[t_base + i].q8_0;
+                    slices[i] = &x_qs[t_base + i].q8_0[..nb_0];
                 }
                 let active = &slices[..chunk];
                 let mut tmp = [0.0f32; 8];
@@ -3373,9 +3860,15 @@ pub unsafe fn matmul_batch_row_range_ptr(
                     let w = unsafe { weights.as_ptr().add(r * row_stride) };
                     unsafe {
                         match ty {
-                            GgmlType::Iq4Nl => simd_x86::dot_iq4_nl_batch8(w, active, &mut tmp, use_vnni),
-                            GgmlType::Mxfp4 => simd_x86::dot_mxfp4_batch8(w, active, &mut tmp, use_vnni),
-                            GgmlType::Q8_0 => simd_x86::dot_q8_0_batch8(w, active, &mut tmp, use_vnni),
+                            GgmlType::Iq4Nl => {
+                                simd_x86::dot_iq4_nl_batch8(w, active, &mut tmp, use_vnni)
+                            }
+                            GgmlType::Mxfp4 => {
+                                simd_x86::dot_mxfp4_batch8(w, active, &mut tmp, use_vnni)
+                            }
+                            GgmlType::Q8_0 => {
+                                simd_x86::dot_q8_0_batch8(w, active, &mut tmp, use_vnni)
+                            }
                             _ => unreachable!(),
                         }
                         for i in 0..chunk {
@@ -3391,12 +3884,13 @@ pub unsafe fn matmul_batch_row_range_ptr(
 
     // Portable batched Q4_K / Q6_K path: unpack each weight row once across up to 8 tokens.
     if matches!(ty, GgmlType::Q4K | GgmlType::Q6K) {
+        let nb_k = cols / 256;
         let mut t_base = 0usize;
         while t_base < batch {
             let chunk = (batch - t_base).min(8);
             let mut slices: [&[BlockQ8K]; 8] = [&[]; 8];
             for i in 0..chunk {
-                slices[i] = &x_qs[t_base + i].q8_k;
+                slices[i] = &x_qs[t_base + i].q8_k[..nb_k];
             }
             let active = &slices[..chunk];
             let mut tmp = [0.0f32; 8];
@@ -3407,8 +3901,8 @@ pub unsafe fn matmul_batch_row_range_ptr(
                     GgmlType::Q6K => dot_q6_k_batch_scalar(w_row, active, &mut tmp[..chunk]),
                     _ => unreachable!(),
                 }
-                for i in 0..chunk {
-                    unsafe { *out_ptr.add((t_base + i) * out_stride + r) = tmp[i] };
+                for (i, &val) in tmp[..chunk].iter().enumerate() {
+                    unsafe { *out_ptr.add((t_base + i) * out_stride + r) = val };
                 }
             }
             t_base += chunk;
@@ -3418,8 +3912,12 @@ pub unsafe fn matmul_batch_row_range_ptr(
 
     let len = row_end - row_start;
     for t in 0..batch {
-        let dst = unsafe { core::slice::from_raw_parts_mut(out_ptr.add(t * out_stride + row_start), len) };
-        matvec_row_range(ty, weights, cols, row_start, row_end, x_f32s[t], x_qs[t], dst, caps);
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(out_ptr.add(t * out_stride + row_start), len)
+        };
+        matvec_row_range(
+            ty, weights, cols, row_start, row_end, x_f32s[t], x_qs[t], dst, caps,
+        );
     }
 }
 
@@ -3440,12 +3938,44 @@ pub fn matmul_batch_row_range(
     caps: SimdCaps,
 ) {
     let batch = x_f32s.len();
-    if batch == 0 || row_start >= row_end {
+    if batch == 0 || row_start >= row_end || x_qs.len() < batch {
         return;
     }
     let len = row_end - row_start;
-    debug_assert!(out.len() >= (batch - 1) * out_stride + len);
     let row_stride = ty.row_bytes(cols);
+    if row_stride == 0 {
+        return;
+    }
+    let Some(need_bytes) = row_end.checked_mul(row_stride) else {
+        return;
+    };
+    if weights.len() < need_bytes {
+        return;
+    }
+    let Some(need_out) = (batch - 1)
+        .checked_mul(out_stride)
+        .and_then(|o| o.checked_add(len))
+    else {
+        return;
+    };
+    if out.len() < need_out {
+        return;
+    }
+    let need_q8_k = cols / 256;
+    let need_q8_0 = cols / 32;
+    if needs_q8_k(ty) {
+        if x_qs[..batch].iter().any(|q| q.q8_k.len() < need_q8_k) {
+            return;
+        }
+    } else if needs_q8_0(ty) {
+        if x_qs[..batch].iter().any(|q| q.q8_0.len() < need_q8_0) {
+            return;
+        }
+    } else if matches!(ty, GgmlType::F16 | GgmlType::Bf16 | GgmlType::F32)
+        && x_f32s[..batch].iter().any(|x| x.len() < cols)
+    {
+        return;
+    }
     let sub_weights = &weights[row_start * row_stride..row_end * row_stride];
     unsafe {
         matmul_batch_row_range_ptr(
@@ -3465,27 +3995,52 @@ pub fn matmul_batch_row_range(
 
 /// Fast F16 <-> F32 attention helpers (AVX2+F16C accelerated when available).
 pub fn dot_f16_vec(a_f16: &[u16], b_f32: &[f32], caps: SimdCaps) -> f32 {
+    let len = a_f16.len().min(b_f32.len());
+    if len == 0 {
+        return 0.0;
+    }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
-        return unsafe { simd_x86::dot_f16_f32(a_f16.as_ptr(), b_f32.as_ptr(), b_f32.len()) };
+        return unsafe { simd_x86::dot_f16_f32(a_f16.as_ptr(), b_f32.as_ptr(), len) };
     }
     let _ = caps;
-    let mut s = 0.0f32;
-    for i in 0..b_f32.len() {
-        s += f16_to_f32(a_f16[i]) * b_f32[i];
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (ac, ar) = a_f16[..len].as_chunks::<4>();
+    let (bc, br) = b_f32[..len].as_chunks::<4>();
+    for (a4, b4) in ac.iter().zip(bc) {
+        s0 += f16_to_f32(a4[0]) * b4[0];
+        s1 += f16_to_f32(a4[1]) * b4[1];
+        s2 += f16_to_f32(a4[2]) * b4[2];
+        s3 += f16_to_f32(a4[3]) * b4[3];
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for (&a, &b) in ar.iter().zip(br) {
+        s += f16_to_f32(a) * b;
     }
     s
 }
 
 pub fn axpy_f16_vec(dst: &mut [f32], src_f16: &[u16], scale: f32, caps: SimdCaps) {
+    let len = dst.len().min(src_f16.len());
+    if len == 0 {
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
-        unsafe { simd_x86::axpy_f16_f32(dst.as_mut_ptr(), src_f16.as_ptr(), scale, dst.len()) };
+        unsafe { simd_x86::axpy_f16_f32(dst.as_mut_ptr(), src_f16.as_ptr(), scale, len) };
         return;
     }
     let _ = caps;
-    for i in 0..dst.len() {
-        dst[i] += f16_to_f32(src_f16[i]) * scale;
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    let (sc, sr) = src_f16[..len].as_chunks::<4>();
+    for (d4, s4) in dc.iter_mut().zip(sc) {
+        d4[0] += f16_to_f32(s4[0]) * scale;
+        d4[1] += f16_to_f32(s4[1]) * scale;
+        d4[2] += f16_to_f32(s4[2]) * scale;
+        d4[3] += f16_to_f32(s4[3]) * scale;
+    }
+    for (d, &s) in dr.iter_mut().zip(sr) {
+        *d += f16_to_f32(s) * scale;
     }
 }
 
@@ -3499,6 +4054,10 @@ pub fn dot_f16_vec_group4(a_f16: &[u16], qs: &[&[f32]], out: &mut [f32; 4], caps
     let mut len = a_f16.len();
     for q in &qs[..g_cnt] {
         len = len.min(q.len());
+    }
+    if len == 0 {
+        out[..g_cnt].fill(0.0);
+        return;
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
@@ -3589,6 +4148,9 @@ pub fn axpy_f16_vec_group4(
     for d in &dsts[..g_cnt] {
         len = len.min(d.len());
     }
+    if len == 0 {
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
         let mut ptrs = [dsts[0].as_mut_ptr(); 4];
@@ -3660,14 +4222,26 @@ pub fn axpy_f16_vec_group4(
 }
 
 pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16], caps: SimdCaps) {
+    let len = src.len().min(dst.len());
+    if len == 0 {
+        return;
+    }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
-        unsafe { simd_x86::convert_f32_to_f16_slice(src.as_ptr(), dst.as_mut_ptr(), src.len()) };
+        unsafe { simd_x86::convert_f32_to_f16_slice(src.as_ptr(), dst.as_mut_ptr(), len) };
         return;
     }
     let _ = caps;
-    for i in 0..src.len() {
-        dst[i] = crate::math::f32_to_f16(src[i]);
+    let (sc, sr) = src[..len].as_chunks::<4>();
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    for (s4, d4) in sc.iter().zip(dc) {
+        d4[0] = crate::math::f32_to_f16(s4[0]);
+        d4[1] = crate::math::f32_to_f16(s4[1]);
+        d4[2] = crate::math::f32_to_f16(s4[2]);
+        d4[3] = crate::math::f32_to_f16(s4[3]);
+    }
+    for (&s, d) in sr.iter().zip(dr) {
+        *d = crate::math::f32_to_f16(s);
     }
 }
 
@@ -3718,10 +4292,14 @@ pub fn f32_slice_to_bf16_le(src: &[f32], dst: &mut [u8], caps: SimdCaps) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn round_f32_to_i8_q8(v: f32) -> i8 {
-    let bias = f32::from_bits(0x3F00_0000 | (v.to_bits() & 0x8000_0000));
-    ((v + bias) as i32).clamp(-127, 127) as i8
+    let q = if v >= 0.0 {
+        (v + 0.5) as i32
+    } else {
+        (v - 0.5) as i32
+    };
+    q.clamp(-127, 127) as i8
 }
 
 /// Quantizes `src` (`nb * 32` floats) into raw GGML `Q8_0` blocks (`nb * 34` bytes: 2-byte F16
@@ -3739,35 +4317,42 @@ pub fn quantize_f32_row_to_raw_q8_0(
     }
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
-        unsafe { simd_x86::quantize_f32_row_to_raw_q8_0_avx2(src.as_ptr(), dst_q8.as_mut_ptr(), nb) };
+        unsafe {
+            simd_x86::quantize_f32_row_to_raw_q8_0_avx2(src.as_ptr(), dst_q8.as_mut_ptr(), nb)
+        };
         return;
     }
-    let nb = nb.min(d_vals.len()).min(d_f16.len());
+    let _ = (d_vals, d_f16, caps);
     let (s_blks, _) = src[..nb * 32].as_chunks::<32>();
-    for (blk, dv) in s_blks.iter().zip(&mut d_vals[..nb]) {
-        let mut amax = 0.0f32;
-        for &v in blk {
-            let a = v.abs();
-            if a > amax {
-                amax = a;
+    let (d_blks, _) = dst_q8[..nb * 34].as_chunks_mut::<34>();
+    for (blk, dst) in s_blks.iter().zip(d_blks.iter_mut()) {
+        let (mut m0, mut m1, mut m2, mut m3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for c in blk.as_chunks::<4>().0 {
+            let a0 = c[0].abs();
+            let a1 = c[1].abs();
+            let a2 = c[2].abs();
+            let a3 = c[3].abs();
+            if a0 > m0 {
+                m0 = a0;
+            }
+            if a1 > m1 {
+                m1 = a1;
+            }
+            if a2 > m2 {
+                m2 = a2;
+            }
+            if a3 > m3 {
+                m3 = a3;
             }
         }
-        *dv = amax / 127.0;
-    }
-    f32_to_f16_slice(&d_vals[..nb], &mut d_f16[..nb], caps);
-    let (d_blks, _) = dst_q8[..nb * 34].as_chunks_mut::<34>();
-    for (((blk, dst), &dv), &df) in s_blks
-        .iter()
-        .zip(d_blks.iter_mut())
-        .zip(&d_vals[..nb])
-        .zip(&d_f16[..nb])
-    {
+        let dv = m0.max(m1).max(m2.max(m3)) / 127.0;
+        let df = crate::math::f32_to_f16(dv);
         let fb = df.to_le_bytes();
         dst[0] = fb[0];
         dst[1] = fb[1];
         let inv = if dv > 0.0 { 1.0 / dv } else { 0.0 };
-        for (dst_q, &v) in dst[2..34].iter_mut().zip(blk) {
-            *dst_q = round_f32_to_i8_q8(v * inv) as u8;
+        for (d_out, &v) in dst[2..34].iter_mut().zip(blk) {
+            *d_out = round_f32_to_i8_q8(v * inv) as u8;
         }
     }
 }
@@ -3917,15 +4502,33 @@ pub fn dot_row_f32(ty: GgmlType, w_row: &[u8], x: &[f32], caps: SimdCaps) -> f32
             sum
         }
         _ => {
-            if len <= 512 {
-                let mut tmp = [0.0f32; 512];
-                dequantize_row(ty, w_row, &mut tmp[..len]);
-                dot_f32_vec(&tmp[..len], x, caps)
-            } else {
-                let mut tmp = alloc::vec![0.0f32; len];
-                dequantize_row(ty, w_row, &mut tmp);
-                dot_f32_vec(&tmp, x, caps)
+            // Zero-allocation block-tiled dequantize + dot across arbitrary row lengths using a
+            // 1 KiB L1-resident stack tile (`256` elements = 1 super-block or 8 x 32-element blocks).
+            let bs = ty.block_size();
+            let ts = ty.type_size();
+            let total_blocks = len / bs;
+            if total_blocks == 0 {
+                return 0.0;
             }
+            let blocks_per_tile = (256 / bs).max(1);
+            let mut tmp = [0.0f32; 256];
+            let mut sum = 0.0f32;
+            let mut b_done = 0usize;
+            while b_done < total_blocks {
+                let b_take = (total_blocks - b_done).min(blocks_per_tile);
+                let elem_off = b_done * bs;
+                let elem_cnt = b_take * bs;
+                let byte_off = b_done * ts;
+                let byte_cnt = b_take * ts;
+                dequantize_row(
+                    ty,
+                    &w_row[byte_off..byte_off + byte_cnt],
+                    &mut tmp[..elem_cnt],
+                );
+                sum += dot_f32_vec(&tmp[..elem_cnt], &x[elem_off..elem_off + elem_cnt], caps);
+                b_done += b_take;
+            }
+            sum
         }
     }
 }

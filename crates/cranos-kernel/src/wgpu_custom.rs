@@ -13,7 +13,6 @@
 //!   `TURING_DMA_COPY_A` (`0xC5B5`) copies or `TURING_COMPUTE_A` (`0xC5C0`) dispatches.
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -58,8 +57,14 @@ use crate::nvgpu_3d::{
     TicDesc, TscDesc,
 };
 use crate::nvgpu_3d_shaders;
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
+    ByteBufferPool, WgpuExtProbeJsonView, WgpuProbeJsonView, WgslHttpResponseView,
+    copy_strided_rows, format_debug_err, format_display_err, strip_row_padding,
+    write_nak_compile_script_into, write_slm_alloc_err_into, write_stage_tag_into,
+    write_wgpu_ext_probe_json_into, write_wgpu_probe_json_into, write_wgsl_http_response_into,
+};
 use cranos_runtime::vr_livewin_gpucomp_hotpath::{
-    WgpuCustomStatusSnapshot, push_pte_kv_into, push_pte_tslot_into, write_colon_pair_into,
+    WgpuCustomStatusSnapshot, push_pte_kv_into, push_pte_tslot_into,
     write_nvidia_adapter_name_into, write_nvidia_driver_info_into, write_pci_bus_id_into,
     write_shader_stage_tag_into, write_virtio_adapter_name_into,
     write_wgpu_custom_status_json_into,
@@ -78,7 +83,7 @@ use cranos_runtime::wgpu_batch::{
 };
 use cranos_runtime::wgsl_pipeline::{
     ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError, bind_session_shader,
-    json_escape, parse_compile_wgsl_http_input, resolve_target_sm, validate_entry_identifier,
+    parse_compile_wgsl_http_input, resolve_target_sm, validate_entry_identifier,
     validate_spirv_binary, validate_wgsl_request,
 };
 
@@ -381,7 +386,14 @@ fn read_volume_or_esp(path: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     if path.contains(':') {
         crate::ext4::read_file_all(path, max_bytes)
     } else {
-        crate::fat32::read_file(path, max_bytes).map_err(|e| format!("fat32 read {path}: {e}"))
+        crate::fat32::read_file(path, max_bytes).map_err(|e| {
+            let mut msg = String::with_capacity(14 + path.len() + 16);
+            msg.push_str("fat32 read ");
+            msg.push_str(path);
+            msg.push_str(": ");
+            let _ = core::fmt::write(&mut msg, format_args!("{e}"));
+            msg
+        })
     }
 }
 
@@ -415,9 +427,8 @@ fn run_nak_builder_guest(
     spirv: &[u8],
 ) -> Result<Vec<u8>, WgslPipelineError> {
     let stage_arg = stage.nak_arg();
-    let script = format!(
-        "#!/usr/bin/bash\nset -euo pipefail\nmkdir -p /work/out\nexec cranos-nak-compile --sm {target_sm} --stage {stage_arg} --entry {entry} --crnv /work/out/stage.crnv /work/stage.spv\n"
-    );
+    let mut script = String::new();
+    write_nak_compile_script_into(&mut script, target_sm, stage_arg, entry);
     let files = [(".cmd.sh", script.as_bytes()), ("stage.spv", spirv)];
     let output = crate::build_service::run_workspace_sync(
         crate::build_service::WorkspaceRequest::with_defaults(
@@ -438,10 +449,15 @@ fn run_nak_builder_guest(
         ))
     })?;
     if parsed.sm != target_sm {
-        return Err(WgslPipelineError::BuilderCompilationFailed(format!(
-            "builder guest emitted SM {} instead of requested SM {target_sm}",
-            parsed.sm
-        )));
+        let mut msg = String::with_capacity(64);
+        let _ = core::fmt::write(
+            &mut msg,
+            format_args!(
+                "builder guest emitted SM {} instead of requested SM {target_sm}",
+                parsed.sm
+            ),
+        );
+        return Err(WgslPipelineError::BuilderCompilationFailed(msg));
     }
     Ok(crnv.to_vec())
 }
@@ -566,20 +582,24 @@ pub fn compile_wgsl_http_request(path_or_query: &str, body: &str) -> Result<Stri
         input.sm,
         input.policy,
     )?;
-    Ok(format!(
-        "{{\"ok\":true,\"pack_id\":{},\"surface_id\":{},\"handle_bound\":true,\"sm\":{},\"stage\":\"{}\",\"entry\":\"{}\",\"policy\":\"{}\",\"wgsl_hash\":\"{:#018x}\",\"naga_hash\":\"{:#018x}\",\"compiler_id\":\"{:#018x}\",\"spirv_bytes\":{},\"crnv_bytes\":{}}}\n",
-        compiled.pack_id,
-        compiled.surface_id,
-        compiled.sm,
-        compiled.stage.nak_arg(),
-        json_escape(&compiled.entry),
-        compiled.policy.as_str(),
-        compiled.wgsl_hash,
-        compiled.naga_hash,
-        compiled.compiler_id,
-        compiled.spirv_bytes,
-        compiled.crnv_bytes,
-    ))
+    let mut out = String::with_capacity(256);
+    write_wgsl_http_response_into(
+        &mut out,
+        &WgslHttpResponseView {
+            pack_id: compiled.pack_id,
+            surface_id: compiled.surface_id,
+            sm: compiled.sm,
+            stage_arg: compiled.stage.nak_arg(),
+            entry: &compiled.entry,
+            policy_str: compiled.policy.as_str(),
+            wgsl_hash: compiled.wgsl_hash,
+            naga_hash: compiled.naga_hash,
+            compiler_id: compiled.compiler_id,
+            spirv_bytes: compiled.spirv_bytes,
+            crnv_bytes: compiled.crnv_bytes,
+        },
+    );
+    Ok(out)
 }
 
 /// Compiles one SPIR-V shader binary inside an ephemeral Linux SVM guest via
@@ -596,14 +616,14 @@ pub fn compile_spirv_in_builder_guest(
 ) -> Result<(u64, u32, usize), String> {
     let owner = SurfaceId::new(surface_id)
         .ok_or_else(|| String::from("session shader compilation requires a non-zero surface_id"))?;
-    let parsed_stage = ShaderStage::parse(stage).map_err(|e| format!("{e}"))?;
-    validate_entry_identifier(entry).map_err(|e| format!("{e}"))?;
+    let parsed_stage = ShaderStage::parse(stage).map_err(|e| format_display_err("", &e))?;
+    validate_entry_identifier(entry).map_err(|e| format_display_err("", &e))?;
     let target_sm = resolve_target_sm(requested_sm, crate::gpu_hal::active_nvidia_sm())
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format_display_err("", &e))?;
     validate_spirv_binary(spirv, None, None, ShaderCompilePolicy::Standard)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format_display_err("", &e))?;
     let crnv = run_nak_builder_guest(target_sm, parsed_stage, entry, spirv)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format_display_err("", &e))?;
     let (pack_id, _) = bind_crnv_session_stage(
         owner,
         wgsl_hash,
@@ -614,7 +634,7 @@ pub fn compile_spirv_in_builder_guest(
         ShaderCompilePolicy::Standard,
         &crnv,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(|e| format_display_err("", &e))?;
     Ok((pack_id, target_sm, crnv.len()))
 }
 
@@ -631,10 +651,10 @@ pub fn compile_spirv_from_path(
     if SurfaceId::new(surface_id).is_none() {
         return Err(String::from("session shader compilation requires a non-zero surface_id"));
     }
-    ShaderStage::parse(stage).map_err(|e| format!("{e}"))?;
-    validate_entry_identifier(entry).map_err(|e| format!("{e}"))?;
+    ShaderStage::parse(stage).map_err(|e| format_display_err("", &e))?;
+    validate_entry_identifier(entry).map_err(|e| format_display_err("", &e))?;
     let target_sm = resolve_target_sm(requested_sm, crate::gpu_hal::active_nvidia_sm())
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| format_display_err("", &e))?;
     let spirv = read_volume_or_esp(path, MAX_SHADER_PACK_BYTES)?;
     compile_spirv_in_builder_guest(surface_id, wgsl_hash, stage, entry, Some(target_sm), &spirv)
 }
@@ -726,12 +746,12 @@ fn create_gpu_context_scoped(
         passthrough_cap,
     });
     let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|e| format!("request_adapter: {e:?}"))?;
+        .map_err(|e| format_debug_err("request_adapter: ", &e))?;
     let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::PASSTHROUGH_SHADERS,
         ..Default::default()
     }))
-    .map_err(|e| format!("request_device: {e:?}"))?;
+    .map_err(|e| format_debug_err("request_device: ", &e))?;
     if nvgpu_exec::is_compute_ready() {
         let _ = acquire_pass_scratch();
     }
@@ -756,6 +776,7 @@ pub struct DoubleBufferedTarget {
     height: u32,
     flips: u64,
     skipped_presents: u64,
+    readback_scratch: Vec<u8>,
 }
 
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
@@ -795,6 +816,7 @@ impl DoubleBufferedTarget {
             height,
             flips: 0,
             skipped_presents: 0,
+            readback_scratch: Vec::new(),
         }
     }
 
@@ -823,8 +845,8 @@ impl DoubleBufferedTarget {
             return Ok(None);
         }
         if !crate::nvgpu_ui::is_ready() {
-            let px = read_texture_bgra(&self.textures[completed]);
-            match crate::virtio_gpu::present_2d(self.width, self.height, &px, true) {
+            read_texture_bgra_into(&self.textures[completed], &mut self.readback_scratch);
+            match crate::virtio_gpu::present_2d(self.width, self.height, &self.readback_scratch, true) {
                 Ok(elapsed_us) => {
                     self.advance_front(completed);
                     return Ok(Some(crate::nvgpu_ui::PresentStats {
@@ -865,19 +887,23 @@ impl DoubleBufferedTarget {
     }
 
     pub fn readback_front_pixels(&self) -> Vec<u8> {
-        read_texture_bgra(&self.textures[self.front_idx])
+        let mut out = Vec::new();
+        read_texture_bgra_into(&self.textures[self.front_idx], &mut out);
+        out
     }
 }
 
 #[cfg_attr(not(feature = "desktop-demo"), allow(dead_code))]
-fn read_texture_bgra(tex: &wgpu::Texture) -> Vec<u8> {
+fn read_texture_bgra_into(tex: &wgpu::Texture, out: &mut Vec<u8>) {
     let Some(ct) = tex.as_custom::<CranosTexture>() else {
-        return Vec::new();
+        out.clear();
+        return;
     };
     let inner = &ct.inner;
     let row_bytes = (inner.width * inner.bpp) as usize;
-    let total = row_bytes * inner.height as usize;
-    let mut out = vec![0u8; total];
+    let height = inner.height as usize;
+    let total = row_bytes * height;
+    out.resize(total, 0);
     if nvgpu_exec::is_compute_ready()
         && vram_arbiter::can_submit_ui_gpu()
         && let Some(pitch_slice) = inner.vram
@@ -897,37 +923,33 @@ fn read_texture_bgra(tex: &wgpu::Texture) -> Vec<u8> {
             });
         }
         let pitch_bytes = inner.pitch_bytes as usize;
-        let height = inner.height as usize;
         if pitch_bytes == row_bytes {
-            if nvgpu_exec::with_compute(|st| {
-                st.download_bytes_from_vram(pitch_slice.gpu_va, &mut out)
-            })
-            .is_ok()
-            {
-                return out;
+            if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, out)).is_ok() {
+                return;
             }
         } else {
             let pitch_total = pitch_bytes * height;
-            let mut raw = vec![0u8; pitch_total];
-            if nvgpu_exec::with_compute(|st| {
+            let mut raw = take_byte_scratch(pitch_total, false);
+            let ok = nvgpu_exec::with_compute(|st| {
                 st.download_bytes_from_vram(pitch_slice.gpu_va, &mut raw)
             })
-            .is_ok()
-            {
-                for y in 0..height {
-                    let s = y * pitch_bytes;
-                    let d = y * row_bytes;
-                    out[d..d + row_bytes].copy_from_slice(&raw[s..s + row_bytes]);
-                }
-                return out;
+            .is_ok();
+            if ok {
+                strip_row_padding(out, row_bytes, &raw, pitch_bytes, height);
+            }
+            recycle_byte_scratch(raw);
+            if ok {
+                return;
             }
         }
     }
     if let Ok(sh) = inner.shadow.lock() {
-        let n = out.len().min(sh.len());
+        let n = total.min(sh.len());
         out[..n].copy_from_slice(&sh[..n]);
+        if n < total {
+            out[n..total].fill(0);
+        }
     }
-    out
 }
 
 static DRY_RUN_PB_ENCODE: AtomicBool = AtomicBool::new(false);
@@ -1084,15 +1106,18 @@ pub fn composite_texture_over(
         );
     };
     if Arc::ptr_eq(&sct.inner, &dct.inner) {
-        let src_px = sct
-            .inner
-            .shadow
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let src_px = match sct.inner.shadow.lock() {
+            Ok(g) => {
+                let mut buf = take_byte_scratch(g.len(), false);
+                buf.copy_from_slice(&g);
+                buf
+            }
+            Err(_) => Vec::new(),
+        };
         if let Ok(mut dst_px) = dct.inner.shadow.lock() {
             composite(&src_px, &mut dst_px);
         }
+        recycle_byte_scratch(src_px);
     } else if (Arc::as_ptr(&sct.inner) as usize) < (Arc::as_ptr(&dct.inner) as usize) {
         if let (Ok(src_px), Ok(mut dst_px)) = (sct.inner.shadow.lock(), dct.inner.shadow.lock()) {
             composite(&src_px, &mut dst_px);
@@ -1127,9 +1152,19 @@ fn upload_crnv_blob_parsed(blob: &nvgpu_3d::CrnvBlob<'_>) -> Option<UploadedStag
             }
             return None;
         };
-        let mut padded = vec![0u8; cneed as usize];
-        padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
-        if nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded)).is_err() {
+        let cneed_usize = cneed as usize;
+        let upload_res = if cneed_usize <= 1024 {
+            let mut stack_padded = [0u8; 1024];
+            stack_padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
+            nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &stack_padded[..cneed_usize]))
+        } else {
+            let mut padded = take_byte_scratch(cneed_usize, true);
+            padded[..blob.const_data.len()].copy_from_slice(blob.const_data);
+            let res = nvgpu_exec::with_compute(|st| st.upload_bytes_to_vram(cslice.gpu_va, &padded));
+            recycle_byte_scratch(padded);
+            res
+        };
+        if upload_res.is_err() {
             if cslice.pool_alloc_id != 0 {
                 vram_arbiter::free_persistent_ui_slice(cslice);
             }
@@ -1257,7 +1292,13 @@ fn resolve_packed_stage_for_surface(
     constants: &[(&str, f64)],
 ) -> Option<(OpaqueShaderHandle, Option<UploadedStage>)> {
     let target_sm = crate::gpu_hal::active_nvidia_sm().unwrap_or(75);
-    let entry_key = semantic_entry_key(entry, constants);
+    let entry_key_owned: String;
+    let entry_key: &str = if constants.is_empty() || entry == "fullscreen_vs" {
+        entry
+    } else {
+        entry_key_owned = semantic_entry_key(entry, constants);
+        &entry_key_owned
+    };
 
     let probe = with_shader_registry(|reg| {
         let res = reg.resolve_cached_stage(
@@ -1266,7 +1307,7 @@ fn resolve_packed_stage_for_surface(
             source_hash,
             constants,
             entry,
-            &entry_key,
+            entry_key,
             target_sm,
         );
         match res {
@@ -1291,7 +1332,7 @@ fn resolve_packed_stage_for_surface(
         Ok(None) => {
             let empty_packs = with_shader_registry(|reg| reg.pack_stats().0 == 0).unwrap_or(true);
             if !empty_packs {
-                record_pack_miss(label, source_hash, &entry_key);
+                record_pack_miss(label, source_hash, entry_key);
             }
             return None;
         }
@@ -1315,7 +1356,7 @@ fn resolve_packed_stage_for_surface(
             source_hash,
             constants,
             entry,
-            &entry_key,
+            entry_key,
             target_sm,
             |_| Ok::<Option<UploadedStage>, ()>(stage_slot.take().unwrap_or(None)),
         )
@@ -1550,6 +1591,27 @@ fn recycle_cmd_vec(mut cmds: Vec<PassCmd>) {
     }
 }
 
+static BYTE_SCRATCH_POOL: Mutex<ByteBufferPool<6, 16_777_216>> = Mutex::new(ByteBufferPool::new());
+
+fn take_byte_scratch(len: usize, zero: bool) -> Vec<u8> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if let Ok(mut pool) = BYTE_SCRATCH_POOL.lock() {
+        return pool.take(len, zero);
+    }
+    vec![0u8; len]
+}
+
+fn recycle_byte_scratch(buf: Vec<u8>) {
+    if buf.capacity() == 0 {
+        return;
+    }
+    if let Ok(mut pool) = BYTE_SCRATCH_POOL.lock() {
+        pool.put(buf);
+    }
+}
+
 fn take_pb_vec() -> Vec<u32> {
     PB_VEC_POOL
         .lock()
@@ -1571,7 +1633,7 @@ fn recycle_pb_vec(mut pb: Vec<u32>) {
 }
 
 #[derive(Clone, Debug)]
-struct CranosBindGroup(Arc<[BoundResource]>);
+struct CranosBindGroup(Arc<Vec<BoundResource>>);
 impl BindGroupInterface for CranosBindGroup {}
 
 #[derive(Debug)]
@@ -1656,22 +1718,22 @@ struct CranosMappedRange {
 
 impl Drop for CranosMappedRange {
     fn drop(&mut self) {
-        if !self.dirty {
-            return;
-        }
-        if let Ok(mut sh) = self.buf.shadow.lock() {
-            let end = (self.offset + self.data.len()).min(sh.len());
-            if end > self.offset {
-                sh[self.offset..end].copy_from_slice(&self.data[..end - self.offset]);
+        if self.dirty {
+            if let Ok(mut sh) = self.buf.shadow.lock() {
+                let end = (self.offset + self.data.len()).min(sh.len());
+                if end > self.offset {
+                    sh[self.offset..end].copy_from_slice(&self.data[..end - self.offset]);
+                }
+            }
+            if let Some(v) = self.buf.vram
+                && vram_arbiter::can_submit_ui_gpu()
+            {
+                let _ = nvgpu_exec::with_compute(|st| {
+                    st.upload_bytes_to_vram(v.gpu_va + self.offset as u64, &self.data)
+                });
             }
         }
-        if let Some(v) = self.buf.vram
-            && vram_arbiter::can_submit_ui_gpu()
-        {
-            let _ = nvgpu_exec::with_compute(|st| {
-                st.upload_bytes_to_vram(v.gpu_va + self.offset as u64, &self.data)
-            });
-        }
+        recycle_byte_scratch(core::mem::take(&mut self.data));
     }
 }
 
@@ -1687,6 +1749,11 @@ impl BufferMappedRangeInterface for CranosMappedRange {
 
 #[derive(Debug)]
 struct CranosStaging(Vec<u8>);
+impl Drop for CranosStaging {
+    fn drop(&mut self) {
+        recycle_byte_scratch(core::mem::take(&mut self.0));
+    }
+}
 impl QueueWriteBufferInterface for CranosStaging {
     fn len(&self) -> usize {
         self.0.len()
@@ -1707,7 +1774,7 @@ impl BufferInterface for CranosBuffer {
         let start = sub_range.start as usize;
         let end = (sub_range.end as usize).min(self.0.size as usize);
         let len = end.saturating_sub(start);
-        let mut data = vec![0u8; len];
+        let mut data = take_byte_scratch(len, false);
         if let Some(v) = self.0.vram
             && vram_arbiter::can_submit_ui_gpu()
             && nvgpu_exec::with_compute(|st| {
@@ -1722,10 +1789,15 @@ impl BufferInterface for CranosBuffer {
                 dirty: false,
             }));
         }
+        let mut copied_shadow = false;
         if let Ok(sh) = self.0.shadow.lock()
             && start + len <= sh.len()
         {
             data.copy_from_slice(&sh[start..start + len]);
+            copied_shadow = true;
+        }
+        if !copied_shadow {
+            data.fill(0);
         }
         Ok(DispatchBufferMappedRange::custom(CranosMappedRange {
             buf: Arc::clone(&self.0),
@@ -1835,7 +1907,7 @@ enum PassCmd {
     SetPipeline(CranosRenderPipeline),
     SetBindGroup {
         group: u32,
-        entries: Arc<[BoundResource]>,
+        entries: Arc<Vec<BoundResource>>,
         dyn_offsets: DynOffsets,
     },
     SetVertexBuffer { slot: u32, va: u64, size: u32 },
@@ -2314,10 +2386,9 @@ impl QueueInterface for CranosQueue {
         }
     }
     fn create_staging_buffer(&self, size: wgpu::BufferSize) -> Option<DispatchQueueWriteBuffer> {
-        Some(DispatchQueueWriteBuffer::custom(CranosStaging(vec![
-            0u8;
-            size.get() as usize
-        ])))
+        Some(DispatchQueueWriteBuffer::custom(CranosStaging(
+            take_byte_scratch(size.get() as usize, true),
+        )))
     }
     fn validate_write_buffer(&self, _: &DispatchBuffer, _: u64, _: wgpu::BufferSize) -> Option<()> {
         Some(())
@@ -2350,17 +2421,16 @@ impl QueueInterface for CranosQueue {
         if let Ok(mut sh) = t.inner.shadow.lock()
             && start_row + span_len <= sh.len()
         {
-            let span = &mut sh[start_row..start_row + span_len];
-            for y in 0..rows {
-                let so = base + y * src_bpr;
-                let n = copy_w
-                    .min(data.len().saturating_sub(so))
-                    .min(pitch.saturating_sub(dst_x));
-                if n > 0 {
-                    span[y * pitch + dst_x..y * pitch + dst_x + n]
-                        .copy_from_slice(&data[so..so + n]);
-                }
-            }
+            copy_strided_rows(
+                &mut sh[start_row..start_row + span_len],
+                pitch,
+                dst_x,
+                data,
+                base,
+                src_bpr,
+                copy_w,
+                rows,
+            );
             t.inner.active_bl.store(false, Ordering::Release);
             if let Some(v) = t.inner.vram
                 && vram_arbiter::can_submit_ui_gpu()
@@ -2373,25 +2443,27 @@ impl QueueInterface for CranosQueue {
             uploaded_from_shadow = true;
         }
         if !uploaded_from_shadow {
-            let mut span = vec![0u8; span_len];
-            for y in 0..rows {
-                let so = base + y * src_bpr;
-                let n = copy_w
-                    .min(data.len().saturating_sub(so))
-                    .min(pitch.saturating_sub(dst_x));
-                if n > 0 {
-                    span[y * pitch + dst_x..y * pitch + dst_x + n]
-                        .copy_from_slice(&data[so..so + n]);
-                }
-            }
             t.inner.active_bl.store(false, Ordering::Release);
             if let Some(v) = t.inner.vram
                 && vram_arbiter::can_submit_ui_gpu()
             {
                 let voff = start_row as u64;
-                let _ = nvgpu_exec::with_compute(|st| {
-                    st.upload_bytes_to_vram(v.gpu_va + voff, &span)
-                });
+                if dst_x == 0
+                    && copy_w == pitch
+                    && src_bpr == pitch
+                    && base.saturating_add(span_len) <= data.len()
+                {
+                    let _ = nvgpu_exec::with_compute(|st| {
+                        st.upload_bytes_to_vram(v.gpu_va + voff, &data[base..base + span_len])
+                    });
+                } else {
+                    let mut span = take_byte_scratch(span_len, true);
+                    copy_strided_rows(&mut span, pitch, dst_x, data, base, src_bpr, copy_w, rows);
+                    let _ = nvgpu_exec::with_compute(|st| {
+                        st.upload_bytes_to_vram(v.gpu_va + voff, &span)
+                    });
+                    recycle_byte_scratch(span);
+                }
             }
         }
     }
@@ -2505,21 +2577,28 @@ impl QueueInterface for CranosQueue {
                             }
                         }
                         if !copied_vram {
-                            let mut tmp = vec![0u8; total];
-                            let mut from_gpu = false;
+                            let mut tmp = take_byte_scratch(total, false);
+                            let mut filled = false;
                             if let Some(sv) = src.vram
                                 && vram_arbiter::can_submit_ui_gpu()
                                 && nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(sv.gpu_va, &mut tmp)).is_ok()
                             {
                                 GLOBAL_STATS.dma_copies.fetch_add(1, Ordering::Relaxed);
-                                from_gpu = true;
+                                filled = true;
                             }
-                            if !from_gpu
+                            if !filled
                                 && let Ok(sh) = src.shadow.lock()
                             {
                                 let n = total.min(sh.len());
                                 tmp[..n].copy_from_slice(&sh[..n]);
+                                if n < total {
+                                    tmp[n..total].fill(0);
+                                }
                                 GLOBAL_STATS.cpu_copies.fetch_add(1, Ordering::Relaxed);
+                                filled = true;
+                            }
+                            if !filled {
+                                tmp.fill(0);
                             }
                             if let Ok(mut dsh) = dst.shadow.lock() {
                                 let cw = pitch.min(dbpr);
@@ -2530,6 +2609,7 @@ impl QueueInterface for CranosQueue {
                                     }
                                 }
                             }
+                            recycle_byte_scratch(tmp);
                         }
                     }
                     RecordedOp::CopyTexToTex { src, src_x, src_y, dst, dst_x, dst_y, width, rows } => {
@@ -2792,7 +2872,7 @@ impl DeviceInterface for CranosDevice {
                 _ => {}
             }
         }
-        DispatchBindGroup::custom(CranosBindGroup(Arc::from(entries)))
+        DispatchBindGroup::custom(CranosBindGroup(Arc::new(entries)))
     }
     fn create_pipeline_layout(&self, _: &wgpu::PipelineLayoutDescriptor<'_>) -> DispatchPipelineLayout {
         DispatchPipelineLayout::custom(StubHandle)
@@ -2817,9 +2897,8 @@ impl DeviceInterface for CranosDevice {
         };
         let stage_tag = |m: &wgpu::ShaderModule, ep: Option<&str>, constants: &[(&str, f64)]| {
             let lbl = m.as_custom::<CranosShader>().map_or("?", |s| s.label.as_str());
-            let key = semantic_entry_key(ep.unwrap_or("?"), constants);
-            let mut out = String::with_capacity(lbl.len() + key.len() + 1);
-            write_colon_pair_into(&mut out, lbl, &key);
+            let mut out = String::new();
+            write_stage_tag_into(&mut out, lbl, ep.unwrap_or("?"), constants);
             out
         };
         let vs_tag = stage_tag(desc.vertex.module, desc.vertex.entry_point, desc.vertex.compilation_options.constants);
@@ -2839,8 +2918,15 @@ impl DeviceInterface for CranosDevice {
             Some((h, st)) => (Some(h), st),
             None => (None, None),
         };
+        let total_attrs: usize = desc
+            .vertex
+            .buffers
+            .iter()
+            .flatten()
+            .map(|l| l.attributes.len())
+            .sum();
         let mut vertex_streams = Vec::with_capacity(desc.vertex.buffers.len());
-        let mut vertex_attrs = Vec::new();
+        let mut vertex_attrs = Vec::with_capacity(total_attrs);
         for (slot, layout) in desc.vertex.buffers.iter().enumerate() {
             let Some(layout) = layout.as_ref() else {
                 vertex_streams.push((0, false));
@@ -3270,12 +3356,12 @@ impl InstanceInterface for CranosInstance {
 pub fn run_probe() -> Result<String, String> {
     let instance = wgpu::Instance::from_custom(CranosInstance);
     let adapter = block_ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-        .map_err(|e| format!("request_adapter: {e:?}"))?;
+        .map_err(|e| format_debug_err("request_adapter: ", &e))?;
     let (device, queue) = block_ready(adapter.request_device(&wgpu::DeviceDescriptor {
         required_features: wgpu::Features::PASSTHROUGH_SHADERS,
         ..Default::default()
     }))
-    .map_err(|e| format!("request_device: {e:?}"))?;
+    .map_err(|e| format_debug_err("request_device: ", &e))?;
 
     let src = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("probe-src"),
@@ -3309,7 +3395,7 @@ pub fn run_probe() -> Result<String, String> {
     slice.map_async(wgpu::MapMode::Read, |_| {});
     let mapped = slice
         .get_mapped_range()
-        .map_err(|e| format!("get_mapped_range: {e:?}"))?;
+        .map_err(|e| format_debug_err("get_mapped_range: ", &e))?;
     let ok = &mapped[..] == pattern;
     drop(mapped);
     dst.unmap();
@@ -3437,25 +3523,37 @@ fn format_pass_fault(
     let tslot = last_t0.map_or(0, |t| t.0).min(62);
     let tic0 = rd_words(&tic_bytes[tslot * 32..tslot * 32 + 32]);
     let tsc1 = rd_words(&tsc_bytes[(tslot + 1) * 32..(tslot + 1) * 32 + 32]);
-    let pipe_s = match cur_pipe {
+    let mut out = String::with_capacity(1024);
+    let _ = core::fmt::write(
+        &mut out,
+        format_args!(
+            "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=(",
+            bl_target.is_some(),
+            cmds.len(),
+        ),
+    );
+    match cur_pipe {
         Some(p) => {
             let v = p.vs.map_or((0, 0, 0, 0), |s| (s.hdr_va, s.code_bytes, s.const_va, s.const_size));
             let f = p.fs.map_or((0, 0, 0, 0), |s| (s.hdr_va, s.code_bytes, s.const_va, s.const_size));
-            format!(
-                "vs={}({:#x}+{},c={:#x}:{}) fs={}({:#x}+{},c={:#x}:{})",
-                p.vs_tag, v.0, v.1, v.2, v.3, p.fs_tag, f.0, f.1, f.2, f.3
-            )
+            let _ = core::fmt::write(
+                &mut out,
+                format_args!(
+                    "vs={}({:#x}+{},c={:#x}:{}) fs={}({:#x}+{},c={:#x}:{})",
+                    p.vs_tag, v.0, v.1, v.2, v.3, p.fs_tag, f.0, f.1, f.2, f.3
+                ),
+            );
         }
-        None => String::from("none"),
-    };
-    let mut ptes = String::with_capacity(512);
+        None => out.push_str("none"),
+    }
+    let _ = core::fmt::write(&mut out, format_args!(") tic0={tic0:x?} tsc1={tsc1:x?} ptes=("));
     if let Some((slot, _, sz, bl)) = last_t0 {
-        push_pte_tslot_into(&mut ptes, slot, bl, sz);
+        push_pte_tslot_into(&mut out, slot, bl, sz);
     }
     let mut add_pte = |tag: &str, va: u64| {
         if va != 0 {
             let desc = st.dump_pte(va);
-            push_pte_kv_into(&mut ptes, tag, &desc);
+            push_pte_kv_into(&mut out, tag, &desc);
         }
     };
     add_pte("rt", rtva);
@@ -3485,21 +3583,20 @@ fn format_pass_fault(
     if let Some(pva) = pool_va {
         add_pte("pool", pva);
     }
-    let trace = describe_pass_cmds(&cmds[0..end]);
-    format!(
-        "{err} [rt={pass_w}x{pass_h}/p={rtp}/va={rtva:#x}/bgra={rtbgra}/bl={} depth={dfmt:#x} slm={max_slm}:{slm_binding:#x?} cmds={start}..{end}/{} pb={total_words} pipe=({pipe_s}) tic0={tic0:x?} tsc1={tsc1:x?} ptes=({ptes}) trace={trace}]",
-        bl_target.is_some(),
-        cmds.len(),
-    )
+    out.push_str(") trace=");
+    describe_pass_cmds_into(&mut out, &cmds[0..end]);
+    out.push(']');
+    out
 }
 
 #[cold]
-fn describe_pass_cmds(cmds: &[PassCmd]) -> String {
-    let mut out = String::new();
+fn describe_pass_cmds_into(out: &mut String, cmds: &[PassCmd]) {
+    let mut first_cmd = true;
     for cmd in cmds.iter().take(64) {
-        if !out.is_empty() {
+        if !first_cmd {
             out.push(' ');
         }
+        first_cmd = false;
         match cmd {
             PassCmd::SetPipeline(p) => {
                 let vs = p.vs.map_or(0, |s| s.hdr_va);
@@ -3507,12 +3604,12 @@ fn describe_pass_cmds(cmds: &[PassCmd]) -> String {
                 let vslm = p.vs.map_or(0, |s| s.slm_size);
                 let fslm = p.fs.map_or(0, |s| s.slm_size);
                 let _ = core::fmt::write(
-                    &mut out,
+                    out,
                     format_args!("P(vs={vs:#x}/{vslm},fs={fs:#x}/{fslm},a={},s={})", p.vertex_attrs.len(), p.vertex_streams.len()),
                 );
             }
             PassCmd::SetBindGroup { group, entries, dyn_offsets } => {
-                let _ = core::fmt::write(&mut out, format_args!("BG{group}("));
+                let _ = core::fmt::write(out, format_args!("BG{group}("));
                 let mut cur = 0usize;
                 let offs = dyn_offsets.as_slice();
                 for e in entries.iter() {
@@ -3520,40 +3617,39 @@ fn describe_pass_cmds(cmds: &[PassCmd]) -> String {
                         BoundResource::Buffer { binding, va, buf_end, size, explicit_size, uniform, storage, dynamic_offset } => {
                             let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut cur);
                             let tag = if *storage { "S" } else if *uniform { "U" } else { "B" };
-                            let _ = core::fmt::write(&mut out, format_args!("{tag}{binding}={rva:#x}:{rsz}/{buf_end:#x},"));
+                            let _ = core::fmt::write(out, format_args!("{tag}{binding}={rva:#x}:{rsz}/{buf_end:#x},"));
                         }
                         BoundResource::Texture { binding, tex } => {
                             let tva = tex.vram.map_or(0, |v| v.gpu_va);
-                            let _ = core::fmt::write(&mut out, format_args!("T{binding}={tva:#x}({}x{}p{}b{}),", tex.width, tex.height, tex.pitch_bytes, tex.bpp));
+                            let _ = core::fmt::write(out, format_args!("T{binding}={tva:#x}({}x{}p{}b{}),", tex.width, tex.height, tex.pitch_bytes, tex.bpp));
                         }
                         BoundResource::Sampler { binding, .. } => {
-                            let _ = core::fmt::write(&mut out, format_args!("M{binding},"));
+                            let _ = core::fmt::write(out, format_args!("M{binding},"));
                         }
                     }
                 }
                 out.push(')');
             }
             PassCmd::SetVertexBuffer { slot, va, size } => {
-                let _ = core::fmt::write(&mut out, format_args!("VB{slot}({va:#x}:{size})"));
+                let _ = core::fmt::write(out, format_args!("VB{slot}({va:#x}:{size})"));
             }
             PassCmd::SetIndexBuffer { va, size, is_u32 } => {
-                let _ = core::fmt::write(&mut out, format_args!("IB({va:#x}:{size},u{})", if *is_u32 { 32 } else { 16 }));
+                let _ = core::fmt::write(out, format_args!("IB({va:#x}:{size},u{})", if *is_u32 { 32 } else { 16 }));
             }
             PassCmd::SetScissor { x, y, w, h } => {
-                let _ = core::fmt::write(&mut out, format_args!("SC({x},{y},{w},{h})"));
+                let _ = core::fmt::write(out, format_args!("SC({x},{y},{w},{h})"));
             }
             PassCmd::SetViewport { w, h, .. } => {
-                let _ = core::fmt::write(&mut out, format_args!("VP({},{})", *w as u32, *h as u32));
+                let _ = core::fmt::write(out, format_args!("VP({},{})", *w as u32, *h as u32));
             }
             PassCmd::Draw { first, count, first_inst, inst_count } => {
-                let _ = core::fmt::write(&mut out, format_args!("D({first}+{count}x{inst_count}@{first_inst})"));
+                let _ = core::fmt::write(out, format_args!("D({first}+{count}x{inst_count}@{first_inst})"));
             }
             PassCmd::DrawIndexed { first, count, base_vertex, first_inst, inst_count } => {
-                let _ = core::fmt::write(&mut out, format_args!("DI({first}+{count}bv{base_vertex}x{inst_count}@{first_inst})"));
+                let _ = core::fmt::write(out, format_args!("DI({first}+{count}bv{base_vertex}x{inst_count}@{first_inst})"));
             }
         }
     }
-    out
 }
 
 fn execute_render_pass_0xc597(
@@ -3615,7 +3711,9 @@ fn execute_render_pass_0xc597(
                 if let Ok(mut slot) = LAST_RENDER_ERR.lock()
                     && slot.is_none()
                 {
-                    *slot = Some(format!("3D SLM alloc ({max_slm} B/lane): {err}"));
+                    let mut msg = String::with_capacity(32 + err.len());
+                    write_slm_alloc_err_into(&mut msg, max_slm, &err);
+                    *slot = Some(msg);
                 }
                 return;
             }
@@ -4161,7 +4259,9 @@ pub fn run_3d_probe() -> Result<String, String> {
 
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let mapped = slice.get_mapped_range().map_err(|e| format!("map: {e:?}"))?;
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format_debug_err("map: ", &e))?;
     let bg = [16u8, 24, 48, 255];
     let corner = [mapped[0], mapped[1], mapped[2], mapped[3]];
     let c_off = ((32 * W + 32) * 4) as usize;
@@ -4171,16 +4271,20 @@ pub fn run_3d_probe() -> Result<String, String> {
     readback.unmap();
 
     let ok = if hw { corner == bg && shaded_px == 1152 } else { corner == bg };
-    Ok(format!(
-        "{{\"ok\":{},\"hw_0xc597\":{},\"shaded_px\":{},\"corner\":[{},{},{},{}],\"center\":[{},{},{},{}],\"render_passes\":{},\"draws\":{}}}\n",
-        ok,
-        hw,
-        shaded_px,
-        corner[0], corner[1], corner[2], corner[3],
-        center[0], center[1], center[2], center[3],
-        GLOBAL_STATS.render_passes.load(Ordering::Relaxed),
-        GLOBAL_STATS.draws.load(Ordering::Relaxed),
-    ))
+    let mut out = String::with_capacity(160);
+    write_wgpu_probe_json_into(
+        &mut out,
+        &WgpuProbeJsonView {
+            ok,
+            hw_0xc597: hw,
+            shaded_px,
+            corner,
+            center,
+            render_passes: GLOBAL_STATS.render_passes.load(Ordering::Relaxed),
+            draws: GLOBAL_STATS.draws.load(Ordering::Relaxed),
+        },
+    );
+    Ok(out)
 }
 
 /// Verifies `CRNP` v1 WGSL shader-pack lookup (`create_shader_module(Wgsl)`), `cbuf[15]` SSBO
@@ -4395,11 +4499,24 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
         wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
     );
     let _ = queue.submit([enc_nd.finish()]);
-    let nd_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default().replace('"', "'");
+    let raw_nd_err = LAST_RENDER_ERR
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .unwrap_or_default();
+    let nd_err_escaped: String;
+    let nd_err: &str = if raw_nd_err.contains('"') {
+        nd_err_escaped = raw_nd_err.replace('"', "'");
+        &nd_err_escaped
+    } else {
+        &raw_nd_err
+    };
     let nd_center = {
         let s = readback.slice(..);
         s.map_async(wgpu::MapMode::Read, |_| {});
-        let m = s.get_mapped_range().map_err(|e| format!("map_nd: {e:?}"))?;
+        let m = s
+            .get_mapped_range()
+            .map_err(|e| format_debug_err("map_nd: ", &e))?;
         let o = ((32 * W + 32) * 4) as usize;
         let px = [m[o], m[o + 1], m[o + 2], m[o + 3]];
         drop(m);
@@ -4453,7 +4570,9 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
 
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let mapped = slice.get_mapped_range().map_err(|e| format!("map: {e:?}"))?;
+    let mapped = slice
+        .get_mapped_range()
+        .map_err(|e| format_debug_err("map: ", &e))?;
     let at = |x: u32, y: u32| {
         let o = ((y * W + x) * 4) as usize;
         [mapped[o], mapped[o + 1], mapped[o + 2], mapped[o + 3]]
@@ -4469,7 +4588,13 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     let _ = unregister_shader_pack(pack_id);
 
     let last_err = LAST_RENDER_ERR.lock().ok().and_then(|mut g| g.take()).unwrap_or_default();
-    let err_esc = last_err.replace('"', "'");
+    let err_escaped: String;
+    let err_esc: &str = if last_err.contains('"') {
+        err_escaped = last_err.replace('"', "'");
+        &err_escaped
+    } else {
+        &last_err
+    };
     let pack_hits_delta = GLOBAL_STATS.pack_hits.load(Ordering::Relaxed) - hits_before;
     let bg_u8 = [16u8, 24, 48, 255];
     let ok = if hw {
@@ -4485,21 +4610,25 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     } else {
         pack_entries == 2 && corner == bg_u8
     };
-    Ok(format!(
-        "{{\"ok\":{},\"hw_0xc597\":{},\"crnp_entries\":{},\"pack_hits\":{},\"ssbo_cbuf15\":true,\"instanced\":true,\"depth_zf32\":true,\"nd_center\":[{},{},{},{}],\"nd_err\":\"{}\",\"green_px\":{},\"red_px\":{},\"corner\":[{},{},{},{}],\"outer\":[{},{},{},{}],\"center\":[{},{},{},{}],\"err\":\"{}\"}}\n",
-        ok,
-        hw,
-        pack_entries,
-        pack_hits_delta,
-        nd_center[0], nd_center[1], nd_center[2], nd_center[3],
-        nd_err,
-        green_px,
-        red_px,
-        corner[0], corner[1], corner[2], corner[3],
-        outer[0], outer[1], outer[2], outer[3],
-        center[0], center[1], center[2], center[3],
-        err_esc,
-    ))
+    let mut out = String::with_capacity(280);
+    write_wgpu_ext_probe_json_into(
+        &mut out,
+        &WgpuExtProbeJsonView {
+            ok,
+            hw_0xc597: hw,
+            crnp_entries: pack_entries,
+            pack_hits: pack_hits_delta,
+            nd_center,
+            nd_err,
+            green_px,
+            red_px,
+            corner,
+            outer,
+            center,
+            err: err_esc,
+        },
+    );
+    Ok(out)
 }
 
 pub fn status_json() -> String {

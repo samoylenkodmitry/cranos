@@ -5,7 +5,6 @@
 //! - Reads `$INDEX_ROOT` and `$INDEX_ALLOCATION` directory B-trees (deduplicating DOS 8.3 aliases)
 //! - Streams both resident and non-resident (including sparse) `$DATA` files for range pulls & text inspection.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -17,6 +16,9 @@ use cranos_runtime::fs_hotpath::{
     NtfsAttrIter, NtfsDataRun as DataRun, NtfsDataRunIter, apply_ntfs_usa_fixup,
     decode_ntfs_data_runs_into, decode_utf16le_fast, ntfs_index_find_child,
     ntfs_non_resident_run_slice, ntfs_resident_payload, utf16le_eq_ascii,
+};
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
+    NtfsExtraRecordIds, ntfs_parse_attr_list_into, write_ntfs_root_entry_name_into,
 };
 use cranos_runtime::storage_fs_hotpath::{
     NtfsIndexEntryIter, TextPreviewWindow, parse_ntfs_volume_path, write_ntfs_summary_line_into,
@@ -70,11 +72,6 @@ static mut NTFS_VOLUMES: Vec<NtfsVolume> = Vec::new();
 #[inline]
 fn le16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
-}
-
-#[inline]
-fn le32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
 #[inline]
@@ -143,47 +140,33 @@ impl<D: Disk> NtfsVolume<D> {
         apply_ntfs_usa_fixup(buf, b"FILE")
     }
 
-    fn read_mft_record(&self, rec_num: u64) -> Result<Vec<u8>, &'static str> {
-        let mut buf = vec![0u8; self.mft_record_size];
-        self.read_mft_record_into(rec_num, &mut buf)?;
-        Ok(buf)
-    }
-
-    fn parse_attr_list_bytes(list_bytes: &[u8], base_num: u64, target_type: u32, extra: &mut Vec<u64>) {
-        let mut o = 0usize;
-        while o + 26 <= list_bytes.len() {
-            let ety = le32(list_bytes, o);
-            let elen = le16(list_bytes, o + 4) as usize;
-            if elen < 26 || o + elen > list_bytes.len() {
-                break;
-            }
-            if ety == target_type {
-                let mref = le64(list_bytes, o + 16) & 0x0000_FFFF_FFFF_FFFF;
-                if mref != base_num && !extra.contains(&mref) && extra.len() < 32 {
-                    extra.push(mref);
-                }
-            }
-            o += elen;
-        }
-    }
-
     /// Collects child MFT references from an optional `$ATTRIBUTE_LIST` (`0x20`) matching `target_type`.
-    fn attr_list_extra_records(&self, base_rec: &[u8], base_num: u64, target_type: u32) -> Vec<u64> {
-        let mut extra = Vec::new();
+    fn attr_list_extra_records(&self, base_rec: &[u8], base_num: u64, target_type: u32) -> NtfsExtraRecordIds {
+        let mut extra = NtfsExtraRecordIds::new();
         for a in NtfsAttrIter::new(base_rec) {
             if a.attr_type != ATTR_ATTRIBUTE_LIST {
                 continue;
             }
             if let Some(res) = ntfs_resident_payload(&a) {
-                Self::parse_attr_list_bytes(res, base_num, target_type, &mut extra);
+                ntfs_parse_attr_list_into(res, base_num, target_type, &mut extra);
             } else if let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a) {
                 let take = (sz as usize).min(65536);
-                let mut b = vec![0u8; take];
-                if self
-                    .read_runs_iter(NtfsDataRunIter::new(run_bytes), 0, &mut b)
-                    .is_ok()
-                {
-                    Self::parse_attr_list_bytes(&b, base_num, target_type, &mut extra);
+                let mut stack_buf = [0u8; 4096];
+                if take <= stack_buf.len() {
+                    if self
+                        .read_runs_iter(NtfsDataRunIter::new(run_bytes), 0, &mut stack_buf[..take])
+                        .is_ok()
+                    {
+                        ntfs_parse_attr_list_into(&stack_buf[..take], base_num, target_type, &mut extra);
+                    }
+                } else {
+                    let mut b = vec![0u8; take];
+                    if self
+                        .read_runs_iter(NtfsDataRunIter::new(run_bytes), 0, &mut b)
+                        .is_ok()
+                    {
+                        ntfs_parse_attr_list_into(&b, base_num, target_type, &mut extra);
+                    }
                 }
             }
         }
@@ -266,12 +249,22 @@ impl<D: Disk> NtfsVolume<D> {
 
         let extra_ids = self.attr_list_extra_records(base_rec, mft_num, ATTR_INDEX_ALLOCATION);
         if !extra_ids.is_empty() {
-            let mut extra_buf = vec![0u8; self.mft_record_size];
-            for extra_id in extra_ids {
-                if self.read_mft_record_into(extra_id, &mut extra_buf).is_err() {
+            let mut extra_stack = [0u8; 1024];
+            let mut extra_heap = if self.mft_record_size > extra_stack.len() {
+                vec![0u8; self.mft_record_size]
+            } else {
+                Vec::new()
+            };
+            let extra_buf = if self.mft_record_size <= extra_stack.len() {
+                &mut extra_stack[..self.mft_record_size]
+            } else {
+                &mut extra_heap[..self.mft_record_size]
+            };
+            for &extra_id in extra_ids.as_slice() {
+                if self.read_mft_record_into(extra_id, extra_buf).is_err() {
                     continue;
                 }
-                for a in NtfsAttrIter::new(&extra_buf) {
+                for a in NtfsAttrIter::new(extra_buf) {
                     if a.attr_type == ATTR_INDEX_ROOT && is_index_attr_name(a.name_utf16le) {
                         if let Some(p) = ntfs_resident_payload(&a)
                             && p.len() > 16
@@ -332,8 +325,18 @@ impl<D: Disk> NtfsVolume<D> {
     }
 
     fn list_dir_mft(&self, mft_num: u64) -> Result<Vec<NtfsDirEntry>, &'static str> {
-        let base_rec = self.read_mft_record(mft_num)?;
-        if (le16(&base_rec, 22) & 0x02) == 0 {
+        let mut stack_rec = [0u8; 1024];
+        let mut heap_rec = Vec::new();
+        let base_rec: &[u8] = if self.mft_record_size <= stack_rec.len() {
+            let slice = &mut stack_rec[..self.mft_record_size];
+            self.read_mft_record_into(mft_num, slice)?;
+            slice
+        } else {
+            heap_rec.resize(self.mft_record_size, 0);
+            self.read_mft_record_into(mft_num, &mut heap_rec)?;
+            &heap_rec
+        };
+        if (le16(base_rec, 22) & 0x02) == 0 {
             return Err("NTFS path is not a directory");
         }
         let hide_meta = mft_num == ROOT_MFT_REC;
@@ -341,13 +344,7 @@ impl<D: Disk> NtfsVolume<D> {
         let mut alloc_runs: Vec<DataRun> = Vec::new();
         let mut alloc_size = 0u64;
 
-        let mut recs = vec![base_rec];
-        for extra_id in self.attr_list_extra_records(&recs[0], mft_num, ATTR_INDEX_ALLOCATION) {
-            if let Ok(r) = self.read_mft_record(extra_id) {
-                recs.push(r);
-            }
-        }
-        for rec in &recs {
+        let mut visit_rec = |rec: &[u8]| {
             for a in NtfsAttrIter::new(rec) {
                 if a.attr_type == ATTR_INDEX_ROOT && is_index_attr_name(a.name_utf16le) {
                     if let Some(p) = ntfs_resident_payload(&a)
@@ -355,11 +352,32 @@ impl<D: Disk> NtfsVolume<D> {
                     {
                         Self::parse_index_node_entries(&p[16..], &mut raw_entries, hide_meta);
                     }
-                } else if a.attr_type == ATTR_INDEX_ALLOCATION && is_index_attr_name(a.name_utf16le)
+                } else if a.attr_type == ATTR_INDEX_ALLOCATION
+                    && is_index_attr_name(a.name_utf16le)
                     && let Some((run_bytes, sz)) = ntfs_non_resident_run_slice(&a)
                 {
                     decode_ntfs_data_runs_into(run_bytes, &mut alloc_runs);
                     alloc_size = alloc_size.max(sz);
+                }
+            }
+        };
+        visit_rec(base_rec);
+        let extra_ids = self.attr_list_extra_records(base_rec, mft_num, ATTR_INDEX_ALLOCATION);
+        if !extra_ids.is_empty() {
+            let mut extra_stack = [0u8; 1024];
+            let mut extra_heap = if self.mft_record_size > extra_stack.len() {
+                vec![0u8; self.mft_record_size]
+            } else {
+                Vec::new()
+            };
+            let extra_buf = if self.mft_record_size <= extra_stack.len() {
+                &mut extra_stack[..self.mft_record_size]
+            } else {
+                &mut extra_heap[..self.mft_record_size]
+            };
+            for &extra_id in extra_ids.as_slice() {
+                if self.read_mft_record_into(extra_id, extra_buf).is_ok() {
+                    visit_rec(extra_buf);
                 }
             }
         }
@@ -375,16 +393,26 @@ impl<D: Disk> NtfsVolume<D> {
                 total_run_bytes
             };
             let max_blocks = ((eff_bytes as usize) / self.index_block_size).min(512);
-            let mut blk = vec![0u8; self.index_block_size];
+            let mut stack_blk = [0u8; 4096];
+            let mut heap_blk = if self.index_block_size > stack_blk.len() {
+                vec![0u8; self.index_block_size]
+            } else {
+                Vec::new()
+            };
+            let blk = if self.index_block_size <= stack_blk.len() {
+                &mut stack_blk[..self.index_block_size]
+            } else {
+                &mut heap_blk[..self.index_block_size]
+            };
             for bi in 0..max_blocks {
                 let off = (bi as u64) * (self.index_block_size as u64);
-                if self.read_runs_range(&alloc_runs, off, &mut blk).is_err() {
+                if self.read_runs_range(&alloc_runs, off, blk).is_err() {
                     break;
                 }
                 if &blk[0..4] != b"INDX" {
                     continue;
                 }
-                if apply_ntfs_usa_fixup(&mut blk, b"INDX").is_ok() && blk.len() > 24 {
+                if apply_ntfs_usa_fixup(blk, b"INDX").is_ok() && blk.len() > 24 {
                     Self::parse_index_node_entries(&blk[24..], &mut raw_entries, hide_meta);
                 }
                 if raw_entries.len() >= 4096 {
@@ -488,7 +516,7 @@ impl<D: Disk> NtfsVolume<D> {
             } else {
                 &mut extra_heap[..self.mft_record_size]
             };
-            for extra_id in extra_ids {
+            for &extra_id in extra_ids.as_slice() {
                 if self.read_mft_record_into(extra_id, extra_buf).is_err() {
                     continue;
                 }
@@ -547,25 +575,54 @@ pub fn places<D: Disk>(disk: D, part_byte_start: u64, path: &str) -> Result<Opti
     const SPECIAL: &str = "Windows keeps this file in a special form";
     let Some(volume) = try_mount_ntfs(disk, 0, part_byte_start) else { return Ok(None) };
     let Ok((record, false)) = volume.resolve_path(path) else { return Ok(None) };
-    let mut records = vec![volume.read_mft_record(record)?];
-    for other in volume.attr_list_extra_records(&records[0], record, ATTR_DATA) {
-        records.push(volume.read_mft_record(other)?);
-    }
+    let mut stack_rec = [0u8; 1024];
+    let mut heap_rec = Vec::new();
+    let base_rec: &[u8] = if volume.mft_record_size <= stack_rec.len() {
+        let slice = &mut stack_rec[..volume.mft_record_size];
+        volume.read_mft_record_into(record, slice)?;
+        slice
+    } else {
+        heap_rec.resize(volume.mft_record_size, 0);
+        volume.read_mft_record_into(record, &mut heap_rec)?;
+        &heap_rec
+    };
     let mut places = Places { parts: Vec::new(), size: 0 };
-    for attr in records.iter().flat_map(|record| NtfsAttrIter::new(record)) {
-        if attr.attr_type != ATTR_DATA || !attr.name_utf16le.is_empty() {
-            continue;
+    let cluster = volume.cluster_size as u64;
+    let mut collect_rec = |rec: &[u8]| -> Result<(), &'static str> {
+        for attr in NtfsAttrIter::new(rec) {
+            if attr.attr_type != ATTR_DATA || !attr.name_utf16le.is_empty() {
+                continue;
+            }
+            // The flags name packed, encrypted and sparse files.
+            let (run_bytes, size) = ntfs_non_resident_run_slice(&attr)
+                .filter(|_| le16(attr.raw, 12) == 0)
+                .ok_or(SPECIAL)?;
+            places.size = places.size.max(size);
+            for run in NtfsDataRunIter::new(run_bytes) {
+                places
+                    .parts
+                    .push((part_byte_start + run.lcn.ok_or(SPECIAL)? * cluster, run.clusters * cluster));
+            }
         }
-        // The flags name packed, encrypted and sparse files.
-        let (run_bytes, size) = ntfs_non_resident_run_slice(&attr)
-            .filter(|_| le16(attr.raw, 12) == 0)
-            .ok_or(SPECIAL)?;
-        places.size = places.size.max(size);
-        let cluster = volume.cluster_size as u64;
-        for run in NtfsDataRunIter::new(run_bytes) {
-            places
-                .parts
-                .push((part_byte_start + run.lcn.ok_or(SPECIAL)? * cluster, run.clusters * cluster));
+        Ok(())
+    };
+    collect_rec(base_rec)?;
+    let extra_ids = volume.attr_list_extra_records(base_rec, record, ATTR_DATA);
+    if !extra_ids.is_empty() {
+        let mut extra_stack = [0u8; 1024];
+        let mut extra_heap = if volume.mft_record_size > extra_stack.len() {
+            vec![0u8; volume.mft_record_size]
+        } else {
+            Vec::new()
+        };
+        let extra_buf = if volume.mft_record_size <= extra_stack.len() {
+            &mut extra_stack[..volume.mft_record_size]
+        } else {
+            &mut extra_heap[..volume.mft_record_size]
+        };
+        for &other in extra_ids.as_slice() {
+            volume.read_mft_record_into(other, extra_buf)?;
+            collect_rec(extra_buf)?;
         }
     }
     Ok(Some(places))
@@ -714,8 +771,16 @@ pub fn hiberfile(disk_idx: usize, part_num: usize) -> Hiberfile {
 /// partitions with a type of Windows, so this function opens the volume itself.
 pub fn windows_disk<D: Disk>(disk_idx: D, part_num: usize, byte_start: u64) -> WindowsDisk {
     let Some(vol) = try_mount_ntfs(disk_idx, part_num, byte_start) else { return WindowsDisk::Unknown };
-    let flags = vol.read_mft_record(VOLUME_MFT_REC).ok().and_then(|record| {
-        let info = NtfsAttrIter::new(&record).find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
+    let mut stack_rec = [0u8; 1024];
+    let mut heap_rec = Vec::new();
+    let rec_buf = if vol.mft_record_size <= stack_rec.len() {
+        &mut stack_rec[..vol.mft_record_size]
+    } else {
+        heap_rec.resize(vol.mft_record_size, 0);
+        &mut heap_rec
+    };
+    let flags = vol.read_mft_record_into(VOLUME_MFT_REC, rec_buf).ok().and_then(|()| {
+        let info = NtfsAttrIter::new(rec_buf).find(|attr| attr.attr_type == ATTR_VOLUME_INFORMATION)?;
         ntfs_resident_payload(&info).filter(|info| info.len() >= 12).map(|info| le16(info, 10))
     });
     let log = vol.read_file_range_mft(LOG_MFT_REC, 0, windows_disk::LOG_BYTES).ok().map(|(bytes, _)| bytes);
@@ -772,14 +837,14 @@ pub fn list_dir(path: &str) -> Result<Vec<NtfsDirEntry>, &'static str> {
         return Ok(vols
             .iter()
             .enumerate()
-            .map(|(i, v)| NtfsDirEntry {
-                name: if v.label.is_empty() {
-                    format!("ntfs{}", i)
-                } else {
-                    format!("ntfs{} ({})", i, v.label)
-                },
-                is_dir: true,
-                size: 0,
+            .map(|(i, v)| {
+                let mut name = String::new();
+                write_ntfs_root_entry_name_into(i, &v.label, &mut name);
+                NtfsDirEntry {
+                    name,
+                    is_dir: true,
+                    size: 0,
+                }
             })
             .collect());
     };

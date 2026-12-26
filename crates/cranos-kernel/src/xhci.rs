@@ -12,6 +12,11 @@ use cranos_runtime::hda_xhci_hotpath::{
 use cranos_runtime::kernel_io_drivers_hotpath::{
     UsbPortDisplay, XhciHidStatusView, write_xhci_hid_status_line_into,
 };
+use cranos_runtime::kernel_io_fs_xhci_ax200_hotpath::{
+    XhciPortSlotList, XhciSlotStopLog, write_xhci_adb_err_into, write_xhci_ctrl_index_err_into,
+    write_xhci_port_bound_err_into, write_xhci_port_range_err_into, write_xhci_setup_err_into,
+    write_xhci_xfer_err_into,
+};
 use cranos_runtime::hid_mouse::MouseReport;
 use cranos_runtime::usb_generic::{
     Ep0TransferOutcome, GENERIC_USB_CMD_TIMEOUT_MS, GENERIC_USB_DMA_BYTES,
@@ -2317,7 +2322,9 @@ impl XhciController {
         }
         if adb.in_last_err != 0 {
             let cc = core::mem::take(&mut adb.in_last_err);
-            return Err(alloc::format!("USB ADB IN error cc={cc}"));
+            let mut msg = String::new();
+            write_xhci_adb_err_into(true, cc, &mut msg);
+            return Err(msg);
         }
         self.adb_arm_in(adb);
         let deadline = cpu::now_nanos().saturating_add(timeout_ms * 1_000_000);
@@ -2334,7 +2341,9 @@ impl XhciController {
                         }
                         if adb.in_last_err != 0 {
                             let cc = core::mem::take(&mut adb.in_last_err);
-                            return Err(alloc::format!("USB ADB IN error cc={cc}"));
+                            let mut msg = String::new();
+                            write_xhci_adb_err_into(true, cc, &mut msg);
+                            return Err(msg);
                         }
                         let got = adb.take_buffered(dst);
                         if got > 0 {
@@ -2400,7 +2409,9 @@ impl XhciController {
                         } else if matches!(cc, 3 | 4) {
                             self.stop_and_reset_ep_ring(adb.slot_id, adb.out_dci, &adb.out_ring);
                         }
-                        return Err(alloc::format!("USB ADB OUT error cc={cc}"));
+                        let mut msg = String::new();
+                        write_xhci_adb_err_into(false, cc, &mut msg);
+                        return Err(msg);
                     }
                     if ev_slot == adb.slot_id && ev_dci == adb.in_dci {
                         adb.complete_in_event(ev);
@@ -2501,24 +2512,31 @@ impl XhciController {
         }
         self.usb_devices.retain(|d| !holds(d.port, d.route));
         self.rebuild_slot_dispatch();
-        let child_slots: Vec<u8> =
-            self.port_child_slots.extract_if(.., |(position, _)| gone.holds(*position)).map(|(_, slot)| slot).collect();
-        let mut disabled_slots: Vec<(u8, bool)> = Vec::new();
-        for child_slot in child_slots.into_iter().rev() {
+        let mut child_slots = XhciPortSlotList::new();
+        self.port_child_slots.retain(|&(position, slot)| {
+            if gone.holds(position) {
+                child_slots.push(slot);
+                false
+            } else {
+                true
+            }
+        });
+        let mut disabled_slots = XhciSlotStopLog::new();
+        for &child_slot in child_slots.as_slice().iter().rev() {
             let stopped = self.disable_slot_confirmed(child_slot);
-            disabled_slots.push((child_slot, stopped));
+            disabled_slots.record(child_slot, stopped);
         }
         if gone.route == 0 {
             let idx = (gone.root_port as usize).min(MAX_PORTS_TRACKED - 1);
             let slot = core::mem::take(&mut self.port_bound_slot[idx]);
             if slot != 0 {
                 let stopped = self.disable_slot_confirmed(slot);
-                disabled_slots.push((slot, stopped));
+                disabled_slots.record(slot, stopped);
             }
         }
         for dev in detached_generic {
-            let hw_stopped = match disabled_slots.iter().find(|&&(s, _)| s == dev.slot_id) {
-                Some(&(_, stopped)) => stopped,
+            let hw_stopped = match disabled_slots.lookup(dev.slot_id) {
+                Some(stopped) => stopped,
                 None => self.disable_slot_confirmed(dev.slot_id),
             };
             self.generic_dma_pool.release(&dev.dma_pages(), hw_stopped);
@@ -2526,7 +2544,7 @@ impl XhciController {
         for stick in gone_sticks {
             kprintln!("[xhci] Unplugged USB Mass Storage on port {name}");
             // The controller can still write into the memory of a slot that did not stop.
-            if disabled_slots.contains(&(stick.slot(), true)) {
+            if disabled_slots.was_stopped(stick.slot()) {
                 self.stick_memory.push(stick.into_memory());
             }
         }
@@ -4816,12 +4834,19 @@ pub fn controllers_info() -> Vec<(u8, u8, u8, u64, u8, Vec<u8>)> {
         let ctrls = &*(&raw const XHCI_CONTROLLERS);
         let mut out = Vec::with_capacity(ctrls.len());
         for ctrl in ctrls {
-            let mut connected = Vec::new();
             let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
+            let mut connected_mask = 0u64;
             for port in 1..=limit {
                 if (ctrl.rd32(ctrl.portsc_addr(port)) & 1) != 0 {
-                    connected.push(port);
+                    connected_mask |= 1u64 << port;
                 }
+            }
+            let mut connected = Vec::with_capacity(connected_mask.count_ones() as usize);
+            let mut m = connected_mask;
+            while m != 0 {
+                let port = m.trailing_zeros() as u8;
+                m &= m - 1;
+                connected.push(port);
             }
             out.push((
                 ctrl.pci_loc.0,
@@ -4864,16 +4889,22 @@ pub fn raw_control_transfer(
     let ctrl = unsafe {
         (&mut *(&raw mut XHCI_CONTROLLERS))
             .get_mut(ctrl_idx)
-            .ok_or_else(|| alloc::format!("invalid xHCI controller index {ctrl_idx}"))?
+            .ok_or_else(|| {
+                let mut msg = String::new();
+                write_xhci_ctrl_index_err_into(ctrl_idx, &mut msg);
+                msg
+            })?
     };
     let limit = ctrl.max_ports.min((MAX_PORTS_TRACKED - 1) as u8);
     if port == 0 || port > limit {
-        return Err(alloc::format!("invalid root port {port} (max {limit})"));
+        let mut msg = String::new();
+        write_xhci_port_range_err_into(port, limit, &mut msg);
+        return Err(msg);
     }
     if ctrl.port_bound_slot[port as usize] != 0 {
-        return Err(alloc::format!(
-            "port {port} is bound to an active USB device; refusing raw EP0 reset"
-        ));
+        let mut msg = String::new();
+        write_xhci_port_bound_err_into(port, &mut msg);
+        return Err(msg);
     }
     ctrl.ensure_raw_buffers()?;
     let (dev_ctx, in_ctx, ep0_phys, raw_buf) =
@@ -4881,7 +4912,9 @@ pub fn raw_control_transfer(
     let (slot_id, _speed, mut ep0_ring) = ctrl
         .setup_port_ep0(port, true, dev_ctx, in_ctx, ep0_phys)
         .map_err(|(_, step, detail)| {
-            alloc::format!("port {port} xHCI setup failed at {step} (info={detail:#x})")
+            let mut msg = String::new();
+            write_xhci_setup_err_into(port, step, detail, &mut msg);
+            msg
         })?;
     if xfer_len > 0 {
         unsafe {
@@ -4907,9 +4940,9 @@ pub fn raw_control_transfer(
             Ok(Vec::new())
         }
     } else {
-        Err(alloc::format!(
-            "USB control transfer failed on ctrl={ctrl_idx} port={port}"
-        ))
+        let mut msg = String::new();
+        write_xhci_xfer_err_into(ctrl_idx, port, &mut msg);
+        Err(msg)
     };
     ctrl.disable_slot(slot_id);
     out

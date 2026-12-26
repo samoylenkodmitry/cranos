@@ -9,11 +9,17 @@ use cranos_shell::theme::space;
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use crate::{cpu, ui::UiShared};
 use cranos_runtime::focus_contract::{
-    GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode,
+    GrabDismissGate, GrabDismissOutcome, HostWindowId, ModalScope, PointerButtonCode, RunId,
     TargetedButtonAction, V2DockTask, V2WindowEntry, WindowKind, build_v2_dock_tasks,
-    capture_focused_owner_chain, decide_targeted_window_button, is_v2_dock_eligible, is_v2_focus_eligible,
-    purge_v2_session_windows, resolve_blocking_modal, resolve_global_bar_app_label,
-    is_last_window, put_windows_away, resolve_v2_focus_after_sync, topmost_v2_window, window_group, window_of_session,
+    decide_targeted_window_button, is_v2_focus_eligible, put_windows_away,
+    resolve_global_bar_app_label_str,
+};
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::{
+    V2FocusNode, assign_str_reuse, capture_focused_owner_chain_nodes_into, format_display_err,
+    is_dock_eligible_node, is_last_window_nodes, join_comma_strs_into, push_str_slot,
+    purge_v2_session_windows_nodes, resolve_blocking_modal_nodes, resolve_v2_focus_after_sync_nodes,
+    small_batch_contains, topmost_v2_window_nodes, window_group_nodes_small,
+    window_of_session_nodes, write_u64_dec_into,
 };
 use cranos_runtime::close_wait::{CloseWait, Step};
 use cranos_runtime::guest_keyboard::{Event, GuestKey, GuestKeyboard, GuestLayouts};
@@ -161,7 +167,7 @@ pub fn save_catalog_edit(
     }
     let formatted = linux_app::format_catalog(&entries).map_err(String::from)?;
     crate::fat32::save("/esp/EFI/cranos/LINUX.CFG", formatted.as_bytes())
-        .map_err(|e| format!("ESP LINUX.CFG write failed: {e}"))?;
+        .map_err(|e| format_display_err("ESP LINUX.CFG write failed: ", &e))?;
     let next: Arc<[linux_app::Entry]> = Arc::from(entries);
     *CATALOG.lock() = Some(Arc::clone(&next));
     if let Some(rm) = removed_index {
@@ -337,7 +343,9 @@ pub fn open_notice(id: Binding, launch_id: u32, number: u32) -> bool {
         && w.notices_supported
         && w.open_inbox.len() < 4
     {
-        w.open_inbox.push_back(OpenInboxItem::Notice(format!("{number}")));
+        let mut s = String::with_capacity(12);
+        write_u64_dec_into(&mut s, u64::from(number));
+        w.open_inbox.push_back(OpenInboxItem::Notice(s));
     }
     wake_guests();
     let own = {
@@ -879,11 +887,24 @@ impl V2HostWindow {
         self.minimized || recovery == Some(self.binding)
     }
 
+    #[inline]
+    fn focus_node(&self, recovery: Option<Binding>) -> V2FocusNode {
+        V2FocusNode {
+            host_id: self.host_id,
+            session_id: self.binding.surface,
+            run_id: RunId(u64::from(self.launch_id)),
+            parent_host_id: self.parent_host_id,
+            kind: self.kind,
+            modal_scope: self.modal_scope,
+            hidden: self.is_hidden(recovery),
+        }
+    }
+
     fn entry(&self, recovery: Option<Binding>) -> V2WindowEntry {
         V2WindowEntry {
             host_id: self.host_id,
             session_id: self.binding.surface,
-            run_id: cranos_runtime::focus_contract::RunId(u64::from(self.launch_id)),
+            run_id: RunId(u64::from(self.launch_id)),
             parent_host_id: self.parent_host_id,
             kind: self.kind,
             modal_scope: self.modal_scope,
@@ -894,17 +915,36 @@ impl V2HostWindow {
     }
 }
 
-fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
-    v2_focus_entries_locked(st, None)
+fn with_v2_focus_nodes<R>(
+    windows: &[V2HostWindow],
+    recovery: Option<Binding>,
+    f: impl FnOnce(&[V2FocusNode]) -> R,
+) -> R {
+    const INLINE_MAX: usize = 32;
+    if windows.len() <= INLINE_MAX {
+        let mut stack = [V2FocusNode::EMPTY; INLINE_MAX];
+        for (dst, src) in stack.iter_mut().zip(windows.iter()) {
+            *dst = src.focus_node(recovery);
+        }
+        f(&stack[..windows.len()])
+    } else {
+        let mut heap = Vec::with_capacity(windows.len());
+        heap.extend(windows.iter().map(|w| w.focus_node(recovery)));
+        f(&heap)
+    }
 }
 
-/// Every choice of the next focused window starts from this list. `recovery` is the guest whose
-/// recovery desktop is on the screen in place of its windows.
-fn v2_focus_entries_locked(
-    st: &V2HostWindowsState,
+fn fill_v2_focus_nodes_into(
+    windows: &[V2HostWindow],
     recovery: Option<Binding>,
-) -> Vec<V2WindowEntry> {
-    st.windows.iter().map(|w| w.entry(recovery)).collect()
+    out: &mut Vec<V2FocusNode>,
+) {
+    out.clear();
+    out.extend(windows.iter().map(|w| w.focus_node(recovery)));
+}
+
+fn v2_window_entries_locked(st: &V2HostWindowsState) -> Vec<V2WindowEntry> {
+    st.windows.iter().map(|w| w.entry(None)).collect()
 }
 
 static GRAB_DISMISS_GATE: SpinMutex<GrabDismissGate> = SpinMutex::new(GrabDismissGate::new());
@@ -1109,6 +1149,8 @@ struct V2SyncScratch {
     snap_labels: Vec<String>,
     newly_mapped: Vec<HostWindowId>,
     frames_to_build: Vec<(HostWindowId, u64, u32, u32, CroppedFrame, u32, bool, bool)>,
+    focus_nodes: Vec<V2FocusNode>,
+    owner_chain: Vec<HostWindowId>,
 }
 
 impl V2SyncScratch {
@@ -1120,6 +1162,8 @@ impl V2SyncScratch {
             snap_labels: Vec::new(),
             newly_mapped: Vec::new(),
             frames_to_build: Vec::new(),
+            focus_nodes: Vec::new(),
+            owner_chain: Vec::new(),
         }
     }
 
@@ -1129,12 +1173,17 @@ impl V2SyncScratch {
 
     fn put(&mut self, mut returned: Self) {
         const MAX_CAP: usize = 64;
-        returned.snaps.clear();
+        for sn in &mut returned.snaps {
+            sn.front = None;
+        }
+        returned.snaps.truncate(MAX_CAP);
         returned.ids.clear();
         returned.closed.clear();
-        returned.snap_labels.clear();
+        returned.snap_labels.truncate(MAX_CAP);
         returned.newly_mapped.clear();
         returned.frames_to_build.clear();
+        returned.focus_nodes.clear();
+        returned.owner_chain.clear();
         if returned.snaps.capacity() > MAX_CAP {
             returned.snaps.shrink_to(MAX_CAP);
         }
@@ -1153,6 +1202,12 @@ impl V2SyncScratch {
         if returned.frames_to_build.capacity() > MAX_CAP {
             returned.frames_to_build.shrink_to(MAX_CAP);
         }
+        if returned.focus_nodes.capacity() > MAX_CAP {
+            returned.focus_nodes.shrink_to(MAX_CAP);
+        }
+        if returned.owner_chain.capacity() > MAX_CAP {
+            returned.owner_chain.shrink_to(MAX_CAP);
+        }
         if self.snaps.capacity() <= returned.snaps.capacity() {
             *self = returned;
         }
@@ -1162,7 +1217,7 @@ impl V2SyncScratch {
 static V2_SYNC_SCRATCH: SpinMutex<V2SyncScratch> = SpinMutex::new(V2SyncScratch::new());
 
 fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostWindowId>) {
-    out.clear();
+    let mut write_idx = 0usize;
     let now = cpu::now_nanos();
     let mut slot = windows();
     for w in slot.items.iter_mut().filter(|w| !w.leaves) {
@@ -1175,29 +1230,52 @@ fn v2_windows_snapshot_into(out: &mut Vec<V2WindowSnapshot>, ids: &mut Vec<HostW
                 continue;
             }
             if let Some(v) = w.v2.by_host_id(hid) {
-                out.push(V2WindowSnapshot {
-                    binding,
-                    host_id: v.host_id,
-                    local_win_id: v.local_win_id,
-                    parent_host_id: v.parent_host_id,
-                    launch_id: v.launch_id,
-                    is_behind: v.is_behind,
-                    kind: v.kind,
-                    modal_scope: v.modal_scope,
-                    has_frame: v.has_frame,
-                    resizable: v.resizable,
-                    min_size: v.min_size,
-                    chosen_size: v.chosen_size(),
-                    grab_input: v.grab_input,
-                    title: v.title.clone(),
-                    app_id: v.app_id.clone(),
-                    anchor: v.anchor,
-                    placeholder: v.placeholder,
-                    front,
-                });
+                if let Some(existing) = out.get_mut(write_idx) {
+                    existing.binding = binding;
+                    existing.host_id = v.host_id;
+                    existing.local_win_id = v.local_win_id;
+                    existing.parent_host_id = v.parent_host_id;
+                    existing.launch_id = v.launch_id;
+                    existing.is_behind = v.is_behind;
+                    existing.kind = v.kind;
+                    existing.modal_scope = v.modal_scope;
+                    existing.has_frame = v.has_frame;
+                    existing.resizable = v.resizable;
+                    existing.min_size = v.min_size;
+                    existing.chosen_size = v.chosen_size();
+                    existing.grab_input = v.grab_input;
+                    assign_str_reuse(&mut existing.title, &v.title);
+                    assign_str_reuse(&mut existing.app_id, &v.app_id);
+                    existing.anchor = v.anchor;
+                    existing.placeholder = v.placeholder;
+                    existing.front = front;
+                } else {
+                    out.push(V2WindowSnapshot {
+                        binding,
+                        host_id: v.host_id,
+                        local_win_id: v.local_win_id,
+                        parent_host_id: v.parent_host_id,
+                        launch_id: v.launch_id,
+                        is_behind: v.is_behind,
+                        kind: v.kind,
+                        modal_scope: v.modal_scope,
+                        has_frame: v.has_frame,
+                        resizable: v.resizable,
+                        min_size: v.min_size,
+                        chosen_size: v.chosen_size(),
+                        grab_input: v.grab_input,
+                        title: v.title.clone(),
+                        app_id: v.app_id.clone(),
+                        anchor: v.anchor,
+                        placeholder: v.placeholder,
+                        front,
+                    });
+                }
+                write_idx += 1;
             }
         }
     }
+    out.truncate(write_idx);
 }
 
 /// Latches pending frames and returns snapshots of every open Wire ABI v2 window across all
@@ -1293,9 +1371,9 @@ pub fn purge_v2_binding(binding: Binding) -> bool {
     let recovery = crate::win_agent_host::recovery_desktop_binding();
     let (removed_any, prev_focused, next_focused) = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let entries = v2_focus_entries_locked(&st, recovery);
-        let (removed, next_foc) =
-            purge_v2_session_windows(&entries, st.focused, binding.surface);
+        let (removed, next_foc) = with_v2_focus_nodes(&st.windows, recovery, |nodes| {
+            purge_v2_session_windows_nodes::<32>(nodes, st.focused, binding.surface)
+        });
         if removed.is_empty() {
             return false;
         }
@@ -1303,14 +1381,14 @@ pub fn purge_v2_binding(binding: Binding) -> bool {
         st.windows.retain(|w| w.binding != binding);
         if st
             .saved_recovery_focus
-            .is_some_and(|hid| removed.contains(&hid))
+            .is_some_and(|hid| small_batch_contains(&removed, &hid))
         {
             st.saved_recovery_focus = None;
         }
         st.focused = next_foc;
         if st
             .pending_raise
-            .is_some_and(|hid| removed.contains(&hid))
+            .is_some_and(|hid| small_batch_contains(&removed, &hid))
             || next_foc != prev_foc
         {
             st.pending_raise = next_foc;
@@ -1417,8 +1495,12 @@ pub fn common_window_name() -> Option<String> {
     if let Some(program) = programs.iter().find(|program| program.0 == front) {
         return Some(program.1.clone());
     }
-    let names: Vec<String> = programs.into_iter().map(|program| program.1).collect();
-    Some(if names.is_empty() { label } else { names.join(", ") })
+    if programs.is_empty() {
+        return Some(label);
+    }
+    let mut joined = String::new();
+    join_comma_strs_into(&mut joined, programs.iter().map(|p| p.1.as_str()));
+    Some(joined)
 }
 
 /// Drains any pending `META_OP_START_MOVE` drag request targeting a specific v2 [`HostWindowId`].
@@ -1445,13 +1527,21 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
     let work_h = s.desktop.workspace_h();
     let screen_w = s.desktop.screen_w;
     let screen_h = s.desktop.screen_h;
-    let shown: Vec<HostWindowId> = V2_HOST_WINDOWS.lock().windows.iter().map(|w| w.host_id).collect();
-    let mut requests = Vec::new();
+    let mut shown: SmallCopyBatch<HostWindowId, 32> = SmallCopyBatch::new();
+    {
+        let st = V2_HOST_WINDOWS.lock();
+        for w in &st.windows {
+            shown.push(w.host_id);
+        }
+    }
+    let mut requests: SmallCopyBatch<MetaResultV2, 16> = SmallCopyBatch::new();
     for w in &mut windows().items {
         let v2 = &w.v2;
         w.pending_v2_state.retain(|request| {
             // The window is not open yet. It gets the request later.
-            let waits = request.window().is_some_and(|id| !shown.contains(&id) && v2.by_host_id(id).is_some());
+            let waits = request.window().is_some_and(|id| {
+                !small_batch_contains(&shown, &id) && v2.by_host_id(id).is_some()
+            });
             if !waits {
                 requests.push(*request);
             }
@@ -1459,8 +1549,8 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
         });
     }
     let mut changed = false;
-    for request in &requests {
-        match *request {
+    requests.for_each(|request| {
+        match request {
             MetaResultV2::Minimize(host_id) => {
                 minimize_v2_windows(Some(host_id));
                 changed = true;
@@ -1489,28 +1579,39 @@ fn apply_v2_state_requests(s: &mut UiShared) -> bool {
             }
             _ => {}
         }
-    }
+    });
     changed
 }
 
-fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
+fn resolve_v2_window_app_label_into(
+    binding: Binding,
+    launch_id: u32,
+    wayland_app_id: &str,
+    out: &mut String,
+) {
     let launch_lbl = crate::zygote_bridge::app_label_for_launch(binding, launch_id)
         .or_else(|| crate::win_agent_host::app_label_for_launch(binding, launch_id));
-    let session_lbl = {
-        let slot = windows();
-        slot.items.iter().find(|w| w.channel.id == binding).and_then(|w| {
-            if let Some(idx) = w.app {
-                catalog().get(idx).map(|e| e.label.clone())
-            } else {
-                w.shared_title.clone()
-            }
-        })
-    };
-    resolve_global_bar_app_label(
-        launch_lbl.as_deref(),
-        session_lbl.as_deref(),
-        Some(wayland_app_id),
-    )
+    if let Some(lbl) = launch_lbl.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        assign_str_reuse(out, lbl);
+        return;
+    }
+    let cat = catalog();
+    let slot = windows();
+    let session_lbl = slot.items.iter().find(|w| w.channel.id == binding).and_then(|w| {
+        if let Some(idx) = w.app {
+            cat.get(idx).map(|e| e.label.as_str())
+        } else {
+            w.shared_title.as_deref()
+        }
+    });
+    let chosen = resolve_global_bar_app_label_str(None, session_lbl, Some(wayland_app_id));
+    assign_str_reuse(out, chosen);
+}
+
+fn resolve_v2_window_app_label(binding: Binding, launch_id: u32, wayland_app_id: &str) -> String {
+    let mut out = String::new();
+    resolve_v2_window_app_label_into(binding, launch_id, wayland_app_id, &mut out);
+    out
 }
 
 /// Returns `(host_id, app_label, binding)` for the currently focused v2 guest window for the
@@ -1536,91 +1637,109 @@ pub fn v2_app_label(hid: HostWindowId) -> Option<(String, Binding)> {
     Some((resolve_v2_window_app_label(binding, launch_id, &app_id), binding))
 }
 
-fn v2_program_windows_with_mode() -> Vec<(HostWindowId, usize, bool)> {
-    let mapped: Vec<_> = {
+fn v2_program_windows_with_mode_nodes() -> SmallCopyBatch<(HostWindowId, usize, bool, bool), 32> {
+    let mut mapped: SmallCopyBatch<(HostWindowId, Binding, u32, bool), 32> = SmallCopyBatch::new();
+    {
         let st = V2_HOST_WINDOWS.lock();
-        let entries = v2_window_entries_locked(&st);
-        let top_level = entries.iter().map(is_v2_dock_eligible);
-        st.windows
-            .iter()
-            .zip(top_level)
-            .filter(|(_, top_level)| *top_level)
-            .map(|(w, _)| (w.host_id, w.binding, w.launch_id))
-            .collect()
-    };
-    let sessions: Vec<_> =
-        windows().items.iter().map(|w| (w.channel.id, w.app, w.saved)).collect();
+        with_v2_focus_nodes(&st.windows, None, |nodes| {
+            for (w, node) in st.windows.iter().zip(nodes.iter()) {
+                if is_dock_eligible_node(node) {
+                    mapped.push((w.host_id, w.binding, w.launch_id, w.minimized));
+                }
+            }
+        });
+    }
+    let mut sessions: SmallCopyBatch<(Binding, Option<usize>, bool), 16> = SmallCopyBatch::new();
+    {
+        let slot = windows();
+        for w in &slot.items {
+            sessions.push((w.channel.id, w.app, w.saved));
+        }
+    }
     let catalog = catalog();
-    mapped
-        .into_iter()
-        .filter_map(|(host_id, binding, launch_id)| {
-            let session = sessions.iter().find(|(id, _, _)| *id == binding);
-            let index = crate::zygote_bridge::entry_of_launch(&catalog, binding, launch_id)
-                .or_else(|| session.and_then(|s| s.1))?;
-            let saved = session.is_some_and(|s| s.2);
-            Some((host_id, index, saved))
-        })
-        .collect()
+    let mut out = SmallCopyBatch::new();
+    mapped.for_each(|(host_id, binding, launch_id, minimized)| {
+        let mut session = None;
+        sessions.for_each(|(id, app, saved)| {
+            if id == binding && session.is_none() {
+                session = Some((app, saved));
+            }
+        });
+        if let Some(index) = crate::zygote_bridge::entry_of_launch(&catalog, binding, launch_id)
+            .or_else(|| session.and_then(|s| s.0))
+        {
+            let saved = session.is_some_and(|s| s.1);
+            out.push((host_id, index, saved, minimized));
+        }
+    });
+    out
 }
 
 /// Guest windows with the catalog entry of their program, the highest window last. In a shared
 /// guest the launch names the program.
 pub fn v2_program_windows() -> Vec<(HostWindowId, usize)> {
-    v2_program_windows_with_mode()
-        .into_iter()
-        .map(|(host_id, index, _)| (host_id, index))
-        .collect()
+    let batch = v2_program_windows_with_mode_nodes();
+    let mut out = Vec::with_capacity(batch.len());
+    batch.for_each(|(host_id, index, _, _)| out.push((host_id, index)));
+    out
 }
 
 /// Window that a person means with a running program in the requested persistence mode: its highest
 /// one on the desktop, or the highest one in the dock when all of them are there.
 pub fn window_of_program_mode(index: usize, saved: bool) -> Option<HostWindowId> {
-    let minimized = v2_minimized();
-    let mut own: Vec<HostWindowId> = v2_program_windows_with_mode()
-        .into_iter()
-        .filter(|w| w.1 == index && w.2 == saved)
-        .map(|w| w.0)
-        .collect();
-    own.sort_by_key(|host_id| !minimized.contains(host_id));
-    own.pop()
+    let batch = v2_program_windows_with_mode_nodes();
+    let mut last_visible = None;
+    let mut last_minimized = None;
+    batch.for_each(|(host_id, idx, is_saved, minimized)| {
+        if idx == index && is_saved == saved {
+            if minimized {
+                last_minimized = Some(host_id);
+            } else {
+                last_visible = Some(host_id);
+            }
+        }
+    });
+    last_visible.or(last_minimized)
 }
 
 /// Highest top-level guest window belonging to `binding` (on the desktop first, then minimized).
 /// When `index` is `Some`, a shared-guest launch requires a positive catalog match (never raising
 /// a sibling or unknown launch); a single-program binding falls back to its own `w.app` index.
 pub fn window_of_binding(binding: Binding, index: Option<usize>) -> Option<HostWindowId> {
-    let minimized = v2_minimized();
-    let mapped: Vec<(HostWindowId, u32)> = {
+    let mut mapped: SmallCopyBatch<(HostWindowId, u32, bool), 32> = SmallCopyBatch::new();
+    {
         let st = V2_HOST_WINDOWS.lock();
-        let entries = v2_window_entries_locked(&st);
-        let top_level = entries.iter().map(is_v2_dock_eligible);
-        st.windows
-            .iter()
-            .zip(top_level)
-            .filter(|(w, top_level)| *top_level && w.binding == binding)
-            .map(|(w, _)| (w.host_id, w.launch_id))
-            .collect()
-    };
+        with_v2_focus_nodes(&st.windows, None, |nodes| {
+            for (w, node) in st.windows.iter().zip(nodes.iter()) {
+                if is_dock_eligible_node(node) && w.binding == binding {
+                    mapped.push((w.host_id, w.launch_id, w.minimized));
+                }
+            }
+        });
+    }
     let binding_app = windows()
         .items
         .iter()
         .find(|w| w.channel.id == binding)
         .and_then(|w| w.app);
     let cat = index.map(|_| catalog());
-    let mut own: Vec<HostWindowId> = mapped
-        .into_iter()
-        .filter(|&(_, launch_id)| {
-            index.is_none_or(|want| {
-                let entries = cat.as_deref().unwrap_or(&[]);
-                crate::zygote_bridge::entry_of_launch(entries, binding, launch_id)
-                    .or(binding_app)
-                    == Some(want)
-            })
-        })
-        .map(|(host_id, _)| host_id)
-        .collect();
-    own.sort_by_key(|host_id| !minimized.contains(host_id));
-    own.pop()
+    let mut last_visible = None;
+    let mut last_minimized = None;
+    mapped.for_each(|(host_id, launch_id, minimized)| {
+        let matches = index.is_none_or(|want| {
+            let entries = cat.as_deref().unwrap_or(&[]);
+            crate::zygote_bridge::entry_of_launch(entries, binding, launch_id).or(binding_app)
+                == Some(want)
+        });
+        if matches {
+            if minimized {
+                last_minimized = Some(host_id);
+            } else {
+                last_visible = Some(host_id);
+            }
+        }
+    });
+    last_visible.or(last_minimized)
 }
 
 /// Returns live screen-space descriptors of all mapped Normal/Dialog v2 windows for CranVR.
@@ -1658,8 +1777,9 @@ pub fn resolve_v2_focus_target(host_id: HostWindowId) -> Option<HostWindowId> {
     if !st.windows.iter().any(|w| w.host_id == host_id) {
         return None;
     }
-    let entries = v2_window_entries_locked(&st);
-    Some(resolve_blocking_modal(&entries, host_id))
+    Some(with_v2_focus_nodes(&st.windows, None, |nodes| {
+        resolve_blocking_modal_nodes(nodes, host_id)
+    }))
 }
 
 /// Activates a v2 Dock task button (or raises its active blocking modal dialog when blocked).
@@ -1672,7 +1792,9 @@ pub fn activate_v2_dock_task(host_id: HostWindowId) -> Option<HostWindowId> {
         let mut st = V2_HOST_WINDOWS.lock();
         let guest = st.windows.iter().find(|w| w.host_id == host_id)?.binding;
         restore_v2_windows_locked(&mut st, host_id);
-        let eff = resolve_blocking_modal(&v2_window_entries_locked(&st), host_id);
+        let eff = with_v2_focus_nodes(&st.windows, None, |nodes| {
+            resolve_blocking_modal_nodes(nodes, host_id)
+        });
         let hidden = rec_binding == Some(guest);
         if hidden {
             st.saved_recovery_focus = Some(eff);
@@ -1704,9 +1826,15 @@ pub fn raise_program(label: &str) {
 
 /// Puts `host_id` with its owners and their windows back on the desktop.
 fn restore_v2_windows_locked(st: &mut V2HostWindowsState, host_id: HostWindowId) {
-    let back = window_group(&v2_window_entries_locked(st), host_id);
+    let back = with_v2_focus_nodes(&st.windows, None, |nodes| {
+        window_group_nodes_small::<32>(nodes, host_id)
+    });
     let mut changed = false;
-    for w in st.windows.iter_mut().filter(|w| w.minimized && back.contains(&w.host_id)) {
+    for w in st
+        .windows
+        .iter_mut()
+        .filter(|w| w.minimized && small_batch_contains(&back, &w.host_id))
+    {
         w.minimized = false;
         changed = true;
     }
@@ -1721,10 +1849,17 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
     let _ = dismiss_grabbing_v2_popups(None);
     let (lost_focus, exited_fs) = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let gone = only.map(|host| window_group(&v2_window_entries_locked(&st), host));
-        let mut exited = Vec::new();
+        let gone = only.map(|host| {
+            with_v2_focus_nodes(&st.windows, None, |nodes| {
+                window_group_nodes_small::<32>(nodes, host)
+            })
+        });
+        let mut exited: SmallCopyBatch<(HostWindowId, u32, u32, u64), 16> = SmallCopyBatch::new();
         for w in &mut st.windows {
-            if gone.as_ref().is_none_or(|gone| gone.contains(&w.host_id)) {
+            if gone
+                .as_ref()
+                .is_none_or(|gone| small_batch_contains(gone, &w.host_id))
+            {
                 if w.fullscreen {
                     restore_window_from_fullscreen(w);
                     let (bw, bh) = w.body();
@@ -1744,9 +1879,9 @@ pub fn minimize_v2_windows(only: Option<HostWindowId>) {
             exited,
         )
     };
-    for (hid, bw, bh, flags) in exited_fs {
+    exited_fs.for_each(|(hid, bw, bh, flags)| {
         let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
-    }
+    });
     if lost_focus {
         set_v2_focus(None);
     }
@@ -1779,8 +1914,21 @@ pub fn take_v2_pending_raise() -> Option<(HostWindowId, cranpose::WindowState)> 
 /// (`focused_window_id`, `managed_windows`, and `dock_tasks`), keeping legacy `/desktop`
 /// `focused`/`windows` fields unchanged.
 pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
+    struct V2JsonMeta {
+        host_id: HostWindowId,
+        local_win_id: u32,
+        parent_host_id: Option<HostWindowId>,
+        modal_scope: ModalScope,
+        launch_id: u32,
+        binding: Binding,
+        app_id: String,
+        kind: WindowKind,
+        has_frame: bool,
+        minimized: bool,
+        rect: WinRect,
+    }
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
-    let (focused_id, snap, dock_tasks) = {
+    let (focused_id, entries, meta, dock_tasks) = {
         let st = V2_HOST_WINDOWS.lock();
         let entries = v2_window_entries_locked(&st);
         let visible_focused = st.focused.filter(|&hid| {
@@ -1789,10 +1937,26 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 .any(|w| w.host_id == hid && rec_binding != Some(w.binding))
         });
         let tasks = build_v2_dock_tasks(&entries, visible_focused, 9);
-        (visible_focused.map(|id| id.0), st.windows.clone(), tasks)
+        let mut meta = Vec::with_capacity(st.windows.len());
+        for w in &st.windows {
+            meta.push(V2JsonMeta {
+                host_id: w.host_id,
+                local_win_id: w.local_win_id,
+                parent_host_id: w.parent_host_id,
+                modal_scope: w.modal_scope,
+                launch_id: w.launch_id,
+                binding: w.binding,
+                app_id: w.app_id.clone(),
+                kind: w.kind,
+                has_frame: w.has_frame,
+                minimized: w.minimized,
+                rect: w.rect,
+            });
+        }
+        (visible_focused.map(|id| id.0), entries, meta, tasks)
     };
-    let mut rows = Vec::with_capacity(snap.len());
-    for w in &snap {
+    let mut rows = Vec::with_capacity(meta.len());
+    for (w, entry) in meta.iter().zip(entries.iter()) {
         let kind = match w.kind {
             WindowKind::Normal => "normal",
             WindowKind::Dialog => "dialog",
@@ -1804,11 +1968,16 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
             ModalScope::Window(owner) => V2ModalScopeView::Window(owner.0),
             ModalScope::Run(run) => V2ModalScopeView::Run(run.0),
         };
-        let resolved_label;
-        let app_label = if !w.app_label.is_empty() {
-            w.app_label.as_str()
+        let mut resolved_label = String::new();
+        let app_label = if !entry.app_label.is_empty() {
+            entry.app_label.as_str()
         } else {
-            resolved_label = resolve_v2_window_app_label(w.binding, w.launch_id, &w.app_id);
+            resolve_v2_window_app_label_into(
+                w.binding,
+                w.launch_id,
+                &w.app_id,
+                &mut resolved_label,
+            );
             resolved_label.as_str()
         };
         let mut row = String::with_capacity(288);
@@ -1823,7 +1992,7 @@ pub fn v2_desktop_state_json() -> (Option<u64>, Vec<String>, Vec<String>) {
                 session_surface: w.binding.surface,
                 app_id: &w.app_id,
                 app_label,
-                title: &w.title,
+                title: &entry.title,
                 kind,
                 has_frame: w.has_frame,
                 focused: focused_id == Some(w.host_id.0),
@@ -1956,7 +2125,7 @@ pub fn set_v2_window_fullscreen(
     screen_w: f32,
     screen_h: f32,
 ) -> bool {
-    let mut resizes: Vec<(HostWindowId, u32, u32, u64)> = Vec::new();
+    let mut resizes: SmallCopyBatch<(HostWindowId, u32, u32, u64), 16> = SmallCopyBatch::new();
     let mut focus_change: Option<(Option<HostWindowId>, HostWindowId)> = None;
     {
         let mut st = V2_HOST_WINDOWS.lock();
@@ -1967,8 +2136,10 @@ pub fn set_v2_window_fullscreen(
             if st.windows[pos].kind != WindowKind::Normal || st.windows[pos].minimized {
                 return false;
             }
-            let entries = v2_window_entries_locked(&st);
-            if resolve_blocking_modal(&entries, host_id) != host_id {
+            let blocked = with_v2_focus_nodes(&st.windows, None, |nodes| {
+                resolve_blocking_modal_nodes(nodes, host_id) != host_id
+            });
+            if blocked {
                 return false;
             }
             // Keep at most one v2 window in full screen at a time.
@@ -2026,9 +2197,9 @@ pub fn set_v2_window_fullscreen(
         }
         let _ = focus_v2_window(new_foc);
     }
-    for (hid, bw, bh, flags) in resizes {
+    resizes.for_each(|(hid, bw, bh, flags)| {
         let _ = push_v2_event_by_host_id(hid, RESIZE, bw, bh, flags);
-    }
+    });
     true
 }
 
@@ -2046,7 +2217,8 @@ pub fn closes_program(host_id: HostWindowId) -> Option<Binding> {
     let id = {
         let st = V2_HOST_WINDOWS.lock();
         let own = st.windows.iter().find(|w| w.host_id == host_id)?.binding;
-        is_last_window(&v2_window_entries_locked(&st), host_id).then_some(own)?
+        with_v2_focus_nodes(&st.windows, None, |nodes| is_last_window_nodes(nodes, host_id))
+            .then_some(own)?
     };
     crate::home_mark::can_keep(id.surface).then_some(id)
 }
@@ -2111,9 +2283,9 @@ pub fn toggle_v2_window_maximize(host_id: HostWindowId, work_w: f32, work_h: f32
 /// Dismisses any grabbing v2 popups (children first) and immediately clears their grab state
 /// so the subsequent click reaches underlying windows cleanly.
 pub fn dismiss_grabbing_v2_popups(except_host_id: Option<HostWindowId>) -> bool {
-    let to_dismiss: Vec<HostWindowId> = {
+    let to_dismiss = {
         let mut st = V2_HOST_WINDOWS.lock();
-        let mut ids = Vec::new();
+        let mut ids: SmallCopyBatch<HostWindowId, 16> = SmallCopyBatch::new();
         for w in st.windows.iter_mut().rev() {
             if matches!(w.kind, WindowKind::Popup)
                 && w.grab_input
@@ -2126,9 +2298,9 @@ pub fn dismiss_grabbing_v2_popups(except_host_id: Option<HostWindowId>) -> bool 
         ids
     };
     let dismissed = !to_dismiss.is_empty();
-    for hid in to_dismiss {
+    to_dismiss.for_each(|hid| {
         let _ = push_v2_event_by_host_id(hid, CLOSE_REQUEST, 0, 0, 0);
-    }
+    });
     dismissed
 }
 
@@ -2213,10 +2385,14 @@ pub fn pointer_v2_targeted_button(
         let inside = st.windows.iter().any(|w| {
             w.host_id == host_id && matches!(w.kind, WindowKind::Popup) && w.grab_input
         });
-        let entries = v2_window_entries_locked(&st);
-        let eff = resolve_blocking_modal(&entries, host_id);
+        let eff = with_v2_focus_nodes(&st.windows, None, |nodes| {
+            resolve_blocking_modal_nodes(nodes, host_id)
+        });
         let modal = (eff != host_id).then_some(eff);
-        let hidden = entries.iter().any(|w| w.host_id == host_id && w.hidden);
+        let hidden = st
+            .windows
+            .iter()
+            .any(|w| w.host_id == host_id && w.minimized);
         (any, inside, hidden, modal)
     };
     match decide_targeted_window_button(
@@ -2280,8 +2456,9 @@ pub fn set_v2_focus(next: Option<HostWindowId>) {
             if !st.windows.iter().any(|w| w.host_id == hid) {
                 return None;
             }
-            let entries = v2_window_entries_locked(&st);
-            Some(resolve_blocking_modal(&entries, hid))
+            Some(with_v2_focus_nodes(&st.windows, None, |nodes| {
+                resolve_blocking_modal_nodes(nodes, hid)
+            }))
         });
         if st.windows.iter().any(|w| resolved == Some(w.host_id) && w.minimized) {
             return;
@@ -2382,8 +2559,9 @@ pub fn pointer_v2(host_id: HostWindowId, kind: PointerEventKind, pos: Point, scr
     let dims = {
         let mut st = V2_HOST_WINDOWS.lock();
         if matches!(kind, PointerEventKind::Down | PointerEventKind::ButtonDown(_)) {
-            let entries = v2_window_entries_locked(&st);
-            let eff = resolve_blocking_modal(&entries, host_id);
+            let eff = with_v2_focus_nodes(&st.windows, None, |nodes| {
+                resolve_blocking_modal_nodes(nodes, host_id)
+            });
             if eff != host_id {
                 modal_redirect = Some(eff);
                 st.pending_raise = Some(eff);
@@ -2558,9 +2736,10 @@ fn reconcile_recovery_desktop_transition(s: &mut UiShared) -> bool {
         let restored_foc = {
             let mut st = V2_HOST_WINDOWS.lock();
             let saved = st.saved_recovery_focus.take().or(st.focused);
-            let entries = v2_focus_entries_locked(&st, None);
-            let next = resolve_v2_focus_after_sync(&entries, saved, &[], &[])
-                .or_else(|| topmost_v2_window(&entries));
+            let next = with_v2_focus_nodes(&st.windows, None, |nodes| {
+                resolve_v2_focus_after_sync_nodes(nodes, saved, &[], &[])
+                    .or_else(|| topmost_v2_window_nodes(nodes))
+            });
             st.focused = next;
             if let Some(nf) = next {
                 if let Some(pos) = st.windows.iter().position(|w| w.host_id == nf) {
@@ -2614,12 +2793,15 @@ fn sync_v2_windows(
             .extend(slot.items.iter().filter(|w| w.leaves).map(|w| w.channel.id));
     }
     // Resolve installed app labels before locking `V2_HOST_WINDOWS` to preserve lock ordering.
-    scratch.snap_labels.clear();
-    for sn in &scratch.snaps {
-        scratch
-            .snap_labels
-            .push(resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id));
+    for (i, sn) in scratch.snaps.iter().enumerate() {
+        if let Some(lbl_slot) = scratch.snap_labels.get_mut(i) {
+            resolve_v2_window_app_label_into(sn.binding, sn.launch_id, &sn.app_id, lbl_slot);
+        } else {
+            let label = resolve_v2_window_app_label(sn.binding, sn.launch_id, &sn.app_id);
+            push_str_slot(&mut scratch.snap_labels, i, &label);
+        }
     }
+    scratch.snap_labels.truncate(scratch.snaps.len());
     let work_w = s.desktop.screen_w.max(640.0);
     let work_h = s.desktop.workspace_h().max(400.0);
 
@@ -2647,8 +2829,12 @@ fn sync_v2_windows(
         // Capture the focused owner chain BEFORE removing any unmapped windows so closing a
         // modal dialog (or a nested modal and its immediate owner together) restores focus to
         // the nearest surviving eligible owner without background modals stealing focus.
-        let prev_entries = v2_window_entries_locked(&st);
-        let prev_owner_chain = capture_focused_owner_chain(&prev_entries, focused_before);
+        fill_v2_focus_nodes_into(&st.windows, None, &mut scratch.focus_nodes);
+        capture_focused_owner_chain_nodes_into(
+            &scratch.focus_nodes,
+            focused_before,
+            &mut scratch.owner_chain,
+        );
 
         let old_len = st.windows.len();
         let V2HostWindowsState { windows, away, .. } = &mut *st;
@@ -2682,9 +2868,9 @@ fn sync_v2_windows(
                     || hw.parent_host_id != sn.parent_host_id
                     || hw.modal_scope != sn.modal_scope
                 {
-                    hw.title = sn.title.clone();
-                    hw.app_id = sn.app_id.clone();
-                    hw.app_label = app_label.clone();
+                    assign_str_reuse(&mut hw.title, &sn.title);
+                    assign_str_reuse(&mut hw.app_id, &sn.app_id);
+                    assign_str_reuse(&mut hw.app_label, app_label);
                     hw.has_frame = sn.has_frame;
                     hw.kind = sn.kind;
                     hw.parent_host_id = sn.parent_host_id;
@@ -2827,10 +3013,11 @@ fn sync_v2_windows(
             }
         }
 
-        let next_focused = resolve_v2_focus_after_sync(
-            &v2_focus_entries_locked(&st, rec_binding),
+        fill_v2_focus_nodes_into(&st.windows, rec_binding, &mut scratch.focus_nodes);
+        let next_focused = resolve_v2_focus_after_sync_nodes(
+            &scratch.focus_nodes,
             focused_before,
-            &prev_owner_chain,
+            &scratch.owner_chain,
             &scratch.newly_mapped,
         );
         if next_focused != focused_before {
@@ -2964,12 +3151,18 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
     let rec_binding = crate::win_agent_host::recovery_desktop_binding();
     let (wins, focused_id, layout_rev) = {
         let st = V2_HOST_WINDOWS.lock();
-        let visible: Vec<V2HostWindow> = st
-            .windows
-            .iter()
-            .filter(|w| !w.is_hidden(rec_binding))
-            .cloned()
-            .collect();
+        if st.windows.is_empty() {
+            return;
+        }
+        let mut visible: Vec<Rc<V2HostWindow>> = Vec::with_capacity(st.windows.len());
+        for w in &st.windows {
+            if !w.is_hidden(rec_binding) {
+                visible.push(Rc::new(w.clone()));
+            }
+        }
+        if visible.is_empty() {
+            return;
+        }
         (visible, st.focused, st.layout_rev)
     };
     for win in wins {
@@ -2977,7 +3170,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
         let is_foc = focused_id == Some(hid);
         let sh = Rc::clone(&shared);
         key(hid.0, move || {
-            V2GuestWindowFrame(win.clone(), is_foc, layout_rev, Rc::clone(&sh));
+            V2GuestWindowFrame(Rc::clone(&win), is_foc, layout_rev, Rc::clone(&sh));
         });
     }
 }
@@ -2985,7 +3178,7 @@ pub fn V2Windows(revision: u64, shared: Rc<RefCell<UiShared>>) {
 #[allow(non_snake_case)]
 #[composable(no_skip)]
 fn V2GuestWindowFrame(
-    win: V2HostWindow,
+    win: Rc<V2HostWindow>,
     focused: bool,
     layout_rev: u64,
     shared: Rc<RefCell<UiShared>>,
@@ -3053,7 +3246,7 @@ fn V2GuestWindowFrame(
     });
     let active = shared.borrow().desktop.shows_active(win_state, focused);
     let sh_min = Rc::clone(&shared);
-    let minimize = is_v2_dock_eligible(&win.entry(None)).then(|| {
+    let minimize = is_dock_eligible_node(&win.focus_node(None)).then(|| {
         Action::new(move || {
             minimize_v2_windows(Some(hid));
             sh_min.borrow_mut().notify();
@@ -3378,10 +3571,13 @@ pub fn ask_to_close(id: Binding) {
     if let Asks::AllAtOnce { .. } = w.asks {
         w.channel.push(id, CLOSE, 0, 0, cpu::now_nanos());
     }
-    let ids: Vec<HostWindowId> = w.asked_windows().collect();
-    for host_id in ids {
-        w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
+    let mut ids: SmallCopyBatch<HostWindowId, 32> = SmallCopyBatch::new();
+    for host_id in w.asked_windows() {
+        ids.push(host_id);
     }
+    ids.for_each(|host_id| {
+        w.v2.push_event(host_id, CLOSE_REQUEST, 0, 0, SCALE_1X_MILLI, 0);
+    });
     drop(slot);
     wake_guests();
 }
@@ -3704,7 +3900,9 @@ pub fn focus_live_surface(binding: Binding) -> bool {
     if crate::win_agent_host::recovery_desktop_binding() != Some(binding) {
         let window = {
             let st = V2_HOST_WINDOWS.lock();
-            window_of_session(&v2_window_entries_locked(&st), binding.surface)
+            with_v2_focus_nodes(&st.windows, None, |nodes| {
+                window_of_session_nodes(nodes, binding.surface)
+            })
         };
         if let Some(host_id) = window {
             let _ = activate_v2_dock_task(host_id);
@@ -4342,15 +4540,15 @@ pub fn guest_label(id: Binding) -> String {
 
 /// Quits the programs of these windows in order. The other programs of a shared guest go on.
 pub fn quit_programs(hosts: &[HostWindowId]) {
-    let mut programs = Vec::new();
+    let mut programs: SmallCopyBatch<(Binding, u32), 16> = SmallCopyBatch::new();
     for window in V2_HOST_WINDOWS.lock().windows.iter().filter(|w| hosts.contains(&w.host_id)) {
         let program = (window.binding, window.launch_id);
-        if !programs.contains(&program) {
+        if !small_batch_contains(&programs, &program) {
             programs.push(program);
         }
     }
     let catalog = catalog();
-    for (id, launch) in programs {
+    programs.for_each(|(id, launch)| {
         if windows().find(id).is_none_or(|w| w.fixed_mode) {
             // A program of Windows.
             ask_program_to_close(id, launch);
@@ -4359,16 +4557,16 @@ pub fn quit_programs(hosts: &[HostWindowId]) {
         } else {
             quit(id.surface);
         }
-    }
+    });
 }
 
 /// Asks the windows of one program to close. The program can show a question and stay.
 pub fn ask_program_to_close(id: Binding, launch: u32) {
-    let own: Vec<HostWindowId> =
-        windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)).map(|w| w.host_id).collect();
-    for window in own {
-        request_v2_window_close(window);
+    let mut own: SmallCopyBatch<HostWindowId, 32> = SmallCopyBatch::new();
+    for w in windows_of(&V2_HOST_WINDOWS.lock(), id, Some(launch)) {
+        own.push(w.host_id);
     }
+    own.for_each(request_v2_window_close);
 }
 
 /// `closes`: tries another way than the ordinary end and returns true when it works.
@@ -5197,7 +5395,7 @@ pub fn GuestView(
     shared: Shared,
 ) {
     let _ = revision;
-    let (mut view, running, from, stale_raw) = {
+    let (mut view, from, stale_raw) = {
         let slot = windows();
         let from = slot.common().map_or(0, |w| w.channel.id.surface);
         let shown = slot.shown_guest();
@@ -5205,8 +5403,7 @@ pub fn GuestView(
         let stale_raw = shown
             .filter(|w| w.seq > w.front_seq && w.size.0 > 0 && w.size.1 > 0)
             .and_then(|w| w.raw_rgba.as_ref().map(|r| (w.channel.id, w.seq, w.size, r.clone())));
-        let running: Vec<_> = slot.items.iter().filter_map(|w| Some((w.app?, w.channel.id.surface, w.saved))).collect();
-        (view, running, from, stale_raw)
+        (view, from, stale_raw)
     };
     if let Some((id, seq, (fw, fh), raw)) = stale_raw
         && let Ok(image) = ImageBitmap::from_rgba8(fw, fh, raw)
@@ -5295,16 +5492,23 @@ pub fn GuestView(
         return;
     }
     let busy = view.is_some();
+    let running: Vec<_> = windows()
+        .items
+        .iter()
+        .filter_map(|w| Some((w.app?, w.channel.id.surface, w.saved)))
+        .collect();
     let entries = catalog();
     let sessions = running
         .iter()
         .map(|&(index, surface, saved)| {
             let programs = windows().items.iter().find(|w| w.channel.id.surface == surface).map(|w| w.channel.id);
             let programs = programs.map_or_else(Vec::new, |id| crate::zygote_bridge::programs_of(&entries, id));
-            let names: Vec<_> = programs.into_iter().map(|(_, name, _)| name).collect();
-            let name = match names.is_empty() {
-                true => entries.get(index).map_or_else(|| "Linux".into(), |entry| entry.label.clone()),
-                false => names.join(", "),
+            let name = if programs.is_empty() {
+                entries.get(index).map_or_else(|| "Linux".into(), |entry| entry.label.clone())
+            } else {
+                let mut joined = String::new();
+                join_comma_strs_into(&mut joined, programs.iter().map(|(_, pname, _)| pname.as_str()));
+                joined
             };
             Session { index, name, surface, saved, from }
         })

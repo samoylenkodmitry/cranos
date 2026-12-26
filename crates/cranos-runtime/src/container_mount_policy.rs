@@ -12,10 +12,10 @@
 #![forbid(unsafe_code)]
 
 use alloc::collections::{BTreeMap, VecDeque};
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt;
+use core::borrow::Borrow;
+use core::fmt::{self, Write as _};
 
 /// Maximum UTF-8 byte length permitted for any host or guest mount path.
 pub const MAX_MOUNT_PATH_BYTES: usize = 512;
@@ -151,6 +151,12 @@ impl ContainerId {
     }
 }
 
+impl Borrow<str> for ContainerId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for ContainerId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -172,6 +178,12 @@ impl VolumeId {
 
     /// Returns the volume identifier string slice.
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for VolumeId {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -460,6 +472,47 @@ pub struct AuthorizedHostTarget {
     pub via_portal_id: Option<PortalGrantId>,
 }
 
+/// Reusable scratch buffers for zero-allocation steady-state mount authorization checks.
+#[derive(Clone, Debug, Default)]
+pub struct MountPathScratch {
+    guest_canon: String,
+    host_path: String,
+    sym_canon: String,
+}
+
+impl MountPathScratch {
+    /// Creates empty scratch buffers (pre-warmed automatically on first authorization probe).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates scratch buffers pre-sized for paths up to `path_bytes` so even the first probe avoids reallocations.
+    pub fn with_capacity(path_bytes: usize) -> Self {
+        Self {
+            guest_canon: String::with_capacity(path_bytes),
+            host_path: String::with_capacity(path_bytes),
+            sym_canon: String::with_capacity(path_bytes),
+        }
+    }
+}
+
+/// Borrowed authorization target resolved with zero heap allocations by [`ContainerMountBroker::check_guest_path_borrowed`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuthorizedHostTargetRef<'a> {
+    /// Authorized container identifier slice.
+    pub container_id: &'a str,
+    /// Target host volume identifier slice.
+    pub volume: &'a str,
+    /// Resolved canonical host path on `volume`.
+    pub host_path: &'a str,
+    /// Canonicalized guest path slice.
+    pub guest_path: &'a str,
+    /// Effective access granted at this target.
+    pub effective_access: MountAccess,
+    /// Portal grant ID if authorization used a dynamic portal instead of a static bind mount.
+    pub via_portal_id: Option<PortalGrantId>,
+}
+
 /// Source kind of an entry returned in [`ContainerVisibilityReport::visible_mounts`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisibleMountKind {
@@ -549,8 +602,18 @@ impl Default for ContainerMountBroker {
 
 /// Strictly canonicalizes a policy rule or portal host path (rejects `.` and `..`, NUL, `\`, relative paths).
 pub fn canonicalize_strict_path(raw: &str) -> Result<String, MountPolicyError> {
+    let mut out = String::with_capacity(raw.len().max(1));
+    canonicalize_strict_path_into(raw, &mut out)?;
+    Ok(out)
+}
+
+fn canonicalize_strict_path_into(raw: &str, out: &mut String) -> Result<(), MountPolicyError> {
     validate_raw_path_bytes(raw)?;
-    let mut out = String::new();
+    out.clear();
+    if raw.len() > 1 && !raw.ends_with('/') && !raw.contains("//") && !raw.contains("/.") {
+        out.push_str(raw);
+        return Ok(());
+    }
     for seg in raw.split('/') {
         if seg.is_empty() {
             continue;
@@ -564,34 +627,78 @@ pub fn canonicalize_strict_path(raw: &str) -> Result<String, MountPolicyError> {
     if out.is_empty() {
         out.push('/');
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Canonicalizes a runtime probe path, collapsing `.` and valid `..` while rejecting escapes above `/`.
 pub fn canonicalize_probe_path(raw: &str) -> Result<String, MountPolicyError> {
-    canonicalize_segments_with(raw, |_| Ok(()))
+    let mut out = String::with_capacity(raw.len().max(1));
+    canonicalize_segments_into(raw, &mut out, |_| Ok(()))?;
+    Ok(out)
 }
 
-fn canonicalize_segments_with<F>(raw: &str, mut on_dotdot: F) -> Result<String, MountPolicyError>
+fn canonicalize_segments_into<F>(
+    raw: &str,
+    out: &mut String,
+    mut on_dotdot: F,
+) -> Result<(), MountPolicyError>
 where
     F: FnMut(&[&str]) -> Result<(), MountPolicyError>,
 {
     validate_raw_path_bytes(raw)?;
-    let mut stack: Vec<&str> = Vec::new();
+    out.clear();
+    // Fast path for already-normalized paths with zero empty/dot/dotdot segments.
+    if raw.len() == 1 {
+        out.push('/');
+        return Ok(());
+    }
+    if !raw.ends_with('/') && !raw.contains("//") && !raw.contains("/.") {
+        out.push_str(raw);
+        return Ok(());
+    }
+
+    let mut inline = [""; 64];
+    let mut inline_len = 0usize;
+    let mut heap: Option<Vec<&str>> = None;
+
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
         if seg == ".." {
-            on_dotdot(&stack)?;
-            if stack.pop().is_none() {
-                return Err(MountPolicyError::PathTraversal);
+            if let Some(ref mut vec) = heap {
+                on_dotdot(vec.as_slice())?;
+                if vec.pop().is_none() {
+                    return Err(MountPolicyError::PathTraversal);
+                }
+            } else {
+                on_dotdot(&inline[..inline_len])?;
+                if inline_len == 0 {
+                    return Err(MountPolicyError::PathTraversal);
+                }
+                inline_len -= 1;
             }
             continue;
         }
-        stack.push(seg);
+        if let Some(ref mut vec) = heap {
+            vec.push(seg);
+        } else if inline_len < inline.len() {
+            inline[inline_len] = seg;
+            inline_len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(96);
+            vec.extend_from_slice(&inline);
+            vec.push(seg);
+            heap = Some(vec);
+        }
     }
-    Ok(join_segments(&stack))
+
+    let segs: &[&str] = match heap {
+        Some(ref vec) => vec.as_slice(),
+        None => &inline[..inline_len],
+    };
+    write_joined_segments(segs, out);
+    Ok(())
 }
 
 fn validate_raw_path_bytes(raw: &str) -> Result<(), MountPolicyError> {
@@ -618,19 +725,20 @@ fn validate_raw_path_bytes(raw: &str) -> Result<(), MountPolicyError> {
     Ok(())
 }
 
-fn join_segments(segs: &[&str]) -> String {
+fn write_joined_segments(segs: &[&str], out: &mut String) {
+    out.clear();
     if segs.is_empty() {
-        return String::from("/");
+        out.push('/');
+        return;
     }
-    let mut out = String::new();
     for seg in segs {
         out.push('/');
         out.push_str(seg);
     }
-    out
 }
 
 // Component-wise prefix check prevents `/mnt/data2` from matching `/mnt/data`.
+#[inline]
 fn strip_component_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix == "/" {
         return Some(path.trim_start_matches('/'));
@@ -642,14 +750,44 @@ fn strip_component_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     rest.strip_prefix('/')
 }
 
-fn join_host_path(base: &str, rel: &str) -> String {
+fn strip_prefix_segs<'a>(segs: &'a [&'a str], prefix: &str) -> Option<&'a [&'a str]> {
+    if prefix == "/" {
+        return Some(segs);
+    }
+    let trimmed = prefix.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some(segs);
+    }
+    let mut idx = 0usize;
+    for part in trimmed.split('/') {
+        if segs.get(idx).copied() != Some(part) {
+            return None;
+        }
+        idx += 1;
+    }
+    Some(&segs[idx..])
+}
+
+fn write_host_path_into(base: &str, rel: &str, out: &mut String) {
+    out.clear();
     if rel.is_empty() {
-        return String::from(base);
+        out.push_str(base);
+        return;
     }
     if base == "/" {
-        return format!("/{rel}");
+        out.push('/');
+        out.push_str(rel);
+        return;
     }
-    format!("{base}/{rel}")
+    out.push_str(base);
+    out.push('/');
+    out.push_str(rel);
+}
+
+fn join_host_path(base: &str, rel: &str) -> String {
+    let mut out = String::with_capacity(base.len() + 1 + rel.len());
+    write_host_path_into(base, rel, &mut out);
+    out
 }
 
 fn is_reserved_guest_path(canon_guest: &str) -> bool {
@@ -667,7 +805,9 @@ fn is_reserved_guest_path(canon_guest: &str) -> bool {
 fn validate_and_normalize_spec(
     mut spec: ContainerIsolationSpec,
 ) -> Result<ContainerIsolationSpec, MountPolicyError> {
-    spec.container_id = ContainerId::new(spec.container_id.as_str())?;
+    if !is_valid_safe_token(spec.container_id.as_str(), MAX_ID_BYTES) {
+        return Err(MountPolicyError::InvalidContainerId);
+    }
     if let Some(ref group) = spec.shared_group
         && !is_valid_safe_token(group, MAX_ID_BYTES)
     {
@@ -676,10 +816,21 @@ fn validate_and_normalize_spec(
     if spec.mounts.len() > MAX_MOUNTS_PER_CONTAINER {
         return Err(MountPolicyError::TooManyMounts);
     }
+    let mut tmp = String::new();
     for rule in &mut spec.mounts {
-        rule.volume = VolumeId::new(rule.volume.as_str())?;
-        rule.host_subpath = canonicalize_strict_path(&rule.host_subpath)?;
-        rule.guest_mount_path = canonicalize_strict_path(&rule.guest_mount_path)?;
+        if !is_valid_safe_token(rule.volume.as_str(), MAX_VOLUME_ID_BYTES) {
+            return Err(MountPolicyError::InvalidVolumeId);
+        }
+        canonicalize_strict_path_into(&rule.host_subpath, &mut tmp)?;
+        if rule.host_subpath != tmp {
+            rule.host_subpath.clear();
+            rule.host_subpath.push_str(&tmp);
+        }
+        canonicalize_strict_path_into(&rule.guest_mount_path, &mut tmp)?;
+        if rule.guest_mount_path != tmp {
+            rule.guest_mount_path.clear();
+            rule.guest_mount_path.push_str(&tmp);
+        }
         if is_reserved_guest_path(&rule.guest_mount_path) {
             return Err(MountPolicyError::ReservedGuestPath);
         }
@@ -723,7 +874,7 @@ fn validate_nested_narrowing(
 }
 
 fn sanitize_audit_path(raw: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(MAX_MOUNT_PATH_BYTES));
     for ch in raw.chars() {
         if out.len() >= MAX_MOUNT_PATH_BYTES {
             break;
@@ -746,7 +897,9 @@ fn canonical_portal_guest_path(
         Some(seg) if !seg.is_empty() => seg,
         _ => volume.as_str(),
     };
-    format!("{PORTAL_GUEST_ROOT}/{}/{basename}", grant_id.as_u64())
+    let mut out = String::with_capacity(PORTAL_GUEST_ROOT.len() + 24 + basename.len());
+    let _ = write!(out, "{PORTAL_GUEST_ROOT}/{}/{basename}", grant_id.as_u64());
+    out
 }
 
 fn parse_canonical_portal_id(raw: &str) -> Result<PortalGrantId, MountPolicyError> {
@@ -762,24 +915,45 @@ fn parse_canonical_portal_id(raw: &str) -> Result<PortalGrantId, MountPolicyErro
     PortalGrantId::new(parsed)
 }
 
-fn check_intermediate_traversal_masks(
+fn most_specific_bind_rule_segs<'a>(
+    mounts: &'a [BindMountRule],
+    segs: &[&str],
+) -> Option<&'a BindMountRule> {
+    if segs.is_empty() {
+        return None;
+    }
+    let mut best: Option<&BindMountRule> = None;
+    for rule in mounts {
+        if strip_prefix_segs(segs, &rule.guest_mount_path).is_some()
+            && best.is_none_or(|cur| rule.guest_mount_path.len() > cur.guest_mount_path.len())
+        {
+            best = Some(rule);
+        }
+    }
+    best
+}
+
+fn check_intermediate_traversal_masks_into(
     spec: &ContainerIsolationSpec,
     portals: &BTreeMap<PortalGrantId, PortalGrant>,
     raw: &str,
-) -> Result<String, MountPolicyError> {
-    canonicalize_segments_with(raw, |stack| {
+    out: &mut String,
+) -> Result<(), MountPolicyError> {
+    canonicalize_segments_into(raw, out, |stack| {
         // Traversing out of a hidden mount mask or single-file portal must fail closed.
-        let current = join_segments(stack);
-        if let Some(rule) = most_specific_bind_rule(&spec.mounts, &current)
+        if let Some(rule) = most_specific_bind_rule_segs(&spec.mounts, stack)
             && rule.access == MountAccess::Hidden
         {
             return Err(MountPolicyError::PathTraversal);
         }
-        if portals.values().any(|g| {
-            g.scope == PortalScope::SingleFile
-                && g.container_id == spec.container_id
-                && g.guest_portal_path == current
-        }) {
+        if !stack.is_empty()
+            && portals.values().any(|g| {
+                g.scope == PortalScope::SingleFile
+                    && g.container_id == spec.container_id
+                    && strip_prefix_segs(stack, &g.guest_portal_path)
+                        .is_some_and(|rest| rest.is_empty())
+            })
+        {
             return Err(MountPolicyError::OutsidePortalScope);
         }
         Ok(())
@@ -801,14 +975,15 @@ fn most_specific_bind_rule<'a>(
     best
 }
 
-fn resolve_portal_target(
-    portals: &BTreeMap<PortalGrantId, PortalGrant>,
-    container_id: &ContainerId,
-    canon_guest: &str,
+fn resolve_portal_target_into<'a>(
+    portals: &'a BTreeMap<PortalGrantId, PortalGrant>,
+    container_id: &str,
     op: AccessOp,
     now_ms: u64,
     resolved_symlink_target: Option<&str>,
-) -> Result<AuthorizedHostTarget, MountPolicyError> {
+    scratch: &mut MountPathScratch,
+) -> Result<(&'a str, MountAccess, PortalGrantId), MountPolicyError> {
+    let canon_guest = scratch.guest_canon.as_str();
     let Some(rest) = strip_component_prefix(canon_guest, PORTAL_GUEST_ROOT) else {
         return Err(MountPolicyError::NotMountedOrHidden);
     };
@@ -822,7 +997,7 @@ fn resolve_portal_target(
     let grant = portals
         .get(&portal_id)
         .ok_or(MountPolicyError::UnknownPortal)?;
-    if &grant.container_id != container_id {
+    if grant.container_id.as_str() != container_id {
         return Err(MountPolicyError::PortalContainerMismatch);
     }
     if grant.revoked {
@@ -842,7 +1017,10 @@ fn resolve_portal_target(
         });
     }
 
-    let host_path = match grant.scope {
+    let host_out = &mut scratch.host_path;
+    let sym_scratch = &mut scratch.sym_canon;
+    host_out.clear();
+    match grant.scope {
         PortalScope::SingleFile => {
             if !rel.is_empty() || !matches!(op, AccessOp::Read | AccessOp::Write) {
                 return Err(MountPolicyError::OutsidePortalScope);
@@ -850,42 +1028,36 @@ fn resolve_portal_target(
             if resolved_symlink_target.is_some() {
                 return Err(MountPolicyError::SymlinkEscape);
             }
-            grant.canonical_host_path.clone()
+            host_out.push_str(&grant.canonical_host_path);
         }
         PortalScope::DirectoryTree => {
             if rel.is_empty() && op.is_mutating() {
                 return Err(MountPolicyError::OutsidePortalScope);
             }
             match resolved_symlink_target {
-                None => join_host_path(&grant.canonical_host_path, rel),
+                None => write_host_path_into(&grant.canonical_host_path, rel, host_out),
                 Some(sym_raw) => {
-                    let sym_canon = canonicalize_probe_path(sym_raw)
+                    canonicalize_segments_into(sym_raw, sym_scratch, |_| Ok(()))
                         .map_err(|_| MountPolicyError::SymlinkEscape)?;
-                    if strip_component_prefix(&sym_canon, &grant.canonical_host_path).is_none() {
+                    if strip_component_prefix(sym_scratch, &grant.canonical_host_path).is_none() {
                         return Err(MountPolicyError::SymlinkEscape);
                     }
-                    sym_canon
+                    host_out.push_str(sym_scratch);
                 }
             }
         }
-    };
+    }
 
-    Ok(AuthorizedHostTarget {
-        container_id: container_id.clone(),
-        volume: grant.volume.clone(),
-        host_path,
-        guest_path: String::from(canon_guest),
-        effective_access: grant.access,
-        via_portal_id: Some(grant.grant_id),
-    })
+    Ok((grant.volume.as_str(), grant.access, grant.grant_id))
 }
 
-fn resolve_bind_target(
-    spec: &ContainerIsolationSpec,
-    canon_guest: &str,
+fn resolve_bind_target_into<'a>(
+    spec: &'a ContainerIsolationSpec,
     op: AccessOp,
     resolved_symlink_target: Option<&str>,
-) -> Result<AuthorizedHostTarget, MountPolicyError> {
+    scratch: &mut MountPathScratch,
+) -> Result<(&'a str, MountAccess), MountPolicyError> {
+    let canon_guest = scratch.guest_canon.as_str();
     let rule = most_specific_bind_rule(&spec.mounts, canon_guest)
         .ok_or(MountPolicyError::NotMountedOrHidden)?;
     if rule.access == MountAccess::Hidden {
@@ -894,19 +1066,26 @@ fn resolve_bind_target(
     let rel = strip_component_prefix(canon_guest, &rule.guest_mount_path)
         .ok_or(MountPolicyError::NotMountedOrHidden)?;
 
-    let (host_path, effective_access) = match resolved_symlink_target {
-        None => (join_host_path(&rule.host_subpath, rel), rule.access),
+    let host_out = &mut scratch.host_path;
+    let sym_scratch = &mut scratch.sym_canon;
+    host_out.clear();
+    let effective_access = match resolved_symlink_target {
+        None => {
+            write_host_path_into(&rule.host_subpath, rel, host_out);
+            rule.access
+        }
         Some(sym_raw) => {
             if !rule.follow_symlinks_within_root {
                 return Err(MountPolicyError::SymlinkEscape);
             }
-            let sym_canon =
-                canonicalize_probe_path(sym_raw).map_err(|_| MountPolicyError::SymlinkEscape)?;
-            if strip_component_prefix(&sym_canon, &rule.host_subpath).is_none() {
+            canonicalize_segments_into(sym_raw, sym_scratch, |_| Ok(()))
+                .map_err(|_| MountPolicyError::SymlinkEscape)?;
+            if strip_component_prefix(sym_scratch, &rule.host_subpath).is_none() {
                 return Err(MountPolicyError::SymlinkEscape);
             }
-            let access = effective_nested_host_access(spec, rule, &sym_canon)?;
-            (sym_canon, access)
+            let access = effective_nested_host_access(spec, rule, sym_scratch)?;
+            host_out.push_str(sym_scratch);
+            access
         }
     };
 
@@ -917,14 +1096,7 @@ fn resolve_bind_target(
         });
     }
 
-    Ok(AuthorizedHostTarget {
-        container_id: spec.container_id.clone(),
-        volume: rule.volume.clone(),
-        host_path,
-        guest_path: String::from(canon_guest),
-        effective_access,
-        via_portal_id: None,
-    })
+    Ok((rule.volume.as_str(), effective_access))
 }
 
 fn effective_nested_host_access(
@@ -1058,20 +1230,8 @@ impl ContainerMountBroker {
         if self.portals.len() < MAX_PORTALS {
             return Ok(());
         }
-        let expired_or_revoked: Vec<PortalGrantId> = self
-            .portals
-            .iter()
-            .filter_map(|(&id, g)| {
-                if g.revoked || !g.lifetime.is_active(g.created_ms, now_ms) {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        for id in expired_or_revoked {
-            self.portals.remove(&id);
-        }
+        self.portals
+            .retain(|_, g| !g.revoked && g.lifetime.is_active(g.created_ms, now_ms));
         if self.portals.len() >= MAX_PORTALS {
             return Err(MountPolicyError::TooManyPortals);
         }
@@ -1110,6 +1270,62 @@ impl ContainerMountBroker {
         Ok(count)
     }
 
+    /// Resolves and authorizes `guest_path` for `container_id` and `op` into reusable `scratch` with zero heap allocations.
+    pub fn check_guest_path_borrowed<'a>(
+        &'a self,
+        container_id: &str,
+        guest_path: &str,
+        op: AccessOp,
+        now_ms: u64,
+        resolved_symlink_target: Option<&str>,
+        scratch: &'a mut MountPathScratch,
+    ) -> Result<AuthorizedHostTargetRef<'a>, MountPolicyError> {
+        let spec = self
+            .containers
+            .get(container_id)
+            .ok_or(MountPolicyError::UnknownContainer)?;
+        check_intermediate_traversal_masks_into(
+            spec,
+            &self.portals,
+            guest_path,
+            &mut scratch.guest_canon,
+        )?;
+        let canon_guest = scratch.guest_canon.as_str();
+        if strip_component_prefix(canon_guest, "/run/cranos").is_some()
+            || canon_guest == "/run"
+            || canon_guest == "/"
+        {
+            if strip_component_prefix(canon_guest, PORTAL_GUEST_ROOT).is_some() {
+                let (vol, access, portal_id) = resolve_portal_target_into(
+                    &self.portals,
+                    container_id,
+                    op,
+                    now_ms,
+                    resolved_symlink_target,
+                    scratch,
+                )?;
+                return Ok(AuthorizedHostTargetRef {
+                    container_id: spec.container_id.as_str(),
+                    volume: vol,
+                    host_path: scratch.host_path.as_str(),
+                    guest_path: scratch.guest_canon.as_str(),
+                    effective_access: access,
+                    via_portal_id: Some(portal_id),
+                });
+            }
+            return Err(MountPolicyError::NotMountedOrHidden);
+        }
+        let (vol, access) = resolve_bind_target_into(spec, op, resolved_symlink_target, scratch)?;
+        Ok(AuthorizedHostTargetRef {
+            container_id: spec.container_id.as_str(),
+            volume: vol,
+            host_path: scratch.host_path.as_str(),
+            guest_path: scratch.guest_canon.as_str(),
+            effective_access: access,
+            via_portal_id: None,
+        })
+    }
+
     /// Resolves and authorizes `guest_path` for `container_id` and `op`, recording an audit receipt.
     pub fn authorize_guest_path(
         &mut self,
@@ -1119,47 +1335,26 @@ impl ContainerMountBroker {
         now_ms: u64,
         resolved_symlink_target: Option<&str>,
     ) -> Result<AuthorizedHostTarget, MountPolicyError> {
-        let result = self.authorize_inner(
-            container_id,
-            guest_path,
-            op,
-            now_ms,
-            resolved_symlink_target,
-        );
+        let mut scratch = MountPathScratch::new();
+        let result = self
+            .check_guest_path_borrowed(
+                container_id.as_str(),
+                guest_path,
+                op,
+                now_ms,
+                resolved_symlink_target,
+                &mut scratch,
+            )
+            .map(|r| AuthorizedHostTarget {
+                container_id: container_id.clone(),
+                volume: VolumeId(String::from(r.volume)),
+                host_path: String::from(r.host_path),
+                guest_path: String::from(r.guest_path),
+                effective_access: r.effective_access,
+                via_portal_id: r.via_portal_id,
+            });
         self.push_audit(container_id, guest_path, op, now_ms, &result);
         result
-    }
-
-    fn authorize_inner(
-        &self,
-        container_id: &ContainerId,
-        guest_path: &str,
-        op: AccessOp,
-        now_ms: u64,
-        resolved_symlink_target: Option<&str>,
-    ) -> Result<AuthorizedHostTarget, MountPolicyError> {
-        let spec = self
-            .containers
-            .get(container_id)
-            .ok_or(MountPolicyError::UnknownContainer)?;
-        let canon_guest = check_intermediate_traversal_masks(spec, &self.portals, guest_path)?;
-        if strip_component_prefix(&canon_guest, "/run/cranos").is_some()
-            || canon_guest == "/run"
-            || canon_guest == "/"
-        {
-            if strip_component_prefix(&canon_guest, PORTAL_GUEST_ROOT).is_some() {
-                return resolve_portal_target(
-                    &self.portals,
-                    container_id,
-                    &canon_guest,
-                    op,
-                    now_ms,
-                    resolved_symlink_target,
-                );
-            }
-            return Err(MountPolicyError::NotMountedOrHidden);
-        }
-        resolve_bind_target(spec, &canon_guest, op, resolved_symlink_target)
     }
 
     fn push_audit(
@@ -1213,7 +1408,7 @@ impl ContainerMountBroker {
             .get(container_id)
             .ok_or(MountPolicyError::UnknownContainer)?
             .clone();
-        let mut visible_mounts = Vec::new();
+        let mut visible_mounts = Vec::with_capacity(spec.mounts.len() + 4);
         for rule in &spec.mounts {
             if rule.access == MountAccess::Hidden {
                 continue;
@@ -1268,35 +1463,49 @@ impl ContainerMountBroker {
         self.next_portal_id
     }
 
-    /// Serializes registered container policies and portal grants into a deterministic text schema.
-    pub fn encode_policy(&self) -> String {
-        let mut out = format!("{POLICY_HEADER}\nNEXT_PORTAL_ID {}\n", self.next_portal_id);
+    /// Serializes registered container policies and portal grants into `out` after clearing it, with zero intermediate allocations.
+    pub fn encode_policy_into(&self, out: &mut String) {
+        out.clear();
+        let want_cap = 64 + self.containers.len() * 192 + self.portals.len() * 128;
+        if out.capacity() < want_cap {
+            out.reserve(want_cap);
+        }
+        let _ = writeln!(
+            out,
+            "{POLICY_HEADER}\nNEXT_PORTAL_ID {}",
+            self.next_portal_id
+        );
         for spec in self.containers.values() {
-            let group = spec
-                .shared_group
-                .as_deref()
-                .map(percent_encode)
-                .unwrap_or_else(|| String::from("-"));
-            out.push_str(&format!(
-                "CONTAINER {} {} {} {} {} {} {}\n",
-                spec.container_id.as_str(),
-                group,
+            let _ = write!(out, "CONTAINER {} ", spec.container_id.as_str());
+            match spec.shared_group.as_deref() {
+                Some(group) => write_percent_encoded(out, group),
+                None => out.push('-'),
+            }
+            let _ = writeln!(
+                out,
+                " {} {} {} {} {}",
                 bool_bit(spec.allow_network),
                 bool_bit(spec.allow_gpu),
                 bool_bit(spec.allow_audio),
                 bool_bit(spec.allow_usb),
                 bool_bit(spec.persist_home),
-            ));
+            );
             for rule in &spec.mounts {
-                out.push_str(&format!(
-                    "MOUNT {} {} {} {} {} {}\n",
+                let _ = write!(
+                    out,
+                    "MOUNT {} {} ",
                     spec.container_id.as_str(),
                     rule.volume.as_str(),
-                    percent_encode(&rule.host_subpath),
-                    percent_encode(&rule.guest_mount_path),
+                );
+                write_percent_encoded(out, &rule.host_subpath);
+                out.push(' ');
+                write_percent_encoded(out, &rule.guest_mount_path);
+                let _ = writeln!(
+                    out,
+                    " {} {}",
                     rule.access.as_str(),
                     bool_bit(rule.follow_symlinks_within_root),
-                ));
+                );
             }
         }
         for grant in self.portals.values() {
@@ -1305,20 +1514,31 @@ impl ContainerMountBroker {
                 PortalLifetime::TtlMs(ms) => ("ttl_ms", ms),
                 PortalLifetime::Persistent => ("persistent", 0),
             };
-            out.push_str(&format!(
-                "PORTAL {} {} {} {} {} {} {} {} {} {}\n",
+            let _ = write!(
+                out,
+                "PORTAL {} {} {} ",
                 grant.grant_id.as_u64(),
                 grant.container_id.as_str(),
                 grant.volume.as_str(),
-                percent_encode(&grant.canonical_host_path),
+            );
+            write_percent_encoded(out, &grant.canonical_host_path);
+            let _ = writeln!(
+                out,
+                " {} {} {} {} {} {}",
                 grant.scope.as_str(),
                 grant.access.as_str(),
                 life_kind,
                 life_val,
                 grant.created_ms,
                 bool_bit(grant.revoked),
-            ));
+            );
         }
+    }
+
+    /// Serializes registered container policies and portal grants into a deterministic text schema.
+    pub fn encode_policy(&self) -> String {
+        let mut out = String::new();
+        self.encode_policy_into(&mut out);
         out
     }
 
@@ -1337,8 +1557,10 @@ impl ContainerMountBroker {
         let Some(next_line) = lines.next() else {
             return Err(MountPolicyError::MalformedPolicy("missing next portal id"));
         };
-        let next_fields: Vec<&str> = next_line.split(' ').collect();
-        if next_fields.len() != 2 || next_fields[0] != "NEXT_PORTAL_ID" {
+        let (next_fields, next_len) = split_fields_stack::<3>(next_line).ok_or(
+            MountPolicyError::MalformedPolicy("invalid NEXT_PORTAL_ID record"),
+        )?;
+        if next_len != 2 || next_fields[0] != "NEXT_PORTAL_ID" {
             return Err(MountPolicyError::MalformedPolicy(
                 "invalid NEXT_PORTAL_ID record",
             ));
@@ -1352,15 +1574,44 @@ impl ContainerMountBroker {
 
         let mut containers: BTreeMap<ContainerId, ContainerIsolationSpec> = BTreeMap::new();
         let mut portals: BTreeMap<PortalGrantId, PortalGrant> = BTreeMap::new();
+        let mut decode_buf = Vec::new();
+        let mut decode_str = String::new();
 
         for line in lines {
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields.first().copied() {
-                Some("CONTAINER") => decode_container_record(&fields, &mut containers)?,
-                Some("MOUNT") => decode_mount_record(&fields, &mut containers)?,
-                Some("PORTAL") => {
-                    decode_portal_record(&fields, next_portal_id, &containers, &mut portals)?
+            let (fields, n) = match split_fields_stack::<12>(line) {
+                Some(pair) => pair,
+                None => match line.split(' ').next() {
+                    Some("CONTAINER") => {
+                        return Err(MountPolicyError::MalformedPolicy("invalid CONTAINER arity"));
+                    }
+                    Some("MOUNT") => {
+                        return Err(MountPolicyError::MalformedPolicy("invalid MOUNT arity"));
+                    }
+                    Some("PORTAL") => {
+                        return Err(MountPolicyError::MalformedPolicy("invalid PORTAL arity"));
+                    }
+                    _ => return Err(MountPolicyError::MalformedPolicy("unknown record tag")),
+                },
+            };
+            let slice = &fields[..n];
+            match slice.first().copied() {
+                Some("CONTAINER") => decode_container_record(
+                    slice,
+                    &mut containers,
+                    &mut decode_buf,
+                    &mut decode_str,
+                )?,
+                Some("MOUNT") => {
+                    decode_mount_record(slice, &mut containers, &mut decode_buf, &mut decode_str)?
                 }
+                Some("PORTAL") => decode_portal_record(
+                    slice,
+                    next_portal_id,
+                    &containers,
+                    &mut portals,
+                    &mut decode_buf,
+                    &mut decode_str,
+                )?,
                 _ => return Err(MountPolicyError::MalformedPolicy("unknown record tag")),
             }
         }
@@ -1380,9 +1631,24 @@ impl ContainerMountBroker {
     }
 }
 
+fn split_fields_stack<const N: usize>(line: &str) -> Option<([&str; N], usize)> {
+    let mut out = [""; N];
+    let mut len = 0usize;
+    for part in line.split(' ') {
+        if len >= N {
+            return None;
+        }
+        out[len] = part;
+        len += 1;
+    }
+    Some((out, len))
+}
+
 fn decode_container_record(
     fields: &[&str],
     containers: &mut BTreeMap<ContainerId, ContainerIsolationSpec>,
+    decode_buf: &mut Vec<u8>,
+    decode_str: &mut String,
 ) -> Result<(), MountPolicyError> {
     if fields.len() != 8 {
         return Err(MountPolicyError::MalformedPolicy("invalid CONTAINER arity"));
@@ -1396,11 +1662,11 @@ fn decode_container_record(
     let shared_group = if fields[2] == "-" {
         None
     } else {
-        let decoded = percent_decode(fields[2])?;
-        if !is_valid_safe_token(&decoded, MAX_ID_BYTES) {
+        let decoded = percent_decode_borrowed(fields[2], decode_buf, decode_str)?;
+        if !is_valid_safe_token(decoded, MAX_ID_BYTES) {
             return Err(MountPolicyError::InvalidSharedGroup);
         }
-        Some(decoded)
+        Some(String::from(decoded))
     };
     let spec = ContainerIsolationSpec {
         container_id: container_id.clone(),
@@ -1419,6 +1685,8 @@ fn decode_container_record(
 fn decode_mount_record(
     fields: &[&str],
     containers: &mut BTreeMap<ContainerId, ContainerIsolationSpec>,
+    decode_buf: &mut Vec<u8>,
+    decode_str: &mut String,
 ) -> Result<(), MountPolicyError> {
     if fields.len() != 7 {
         return Err(MountPolicyError::MalformedPolicy("invalid MOUNT arity"));
@@ -1431,8 +1699,10 @@ fn decode_mount_record(
         return Err(MountPolicyError::TooManyMounts);
     }
     let volume = VolumeId::new(fields[2])?;
-    let host_subpath = canonicalize_strict_path(&percent_decode(fields[3])?)?;
-    let guest_mount_path = canonicalize_strict_path(&percent_decode(fields[4])?)?;
+    let host_raw = percent_decode_borrowed(fields[3], decode_buf, decode_str)?;
+    let host_subpath = canonicalize_strict_path(host_raw)?;
+    let guest_raw = percent_decode_borrowed(fields[4], decode_buf, decode_str)?;
+    let guest_mount_path = canonicalize_strict_path(guest_raw)?;
     if is_reserved_guest_path(&guest_mount_path) {
         return Err(MountPolicyError::ReservedGuestPath);
     }
@@ -1453,6 +1723,8 @@ fn decode_portal_record(
     next_portal_id: u64,
     containers: &BTreeMap<ContainerId, ContainerIsolationSpec>,
     portals: &mut BTreeMap<PortalGrantId, PortalGrant>,
+    decode_buf: &mut Vec<u8>,
+    decode_str: &mut String,
 ) -> Result<(), MountPolicyError> {
     if fields.len() != 11 {
         return Err(MountPolicyError::MalformedPolicy("invalid PORTAL arity"));
@@ -1477,7 +1749,8 @@ fn decode_portal_record(
         return Err(MountPolicyError::UnknownContainer);
     }
     let volume = VolumeId::new(fields[3])?;
-    let canonical_host_path = canonicalize_strict_path(&percent_decode(fields[4])?)?;
+    let host_raw = percent_decode_borrowed(fields[4], decode_buf, decode_str)?;
+    let canonical_host_path = canonicalize_strict_path(host_raw)?;
     let scope = PortalScope::parse(fields[5])?;
     if scope == PortalScope::SingleFile && canonical_host_path == "/" {
         return Err(MountPolicyError::InvalidPath(
@@ -1558,24 +1831,35 @@ fn parse_bool_bit(raw: &str) -> Result<bool, MountPolicyError> {
     }
 }
 
-fn percent_encode(raw: &str) -> String {
+fn write_percent_encoded(out: &mut String, raw: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
+    let bytes = raw.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            continue;
         }
+        out.push_str(&raw[clean_start..i]);
+        let esc = [b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
+        if let Ok(seq) = core::str::from_utf8(&esc) {
+            out.push_str(seq);
+        }
+        clean_start = i + 1;
     }
-    out
+    out.push_str(&raw[clean_start..]);
 }
 
-fn percent_decode(raw: &str) -> Result<String, MountPolicyError> {
+fn percent_decode_borrowed<'a>(
+    raw: &'a str,
+    buf: &mut Vec<u8>,
+    scratch: &'a mut String,
+) -> Result<&'a str, MountPolicyError> {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    if !bytes.contains(&b'%') {
+        return Ok(raw);
+    }
+    buf.clear();
+    buf.reserve(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -1586,14 +1870,18 @@ fn percent_decode(raw: &str) -> Result<String, MountPolicyError> {
             }
             let hi = hex_nibble(bytes[i + 1])?;
             let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
+            buf.push((hi << 4) | lo);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            buf.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| MountPolicyError::MalformedPolicy("invalid UTF-8 escape"))
+    let s = core::str::from_utf8(buf)
+        .map_err(|_| MountPolicyError::MalformedPolicy("invalid UTF-8 escape"))?;
+    scratch.clear();
+    scratch.push_str(s);
+    Ok(scratch.as_str())
 }
 
 fn hex_nibble(b: u8) -> Result<u8, MountPolicyError> {

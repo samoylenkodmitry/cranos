@@ -19,7 +19,8 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::borrow::Borrow;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
 
@@ -181,6 +182,12 @@ impl CanonicalAppId {
     }
 }
 
+impl Borrow<str> for CanonicalAppId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Display for CanonicalAppId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -209,6 +216,12 @@ impl ContainerGroupId {
 
     /// Returns the group identifier slice.
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for ContainerGroupId {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -415,12 +428,15 @@ pub enum ContainerPlacement {
 }
 
 impl ContainerPlacement {
-    fn encode_pair(&self) -> (&'static str, String) {
+    fn write_encoded(&self, out: &mut String) {
         match self {
-            Self::DedicatedIsolated => ("dedicated", String::from("-")),
-            Self::NamedGroup(id) => ("named_group", percent_encode(id.as_str())),
-            Self::AnyRunningCompatible => ("any_running", String::from("-")),
-            Self::EphemeralDisposable => ("ephemeral", String::from("-")),
+            Self::DedicatedIsolated => out.push_str("dedicated -"),
+            Self::NamedGroup(id) => {
+                out.push_str("named_group ");
+                write_percent_encoded(out, id.as_str());
+            }
+            Self::AnyRunningCompatible => out.push_str("any_running -"),
+            Self::EphemeralDisposable => out.push_str("ephemeral -"),
         }
     }
 }
@@ -573,6 +589,55 @@ pub enum ContainerTeardownPolicy {
     QuiesceToSnapshot,
     /// Discard ephemeral container delta immediately on exit.
     DiscardEphemeral,
+}
+
+/// Borrowed zero-allocation launch target resolved by [`AppCatalog::plan_launch_ref`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchPlanRef<'a> {
+    /// Focus an existing open top-level window for `app_id` instead of spawning another.
+    ReuseFocusedWindow {
+        /// Target canonical app identifier slice.
+        app_id: &'a CanonicalAppId,
+        /// Existing open window handle to focus.
+        window_id: WindowSlotId,
+        /// Owning container instance handle when containerized.
+        container_id: Option<ContainerInstanceId>,
+    },
+    /// Spawn directly as a native bare-metal / Cranpose / LLM host window.
+    SpawnNative {
+        /// Target canonical app identifier.
+        app_id: &'a CanonicalAppId,
+        /// Discovery origin.
+        origin: AppOrigin,
+        /// Sanitized exec spec slice.
+        exec_spec: &'a str,
+    },
+    /// Start a fresh container from `prewarm` and open the app's first top-level window inside it.
+    SpawnContainerAndApp {
+        /// Target canonical app identifier.
+        app_id: &'a CanonicalAppId,
+        /// Effective container runtime.
+        runtime: RuntimeKind,
+        /// Prewarmed VM snapshot family backing container startup.
+        prewarm: PrewarmSnapshotKind,
+        /// Placement strategy applied to the spawned container.
+        placement: &'a ContainerPlacement,
+        /// Whether other apps are prevented from attaching windows to this container.
+        exclusive: bool,
+        /// Lifecycle disposition when the last active window in this container closes.
+        teardown: ContainerTeardownPolicy,
+    },
+    /// Attach an independent new CranOS window for `app_id` onto an existing running container.
+    AttachWindowToRunningContainer {
+        /// Target canonical app identifier.
+        app_id: &'a CanonicalAppId,
+        /// Effective container runtime.
+        runtime: RuntimeKind,
+        /// Existing compatible running container receiving the new window.
+        container_id: ContainerInstanceId,
+        /// Associated named container group, if applicable.
+        group_id: Option<&'a ContainerGroupId>,
+    },
 }
 
 /// Concrete launch plan emitted by [`AppCatalog::plan_launch`] with zero side effects.
@@ -807,34 +872,70 @@ impl AppCatalog {
         &mut self,
         input: AppDescriptorInput,
     ) -> Result<CanonicalAppId, CatalogPolicyError> {
-        let app_id = CanonicalAppId::new(&input.app_id)?;
-        input.origin.validate()?;
-        let title = sanitize_title(&input.title)?;
+        self.upsert_discovered_inner(input).map_err(|(_, e)| e)
+    }
+
+    fn upsert_discovered_inner(
+        &mut self,
+        mut input: AppDescriptorInput,
+    ) -> Result<CanonicalAppId, (String, CatalogPolicyError)> {
+        if let Err(err) = validate_raw_app_id(&input.app_id) {
+            return Err((input.app_id, err));
+        }
+        if let Err(err) = input.origin.validate() {
+            return Err((input.app_id, err));
+        }
+        let title = match sanitize_owned_title(input.title) {
+            Ok(t) => t,
+            Err(err) => return Err((input.app_id, err)),
+        };
         let version = match input.version {
-            Some(ref v) => Some(sanitize_version(v)?),
+            Some(v) => match sanitize_owned_version(v) {
+                Ok(sv) => Some(sv),
+                Err(err) => return Err((input.app_id, err)),
+            },
             None => None,
         };
-        let exec_spec = sanitize_exec_or_path(&input.exec_spec, MAX_EXEC_SPEC_BYTES)?;
+        let exec_spec = match sanitize_owned_exec_or_path(input.exec_spec, MAX_EXEC_SPEC_BYTES) {
+            Ok(es) => es,
+            Err(err) => return Err((input.app_id, err)),
+        };
         if input.args.len() > MAX_EXEC_ARGS {
-            return Err(CatalogPolicyError::UnsafeMetadata("too many launch args"));
+            return Err((
+                input.app_id,
+                CatalogPolicyError::UnsafeMetadata("too many launch args"),
+            ));
         }
-        let mut args = Vec::with_capacity(input.args.len());
-        for arg in &input.args {
-            args.push(sanitize_arg(arg)?);
+        for arg in &mut input.args {
+            if let Err(err) = validate_arg(arg) {
+                return Err((input.app_id, err));
+            }
         }
         let workdir = match input.workdir {
-            Some(ref w) => Some(sanitize_exec_or_path(w, MAX_EXEC_SPEC_BYTES)?),
+            Some(w) => match sanitize_owned_exec_or_path(w, MAX_EXEC_SPEC_BYTES) {
+                Ok(sw) => Some(sw),
+                Err(err) => return Err((input.app_id, err)),
+            },
             None => None,
         };
         let icon_path = match input.icon_path {
-            Some(ref p) => Some(sanitize_exec_or_path(p, MAX_EXEC_SPEC_BYTES)?),
+            Some(p) => match sanitize_owned_exec_or_path(p, MAX_EXEC_SPEC_BYTES) {
+                Ok(sp) => Some(sp),
+                Err(err) => return Err((input.app_id, err)),
+            },
             None => None,
         };
 
-        if !self.entries.contains_key(&app_id) && self.entries.len() >= MAX_CATALOG_APPS {
-            return Err(CatalogPolicyError::CatalogFull);
+        trim_string_in_place(&mut input.app_id);
+        input.app_id.make_ascii_lowercase();
+
+        if !self.entries.contains_key(input.app_id.as_str())
+            && self.entries.len() >= MAX_CATALOG_APPS
+        {
+            return Err((input.app_id, CatalogPolicyError::CatalogFull));
         }
 
+        let app_id = CanonicalAppId(input.app_id);
         let epoch = self.next_discovery_epoch;
         self.next_discovery_epoch = self.next_discovery_epoch.saturating_add(1);
 
@@ -844,7 +945,7 @@ impl AppCatalog {
             title,
             version,
             exec_spec,
-            args,
+            args: input.args,
             workdir,
             icon_path,
             default_show_in_launcher: input.default_show_in_launcher,
@@ -882,10 +983,9 @@ impl AppCatalog {
         let mut accepted = 0usize;
         let mut rejected = Vec::new();
         for item in inputs {
-            let raw_id = item.app_id.clone();
-            match self.upsert_discovered(item) {
+            match self.upsert_discovered_inner(item) {
                 Ok(_) => accepted += 1,
-                Err(err) => rejected.push((raw_id, err)),
+                Err((raw_id, err)) => rejected.push((raw_id, err)),
             }
         }
         DiscoveryBatchReport { accepted, rejected }
@@ -1025,6 +1125,26 @@ impl AppCatalog {
         self.entries.get(app_id)
     }
 
+    /// Looks up a catalog entry from a raw ID string (trimming and folding ASCII case on stack with zero heap allocations).
+    pub fn find_entry(&self, raw_app_id: &str) -> Option<&CatalogEntry> {
+        let trimmed = raw_app_id.trim();
+        validate_raw_app_id(trimmed).ok()?;
+        if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.entries.get(trimmed);
+        }
+        let mut buf = [0u8; MAX_APP_ID_BYTES];
+        for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let canon = core::str::from_utf8(&buf[..trimmed.len()]).ok()?;
+        self.entries.get(canon)
+    }
+
+    /// Looks up a registered [`ContainerGroup`] by raw group ID slice with zero heap allocations.
+    pub fn group_by_str(&self, group_id: &str) -> Option<&ContainerGroup> {
+        self.groups.get(group_id)
+    }
+
     /// Returns all catalog entries in deterministic canonical order.
     pub fn entries(&self) -> impl Iterator<Item = &CatalogEntry> {
         self.entries.values()
@@ -1035,96 +1155,157 @@ impl AppCatalog {
         self.groups.values()
     }
 
-    /// Returns all launcher-visible entries sorted deterministically by title then canonical ID.
-    pub fn launcher_visible_apps(&self) -> Vec<&CatalogEntry> {
-        let mut list: Vec<&CatalogEntry> = self
-            .entries
-            .values()
-            .filter(|e| e.show_in_launcher())
-            .collect();
-        list.sort_by(|a, b| {
+    /// Populates `out` after clearing it with launcher-visible entries sorted by title then ID (0 heap allocs when reused).
+    pub fn launcher_visible_apps_into<'a>(&'a self, out: &mut Vec<&'a CatalogEntry>) {
+        out.clear();
+        for e in self.entries.values() {
+            if e.show_in_launcher() {
+                out.push(e);
+            }
+        }
+        out.sort_by(|a, b| {
             a.descriptor
                 .title
                 .cmp(&b.descriptor.title)
                 .then_with(|| a.descriptor.app_id.cmp(&b.descriptor.app_id))
         });
+    }
+
+    /// Returns all launcher-visible entries sorted deterministically by title then canonical ID.
+    pub fn launcher_visible_apps(&self) -> Vec<&CatalogEntry> {
+        let mut list = Vec::with_capacity(self.entries.len());
+        self.launcher_visible_apps_into(&mut list);
         list
+    }
+
+    /// Populates `out` with launcher-visible entries matching ASCII-case-insensitive `query` (0 heap allocations when reused).
+    pub fn search_apps_into<'a>(&'a self, query: &str, out: &mut Vec<&'a CatalogEntry>) {
+        out.clear();
+        let needle = query.trim();
+        for e in self.entries.values() {
+            if !e.show_in_launcher() {
+                continue;
+            }
+            if needle.is_empty()
+                || contains_ascii_ignore_case(&e.descriptor.title, needle)
+                || contains_ascii_ignore_case(e.descriptor.app_id.as_str(), needle)
+            {
+                out.push(e);
+            }
+        }
+        out.sort_by(|a, b| {
+            a.descriptor
+                .title
+                .cmp(&b.descriptor.title)
+                .then_with(|| a.descriptor.app_id.cmp(&b.descriptor.app_id))
+        });
+    }
+
+    /// Populates `out` after clearing it with dock-pinned entries sorted by canonical ID (0 heap allocs when reused).
+    pub fn dock_pinned_apps_into<'a>(&'a self, out: &mut Vec<&'a CatalogEntry>) {
+        out.clear();
+        for e in self.entries.values() {
+            if e.policy.pinned_to_dock {
+                out.push(e);
+            }
+        }
     }
 
     /// Returns all dock-pinned entries sorted cleanly by canonical ID.
     pub fn dock_pinned_apps(&self) -> Vec<&CatalogEntry> {
-        self.entries
-            .values()
-            .filter(|e| e.policy.pinned_to_dock)
-            .collect()
+        let mut list = Vec::new();
+        self.dock_pinned_apps_into(&mut list);
+        list
+    }
+
+    /// Populates `out` after clearing it with the bounded ordered boot-autostart queue (0 heap allocations when reused).
+    pub fn boot_autostart_queue_into<'a>(&'a self, out: &mut Vec<&'a CanonicalAppId>) {
+        out.clear();
+        let mut items: [(u64, Option<&'a CanonicalAppId>); MAX_BOOT_AUTOSTART_APPS] =
+            [(u64::MAX, None); MAX_BOOT_AUTOSTART_APPS];
+        let mut count = 0usize;
+        for e in self.entries.values() {
+            if !e.policy.boot_autostart {
+                continue;
+            }
+            let seq = e.policy.boot_autostart_seq.unwrap_or(u64::MAX);
+            let id = &e.descriptor.app_id;
+            if count < MAX_BOOT_AUTOSTART_APPS {
+                items[count] = (seq, Some(id));
+                count += 1;
+            } else {
+                // Keep the smallest (seq, id) entries if invariant were ever exceeded.
+                let mut max_idx = 0usize;
+                for i in 1..count {
+                    if (items[i].0, items[i].1) > (items[max_idx].0, items[max_idx].1) {
+                        max_idx = i;
+                    }
+                }
+                if (seq, Some(id)) < (items[max_idx].0, items[max_idx].1) {
+                    items[max_idx] = (seq, Some(id));
+                }
+            }
+        }
+        items[..count].sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for item in &items[..count] {
+            if let Some(id) = item.1 {
+                out.push(id);
+            }
+        }
     }
 
     /// Returns the bounded ordered queue of apps configured for automatic start at boot.
     pub fn boot_autostart_queue(&self) -> Vec<CanonicalAppId> {
-        let mut items: Vec<(u64, CanonicalAppId)> = self
-            .entries
-            .values()
-            .filter(|e| e.policy.boot_autostart)
-            .map(|e| {
-                (
-                    e.policy.boot_autostart_seq.unwrap_or(u64::MAX),
-                    e.descriptor.app_id.clone(),
-                )
-            })
-            .collect();
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        items
-            .into_iter()
-            .take(MAX_BOOT_AUTOSTART_APPS)
-            .map(|(_, id)| id)
-            .collect()
+        let mut refs = Vec::with_capacity(MAX_BOOT_AUTOSTART_APPS);
+        self.boot_autostart_queue_into(&mut refs);
+        refs.into_iter().cloned().collect()
     }
 
-    /// Computes the pure [`LaunchPlan`] for opening `app_id` against live running containers/windows.
-    pub fn plan_launch(
-        &self,
-        app_id: &CanonicalAppId,
+    /// Computes a borrowed zero-allocation [`LaunchPlanRef`] for `raw_app_id` against live running containers/windows.
+    pub fn plan_launch_ref<'a>(
+        &'a self,
+        raw_app_id: &str,
         focus_existing_if_running: bool,
-    ) -> Result<LaunchPlan, CatalogPolicyError> {
+    ) -> Result<LaunchPlanRef<'a>, CatalogPolicyError> {
         let entry = self
-            .entries
-            .get(app_id)
+            .find_entry(raw_app_id)
             .ok_or(CatalogPolicyError::UnknownApp)?;
+        let app_id = &entry.descriptor.app_id;
         let runtime = entry.effective_runtime();
 
         if focus_existing_if_running
             && let Some(existing) = self.running_windows.values().find(|w| &w.app_id == app_id)
         {
-            return Ok(LaunchPlan::ReuseFocusedWindow {
-                app_id: app_id.clone(),
+            return Ok(LaunchPlanRef::ReuseFocusedWindow {
+                app_id,
                 window_id: existing.window_id,
                 container_id: existing.container_id,
             });
         }
 
         if !runtime.is_containerized() {
-            return Ok(LaunchPlan::SpawnNative {
-                app_id: app_id.clone(),
+            return Ok(LaunchPlanRef::SpawnNative {
+                app_id,
                 origin: entry.descriptor.origin,
-                exec_spec: entry.descriptor.exec_spec.clone(),
+                exec_spec: entry.descriptor.exec_spec.as_str(),
             });
         }
 
         let prewarm = runtime.prewarm_snapshot();
         match &entry.policy.placement {
-            ContainerPlacement::DedicatedIsolated => Ok(LaunchPlan::SpawnContainerAndApp {
-                app_id: app_id.clone(),
+            ContainerPlacement::DedicatedIsolated => Ok(LaunchPlanRef::SpawnContainerAndApp {
+                app_id,
                 runtime,
                 prewarm,
-                placement: ContainerPlacement::DedicatedIsolated,
+                placement: &entry.policy.placement,
                 exclusive: true,
                 teardown: ContainerTeardownPolicy::QuiesceToSnapshot,
             }),
-            ContainerPlacement::EphemeralDisposable => Ok(LaunchPlan::SpawnContainerAndApp {
-                app_id: app_id.clone(),
+            ContainerPlacement::EphemeralDisposable => Ok(LaunchPlanRef::SpawnContainerAndApp {
+                app_id,
                 runtime,
                 prewarm,
-                placement: ContainerPlacement::EphemeralDisposable,
+                placement: &entry.policy.placement,
                 exclusive: true,
                 teardown: ContainerTeardownPolicy::DiscardEphemeral,
             }),
@@ -1148,11 +1329,11 @@ impl AppCatalog {
                             limit: group.max_concurrent_apps,
                         });
                     }
-                    Ok(LaunchPlan::AttachWindowToRunningContainer {
-                        app_id: app_id.clone(),
+                    Ok(LaunchPlanRef::AttachWindowToRunningContainer {
+                        app_id,
                         runtime,
                         container_id: running.container_id,
-                        group_id: Some(gid.clone()),
+                        group_id: Some(gid),
                     })
                 } else {
                     let teardown = if group.persist_home {
@@ -1160,11 +1341,11 @@ impl AppCatalog {
                     } else {
                         ContainerTeardownPolicy::DiscardEphemeral
                     };
-                    Ok(LaunchPlan::SpawnContainerAndApp {
-                        app_id: app_id.clone(),
+                    Ok(LaunchPlanRef::SpawnContainerAndApp {
+                        app_id,
                         runtime,
                         prewarm,
-                        placement: ContainerPlacement::NamedGroup(gid.clone()),
+                        placement: &entry.policy.placement,
                         exclusive: false,
                         teardown,
                     })
@@ -1181,24 +1362,79 @@ impl AppCatalog {
                         })
                         && c.windows.len() < DEFAULT_GROUP_MAX_WINDOWS
                 }) {
-                    Ok(LaunchPlan::AttachWindowToRunningContainer {
-                        app_id: app_id.clone(),
+                    Ok(LaunchPlanRef::AttachWindowToRunningContainer {
+                        app_id,
                         runtime,
                         container_id: running.container_id,
-                        group_id: running.group_id.clone(),
+                        group_id: running.group_id.as_ref(),
                     })
                 } else {
-                    Ok(LaunchPlan::SpawnContainerAndApp {
-                        app_id: app_id.clone(),
+                    Ok(LaunchPlanRef::SpawnContainerAndApp {
+                        app_id,
                         runtime,
                         prewarm,
-                        placement: ContainerPlacement::AnyRunningCompatible,
+                        placement: &entry.policy.placement,
                         exclusive: false,
                         teardown: ContainerTeardownPolicy::QuiesceToSnapshot,
                     })
                 }
             }
         }
+    }
+
+    /// Computes the pure [`LaunchPlan`] for opening `app_id` against live running containers/windows.
+    pub fn plan_launch(
+        &self,
+        app_id: &CanonicalAppId,
+        focus_existing_if_running: bool,
+    ) -> Result<LaunchPlan, CatalogPolicyError> {
+        let plan_ref = self.plan_launch_ref(app_id.as_str(), focus_existing_if_running)?;
+        Ok(match plan_ref {
+            LaunchPlanRef::ReuseFocusedWindow {
+                app_id,
+                window_id,
+                container_id,
+            } => LaunchPlan::ReuseFocusedWindow {
+                app_id: app_id.clone(),
+                window_id,
+                container_id,
+            },
+            LaunchPlanRef::SpawnNative {
+                app_id,
+                origin,
+                exec_spec,
+            } => LaunchPlan::SpawnNative {
+                app_id: app_id.clone(),
+                origin,
+                exec_spec: String::from(exec_spec),
+            },
+            LaunchPlanRef::SpawnContainerAndApp {
+                app_id,
+                runtime,
+                prewarm,
+                placement,
+                exclusive,
+                teardown,
+            } => LaunchPlan::SpawnContainerAndApp {
+                app_id: app_id.clone(),
+                runtime,
+                prewarm,
+                placement: placement.clone(),
+                exclusive,
+                teardown,
+            },
+            LaunchPlanRef::AttachWindowToRunningContainer {
+                app_id,
+                runtime,
+                container_id,
+                group_id,
+            } => LaunchPlan::AttachWindowToRunningContainer {
+                app_id: app_id.clone(),
+                runtime,
+                container_id,
+                group_id: group_id.cloned(),
+            },
+        })
     }
 
     /// Applies [`Self::plan_launch`] atomically to running container and multi-window tracking state.
@@ -1214,11 +1450,13 @@ impl AppCatalog {
                 container_id,
                 ..
             } => {
-                self.set_focus(*window_id);
+                let wid = *window_id;
+                let cid = *container_id;
+                self.set_focus(wid);
                 Ok(LaunchExecution {
-                    plan: plan.clone(),
-                    window_id: *window_id,
-                    container_id: *container_id,
+                    plan,
+                    window_id: wid,
+                    container_id: cid,
                 })
             }
             LaunchPlan::SpawnNative { .. } => {
@@ -1287,10 +1525,12 @@ impl AppCatalog {
                 container_id,
                 ..
             } => {
+                let rt = *runtime;
+                let cid = *container_id;
                 let window_id = self.allocate_window_id()?;
                 let container = self
                     .running_containers
-                    .get_mut(container_id)
+                    .get_mut(&cid)
                     .ok_or(CatalogPolicyError::InvalidHandleId)?;
                 container.windows.push(window_id);
                 self.set_focus_clear();
@@ -1299,15 +1539,15 @@ impl AppCatalog {
                     RunningWindow {
                         window_id,
                         app_id: app_id.clone(),
-                        container_id: Some(*container_id),
-                        runtime: *runtime,
+                        container_id: Some(cid),
+                        runtime: rt,
                         focused: true,
                     },
                 );
                 Ok(LaunchExecution {
-                    plan: plan.clone(),
+                    plan,
                     window_id,
-                    container_id: Some(*container_id),
+                    container_id: Some(cid),
                 })
             }
         }
@@ -1370,45 +1610,72 @@ impl AppCatalog {
         self.running_windows.values()
     }
 
-    /// Encodes all user-defined container groups and app overrides into CRC32-signed `CRNCAT01` format.
-    pub fn encode_policy(&self) -> String {
-        let mut body = format!("NEXT_AUTOSTART_SEQ {}\n", self.next_autostart_seq.max(1));
+    /// Encodes all user-defined container groups and app overrides into CRC32-signed `CRNCAT01` `out` reusing `body_scratch`.
+    pub fn encode_policy_into(&self, body_scratch: &mut String, out: &mut String) {
+        body_scratch.clear();
+        let want_body = 32 + self.groups.len() * 64 + self.entries.len() * 64;
+        if body_scratch.capacity() < want_body {
+            body_scratch.reserve(want_body);
+        }
+        let _ = writeln!(
+            body_scratch,
+            "NEXT_AUTOSTART_SEQ {}",
+            self.next_autostart_seq.max(1)
+        );
         for grp in self.groups.values() {
-            body.push_str(&format!(
-                "GROUP {} {} {} {}\n",
+            let _ = writeln!(
+                body_scratch,
+                "GROUP {} {} {} {}",
                 grp.group_id.as_str(),
                 grp.runtime.as_str(),
                 bool_bit(grp.persist_home),
                 grp.max_concurrent_apps,
-            ));
+            );
         }
+        let default_policy = AppUserPolicy::default();
         for entry in self.entries.values() {
             let p = &entry.policy;
-            if p == &AppUserPolicy::default() {
+            if p == &default_policy {
                 continue;
             }
             let rt = p.runtime_override.map_or("auto", |r| r.as_str());
-            let (place_kind, place_val) = p.placement.encode_pair();
             let launcher_vis = match p.show_in_launcher_override {
                 Some(true) => "show",
                 Some(false) => "hide",
                 None => "auto",
             };
-            body.push_str(&format!(
-                "OVERRIDE {} {} {} {} {} {} {} {} {}\n",
+            let _ = write!(
+                body_scratch,
+                "OVERRIDE {} {} {} ",
                 entry.descriptor.app_id.as_str(),
                 entry.descriptor.origin.kind_str(),
                 rt,
-                place_kind,
-                place_val,
+            );
+            p.placement.write_encoded(body_scratch);
+            let _ = writeln!(
+                body_scratch,
+                " {} {} {} {}",
                 bool_bit(p.boot_autostart),
                 p.boot_autostart_seq.unwrap_or(0),
                 bool_bit(p.pinned_to_dock),
                 launcher_vis,
-            ));
+            );
         }
-        let crc = crc32_ieee(body.as_bytes());
-        format!("{LEDGER_MAGIC}\ncrc32={crc:08x}\n{body}")
+        let crc = crc32_ieee(body_scratch.as_bytes());
+        out.clear();
+        let want_out = 24 + body_scratch.len();
+        if out.capacity() < want_out {
+            out.reserve(want_out);
+        }
+        let _ = write!(out, "{LEDGER_MAGIC}\ncrc32={crc:08x}\n{body_scratch}");
+    }
+
+    /// Encodes all user-defined container groups and app overrides into CRC32-signed `CRNCAT01` format.
+    pub fn encode_policy(&self) -> String {
+        let mut body = String::new();
+        let mut out = String::new();
+        self.encode_policy_into(&mut body, &mut out);
+        out
     }
 
     /// Decodes a CRC32-verified `CRNCAT01` policy document and applies groups/overrides onto `self`.
@@ -1568,12 +1835,26 @@ pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, Catalo
     let mut group_map: BTreeMap<ContainerGroupId, RuntimeKind> = BTreeMap::new();
     let mut overrides = Vec::new();
     let mut autostart_count = 0usize;
+    let mut decode_buf = Vec::new();
+    let mut decode_str = String::new();
 
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split(' ').collect();
+        let (fields_arr, field_len) = match split_fields_stack::<11>(line) {
+            Some(pair) => pair,
+            None => match line.split(' ').next() {
+                Some("GROUP") => {
+                    return Err(CatalogPolicyError::CorruptLedger("invalid GROUP arity"));
+                }
+                Some("OVERRIDE") => {
+                    return Err(CatalogPolicyError::CorruptLedger("invalid OVERRIDE arity"));
+                }
+                _ => return Err(CatalogPolicyError::CorruptLedger("unknown CRNCAT01 tag")),
+            },
+        };
+        let fields = &fields_arr[..field_len];
         match fields.first().copied() {
             Some("GROUP") => {
                 if fields.len() != 5 {
@@ -1618,7 +1899,9 @@ pub fn decode_policy_snapshot(raw: &str) -> Result<CatalogPolicySnapshot, Catalo
                     "any_running" if fields[5] == "-" => ContainerPlacement::AnyRunningCompatible,
                     "ephemeral" if fields[5] == "-" => ContainerPlacement::EphemeralDisposable,
                     "named_group" => {
-                        let gid = ContainerGroupId::new(&percent_decode(fields[5])?)?;
+                        let gid_raw =
+                            percent_decode_borrowed(fields[5], &mut decode_buf, &mut decode_str)?;
+                        let gid = ContainerGroupId::new(gid_raw)?;
                         let grp_rt = group_map
                             .get(&gid)
                             .copied()
@@ -1864,6 +2147,55 @@ pub fn run_selftest() -> Result<AppCatalogSelftestSummary, CatalogPolicyError> {
     })
 }
 
+fn validate_raw_app_id(raw: &str) -> Result<(), CatalogPolicyError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_APP_ID_BYTES
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err(CatalogPolicyError::InvalidAppId);
+    }
+    Ok(())
+}
+
+fn contains_ascii_ignore_case(haystack: &str, query_trimmed: &str) -> bool {
+    let nb = query_trimmed.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+fn split_fields_stack<const N: usize>(line: &str) -> Option<([&str; N], usize)> {
+    let mut out = [""; N];
+    let mut len = 0usize;
+    for part in line.split(' ') {
+        if len >= N {
+            return None;
+        }
+        out[len] = part;
+        len += 1;
+    }
+    Some((out, len))
+}
+
+fn trim_string_in_place(s: &mut String) {
+    let end = s.trim_end().len();
+    s.truncate(end);
+    let trimmed_start = s.trim_start().len();
+    if trimmed_start < s.len() {
+        s.drain(..s.len() - trimmed_start);
+    }
+}
+
 fn contains_forbidden_text_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
@@ -1878,41 +2210,52 @@ fn contains_forbidden_text_char(ch: char) -> bool {
 }
 
 fn reject_control_and_bidi(raw: &str, label: &'static str) -> Result<(), CatalogPolicyError> {
+    if raw.is_ascii() {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(CatalogPolicyError::UnsafeMetadata(label));
+        }
+        return Ok(());
+    }
     if raw.chars().any(contains_forbidden_text_char) {
         return Err(CatalogPolicyError::UnsafeMetadata(label));
     }
     Ok(())
 }
 
-fn sanitize_title(raw: &str) -> Result<String, CatalogPolicyError> {
-    reject_control_and_bidi(raw, "control or bidi character in title")?;
-    let trimmed = raw.trim();
+fn sanitize_owned_title(mut s: String) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(&s, "control or bidi character in title")?;
+    let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_TITLE_BYTES {
         return Err(CatalogPolicyError::UnsafeMetadata(
             "title empty or exceeds MAX_TITLE_BYTES",
         ));
     }
-    Ok(String::from(trimmed))
+    trim_string_in_place(&mut s);
+    Ok(s)
 }
 
-fn sanitize_version(raw: &str) -> Result<String, CatalogPolicyError> {
-    reject_control_and_bidi(raw, "control or bidi character in version")?;
-    let trimmed = raw.trim();
+fn sanitize_owned_version(mut s: String) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(&s, "control or bidi character in version")?;
+    let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > 48 {
         return Err(CatalogPolicyError::UnsafeMetadata(
             "version empty or oversized",
         ));
     }
-    Ok(String::from(trimmed))
+    trim_string_in_place(&mut s);
+    Ok(s)
 }
 
 fn has_dotdot_segment(raw: &str) -> bool {
     raw.split(['/', '\\']).any(|seg| seg == "..")
 }
 
-fn sanitize_exec_or_path(raw: &str, max_len: usize) -> Result<String, CatalogPolicyError> {
-    reject_control_and_bidi(raw, "control or bidi character in path/exec")?;
-    let trimmed = raw.trim();
+fn sanitize_owned_exec_or_path(
+    mut s: String,
+    max_len: usize,
+) -> Result<String, CatalogPolicyError> {
+    reject_control_and_bidi(&s, "control or bidi character in path/exec")?;
+    let trimmed = s.trim();
     if trimmed.is_empty() || trimmed.len() > max_len {
         return Err(CatalogPolicyError::UnsafeMetadata(
             "exec/path empty or exceeds limit",
@@ -1933,17 +2276,18 @@ fn sanitize_exec_or_path(raw: &str, max_len: usize) -> Result<String, CatalogPol
             "shell injection token rejected in exec_spec",
         ));
     }
-    Ok(String::from(trimmed))
+    trim_string_in_place(&mut s);
+    Ok(s)
 }
 
-fn sanitize_arg(raw: &str) -> Result<String, CatalogPolicyError> {
+fn validate_arg(raw: &str) -> Result<(), CatalogPolicyError> {
     reject_control_and_bidi(raw, "control or bidi character in arg")?;
     if raw.len() > 256 || has_dotdot_segment(raw) {
         return Err(CatalogPolicyError::UnsafeMetadata(
             "arg oversized or contains path traversal",
         ));
     }
-    Ok(String::from(raw))
+    Ok(())
 }
 
 const fn bool_bit(val: bool) -> &'static str {
@@ -1958,24 +2302,35 @@ fn parse_bool_bit(raw: &str) -> Result<bool, CatalogPolicyError> {
     }
 }
 
-fn percent_encode(raw: &str) -> String {
+fn write_percent_encoded(out: &mut String, raw: &str) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for b in raw.bytes() {
+    let bytes = raw.as_bytes();
+    let mut clean_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-') {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
+            continue;
         }
+        out.push_str(&raw[clean_start..i]);
+        let esc = [b'%', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]];
+        if let Ok(seq) = core::str::from_utf8(&esc) {
+            out.push_str(seq);
+        }
+        clean_start = i + 1;
     }
-    out
+    out.push_str(&raw[clean_start..]);
 }
 
-fn percent_decode(raw: &str) -> Result<String, CatalogPolicyError> {
+fn percent_decode_borrowed<'a>(
+    raw: &'a str,
+    buf: &mut Vec<u8>,
+    scratch: &'a mut String,
+) -> Result<&'a str, CatalogPolicyError> {
     let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    if !bytes.contains(&b'%') {
+        return Ok(raw);
+    }
+    buf.clear();
+    buf.reserve(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
@@ -1986,14 +2341,18 @@ fn percent_decode(raw: &str) -> Result<String, CatalogPolicyError> {
             }
             let hi = hex_nibble(bytes[i + 1])?;
             let lo = hex_nibble(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
+            buf.push((hi << 4) | lo);
             i += 3;
         } else {
-            out.push(bytes[i]);
+            buf.push(bytes[i]);
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| CatalogPolicyError::CorruptLedger("invalid UTF-8 escape"))
+    let s = core::str::from_utf8(buf)
+        .map_err(|_| CatalogPolicyError::CorruptLedger("invalid UTF-8 escape"))?;
+    scratch.clear();
+    scratch.push_str(s);
+    Ok(scratch.as_str())
 }
 
 fn hex_nibble(b: u8) -> Result<u8, CatalogPolicyError> {

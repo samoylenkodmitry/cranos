@@ -1933,18 +1933,16 @@ impl<'a> Inkling2Model<'a> {
             }
 
             // Pick top-k by selection score descending (lower expert index breaks ties).
-            let mut chosen = [false; 256];
+            let mut top_sel = [0.0f32; 16];
+            let picked = crate::routecrack::select_top_k_indices(
+                &sel[..n_expert],
+                k_used,
+                &mut top_ids[t],
+                &mut top_sel,
+            );
             let mut sum_w = 0.0f32;
             for k in 0..k_used {
-                let mut best_e = 0usize;
-                let mut best_s = f32::NEG_INFINITY;
-                for e in 0..n_expert {
-                    if !chosen[e] && sel[e] > best_s {
-                        best_s = sel[e];
-                        best_e = e;
-                    }
-                }
-                chosen[best_e] = true;
+                let best_e = if k < picked { top_ids[t][k] } else { 0 };
                 top_ids[t][k] = best_e;
                 top_ws[t][k] = probs[best_e];
                 sum_w += probs[best_e];

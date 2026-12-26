@@ -2527,6 +2527,37 @@ mod simd_x86 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
+    pub unsafe fn dot_q8_0_f32_avx2(w: *const u8, x: *const f32, len: usize) -> f32 {
+        let nb = len / 32;
+        let mut total = _mm256_setzero_ps();
+        for b in 0..nb {
+            let blk = w.add(b * 34);
+            let d = f16_bits_to_f32(core::ptr::read_unaligned(blk as *const u16).to_le());
+            let qs = blk.add(2);
+            let xb = x.add(b * 32);
+
+            let q0 =
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(qs as *const __m128i)));
+            let q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                qs.add(8) as *const __m128i
+            )));
+            let q2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                qs.add(16) as *const __m128i
+            )));
+            let q3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(
+                qs.add(24) as *const __m128i
+            )));
+
+            let p0 = _mm256_mul_ps(q0, _mm256_loadu_ps(xb));
+            let p1 = _mm256_mul_ps(q1, _mm256_loadu_ps(xb.add(8)));
+            let p2 = _mm256_fmadd_ps(q2, _mm256_loadu_ps(xb.add(16)), p0);
+            let p3 = _mm256_fmadd_ps(q3, _mm256_loadu_ps(xb.add(24)), p1);
+            total = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_add_ps(p2, p3), total);
+        }
+        hsum_ps(total)
+    }
+
+    #[target_feature(enable = "avx2,fma,f16c")]
     pub unsafe fn dot_f32_avx2(w: *const f32, x: *const f32, len: usize) -> f32 {
         let mut acc0 = _mm256_setzero_ps();
         let mut acc1 = _mm256_setzero_ps();
@@ -3556,17 +3587,161 @@ pub fn f32_to_f16_slice(src: &[f32], dst: &mut [u16], caps: SimdCaps) {
 }
 
 /// Fast F32 dot product (AVX2+FMA accelerated when available).
+#[inline]
 pub fn dot_f32_vec(a: &[f32], b: &[f32], caps: SimdCaps) -> f32 {
+    let len = a.len().min(b.len());
     #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
     if caps.avx2 && caps.fma && caps.f16c {
-        return unsafe { simd_x86::dot_f32_avx2(a.as_ptr(), b.as_ptr(), a.len().min(b.len())) };
+        return unsafe { simd_x86::dot_f32_avx2(a.as_ptr(), b.as_ptr(), len) };
     }
     let _ = caps;
-    let mut s = 0.0f32;
-    for i in 0..a.len().min(b.len()) {
-        s += a[i] * b[i];
+    let (a_chunks, a_rem) = a[..len].as_chunks::<4>();
+    let (b_chunks, b_rem) = b[..len].as_chunks::<4>();
+    let mut acc = [0.0f32; 4];
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        for j in 0..4 {
+            acc[j] += ac[j] * bc[j];
+        }
     }
-    s
+    let mut sum = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (&av, &bv) in a_rem.iter().zip(b_rem) {
+        sum += av * bv;
+    }
+    sum
+}
+
+/// Computes the dot product of a `Q8_0` quantized row against an `f32` vector directly,
+/// without materializing a dequantized intermediate buffer.
+#[inline]
+pub fn dot_q8_0_f32(w_row: &[u8], x: &[f32], caps: SimdCaps) -> f32 {
+    let nb = (x.len() / 32).min(w_row.len() / 34);
+    if nb == 0 {
+        return 0.0;
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma && caps.f16c {
+        return unsafe { simd_x86::dot_q8_0_f32_avx2(w_row.as_ptr(), x.as_ptr(), nb * 32) };
+    }
+    let _ = caps;
+    let mut total = 0.0f32;
+    for (blk, xb) in w_row[..nb * 34]
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(x[..nb * 32].as_chunks::<32>().0.iter())
+    {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let (q_chunks, _) = blk[2..34].as_chunks::<4>();
+        let (x_chunks, _) = xb.as_chunks::<4>();
+        let mut acc = [0.0f32; 4];
+        for (qc, xc) in q_chunks.iter().zip(x_chunks) {
+            for j in 0..4 {
+                acc[j] += (qc[j] as i8 as f32) * xc[j];
+            }
+        }
+        total += d * ((acc[0] + acc[1]) + (acc[2] + acc[3]));
+    }
+    total
+}
+
+/// Computes the dot product of a single encoded tensor row (`ty`, `w_row`) with `x` directly,
+/// avoiding intermediate dequantization buffers for `Q8_0`, `F16`, `Bf16`, and `F32`.
+#[inline]
+pub fn dot_row_f32(ty: GgmlType, w_row: &[u8], x: &[f32], caps: SimdCaps) -> f32 {
+    let len = x.len();
+    if len == 0 || w_row.len() < ty.row_bytes(len) {
+        return 0.0;
+    }
+    match ty {
+        GgmlType::Q8_0 => dot_q8_0_f32(w_row, x, caps),
+        GgmlType::F32 => {
+            if (w_row.as_ptr() as usize).is_multiple_of(core::mem::align_of::<f32>()) {
+                let wf = unsafe { core::slice::from_raw_parts(w_row.as_ptr() as *const f32, len) };
+                dot_f32_vec(wf, x, caps)
+            } else {
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let (w_chunks, _) = w_row[..len * 4].as_chunks::<16>();
+                let (x_chunks, x_rem) = x.as_chunks::<4>();
+                for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                    s0 += f32::from_le_bytes([wc[0], wc[1], wc[2], wc[3]]) * xc[0];
+                    s1 += f32::from_le_bytes([wc[4], wc[5], wc[6], wc[7]]) * xc[1];
+                    s2 += f32::from_le_bytes([wc[8], wc[9], wc[10], wc[11]]) * xc[2];
+                    s3 += f32::from_le_bytes([wc[12], wc[13], wc[14], wc[15]]) * xc[3];
+                }
+                let mut sum = (s0 + s1) + (s2 + s3);
+                let base = x_chunks.len() * 4;
+                for (j, &xv) in x_rem.iter().enumerate() {
+                    let o = (base + j) * 4;
+                    sum += f32::from_le_bytes([w_row[o], w_row[o + 1], w_row[o + 2], w_row[o + 3]])
+                        * xv;
+                }
+                sum
+            }
+        }
+        GgmlType::F16 => {
+            if (w_row.as_ptr() as usize).is_multiple_of(core::mem::align_of::<u16>()) {
+                let wh = unsafe { core::slice::from_raw_parts(w_row.as_ptr() as *const u16, len) };
+                dot_f16_vec(wh, x, caps)
+            } else {
+                let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let (w_chunks, _) = w_row[..len * 2].as_chunks::<8>();
+                let (x_chunks, x_rem) = x.as_chunks::<4>();
+                for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                    s0 += f16_to_f32(u16::from_le_bytes([wc[0], wc[1]])) * xc[0];
+                    s1 += f16_to_f32(u16::from_le_bytes([wc[2], wc[3]])) * xc[1];
+                    s2 += f16_to_f32(u16::from_le_bytes([wc[4], wc[5]])) * xc[2];
+                    s3 += f16_to_f32(u16::from_le_bytes([wc[6], wc[7]])) * xc[3];
+                }
+                let mut sum = (s0 + s1) + (s2 + s3);
+                let base = x_chunks.len() * 4;
+                for (j, &xv) in x_rem.iter().enumerate() {
+                    let o = (base + j) * 2;
+                    sum += f16_to_f32(u16::from_le_bytes([w_row[o], w_row[o + 1]])) * xv;
+                }
+                sum
+            }
+        }
+        GgmlType::Bf16 => {
+            #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+            if caps.avx2
+                && caps.fma
+                && caps.f16c
+                && (w_row.as_ptr() as usize).is_multiple_of(core::mem::align_of::<u16>())
+            {
+                return unsafe {
+                    simd_x86::dot_bf16_f32(w_row.as_ptr() as *const u16, x.as_ptr(), len)
+                };
+            }
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let (w_chunks, _) = w_row[..len * 2].as_chunks::<8>();
+            let (x_chunks, x_rem) = x.as_chunks::<4>();
+            for (wc, xc) in w_chunks.iter().zip(x_chunks) {
+                s0 += f32::from_bits((u16::from_le_bytes([wc[0], wc[1]]) as u32) << 16) * xc[0];
+                s1 += f32::from_bits((u16::from_le_bytes([wc[2], wc[3]]) as u32) << 16) * xc[1];
+                s2 += f32::from_bits((u16::from_le_bytes([wc[4], wc[5]]) as u32) << 16) * xc[2];
+                s3 += f32::from_bits((u16::from_le_bytes([wc[6], wc[7]]) as u32) << 16) * xc[3];
+            }
+            let mut sum = (s0 + s1) + (s2 + s3);
+            let base = x_chunks.len() * 4;
+            for (j, &xv) in x_rem.iter().enumerate() {
+                let o = (base + j) * 2;
+                sum += f32::from_bits((u16::from_le_bytes([w_row[o], w_row[o + 1]]) as u32) << 16)
+                    * xv;
+            }
+            sum
+        }
+        _ => {
+            if len <= 512 {
+                let mut tmp = [0.0f32; 512];
+                dequantize_row(ty, w_row, &mut tmp[..len]);
+                dot_f32_vec(&tmp[..len], x, caps)
+            } else {
+                let mut tmp = alloc::vec![0.0f32; len];
+                dequantize_row(ty, w_row, &mut tmp);
+                dot_f32_vec(&tmp, x, caps)
+            }
+        }
+    }
 }
 
 pub fn needs_q8_k(ty: GgmlType) -> bool {

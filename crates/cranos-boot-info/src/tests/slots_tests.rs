@@ -121,6 +121,16 @@ fn mirrored_count_cannot_tear() {
     assert_eq!(Candidate::decode(&text).unwrap().tries, 1);
     text[6] = b'2';
     assert!(Candidate::decode(&text).is_none());
+
+    // Desynchronized mirrored buffer must fail consume without mutating disk.
+    let mut torn = manifest("2/2", 0, MIN_IMAGE).into_bytes();
+    let torn_meta = Candidate::decode(&torn).unwrap();
+    torn[8] = b'1';
+    assert!(
+        torn_meta
+            .consume(&mut torn, Failure::None, |_| Some(0))
+            .is_none()
+    );
 }
 
 #[test]
@@ -129,9 +139,11 @@ fn health_belongs_to_one_image_and_one_attempt() {
     let raw = raw.as_bytes();
     let image = Candidate::decode(raw).unwrap().image;
     let boot = BootUpdate::trial(3, image.hash, raw);
+    let zero_gen = BootUpdate::trial(0, image.hash, raw);
     let previous = BootUpdate::trial(2, image.hash, raw);
     let stable = BootUpdate::verified(3, image.hash);
     assert!(boot.can_promote(Some(&boot), raw, image));
+    assert!(!zero_gen.can_promote(Some(&zero_gen), raw, image));
     assert!(!boot.can_promote(None, raw, image));
     assert!(!boot.can_promote(Some(&previous), raw, image));
     assert!(!stable.can_promote(Some(&stable), raw, image));

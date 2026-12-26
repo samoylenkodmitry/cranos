@@ -11,17 +11,21 @@ use crate::{fat32, nvme, tools};
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 use core::future::Future;
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_boot_info::slots::*;
+use cranos_runtime::kernel_boot_s3_search_hotpath::{
+    BootSlotDigestMismatchKind, format_prefixed_str, write_boot_slot_digest_mismatch_into,
+    write_boot_slot_tool_display_into, write_boot_slot_unknown_action_into,
+    write_boot_slot_write_note_into, write_esp_cranos_path_into,
+};
 use cranos_runtime::kernel_zim_config_hotpath::{
     BootSlotsStatusView, decrement_trial_meta_into, write_boot_slot_armed_json,
     write_boot_slot_cleared_json, write_boot_slot_promoted_json, write_boot_slot_tool_reply_json,
     write_boot_slots_status_json, write_candidate_meta_into, write_error_json_single_quoted,
-    write_hex_lower_32,
 };
 use cranos_runtime::dev_loop::DevCaller;
 use sha2::{Digest, Sha256};
@@ -218,7 +222,11 @@ pub fn start_tool_http(
             }
             "promote" => Ok(ToolSlotOp::Promote),
             "clear" => Ok(ToolSlotOp::Clear),
-            other => Err(format!("unknown action '{other}'")),
+            other => {
+                let mut msg = String::with_capacity(17 + other.len());
+                write_boot_slot_unknown_action_into(&mut msg, other);
+                Err(msg)
+            }
         },
     };
     enqueue_async(async move {
@@ -230,17 +238,16 @@ pub fn start_tool_http(
             Ok(ToolSlotOp::Promote) => promote_slot_b_later().await,
             Ok(ToolSlotOp::Clear) => clear_slot_b_later().await,
         };
+        let mut display = String::with_capacity(28 + action.len());
         let outcome = match res {
-            Ok(body) => tools::ToolOutcome::plain(
-                resolved,
-                format!("[tool boot_slots({action}) -> ok]"),
-                body,
-            ),
-            Err(err) => tools::ToolOutcome::plain(
-                resolved,
-                format!("[tool boot_slots({action}) -> error]"),
-                format!("error: {err}"),
-            ),
+            Ok(body) => {
+                write_boot_slot_tool_display_into(&mut display, &action, true);
+                tools::ToolOutcome::plain(resolved, display, body)
+            }
+            Err(err) => {
+                write_boot_slot_tool_display_into(&mut display, &action, false);
+                tools::ToolOutcome::plain(resolved, display, format_prefixed_str("error: ", &err))
+            }
         };
         let _ = tools::commit_outcome(invocation, &outcome);
         let mut body = String::new();
@@ -264,13 +271,9 @@ enum ToolSlotOp {
 
 fn path(name: &str) -> Result<String, &'static str> {
     let index = esp().ok_or("boot ESP unavailable or ambiguous")?;
-    Ok(format!("/esp{index}/EFI/cranos/{name}"))
-}
-
-fn hex(hash: &[u8; 32]) -> String {
-    let mut result = String::with_capacity(64);
-    write_hex_lower_32(&mut result, hash);
-    result
+    let mut out = String::with_capacity(20 + name.len());
+    write_esp_cranos_path_into(&mut out, index, name);
+    Ok(out)
 }
 
 async fn yield_once() {
@@ -339,9 +342,9 @@ async fn replace_file_later(name: &str, data: Vec<u8>, limit: usize) -> Result<S
     let len = data.len();
     let number = fat32::replace_verified_later(&full, Arc::new(data), limit)?;
     fat32::wait_result(number).await?;
-    Ok(format!(
-        "wrote {len} bytes to ESP 'EFI/cranos/{name}' with readback verified"
-    ))
+    let mut note = String::with_capacity(64 + name.len());
+    write_boot_slot_write_note_into(&mut note, len, name);
+    Ok(note)
 }
 
 /// Keep the highest verified bank intact even if a higher-numbered manifest
@@ -647,11 +650,14 @@ fn require_optional_digest(expected: Option<[u8; 32]>, actual: [u8; 32]) -> Resu
     if let Some(want) = expected
         && want != actual
     {
-        return Err(format!(
-            "requested sha256 {} does not match slot image digest {}",
-            hex(&want),
-            hex(&actual)
-        ));
+        let mut msg = String::with_capacity(184);
+        write_boot_slot_digest_mismatch_into(
+            &mut msg,
+            BootSlotDigestMismatchKind::SlotImage,
+            &want,
+            &actual,
+        );
+        return Err(msg);
     }
     Ok(())
 }
@@ -671,11 +677,14 @@ pub(crate) async fn load_warm_handoff_target_later(
             let data = fat32::read_complete_later(&path, MAX_IMAGE).await?;
             let image = describe_later(&data).await?;
             if image.hash != expected {
-                return Err(format!(
-                    "target ELF SHA-256 mismatch (expected {}, got {})",
-                    hex(&expected),
-                    hex(&image.hash)
-                ));
+                let mut msg = String::with_capacity(180);
+                write_boot_slot_digest_mismatch_into(
+                    &mut msg,
+                    BootSlotDigestMismatchKind::TargetElf,
+                    &expected,
+                    &image.hash,
+                );
+                return Err(msg);
             }
             let boot = BOOT.get();
             let active_slot = boot.map_or(RECOVERY, |b| b.slot);

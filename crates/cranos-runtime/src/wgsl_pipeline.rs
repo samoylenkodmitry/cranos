@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Host-testable live `WGSL -> SPIR-V` request validation, capability policy enforcement,
 //! structural SPIR-V inspection, HTTP 422 JSON error formatting, and surface-scoped session
 //! shader binding.
@@ -335,8 +336,24 @@ impl WgslPipelineError {
         out.push_str("{\"ok\":false,\"code\":\"");
         out.push_str(self.code());
         out.push_str("\",\"error\":\"");
-        let _ = fmt::write(&mut JsonEscapeWriter(out), format_args!("{self}"));
+        if let Some(static_msg) = self.static_message() {
+            out.push_str(static_msg);
+        } else {
+            let _ = fmt::write(&mut JsonEscapeWriter(out), format_args!("{self}"));
+        }
         out.push_str("\"}\n");
+    }
+
+    const fn static_message(&self) -> Option<&'static str> {
+        match self {
+            Self::SurfaceIdRequired => {
+                Some("session shader compilation requires a non-zero surface_id")
+            }
+            Self::EmptyWgslSource => Some("WGSL source cannot be empty"),
+            Self::WgslContainsNulByte => Some("WGSL source must not contain NUL bytes"),
+            Self::InvalidSpirvBound => Some("invalid SPIR-V ID bound 0"),
+            _ => None,
+        }
     }
 }
 
@@ -925,6 +942,74 @@ fn parse_hex4(bytes: &[u8], start: usize) -> Option<u16> {
     Some((d0 << 12) | (d1 << 8) | (d2 << 4) | d3)
 }
 
+#[inline]
+const fn swar_has_zero(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_quote_or_backslash(bytes: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        let hit =
+            swar_has_zero(w ^ 0x2222_2222_2222_2222) | swar_has_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+        if hit != 0 {
+            return Some(off + (hit.trailing_zeros() as usize >> 3));
+        }
+        off += 8;
+    }
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'"' || b == b'\\' {
+            return Some(off + idx);
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_backslash(bytes: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        let hit = swar_has_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+        if hit != 0 {
+            return Some(off + (hit.trailing_zeros() as usize >> 3));
+        }
+        off += 8;
+    }
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\\' {
+            return Some(off + idx);
+        }
+    }
+    None
+}
+
+#[inline]
+fn find_json_escape_needed(bytes: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        let hit = swar_has_zero(w & 0xE0E0_E0E0_E0E0_E0E0)
+            | swar_has_zero(w ^ 0x2222_2222_2222_2222)
+            | swar_has_zero(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+        if hit != 0 {
+            return Some(off + (hit.trailing_zeros() as usize >> 3));
+        }
+        off += 8;
+    }
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            return Some(off + idx);
+        }
+    }
+    None
+}
+
 fn scan_json_string_span(
     bytes: &[u8],
     quote_pos: usize,
@@ -938,25 +1023,116 @@ fn scan_json_string_span(
     let mut i = start;
     let mut has_escape = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            return Ok((start, i, has_escape, i + 1));
+        let Some(rel) = find_quote_or_backslash(&bytes[i..]) else {
+            break;
+        };
+        let pos = i + rel;
+        if bytes[pos] == b'"' {
+            return Ok((start, pos, has_escape, pos + 1));
         }
-        if b == b'\\' {
-            has_escape = true;
-            if i + 1 >= bytes.len() {
-                return Err(WgslPipelineError::InvalidRequest(String::from(
-                    "unterminated JSON string literal",
-                )));
-            }
-            i += 2;
-            continue;
+        has_escape = true;
+        if pos + 1 >= bytes.len() {
+            return Err(WgslPipelineError::InvalidRequest(String::from(
+                "unterminated JSON string literal",
+            )));
         }
-        i += 1;
+        i = pos + 2;
     }
     Err(WgslPipelineError::InvalidRequest(String::from(
         "unterminated JSON string or object",
     )))
+}
+
+fn decode_json_escape_seq(
+    bytes: &[u8],
+    esc_pos: usize,
+) -> Result<(char, usize), WgslPipelineError> {
+    if esc_pos + 1 >= bytes.len() {
+        return Err(WgslPipelineError::InvalidRequest(String::from(
+            "unterminated JSON string literal",
+        )));
+    }
+    match bytes[esc_pos + 1] {
+        b'n' => Ok(('\n', 2)),
+        b'r' => Ok(('\r', 2)),
+        b't' => Ok(('\t', 2)),
+        b'b' => Ok(('\x08', 2)),
+        b'f' => Ok(('\x0c', 2)),
+        b'"' => Ok(('"', 2)),
+        b'\\' => Ok(('\\', 2)),
+        b'/' => Ok(('/', 2)),
+        b'u' => {
+            let high = parse_hex4(bytes, esc_pos + 2).ok_or_else(|| {
+                WgslPipelineError::InvalidRequest(String::from("invalid \\uXXXX escape"))
+            })?;
+            let mut consumed = 6usize;
+            let scalar = if (0xD800..=0xDBFF).contains(&high) {
+                if bytes.get(esc_pos + 6..esc_pos + 8) != Some(b"\\u") {
+                    return Err(WgslPipelineError::InvalidRequest(String::from(
+                        "unpaired UTF-16 high surrogate",
+                    )));
+                }
+                let low = parse_hex4(bytes, esc_pos + 8).ok_or_else(|| {
+                    WgslPipelineError::InvalidRequest(String::from("invalid low surrogate escape"))
+                })?;
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(WgslPipelineError::InvalidRequest(String::from(
+                        "invalid UTF-16 low surrogate range",
+                    )));
+                }
+                consumed = 12;
+                0x10000 + (((high as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
+            } else {
+                high as u32
+            };
+            let ch = char::from_u32(scalar).ok_or_else(|| {
+                WgslPipelineError::InvalidRequest(String::from("invalid Unicode scalar"))
+            })?;
+            Ok((ch, consumed))
+        }
+        _ => Err(WgslPipelineError::InvalidRequest(String::from(
+            "invalid JSON string escape",
+        ))),
+    }
+}
+
+fn decode_json_string_stack<'a>(
+    s: &str,
+    start: usize,
+    end: usize,
+    stack: &'a mut [u8; 128],
+) -> Result<Option<&'a str>, WgslPipelineError> {
+    let raw = &s[start..end];
+    let bytes = raw.as_bytes();
+    if bytes.len() > stack.len() {
+        return Ok(None);
+    }
+    let mut out_len = 0usize;
+    let mut chunk_start = 0usize;
+    while chunk_start < bytes.len() {
+        let Some(rel) = find_backslash(&bytes[chunk_start..]) else {
+            let tail = &bytes[chunk_start..];
+            stack[out_len..out_len + tail.len()].copy_from_slice(tail);
+            out_len += tail.len();
+            break;
+        };
+        let pos = chunk_start + rel;
+        if pos > chunk_start {
+            let span = &bytes[chunk_start..pos];
+            stack[out_len..out_len + span.len()].copy_from_slice(span);
+            out_len += span.len();
+        }
+        let (ch, step) = decode_json_escape_seq(bytes, pos)?;
+        let mut utf8 = [0u8; 4];
+        let enc = ch.encode_utf8(&mut utf8).as_bytes();
+        if out_len + enc.len() > stack.len() {
+            return Ok(None);
+        }
+        stack[out_len..out_len + enc.len()].copy_from_slice(enc);
+        out_len += enc.len();
+        chunk_start = pos + step;
+    }
+    Ok(core::str::from_utf8(&stack[..out_len]).ok())
 }
 
 fn decode_json_string_into(
@@ -973,99 +1149,22 @@ fn decode_json_string_into(
         return Ok(());
     }
     let bytes = raw.as_bytes();
-    if out.capacity() == 0 {
-        out.reserve(bytes.len());
+    if out.capacity() < bytes.len() {
+        out.reserve(bytes.len() - out.capacity());
     }
     let mut chunk_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            i += 1;
-            continue;
+    while chunk_start < bytes.len() {
+        let Some(rel) = find_backslash(&bytes[chunk_start..]) else {
+            out.push_str(&raw[chunk_start..]);
+            break;
+        };
+        let pos = chunk_start + rel;
+        if chunk_start < pos {
+            out.push_str(&raw[chunk_start..pos]);
         }
-        if chunk_start < i {
-            out.push_str(&raw[chunk_start..i]);
-        }
-        if i + 1 >= bytes.len() {
-            return Err(WgslPipelineError::InvalidRequest(String::from(
-                "unterminated JSON string literal",
-            )));
-        }
-        let esc = bytes[i + 1];
-        match esc {
-            b'n' => {
-                out.push('\n');
-                i += 2;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 2;
-            }
-            b't' => {
-                out.push('\t');
-                i += 2;
-            }
-            b'b' => {
-                out.push('\x08');
-                i += 2;
-            }
-            b'f' => {
-                out.push('\x0c');
-                i += 2;
-            }
-            b'"' => {
-                out.push('"');
-                i += 2;
-            }
-            b'\\' => {
-                out.push('\\');
-                i += 2;
-            }
-            b'/' => {
-                out.push('/');
-                i += 2;
-            }
-            b'u' => {
-                let high = parse_hex4(bytes, i + 2).ok_or_else(|| {
-                    WgslPipelineError::InvalidRequest(String::from("invalid \\uXXXX escape"))
-                })?;
-                i += 6;
-                let scalar = if (0xD800..=0xDBFF).contains(&high) {
-                    if bytes.get(i..i + 2) != Some(b"\\u") {
-                        return Err(WgslPipelineError::InvalidRequest(String::from(
-                            "unpaired UTF-16 high surrogate",
-                        )));
-                    }
-                    let low = parse_hex4(bytes, i + 2).ok_or_else(|| {
-                        WgslPipelineError::InvalidRequest(String::from(
-                            "invalid low surrogate escape",
-                        ))
-                    })?;
-                    if !(0xDC00..=0xDFFF).contains(&low) {
-                        return Err(WgslPipelineError::InvalidRequest(String::from(
-                            "invalid UTF-16 low surrogate range",
-                        )));
-                    }
-                    i += 6;
-                    0x10000 + (((high as u32 - 0xD800) << 10) | (low as u32 - 0xDC00))
-                } else {
-                    high as u32
-                };
-                let ch = char::from_u32(scalar).ok_or_else(|| {
-                    WgslPipelineError::InvalidRequest(String::from("invalid Unicode scalar"))
-                })?;
-                out.push(ch);
-            }
-            _ => {
-                return Err(WgslPipelineError::InvalidRequest(String::from(
-                    "invalid JSON string escape",
-                )));
-            }
-        }
-        chunk_start = i;
-    }
-    if chunk_start < bytes.len() {
-        out.push_str(&raw[chunk_start..]);
+        let (ch, step) = decode_json_escape_seq(bytes, pos)?;
+        out.push(ch);
+        chunk_start = pos + step;
     }
     Ok(())
 }
@@ -1159,8 +1258,11 @@ fn parse_json_fields_single_pass(trimmed: &str) -> Result<ParsedJsonFields, Wgsl
             )));
         }
         let (k_start, k_end, k_esc, next_i) = scan_json_string_span(tbytes, i)?;
+        let mut key_stack = [0u8; 128];
         let key_str: &str = if !k_esc {
             &trimmed[k_start..k_end]
+        } else if let Some(s) = decode_json_string_stack(trimmed, k_start, k_end, &mut key_stack)? {
+            s
         } else {
             decode_json_string_into(trimmed, k_start, k_end, true, &mut key_scratch)?;
             key_scratch.as_str()
@@ -1250,6 +1352,10 @@ fn with_json_str_or_prim<R>(
 ) -> Result<R, WgslPipelineError> {
     if !has_escape {
         return f(&trimmed[start..end]);
+    }
+    let mut stack = [0u8; 128];
+    if let Some(decoded) = decode_json_string_stack(trimmed, start, end, &mut stack)? {
+        return f(decoded);
     }
     let mut tmp = String::new();
     decode_json_string_into(trimmed, start, end, true, &mut tmp)?;
@@ -1490,39 +1596,36 @@ pub fn json_escape_into(s: &str, out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = s.as_bytes();
     let mut chunk_start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' || b == b'\\' || b < 0x20 {
-            if chunk_start < i {
-                out.push_str(&s[chunk_start..i]);
-            }
-            match b {
-                b'"' => out.push_str("\\\""),
-                b'\\' => out.push_str("\\\\"),
-                b'\n' => out.push_str("\\n"),
-                b'\r' => out.push_str("\\r"),
-                b'\t' => out.push_str("\\t"),
-                c => {
-                    let buf = [
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[(c >> 4) as usize],
-                        HEX[(c & 0x0F) as usize],
-                    ];
-                    if let Ok(escaped) = core::str::from_utf8(&buf) {
-                        out.push_str(escaped);
-                    }
+    while chunk_start < bytes.len() {
+        let Some(rel) = find_json_escape_needed(&bytes[chunk_start..]) else {
+            out.push_str(&s[chunk_start..]);
+            break;
+        };
+        let pos = chunk_start + rel;
+        if chunk_start < pos {
+            out.push_str(&s[chunk_start..pos]);
+        }
+        match bytes[pos] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            c => {
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(c >> 4) as usize],
+                    HEX[(c & 0x0F) as usize],
+                ];
+                if let Ok(escaped) = core::str::from_utf8(&buf) {
+                    out.push_str(escaped);
                 }
             }
-            chunk_start = i + 1;
         }
-        i += 1;
-    }
-    if chunk_start < bytes.len() {
-        out.push_str(&s[chunk_start..]);
+        chunk_start = pos + 1;
     }
 }
 

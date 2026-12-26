@@ -5,6 +5,7 @@ pub mod acpi_fields;
 pub mod acpi_sleep;
 pub mod ap_service;
 pub mod app_catalog_policy;
+pub mod app_config_bridge_hotpath;
 pub mod app_model;
 pub mod app_watchdog_policy;
 pub mod application;

@@ -10,12 +10,17 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 
+use cranos_runtime::app_config_bridge_hotpath::{
+    is_ignored_program_files_dir, is_ignored_windows_exe, score_windows_exe,
+    starts_with_ascii_ignore_case,
+};
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
-    LinuxIds, ResolvedLinuxPlacement, apply_saved_app_overrides, is_windows_vm_profile,
-    resolve_linux_placement, resolve_windows_placement, resolve_wine_placement, sanitize_id,
-    synthesize_linux_catalog,
+    LinuxIds, ResolvedLinuxPlacement, apply_saved_app_overrides, install_target,
+    is_windows_vm_profile, matches_linux_install, resolve_linux_placement,
+    resolve_windows_placement, resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
 };
 use cranos_runtime::program_types::ProgramTypes;
 use cranos_runtime::system_config::BuiltinBootApp;
@@ -190,59 +195,18 @@ fn managed_shared_windows_profile_source(
 }
 
 fn detect_win11_vm_available() -> bool {
-    let cfg = system_config::snapshot();
-    has_ovmf_firmware() && has_any_managed_windows_image(&cfg.profiles, &mut is_readable)
-}
-
-fn is_ignored_windows_exe(lower: &str) -> bool {
-    !lower.ends_with(".exe")
-        || lower.contains("unins")
-        || lower.contains("uninstall")
-        || lower.contains("crash")
-        || lower.contains("redist")
-        || lower.contains("vcredist")
-        || lower.contains("dxsetup")
-        || lower.contains("setup")
-        || lower.contains("helper")
-        || lower.contains("updater")
-        || lower.contains("elevate")
-        || lower.contains("unitycrashhandler")
-        || lower.contains("-agent")
-        || lower.contains("_agent")
-        || lower.contains("-proxy")
-        || lower.contains("_proxy")
-        || lower.contains("maintenanceservice")
-        || lower.contains("appbroker")
-        || lower.contains("sso_handler")
-        || lower.ends_with("cmd.exe")
-        || lower.ends_with("svc.exe")
-        || lower.starts_with("vc_")
-}
-
-fn score_windows_exe(exe_lower: &str, dir_lower: &str) -> i32 {
-    let stem = exe_lower.strip_suffix(".exe").unwrap_or(exe_lower);
-    let compact_dir: String = dir_lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let compact_stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let last_word = dir_lower.split_whitespace().last().unwrap_or(dir_lower);
-    if stem == dir_lower || compact_stem == compact_dir {
-        100
-    } else if stem == last_word {
-        90
-    } else if compact_stem.starts_with(&compact_dir) || compact_dir.ends_with(&compact_stem) {
-        70
-    } else if stem.contains("launcher") || stem.contains("gui") {
-        40
-    } else if stem.contains("daemon") || stem.contains("service") || stem.ends_with('d') {
-        10
-    } else {
-        30
+    if !has_ovmf_firmware() {
+        return false;
     }
+    let profiles = system_config::profiles();
+    has_any_managed_windows_image(&profiles, &mut is_readable)
 }
 
 fn discover_windows_apps() -> Vec<AppRecord> {
     let mut apps = Vec::new();
     let mut seen_steam_ids: Vec<String> = Vec::new();
     let mut seen_exes: Vec<String> = Vec::new();
+    let mut path_buf = String::with_capacity(128);
 
     // 1. Scan all Windows Steam libraries across mounted NTFS volumes (VR + flat games).
     let mut lib_roots: Vec<String> = Vec::new();
@@ -263,15 +227,18 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             "Program Files (x86)/Steam",
             "Games/SteamLibrary",
         ] {
-            let cand = format!("/ntfs{vol}/{suffix}");
-            if !lib_roots.iter().any(|r| r == &cand) {
-                lib_roots.push(cand);
+            path_buf.clear();
+            let _ = write!(path_buf, "/ntfs{vol}/{suffix}");
+            if !lib_roots.iter().any(|r| r == &path_buf) {
+                lib_roots.push(path_buf.clone());
             }
         }
     }
 
+    let mut steamapps = String::with_capacity(96);
     for root in &lib_roots {
-        let steamapps = format!("{root}/steamapps");
+        steamapps.clear();
+        let _ = write!(steamapps, "{root}/steamapps");
         let Ok(files) = ntfs::list_dir(&steamapps) else {
             continue;
         };
@@ -290,8 +257,9 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             {
                 continue;
             }
-            let Ok((bytes, _)) = ntfs::read_file_all(&format!("{steamapps}/{}", ent.name), 64 * 1024)
-            else {
+            path_buf.clear();
+            let _ = write!(path_buf, "{steamapps}/{}", ent.name);
+            let Ok((bytes, _)) = ntfs::read_file_all(&path_buf, 64 * 1024) else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -305,17 +273,13 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             let Ok(gfiles) = ntfs::list_dir(&game_dir) else {
                 continue;
             };
-            let mut best_exe: Option<String> = None;
+            let mut best_exe: Option<&str> = None;
             for gf in &gfiles {
-                if gf.is_dir {
+                if gf.is_dir || is_ignored_windows_exe(&gf.name) {
                     continue;
                 }
-                let low = gf.name.to_ascii_lowercase();
-                if is_ignored_windows_exe(&low) {
-                    continue;
-                }
-                if best_exe.is_none() || low.starts_with(&install_dir.to_ascii_lowercase()) {
-                    best_exe = Some(gf.name.clone());
+                if best_exe.is_none() || starts_with_ascii_ignore_case(&gf.name, &install_dir) {
+                    best_exe = Some(&gf.name);
                 }
             }
             let exe_path = match best_exe {
@@ -324,8 +288,10 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             };
             seen_steam_ids.push(String::from(app_id));
             seen_exes.push(exe_path.clone());
+            path_buf.clear();
+            let _ = write!(path_buf, "win_steam_{app_id}");
             apps.push(AppRecord {
-                id: sanitize_id(&format!("win_steam_{app_id}")),
+                id: sanitize_id(&path_buf),
                 label: name,
                 source: AppSource::Windows,
                 command: exe_path,
@@ -341,48 +307,30 @@ fn discover_windows_apps() -> Vec<AppRecord> {
     }
 
     // 2. Scan top-level Windows desktop applications in Program Files (1 level deep).
+    let mut base = String::with_capacity(48);
     for vol in 0..vol_count {
         for pf in ["Program Files", "Program Files (x86)"] {
-            let base = format!("/ntfs{vol}/{pf}");
+            base.clear();
+            let _ = write!(base, "/ntfs{vol}/{pf}");
             let Ok(dirs) = ntfs::list_dir(&base) else {
                 continue;
             };
             for dir in dirs.into_iter().filter(|d| d.is_dir).take(32) {
-                let low_dir = dir.name.to_ascii_lowercase();
-                if matches!(
-                    low_dir.as_str(),
-                    "common files"
-                        | "windowsapps"
-                        | "windows defender"
-                        | "windows nt"
-                        | "windows mail"
-                        | "windows multimedia platform"
-                        | "windows photo viewer"
-                        | "windows portable devices"
-                        | "windows security"
-                        | "internet explorer"
-                        | "reference assemblies"
-                        | "msbuild"
-                        | "steam"
-                ) {
+                if is_ignored_program_files_dir(&dir.name) {
                     continue;
                 }
                 let app_dir = format!("{base}/{}", dir.name);
                 let Ok(items) = ntfs::list_dir(&app_dir) else {
                     continue;
                 };
-                let mut picked: Option<(i32, String)> = None;
+                let mut picked: Option<(i32, &str)> = None;
                 for it in &items {
-                    if it.is_dir {
+                    if it.is_dir || is_ignored_windows_exe(&it.name) {
                         continue;
                     }
-                    let low = it.name.to_ascii_lowercase();
-                    if is_ignored_windows_exe(&low) {
-                        continue;
-                    }
-                    let sc = score_windows_exe(&low, &low_dir);
+                    let sc = score_windows_exe(&it.name, &dir.name);
                     if picked.as_ref().is_none_or(|(best, _)| sc > *best) {
-                        picked = Some((sc, it.name.clone()));
+                        picked = Some((sc, &it.name));
                     }
                 }
                 if let Some((_, exe)) = picked {
@@ -391,8 +339,10 @@ fn discover_windows_apps() -> Vec<AppRecord> {
                         continue;
                     }
                     seen_exes.push(full.clone());
+                    path_buf.clear();
+                    let _ = write!(path_buf, "win_app_{}", dir.name);
                     apps.push(AppRecord {
-                        id: sanitize_id(&format!("win_app_{}", dir.name)),
+                        id: sanitize_id(&path_buf),
                         label: dir.name,
                         source: AppSource::Windows,
                         command: full,
@@ -630,6 +580,23 @@ pub fn snapshot() -> (Vec<ContainerProfile>, Vec<AppRecord>, bool) {
     (c.profiles.clone(), c.apps.clone(), c.win11_vm_available)
 }
 
+/// Resolves a single target [`ContainerProfile`] by ID without cloning unrelated profiles or apps.
+pub fn install_target_profile(wanted: &str) -> Result<ContainerProfile, String> {
+    look_first();
+    let c = CACHE.lock();
+    install_target(&c.profiles, wanted).cloned()
+}
+
+/// Finds a single registered Linux app for `(image, program)` without cloning the whole catalog.
+pub fn find_linux_install_app(image: &str, program: &str) -> Option<AppRecord> {
+    look_first();
+    let c = CACHE.lock();
+    c.apps
+        .iter()
+        .find(|a| matches_linux_install(a, image, program))
+        .cloned()
+}
+
 /// Tells whether the last look found a program that does not belong to CranOS.
 pub fn has_installed_programs() -> bool {
     CACHE.lock().apps.iter().any(|app| app.backend != AppBackend::Native)
@@ -655,8 +622,9 @@ pub fn container_label(profile_id: &str) -> Option<String> {
 
 /// Returns `true` when `entry` must run in one guest with the other applications of its container.
 pub fn shares_home(entry: &cranos_runtime::linux_app::Entry) -> bool {
-    let (profiles, apps, _) = snapshot();
-    cranos_runtime::app_model::shares_home(entry, &profiles, &apps)
+    look_first();
+    let c = CACHE.lock();
+    cranos_runtime::app_model::shares_home(entry, &c.profiles, &c.apps)
 }
 
 /// Lists sorted real app program names installed inside container image `image` (excluding demos/combos),
@@ -735,9 +703,26 @@ fn windows_container(
 
 /// The Windows that CranOS prepares before the first click. The catalog has a program for it.
 pub fn first_windows_container() -> Option<crate::svm_uefi::UefiVmLaunchConfig> {
-    let (profiles, apps, available) = snapshot();
-    let mut windows = apps.iter().filter(|app| available && app.backend == AppBackend::Windows11Vm);
-    windows.find_map(|app| windows_container(app, &profiles).ok())
+    look_first();
+    let (profiles, windows_apps) = {
+        let c = CACHE.lock();
+        if !c.win11_vm_available {
+            return None;
+        }
+        let win_apps: Vec<AppRecord> = c
+            .apps
+            .iter()
+            .filter(|app| app.backend == AppBackend::Windows11Vm)
+            .cloned()
+            .collect();
+        if win_apps.is_empty() {
+            return None;
+        }
+        (c.profiles.clone(), win_apps)
+    };
+    windows_apps
+        .iter()
+        .find_map(|app| windows_container(app, &profiles).ok())
 }
 
 fn focus_running_binding(
@@ -765,13 +750,24 @@ pub fn launch_app(
     open_file: Option<(String, Vec<u8>)>,
     shared: &Rc<RefCell<UiShared>>,
 ) -> Result<String, String> {
-    let (profiles, apps, _) = snapshot();
-    let Some(app) = apps.into_iter().find(|a| a.id == app_id) else {
-        crate::kprintln!("[apps] unknown application id '{app_id}'");
-        return Err(cranos_runtime::user_message::app_launch_failure(
-            "The program",
-            "unknown application",
-        ));
+    look_first();
+    let (app, profiles) = {
+        let c = CACHE.lock();
+        let Some(found) = c.apps.iter().find(|a| a.id == app_id) else {
+            drop(c);
+            crate::kprintln!("[apps] unknown application id '{app_id}'");
+            return Err(cranos_runtime::user_message::app_launch_failure(
+                "The program",
+                "unknown application",
+            ));
+        };
+        let app = found.clone();
+        let profiles = if app.backend == AppBackend::Native {
+            Vec::new()
+        } else {
+            c.profiles.clone()
+        };
+        (app, profiles)
     };
     match app.backend {
         AppBackend::Native => {

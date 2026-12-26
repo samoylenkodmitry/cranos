@@ -16,14 +16,17 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use cranos_runtime::app_model::{
-    ContainerProfile, ContainerTarget, add_app_to_container, install_target, joins_container,
-    matches_linux_install,
+use cranos_runtime::app_config_bridge_hotpath::{
+    ActiveInstallView, InstallerHitView, InstallerJobView, InstallerSnapshotView,
+    starts_with_ascii_ignore_case, write_installer_job_json, write_installer_snapshot_json,
+    write_json_err_message_line, write_json_ok_message_line, write_percent_encoded_into,
+    write_target_note_into,
 };
+use cranos_runtime::app_model::{ContainerProfile, ContainerTarget, add_app_to_container};
 use cranos_runtime::home_volume::{HomeVolumePlan, plan_home_volumes};
-use cranos_runtime::system_config::LaunchPersistence;
 use cranos_runtime::installer::{
     BuilderCapabilities, BuilderPresence, CancelDecision, ExitDecision, InstallLifecycle,
     InstallStage, StorageWait, StorageWaitStep, TargetChoice, aur_question, display_disk_path,
@@ -255,7 +258,7 @@ struct Plan {
 impl Plan {
     fn new(opts: &InstallOptions) -> Result<Self, String> {
         let target = match opts.target_container.as_deref() {
-            Some(wanted) => Some(install_target(&crate::app_registry::snapshot().0, wanted)?.clone()),
+            Some(wanted) => Some(crate::app_registry::install_target_profile(wanted)?),
             None => None,
         };
         let added = target.as_ref().map(|t| t.added_entry("app", "App")).transpose()?;
@@ -485,13 +488,7 @@ pub fn valid_package_name(name: &str) -> bool {
 
 fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
+    write_percent_encoded_into(s, &mut out);
     out
 }
 
@@ -638,12 +635,18 @@ fn answer_status_clients() {
         }
         core::mem::take(&mut st.status_clients)
     };
+    let mut buf = String::with_capacity(1024 + state.results.len() * 192);
     for (client, found) in clients {
-        let state = match found {
-            Some(found) => found.shown_in(state.clone()),
-            None => state.clone(),
-        };
-        client.answer(&format!("{}\n", format_snapshot_json(&state)));
+        buf.clear();
+        match found {
+            Some(found) => {
+                let merged = found.shown_in(state.clone());
+                write_snapshot_json_into(&mut buf, &merged);
+            }
+            None => write_snapshot_json_into(&mut buf, &state),
+        }
+        buf.push('\n');
+        client.answer(&buf);
     }
 }
 
@@ -728,14 +731,13 @@ fn compute_install_block_reason(
     probe_epoch: u64,
 ) -> Option<String> {
     let (pkg, source) = selected?;
-    let profiles = crate::app_registry::snapshot().0;
     let target = match target_container {
-        Some(wanted) => match install_target(&profiles, wanted) {
+        Some(wanted) => match crate::app_registry::install_target_profile(wanted) {
             Ok(profile) => {
                 if let Err(reason) = profile.check_can_add_app() {
                     return Some(reason);
                 }
-                Some(profile.clone())
+                Some(profile)
             }
             Err(reason) => return Some(reason),
         },
@@ -858,29 +860,18 @@ pub fn select_package(name: &str, source: PackageSource) {
 
 /// Tells the user what an install into `target` changes.
 pub fn target_note(target: &ContainerProfile, profiles: &[ContainerProfile]) -> String {
-    let others: Vec<&str> = profiles
-        .iter()
-        .filter(|p| p.image == target.image && p.id != target.id)
-        .map(|p| p.label.as_str())
-        .collect();
-    let mut note = format!("Adds the package to {}.img. The settings come from '{}'.", target.image, target.label);
-    if !others.is_empty() {
-        note.push_str(&format!(" The image is also used by {}.", others.join(", ")));
-    }
-    if target.persistence == LaunchPersistence::Saved && target.home_dir.is_some() {
-        note.push_str(" The applications of this container share one session and one home.");
-    } else if target.persistence == LaunchPersistence::Temporary && target.mounts.is_empty() {
-        note.push_str(" The applications of this container share one session.");
-    }
-    if STATE
+    let is_aur = STATE
         .lock()
         .search
         .selected
         .as_ref()
-        .is_some_and(|(_, src)| *src == PackageSource::Aur)
-    {
-        note.push_str(" The author of an AUR package can change every program in this image.");
-    }
+        .is_some_and(|(_, src)| *src == PackageSource::Aur);
+    let others = profiles
+        .iter()
+        .filter(|p| p.image == target.image && p.id != target.id)
+        .map(|p| p.label.as_str());
+    let mut note = String::with_capacity(192);
+    write_target_note_into(target, others, is_aur, &mut note);
     note
 }
 
@@ -1045,10 +1036,9 @@ pub async fn fetch_packages_async(query: String) -> (Vec<PackageSearchHit>, Vec<
     }
 
     // Prioritize exact package name match first.
-    let q_low = query.to_ascii_lowercase();
     hits.sort_by_key(|h| {
-        let exact = h.name.eq_ignore_ascii_case(&q_low);
-        let prefix = h.name.to_ascii_lowercase().starts_with(&q_low);
+        let exact = h.name.eq_ignore_ascii_case(&query);
+        let prefix = starts_with_ascii_ignore_case(&h.name, &query);
         let official = h.source == PackageSource::Official;
         (!exact, !prefix, !official)
     });
@@ -1194,20 +1184,23 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
     let job_id = replaces.id();
     // The settings of an existing container replace the choices for a new one.
     let choice = |chosen: bool| chosen && target.is_none();
-    let job = serde_json::json!({
-        "job_id": job_id,
-        "package": opts.package,
-        "source": opts.source.as_str(),
-        "image": image,
-        "program": used.programs.first(),
-        "programs": used.programs,
-        "add": target.is_some(),
-        "installed": packages,
-        "web": choice(opts.web) || used.web,
-        "gpu": choice(opts.gpu) || used.venus,
-        "gpu_in_use": used.venus,
-        "audio": choice(opts.audio) || used.audio,
-    });
+    let mut job_json = String::with_capacity(256 + packages.as_ref().map_or(0, String::len));
+    write_installer_job_json(
+        &mut job_json,
+        &InstallerJobView {
+            job_id,
+            package: &opts.package,
+            source: opts.source.as_str(),
+            image: &image,
+            programs: &used.programs,
+            add: target.is_some(),
+            installed: packages.as_deref(),
+            web: choice(opts.web) || used.web,
+            gpu: choice(opts.gpu) || used.venus,
+            gpu_in_use: used.venus,
+            audio: choice(opts.audio) || used.audio,
+        },
+    );
 
     // The guest gets no other right from its row in the catalog.
     let row = format!("{} {}+web {}", builder.image(), builder.program(), builder.label);
@@ -1224,7 +1217,7 @@ fn start_builder(mut opts: InstallOptions, plan: Plan, images: Images) -> Result
     });
     let started = crate::tools::start_builder_guest(
         guest,
-        (String::from("open/craninst.json"), job.to_string().into_bytes()),
+        (String::from("open/craninst.json"), job_json.into_bytes()),
         BuilderRun::new(job_id),
     );
     if started.starts_with("error:") {
@@ -1570,7 +1563,7 @@ fn new_entry(
         row.push_str("+clip=auto");
     }
     if opts.persistent_home {
-        row.push_str(&format!("+home=dir:/{out_vol}/cranos/homes/{image}"));
+        let _ = write!(row, "+home=dir:/{out_vol}/cranos/homes/{image}");
     }
     row.push(' ');
     row.push_str(label);
@@ -1602,12 +1595,10 @@ fn join_container_profile(
     added: bool,
 ) -> Result<(), String> {
     let assigned = ContainerTarget::Assigned(String::from(profile_id));
-    let Some(mut app) =
-        crate::app_registry::snapshot().1.into_iter().find(|a| matches_linux_install(a, image, program))
-    else {
+    let Some(mut app) = crate::app_registry::find_linux_install_app(image, program) else {
         return Err(format!("the launcher has no entry for {program}"));
     };
-    if joins_container(&system_config::snapshot().apps, &app, &assigned, added) {
+    if system_config::joins_container_app(&app, &assigned, added) {
         app.container_target = assigned;
         system_config::apply_change(system_config::ConfigChange::UpsertApp(app))?;
         crate::app_registry::refresh();
@@ -1641,78 +1632,59 @@ fn parse_install(payload: &str) -> Result<InstallOptions, String> {
 
 fn answer(client: HttpClient, started: Result<String, String>) {
     match started {
-        Ok(message) => client.answer(&format!("{}\n", serde_json::json!({ "ok": true, "message": message }))),
+        Ok(message) => {
+            let mut body = String::with_capacity(28 + message.len());
+            write_json_ok_message_line(&mut body, &message);
+            client.answer(&body);
+        }
         Err(error) => {
-            client.answer_status("400 Bad Request", &format!("{}\n", serde_json::json!({ "ok": false, "error": error })));
+            let mut body = String::with_capacity(28 + error.len());
+            write_json_err_message_line(&mut body, &error);
+            client.answer_status("400 Bad Request", &body);
         }
     }
 }
 
-fn format_snapshot_json(s: &InstallerSnapshot) -> String {
-    let results: Vec<serde_json::Value> = s
-        .results
-        .iter()
-        .map(|h| {
-            serde_json::json!({
-                "name": h.name,
-                "version": h.version,
-                "repo": h.repo,
-                "source": h.source.as_str(),
-                "description": h.description,
-                "votes": h.votes,
-            })
-        })
-        .collect();
-    let active_install = s.active_install.as_ref().map(|a| {
-        serde_json::json!({
-            "job_id": a.job_id,
-            "job_id_str": format!("{}", a.job_id),
-            "package": a.package,
-            "stage": a.stage.as_str(),
-            "stage_label": a.stage.label(),
-            "item_count": a.item_count,
-            "elapsed_secs": a.elapsed_secs,
-            "can_cancel": a.can_cancel,
-            "description": a.description,
-        })
+fn write_snapshot_json_into(out: &mut String, s: &InstallerSnapshot) {
+    let active_install = s.active_install.as_ref().map(|a| ActiveInstallView {
+        job_id: a.job_id,
+        package: &a.package,
+        stage: a.stage,
+        item_count: a.item_count,
+        elapsed_secs: a.elapsed_secs,
+        can_cancel: a.can_cancel,
+        description: &a.description,
     });
-    let builder_caps = serde_json::json!({
-        "presence": match s.builder_caps.presence {
-            BuilderPresence::Unknown => "unknown",
-            BuilderPresence::Missing => "missing",
-            BuilderPresence::CatalogMissingDisk => "catalog_missing_disk",
-            BuilderPresence::Ready => "ready",
+    write_installer_snapshot_json(
+        out,
+        InstallerSnapshotView {
+            query: &s.query,
+            searching: s.searching,
+            status: &s.status,
+            error: s.error.as_deref(),
+            selected_pkg: s.selected_pkg.as_deref(),
+            target_container: s.target_container.as_deref(),
+            asks_target: s.asks_target,
+            web: s.web,
+            gpu: s.gpu,
+            audio: s.audio,
+            persistent_home: s.persistent_home,
+            auto_clipboard: s.auto_clipboard,
+            installing: s.installing.as_deref(),
+            builder_available: s.builder_available,
+            builder_notice: s.builder_notice.as_deref(),
+            builder_caps: &s.builder_caps,
+            home_notice: s.home_notice.as_deref(),
+            install_block_reason: s.install_block_reason.as_deref(),
+            active_install,
+            results: s.results.iter().map(|h| InstallerHitView {
+                name: &h.name,
+                version: &h.version,
+                repo: &h.repo,
+                source: h.source.as_str(),
+                description: &h.description,
+                votes: h.votes,
+            }),
         },
-        "auto_discovered": s.builder_caps.auto_discovered,
-        "names": s.builder_caps.supports_names,
-        "list": s.builder_caps.supports_list,
-        "aur": s.builder_caps.supports_aur,
-        "venus": s.builder_caps.supports_venus,
-        "disk_path": s.builder_caps.disk_path,
-    });
-    serde_json::json!({
-        "query": s.query,
-        "searching": s.searching,
-        "status": s.status,
-        "error": s.error,
-        "selected_pkg": s.selected_pkg,
-        "installing": s.installing,
-        "active_install": active_install,
-        "builder_available": s.builder_available,
-        "builder_notice": s.builder_notice,
-        "builder_capabilities": builder_caps,
-        "home_notice": s.home_notice,
-        "install_block_reason": s.install_block_reason,
-        "options": {
-            "target_container": s.target_container,
-            "asks_target": s.asks_target,
-            "web": s.web,
-            "gpu": s.gpu,
-            "audio": s.audio,
-            "persistent_home": s.persistent_home,
-            "auto_clipboard": s.auto_clipboard,
-        },
-        "results": results,
-    })
-    .to_string()
+    );
 }

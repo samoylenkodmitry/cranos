@@ -1024,6 +1024,7 @@ impl NptTable {
             pool.push(alloc_zeroed_page()?);
         }
 
+        self.others_leave();
         if !diff.unmap_guest_ranges.is_empty() {
             for range in &diff.unmap_guest_ranges {
                 self.unmap_range(range.clone(), &mut pool)?;

@@ -111,6 +111,7 @@ pub mod vtx_input;
 pub mod vtx_mmio;
 pub mod vtx_net_fb;
 pub mod vtx_smp;
+pub mod vtx_smp_huge;
 pub mod vtx_snd_mp;
 pub mod vtx_virtio;
 pub mod vtx_zygote;

@@ -163,7 +163,11 @@ struct TokenLookup {
 
 impl TokenLookup {
     fn with_capacity(n_items: usize) -> Self {
-        let cap = (n_items.saturating_mul(2)).next_power_of_two().max(16);
+        let cap = n_items
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .unwrap_or(16)
+            .max(16);
         Self {
             slots: vec![
                 TokenSlot {
@@ -176,7 +180,7 @@ impl TokenLookup {
         }
     }
 
-    fn insert(&mut self, vocab: &[String], key: &str, id: u32) {
+    fn insert(&mut self, vocab_data: &str, vocab_offsets: &[u32], key: &str, id: u32) {
         let h = hash_bytes(key.as_bytes());
         let h32 = h as u32;
         let mut idx = (h as usize) & self.mask;
@@ -186,7 +190,9 @@ impl TokenLookup {
                 self.slots[idx] = TokenSlot { hash32: h32, id };
                 return;
             }
-            if slot.hash32 == h32 && vocab[slot.id as usize].as_str() == key {
+            if slot.hash32 == h32
+                && vocab_str_at(vocab_data, vocab_offsets, slot.id as usize) == key
+            {
                 self.slots[idx].id = id;
                 return;
             }
@@ -195,7 +201,7 @@ impl TokenLookup {
     }
 
     #[inline]
-    fn get_bytes(&self, vocab: &[String], key: &[u8]) -> Option<u32> {
+    fn get_bytes(&self, vocab_data: &str, vocab_offsets: &[u32], key: &[u8]) -> Option<u32> {
         let h = hash_bytes(key);
         let h32 = h as u32;
         let mut idx = (h as usize) & self.mask;
@@ -204,7 +210,9 @@ impl TokenLookup {
             if slot.id == EMPTY_U32 {
                 return None;
             }
-            if slot.hash32 == h32 && vocab[slot.id as usize].as_bytes() == key {
+            if slot.hash32 == h32
+                && vocab_str_at(vocab_data, vocab_offsets, slot.id as usize).as_bytes() == key
+            {
                 return Some(slot.id);
             }
             idx = (idx + 1) & self.mask;
@@ -212,9 +220,16 @@ impl TokenLookup {
     }
 
     #[inline]
-    fn get(&self, vocab: &[String], key: &str) -> Option<u32> {
-        self.get_bytes(vocab, key.as_bytes())
+    fn get(&self, vocab_data: &str, vocab_offsets: &[u32], key: &str) -> Option<u32> {
+        self.get_bytes(vocab_data, vocab_offsets, key.as_bytes())
     }
+}
+
+#[inline]
+fn vocab_str_at<'a>(vocab_data: &'a str, vocab_offsets: &[u32], id: usize) -> &'a str {
+    let start = vocab_offsets[id] as usize;
+    let end = vocab_offsets[id + 1] as usize;
+    &vocab_data[start..end]
 }
 
 #[derive(Clone, Copy)]
@@ -342,10 +357,11 @@ enum ChatTurnsSource<'a> {
 
 /// GPT-2 / Qwen / Inkling-2 byte-level BPE tokenizer loaded directly from GGUF metadata.
 pub struct Tokenizer {
-    vocab: Vec<String>,
+    vocab_data: String,
+    vocab_offsets: Vec<u32>,
     token_lookup: TokenLookup,
     merges: MergeTable,
-    special_tokens: Vec<(String, u32)>,
+    special_tokens: Vec<u32>,
     special_first_byte: [u64; 4],
     special_single_first: Option<u8>,
     special_bucket_offsets: [u32; 257],
@@ -416,27 +432,61 @@ impl Tokenizer {
             Some(GgufValue::StrArray(v)) => v,
             _ => return Err("missing tokenizer.ggml.tokens"),
         };
+        if tokens_raw.len() > u32::MAX as usize {
+            return Err("tokenizer vocab too large");
+        }
 
-        let mut vocab = Vec::with_capacity(tokens_raw.len());
+        let mut total_bytes = 0usize;
+        for &tok in tokens_raw {
+            total_bytes = total_bytes
+                .checked_add(tok.len())
+                .ok_or("tokenizer vocab too large")?;
+        }
+        if total_bytes > u32::MAX as usize {
+            return Err("tokenizer vocab too large");
+        }
+
+        let mut vocab_data = String::with_capacity(total_bytes);
+        let mut vocab_offsets = Vec::with_capacity(tokens_raw.len() + 1);
+        vocab_offsets.push(0);
         let mut token_lookup = TokenLookup::with_capacity(tokens_raw.len());
         for (i, &tok) in tokens_raw.iter().enumerate() {
-            vocab.push(String::from(tok));
-            token_lookup.insert(&vocab, tok, i as u32);
+            vocab_data.push_str(tok);
+            vocab_offsets.push(vocab_data.len() as u32);
+            token_lookup.insert(&vocab_data, &vocab_offsets, tok, i as u32);
         }
+        let vocab_len = tokens_raw.len();
 
         let merges =
             if let Some(GgufValue::StrArray(merges_raw)) = gguf.kv.get("tokenizer.ggml.merges") {
                 let mut table = MergeTable::with_capacity(merges_raw.len());
-                let mut concat_buf = String::with_capacity(64);
+                let mut stack_concat = [0u8; 128];
+                let mut heap_concat = Vec::new();
                 for (rank, &line) in merges_raw.iter().enumerate() {
                     if let Some((a, b)) = line.split_once(' ')
-                        && let (Some(id_a), Some(id_b)) =
-                            (token_lookup.get(&vocab, a), token_lookup.get(&vocab, b))
+                        && let (Some(id_a), Some(id_b)) = (
+                            token_lookup.get(&vocab_data, &vocab_offsets, a),
+                            token_lookup.get(&vocab_data, &vocab_offsets, b),
+                        )
                     {
-                        concat_buf.clear();
-                        concat_buf.push_str(a);
-                        concat_buf.push_str(b);
-                        let merged_id = token_lookup.get(&vocab, &concat_buf).unwrap_or(EMPTY_U32);
+                        let ab = a.as_bytes();
+                        let bb = b.as_bytes();
+                        let merged_len = ab.len() + bb.len();
+                        let merged_id = if merged_len <= stack_concat.len() {
+                            stack_concat[..ab.len()].copy_from_slice(ab);
+                            stack_concat[ab.len()..merged_len].copy_from_slice(bb);
+                            token_lookup
+                                .get_bytes(&vocab_data, &vocab_offsets, &stack_concat[..merged_len])
+                                .unwrap_or(EMPTY_U32)
+                        } else {
+                            heap_concat.clear();
+                            heap_concat.reserve(merged_len);
+                            heap_concat.extend_from_slice(ab);
+                            heap_concat.extend_from_slice(bb);
+                            token_lookup
+                                .get_bytes(&vocab_data, &vocab_offsets, &heap_concat)
+                                .unwrap_or(EMPTY_U32)
+                        };
                         table.insert(id_a, id_b, rank as u32, merged_id);
                     }
                 }
@@ -447,11 +497,14 @@ impl Tokenizer {
 
         // Collect special / control tokens (token_type == 3 in GGUF) plus known Qwen/Llama tags.
         let mut special_tokens = Vec::new();
-        let mut is_special_bits = vec![0u64; vocab.len().div_ceil(64)];
+        let mut is_special_bits = vec![0u64; vocab_len.div_ceil(64)];
         if let Some(GgufValue::I32Array(types)) = gguf.kv.get("tokenizer.ggml.token_type") {
             for (i, &ty) in types.iter().enumerate() {
-                if ty == 3 && i < vocab.len() && !vocab[i].is_empty() {
-                    special_tokens.push((vocab[i].clone(), i as u32));
+                if ty == 3
+                    && i < vocab_len
+                    && !vocab_str_at(&vocab_data, &vocab_offsets, i).is_empty()
+                {
+                    special_tokens.push(i as u32);
                     is_special_bits[i >> 6] |= 1u64 << (i & 63);
                 }
             }
@@ -472,24 +525,27 @@ impl Tokenizer {
             "<|end_header_id|>",
             "<|eot_id|>",
         ] {
-            if let Some(id) = token_lookup.get(&vocab, tag) {
+            if let Some(id) = token_lookup.get(&vocab_data, &vocab_offsets, tag) {
                 let idx = id as usize;
                 let mask = 1u64 << (idx & 63);
                 if (is_special_bits[idx >> 6] & mask) == 0 {
                     is_special_bits[idx >> 6] |= mask;
-                    special_tokens.push((String::from(tag), id));
+                    special_tokens.push(id);
                 }
             }
         }
         // Longest-first matching for special tokens.
-        special_tokens.sort_by_key(|t| Reverse(t.0.len()));
+        special_tokens.sort_by_key(|&id| {
+            Reverse(vocab_str_at(&vocab_data, &vocab_offsets, id as usize).len())
+        });
 
         // Build O(1) first-byte mask and longest-first per-byte bucket table for special tokens.
         let mut special_first_byte = [0u64; 4];
         let mut bucket_counts = [0u32; 256];
         let mut unique_first: Option<u8> = None;
         let mut multiple_first = false;
-        for (tok, _) in &special_tokens {
+        for &id in &special_tokens {
+            let tok = vocab_str_at(&vocab_data, &vocab_offsets, id as usize);
             if let Some(&b0) = tok.as_bytes().first() {
                 special_first_byte[(b0 >> 6) as usize] |= 1u64 << (b0 & 63);
                 bucket_counts[b0 as usize] += 1;
@@ -508,7 +564,8 @@ impl Tokenizer {
         let mut special_bucket_indices = vec![0u32; special_bucket_offsets[256] as usize];
         let mut write_pos = [0u32; 256];
         write_pos.copy_from_slice(&special_bucket_offsets[..256]);
-        for (idx, (tok, _)) in special_tokens.iter().enumerate() {
+        for (idx, &id) in special_tokens.iter().enumerate() {
+            let tok = vocab_str_at(&vocab_data, &vocab_offsets, id as usize);
             if let Some(&b0) = tok.as_bytes().first() {
                 let dst = write_pos[b0 as usize] as usize;
                 special_bucket_indices[dst] = idx as u32;
@@ -537,7 +594,7 @@ impl Tokenizer {
             gguf.get_u64("tokenizer.ggml.bos_token_id")
                 .map(|v| v as u32)
         };
-        let lookup = |s: &str| token_lookup.get(&vocab, s);
+        let lookup = |s: &str| token_lookup.get(&vocab_data, &vocab_offsets, s);
         let eos_id = gguf
             .get_u64("tokenizer.ggml.eos_token_id")
             .map(|v| v as u32)
@@ -577,11 +634,12 @@ impl Tokenizer {
             let mut u = [0u8; 2];
             u[..s_bytes.len()].copy_from_slice(s_bytes);
             byte_to_utf8[b] = (u, s_bytes.len() as u8);
-            byte_to_token[b] = token_lookup.get(&vocab, s);
+            byte_to_token[b] = token_lookup.get(&vocab_data, &vocab_offsets, s);
         }
 
         Ok(Self {
-            vocab,
+            vocab_data,
+            vocab_offsets,
             token_lookup,
             merges,
             special_tokens,
@@ -625,6 +683,16 @@ impl Tokenizer {
     }
 
     #[inline]
+    fn vocab_get(&self, id: u32) -> Option<&str> {
+        let idx = id as usize;
+        if idx + 1 < self.vocab_offsets.len() {
+            Some(vocab_str_at(&self.vocab_data, &self.vocab_offsets, idx))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn is_special_id(&self, id: u32) -> bool {
         let idx = id as usize;
         let word = idx >> 6;
@@ -633,7 +701,7 @@ impl Tokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.vocab.len()
+        self.vocab_offsets.len().saturating_sub(1)
     }
 
     pub fn supports_inkling2_tools(&self) -> bool {
@@ -684,7 +752,10 @@ impl Tokenizer {
         if self.ignore_merges {
             if (33..=126).contains(&bytes[0]) && bytes[1..].iter().all(|&b| (33..=126).contains(&b))
             {
-                if let Some(id) = self.token_lookup.get_bytes(&self.vocab, bytes) {
+                if let Some(id) =
+                    self.token_lookup
+                        .get_bytes(&self.vocab_data, &self.vocab_offsets, bytes)
+                {
                     out.push(id);
                     return;
                 }
@@ -697,10 +768,11 @@ impl Tokenizer {
                 mapped_buf[1] = 0xA0;
                 let tail_len = bytes.len() - 1;
                 mapped_buf[2..2 + tail_len].copy_from_slice(&bytes[1..]);
-                if let Some(id) = self
-                    .token_lookup
-                    .get_bytes(&self.vocab, &mapped_buf[..2 + tail_len])
-                {
+                if let Some(id) = self.token_lookup.get_bytes(
+                    &self.vocab_data,
+                    &self.vocab_offsets,
+                    &mapped_buf[..2 + tail_len],
+                ) {
                     out.push(id);
                     return;
                 }
@@ -717,10 +789,11 @@ impl Tokenizer {
                         mlen += 2;
                     }
                 }
-                if let Some(id) = self
-                    .token_lookup
-                    .get_bytes(&self.vocab, &mapped_buf[..mlen])
-                {
+                if let Some(id) = self.token_lookup.get_bytes(
+                    &self.vocab_data,
+                    &self.vocab_offsets,
+                    &mapped_buf[..mlen],
+                ) {
                     out.push(id);
                     return;
                 }
@@ -730,14 +803,18 @@ impl Tokenizer {
                 for &b in bytes {
                     scratch.mapped.push(self.byte_to_char[b as usize]);
                 }
-                if let Some(id) = self.token_lookup.get(&self.vocab, &scratch.mapped) {
+                if let Some(id) =
+                    self.token_lookup
+                        .get(&self.vocab_data, &self.vocab_offsets, &scratch.mapped)
+                {
                     out.push(id);
                     return;
                 }
             }
         }
 
-        // Fast stack-only path for short words (< 32 symbols): zero heap allocations.
+        // Fast stack-only path for short words (< 32 symbols): zero heap allocations and cached
+        // neighbor pair ranks so each merge probes at most 2 pairs instead of rescanning all pairs.
         if bytes.len() < BPE_HEAP_THRESHOLD {
             let mut stack_ids = [0u32; BPE_HEAP_THRESHOLD];
             let mut len = 0usize;
@@ -747,25 +824,61 @@ impl Tokenizer {
                     len += 1;
                 }
             }
-            while len >= 2 {
-                let mut best_rank = u32::MAX;
-                let mut best_idx = usize::MAX;
-                let mut best_merged = EMPTY_U32;
+            if len >= 2 {
+                let mut pair_ranks = [u32::MAX; BPE_HEAP_THRESHOLD];
+                let mut pair_merged = [EMPTY_U32; BPE_HEAP_THRESHOLD];
                 for i in 0..(len - 1) {
                     if let Some((rank, merged_id)) = self.merges.get(stack_ids[i], stack_ids[i + 1])
-                        && rank < best_rank
                     {
-                        best_rank = rank;
-                        best_idx = i;
-                        best_merged = merged_id;
+                        pair_ranks[i] = rank;
+                        pair_merged[i] = merged_id;
                     }
                 }
-                if best_idx == usize::MAX || best_merged == EMPTY_U32 {
-                    break;
+                while len >= 2 {
+                    let pairs = len - 1;
+                    let mut best_rank = u32::MAX;
+                    let mut best_idx = usize::MAX;
+                    for (i, &r) in pair_ranks[..pairs].iter().enumerate() {
+                        if r < best_rank {
+                            best_rank = r;
+                            best_idx = i;
+                        }
+                    }
+                    if best_idx == usize::MAX {
+                        break;
+                    }
+                    let best_merged = pair_merged[best_idx];
+                    if best_merged == EMPTY_U32 {
+                        break;
+                    }
+                    stack_ids[best_idx] = best_merged;
+                    stack_ids.copy_within(best_idx + 2..len, best_idx + 1);
+                    if best_idx + 2 < pairs {
+                        pair_ranks.copy_within(best_idx + 2..pairs, best_idx + 1);
+                        pair_merged.copy_within(best_idx + 2..pairs, best_idx + 1);
+                    }
+                    len -= 1;
+                    if best_idx > 0 {
+                        if let Some((r, m)) = self.merges.get(stack_ids[best_idx - 1], best_merged)
+                        {
+                            pair_ranks[best_idx - 1] = r;
+                            pair_merged[best_idx - 1] = m;
+                        } else {
+                            pair_ranks[best_idx - 1] = u32::MAX;
+                            pair_merged[best_idx - 1] = EMPTY_U32;
+                        }
+                    }
+                    if best_idx + 1 < len {
+                        if let Some((r, m)) = self.merges.get(best_merged, stack_ids[best_idx + 1])
+                        {
+                            pair_ranks[best_idx] = r;
+                            pair_merged[best_idx] = m;
+                        } else {
+                            pair_ranks[best_idx] = u32::MAX;
+                            pair_merged[best_idx] = EMPTY_U32;
+                        }
+                    }
                 }
-                stack_ids[best_idx] = best_merged;
-                stack_ids.copy_within(best_idx + 2..len, best_idx + 1);
-                len -= 1;
             }
             out.extend_from_slice(&stack_ids[..len]);
             return;
@@ -957,8 +1070,8 @@ impl Tokenizer {
                         break;
                     }
                 }
-                while i < len && is_nl(next_ch(i).0) {
-                    i = next_ch(i).1;
+                while i < len && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                    i += 1;
                 }
             } else {
                 let mut j = n1;
@@ -1058,7 +1171,8 @@ impl Tokenizer {
         let end = self.special_bucket_offsets[b + 1] as usize;
         let tail = &bytes[pos..];
         for &idx in &self.special_bucket_indices[start..end] {
-            let (ref tok, id) = self.special_tokens[idx as usize];
+            let id = self.special_tokens[idx as usize];
+            let tok = vocab_str_at(&self.vocab_data, &self.vocab_offsets, id as usize);
             if tail.starts_with(tok.as_bytes()) {
                 return Some((tok.len(), id));
             }
@@ -1825,7 +1939,7 @@ impl Tokenizer {
 
     /// Appends raw UTF-8 bytes decoded from `id` into `out` without intermediate allocation.
     pub fn decode_token_bytes_into(&self, id: u32, out: &mut Vec<u8>) {
-        let Some(tok) = self.vocab.get(id as usize) else {
+        let Some(tok) = self.vocab_get(id) else {
             return;
         };
         if self.is_special_id(id) {
@@ -1834,6 +1948,10 @@ impl Tokenizer {
         let raw = tok.as_bytes();
         if tok.is_ascii() {
             out.extend_from_slice(raw);
+            return;
+        }
+        if raw == [0xC4, 0x8A] {
+            out.push(b'\n');
             return;
         }
         if raw.starts_with(&[0xC4, 0xA0]) && tok[2..].is_ascii() {
@@ -1854,6 +1972,55 @@ impl Tokenizer {
         }
     }
 
+    /// Writes raw UTF-8 bytes decoded from `id` directly into caller-owned slice `out`
+    /// with zero heap allocations, returning the number of bytes written (truncated to `out.len()`).
+    pub fn decode_token_bytes_to_slice(&self, id: u32, out: &mut [u8]) -> usize {
+        if out.is_empty() || self.is_special_id(id) {
+            return 0;
+        }
+        let Some(tok) = self.vocab_get(id) else {
+            return 0;
+        };
+        let raw = tok.as_bytes();
+        if tok.is_ascii() {
+            let n = raw.len().min(out.len());
+            out[..n].copy_from_slice(&raw[..n]);
+            return n;
+        }
+        if raw == [0xC4, 0x8A] {
+            out[0] = b'\n';
+            return 1;
+        }
+        if raw.starts_with(&[0xC4, 0xA0]) && tok[2..].is_ascii() {
+            out[0] = b' ';
+            let tail = &raw[2..];
+            let n = tail.len().min(out.len() - 1);
+            out[1..1 + n].copy_from_slice(&tail[..n]);
+            return 1 + n;
+        }
+        let mut written = 0usize;
+        for ch in tok.chars() {
+            let cp = ch as usize;
+            if cp < CHAR_TO_BYTE_LEN && self.char_to_byte[cp] != CHAR_TO_BYTE_ABSENT {
+                if written >= out.len() {
+                    break;
+                }
+                out[written] = self.char_to_byte[cp] as u8;
+                written += 1;
+            } else {
+                let mut buf = [0u8; 4];
+                let enc = ch.encode_utf8(&mut buf).as_bytes();
+                let n = enc.len().min(out.len() - written);
+                out[written..written + n].copy_from_slice(&enc[..n]);
+                written += n;
+                if written >= out.len() {
+                    break;
+                }
+            }
+        }
+        written
+    }
+
     /// Decodes a sequence of token IDs into `out` using caller-owned `byte_scratch` and `decoder`.
     pub fn decode_tokens_into(
         &self,
@@ -1864,7 +2031,7 @@ impl Tokenizer {
     ) {
         byte_scratch.clear();
         for &id in ids {
-            let Some(tok) = self.vocab.get(id as usize) else {
+            let Some(tok) = self.vocab_get(id) else {
                 continue;
             };
             if self.is_special_id(id) {
@@ -1893,40 +2060,48 @@ impl Tokenizer {
     }
 
     pub fn token_str_raw(&self, id: u32) -> &str {
-        self.vocab
-            .get(id as usize)
-            .map(|s| s.as_str())
-            .unwrap_or("")
+        self.vocab_get(id).unwrap_or("")
     }
 }
 
-/// Buffers incomplete trailing UTF-8 byte sequences across streamed tokens.
+/// Buffers incomplete trailing UTF-8 byte sequences across streamed tokens using inline stack storage
+/// (zero heap allocations).
 #[derive(Default)]
 pub struct Utf8StreamDecoder {
-    pending: Vec<u8>,
+    pending: [u8; 4],
+    pending_len: u8,
 }
 
 impl Utf8StreamDecoder {
     /// Decodes `bytes` into `out` (appending), buffering any incomplete trailing UTF-8 sequence.
     pub fn push_bytes_into(&mut self, bytes: &[u8], out: &mut String) {
+        if self.pending_len == 0 && bytes.is_ascii() {
+            if let Ok(valid) = core::str::from_utf8(bytes) {
+                out.push_str(valid);
+            }
+            return;
+        }
         let mut rem = bytes;
-        while !self.pending.is_empty() {
-            if !rem.is_empty() && self.pending.len() < 4 {
-                let need = (4 - self.pending.len()).min(rem.len());
-                self.pending.extend_from_slice(&rem[..need]);
+        while self.pending_len > 0 {
+            let plen = self.pending_len as usize;
+            if !rem.is_empty() && plen < 4 {
+                let need = (4 - plen).min(rem.len());
+                self.pending[plen..plen + need].copy_from_slice(&rem[..need]);
+                self.pending_len = (plen + need) as u8;
                 rem = &rem[need..];
             }
+            let total = self.pending_len as usize;
             let mut cur = 0usize;
             loop {
-                let slice = &self.pending[cur..];
+                let slice = &self.pending[cur..total];
                 if slice.is_empty() {
-                    self.pending.clear();
+                    self.pending_len = 0;
                     break;
                 }
                 match core::str::from_utf8(slice) {
                     Ok(valid) => {
                         out.push_str(valid);
-                        self.pending.clear();
+                        self.pending_len = 0;
                         break;
                     }
                     Err(e) => {
@@ -1941,8 +2116,9 @@ impl Utf8StreamDecoder {
                             out.push('\u{FFFD}');
                             cur += err_len;
                         } else {
-                            self.pending.copy_within(cur.., 0);
-                            self.pending.truncate(self.pending.len() - cur);
+                            let left = total - cur;
+                            self.pending.copy_within(cur..total, 0);
+                            self.pending_len = left as u8;
                             if rem.is_empty() {
                                 return;
                             }
@@ -1974,7 +2150,9 @@ impl Utf8StreamDecoder {
                         out.push('\u{FFFD}');
                         rem = &rem[err_len..];
                     } else {
-                        self.pending.extend_from_slice(rem);
+                        let n = rem.len().min(4);
+                        self.pending[..n].copy_from_slice(&rem[..n]);
+                        self.pending_len = n as u8;
                         break;
                     }
                 }
@@ -1989,6 +2167,6 @@ impl Utf8StreamDecoder {
     }
 
     pub fn clear(&mut self) {
-        self.pending.clear();
+        self.pending_len = 0;
     }
 }

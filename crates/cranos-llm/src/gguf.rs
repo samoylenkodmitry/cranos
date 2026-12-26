@@ -1,8 +1,47 @@
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 const EMPTY_SLOT: u32 = u32::MAX;
+
+#[inline]
+pub(crate) fn push_u64_dec(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = 20usize;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_usize_ascii(buf: &mut [u8], pos: usize, mut v: usize) -> Option<usize> {
+    let mut digits = [0u8; 20];
+    let mut d = 20usize;
+    loop {
+        d -= 1;
+        digits[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let len = 20 - d;
+    let end = pos.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    buf[pos..end].copy_from_slice(&digits[d..]);
+    Some(end)
+}
 
 #[inline]
 fn hash_str(bytes: &[u8]) -> u64 {
@@ -47,7 +86,11 @@ impl<'a, V> GgufMap<'a, V> {
                 mask: 0,
             };
         }
-        let cap = n_items.saturating_mul(2).next_power_of_two().max(16);
+        let cap = n_items
+            .checked_mul(2)
+            .and_then(usize::checked_next_power_of_two)
+            .unwrap_or(16)
+            .max(16);
         Self {
             entries: Vec::with_capacity(n_items),
             slots: vec![
@@ -113,13 +156,13 @@ impl<'a, V> GgufMap<'a, V> {
         }
     }
 
-    /// Looks up `key` in O(1) expected time with zero heap allocations.
+    /// Looks up `key` bytes in O(1) expected time with zero heap allocations.
     #[inline]
-    pub fn get(&self, key: &str) -> Option<&V> {
+    pub fn get_bytes(&self, key: &[u8]) -> Option<&V> {
         if self.slots.is_empty() {
             return None;
         }
-        let h = hash_str(key.as_bytes());
+        let h = hash_str(key);
         let h32 = h as u32;
         let mut pos = (h as usize) & self.mask;
         loop {
@@ -127,11 +170,23 @@ impl<'a, V> GgufMap<'a, V> {
             if slot.entry_idx == EMPTY_SLOT {
                 return None;
             }
-            if slot.hash32 == h32 && self.entries[slot.entry_idx as usize].0 == key {
+            if slot.hash32 == h32 && self.entries[slot.entry_idx as usize].0.as_bytes() == key {
                 return Some(&self.entries[slot.entry_idx as usize].1);
             }
             pos = (pos + 1) & self.mask;
         }
+    }
+
+    /// Looks up `key` in O(1) expected time with zero heap allocations.
+    #[inline]
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.get_bytes(key.as_bytes())
+    }
+
+    /// Returns `true` when `key` is present in this map.
+    #[inline]
+    pub fn contains_key(&self, key: &str) -> bool {
+        self.get_bytes(key.as_bytes()).is_some()
     }
 
     /// Returns the number of entries stored in this map.
@@ -539,10 +594,25 @@ impl<'a> Cursor<'a> {
                 if min_bytes > self.remaining() {
                     return Err("unexpected EOF in GGUF");
                 }
+                let mut rem = &self.data[self.pos..];
                 for _ in 0..count {
-                    let len = self.usize_u64()?;
-                    let _ = self.take(len)?;
+                    let (len_bytes, rest) =
+                        rem.split_at_checked(8).ok_or("unexpected EOF in GGUF")?;
+                    let len_u64 = u64::from_le_bytes([
+                        len_bytes[0],
+                        len_bytes[1],
+                        len_bytes[2],
+                        len_bytes[3],
+                        len_bytes[4],
+                        len_bytes[5],
+                        len_bytes[6],
+                        len_bytes[7],
+                    ]);
+                    let len = usize::try_from(len_u64).map_err(|_| "gguf length overflow")?;
+                    let (_, next) = rest.split_at_checked(len).ok_or("unexpected EOF in GGUF")?;
+                    rem = next;
                 }
+                self.pos = self.data.len() - rem.len();
             }
             _ => return Err("unsupported GGUF nested array type"),
         }
@@ -552,6 +622,16 @@ impl<'a> Cursor<'a> {
 
 impl<'a> GgufFile<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, &'static str> {
+        Self::parse_inner(data, true)
+    }
+
+    /// Parses a GGUF file while skipping large tokenizer vocab/merge arrays (`> 512` items),
+    /// eliminating millions of bytes of temporary array allocations for weight-only / drafter loaders.
+    pub fn parse_without_tokenizer(data: &'a [u8]) -> Result<Self, &'static str> {
+        Self::parse_inner(data, false)
+    }
+
+    fn parse_inner(data: &'a [u8], keep_tokenizer_arrays: bool) -> Result<Self, &'static str> {
         let mut c = Cursor::new(data);
         if c.take(4)? != GGUF_MAGIC {
             return Err("invalid GGUF magic");
@@ -572,10 +652,11 @@ impl<'a> GgufFile<'a> {
         for _ in 0..kv_count {
             let key = c.str()?;
             let ty = c.u32()?;
-            let keep = matches!(
-                key,
-                "tokenizer.ggml.tokens" | "tokenizer.ggml.merges" | "tokenizer.ggml.token_type"
-            );
+            let keep = keep_tokenizer_arrays
+                && matches!(
+                    key,
+                    "tokenizer.ggml.tokens" | "tokenizer.ggml.merges" | "tokenizer.ggml.token_type"
+                );
             let val = c.read_value(ty, keep)?;
             kv.insert(key, val);
         }
@@ -661,10 +742,83 @@ impl<'a> GgufFile<'a> {
 
     #[inline]
     pub fn tensor_bytes(&self, name: &str) -> Option<(&TensorInfo, &'a [u8])> {
-        let info = self.tensors.get(name)?;
+        self.tensor_bytes_raw(name.as_bytes())
+    }
+
+    #[inline]
+    fn tensor_bytes_raw(&self, name: &[u8]) -> Option<(&TensorInfo, &'a [u8])> {
+        let info = self.tensors.get_bytes(name)?;
         let end = info.data_offset.checked_add(info.byte_len)?;
         let slice = self.data.get(info.data_offset..end)?;
         Some((info, slice))
+    }
+
+    /// Looks up tensor `"blk.{layer}.{suffix}"` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn tensor_bytes_layer(
+        &self,
+        layer: usize,
+        suffix: &str,
+    ) -> Option<(&TensorInfo, &'a [u8])> {
+        let suf = suffix.as_bytes();
+        let mut buf = [0u8; 96];
+        buf[..4].copy_from_slice(b"blk.");
+        let p = write_usize_ascii(&mut buf, 4, layer)?;
+        if p + 1 + suf.len() > buf.len() {
+            return None;
+        }
+        buf[p] = b'.';
+        let end = p + 1 + suf.len();
+        buf[p + 1..end].copy_from_slice(suf);
+        self.tensor_bytes_raw(&buf[..end])
+    }
+
+    /// Looks up KV `"{arch}.{suffix}"` as `u64` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn get_arch_u64(&self, arch: &str, suffix: &str) -> Option<u64> {
+        let a = arch.as_bytes();
+        let s = suffix.as_bytes();
+        let total = a.len().checked_add(1)?.checked_add(s.len())?;
+        if total > 96 {
+            return None;
+        }
+        let mut buf = [0u8; 96];
+        buf[..a.len()].copy_from_slice(a);
+        buf[a.len()] = b'.';
+        buf[a.len() + 1..total].copy_from_slice(s);
+        self.kv.get_bytes(&buf[..total]).and_then(GgufValue::as_u64)
+    }
+
+    /// Looks up KV `"{arch}.{suffix}"` as `f32` using a stack buffer with zero heap allocations.
+    #[inline]
+    pub fn get_arch_f32(&self, arch: &str, suffix: &str) -> Option<f32> {
+        let a = arch.as_bytes();
+        let s = suffix.as_bytes();
+        let total = a.len().checked_add(1)?.checked_add(s.len())?;
+        if total > 96 {
+            return None;
+        }
+        let mut buf = [0u8; 96];
+        buf[..a.len()].copy_from_slice(a);
+        buf[a.len()] = b'.';
+        buf[a.len() + 1..total].copy_from_slice(s);
+        self.kv.get_bytes(&buf[..total]).and_then(GgufValue::as_f32)
+    }
+
+    /// Writes a compact JSON summary of this parsed GGUF header into `out` with zero heap allocations.
+    pub fn write_summary_json_into(&self, out: &mut String) {
+        out.clear();
+        out.push_str("{\"version\":");
+        push_u64_dec(out, self.version as u64);
+        out.push_str(",\"kv_count\":");
+        push_u64_dec(out, self.kv.len() as u64);
+        out.push_str(",\"tensor_count\":");
+        push_u64_dec(out, self.tensors.len() as u64);
+        out.push_str(",\"data_base\":");
+        push_u64_dec(out, self.data_base as u64);
+        out.push_str(",\"file_bytes\":");
+        push_u64_dec(out, self.data.len() as u64);
+        out.push('}');
     }
 
     #[inline]

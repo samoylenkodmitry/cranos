@@ -17,7 +17,8 @@
 //!
 //! Everything in a frame comes from an untrusted program. The desktop names the sender itself.
 
-use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use core::fmt::Write;
 
 use crate::intent::{IntentTarget, MediaType};
 use crate::surface::Binding;
@@ -65,20 +66,66 @@ pub fn is_frame(raw: &[u8]) -> bool {
     raw.starts_with(&MAGIC)
 }
 
+const STACK_FIELDS: usize = 8;
+
+/// Zero-copy borrowed view over an incoming `GRQ1` frame without cloning field payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameView<'a> {
+    pub kind: u16,
+    pub number: u32,
+    inline: [(u16, &'a [u8]); STACK_FIELDS],
+    inline_len: usize,
+    overflow: Vec<(u16, &'a [u8])>,
+}
+
+impl<'a> FrameView<'a> {
+    pub fn fields_len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    pub fn bytes(&self, tag: u16) -> Option<&'a [u8]> {
+        if let Some((_, bytes)) = self.inline[..self.inline_len]
+            .iter()
+            .find(|(t, _)| *t == tag)
+        {
+            return Some(*bytes);
+        }
+        self.overflow
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, bytes)| *bytes)
+    }
+
+    pub fn text(&self, tag: u16) -> Option<&'a str> {
+        core::str::from_utf8(self.bytes(tag)?).ok()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u16, &'a [u8])> + '_ {
+        self.inline[..self.inline_len]
+            .iter()
+            .copied()
+            .chain(self.overflow.iter().copied())
+    }
+}
+
 impl Frame {
-    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+    /// Decodes a `GRQ1` frame into a zero-copy [`FrameView`] with zero heap allocations for <= 8 fields.
+    pub fn parse_view(raw: &[u8]) -> Result<FrameView<'_>, &'static str> {
         if !is_frame(raw) || raw.len() < HEADER_BYTES || raw.len() > MAX_FRAME_BYTES {
             return Err("this is no request");
         }
         let u16_at = |at: usize| u16::from_le_bytes([raw[at], raw[at + 1]]);
-        let u32_at = |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
+        let u32_at =
+            |at: usize| u32::from_le_bytes([raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]);
         if u16_at(4) != VERSION {
             return Err("unknown version of a request");
         }
         if u32_at(12) as usize != raw.len() - HEADER_BYTES {
             return Err("the request has another length");
         }
-        let mut fields = Vec::new();
+        let mut inline = [(0u16, &[][..]); STACK_FIELDS];
+        let mut inline_len = 0usize;
+        let mut overflow = Vec::new();
         let mut at = HEADER_BYTES;
         while at < raw.len() {
             if raw.len() - at < 4 {
@@ -87,36 +134,81 @@ impl Frame {
             let (tag, len) = (u16_at(at), u16_at(at + 2) as usize);
             at += 4;
             let bytes = raw.get(at..at + len).ok_or("a field is cut")?;
-            if fields.iter().any(|(t, _)| *t == tag) {
+            if inline[..inline_len].iter().any(|(t, _)| *t == tag)
+                || overflow.iter().any(|(t, _)| *t == tag)
+            {
                 return Err("a field is there twice");
             }
-            fields.push((tag, bytes.to_vec()));
+            if inline_len < STACK_FIELDS {
+                inline[inline_len] = (tag, bytes);
+                inline_len += 1;
+            } else {
+                overflow.push((tag, bytes));
+            }
             at += len;
         }
-        Ok(Self { kind: u16_at(6), number: u32_at(8), fields })
+        Ok(FrameView {
+            kind: u16_at(6),
+            number: u32_at(8),
+            inline,
+            inline_len,
+            overflow,
+        })
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
-        let mut out = Vec::from(MAGIC);
+    pub fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+        let view = Self::parse_view(raw)?;
+        let mut fields = Vec::with_capacity(view.fields_len());
+        for (tag, bytes) in view.iter() {
+            fields.push((tag, bytes.to_vec()));
+        }
+        Ok(Self {
+            kind: view.kind,
+            number: view.number,
+            fields,
+        })
+    }
+
+    /// Encodes `self` into `out`, clearing `out` first with zero heap allocations once `out` fits.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let mut total = HEADER_BYTES;
+        for (_, bytes) in &self.fields {
+            if bytes.len() > usize::from(u16::MAX) {
+                return Err("a field is too long");
+            }
+            total = total
+                .checked_add(4 + bytes.len())
+                .ok_or("the request is too long")?;
+        }
+        if total > MAX_FRAME_BYTES {
+            return Err("the request is too long");
+        }
+        out.clear();
+        out.reserve(total);
+        out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&self.kind.to_le_bytes());
         out.extend_from_slice(&self.number.to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&((total - HEADER_BYTES) as u32).to_le_bytes());
         for (tag, bytes) in &self.fields {
             out.extend_from_slice(&tag.to_le_bytes());
-            out.extend_from_slice(&u16::try_from(bytes.len()).map_err(|_| "a field is too long")?.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
             out.extend_from_slice(bytes);
         }
-        if out.len() > MAX_FRAME_BYTES {
-            return Err("the request is too long");
-        }
-        let len = (out.len() - HEADER_BYTES) as u32;
-        out[12..16].copy_from_slice(&len.to_le_bytes());
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, &'static str> {
+        let mut out = Vec::new();
+        self.encode_into(&mut out)?;
         Ok(out)
     }
 
     pub fn bytes(&self, tag: u16) -> Option<&[u8]> {
-        self.fields.iter().find(|(t, _)| *t == tag).map(|(_, bytes)| bytes.as_slice())
+        self.fields
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, bytes)| bytes.as_slice())
     }
 
     pub fn text(&self, tag: u16) -> Option<&str> {
@@ -137,7 +229,9 @@ pub struct Link {
 impl Link {
     /// Returns `true` for text that names a page or a mail and no file.
     pub fn is_link(text: &str) -> bool {
-        ["http://", "https://", "mailto:"].iter().any(|scheme| text.starts_with(scheme))
+        ["http://", "https://", "mailto:"]
+            .iter()
+            .any(|scheme| text.starts_with(scheme))
     }
 
     pub fn parse(text: &str) -> Result<Self, &'static str> {
@@ -148,55 +242,81 @@ impl Link {
             return Err("the address has a character that no address can have");
         }
         let (scheme, rest) = text.split_once(':').ok_or("the address has no scheme")?;
-        let scheme = scheme.to_ascii_lowercase();
-        let receivers;
-        let (media, place) = match scheme.as_str() {
-            "http" | "https" => {
-                let after = rest.strip_prefix("//").ok_or("the address has no host")?;
-                let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
-                // A browser reads "\" as "/". The person would see another host than the browser.
-                if authority.contains('\\') {
-                    return Err("the host of the address is not clear");
-                }
-                let host = authority.rsplit('@').next().unwrap_or_default();
-                if host.is_empty() || host.starts_with(':') {
-                    return Err("the address has no host");
-                }
-                (MediaType::WebLink, host)
-            }
-            "mailto" => {
-                receivers = mail_receivers(rest)?;
-                (MediaType::MailLink, receivers.as_str())
-            }
-            _ => return Err("only web and mail addresses can open in another program"),
+        let (media, scheme_lower, place) = if scheme.eq_ignore_ascii_case("http") {
+            (MediaType::WebLink, "http", String::from(web_host(rest)?))
+        } else if scheme.eq_ignore_ascii_case("https") {
+            (MediaType::WebLink, "https", String::from(web_host(rest)?))
+        } else if scheme.eq_ignore_ascii_case("mailto") {
+            (MediaType::MailLink, "mailto", mail_receivers(rest)?)
+        } else {
+            return Err("only web and mail addresses can open in another program");
         };
-        let place = String::from(place);
-        let mut address = format!("{scheme}:");
-        for c in rest.chars() {
-            match c {
-                '\'' => address.push_str("%27"),
-                '"' => address.push_str("%22"),
-                '\\' => address.push_str("%5C"),
-                '`' => address.push_str("%60"),
-                '<' => address.push_str("%3C"),
-                '>' => address.push_str("%3E"),
-                c => address.push(c),
-            }
-        }
-        if address.len() > MAX_LINK_BYTES {
+        let extra = rest
+            .bytes()
+            .filter(|b| matches!(b, b'\'' | b'"' | b'\\' | b'`' | b'<' | b'>'))
+            .count()
+            * 2;
+        let final_len = scheme_lower.len() + 1 + rest.len() + extra;
+        if final_len > MAX_LINK_BYTES {
             return Err("the address is too long");
         }
-        Ok(Self { media, address, place })
+        let mut address = String::with_capacity(final_len);
+        address.push_str(scheme_lower);
+        address.push(':');
+        if extra == 0 {
+            address.push_str(rest);
+        } else {
+            for b in rest.bytes() {
+                match b {
+                    b'\'' => address.push_str("%27"),
+                    b'"' => address.push_str("%22"),
+                    b'\\' => address.push_str("%5C"),
+                    b'`' => address.push_str("%60"),
+                    b'<' => address.push_str("%3C"),
+                    b'>' => address.push_str("%3E"),
+                    b => address.push(b as char),
+                }
+            }
+        }
+        Ok(Self {
+            media,
+            address,
+            place,
+        })
     }
 }
 
-/// Replaces `%` with two digits by the letter of this code. Codes outside of printable ASCII stay.
-fn plain_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn web_host(rest: &str) -> Result<&str, &'static str> {
+    let after = rest.strip_prefix("//").ok_or("the address has no host")?;
+    let authority = &after[..after.find(['/', '?', '#']).unwrap_or(after.len())];
+    // A browser reads "\" as "/". The person would see another host than the browser.
+    if authority.contains('\\') {
+        return Err("the host of the address is not clear");
+    }
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    if host.is_empty() || host.starts_with(':') {
+        return Err("the address has no host");
+    }
+    Ok(host)
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+// Replaces `%` with two digits by the letter of this code. Codes outside of printable ASCII stay.
+fn plain_text_into(text: &str, out: &mut String) {
+    out.clear();
+    out.reserve(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('%') {
         out.push_str(&rest[..at]);
-        let code = rest.get(at + 1..at + 3).and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        let code = rest
+            .get(at + 1..at + 3)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
         let (letter, len) = match code {
             Some(code) if (0x21..0x7f).contains(&code) => (code as char, 3),
             _ => ('%', 1),
@@ -205,45 +325,62 @@ fn plain_text(text: &str) -> String {
         rest = &rest[at + len..];
     }
     out.push_str(rest);
-    out
 }
 
-/// Returns the first receiver of a mail and the number of the others. A mail address can name more
-/// receivers behind the question mark, also as a copy that nobody else sees.
+// Returns the first receiver of a mail and the number of the others. A mail address can name more
+// receivers behind the question mark, also as a copy that nobody else sees.
 fn mail_receivers(rest: &str) -> Result<String, &'static str> {
     let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
     // Behind a line break some mail programs read one more line of the head of the mail.
-    let breaks = |text: &str| {
-        let text = text.to_ascii_lowercase();
-        text.contains("%0a") || text.contains("%0d")
+    let has_break = |text: &str| contains_ascii_ci(text, b"%0a") || contains_ascii_ci(text, b"%0d");
+    let mut wrong = has_break(to);
+    let mut first_receiver: Option<String> = None;
+    let mut total = 0usize;
+    let mut plain_buf = String::with_capacity(to.len());
+
+    let mut feed_list = |raw_list: &str| {
+        if raw_list.is_empty() {
+            return;
+        }
+        plain_text_into(raw_list, &mut plain_buf);
+        for name in plain_buf.split([',', ';']).filter(|n| !n.is_empty()) {
+            if first_receiver.is_none() {
+                first_receiver = Some(String::from(name));
+            }
+            total += 1;
+        }
     };
-    let mut wrong = breaks(to);
-    let mut lists = Vec::from([to]);
+
+    feed_list(to);
     for part in query.split('&') {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        let key = key.to_ascii_lowercase();
         // Some mail programs attach a file that the address names.
-        if key.contains('%') || key.starts_with("attach") {
+        if key.contains('%')
+            || key
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("attach"))
+        {
             return Err("an address cannot attach a file");
         }
-        wrong |= key != "body" && breaks(value);
-        if matches!(key.as_str(), "to" | "cc" | "bcc") {
-            lists.push(value);
+        wrong |= !key.eq_ignore_ascii_case("body") && has_break(value);
+        if (key.eq_ignore_ascii_case("to")
+            || key.eq_ignore_ascii_case("cc")
+            || key.eq_ignore_ascii_case("bcc"))
+            && !value.is_empty()
+        {
+            feed_list(value);
         }
     }
     if wrong {
         return Err("only the text of a mail can have more than one line");
     }
-    let names: Vec<String> = lists
-        .into_iter()
-        .map(plain_text)
-        .flat_map(|list| list.split([',', ';']).map(String::from).collect::<Vec<_>>())
-        .filter(|name| !name.is_empty())
-        .collect();
-    Ok(match names.as_slice() {
-        [] => String::from("a mail without a receiver"),
-        [one] => one.clone(),
-        [first, others @ ..] => format!("{first} and {} more", others.len()),
+    Ok(match (first_receiver, total) {
+        (Some(first), 1) => first,
+        (Some(mut first), n) => {
+            let _ = write!(first, " and {} more", n - 1);
+            first
+        }
+        _ => String::from("a mail without a receiver"),
     })
 }
 
@@ -252,13 +389,17 @@ fn mail_receivers(rest: &str) -> Result<String, &'static str> {
 pub struct Limit {
     every_ns: u64,
     burst: u64,
-    /// The time at which all passed requests are paid.
+    // The time at which all passed requests are paid.
     paid_at: u64,
 }
 
 impl Limit {
     pub const fn new(every_ns: u64, burst: u64) -> Self {
-        Self { every_ns, burst, paid_at: 0 }
+        Self {
+            every_ns,
+            burst,
+            paid_at: 0,
+        }
     }
 
     pub fn allow(&mut self, now_ns: u64) -> bool {
@@ -316,21 +457,57 @@ impl AnswerGate {
     }
 }
 
+/// Formats the redirect HTML page for `link` into `out`, clearing `out` first with zero heap allocs
+/// once `out` has capacity.
+pub fn link_page_into(link: &Link, out: &mut String) {
+    const HEAD: &str =
+        "<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=";
+    const MID: &str = "\"><title>Link</title><a href=\"";
+    const TAIL: &str = "\">";
+    const END: &str = "</a>\n";
+    out.clear();
+    if !link.address.contains('&') {
+        out.reserve(128 + link.address.len() * 3);
+        out.push_str(HEAD);
+        out.push_str(&link.address);
+        out.push_str(MID);
+        out.push_str(&link.address);
+        out.push_str(TAIL);
+        out.push_str(&link.address);
+        out.push_str(END);
+        return;
+    }
+    out.reserve(128 + link.address.len() * 3 + 32);
+    let push_escaped = |dst: &mut String, mut rest: &str| {
+        while let Some(at) = rest.find('&') {
+            dst.push_str(&rest[..at]);
+            dst.push_str("&amp;");
+            rest = &rest[at + 1..];
+        }
+        dst.push_str(rest);
+    };
+    out.push_str(HEAD);
+    push_escaped(out, &link.address);
+    out.push_str(MID);
+    push_escaped(out, &link.address);
+    out.push_str(TAIL);
+    push_escaped(out, &link.address);
+    out.push_str(END);
+}
+
 /// A page for an image from an older builder. Its browser takes files and no links.
 pub fn link_page(link: &Link) -> String {
-    let address = link.address.replace('&', "&amp;");
-    format!(
-        "<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url={address}\">\
-         <title>Link</title><a href=\"{address}\">{address}</a>\n"
-    )
+    let mut out = String::new();
+    link_page_into(link, &mut out);
+    out
 }
 
 /// A link waits while the person uses a menu or a dialog of the desktop. After this time it ends. It
 /// would surprise the person.
 pub const LINK_WAIT_NS: u64 = 30_000_000_000;
-/// Links that wait for the desktop at the same time, from all guests.
+// Links that wait for the desktop at the same time, from all guests.
 const MAX_WAITING_LINKS: usize = 4;
-/// Guests that the desk remembers. More guests cannot run at the same time.
+// Guests that the desk remembers. More guests cannot run at the same time.
 const MAX_SENDERS: usize = 64;
 const MAX_ALLOWED: usize = 16;
 
@@ -347,7 +524,7 @@ pub struct LinkRequest {
 struct Sender {
     id: Binding,
     limit: Limit,
-    /// The time of the last question about this sender. An older click does not count after it.
+    // The time of the last question about this sender. An older click does not count after it.
     asked_at: Option<u64>,
     allowed: Vec<IntentTarget>,
 }
@@ -361,17 +538,29 @@ pub struct LinkDesk {
 
 impl LinkDesk {
     pub const fn new() -> Self {
-        Self { senders: Vec::new(), waiting: VecDeque::new() }
+        Self {
+            senders: Vec::new(),
+            waiting: VecDeque::new(),
+        }
     }
 
     fn sender(&mut self, id: Binding) -> &mut Sender {
-        let at = self.senders.iter().position(|s| s.id == id).unwrap_or_else(|| {
-            if self.senders.len() >= MAX_SENDERS {
-                self.senders.remove(0);
-            }
-            self.senders.push(Sender { id, limit: LINK_LIMIT, asked_at: None, allowed: Vec::new() });
-            self.senders.len() - 1
-        });
+        let at = self
+            .senders
+            .iter()
+            .position(|s| s.id == id)
+            .unwrap_or_else(|| {
+                if self.senders.len() >= MAX_SENDERS {
+                    self.senders.remove(0);
+                }
+                self.senders.push(Sender {
+                    id,
+                    limit: LINK_LIMIT,
+                    asked_at: None,
+                    allowed: Vec::new(),
+                });
+                self.senders.len() - 1
+            });
         &mut self.senders[at]
     }
 
@@ -400,12 +589,18 @@ impl LinkDesk {
         if full || !sender.limit.allow(now_ns) {
             return ANSWER_TOO_MANY;
         }
-        self.waiting.push_back(LinkRequest { sender: id, launch_id, link, at_ns: now_ns });
+        self.waiting.push_back(LinkRequest {
+            sender: id,
+            launch_id,
+            link,
+            at_ns: now_ns,
+        });
         ANSWER_TAKEN
     }
 
     fn forget_old(&mut self, now_ns: u64) {
-        self.waiting.retain(|request| now_ns.saturating_sub(request.at_ns) < LINK_WAIT_NS);
+        self.waiting
+            .retain(|request| now_ns.saturating_sub(request.at_ns) < LINK_WAIT_NS);
     }
 
     pub fn take(&mut self, now_ns: u64) -> Option<LinkRequest> {
@@ -429,7 +624,9 @@ impl LinkDesk {
     }
 
     pub fn is_allowed(&self, id: Binding, target: &IntentTarget) -> bool {
-        self.senders.iter().any(|s| s.id == id && s.allowed.contains(target))
+        self.senders
+            .iter()
+            .any(|s| s.id == id && s.allowed.contains(target))
     }
 }
 

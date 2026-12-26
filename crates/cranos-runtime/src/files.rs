@@ -71,13 +71,34 @@ impl<V: Volume> AsyncVolume for Immediate<'_, V> {
     }
 }
 
-pub fn header(id: &[u8; 16]) -> Vec<u8> {
-    let mut out = vec![0; PAGE];
+/// Writes the canonical 4 KiB `CRVOL001` volume header for `id` into `out`.
+pub fn header_into(id: &[u8; 16], out: &mut [u8; PAGE]) {
     out[..8].copy_from_slice(b"CRVOL001");
     out[8..24].copy_from_slice(id);
     out[24..32].copy_from_slice(&(SIZE as u64).to_le_bytes());
+    out[32..PAGE - 32].fill(0);
     let digest = Sha256::digest(&out[..PAGE - 32]);
     out[PAGE - 32..].copy_from_slice(&digest);
+}
+
+/// Verifies in place that `page` matches the exact `CRVOL001` volume header for `id` without allocation.
+pub fn header_matches(page: &[u8], id: &[u8; 16]) -> bool {
+    const ZERO_64: [u8; 64] = [0; 64];
+    page.len() == PAGE
+        && &page[..8] == b"CRVOL001"
+        && &page[8..24] == id
+        && page[24..32] == (SIZE as u64).to_le_bytes()
+        && page[32..PAGE - 32]
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .all(|chunk| *chunk == ZERO_64)
+        && page[PAGE - 32..] == Sha256::digest(&page[..PAGE - 32])[..]
+}
+
+pub fn header(id: &[u8; 16]) -> Vec<u8> {
+    let mut out = vec![0; PAGE];
+    header_into(id, (&mut *out).try_into().expect("PAGE byte slice"));
     out
 }
 
@@ -209,76 +230,94 @@ impl Namespace {
         PAGE + (self.slot as usize * 2 + bank as usize) * BANK
     }
 
-    fn encode(&self, dir: &Directory) -> Vec<u8> {
-        let mut data = Vec::with_capacity(BANK);
-        data.extend(MAGIC);
-        data.extend(self.volume);
-        data.push(self.slot);
-        data.extend(dir.generation.to_le_bytes());
-        data.push(dir.entries.len() as u8);
-        data.extend(self.owner);
+    fn encode_into(&self, dir: &Directory, out: &mut [u8]) -> [u8; 32] {
+        let data = &mut out[..BANK];
+        data[..8].copy_from_slice(MAGIC);
+        data[8..24].copy_from_slice(&self.volume);
+        data[24] = self.slot;
+        data[25..33].copy_from_slice(&dir.generation.to_le_bytes());
+        data[33] = dir.entries.len() as u8;
+        data[34..46].copy_from_slice(&self.owner);
+        let mut pos = 46usize;
         for entry in &dir.entries {
-            data.push(entry.name.len() as u8);
-            data.extend((entry.bytes.len() as u32).to_le_bytes());
-            data.extend(entry.name.as_bytes());
-            data.extend(&entry.bytes);
+            data[pos] = entry.name.len() as u8;
+            data[pos + 1..pos + 5].copy_from_slice(&(entry.bytes.len() as u32).to_le_bytes());
+            pos += 5;
+            data[pos..pos + entry.name.len()].copy_from_slice(entry.name.as_bytes());
+            pos += entry.name.len();
+            data[pos..pos + entry.bytes.len()].copy_from_slice(&entry.bytes);
+            pos += entry.bytes.len();
         }
-        data.resize(BANK - 32, 0);
-        data.extend(Sha256::digest(&data));
-        data
+        data[pos..BANK - 32].fill(0);
+        let sum = Sha256::digest(&data[..BANK - 32]);
+        data[BANK - 32..].copy_from_slice(&sum);
+        Sha256::digest(&data[..]).into()
     }
+
     fn decode(&self, b: &[u8], bank: u8) -> Option<Directory> {
         let generation = u64::from_le_bytes(b[25..33].try_into().ok()?);
-        if generation == 0 || generation % 2 != bank as u64 || b[33] as usize > MAX_FILES {
+        let count = usize::from(b[33]);
+        if generation == 0 || generation % 2 != bank as u64 || count > MAX_FILES {
             return None;
         }
-        let mut dir = Directory {
-            generation,
-            entries: Vec::new(),
-        };
+        let mut entries = Vec::with_capacity(count);
+        let mut used = 0usize;
         let mut rest = &b[46..BANK - 32];
-        for _ in 0..b[33] {
+        for _ in 0..count {
             let (meta, next) = rest.split_at_checked(5)?;
             let n = u32::from_le_bytes(meta[1..].try_into().ok()?) as usize;
             let (key, next) = next.split_at_checked(meta[0] as usize)?;
             let key = name(key).ok()?;
-            if dir.entries.iter().any(|e| e.name == key) {
+            if n > MAX_FILE
+                || used.checked_add(n).is_none_or(|total| total > QUOTA)
+                || entries.iter().any(|e: &File| e.name == key)
+            {
                 return None;
             }
             let (bytes, end) = next.split_at_checked(n)?;
-            dir.put(key, bytes).ok()?;
+            used += n;
+            entries.push(File {
+                name: key.into(),
+                bytes: bytes.into(),
+            });
             rest = end;
         }
         if rest.iter().any(|&x| x != 0) {
             return None;
         }
-        Some(dir)
+        Some(Directory {
+            generation,
+            entries,
+        })
     }
 
-    async fn load(&self, disk: &mut impl AsyncVolume) -> Result<Directory> {
-        let mut bytes = vec![0; BANK];
+    async fn load_with(&self, disk: &mut impl AsyncVolume, bytes: &mut [u8]) -> Result<Directory> {
         disk.read_pages(0, &mut bytes[..PAGE]).await?;
-        if bytes[..PAGE] != header(&self.volume) {
+        if !header_matches(&bytes[..PAGE], &self.volume) {
             return Err(UNAVAILABLE);
         }
         let mut selected = Directory::default();
         let mut dirty = false;
         for bank in 0..2 {
-            disk.read_pages(self.offset(bank), &mut bytes).await?;
-            if bytes.iter().all(|&b| b == 0) {
+            disk.read_pages(self.offset(bank), &mut bytes[..BANK])
+                .await?;
+            if bytes[..BANK].iter().all(|&b| b == 0) {
                 continue;
             }
             dirty = true;
-            if bytes[BANK - 32..] != Sha256::digest(&bytes[..BANK - 32])[..] {
+            if bytes[BANK - 32..BANK] != Sha256::digest(&bytes[..BANK - 32])[..] {
                 continue;
             }
-            if !bytes.starts_with(MAGIC) || bytes[8..24] != self.volume || bytes[24] != self.slot {
+            if !bytes[..BANK].starts_with(MAGIC)
+                || bytes[8..24] != self.volume
+                || bytes[24] != self.slot
+            {
                 return Err(IO);
             }
             if bytes[34..46] != self.owner {
                 return Err(DENIED);
             }
-            let candidate = self.decode(&bytes, bank).ok_or(IO)?;
+            let candidate = self.decode(&bytes[..BANK], bank).ok_or(IO)?;
             if candidate.generation > selected.generation {
                 selected = candidate;
             }
@@ -287,6 +326,11 @@ impl Namespace {
             return Err(IO);
         }
         Ok(selected)
+    }
+
+    async fn load(&self, disk: &mut impl AsyncVolume) -> Result<Directory> {
+        let mut bytes = vec![0; BANK];
+        self.load_with(disk, &mut bytes).await
     }
 
     pub fn access(
@@ -329,7 +373,8 @@ impl Namespace {
         }
         let key = name(&raw[..n])?;
         let _writer = (op == WRITE).then(|| self.writer()).transpose()?;
-        let mut dir = self.load(disk).await?;
+        let mut scratch = vec![0; BANK];
+        let mut dir = self.load_with(disk, &mut scratch).await?;
         if op == READ {
             let entry = dir.entries.iter().find(|e| e.name == key).ok_or(MISSING)?;
             let n = entry.bytes.len();
@@ -337,7 +382,7 @@ impl Namespace {
             return Ok(n);
         }
         dir.put(key, &payload[..len])?;
-        self.commit(disk, dir).await?;
+        self.commit_with(disk, dir, &mut scratch).await?;
         Ok(len)
     }
 
@@ -348,17 +393,26 @@ impl Namespace {
         Ok(Writer(&self.writing))
     }
 
-    async fn commit(&self, disk: &mut impl AsyncVolume, mut dir: Directory) -> Result<()> {
+    async fn commit_with(
+        &self,
+        disk: &mut impl AsyncVolume,
+        mut dir: Directory,
+        bytes: &mut [u8],
+    ) -> Result<()> {
         dir.generation = dir.generation.checked_add(1).ok_or(FULL)?;
         let offset = self.offset((dir.generation % 2) as u8);
-        let bytes = self.encode(&dir);
-        disk.write_pages(offset, &bytes).await?;
-        let mut verify = vec![0; BANK];
-        disk.read_pages(offset, &mut verify).await?;
-        if verify != bytes {
+        let written_digest = self.encode_into(&dir, bytes);
+        disk.write_pages(offset, &bytes[..BANK]).await?;
+        disk.read_pages(offset, &mut bytes[..BANK]).await?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes[..BANK])) != written_digest {
             return Err(IO);
         }
         Ok(())
+    }
+
+    async fn commit(&self, disk: &mut impl AsyncVolume, dir: Directory) -> Result<()> {
+        let mut bytes = vec![0; BANK];
+        self.commit_with(disk, dir, &mut bytes).await
     }
 
     pub fn volume_id(&self) -> [u8; 16] {

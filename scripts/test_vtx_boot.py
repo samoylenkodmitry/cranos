@@ -52,6 +52,18 @@ def host_has_intel_kvm_vmx() -> bool:
     return ("GenuineIntel" in cpuinfo) and (" vmx" in cpuinfo or "\tvmx" in cpuinfo)
 
 
+def find_ovmf_4m_path() -> str | None:
+    for cand in (
+        "/usr/share/edk2/x64/OVMF.4m.fd",
+        "/usr/share/edk2-ovmf/x64/OVMF.4m.fd",
+        "/usr/share/OVMF/OVMF.fd",
+        "/usr/share/edk2/x64/OVMF.fd",
+    ):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
 def run_test(
     efi: Path,
     cpus: int,
@@ -62,7 +74,9 @@ def run_test(
     with tempfile.TemporaryDirectory(prefix="cranos-vtx-boot-") as raw_dir:
         tmp = Path(raw_dir)
         image = tmp / "esp.img"
-        build_image(str(efi), str(image), None)
+        ovmf_guest_fw = find_ovmf_4m_path()
+        extra_esp = [("OVMF.fd", ovmf_guest_fw)] if ovmf_guest_fw else None
+        build_image(str(efi), str(image), None, extra_esp_files=extra_esp)
         code, template = ovmf_paths()
         variables = tmp / "vars.fd"
         shutil.copyfile(template, variables)
@@ -868,6 +882,68 @@ def run_test(
                 print(
                     f"PASS Intel VT-x UEFI/OVMF probe non-VMX graceful fallback (HTTP 501): "
                     f"{uefi_resp['error']}",
+                    flush=True,
+                )
+
+            # Verify POST /vm/vtx_ovmf_platform_probe (PE32+ BOOTX64.EFI + PCIe xHCI HID Tablet +
+            # PCIe E1000 NIC + CRNVTXW1 sub-ms CoW fork + live unmodified EDK2 OVMF.4m.fd boot!).
+            plat_code, raw_plat = client.post_json("/vm/vtx_ovmf_platform_probe", {})
+            plat_resp = json.loads(raw_plat)
+            print(
+                f"POST /vm/vtx_ovmf_platform_probe -> HTTP {plat_code}: {json.dumps(plat_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert plat_code == 200, (plat_code, plat_resp)
+                assert plat_resp["supported"] is True, plat_resp
+                assert plat_resp["ok"] is True, plat_resp
+                assert plat_resp["pe32_bootx64_loaded_from_nvme"] is True, plat_resp
+                assert plat_resp["xhci_tablet_probed"] is True, plat_resp
+                assert plat_resp["xhci_base_msi_ok"] is True, plat_resp
+                assert plat_resp["xhci_clone_msi_ok"] is True, plat_resp
+                assert plat_resp["xhci_coords_distinct"] is True, plat_resp
+                assert plat_resp["e1000_probed"] is True, plat_resp
+                assert plat_resp["e1000_tx_crc_ok"] is True, plat_resp
+                assert plat_resp["e1000_rx_crc_ok"] is True, plat_resp
+                assert plat_resp["e1000_clone_tx_rx_ok"] is True, plat_resp
+                assert plat_resp["e1000_msi_delivered"] is True, plat_resp
+                assert plat_resp["gop_frame1_crc"] != 0, plat_resp
+                assert plat_resp["gop_frame2_crc"] != 0, plat_resp
+                assert plat_resp["gop_frame1_crc"] != plat_resp["gop_frame2_crc"], plat_resp
+                assert plat_resp["base_frame1_preserved"] is True, plat_resp
+                assert plat_resp["clone_nvme_write_isolated"] is True, plat_resp
+                assert plat_resp["snapshot_crc_ok"] is True, plat_resp
+                assert plat_resp["cow_fork_us"] < 1000, plat_resp
+                assert plat_resp["clone_cow_4k_pages"] > 0, plat_resp
+                assert plat_resp["clone_isolated"] is True, plat_resp
+                if ovmf_guest_fw is not None:
+                    assert plat_resp["ovmf_present"] is True, plat_resp
+                    assert plat_resp["ovmf_bootx64_executed"] is True, plat_resp
+                    assert plat_resp["ovmf_efi_signature_ok"] is True, plat_resp
+                    assert plat_resp["ovmf_debugcon_marker_seen"] is True, plat_resp
+                    assert plat_resp["ovmf_nvme_reads"] > 0, plat_resp
+                assert plat_resp["arena_bytes_after"] == 0, plat_resp
+                print(
+                    f"PASS Intel VT-x Phase 17 OVMF + PE32+ BOOTX64.EFI + PCIe xHCI/E1000 + CRNVTXW1 CoW fork: "
+                    f"stage_a_boot_us={plat_resp['stage_a_boot_us']} fork_us={plat_resp['cow_fork_us']} "
+                    f"xhci=(base:{plat_resp['xhci_base_coords']},clone:{plat_resp['xhci_clone_coords']}) "
+                    f"e1000_msi=({plat_resp['e1000_msi_base']},{plat_resp['e1000_msi_clone']}) "
+                    f"ovmf=(present:{plat_resp['ovmf_present']},bootx64:{plat_resp['ovmf_bootx64_executed']},"
+                    f"us:{plat_resp['ovmf_boot_us']},exits:{plat_resp['ovmf_exits']},"
+                    f"nvme_reads:{plat_resp['ovmf_nvme_reads']}) "
+                    f"snap={plat_resp['snapshot_bytes']}B arena_after={plat_resp['arena_bytes_after']}",
+                    flush=True,
+                )
+            else:
+                assert plat_code == 501, (plat_code, plat_resp)
+                assert plat_resp["supported"] is False, plat_resp
+                assert plat_resp["ok"] is False, plat_resp
+                assert isinstance(plat_resp["error"], str) and plat_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), plat_resp
+                print(
+                    f"PASS Intel VT-x Phase 17 platform probe non-VMX graceful fallback (HTTP 501): "
+                    f"{plat_resp['error']}",
                     flush=True,
                 )
 

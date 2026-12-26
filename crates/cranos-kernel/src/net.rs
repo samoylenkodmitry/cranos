@@ -20,6 +20,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
+use cranos_runtime::net_irq::{
+    ArmOutcome, E1000_IMS_MASK_RX, E1000_ITR_250US, E1000_REG_ICR, E1000_REG_IMC, E1000_REG_IMS,
+    E1000_REG_ITR, E1000_REG_RADV, E1000_REG_RDTR, IrqMode, NicIrqOps, NicIrqState, NicIrqStats,
+    RTL8168_INTR_MASK_RX, RTL8168_INTR_MITIGATE_IMMEDIATE, RTL8168_REG_INTR_MASK,
+    RTL8168_REG_INTR_MITIGATE, RTL8168_REG_INTR_STATUS,
+};
 use cranos_runtime::process::is_device_range;
 use cranos_runtime::session_end::Goal;
 
@@ -191,15 +197,87 @@ pub(crate) trait NetDevice: Send {
     fn flush_tx(&mut self) {}
     fn recv_frame(&mut self, out: &mut [u8]) -> Option<usize>;
     fn counters(&self) -> (u64, u64);
+    fn irq_stats(&self) -> NicIrqStats {
+        NicIrqStats::default()
+    }
+    fn arm_rx_irq_for_idle(&mut self) -> ArmOutcome {
+        ArmOutcome::NotCapable
+    }
+    fn disarm_rx_irq_on_wake(&mut self, _irq_fired: bool) -> bool {
+        false
+    }
+    fn suspend_rx_irq(&mut self) {}
     fn shutdown_dma(&self);
     fn resume_dma(&mut self, _pml4_phys: u64) -> bool {
         false
     }
 }
 
+#[derive(Clone, Copy)]
 enum NicKind {
     Rtl8168,
     E1000,
+}
+
+#[derive(Clone, Copy)]
+struct NicHwRegView {
+    kind: NicKind,
+    mmio: u64,
+    rx_ring: u64,
+    rx_cur: usize,
+}
+
+impl NicIrqOps for NicHwRegView {
+    fn clear_hw_irq_status(&self) {
+        match self.kind {
+            NicKind::Rtl8168 => w16(self.mmio, RTL8168_REG_INTR_STATUS, 0xFFFF),
+            NicKind::E1000 => {
+                let _ = r32(self.mmio, E1000_REG_ICR);
+            }
+        }
+    }
+
+    fn mask_hw_rx_irq(&self) {
+        match self.kind {
+            NicKind::Rtl8168 => {
+                w16(self.mmio, RTL8168_REG_INTR_MASK, 0x0000);
+                let _ = r16(self.mmio, RTL8168_REG_INTR_MASK);
+            }
+            NicKind::E1000 => {
+                w32(self.mmio, E1000_REG_IMC, u32::MAX);
+                let _ = r32(self.mmio, E1000_REG_IMS);
+            }
+        }
+    }
+
+    fn unmask_hw_rx_irq_and_flush(&self) {
+        match self.kind {
+            NicKind::Rtl8168 => {
+                w16(self.mmio, RTL8168_REG_INTR_MASK, RTL8168_INTR_MASK_RX);
+                let _ = r16(self.mmio, RTL8168_REG_INTR_MASK);
+            }
+            NicKind::E1000 => {
+                w32(self.mmio, E1000_REG_IMS, E1000_IMS_MASK_RX);
+                let _ = r32(self.mmio, E1000_REG_IMS);
+            }
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    fn has_pending_rx_descriptor(&self) -> bool {
+        match self.kind {
+            NicKind::Rtl8168 => {
+                let desc = unsafe { (self.rx_ring as *const RtlDesc).add(self.rx_cur) };
+                let opts1 = unsafe { core::ptr::read_volatile(&(*desc).opts1) };
+                (opts1 & (1u32 << 31)) == 0
+            }
+            NicKind::E1000 => {
+                let desc = unsafe { (self.rx_ring as *const E1000RxDesc).add(self.rx_cur) };
+                let status = unsafe { core::ptr::read_volatile(&(*desc).status) };
+                (status & 0x01) != 0
+            }
+        }
+    }
 }
 
 struct NicHw {
@@ -221,6 +299,7 @@ struct NicHw {
     tx_pending: usize,
     tx_packets: u64,
     rx_packets: u64,
+    irq: NicIrqState,
 }
 
 fn read_pci_bars(bus: u8, dev: u8, func: u8) -> [u32; 6] {
@@ -465,18 +544,30 @@ impl NicHw {
         }
     }
 
+    fn irq_reg_view(&self) -> NicHwRegView {
+        NicHwRegView {
+            kind: self.kind,
+            mmio: self.mmio,
+            rx_ring: self.rx_ring,
+            rx_cur: self.rx_cur,
+        }
+    }
+
     fn shutdown_dma(&self) {
         match self.kind {
             NicKind::Rtl8168 => {
-                w16(self.mmio, 0x3C, 0); // IntrMask = 0
+                w16(self.mmio, RTL8168_REG_INTR_MASK, 0);
+                w16(self.mmio, RTL8168_REG_INTR_STATUS, 0xFFFF);
                 w8(self.mmio, 0x37, 0); // ChipCmd = 0 (disable RX/TX DMA)
             }
             NicKind::E1000 => {
-                w32(self.mmio, 0x00D8, u32::MAX); // IMC
+                w32(self.mmio, E1000_REG_IMC, u32::MAX);
+                let _ = r32(self.mmio, E1000_REG_ICR);
                 w32(self.mmio, 0x0100, 0); // RCTL
                 w32(self.mmio, 0x0400, 0); // TCTL
             }
         }
+        pci::disable_msi(self.pci_loc.0, self.pci_loc.1, self.pci_loc.2);
         cpu::busy_wait_us(2_000);
         pci::pci_disable_bus_master(self.pci_loc.0, self.pci_loc.1, self.pci_loc.2);
     }
@@ -535,6 +626,25 @@ impl NetDevice for NicHw {
         (self.tx_packets, self.rx_packets)
     }
 
+    fn irq_stats(&self) -> NicIrqStats {
+        self.irq.stats()
+    }
+
+    fn arm_rx_irq_for_idle(&mut self) -> ArmOutcome {
+        let view = self.irq_reg_view();
+        self.irq.arm_for_idle(&view)
+    }
+
+    fn disarm_rx_irq_on_wake(&mut self, irq_fired: bool) -> bool {
+        let view = self.irq_reg_view();
+        self.irq.disarm_on_wake(&view, irq_fired)
+    }
+
+    fn suspend_rx_irq(&mut self) {
+        let view = self.irq_reg_view();
+        self.irq.on_suspend(&view);
+    }
+
     fn shutdown_dma(&self) {
         NicHw::shutdown_dma(self);
     }
@@ -562,6 +672,25 @@ impl NetDevice for NicHw {
         self.rx_cur = 0;
         self.tx_cur = 0;
         self.tx_pending = 0;
+        let restored_msi = pci::enable_msi(
+            bus,
+            dev,
+            func,
+            crate::idt::NET_RX_IRQ_VECTOR,
+            crate::smp::bsp_apic_id(),
+        );
+        let view = self.irq_reg_view();
+        self.irq.on_resume(restored_msi, &view);
+        if let Some(info) = restored_msi {
+            kprintln!(
+                "[net] {} S3 resume MSI restored (cap={:#x} 64bit={} vec={:#x} apic={})",
+                self.name,
+                info.cap_offset,
+                info.is_64bit,
+                info.vector,
+                info.dest_apic_id,
+            );
+        }
         true
     }
 }
@@ -850,10 +979,10 @@ fn configure_rtl8168_hw(
             }
             rtl8411b_fix_phy_down(mmio);
         }
-        w16(mmio, 0xE2, 0x0000);
+        w16(mmio, RTL8168_REG_INTR_MITIGATE, RTL8168_INTR_MITIGATE_IMMEDIATE);
         rtl_mac_ocp_modify(mmio, 0xC0AC, 0, 0x1F80);
     } else {
-        w16(mmio, 0xE2, 0x0000);
+        w16(mmio, RTL8168_REG_INTR_MITIGATE, RTL8168_INTR_MITIGATE_IMMEDIATE);
         w32(mmio, 0xF0, r32(mmio, 0xF0) & !(1u32 << 19));
     }
 
@@ -917,6 +1046,30 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         return None;
     }
 
+    let irq = match pci::enable_msi(
+        d.bus,
+        d.dev,
+        d.func,
+        crate::idt::NET_RX_IRQ_VECTOR,
+        crate::smp::bsp_apic_id(),
+    ) {
+        Some(info) => {
+            kprintln!(
+                "[net] Realtek RTL8168 MSI enabled (cap={:#x} 64bit={} pvm={} vec={:#x} apic={})",
+                info.cap_offset,
+                info.is_64bit,
+                info.per_vector_masking,
+                info.vector,
+                info.dest_apic_id,
+            );
+            NicIrqState::with_msi(info)
+        }
+        None => {
+            kprintln!("[net] Realtek RTL8168: no PCI MSI capability (polling fallback)");
+            NicIrqState::disabled()
+        }
+    };
+
     Some(NicHw {
         kind: NicKind::Rtl8168,
         name: "Realtek RTL8168",
@@ -936,6 +1089,7 @@ fn init_rtl8168(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
+        irq,
     })
 }
 
@@ -1018,6 +1172,13 @@ fn configure_e1000_hw(
     // TCTL: EN (1) | PSP (3) | CT=0x10 (4..11) | COLD=0x40 (12..21)
     w32(mmio, 0x0400, (1 << 1) | (1 << 3) | (0x10 << 4) | (0x40 << 12));
     w32(mmio, 0x0410, 0x0060_200A); // TIPG
+
+    // Zero RX delay timers so the first idle packet wakes immediately; cap burst MSI rate at ~4 kHz.
+    w32(mmio, E1000_REG_RDTR, 0);
+    w32(mmio, E1000_REG_RADV, 0);
+    w32(mmio, E1000_REG_ITR, E1000_ITR_250US);
+    w32(mmio, E1000_REG_IMC, u32::MAX);
+    let _ = r32(mmio, E1000_REG_ICR);
 }
 
 fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
@@ -1070,6 +1231,36 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
 
     configure_e1000_hw(mmio, &mac, rx_ring, tx_ring, rx_bufs, tx_bufs);
 
+    let irq = match pci::enable_msi(
+        d.bus,
+        d.dev,
+        d.func,
+        crate::idt::NET_RX_IRQ_VECTOR,
+        crate::smp::bsp_apic_id(),
+    ) {
+        Some(info) => {
+            kprintln!(
+                "[net] Intel e1000 {:04x}:{:04x} MSI enabled (cap={:#x} 64bit={} pvm={} vec={:#x} apic={})",
+                d.vendor,
+                d.device,
+                info.cap_offset,
+                info.is_64bit,
+                info.per_vector_masking,
+                info.vector,
+                info.dest_apic_id,
+            );
+            NicIrqState::with_msi(info)
+        }
+        None => {
+            kprintln!(
+                "[net] Intel e1000 {:04x}:{:04x}: no PCI MSI capability (polling fallback)",
+                d.vendor,
+                d.device,
+            );
+            NicIrqState::disabled()
+        }
+    };
+
     Some(NicHw {
         kind: NicKind::E1000,
         name: "Intel e1000",
@@ -1089,6 +1280,7 @@ fn init_e1000(pml4_phys: u64, d: &pci::Device) -> Option<NicHw> {
         tx_pending: 0,
         tx_packets: 0,
         rx_packets: 0,
+        irq,
     })
 }
 
@@ -1407,6 +1599,8 @@ struct NetStack {
 }
 
 static NET_READY: AtomicBool = AtomicBool::new(false);
+static NET_IRQ_CAPABLE: AtomicBool = AtomicBool::new(false);
+static NET_IRQ_ARMED: AtomicBool = AtomicBool::new(false);
 static AIRGAP_MODE: AtomicBool = AtomicBool::new(false);
 static LAST_REMOTE_ACTIVITY_NS: AtomicU64 = AtomicU64::new(0);
 static WATCHDOG_LEFT_S: AtomicU32 = AtomicU32::new(0);
@@ -2031,22 +2225,31 @@ impl NetStack {
     }
 
     fn interfaces_json(&self) -> String {
+        let rx_irqs_total = crate::idt::net_rx_irq_total();
         let mut out = String::from("[");
         for (idx, iface) in self.router.interfaces().iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let (driver, tx, rx) = self.iface_by_id(iface.id).map_or(("none", 0, 0), |k| {
-                let (t, r) = k.hw.counters();
-                (k.hw.driver_name(), t, r)
-            });
+            let (driver, tx, rx, irq) = self.iface_by_id(iface.id).map_or(
+                ("none", 0, 0, NicIrqStats::default()),
+                |k| {
+                    let (t, r) = k.hw.counters();
+                    (k.hw.driver_name(), t, r, k.hw.irq_stats())
+                },
+            );
+            let rx_irqs = if irq.mode == IrqMode::Msi {
+                rx_irqs_total
+            } else {
+                0
+            };
             let lease = iface.ipv4;
             let ip = lease.map_or([0; 4], |l| l.ip);
             let mask = lease.map_or([0; 4], |l| l.mask);
             let gw = lease.map_or([0; 4], |l| l.gw);
             let dns = lease.map_or([0; 4], |l| l.dns);
             out.push_str(&format!(
-                "{{\"id\":{},\"name\":\"{}\",\"kind\":\"{}\",\"driver\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mask\":\"{}\",\"gw\":\"{}\",\"dns\":\"{}\",\"mac\":\"{}\",\"tx_packets\":{},\"rx_packets\":{}}}",
+                "{{\"id\":{},\"name\":\"{}\",\"kind\":\"{}\",\"driver\":\"{}\",\"link_up\":{},\"speed_mbps\":{},\"ip\":\"{}\",\"mask\":\"{}\",\"gw\":\"{}\",\"dns\":\"{}\",\"mac\":\"{}\",\"tx_packets\":{},\"rx_packets\":{},\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{}}}",
                 iface.id.0,
                 json_escape(&iface.name),
                 iface.kind.as_str(),
@@ -2059,11 +2262,49 @@ impl NetStack {
                 format_ip(dns),
                 format_mac(iface.mac),
                 tx,
-                rx
+                rx,
+                irq.mode.as_str(),
+                irq.vector,
+                rx_irqs,
+                irq.arms,
+                irq.wakes,
             ));
         }
         out.push(']');
         out
+    }
+
+    fn api_net_json(&self) -> String {
+        let mut mode = IrqMode::None;
+        let mut vector = 0u8;
+        let mut arms = 0u64;
+        let mut wakes = 0u64;
+        let mut races_caught = 0u64;
+        for ki in &self.ifaces {
+            let st = ki.hw.irq_stats();
+            if st.mode == IrqMode::Msi {
+                mode = IrqMode::Msi;
+                vector = st.vector;
+            }
+            arms = arms.saturating_add(st.arms);
+            wakes = wakes.saturating_add(st.wakes);
+            races_caught = races_caught.saturating_add(st.races_caught);
+        }
+        let rx_irqs = if mode == IrqMode::Msi {
+            crate::idt::net_rx_irq_total()
+        } else {
+            0
+        };
+        format!(
+            "{{\"irq_mode\":\"{}\",\"irq_vector\":{},\"rx_irqs\":{},\"irq_arms\":{},\"irq_wakes\":{},\"irq_races_caught\":{},\"interfaces\":{}}}\n",
+            mode.as_str(),
+            vector,
+            rx_irqs,
+            arms,
+            wakes,
+            races_caught,
+            self.interfaces_json(),
+        )
     }
 
     /// The desktop knows the programs, so it writes the answer.
@@ -2926,6 +3167,9 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "400 Bad Request", "application/json", &body);
                 }
             }
+        } else if method == "GET" && path_base == "/api/net" {
+            let body = self.api_net_json();
+            self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
         } else if method == "GET" && path_base == "/net/routes/policy" {
             let body = crate::net_route_policy::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);
@@ -6803,6 +7047,11 @@ pub(crate) fn register_device(dev: Box<dyn NetDevice>) -> Option<IfaceId> {
     let id = st.register_device(dev, now)?;
     st.poll_interfaces(now);
     st.log_interface_ready(id);
+    let irq_capable = st
+        .ifaces
+        .iter()
+        .any(|ki| ki.hw.irq_stats().mode == IrqMode::Msi);
+    NET_IRQ_CAPABLE.store(irq_capable, Ordering::Release);
     NET_READY.store(st.router.is_ready(), Ordering::Release);
     Some(id)
 }
@@ -7026,11 +7275,75 @@ pub fn poll_nonblocking_progress() -> bool {
     progressed
 }
 
+/// Arms wired NIC RX MSI interrupts right before Core 0 enters idle `HLT`/CC6 sleep using a
+/// zero-race NAPI protocol. Returns `true` when it is safe to sleep, or `false` if an RX packet
+/// is already pending (so the caller skips `HLT` and drains `net::poll()` immediately).
+pub fn arm_rx_irq_for_idle() -> bool {
+    if !NET_IRQ_CAPABLE.load(Ordering::Acquire) || !is_ready() {
+        return true;
+    }
+    let Some(mut guard) = NET_STATE.try_lock() else {
+        return false;
+    };
+    let Some(st) = guard.as_mut() else {
+        return true;
+    };
+    if st.deferred_host_rx.count > 0 {
+        return false;
+    }
+    let _ = crate::idt::take_net_rx_irq_pending();
+    let mut armed_count = 0usize;
+    let mut rx_pending = false;
+    for ki in &mut st.ifaces {
+        match ki.hw.arm_rx_irq_for_idle() {
+            ArmOutcome::ArmedForIdle => armed_count += 1,
+            ArmOutcome::RxAlreadyPending => {
+                rx_pending = true;
+                break;
+            }
+            ArmOutcome::NotCapable => {}
+        }
+    }
+    if rx_pending || crate::idt::has_net_rx_irq_pending() {
+        let irq_fired = crate::idt::take_net_rx_irq_pending();
+        for ki in &mut st.ifaces {
+            ki.hw.disarm_rx_irq_on_wake(irq_fired);
+        }
+        NET_IRQ_ARMED.store(false, Ordering::Release);
+        return false;
+    }
+    NET_IRQ_ARMED.store(armed_count > 0, Ordering::Release);
+    true
+}
+
+/// Masks wired NIC RX MSI interrupts immediately after Core 0 wakes from idle `HLT`/CC6 sleep
+/// so active polling and burst traffic execute without interrupt storms. Returns `true` when a
+/// wired NIC RX MSI interrupt woke Core 0.
+pub fn on_idle_wake() -> bool {
+    let was_armed = NET_IRQ_ARMED.swap(false, Ordering::AcqRel);
+    let irq_fired = crate::idt::take_net_rx_irq_pending();
+    if !was_armed && !irq_fired {
+        return false;
+    }
+    let mut guard = NET_STATE.lock();
+    let Some(st) = guard.as_mut() else {
+        return irq_fired;
+    };
+    let mut woke = false;
+    for ki in &mut st.ifaces {
+        woke |= ki.hw.disarm_rx_irq_on_wake(irq_fired);
+    }
+    woke
+}
+
 /// Polls the NIC RX ring for ARP, incoming ICMP ping, HTTP/KVM/OpenAI API, and VNC (:5900).
 pub fn poll() {
     crate::wifi::poll_tick();
     if !is_ready() {
         return;
+    }
+    if NET_IRQ_ARMED.load(Ordering::Acquire) || crate::idt::has_net_rx_irq_pending() {
+        let _ = on_idle_wake();
     }
     let forced;
     let sleep_due;
@@ -7103,6 +7416,9 @@ pub fn poll() {
 /// preserving interface state, IPv4 leases, and router configuration for fast resume.
 pub fn suspend_for_s3() {
     NET_READY.store(false, Ordering::Release);
+    NET_IRQ_CAPABLE.store(false, Ordering::Release);
+    NET_IRQ_ARMED.store(false, Ordering::Release);
+    let _ = crate::idt::take_net_rx_irq_pending();
     if let Some(st) = NET_STATE.lock().as_mut() {
         for i in 0..MAX_TCP_CONNS {
             if st.api_conns[i].state != ApiConnState::Free {
@@ -7110,7 +7426,8 @@ pub fn suspend_for_s3() {
                 st.api_conns[i].reset();
             }
         }
-        for ki in &st.ifaces {
+        for ki in &mut st.ifaces {
+            ki.hw.suspend_rx_irq();
             ki.hw.shutdown_dma();
         }
     }
@@ -7131,6 +7448,12 @@ pub fn resume_after_s3(pml4_phys: u64) -> usize {
         }
         let now = cpu::now_nanos();
         st.poll_interfaces(now);
+        let irq_capable = st
+            .ifaces
+            .iter()
+            .any(|ki| ki.hw.irq_stats().mode == IrqMode::Msi);
+        NET_IRQ_CAPABLE.store(irq_capable, Ordering::Release);
+        NET_IRQ_ARMED.store(false, Ordering::Release);
         NET_READY.store(st.router.is_ready(), Ordering::Release);
     }
     resumed
@@ -7141,6 +7464,8 @@ pub fn shutdown_for_reboot() {
     if !NET_READY.swap(false, Ordering::AcqRel) {
         return;
     }
+    NET_IRQ_CAPABLE.store(false, Ordering::Release);
+    NET_IRQ_ARMED.store(false, Ordering::Release);
     let deadline = cpu::now_nanos().saturating_add(20_000_000);
     let guard = loop {
         if let Some(g) = NET_STATE.try_lock() {

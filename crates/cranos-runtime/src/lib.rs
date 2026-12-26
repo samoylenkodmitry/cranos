@@ -176,6 +176,7 @@ pub mod memory_pressure_policy;
 pub mod mp_table;
 pub mod net_driver_sdk;
 pub mod net_iface;
+pub mod net_irq;
 pub mod net_route_policy;
 pub mod net_tasks;
 pub mod notification_dnd_policy;

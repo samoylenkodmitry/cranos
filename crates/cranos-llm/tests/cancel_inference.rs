@@ -288,6 +288,34 @@ fn a_device_change_preserves_the_pending_sample_and_restores_attention() {
 }
 
 #[test]
+fn desktop_prefill_yields_after_each_token_and_only_samples_the_last() {
+    let bytes = build_synthetic_qwen3_gguf(2, 32);
+    let model = Model::load(&bytes, 64).unwrap();
+    let runner = CancellingRunner::new(usize::MAX);
+    let mut prompt = Prompt::new(vec![3, 4, 3, 5, 7, 4, 3, 9, 6]);
+    let mut reference = model.new_state();
+    let mut state = model.new_state();
+    for (i, &tok) in prompt.tokens.iter().enumerate() {
+        model
+            .forward_token(tok, &mut reference, &runner, i + 1 == prompt.tokens.len())
+            .unwrap();
+    }
+    for i in 0..9 {
+        let (slice, mode) = prompt.desktop_slice();
+        assert_eq!(slice, &prompt.tokens[i..=i]);
+        assert_eq!(mode, if i == 8 { LogitsMode::Last } else { LogitsMode::None });
+        assert_eq!(prompt.desktop_slice(), (slice, mode));
+        model
+            .forward_token(slice[0], &mut state, &runner, mode == LogitsMode::Last)
+            .unwrap();
+        prompt.cursor += slice.len();
+    }
+    assert!(prompt.desktop_slice().0.is_empty());
+    assert_eq!(state.pos(), reference.pos());
+    assert_eq!(state.logits, reference.logits);
+}
+
+#[test]
 fn a_partial_tool_prompt_replays_only_its_unread_suffix_after_the_prefix() {
     let bytes = build_synthetic_qwen3_gguf(2, 32);
     let model = Model::load(&bytes, 64).unwrap();
@@ -298,6 +326,7 @@ fn a_partial_tool_prompt_replays_only_its_unread_suffix_after_the_prefix() {
     prompt.cursor = 1;
     prompt.rebuild(&mut state, &mut committed, None);
     assert_eq!(prompt.tokens, [2, 3, 4, 5, 6]);
+    assert_eq!(prompt.desktop_slice(), (&[2][..], LogitsMode::None));
     assert_eq!(prompt.cursor, 0);
     assert_eq!(state.pos(), 0);
     assert!(committed.is_empty());
@@ -314,11 +343,13 @@ fn cancellation_drops_partial_replay_and_the_saved_sample() {
     prompt.cancel(&mut committed);
     assert_eq!(committed, [3, 4, 5]);
     prompt.rebuild(&mut state, &mut committed, Some(9));
-    committed.push(prompt.tokens[0]);
-    prompt.cursor = 1;
+    let (slice, _) = prompt.desktop_slice();
+    committed.extend_from_slice(slice);
+    prompt.cursor += slice.len();
     prompt.cancel(&mut committed);
     assert!(committed.is_empty());
     assert!(prompt.tokens.is_empty());
+    assert!(prompt.desktop_slice().0.is_empty());
     assert_eq!(prompt.finish(), None);
 }
 

@@ -2230,26 +2230,9 @@ impl LlmSession {
                     return self.advance_inflight_gpu(kind, String::new());
                 }
 
-                if self.inference.gpu_attached() && crate::nvgpu_llm::is_active() {
-                    let mut res = Ok(());
-                    for i in self.prompt.cursor..slice_end {
-                        let tok = self.prompt.tokens[i];
-                        let need_logits = is_final_slice && i + 1 == slice_end;
-                        if let Err(e) = self.forward_one_token_sync(tok, need_logits) {
-                            if crate::nvgpu_exec::is_shared_compute_lost() {
-                                self.waiting_busy_cores = false;
-                                return self.recover_lost_shared_gpu(String::new(), None, true);
-                            }
-                            res = Err(e);
-                            break;
-                        }
-                    }
-                    self.waiting_busy_cores = false;
-                    return self.finish_prefill_slice(slice_end, total, kv_base, is_tool, res);
-                }
-
                 // CPU backend: run the prefill slice off Core 0 on the turn-scoped AP team.
-                if let Some(team) = self.cpu_team.as_mut() {
+                let dense_gpu = self.inference.gpu_attached() && crate::nvgpu_llm::is_active();
+                if !dense_gpu && let Some(team) = self.cpu_team.as_mut() {
                     let tokens = self.prompt.tokens[self.prompt.cursor..slice_end].to_vec();
                     let state = self.state.take().expect("llm state missing");
                     team.dispatch(state, CpuJobOp::PrefillBatch { tokens, mode });
@@ -2262,19 +2245,25 @@ impl LlmSession {
                     });
                     return StepResult::empty();
                 }
-                // Zero off-BSP APs available: never stall Core 0 for a multi-token batch.
-                // Run 1 token at a time with per-layer input/HTTP/cancel polling.
-                self.waiting_busy_cores = true;
-                let single_end = (self.prompt.cursor + 1).min(total);
-                let single_mode = if single_end >= total {
-                    LogitsMode::Last
+                // Each dense GPU token waits for its compute fence. Return to
+                // the desktop between tokens so it can draw and check for cancellation.
+                let (slice, single_mode) = self.prompt.desktop_slice();
+                let single_end = self.prompt.cursor + slice.len();
+                self.waiting_busy_cores = !dense_gpu;
+                let res = if dense_gpu {
+                    let res = match slice.first() {
+                        Some(&tok) => self.forward_one_token_sync(tok, single_mode == LogitsMode::Last),
+                        None => Ok(()),
+                    };
+                    if res.is_err() && crate::nvgpu_exec::is_shared_compute_lost() {
+                        return self.recover_lost_shared_gpu(String::new(), None, true);
+                    }
+                    res
                 } else {
-                    LogitsMode::None
+                    let runner = BspFallbackRunner::new(self.active_api_conn);
+                    let st = self.state.as_deref_mut().expect("llm state missing");
+                    self.model.forward_batch(slice, st, &runner, single_mode, false)
                 };
-                let runner = BspFallbackRunner::new(self.active_api_conn);
-                let slice = &self.prompt.tokens[self.prompt.cursor..single_end];
-                let st = self.state.as_deref_mut().expect("llm state missing");
-                let res = self.model.forward_batch(slice, st, &runner, single_mode, false);
                 self.finish_prefill_slice(single_end, total, kv_base, is_tool, res)
             }
             SessionPhase::Generating => {

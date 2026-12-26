@@ -460,6 +460,65 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_container_probe (live Linux 6.18.65 multi-plane container + CoW fork).
+            ctr_code, raw_ctr = client.post_json("/vm/vtx_container_probe", {})
+            ctr_resp = json.loads(raw_ctr)
+            print(
+                f"POST /vm/vtx_container_probe -> HTTP {ctr_code}: {json.dumps(ctr_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert ctr_resp["supported"] is True, ctr_resp
+                assert ctr_code in (200, 422), (ctr_code, ctr_resp)
+                if ctr_code == 200:
+                    assert ctr_resp["ok"] is True, ctr_resp
+                    assert ctr_resp["checkpoint_cpl"] == 3, ctr_resp
+                    assert ctr_resp["clone_cpl"] == 3, ctr_resp
+                    assert ctr_resp["ready_banner_seen"] is True, ctr_resp
+                    assert ctr_resp["virtio_blk_requests_ok"] >= 1, ctr_resp
+                    assert ctr_resp["block_magic"] == 0x4B53494454524956, ctr_resp
+                    assert ctr_resp["virtio_net_mmio_probed"] is True, ctr_resp
+                    assert ctr_resp["virtio_input_mmio_probed"] is True, ctr_resp
+                    assert ctr_resp["udp_tx_count"] >= 1, ctr_resp
+                    assert ctr_resp["udp_rx_count"] >= 1, ctr_resp
+                    assert ctr_resp["udp_ack_match"] is True, ctr_resp
+                    assert ctr_resp["base_fb_presents"] >= 1, ctr_resp
+                    assert ctr_resp["base_fb_nonzero"] == 64 * 32, ctr_resp
+                    assert ctr_resp["clone_fb_presents"] >= 1, ctr_resp
+                    assert ctr_resp["clone_fb_crc32"] != ctr_resp["base_fb_crc32"], ctr_resp
+                    assert ctr_resp["zygote_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["input_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["net_snapshot_crc_ok"] is True, ctr_resp
+                    assert ctr_resp["distinct_vpids"] is True, ctr_resp
+                    assert ctr_resp["clone_cow_pages"] >= 3, ctr_resp
+                    assert ctr_resp["base_sentinel_preserved"] is True, ctr_resp
+                    assert "CRANOS_VTX_CONTAINER_CLONE_OK" in ctr_resp["clone_serial"], ctr_resp
+                    assert ctr_resp["clone_resume_us"] < 50_000, ctr_resp
+                    assert ctr_resp["arena_bytes_after"] == 0, ctr_resp
+                    print(
+                        f"PASS Intel VT-x live Linux 6.18.65 5-plane container + CoW fork: "
+                        f"boot_us={ctr_resp['boot_to_checkpoint_us']} "
+                        f"clone_resume_us={ctr_resp['clone_resume_us']} "
+                        f"cow_pages={ctr_resp['clone_cow_pages']} "
+                        f"blk_reqs={ctr_resp['virtio_blk_requests_ok']} "
+                        f"udp=(tx={ctr_resp['udp_tx_count']},rx={ctr_resp['udp_rx_count']}) "
+                        f"fb=(0x{ctr_resp['base_fb_crc32']:08x}->0x{ctr_resp['clone_fb_crc32']:08x}) "
+                        f"vpids=({ctr_resp['base_vpid']},{ctr_resp['clone_vpid']})",
+                        flush=True,
+                    )
+            else:
+                assert ctr_code == 501, (ctr_code, ctr_resp)
+                assert ctr_resp["supported"] is False, ctr_resp
+                assert ctr_resp["ok"] is False, ctr_resp
+                assert isinstance(ctr_resp["error"], str) and ctr_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), ctr_resp
+                print(
+                    f"PASS Intel VT-x container probe non-VMX graceful fallback (HTTP 501): "
+                    f"{ctr_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

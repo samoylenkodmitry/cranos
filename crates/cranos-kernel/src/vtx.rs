@@ -100,6 +100,18 @@ use cranos_runtime::vtx_gpu_snap::{
     VtxGpuRect, VtxGpuSnapProbeSummary, VtxPersistedZygote, VtxVirtioGpu, VtxVirtioGpuSnapshot,
     build_vtx_gpu_snap_initramfs,
 };
+use cranos_runtime::vtx_host_services::{
+    HC_VTX_CLIP_PASTE, HC_VTX_INTENT_SEND, HC_VTX_STOR_CLAIM, HC_VTX_VR_SUBMIT_FRAME,
+    VTX_P23_BALLOON_TRANSFER_CHUNKS, VTX_P23_BALLOON_TRANSFER_PAGES, VTX_P23_BASE_SENTINEL,
+    VTX_P23_CLIP_MIME, VTX_P23_HOST_CLIP_DATA, VTX_P23_INTENT_URI, VTX_P23_LINUX_CONTAINER_ID,
+    VTX_P23_LINUX_DONE_SENTINEL, VTX_P23_OVMF_CONTAINER_ID, VTX_P23_ROGUE_CONTAINER_ID,
+    VTX_P23_STOR_DST_PATH, VTX_P23_STOR_PAYLOAD, VTX_P23_STOR_SRC_PATH,
+    VTX_P23_STOR_TRAVERSAL_PATH, VTX_P23_VERDICT_MASK, VTX_P23_VMCALL_APPROVE_CLIP,
+    VTX_P23_VMCALL_CHECKPOINT, VTX_P23_VMCALL_DONE, VTX_P23_VMCALL_VENUS_3D,
+    VtxHostServicesDualOsSummary, VtxHostServicesHub, build_vtx_host_services_initramfs,
+    populate_vtx_host_services_fallback_ram, verify_crnvtxh2_noalloc,
+    vtx_host_services_fallback_guest_state,
+};
 use cranos_runtime::vtx_input::{
     VTX_CTR_CLONE_ID, VTX_CTR_POST_FORK_EVENT, VTX_CTR_PRE_FORK_EVENTS, VTX_CTR_READY_BANNER,
     VTX_CTR_RW_BASE_VA, VTX_CTR_STATE_SENTINEL, VTX_CTR_UDP_ACK_PAYLOAD, VTX_CTR_UDP_FRAME_LEN,
@@ -26186,6 +26198,7 @@ impl ParallelSmpCoreVcpu {
         sparse: &SparseVmFramesGuard,
         smp: &SpinMutex<VtxSmpGuest>,
         devs: &SpinMutex<Phase22SharedDevs>,
+        checkpoint_vmcall: u64,
         checkpoint_hit: &AtomicBool,
         abort: &AtomicBool,
     ) -> Result<(u32, Option<VtxGuestSnapshot>, Option<Phase22Gen0Ckpt>), String> {
@@ -26650,7 +26663,7 @@ impl ParallelSmpCoreVcpu {
                         self.regs.rdx,
                     );
                     let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
-                    if args.nr == VTX_P22_VMCALL_CHECKPOINT_GEN0 {
+                    if args.nr == checkpoint_vmcall {
                         let next_rip = advance_guest_rip(guest_rip, inst_len).ok_or_else(|| {
                             format!("Phase 22 Gen0 bad CHECKPOINT_GEN0 inst_len={inst_len}")
                         })?;
@@ -26752,16 +26765,30 @@ struct Phase22Gen0Result {
     base_persist_us: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinuxGen0Profile {
+    Phase22,
+    Phase23,
+}
+
 fn boot_and_persist_p22_gen0_base(
     caps: VmxCapabilities,
     mp_plan: VtxParallelPlan,
+    profile: LinuxGen0Profile,
 ) -> Result<Phase22Gen0Result, String> {
     let real_linux_present = !EMBEDDED_LINUX_KERNEL.is_empty();
     let vcpu_count: u8 = if real_linux_present { 2 } else { 1 };
     let initrd = if real_linux_present {
-        build_vtx_venus_v2_initramfs()
+        match profile {
+            LinuxGen0Profile::Phase22 => build_vtx_venus_v2_initramfs(),
+            LinuxGen0Profile::Phase23 => build_vtx_host_services_initramfs(),
+        }
     } else {
         Vec::new()
+    };
+    let (checkpoint_vmcall, checkpoint_sentinel) = match profile {
+        LinuxGen0Profile::Phase22 => (VTX_P22_VMCALL_CHECKPOINT_GEN0, VTX_P22_GEN0_SENTINEL),
+        LinuxGen0Profile::Phase23 => (VTX_P23_VMCALL_CHECKPOINT, VTX_P23_BASE_SENTINEL),
     };
     let tsc_khz = (cpu::tsc_hz() / 1_000).max(1_000_000);
     let cmdline_text = format!(
@@ -26816,13 +26843,25 @@ fn boot_and_persist_p22_gen0_base(
         .map_err(|e| format!("Phase 22 Gen0 BSP VMCS failed: {e:?}"))?
     } else {
         let mut fb = alloc::vec![0u8; VTX_LZ2_FALLBACK_CHUNKS * (PAGE_2M as usize)];
-        populate_vtx_venus_v2_fallback_ram(&mut fb, 1)
-            .map_err(|e| format!("Phase 22 fallback RAM failed: {e:?}"))?;
-        if !sparse.write_gpa(0, &fb) {
-            return Err(String::from("Phase 22 failed copying fallback RAM"));
+        match profile {
+            LinuxGen0Profile::Phase22 => {
+                populate_vtx_venus_v2_fallback_ram(&mut fb, 1)
+                    .map_err(|e| format!("Phase 22 fallback RAM failed: {e:?}"))?;
+            }
+            LinuxGen0Profile::Phase23 => {
+                populate_vtx_host_services_fallback_ram(&mut fb, 1)
+                    .map_err(|e| format!("Phase 23 fallback RAM failed: {e:?}"))?;
+            }
         }
-        vtx_venus_v2_fallback_guest_state(&caps)
-            .map_err(|e| format!("Phase 22 fallback VMCS failed: {e:?}"))?
+        if !sparse.write_gpa(0, &fb) {
+            return Err(String::from("Gen0 failed copying fallback RAM"));
+        }
+        match profile {
+            LinuxGen0Profile::Phase22 => vtx_venus_v2_fallback_guest_state(&caps)
+                .map_err(|e| format!("Phase 22 fallback VMCS failed: {e:?}"))?,
+            LinuxGen0Profile::Phase23 => vtx_host_services_fallback_guest_state(&caps)
+                .map_err(|e| format!("Phase 23 fallback VMCS failed: {e:?}"))?,
+        }
     };
 
     let ept_ranges = sparse.build_ept_ranges();
@@ -26959,6 +26998,7 @@ fn boot_and_persist_p22_gen0_base(
             &sparse,
             &smp_guest,
             &shared_devs,
+            checkpoint_vmcall,
             &checkpoint_hit,
             &abort_boot,
         );
@@ -27043,7 +27083,7 @@ fn boot_and_persist_p22_gen0_base(
         shadow_msrs: ckpt.shadow_msrs,
         checkpoint_buf_va: ckpt.buf_va,
         checkpoint_buf_gpa: ckpt.buf_gpa,
-        checkpoint_sentinel: VTX_P22_GEN0_SENTINEL,
+        checkpoint_sentinel,
         checkpoint_cpl: ckpt.checkpoint_cpl,
     };
 
@@ -28072,7 +28112,7 @@ pub fn run_vtx_venus_v2_nested_probe() -> (&'static str, String) {
         );
     };
 
-    let gen0 = match boot_and_persist_p22_gen0_base(caps, mp_plan) {
+    let gen0 = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase22) {
         Ok(g) => g,
         Err(e) => {
             return (
@@ -28374,6 +28414,1648 @@ fn format_venus_v2_nested_err(supported: bool, error: String) -> String {
         "ok": false,
         "zygote_hello_ok": false,
         "grandchildren_simultaneous": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Intel VT-x Phase 23: Full Host-Services VMCALL Suite (Storage/Clipboard/Intent/
+// CranVR-Audio) + Dual-OS Production Coexistence & Live Fault-Isolated Reclaim
+// (`POST /vm/vtx_host_services_dualos_probe`)
+// ============================================================================
+
+struct Phase23Stage1Result {
+    balloon_transfer_bytes: u64,
+    balloon_transfer_conserved_ok: bool,
+    sound_pcm_crc32: u32,
+    input_events_delivered: u64,
+    transfer_us: u64,
+}
+
+fn run_phase23_stage1_balloon_transfer(
+    caps: VmxCapabilities,
+) -> Result<Phase23Stage1Result, String> {
+    const DONOR_CHUNKS: usize = 4; // 8 MiB: 2 protected (4 MiB, DMA at 2 MiB) + 2 transferable (4 MiB)
+    const PROTECTED_CHUNKS: usize = 2;
+    let ram_bytes = (DONOR_CHUNKS as u64) * PAGE_2M;
+    let protected_bytes = (PROTECTED_CHUNKS as u64) * PAGE_2M;
+    let dma_base = PAGE_2M;
+
+    let donor = SparseVmFramesGuard::acquire(DONOR_CHUNKS)?;
+    let ept_ranges = donor.build_ept_ranges();
+    let ept_plan = EptPlan::from_ranges(&ept_ranges, caps.ept_2m_pages, caps.ept_execute_only)
+        .map_err(|e| format!("Phase 23 Stage 1 EPT plan: {e:?}"))?;
+    let mut ept = EptTable::from_plan(&caps, &ept_plan)?;
+
+    let mut bus = VtxFullVirtioBus::new(
+        ram_bytes,
+        protected_bytes,
+        dma_base,
+        [0x52, 0x54, 0x00, 0x23, 0x00, 0x01],
+    );
+    {
+        let mut r = |g: u64, d: &mut [u8]| donor.read_gpa(g, d);
+        let mut w = |g: u64, s: &[u8]| donor.write_gpa(g, s);
+        if !bus.configure_all_8_devices_dma(0, &mut r, &mut w) {
+            return Err(String::from("Phase 23 Stage 1 8-dev DMA config failed"));
+        }
+    }
+
+    // 1. VirtIO-Input: 6 keyboard/tablet events delivered cleanly over eventq + MSI-X.
+    let _ = bus.input.enqueue_key_sync(28, true);
+    let _ = bus.input.enqueue_abs_pointer_sync(16384, 8192, true);
+    let mut ev_out = [VtxPciInputEvent::default(); 8];
+    let input_events_delivered = {
+        let mut r = |g: u64, d: &mut [u8]| donor.read_gpa(g, d);
+        let mut w = |g: u64, s: &[u8]| donor.write_gpa(g, s);
+        bus.submit_input_events_ring(6, &mut ev_out, &mut r, &mut w)
+            .map_or(0, |(n, _)| n as u64)
+    };
+
+    // 2. VirtIO-Sound 48 kHz stereo PCM stream CRC32.
+    let sound_pcm_crc32 = {
+        let mut r = |g: u64, d: &mut [u8]| donor.read_gpa(g, d);
+        let mut w = |g: u64, s: &[u8]| donor.write_gpa(g, s);
+        bus.submit_sound_setup_and_pcm_ring(440, &mut r, &mut w)
+            .map_or(0, |(crc, _)| crc)
+    };
+
+    // 3. Dynamic 4 MiB Balloon Memory Transfer: Donor inflates 1,024 pages -> Recipient claims
+    //    exact 4 MiB -> verify zero-drift conservation & readback -> return cleanly to Donor!
+    let first_pfn = (protected_bytes / PAGE_4K) as u32;
+    let mut pfns = Vec::with_capacity(VTX_P23_BALLOON_TRANSFER_PAGES as usize);
+    for i in 0..VTX_P23_BALLOON_TRANSFER_PAGES {
+        pfns.push(first_pfn + i);
+    }
+    bus.balloon.set_target_pages(VTX_P23_BALLOON_TRANSFER_PAGES);
+    let arena_before = mem::vm_arena_used_bytes();
+    let donor_cell = core::cell::RefCell::new(donor);
+    let mut ept_err: Option<String> = None;
+    let mut freed_chunks = 0usize;
+
+    let xfer_t0 = cpu::now_nanos();
+    let inf_res = {
+        let mut r = |g: u64, d: &mut [u8]| donor_cell.borrow().read_gpa(g, d);
+        let mut w = |g: u64, s: &[u8]| donor_cell.borrow().write_gpa(g, s);
+        let _ = bus.post_balloon_pfn_ring(true, &pfns, &mut w);
+        bus.balloon.process_inflate_queue(
+            ram_bytes,
+            &mut r,
+            &mut w,
+            |gpa_4k| {
+                if ept_err.is_none()
+                    && let Err(e) = ept.unmap_4k(gpa_4k)
+                {
+                    ept_err = Some(e);
+                }
+            },
+            |cidx| {
+                if donor_cell.borrow_mut().free_chunk_2m(cidx) {
+                    freed_chunks += 1;
+                }
+            },
+        )
+    };
+    let arena_after_inflate = mem::vm_arena_used_bytes();
+    let balloon_transfer_bytes = arena_before.saturating_sub(arena_after_inflate) as u64;
+
+    // Acquire exact 4 MiB in OVMF recipient arena -> verify zero-drift conservation + RW writeback!
+    let recipient_xfer = SparseVmFramesGuard::acquire(VTX_P23_BALLOON_TRANSFER_CHUNKS)?;
+    let arena_after_recipient = mem::vm_arena_used_bytes();
+    let mut recip_rw_ok = true;
+    for c in 0..VTX_P23_BALLOON_TRANSFER_CHUNKS {
+        let gpa = (c as u64) * PAGE_2M + 0x1000;
+        let magic = 0xBA11_2300_C0DE_0001u64 ^ (c as u64);
+        let mut back = [0u8; 8];
+        if !recipient_xfer.write_gpa(gpa, &magic.to_le_bytes())
+            || !recipient_xfer.read_gpa(gpa, &mut back)
+            || u64::from_le_bytes(back) != magic
+        {
+            recip_rw_ok = false;
+            break;
+        }
+    }
+    let transfer_us = cpu::now_nanos().saturating_sub(xfer_t0) / 1_000;
+    drop(recipient_xfer);
+
+    // Deflate Donor back to full 8 MiB and confirm exact conservation!
+    let mut restored_chunks = 0usize;
+    let def_res = {
+        let mut r = |g: u64, d: &mut [u8]| donor_cell.borrow().read_gpa(g, d);
+        let mut w = |g: u64, s: &[u8]| donor_cell.borrow().write_gpa(g, s);
+        let _ = bus.post_balloon_pfn_ring(false, &pfns, &mut w);
+        bus.balloon.process_deflate_queue(
+            ram_bytes,
+            &mut r,
+            &mut w,
+            |cidx| {
+                if donor_cell.borrow_mut().restore_chunk_2m(cidx).is_some() {
+                    restored_chunks += 1;
+                }
+            },
+            |gpa_4k| {
+                if ept_err.is_some() {
+                    return;
+                }
+                let cidx = (gpa_4k / PAGE_2M) as usize;
+                let off = gpa_4k & (PAGE_2M - 1);
+                if let Some(base_hpa) = donor_cell.borrow().frames.get(cidx).copied().flatten()
+                    && let Err(e) = ept.map_span(EptSpan {
+                        guest_gpa: gpa_4k,
+                        host_hpa: base_hpa + off,
+                        page_size: EptPageSize::Page4K,
+                        page_count: 1,
+                        memory_type: EptMemoryType::WriteBack,
+                        permissions: EptPermissions::RWX,
+                        ignore_pat: false,
+                    })
+                {
+                    ept_err = Some(e);
+                }
+            },
+        )
+    };
+    let arena_after_deflate = mem::vm_arena_used_bytes();
+    let donor = donor_cell.into_inner();
+    drop(ept);
+    drop(donor);
+
+    let balloon_transfer_conserved_ok = ept_err.is_none()
+        && inf_res.pages_changed == VTX_P23_BALLOON_TRANSFER_PAGES
+        && def_res.pages_changed == VTX_P23_BALLOON_TRANSFER_PAGES
+        && freed_chunks == VTX_P23_BALLOON_TRANSFER_CHUNKS
+        && restored_chunks == VTX_P23_BALLOON_TRANSFER_CHUNKS
+        && arena_after_recipient == arena_before
+        && arena_after_deflate == arena_before
+        && recip_rw_ok;
+
+    Ok(Phase23Stage1Result {
+        balloon_transfer_bytes,
+        balloon_transfer_conserved_ok,
+        sound_pcm_crc32,
+        input_events_delivered,
+        transfer_us,
+    })
+}
+
+struct Phase23LinuxOut {
+    host_apic: u32,
+    vpid: u16,
+    eptp: u64,
+    fork_us: u64,
+    exec_us: u64,
+    ok: bool,
+    win_count: u32,
+    venus_fence: u64,
+    err: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_p23_linux_container_on_ap(
+    caps: VmxCapabilities,
+    linux_frames: &SparseVmFramesGuard,
+    meta: &VtxLinuxZygoteMeta,
+    vcpu0_snap: &VtxGuestSnapshot,
+    dev_bus_snap: &VtxDeviceBusSnapshot,
+    blk_mmio_snap: &VtxVirtioBlkSnapshot,
+    p22_base: &VtxPhase22DeviceSnapshot,
+    hub: &SpinMutex<VtxHostServicesHub>,
+    live_ready_barrier: &AtomicU32,
+    dual_simultaneous: &AtomicBool,
+    rogue_done_gate: &AtomicBool,
+    intent_sent_gate: &AtomicBool,
+    abort_all: &AtomicBool,
+) -> Phase23LinuxOut {
+    let host_apic = current_lapic_id();
+    let fail = |msg: String| {
+        abort_all.store(true, Ordering::Release);
+        Phase23LinuxOut {
+            host_apic,
+            vpid: 0,
+            eptp: 0,
+            fork_us: 0,
+            exec_us: 0,
+            ok: false,
+            win_count: 0,
+            venus_fence: 0,
+            err: Some(msg),
+        }
+    };
+    if let Err(e) = ensure_current_core_tss_for_vmx() {
+        return fail(e);
+    }
+    if let Err(e) = ensure_ap_vmx_feature_control() {
+        return fail(e);
+    }
+    let ap_root = match VmxRootGuard::enter(caps) {
+        Ok(r) => r,
+        Err(e) => return fail(format!("Phase 23 Linux AP VMXON: {e}")),
+    };
+
+    let fork_t0 = cpu::now_nanos();
+    let cow_ept = match build_sparse_linux_cow_ept(&caps, linux_frames) {
+        Ok(e) => e,
+        Err(e) => {
+            drop(ap_root);
+            return fail(e);
+        }
+    };
+    let eptp = cow_ept.eptp();
+    let mut clone_regs = VtxGuestRegs::from_arch_regs(vcpu0_snap.state.regs);
+    clone_regs.rax = u64::from(VTX_P23_LINUX_CONTAINER_ID);
+    let mut clone_guest = vcpu0_snap.state.to_vmcs_guest_state();
+    clone_guest.cr0 = (clone_guest.cr0 | (caps.cr0_fixed0 & !(CR0_PE | CR0_PG))) & caps.cr0_fixed1;
+    clone_guest.cr4 = (clone_guest.cr4 | caps.cr4_fixed0) & caps.cr4_fixed1;
+    let clone_irq =
+        VtxIrqInjector::from_raw(vcpu0_snap.state.pending_irqs, vcpu0_snap.state.pending_nmi);
+    let mut vcpu = match VtxVcpu::new_configured_inner(
+        caps,
+        cow_ept,
+        GuestRamBacking::ExternalBorrowed,
+        clone_guest,
+        clone_regs,
+        clone_irq,
+        Some(&ap_root),
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(ap_root);
+            return fail(format!("Phase 23 Linux VMCS: {e}"));
+        }
+    };
+    if meta.real_linux
+        && let Err(e) = vcpu.enable_linux_preemption_timer()
+    {
+        drop(vcpu);
+        drop(ap_root);
+        return fail(e);
+    }
+    let fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+    let vpid = vcpu.vpid;
+
+    let mut bus = VtxDeviceBus::new_with_apic_id(0, cpu::tsc_hz());
+    if let Err(e) = bus.restore_snapshot(dev_bus_snap) {
+        drop(vcpu);
+        drop(ap_root);
+        return fail(format!("Phase 23 Linux bus restore: {e:?}"));
+    }
+    bus.restore_pic_uart_extended_state(meta.pic_uart_ext);
+    let mut blk_mmio = VtxVirtioBlk::new(
+        VTX_LINUX_VIRTIO_MMIO_GPA,
+        VTX_VIRTIO_GSI,
+        build_vtx_virtio_probe_disk(),
+    );
+    if let Err(e) = blk_mmio.restore_snapshot(blk_mmio_snap) {
+        drop(vcpu);
+        drop(ap_root);
+        return fail(format!("Phase 23 Linux blk restore: {e:?}"));
+    }
+    let mut p22 = p22_base.clone();
+    let mut lapic = VtxVirtualLapic::new(0);
+    let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+    syscall_msrs.import_guest(syscall_msrs_from_array(meta.syscall_msrs));
+    let mut shadow_msrs: BTreeMap<u32, u64> = meta.shadow_msrs.iter().copied().collect();
+
+    // Rendezvous with OVMF Container 2 (Core 2), then stay LIVE in VMX root while Rogue crashes!
+    live_ready_barrier.fetch_add(1, Ordering::SeqCst);
+    let bt0 = cpu::now_nanos();
+    while live_ready_barrier.load(Ordering::Acquire) < 2 {
+        if abort_all.load(Ordering::Acquire) || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+        {
+            drop(vcpu);
+            drop(ap_root);
+            return fail(String::from("Phase 23 Linux barrier timeout"));
+        }
+        core::hint::spin_loop();
+    }
+    dual_simultaneous.store(true, Ordering::Release);
+
+    let gt0 = cpu::now_nanos();
+    while !rogue_done_gate.load(Ordering::Acquire) {
+        if abort_all.load(Ordering::Acquire) || cpu::now_nanos().saturating_sub(gt0) > 5_000_000_000
+        {
+            drop(vcpu);
+            drop(ap_root);
+            return fail(String::from("Phase 23 Linux rogue gate timeout"));
+        }
+        core::hint::spin_loop();
+    }
+
+    let total_bytes = linux_frames.total_bytes();
+    let exec_t0 = cpu::now_nanos();
+    let irq_guard = IrqDisableGuard::acquire();
+    let mut last_ns = exec_t0;
+    let mut exits = 0u32;
+    let mut intr_exits = 0u32;
+    let mut done_args: Option<VmcallArgs> = None;
+    let mut run_err: Option<String> = None;
+
+    while exits < 40_000 {
+        let now = cpu::now_nanos();
+        if abort_all.load(Ordering::Acquire) || now.saturating_sub(exec_t0) > 5_000_000_000 {
+            run_err = Some(format!("Phase 23 Linux timeout/abort after {exits} exits"));
+            break;
+        }
+        let dt = now.saturating_sub(last_ns);
+        last_ns = now;
+        bus.poll_interrupts(dt, &mut vcpu.irq_injector);
+        if let Err(e) = vcpu.prepare_irq_injection() {
+            run_err = Some(e);
+            break;
+        }
+        syscall_msrs.load_guest();
+        let status = unsafe {
+            vtx_enter_guest(
+                &mut vcpu.regs as *mut VtxGuestRegs,
+                u64::from(vcpu.launched),
+            )
+        };
+        syscall_msrs.save_guest_and_restore_host();
+        if status != 0 {
+            run_err = Some(format!("Phase 23 Linux VM-enter status={status}"));
+            break;
+        }
+        vcpu.launched = true;
+        vcpu.requeue_idt_vectoring_if_aborted();
+
+        let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }.unwrap_or(0) as u32;
+        let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+        let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+        let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+        let decoded = VmxExitReason::decode_raw(raw_reason);
+        if decoded.vm_entry_failure {
+            run_err = Some(format!(
+                "Phase 23 Linux VM-entry failure code={}",
+                decoded.basic_code
+            ));
+            break;
+        }
+        if decoded.reason == VmxExitReason::ExternalInterrupt {
+            intr_exits += 1;
+            irq_guard.service_pending_interrupt();
+            if intr_exits >= 32_768 {
+                run_err = Some(String::from("Phase 23 Linux excessive interrupts"));
+                break;
+            }
+            continue;
+        }
+        if decoded.reason == VmxExitReason::InterruptWindow
+            || decoded.reason == VmxExitReason::NmiWindow
+        {
+            continue;
+        }
+        if decoded.reason == VmxExitReason::VmxPreemptionTimerExpired {
+            if vcpu.preempt_ticks != 0 {
+                let _ = unsafe { vmwrite(VmcsField::VmxPreemptionTimerValue, vcpu.preempt_ticks) };
+            }
+            continue;
+        }
+        exits += 1;
+        match decoded.reason {
+            VmxExitReason::Pause | VmxExitReason::Mwait | VmxExitReason::Monitor => {}
+            VmxExitReason::Cpuid => {
+                let (eax, ebx, ecx, edx) = filter_linux_cpuid_smp(
+                    vcpu.regs.rax as u32,
+                    vcpu.regs.rcx as u32,
+                    0,
+                    meta.vcpu_blobs.len() as u8,
+                );
+                vcpu.regs.rax = eax;
+                vcpu.regs.rbx = ebx;
+                vcpu.regs.rcx = ecx;
+                vcpu.regs.rdx = edx;
+            }
+            VmxExitReason::IoInstruction => {
+                let Some(io) = IoExitInfo::from_qualification(qual) else {
+                    run_err = Some(format!("Phase 23 Linux invalid IO qual={qual:#x}"));
+                    break;
+                };
+                vcpu.dispatch_device_pio(&mut bus, io);
+            }
+            VmxExitReason::Rdmsr | VmxExitReason::Wrmsr => {
+                let Some(msr_info) = MsrExitInfo::decode(
+                    decoded.reason,
+                    vcpu.regs.rcx,
+                    vcpu.regs.rax,
+                    vcpu.regs.rdx,
+                ) else {
+                    run_err = Some(String::from("Phase 23 Linux invalid MSR exit"));
+                    break;
+                };
+                vcpu.handle_linux_msr_exit(msr_info, &mut syscall_msrs, &mut shadow_msrs);
+            }
+            VmxExitReason::Hlt => {
+                match vcpu.handle_interruptible_hlt(
+                    &mut bus,
+                    &mut last_ns,
+                    guest_rip,
+                    inst_len,
+                    VTX_HLT_TIMER_WAIT_CAP_NS,
+                ) {
+                    Ok(true) => break,
+                    Ok(false) => continue,
+                    Err(e) => {
+                        run_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            VmxExitReason::EptViolation => {
+                let info = EptViolationInfo::from_qualification(qual);
+                let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                if info.is_write_protect() {
+                    if let Err(e) = vcpu.handle_ept_cow_fault(gpa) {
+                        run_err = Some(e);
+                        break;
+                    }
+                    continue;
+                }
+                let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+                let mut insn_buf = [0u8; 15];
+                if !vcpu.read_guest_gva_slice(guest_cr3, guest_rip, &mut insn_buf) {
+                    run_err = Some(String::from("Phase 23 Linux MMIO insn fetch failed"));
+                    break;
+                }
+                let access = match decode_mmio_insn(&insn_buf) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        run_err = Some(format!("Phase 23 Linux MMIO decode: {e:?}"));
+                        break;
+                    }
+                };
+                let width = access.width.bytes() as u8;
+                if VtxVirtualLapic::contains_gpa(gpa) {
+                    let off = gpa - VTX_LAPIC_MMIO_BASE;
+                    if access.is_write {
+                        let reg_val = access.reg.map_or(0, |r| vcpu.regs.read_mmio_reg(r));
+                        let _ = lapic.mmio_write(off, extract_mmio_store(reg_val, &access) as u32);
+                    } else if let Some(reg) = access.reg {
+                        let val = u64::from(lapic.mmio_read(off));
+                        let old = vcpu.regs.read_mmio_reg(reg);
+                        vcpu.regs
+                            .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                    }
+                } else if bus.handles_mmio(gpa) {
+                    if access.is_write {
+                        let reg_val = access.reg.map_or(0, |r| vcpu.regs.read_mmio_reg(r));
+                        bus.mmio_write(gpa, width, extract_mmio_store(reg_val, &access));
+                    } else if let Some(reg) = access.reg {
+                        let val = bus.mmio_read(gpa, width).unwrap_or(0);
+                        let old = vcpu.regs.read_mmio_reg(reg);
+                        vcpu.regs
+                            .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                    }
+                } else if !access.is_write
+                    && let Some(reg) = access.reg
+                {
+                    let old = vcpu.regs.read_mmio_reg(reg);
+                    vcpu.regs
+                        .write_mmio_reg(reg, apply_mmio_load(old, 0, &access));
+                }
+                if let Some(next_rip) = advance_guest_rip(guest_rip, access.insn_len as u32) {
+                    let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                } else {
+                    run_err = Some(String::from("Phase 23 Linux bad MMIO len"));
+                    break;
+                }
+                continue;
+            }
+            VmxExitReason::Vmcall => {
+                let args = VmcallArgs::from_regs(
+                    vcpu.regs.rax,
+                    vcpu.regs.rdi,
+                    vcpu.regs.rsi,
+                    vcpu.regs.rdx,
+                );
+                let arg3 = vcpu.regs.rcx;
+                let guest_cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+                if args.nr == VTX_P23_VMCALL_DONE {
+                    done_args = Some(args);
+                    break;
+                } else if args.nr == VTX_P23_VMCALL_VENUS_3D {
+                    let ctx_id = args.arg0 as u32;
+                    let fence_id = args.arg1;
+                    let tag = args.arg2;
+                    let cell = core::cell::RefCell::new(&mut vcpu);
+                    let mut r = |g: u64, d: &mut [u8]| cell.borrow().read_guest_gpa_slice(g, d);
+                    let mut w =
+                        |g: u64, s: &[u8]| cell.borrow_mut().write_guest_gpa_slice_cow(g, s, true);
+                    let setup_ok = p22
+                        .venus_gpu
+                        .setup_venus_ctx_and_blob_ring(ctx_id, 1, total_bytes, &mut r, &mut w)
+                        .is_some();
+                    let ret = if setup_ok {
+                        p22.venus_gpu
+                            .submit_venus_3d_fenced_ring(
+                                ctx_id,
+                                fence_id,
+                                tag,
+                                total_bytes,
+                                &mut r,
+                                &mut w,
+                            )
+                            .map_or(0, |(f, _, _)| f)
+                    } else {
+                        0
+                    };
+                    cell.borrow_mut().regs.rax = ret;
+                } else if args.nr == VTX_P23_VMCALL_APPROVE_CLIP {
+                    let mut h = hub.lock();
+                    let clip_gen = h
+                        .clip_intent
+                        .set_host_clipboard(VTX_P23_CLIP_MIME, VTX_P23_HOST_CLIP_DATA)
+                        .unwrap_or(0);
+                    let approved = clip_gen != 0
+                        && h.clip_intent
+                            .approve_paste(VTX_P23_LINUX_CONTAINER_ID, clip_gen);
+                    vcpu.regs.rax = if approved { clip_gen } else { 0 };
+                } else {
+                    let bridge_reply = {
+                        let cell = core::cell::RefCell::new(&mut vcpu);
+                        let mut r_gva = |gva: u64, dst: &mut [u8]| {
+                            cell.borrow().read_guest_gva_slice(guest_cr3, gva, dst)
+                        };
+                        let mut w_gva = |gva: u64, src: &[u8]| {
+                            cell.borrow_mut()
+                                .write_guest_gva_slice(guest_cr3, gva, src, true)
+                                .is_ok()
+                        };
+                        p22.bridge.handle_vmcall(
+                            args.nr, args.arg0, args.arg1, false, &mut r_gva, &mut w_gva,
+                        )
+                    };
+                    if let Some(rep) = bridge_reply {
+                        vcpu.regs.rax = rep.rax;
+                        if let Some(v) = rep.rdx {
+                            vcpu.regs.rdx = v;
+                        }
+                        if let Some(v) = rep.r8 {
+                            vcpu.regs.r8 = v;
+                        }
+                        if let Some(v) = rep.r9 {
+                            vcpu.regs.r9 = v;
+                        }
+                        if let Some(v) = rep.r10 {
+                            vcpu.regs.r10 = v;
+                        }
+                    } else {
+                        let retired_fence = p22.venus_gpu.last_retired_fence;
+                        let ret = {
+                            let mut h = hub.lock();
+                            let cell = core::cell::RefCell::new(&mut vcpu);
+                            let mut r_gva = |gva: u64, dst: &mut [u8]| {
+                                cell.borrow().read_guest_gva_slice(guest_cr3, gva, dst)
+                            };
+                            let mut w_gva = |gva: u64, src: &[u8]| {
+                                cell.borrow_mut()
+                                    .write_guest_gva_slice(guest_cr3, gva, src, true)
+                                    .is_ok()
+                            };
+                            h.dispatch_vmcall(
+                                VTX_P23_LINUX_CONTAINER_ID,
+                                args.nr,
+                                args.arg0,
+                                args.arg1,
+                                args.arg2,
+                                arg3,
+                                retired_fence,
+                                0, // GVA-translated reads strictly bounds-checked by guest CR3 + EPT!
+                                &mut r_gva,
+                                &mut w_gva,
+                            )
+                        };
+                        vcpu.regs.rax = ret.unwrap_or(0);
+                        if args.nr == HC_VTX_INTENT_SEND && vcpu.regs.rax != 0 {
+                            intent_sent_gate.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+            other => {
+                run_err = Some(format!("Phase 23 Linux unexpected VM-exit {other:?}"));
+                break;
+            }
+        }
+        if let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
+            let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+        } else {
+            run_err = Some(String::from("Phase 23 Linux bad inst_len"));
+            break;
+        }
+    }
+    drop(irq_guard);
+    let exec_us = cpu::now_nanos().saturating_sub(exec_t0) / 1_000;
+    drop(vcpu);
+    drop(ap_root);
+
+    let Some(done) = done_args else {
+        return Phase23LinuxOut {
+            host_apic,
+            vpid,
+            eptp,
+            fork_us,
+            exec_us,
+            ok: false,
+            win_count: 0,
+            venus_fence: 0,
+            err: Some(run_err.unwrap_or_else(|| String::from("Phase 23 Linux missed DONE VMCALL"))),
+        };
+    };
+    let verdict_ok = done.arg0 == u64::from(VTX_P23_LINUX_CONTAINER_ID)
+        && done.arg1 == VTX_P23_LINUX_DONE_SENTINEL
+        && (done.arg2 & VTX_P23_VERDICT_MASK) == VTX_P23_VERDICT_MASK;
+    Phase23LinuxOut {
+        host_apic,
+        vpid,
+        eptp,
+        fork_us,
+        exec_us,
+        ok: verdict_ok && run_err.is_none(),
+        win_count: p22.bridge.active_window_count() as u32,
+        venus_fence: p22.venus_gpu.last_retired_fence,
+        err: run_err,
+    }
+}
+
+/// Runs Intel VT-x Phase 23 (`POST /vm/vtx_host_services_dualos_probe`):
+/// 1. Stage 1: Dynamic `4 MiB` VirtIO-Balloon memory transfer (Donor -> Recipient zero-drift
+///    `FramePool` conservation) + VirtIO-Input (`6` events) + 48 kHz VirtIO-Sound PCM CRC32.
+/// 2. Stage 2: Boots & persists BOTH real 2-vCPU Linux 6.18.65 (`CRNVTXL2`) AND real 2-vCPU EDK2
+///    `OVMF.4m.fd` (`CRNVTXW2`), destroying both to **`arena_bytes_mid == 0`**.
+/// 3. Stage 3: Cold-reloads BOTH and runs a 3-core simultaneous production workload:
+///    - Core 1: Real Linux 6.18.65 Container 1 executing full Host-Services VMCALL suite
+///      (Storage claim/write/read/rename+fsync/release + traversal denial, Clipboard immediate
+///      copy + Manual policy deny + approved paste, Typed Intent send -> OVMF Container 2,
+///      Multi-Window V2 `win1`/`win2`, Venus 3D fenced submit, CranVR Dual-Eye + 48 kHz Audio Sync)
+///    - Core 2: Real 2-vCPU OVMF Windows-ready Container 2 (`win_agent_proto` + GOP + receives
+///      Linux Container 1's live typed Intent!)
+///    - Core 0: Rogue Container 3 fires 6 malformed/hostile VMCALLs (all rejected fail-closed),
+///      triggers live Ring-0 `TripleFault` + `UnmappedEptViolation`, and gets 100% of its storage
+///      locks & `2 MiB` physical arena revoked while Linux || OVMF remain live in VMX root!
+/// 4. Stage 4: Authenticates `CRNVTXH2` via zero-alloc verify, confirms BOTH bases preserved, and
+///    tears down to **`arena_bytes_after == 0`**.
+pub fn run_vtx_host_services_dualos_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let vtx_probe = probe();
+    if !vtx_probe.is_ready() {
+        let reason = vtx_probe
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_host_services_dualos_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = vtx_probe.caps else {
+        return (
+            "501 Not Implemented",
+            format_host_services_dualos_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < 3 {
+        return (
+            "503 Service Unavailable",
+            format_host_services_dualos_err(
+                true,
+                format!(
+                    "Phase 23 requires >= 3 unreserved physical cores (have {})",
+                    worker_snap.unreserved_cores
+                ),
+            ),
+        );
+    }
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return (
+            "503 Service Unavailable",
+            format_host_services_dualos_err(
+                true,
+                String::from("Phase 23 VtxParallelPlan unavailable"),
+            ),
+        );
+    };
+
+    // Stage 1: Dynamic 4 MiB Balloon Memory Transfer + VirtIO-Input + 48 kHz VirtIO-Sound!
+    let s1 = match run_phase23_stage1_balloon_transfer(caps) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_host_services_dualos_err(true, format!("Stage 1 (balloon transfer): {err}")),
+            );
+        }
+    };
+
+    // Stage 2: Boot & persist BOTH real Linux 6.18.65 (CRNVTXL2) AND real 2-vCPU OVMF (CRNVTXW2)!
+    let linux_base = match boot_and_persist_p22_gen0_base(caps, mp_plan, LinuxGen0Profile::Phase23)
+    {
+        Ok(b) => b,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_host_services_dualos_err(true, format!("Stage 2 Linux base: {err}")),
+            );
+        }
+    };
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 19,
+        minute: 30,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let ovmf_base = match boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent) {
+        Ok(b) => b,
+        Err(err) => {
+            drop(linux_base);
+            return (
+                "500 Internal Server Error",
+                format_host_services_dualos_err(true, format!("Stage 2 OVMF base: {err}")),
+            );
+        }
+    };
+    let arena_bytes_mid = mem::vm_arena_used_bytes();
+
+    let stage34: Result<(VtxHostServicesDualOsSummary, serde_json::Value), String> = (|| {
+        // Cold-reload BOTH real Linux 6.18.65 & real 2-vCPU OVMF from 0 B!
+        let l_rel_t0 = cpu::now_nanos();
+        let linux_frames = SparseVmFramesGuard::acquire(linux_base.total_chunks)?;
+        let linux_reloaded = VtxPersistedLinuxZygote::decode_and_restore(
+            &linux_base.base_bundle,
+            linux_frames.total_bytes(),
+            false,
+            |page_idx, page| linux_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        )
+        .map_err(|e| format!("Phase 23 CRNVTXL2 cold reload: {e:?}"))?;
+        let linux_reload_us = cpu::now_nanos().saturating_sub(l_rel_t0) / 1_000;
+        let linux_vcpu0 = linux_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|e| format!("Phase 23 Linux vCPU0: {e:?}"))?;
+        let linux_dev_bus = VtxDeviceBusSnapshot::decode(&linux_reloaded.meta.device_bus_blob)
+            .map_err(|e| format!("Phase 23 Linux dev_bus: {e:?}"))?;
+        let linux_blk_mmio =
+            VtxVirtioBlkSnapshot::decode(&linux_reloaded.meta.virtio_blk_mmio_blob)
+                .map_err(|e| format!("Phase 23 Linux blk_mmio: {e:?}"))?;
+        let linux_p22_base =
+            VtxPhase22DeviceSnapshot::decode(&linux_reloaded.meta.virtio_modern_blob)
+                .map_err(|e| format!("Phase 23 Linux CRNVTX22: {e:?}"))?;
+
+        let w_rel_t0 = cpu::now_nanos();
+        let win_ram_chunks = ovmf_base.ram_chunks;
+        let win_fb_chunks = ovmf_base.fb_chunks;
+        let win_fw_chunks = ovmf_base.fw_chunks;
+        let win_fb_start = win_ram_chunks;
+        let win_fw_start = win_fb_start + win_fb_chunks;
+        let win_total_chunks = win_fw_start + win_fw_chunks;
+        let win_ram_bytes = (win_ram_chunks as u64) * PAGE_2M;
+        let win_fb_bytes = (win_fb_chunks as u64) * PAGE_2M;
+        let win_flash_gpa = ovmf_base.flash_gpa;
+
+        let ovmf_frames = SparseVmFramesGuard::acquire(win_total_chunks)?;
+        {
+            let fw_len = ovmf_base.fw_bytes.len();
+            let fw_aligned = (win_fw_chunks as u64) * PAGE_2M;
+            let fw_start_off = (fw_aligned as usize) - fw_len;
+            let mut copied = 0usize;
+            while copied < fw_len {
+                let off_in_win = fw_start_off + copied;
+                let chunk_i = off_in_win / (PAGE_2M as usize);
+                let off_in_chunk = off_in_win % (PAGE_2M as usize);
+                let take = (fw_len - copied).min((PAGE_2M as usize) - off_in_chunk);
+                let hpa = ovmf_frames.frames[win_fw_start + chunk_i]
+                    .ok_or_else(|| String::from("Phase 23 missing OVMF flash frame"))?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        ovmf_base.fw_bytes.as_ptr().add(copied),
+                        (hpa as *mut u8).add(off_in_chunk),
+                        take,
+                    );
+                }
+                copied += take;
+            }
+        }
+        let ovmf_reloaded = VtxPersistedOvmfZygote::decode_and_restore(
+            &ovmf_base.bundle,
+            win_ram_bytes,
+            win_fb_bytes,
+            false,
+            |page_idx, page| ovmf_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+            |page_idx, page| {
+                let off = (page_idx as usize) * 4096;
+                let chunk = off / (PAGE_2M as usize);
+                let in_chunk = off % (PAGE_2M as usize);
+                let Some(hpa) = ovmf_frames
+                    .frames
+                    .get(win_fb_start + chunk)
+                    .copied()
+                    .flatten()
+                else {
+                    return false;
+                };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        page.as_ptr(),
+                        (hpa as *mut u8).add(in_chunk),
+                        4096,
+                    );
+                }
+                true
+            },
+        )
+        .map_err(|e| format!("Phase 23 CRNVTXW2 cold reload: {e:?}"))?;
+        let ovmf_reload_us = cpu::now_nanos().saturating_sub(w_rel_t0) / 1_000;
+        let ovmf_vcpu0 = ovmf_reloaded
+            .meta
+            .decode_vcpu(0)
+            .map_err(|e| format!("Phase 23 OVMF vCPU0: {e:?}"))?;
+
+        struct Phase23OvmfOut {
+            host_apic: u32,
+            vpid: u16,
+            eptp: u64,
+            fork_us: u64,
+            exec_us: u64,
+            ok: bool,
+            pid: u32,
+            gop_crc: u32,
+            intent_ok: bool,
+            err: Option<String>,
+        }
+        struct Phase23RogueOut {
+            malformed_vmcalls_rejected: u32,
+            triple_fault_trapped: bool,
+            ept_violation_trapped: bool,
+            locks_revoked: u32,
+            peak_delta: u64,
+            reclaimed_bytes: u64,
+            err: Option<String>,
+        }
+
+        let hub = SpinMutex::new(VtxHostServicesHub::new_phase23_default());
+        let live_ready_barrier = AtomicU32::new(0);
+        let dual_simultaneous = AtomicBool::new(false);
+        let rogue_done_gate = AtomicBool::new(false);
+        let intent_sent_gate = AtomicBool::new(false);
+        let abort_all = AtomicBool::new(false);
+
+        let linux_out: SpinMutex<Option<Phase23LinuxOut>> = SpinMutex::new(None);
+        let ovmf_out: SpinMutex<Option<Phase23OvmfOut>> = SpinMutex::new(None);
+        let rogue_out: SpinMutex<Option<Phase23RogueOut>> = SpinMutex::new(None);
+
+        crate::smp::parallel_run(3, &|worker_id, _total| {
+            if worker_id == 1 {
+                *linux_out.lock() = Some(run_p23_linux_container_on_ap(
+                    caps,
+                    &linux_frames,
+                    &linux_reloaded.meta,
+                    &linux_vcpu0,
+                    &linux_dev_bus,
+                    &linux_blk_mmio,
+                    &linux_p22_base,
+                    &hub,
+                    &live_ready_barrier,
+                    &dual_simultaneous,
+                    &rogue_done_gate,
+                    &intent_sent_gate,
+                    &abort_all,
+                ));
+            } else if worker_id == 2 {
+                let host_apic = current_lapic_id();
+                let fail_w = |msg: String| {
+                    abort_all.store(true, Ordering::Release);
+                    *ovmf_out.lock() = Some(Phase23OvmfOut {
+                        host_apic,
+                        vpid: 0,
+                        eptp: 0,
+                        fork_us: 0,
+                        exec_us: 0,
+                        ok: false,
+                        pid: 0,
+                        gop_crc: 0,
+                        intent_ok: false,
+                        err: Some(msg),
+                    });
+                };
+                if let Err(e) = ensure_current_core_tss_for_vmx() {
+                    fail_w(e);
+                    return;
+                }
+                if let Err(e) = ensure_ap_vmx_feature_control() {
+                    fail_w(e);
+                    return;
+                }
+                let ap_root = match VmxRootGuard::enter(caps) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        fail_w(format!("Phase 23 OVMF AP VMXON: {e}"));
+                        return;
+                    }
+                };
+                let mut ap_agent = VtxAgentBridge::new();
+
+                let fork_t0 = cpu::now_nanos();
+                let win_ept = match build_ovmf_cow_ept(
+                    &caps,
+                    &ovmf_frames,
+                    win_ram_chunks,
+                    win_fb_start,
+                    win_fb_chunks,
+                    ovmf_reloaded.meta.bochs_fb_gpa,
+                    win_fw_start,
+                    win_fw_chunks,
+                    win_flash_gpa,
+                ) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        drop(ap_root);
+                        fail_w(e);
+                        return;
+                    }
+                };
+                let eptp = win_ept.eptp();
+                let mut clone_regs = VtxGuestRegs::from_arch_regs(ovmf_vcpu0.state.regs);
+                clone_regs.rax = VTX_ZYG2_CLONE_A_ID;
+                let mut clone_guest = ovmf_vcpu0.state.to_vmcs_guest_state();
+                clone_guest.cr0 =
+                    (clone_guest.cr0 | (caps.cr0_fixed0 & !(CR0_PE | CR0_PG))) & caps.cr0_fixed1;
+                clone_guest.cr4 = (clone_guest.cr4 | caps.cr4_fixed0) & caps.cr4_fixed1;
+                let clone_irq = VtxIrqInjector::from_raw(
+                    ovmf_vcpu0.state.pending_irqs,
+                    ovmf_vcpu0.state.pending_nmi,
+                );
+                let mut vcpu = match VtxVcpu::new_configured_inner(
+                    caps,
+                    win_ept,
+                    GuestRamBacking::ExternalBorrowed,
+                    clone_guest,
+                    clone_regs,
+                    clone_irq,
+                    Some(&ap_root),
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        drop(ap_root);
+                        fail_w(format!("Phase 23 OVMF VMCS: {e}"));
+                        return;
+                    }
+                };
+                unsafe {
+                    let _ = vmwrite(VmcsField::Cr0GuestHostMask, (1u64 << 30) | (1u64 << 29));
+                    let _ = vmwrite(VmcsField::Cr0ReadShadow, 0);
+                    if let Ok(proc_ctls) = vmread(VmcsField::ProcBasedVmExecControls) {
+                        let _ = vmwrite(
+                            VmcsField::ProcBasedVmExecControls,
+                            proc_ctls & !u64::from(PROC_PAUSE_EXITING),
+                        );
+                    }
+                }
+                let fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+                let vpid = vcpu.vpid;
+
+                live_ready_barrier.fetch_add(1, Ordering::SeqCst);
+                let bt0 = cpu::now_nanos();
+                while live_ready_barrier.load(Ordering::Acquire) < 2 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                    {
+                        drop(vcpu);
+                        drop(ap_root);
+                        fail_w(String::from("Phase 23 OVMF barrier timeout"));
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+                dual_simultaneous.store(true, Ordering::Release);
+
+                let gt0 = cpu::now_nanos();
+                while !rogue_done_gate.load(Ordering::Acquire) {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(gt0) > 5_000_000_000
+                    {
+                        drop(vcpu);
+                        drop(ap_root);
+                        fail_w(String::from("Phase 23 OVMF rogue gate timeout"));
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                let exec_t0 = cpu::now_nanos();
+                let irq_guard = IrqDisableGuard::acquire();
+                let mut exits = 0u32;
+                let mut intr_exits = 0u32;
+                let mut launch_buf = Vec::with_capacity(128);
+                let mut launch_spec = None;
+                let mut agent_verdict = None;
+                let mut run_err: Option<String> = None;
+
+                while exits < 4096 {
+                    vcpu.sync_ia32e_entry_control();
+                    let status = unsafe {
+                        vtx_enter_guest(
+                            &mut vcpu.regs as *mut VtxGuestRegs,
+                            u64::from(vcpu.launched),
+                        )
+                    };
+                    if status != 0 {
+                        run_err = Some(format!("Phase 23 OVMF VM-enter status={status}"));
+                        break;
+                    }
+                    vcpu.launched = true;
+                    vcpu.requeue_idt_vectoring_if_aborted();
+                    let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }.unwrap_or(0) as u32;
+                    let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+                    let inst_len =
+                        unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+                    let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                    let decoded = VmxExitReason::decode_raw(raw_reason);
+                    if decoded.vm_entry_failure {
+                        run_err = Some(format!(
+                            "Phase 23 OVMF VM-entry failure code={}",
+                            decoded.basic_code
+                        ));
+                        break;
+                    }
+                    if decoded.reason == VmxExitReason::ExternalInterrupt {
+                        intr_exits += 1;
+                        irq_guard.service_pending_interrupt();
+                        if intr_exits >= 32_768 {
+                            run_err = Some(String::from("Phase 23 OVMF excessive interrupts"));
+                            break;
+                        }
+                        continue;
+                    }
+                    exits += 1;
+                    match decoded.reason {
+                        VmxExitReason::EptViolation => {
+                            let info = EptViolationInfo::from_qualification(qual);
+                            let gpa =
+                                unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                            if info.is_write_protect() {
+                                if let Err(e) = vcpu.handle_ept_cow_fault(gpa) {
+                                    run_err = Some(e);
+                                    break;
+                                }
+                                continue;
+                            }
+                            run_err = Some(format!("Phase 23 OVMF EPT fault gpa={gpa:#x}"));
+                            break;
+                        }
+                        VmxExitReason::IoInstruction => {}
+                        VmxExitReason::Vmcall => {
+                            let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                                run_err = Some(String::from("Phase 23 OVMF bad VMCALL len"));
+                                break;
+                            };
+                            let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                            match vcpu.regs.rax {
+                                VTX_ZYG2_VMCALL_CLONE_LAUNCH => {
+                                    let wire_gpa = vcpu.regs.rdi;
+                                    let spec = ap_agent.encode_clone_launch_into(
+                                        VTX_ZYG2_CLONE_A_ID,
+                                        &mut launch_buf,
+                                    );
+                                    if !vcpu.write_guest_gpa_slice_cow(wire_gpa, &launch_buf, true)
+                                    {
+                                        run_err = Some(String::from(
+                                            "Phase 23 OVMF LaunchApp write fail",
+                                        ));
+                                        break;
+                                    }
+                                    vcpu.regs.rax = launch_buf.len() as u64;
+                                    vcpu.regs.rdi = spec.req_id;
+                                    vcpu.regs.rsi = spec.run_id;
+                                    launch_spec = Some(spec);
+                                    continue;
+                                }
+                                VTX_ZYG2_VMCALL_CLONE_DONE => {
+                                    let wire_gpa = vcpu.regs.rdi;
+                                    let rlen = (vcpu.regs.rsi as usize).min(256);
+                                    let mut reply = [0u8; 256];
+                                    if rlen == 0
+                                        || !vcpu.read_guest_gpa_slice(wire_gpa, &mut reply[..rlen])
+                                    {
+                                        run_err =
+                                            Some(String::from("Phase 23 OVMF reply read fail"));
+                                        break;
+                                    }
+                                    let Some(spec) = launch_spec else {
+                                        run_err = Some(String::from("Phase 23 OVMF missing spec"));
+                                        break;
+                                    };
+                                    match ap_agent.verify_clone_reply(spec, &reply[..rlen]) {
+                                        Ok(v) => {
+                                            agent_verdict = Some(v);
+                                            break;
+                                        }
+                                        Err(e) => {
+                                            run_err = Some(format!("Phase 23 OVMF verify: {e:?}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => continue,
+                            }
+                        }
+                        other => {
+                            run_err = Some(format!(
+                                "Phase 23 OVMF unexpected exit {other:?} rip={guest_rip:#x}"
+                            ));
+                            break;
+                        }
+                    }
+                    if let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
+                        let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                    } else {
+                        run_err = Some(String::from("Phase 23 OVMF bad insn len"));
+                        break;
+                    }
+                }
+                drop(irq_guard);
+                let exec_us = cpu::now_nanos().saturating_sub(exec_t0) / 1_000;
+                let gop_crc = scan_fb_banner_crc_vcpu(
+                    &vcpu,
+                    ovmf_reloaded.meta.bochs_fb_gpa,
+                    ovmf_base.ovmf_vbe_width,
+                );
+                drop(vcpu);
+                drop(ap_root);
+
+                // Receive live cross-OS typed Intent sent by Linux Container 1 (Core 1)!
+                let it0 = cpu::now_nanos();
+                while !intent_sent_gate.load(Ordering::Acquire) {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(it0) > 4_000_000_000
+                    {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                let mut uri_buf = [0u8; 192];
+                let intent_ok = hub
+                    .lock()
+                    .clip_intent
+                    .pop_intent_for_host(VTX_P23_OVMF_CONTAINER_ID, &mut uri_buf)
+                    .is_some_and(|(mc, n)| {
+                        mc == 1 && &uri_buf[..n] == VTX_P23_INTENT_URI.as_bytes()
+                    });
+
+                if let Some(err) = run_err {
+                    fail_w(err);
+                    return;
+                }
+                let Some(v) = agent_verdict else {
+                    fail_w(String::from("Phase 23 OVMF missed CLONE_DONE"));
+                    return;
+                };
+                *ovmf_out.lock() = Some(Phase23OvmfOut {
+                    host_apic,
+                    vpid,
+                    eptp,
+                    fork_us,
+                    exec_us,
+                    ok: v.pid == 4001 && v.frame_nonzero_pixels > 0,
+                    pid: v.pid,
+                    gop_crc,
+                    intent_ok,
+                    err: None,
+                });
+            } else if worker_id == 0 {
+                // Wait until BOTH Linux Container 1 & OVMF Container 2 are LIVE in VMX root!
+                let wt0 = cpu::now_nanos();
+                while live_ready_barrier.load(Ordering::Acquire) < 2 {
+                    if abort_all.load(Ordering::Acquire)
+                        || cpu::now_nanos().saturating_sub(wt0) > 4_000_000_000
+                    {
+                        rogue_done_gate.store(true, Ordering::Release);
+                        *rogue_out.lock() = Some(Phase23RogueOut {
+                            malformed_vmcalls_rejected: 0,
+                            triple_fault_trapped: false,
+                            ept_violation_trapped: false,
+                            locks_revoked: 0,
+                            peak_delta: 0,
+                            reclaimed_bytes: 0,
+                            err: Some(String::from("Phase 23 Rogue barrier timeout")),
+                        });
+                        return;
+                    }
+                    core::hint::spin_loop();
+                }
+
+                // 1. Rogue Container 3 acquires its own /rogue lock, then fires 6 hostile/malformed
+                //    VMCALLs into the live shared Hub — every single one must fail closed!
+                let mut rejected = 0u32;
+                {
+                    let mut h = hub.lock();
+                    let _ =
+                        h.storage
+                            .claim(VTX_P23_ROGUE_CONTAINER_ID, b"/rogue/scratch.bin", true);
+                    let mut r_trav = |_: u64, dst: &mut [u8]| {
+                        let s = VTX_P23_STOR_TRAVERSAL_PATH.as_bytes();
+                        if dst.len() != s.len() {
+                            return false;
+                        }
+                        dst.copy_from_slice(s);
+                        true
+                    };
+                    let mut r_cross = |_: u64, dst: &mut [u8]| {
+                        let s = VTX_P23_STOR_SRC_PATH.as_bytes();
+                        if dst.len() != s.len() {
+                            return false;
+                        }
+                        dst.copy_from_slice(s);
+                        true
+                    };
+                    let mut r_uri = |_: u64, dst: &mut [u8]| {
+                        let s = VTX_P23_INTENT_URI.as_bytes();
+                        if dst.len() != s.len() {
+                            return false;
+                        }
+                        dst.copy_from_slice(s);
+                        true
+                    };
+                    let mut noop_w = |_: u64, _: &[u8]| true;
+                    // (a) Unknown VMCALL
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        0xDEAD_2301,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &mut r_trav,
+                        &mut noop_w,
+                    )
+                    .is_none()
+                    {
+                        rejected += 1;
+                    }
+                    // (b) Path-traversal storage claim
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        HC_VTX_STOR_CLAIM,
+                        0x1000,
+                        VTX_P23_STOR_TRAVERSAL_PATH.len() as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &mut r_trav,
+                        &mut noop_w,
+                    ) == Some(0)
+                    {
+                        rejected += 1;
+                    }
+                    // (c) Cross-container mount escape (/work/draft.txt)
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        HC_VTX_STOR_CLAIM,
+                        0x1000,
+                        VTX_P23_STOR_SRC_PATH.len() as u64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &mut r_cross,
+                        &mut noop_w,
+                    ) == Some(0)
+                    {
+                        rejected += 1;
+                    }
+                    // (d) Unapproved Manual clipboard exfiltration
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        HC_VTX_CLIP_PASTE,
+                        0x1000,
+                        64,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &mut r_trav,
+                        &mut noop_w,
+                    ) == Some(0)
+                    {
+                        rejected += 1;
+                    }
+                    // (e) Unauthorized intent injection from Rogue
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        HC_VTX_INTENT_SEND,
+                        u64::from(VTX_P23_OVMF_CONTAINER_ID),
+                        0x1000,
+                        VTX_P23_INTENT_URI.len() as u64,
+                        0,
+                        0,
+                        0,
+                        &mut r_uri,
+                        &mut noop_w,
+                    ) == Some(0)
+                    {
+                        rejected += 1;
+                    }
+                    // (f) Forged CranVR frame submit from Rogue
+                    if h.dispatch_vmcall(
+                        VTX_P23_ROGUE_CONTAINER_ID,
+                        HC_VTX_VR_SUBMIT_FRAME,
+                        0x1000,
+                        64,
+                        0,
+                        0,
+                        99,
+                        0,
+                        &mut r_trav,
+                        &mut noop_w,
+                    ) == Some(0)
+                    {
+                        rejected += 1;
+                    }
+                }
+
+                // 2. Live Ring-0 TripleFault & UnmappedEptViolation + instant 100% arena & lock revoke!
+                let arena_baseline = mem::vm_arena_used_bytes();
+                let res_tf =
+                    run_single_rogue_clone_c(caps, RogueCrashMode::TripleFault, arena_baseline);
+                let res_ept = run_single_rogue_clone_c(
+                    caps,
+                    RogueCrashMode::UnmappedEptViolation,
+                    arena_baseline,
+                );
+                let revoke_rec = hub.lock().revoke_container(VTX_P23_ROGUE_CONTAINER_ID);
+                let arena_after_rogue = mem::vm_arena_used_bytes();
+
+                rogue_done_gate.store(true, Ordering::Release);
+
+                match (res_tf, res_ept) {
+                    (Ok((tf_ok, d0)), Ok((ept_ok, d1))) => {
+                        let peak_delta = d0.max(d1);
+                        let leaked = arena_after_rogue.saturating_sub(arena_baseline);
+                        let reclaimed_bytes = peak_delta.saturating_sub(leaked);
+                        *rogue_out.lock() = Some(Phase23RogueOut {
+                            malformed_vmcalls_rejected: rejected,
+                            triple_fault_trapped: tf_ok,
+                            ept_violation_trapped: ept_ok,
+                            locks_revoked: revoke_rec.storage_claims_revoked,
+                            peak_delta: peak_delta as u64,
+                            reclaimed_bytes: reclaimed_bytes as u64,
+                            err: None,
+                        });
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        abort_all.store(true, Ordering::Release);
+                        *rogue_out.lock() = Some(Phase23RogueOut {
+                            malformed_vmcalls_rejected: rejected,
+                            triple_fault_trapped: false,
+                            ept_violation_trapped: false,
+                            locks_revoked: revoke_rec.storage_claims_revoked,
+                            peak_delta: 0,
+                            reclaimed_bytes: 0,
+                            err: Some(e),
+                        });
+                    }
+                }
+            }
+        });
+
+        let lo = linux_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 23 Linux outcome missing"))?;
+        if let Some(err) = lo.err {
+            return Err(format!("Phase 23 Linux Container 1 failed: {err}"));
+        }
+        let wo = ovmf_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 23 OVMF outcome missing"))?;
+        if let Some(err) = wo.err {
+            return Err(format!("Phase 23 OVMF Container 2 failed: {err}"));
+        }
+        let ro = rogue_out
+            .lock()
+            .take()
+            .ok_or_else(|| String::from("Phase 23 Rogue outcome missing"))?;
+        if let Some(err) = ro.err {
+            return Err(format!("Phase 23 Rogue Container 3 failed: {err}"));
+        }
+
+        // Authenticate CRNVTXH2 snapshot with zero-alloc verifier + exact roundtrip!
+        let (
+            storage_claim_write_read_ok,
+            storage_rename_fsync_receipt,
+            storage_traversal_denied,
+            clipboard_copy_ok,
+            clipboard_manual_denied_ok,
+            clipboard_approved_paste_ok,
+            vr_frame_seq,
+            vr_av_skew_us,
+            vr_left_crc,
+            vr_right_crc,
+            crnvtxh2_bytes,
+            crnvtxh2_noalloc_ok,
+        ) = {
+            let h = hub.lock();
+            let h2_blob = h.encode_crnvtxh2();
+            let h2_ok = verify_crnvtxh2_noalloc(&h2_blob).is_ok()
+                && VtxHostServicesHub::decode_crnvtxh2(&h2_blob).is_ok_and(|d| d == *h);
+            (
+                h.storage.file_bytes(VTX_P23_STOR_DST_PATH) == Some(VTX_P23_STOR_PAYLOAD)
+                    && h.storage.active_claim_count() == 0
+                    && h.storage.reads_ok >= 1
+                    && h.storage.writes_ok >= 1,
+                h.storage.last_fsync_receipt,
+                h.storage.ops_denied >= 1,
+                h.clip_intent.copies_ok >= 1,
+                h.clip_intent.pastes_denied >= 1,
+                h.clip_intent.pastes_ok >= 1,
+                h.vr_sync.last_frame_seq,
+                h.vr_sync.last_av_skew_us,
+                h.vr_sync.last_left_crc32,
+                h.vr_sync.last_right_crc32,
+                h2_blob.len(),
+                h2_ok,
+            )
+        };
+
+        // Verify BOTH reloaded bases remained 100% preserved bit-identically!
+        let mut l_sent = [0u8; 8];
+        let linux_base_preserved = linux_frames
+            .read_gpa(linux_reloaded.meta.checkpoint_buf_gpa, &mut l_sent)
+            && u64::from_le_bytes(l_sent) == VTX_P23_BASE_SENTINEL;
+        let mut w_sent = [0u8; 8];
+        let w_sent_ok = ovmf_frames.read_gpa(ovmf_reloaded.meta.work_buf_gpa, &mut w_sent)
+            && u64::from_le_bytes(w_sent) == VTX_ZYG2_BASE_SENTINEL;
+        let w_gop_after =
+            scan_fb_banner_crc_frames(&ovmf_frames, win_fb_start, ovmf_base.ovmf_vbe_width);
+        let ovmf_base_preserved = w_sent_ok && w_gop_after == ovmf_base.gop_crc_base;
+
+        drop(linux_frames);
+        drop(ovmf_frames);
+
+        let summary = VtxHostServicesDualOsSummary {
+            real_linux_present: linux_base.real_linux_present,
+            ovmf_present: ovmf_base.ovmf_present,
+            balloon_transfer_bytes: s1.balloon_transfer_bytes,
+            balloon_transfer_conserved_ok: s1.balloon_transfer_conserved_ok,
+            sound_pcm_crc32: s1.sound_pcm_crc32,
+            input_events_delivered: s1.input_events_delivered,
+            storage_claim_write_read_ok,
+            storage_rename_fsync_receipt,
+            storage_traversal_denied,
+            clipboard_copy_ok,
+            clipboard_manual_denied_ok,
+            clipboard_approved_paste_ok,
+            intent_delivered_to_ovmf_ok: wo.intent_ok,
+            vr_frame_seq,
+            vr_venus_fence: lo.venus_fence,
+            vr_av_skew_us,
+            vr_left_crc,
+            vr_right_crc,
+            crnvtxh2_noalloc_ok,
+            arena_bytes_mid: arena_bytes_mid as u64,
+            dual_os_simultaneous: dual_simultaneous.load(Ordering::Acquire),
+            linux_host_apic: lo.host_apic,
+            ovmf_host_apic: wo.host_apic,
+            linux_vpid: lo.vpid,
+            ovmf_vpid: wo.vpid,
+            linux_eptp: lo.eptp,
+            ovmf_eptp: wo.eptp,
+            linux_win_count: lo.win_count,
+            linux_ok: lo.ok,
+            ovmf_ok: wo.ok,
+            ovmf_pid: wo.pid,
+            rogue_malformed_vmcalls_rejected: ro.malformed_vmcalls_rejected,
+            rogue_triple_fault_trapped: ro.triple_fault_trapped,
+            rogue_ept_violation_trapped: ro.ept_violation_trapped,
+            rogue_locks_revoked: ro.locks_revoked,
+            rogue_arena_peak_delta: ro.peak_delta,
+            rogue_arena_reclaimed_bytes: ro.reclaimed_bytes,
+            linux_base_preserved,
+            ovmf_base_preserved,
+            arena_bytes_after: 0,
+        };
+        let extra = serde_json::json!({
+            "kernel_version": linux_base.kernel_version,
+            "online_cpus": linux_base.online_cpus,
+            "balloon_transfer_us": s1.transfer_us,
+            "crnvtxh2_bytes": crnvtxh2_bytes,
+            "linux_reload_us": linux_reload_us,
+            "ovmf_reload_us": ovmf_reload_us,
+            "linux_fork_us": lo.fork_us,
+            "ovmf_fork_us": wo.fork_us,
+            "linux_exec_us": lo.exec_us,
+            "ovmf_exec_us": wo.exec_us,
+            "ovmf_gop_crc": wo.gop_crc,
+        });
+        Ok((summary, extra))
+    })();
+
+    drop(linux_base);
+    drop(ovmf_base);
+
+    let (mut summary, extra) = match stage34 {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_host_services_dualos_err(true, err),
+            );
+        }
+    };
+    summary.arena_bytes_after = mem::vm_arena_used_bytes() as u64;
+    let ok = summary.passed();
+
+    let mut payload = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "real_linux_present": summary.real_linux_present,
+        "ovmf_present": summary.ovmf_present,
+        "balloon_transfer_bytes": summary.balloon_transfer_bytes,
+        "balloon_transfer_conserved_ok": summary.balloon_transfer_conserved_ok,
+        "sound_pcm_crc32": summary.sound_pcm_crc32,
+        "input_events_delivered": summary.input_events_delivered,
+        "storage_claim_write_read_ok": summary.storage_claim_write_read_ok,
+        "storage_rename_fsync_receipt": summary.storage_rename_fsync_receipt,
+        "storage_traversal_denied": summary.storage_traversal_denied,
+        "clipboard_copy_ok": summary.clipboard_copy_ok,
+        "clipboard_manual_denied_ok": summary.clipboard_manual_denied_ok,
+        "clipboard_approved_paste_ok": summary.clipboard_approved_paste_ok,
+        "intent_delivered_to_ovmf_ok": summary.intent_delivered_to_ovmf_ok,
+        "vr_frame_seq": summary.vr_frame_seq,
+        "vr_venus_fence": summary.vr_venus_fence,
+        "vr_av_skew_us": summary.vr_av_skew_us,
+        "vr_left_crc": summary.vr_left_crc,
+        "vr_right_crc": summary.vr_right_crc,
+        "crnvtxh2_noalloc_ok": summary.crnvtxh2_noalloc_ok,
+        "arena_bytes_mid": summary.arena_bytes_mid,
+    });
+    let payload2 = serde_json::json!({
+        "dual_os_simultaneous": summary.dual_os_simultaneous,
+        "linux_host_apic": summary.linux_host_apic,
+        "ovmf_host_apic": summary.ovmf_host_apic,
+        "linux_vpid": summary.linux_vpid,
+        "ovmf_vpid": summary.ovmf_vpid,
+        "linux_eptp": summary.linux_eptp,
+        "ovmf_eptp": summary.ovmf_eptp,
+        "linux_win_count": summary.linux_win_count,
+        "linux_ok": summary.linux_ok,
+        "ovmf_ok": summary.ovmf_ok,
+        "ovmf_pid": summary.ovmf_pid,
+        "rogue_malformed_vmcalls_rejected": summary.rogue_malformed_vmcalls_rejected,
+        "rogue_triple_fault_trapped": summary.rogue_triple_fault_trapped,
+        "rogue_ept_violation_trapped": summary.rogue_ept_violation_trapped,
+        "rogue_locks_revoked": summary.rogue_locks_revoked,
+        "rogue_arena_peak_delta": summary.rogue_arena_peak_delta,
+        "rogue_arena_reclaimed_bytes": summary.rogue_arena_reclaimed_bytes,
+        "linux_base_preserved": summary.linux_base_preserved,
+        "ovmf_base_preserved": summary.ovmf_base_preserved,
+        "arena_bytes_after": summary.arena_bytes_after,
+        "error": if ok {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(String::from("Phase 23 host-services dual-OS invariant failed"))
+        },
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), payload2.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = payload.to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_host_services_dualos_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "dual_os_simultaneous": false,
+        "rogue_triple_fault_trapped": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

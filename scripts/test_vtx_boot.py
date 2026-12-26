@@ -1307,6 +1307,85 @@ def run_test(
                     flush=True,
                 )
 
+            # Verify POST /vm/vtx_host_services_dualos_probe (Phase 23: Full Host-Services VMCALL
+            # Suite [Storage/Clipboard/Intent/CranVR-Audio] + Dynamic 4 MiB Balloon Transfer +
+            # Simultaneous Real Linux 6.18.65 || Real 2-vCPU OVMF + Live Rogue Fault-Isolation!).
+            p23_code, raw_p23 = client.post_json("/vm/vtx_host_services_dualos_probe", {})
+            p23_resp = json.loads(raw_p23)
+            print(
+                f"POST /vm/vtx_host_services_dualos_probe -> HTTP {p23_code}: {json.dumps(p23_resp)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p23_code == 200, (p23_code, p23_resp)
+                assert p23_resp["supported"] is True, p23_resp
+                assert p23_resp["ok"] is True, p23_resp
+                assert p23_resp["balloon_transfer_bytes"] >= 4 * 1024 * 1024, p23_resp
+                assert p23_resp["balloon_transfer_conserved_ok"] is True, p23_resp
+                assert p23_resp["sound_pcm_crc32"] != 0, p23_resp
+                assert p23_resp["input_events_delivered"] >= 4, p23_resp
+                assert p23_resp["storage_claim_write_read_ok"] is True, p23_resp
+                assert p23_resp["storage_rename_fsync_receipt"] != 0, p23_resp
+                assert p23_resp["storage_traversal_denied"] is True, p23_resp
+                assert p23_resp["clipboard_copy_ok"] is True, p23_resp
+                assert p23_resp["clipboard_manual_denied_ok"] is True, p23_resp
+                assert p23_resp["clipboard_approved_paste_ok"] is True, p23_resp
+                assert p23_resp["intent_delivered_to_ovmf_ok"] is True, p23_resp
+                assert p23_resp["vr_frame_seq"] >= 1, p23_resp
+                assert p23_resp["vr_venus_fence"] >= 1, p23_resp
+                assert p23_resp["vr_av_skew_us"] <= 8_000, p23_resp
+                assert p23_resp["vr_left_crc"] != 0, p23_resp
+                assert p23_resp["vr_right_crc"] != 0, p23_resp
+                assert p23_resp["vr_left_crc"] != p23_resp["vr_right_crc"], p23_resp
+                assert p23_resp["crnvtxh2_noalloc_ok"] is True, p23_resp
+                assert p23_resp["arena_bytes_mid"] == 0, p23_resp
+                assert p23_resp["dual_os_simultaneous"] is True, p23_resp
+                assert p23_resp["linux_host_apic"] != p23_resp["ovmf_host_apic"], p23_resp
+                assert p23_resp["linux_vpid"] != p23_resp["ovmf_vpid"], p23_resp
+                assert p23_resp["linux_eptp"] != p23_resp["ovmf_eptp"], p23_resp
+                assert p23_resp["linux_win_count"] >= 2, p23_resp
+                assert p23_resp["linux_ok"] is True, p23_resp
+                assert p23_resp["ovmf_ok"] is True, p23_resp
+                assert p23_resp["ovmf_pid"] == 4001, p23_resp
+                assert p23_resp["rogue_malformed_vmcalls_rejected"] >= 4, p23_resp
+                assert p23_resp["rogue_triple_fault_trapped"] is True, p23_resp
+                assert p23_resp["rogue_ept_violation_trapped"] is True, p23_resp
+                assert p23_resp["rogue_locks_revoked"] >= 1, p23_resp
+                assert p23_resp["rogue_arena_peak_delta"] >= 2 * 1024 * 1024, p23_resp
+                assert (
+                    p23_resp["rogue_arena_reclaimed_bytes"]
+                    == p23_resp["rogue_arena_peak_delta"]
+                ), p23_resp
+                assert p23_resp["linux_base_preserved"] is True, p23_resp
+                assert p23_resp["ovmf_base_preserved"] is True, p23_resp
+                assert p23_resp["arena_bytes_after"] == 0, p23_resp
+                print(
+                    f"PASS Intel VT-x Phase 23 Full Host-Services VMCALL Suite + Dual-OS + "
+                    f"Fault-Isolated Reclaim: real_linux={p23_resp['real_linux_present']} "
+                    f"ovmf={p23_resp['ovmf_present']} "
+                    f"balloon={p23_resp['balloon_transfer_bytes']//(1024*1024)}MiB/{p23_resp['balloon_transfer_us']}us "
+                    f"vr=(f{p23_resp['vr_venus_fence']},skew:{p23_resp['vr_av_skew_us']}us,"
+                    f"L:0x{p23_resp['vr_left_crc']:08x}/R:0x{p23_resp['vr_right_crc']:08x}) "
+                    f"dual=(linux:apic {p23_resp['linux_host_apic']}/{p23_resp['linux_fork_us']}us || "
+                    f"ovmf:apic {p23_resp['ovmf_host_apic']}/{p23_resp['ovmf_fork_us']}us,intent:True) "
+                    f"rogue=(rej:{p23_resp['rogue_malformed_vmcalls_rejected']},locks_rev:{p23_resp['rogue_locks_revoked']},"
+                    f"reclaimed:{p23_resp['rogue_arena_reclaimed_bytes']//(1024*1024)}MiB) "
+                    f"arena=(mid:{p23_resp['arena_bytes_mid']},after:{p23_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p23_code == 501, (p23_code, p23_resp)
+                assert p23_resp["supported"] is False, p23_resp
+                assert p23_resp["ok"] is False, p23_resp
+                assert isinstance(p23_resp["error"], str) and p23_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p23_resp
+                print(
+                    f"PASS Intel VT-x Phase 23 Host-Services+Dual-OS probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p23_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

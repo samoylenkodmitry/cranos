@@ -5,8 +5,13 @@ use crate::{
     app_window::{AppWindow, first_place},
     build_service, cpu, elf_loader, sandbox,
 };
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use cranos_runtime::application::{Content, Package, Session};
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    write_app_open_tag_into, write_removed_app_msg_into, write_rust_app_build_detail_into,
+    write_rust_app_window_id_into,
+};
 use cranos_runtime::kernel_services_hotpath::{
     InteractiveAppReportView, write_interactive_app_report_into,
 };
@@ -51,7 +56,11 @@ impl Revision {
     fn invoke(&self, args: [u64; 4], buffer: &mut [u8]) -> Result<u64, String> {
         sandbox::exec_with_exchange(&self.bytes, &self.plan, args, buffer, 10)
             .map(|run| run.rax)
-            .map_err(|e| format!("{e:?}"))
+            .map_err(|e| {
+                let mut msg = String::with_capacity(32);
+                let _ = write!(msg, "{e:?}");
+                msg
+            })
     }
 }
 
@@ -147,6 +156,7 @@ pub fn restore() {
         }
     }
     if !list.is_empty() {
+        HAS_ANY.store(true, Ordering::Release);
         dirty();
     }
 }
@@ -356,12 +366,14 @@ impl App {
 }
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
+static HAS_ANY: AtomicBool = AtomicBool::new(false);
 static HAS_VISIBLE: AtomicBool = AtomicBool::new(false);
 static DIRTY: AtomicBool = AtomicBool::new(false);
 static REV: AtomicU64 = AtomicU64::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 
 fn sync_visible(list: &[App]) {
+    HAS_ANY.store(!list.is_empty(), Ordering::Release);
     HAS_VISIBLE.store(
         list.iter().any(|a| a.life.status().surface.is_some()),
         Ordering::Release,
@@ -569,7 +581,9 @@ pub fn action_with_input(
         list.remove(pos);
         sync_visible(&list);
         dirty();
-        return Ok(format!("removed {name}"));
+        let mut msg = String::with_capacity(8 + name.len());
+        write_removed_app_msg_into(&mut msg, name);
+        return Ok(msg);
     }
     let app = &mut list[pos];
     match action {
@@ -650,7 +664,28 @@ fn click(surface: u64, control: Control) {
 }
 
 pub fn entries() -> Vec<Entry> {
-    apps().iter().map(App::entry).collect()
+    if !HAS_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let list = apps();
+    let mut out = Vec::with_capacity(list.len());
+    for app in list.iter() {
+        out.push(app.entry());
+    }
+    out
+}
+
+fn launcher_items() -> Vec<(u64, String, bool)> {
+    if !HAS_ANY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let list = apps();
+    let mut out = Vec::with_capacity(list.len());
+    for app in list.iter() {
+        let status = app.life.status();
+        out.push((status.handle, app.name.clone(), status.surface.is_some()));
+    }
+    out
 }
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
@@ -689,9 +724,14 @@ fn bind_window(surface: u64, window: WindowState) {
 #[composable(no_skip)]
 pub fn Launcher(revision: u64) {
     let _ = revision;
-    for item in entries() {
-        let handle = item.status.handle;
-        ToggleButton(format!("app:open:{handle}"), item.name, item.status.surface.is_some(), move || {
+    let items = launcher_items();
+    if items.is_empty() {
+        return;
+    }
+    let mut tag = String::with_capacity(32);
+    for (handle, name, active) in items {
+        write_app_open_tag_into(&mut tag, handle);
+        ToggleButton(tag.clone(), name, active, move || {
             let _ = crate::applications::open(handle);
         });
     }
@@ -700,6 +740,9 @@ pub fn Launcher(revision: u64) {
 #[composable]
 pub fn Windows(revision: u64, front: Option<WindowState>) {
     let _ = revision;
+    if !HAS_VISIBLE.load(Ordering::Acquire) {
+        return;
+    }
     let views: Vec<_> = apps()
         .iter()
         .enumerate()
@@ -710,7 +753,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 index,
                 app.name.clone(),
                 r.build,
-                r.program.labels().to_vec(),
+                Rc::<[String]>::from(r.program.labels().to_vec().into_boxed_slice()),
                 app.session.view(now(), r.program.metadata()),
                 app.draft.clone(),
                 app.fault,
@@ -729,8 +772,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
             let place = first_place(88.0 + index as f32 * 36.0, 516.0, height);
             let window = rememberWindowStateAt(place.x, place.y, 516.0, height);
             bind_window(surface, window);
-            let labels = labels.clone();
-            let count = view.detail.clone();
+            let count = view.detail;
             let pending = draft.is_some();
             let status = if fault {
                 "Action failed"
@@ -739,7 +781,8 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
             } else {
                 view.status
             };
-            let save_label = if matches!(view.content, Content::Input(_)) {
+            let is_input = matches!(view.content, Content::Input(_));
+            let save_label = if is_input {
                 if saved { "Pinned" } else { "Pin" }
             } else if saved {
                 "Saved"
@@ -747,29 +790,27 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 "Save"
             };
             let active = view.active;
-            let content = &view.content;
-            let editor = if let Content::Input(text) = content {
-                let initial = draft.clone().unwrap_or_else(|| text.clone());
-                Some(
-                    remember(move || {
+            let (editor, display) = match view.content {
+                Content::Input(text) => {
+                    let initial = draft.unwrap_or(text);
+                    let field = remember(move || {
                         let state = TextFieldState::new(initial);
                         state.add_listener(move |value| draft_changed(surface, &value.text));
                         state
                     })
-                    .with(|v| v.clone()),
-                )
-            } else {
-                None
+                    .with(|v| v.clone());
+                    (Some(field), String::new())
+                }
+                Content::Display(text) => (None, text),
             };
-            let display = if let Content::Display(text) = content {
-                text.clone()
-            } else {
-                String::new()
-            };
+            let mut id = String::with_capacity(7 + name.len());
+            write_rust_app_window_id_into(&mut id, &name);
+            let mut detail = String::with_capacity(26);
+            write_rust_app_build_detail_into(&mut detail, build);
             let frame = AppWindow {
-                id: format!("Rust / {name}"),
-                title: name.clone(),
-                detail: format!("Build {build}"),
+                id,
+                title: name,
+                detail,
                 state: window,
                 active: front == Some(window),
                 limits: None,
@@ -792,7 +833,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                 },
                 move || {
                     let (editor, display) = (editor.clone(), display.clone());
-                    let (count, labels) = (count.clone(), labels.clone());
+                    let (count, labels) = (count.clone(), Rc::clone(&labels));
                     Column(
                         Modifier::empty().fill_max_size().padding(space::L),
                         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::M)),
@@ -827,7 +868,7 @@ pub fn Windows(revision: u64, front: Option<WindowState>) {
                                     Text(count.clone(), Modifier::empty(), text(p.label, size::BODY));
                                 },
                             );
-                            let labels = labels.clone();
+                            let labels = Rc::clone(&labels);
                             let editor = editor.clone();
                             Row(
                                 Modifier::empty().fill_max_width(),

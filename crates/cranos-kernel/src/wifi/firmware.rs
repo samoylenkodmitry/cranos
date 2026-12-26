@@ -1,10 +1,15 @@
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    IWL_CPU1_CPU2_SEPARATOR_SECTION, IWL_PAGING_SEPARATOR_SECTION, IWL_TLV_CMD_VERSIONS,
+    IWL_TLV_SEC_RT, scan_iwl_tlv_summary, write_iwl_source_name_into,
+    write_iwl_tlv_scan_error_into, write_lossy_utf8_into,
+};
 use cranos_runtime::kernel_io_drivers_hotpath::{
-    for_each_iwl_tlv, format_fw_candidate_path_into, validate_iwl_tlv_header, write_fw_version_into,
+    for_each_iwl_tlv, format_fw_candidate_path_into, write_fw_version_into,
 };
 
 use crate::{ext4, fat32};
@@ -12,16 +17,11 @@ use crate::{ext4, fat32};
 const MAX_FIRMWARE_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 
-pub const CPU1_CPU2_SEPARATOR_SECTION: u32 = 0xFFFF_CCCC;
-pub const PAGING_SEPARATOR_SECTION: u32 = 0xAAAA_BBBB;
+pub const CPU1_CPU2_SEPARATOR_SECTION: u32 = IWL_CPU1_CPU2_SEPARATOR_SECTION;
+pub const PAGING_SEPARATOR_SECTION: u32 = IWL_PAGING_SEPARATOR_SECTION;
 
-const TLV_SEC_RT: u32 = 19;
-const TLV_PHY_SKU: u32 = 23;
-const TLV_API_CHANGES_SET: u32 = 29;
-const TLV_ENABLED_CAPABILITIES: u32 = 30;
-const TLV_N_SCAN_CHANNELS: u32 = 31;
-const TLV_FW_VERSION: u32 = 36;
-const TLV_CMD_VERSIONS: u32 = 48;
+const TLV_SEC_RT: u32 = IWL_TLV_SEC_RT;
+const TLV_CMD_VERSIONS: u32 = IWL_TLV_CMD_VERSIONS;
 
 pub const API_WIFI_MCC_UPDATE: usize = 9;
 pub const API_SCAN_EXT_CHAN_VER: usize = 58;
@@ -83,6 +83,12 @@ const EXT4_FIRMWARE_DIRS: &[&str] = &[
     "/lib/firmware",
 ];
 
+fn write_zstd_err(stage: &str, err: impl core::fmt::Debug) -> String {
+    let mut out = String::with_capacity(48);
+    let _ = write!(out, "zstd {stage} failed: {err:?}");
+    out
+}
+
 fn read_candidate_source() -> Option<CandidateFirmware> {
     let mut path_buf = [0u8; 128];
     for base in AX200_CANDIDATE_NAMES {
@@ -91,8 +97,7 @@ fn read_candidate_source() -> Option<CandidateFirmware> {
                 && let Ok(compressed) = ext4::read_file_all(ext4_zst, MAX_FIRMWARE_FILE_BYTES)
             {
                 let mut source_name = String::with_capacity(base.len() + 4);
-                source_name.push_str(base);
-                source_name.push_str(".zst");
+                write_iwl_source_name_into(&mut source_name, base, true);
                 return Some(CandidateFirmware::Compressed {
                     source_name,
                     data: compressed,
@@ -123,8 +128,7 @@ fn read_candidate_source() -> Option<CandidateFirmware> {
             && let Ok(compressed) = fat32::read_file(esp_zst, MAX_FIRMWARE_FILE_BYTES)
         {
             let mut source_name = String::with_capacity(base.len() + 4);
-            source_name.push_str(base);
-            source_name.push_str(".zst");
+            write_iwl_source_name_into(&mut source_name, base, true);
             return Some(CandidateFirmware::Compressed {
                 source_name,
                 data: compressed,
@@ -195,8 +199,7 @@ impl IncrementalFirmwareLoader {
                 Some(CandidateFirmware::Compressed { source_name, data }) => {
                     let mut dec = ruzstd::decoding::FrameDecoder::new();
                     let mut src = data.as_slice();
-                    dec.init(&mut src)
-                        .map_err(|e| format!("zstd init failed: {e:?}"))?;
+                    dec.init(&mut src).map_err(|e| write_zstd_err("init", e))?;
                     let cursor = data.len() - src.len();
                     let out = Vec::with_capacity((data.len() * 3).min(MAX_DECOMPRESSED_BYTES));
                     let scratch = vec![0u8; 65536];
@@ -238,13 +241,13 @@ impl IncrementalFirmwareLoader {
                             &mut src,
                             ruzstd::decoding::BlockDecodingStrategy::UptoBytes(65536),
                         )
-                        .map_err(|e| format!("zstd decode failed: {e:?}"))?;
+                        .map_err(|e| write_zstd_err("decode", e))?;
                         cursor = compressed.len() - src.len();
                     }
                     while dec.can_collect() > 0 {
                         let want = dec.can_collect().min(scratch.len());
                         let got = ruzstd::io_nostd::Read::read(&mut dec, &mut scratch[..want])
-                            .map_err(|e| format!("zstd read failed: {e:?}"))?;
+                            .map_err(|e| write_zstd_err("read", e))?;
                         if got == 0 {
                             break;
                         }
@@ -276,17 +279,16 @@ impl IncrementalFirmwareLoader {
 }
 
 pub fn parse_tlv_firmware(source_name: String, raw: &[u8]) -> Result<ParsedFirmware, String> {
-    let human_bytes = validate_iwl_tlv_header(raw).map_err(String::from)?;
+    let summary = scan_iwl_tlv_summary(raw).map_err(|err| {
+        let mut msg = String::with_capacity(64);
+        write_iwl_tlv_scan_error_into(&mut msg, err);
+        msg
+    })?;
 
-    let mut phy_sku = 0u32;
-    let mut n_scan_channels = 67u32;
-    let mut ucode_api = [0u32; 4];
-    let mut enabled_capa = [0u32; 4];
-    let mut cmd_versions = Vec::new();
-    let mut fw_version_triplet: Option<(u32, u32, u32)> = None;
-    let mut lmac_sections = Vec::new();
-    let mut umac_sections = Vec::new();
-    let mut paging_sections = Vec::new();
+    let mut cmd_versions = Vec::with_capacity(summary.cmd_ver_count);
+    let mut lmac_sections = Vec::with_capacity(summary.lmac_count);
+    let mut umac_sections = Vec::with_capacity(summary.umac_count);
+    let mut paging_sections = Vec::with_capacity(summary.paging_count);
     let mut phase = 0u8;
 
     for_each_iwl_tlv(raw, |tlv_type, body| match tlv_type {
@@ -308,40 +310,8 @@ pub fn parse_tlv_firmware(source_name: String, raw: &[u8]) -> Result<ParsedFirmw
                 }
             }
         }
-        TLV_PHY_SKU if body.len() >= 4 => {
-            phy_sku = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-        }
-        TLV_FW_VERSION if body.len() >= 12 => {
-            let maj = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-            let min = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-            let api = u32::from_le_bytes([body[8], body[9], body[10], body[11]]);
-            if maj != 0 {
-                fw_version_triplet = Some((maj, min, api));
-            }
-        }
-        TLV_N_SCAN_CHANNELS if body.len() >= 4 => {
-            let n = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
-            if (1..=67).contains(&n) {
-                n_scan_channels = n;
-            }
-        }
-        TLV_API_CHANGES_SET if body.len() >= 8 => {
-            let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-            let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-            if idx < ucode_api.len() {
-                ucode_api[idx] |= bits;
-            }
-        }
-        TLV_ENABLED_CAPABILITIES if body.len() >= 8 => {
-            let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]) as usize;
-            let bits = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
-            if idx < enabled_capa.len() {
-                enabled_capa[idx] |= bits;
-            }
-        }
         TLV_CMD_VERSIONS => {
             let (chunks, _) = body.as_chunks::<4>();
-            cmd_versions.reserve(chunks.len());
             for chunk in chunks {
                 cmd_versions.push(FwCmdVersion {
                     cmd: chunk[0],
@@ -353,30 +323,39 @@ pub fn parse_tlv_firmware(source_name: String, raw: &[u8]) -> Result<ParsedFirmw
         }
         _ => {}
     })
-    .map_err(|(tlv_type, tlv_len)| format!("truncated TLV type={tlv_type} len={tlv_len}"))?;
+    .map_err(|(tlv_type, tlv_len)| {
+        let mut msg = String::with_capacity(64);
+        write_iwl_tlv_scan_error_into(
+            &mut msg,
+            cranos_runtime::kernel_desktop_reg_wififw_hotpath::IwlTlvScanError::TruncatedTlv {
+                tlv_type,
+                tlv_len,
+            },
+        );
+        msg
+    })?;
 
-    if lmac_sections.is_empty() || umac_sections.is_empty() {
-        return Err(String::from("firmware missing LMAC or UMAC image sections"));
-    }
-
-    let fw_version_str = if let Some((maj, min, api)) = fw_version_triplet {
+    let fw_version_str = if let Some((maj, min, api)) = summary.fw_version_triplet {
         let mut s = String::with_capacity(32);
         let _ = write_fw_version_into(&mut s, maj, min, api);
         s
     } else {
-        String::from(String::from_utf8_lossy(human_bytes).as_ref())
+        let human_bytes = &raw[8..summary.human_version_end];
+        let mut s = String::with_capacity(human_bytes.len());
+        write_lossy_utf8_into(&mut s, human_bytes);
+        s
     };
 
     Ok(ParsedFirmware {
         source_name,
         version_str: fw_version_str,
-        phy_sku,
-        n_scan_channels,
+        phy_sku: summary.phy_sku,
+        n_scan_channels: summary.n_scan_channels,
         lmac_sections,
         umac_sections,
         paging_sections,
-        ucode_api,
-        enabled_capa,
+        ucode_api: summary.ucode_api,
+        enabled_capa: summary.enabled_capa,
         cmd_versions,
     })
 }

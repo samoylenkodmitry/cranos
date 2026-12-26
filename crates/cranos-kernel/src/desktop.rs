@@ -8,6 +8,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use cranos_runtime::desktop_host_openai_hotpath::{
     load_limited_lines_into, parse_app_id_index, parse_snap_zone_index,
@@ -15,9 +16,12 @@ use cranos_runtime::desktop_host_openai_hotpath::{
     write_ring3_ok_into, write_terminal_ls_entry_into,
 };
 use cranos_runtime::kernel_aux_hotpath::contains_ascii_ignore_case;
-use cranos_runtime::openai_sse::{
-    push_i32_dec, push_json_escape_loose, push_u64_dec, write_desktop_window_json_into,
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    DesktopGpuLabel, DesktopStatePrefixView, TerminalSysInfoView,
+    write_desktop_state_prefix_json_into, write_desktop_state_suffix_json_into,
+    write_terminal_sys_info_into,
 };
+use cranos_runtime::openai_sse::{push_u64_dec, write_desktop_window_json_into};
 use cranos_runtime::session_end::Goal;
 use cranos_runtime::system_config::BootApp;
 use cranos_runtime::user_message::NetFailure;
@@ -1259,11 +1263,15 @@ impl TerminalUiState {
     }
 
     pub fn push(&mut self, kind: u8, text: String) {
-        for ln in text.lines() {
-            self.lines.push(TermLine {
-                text: String::from(ln),
-                kind,
-            });
+        if !text.is_empty() && !text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+            self.lines.push(TermLine { text, kind });
+        } else {
+            for ln in text.lines() {
+                self.lines.push(TermLine {
+                    text: String::from(ln),
+                    kind,
+                });
+            }
         }
         if self.lines.len() > 240 {
             let drop_n = self.lines.len() - 240;
@@ -1474,7 +1482,21 @@ pub fn is_any_dir(path: &str) -> bool {
     list_any_dir(p).is_ok()
 }
 
-pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
+const fn desktop_gpu_label_kind(gpu: crate::gpu_status::GpuStatus) -> DesktopGpuLabel {
+    use crate::gpu_status::GpuStatus;
+    match gpu {
+        GpuStatus::Idle => DesktopGpuLabel::Idle,
+        GpuStatus::Native => DesktopGpuLabel::Native,
+        GpuStatus::Starting => DesktopGpuLabel::Starting,
+        GpuStatus::Venus(n) => DesktopGpuLabel::Venus(n),
+        GpuStatus::Stopping => DesktopGpuLabel::Stopping,
+        GpuStatus::Failed => DesktopGpuLabel::Failed,
+        GpuStatus::Quarantined => DesktopGpuLabel::Quarantined,
+    }
+}
+
+/// Formats the `/desktop` JSON state directly into `out` reusing any existing capacity.
+pub fn format_desktop_state_json_into(s: &crate::ui::UiShared, out: &mut String) {
     let d = &s.desktop;
     let lay = match d.layout {
         LayoutMode::Floating => "floating",
@@ -1488,54 +1510,27 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
         .display_text(wifi_live.as_live_status())
         .unwrap_or_default();
 
-    let mut out = String::with_capacity(2048);
-    out.push_str("{\"ok\":true,\"layout\":\"");
-    out.push_str(lay);
-    out.push_str("\",\"workspace\":");
-    push_u64_dec(&mut out, (d.active_ws + 1) as u64);
-    out.push_str(",\"focused\":\"");
-    out.push_str(foc);
-    out.push_str("\",\"active_input\":\"");
-    out.push_str(d.active_input.as_str());
-    out.push_str("\",\"wifi_form\":{\"ssid\":\"");
-    push_json_escape_loose(&mut out, &wifi_snap.ssid_input);
-    out.push_str("\",\"passphrase_len\":");
-    push_u64_dec(&mut out, wifi_snap.passphrase_len as u64);
-    out.push_str(",\"notice\":\"");
-    push_json_escape_loose(&mut out, &wifi_notice);
-    out.push_str("\"},\"models_scanned\":");
-    out.push_str(if s.models_scanned { "true" } else { "false" });
-    out.push_str(",\"launcher\":");
-    out.push_str(if d.launcher.is_some() { "true" } else { "false" });
-    out.push_str(",\"launcher_query\":\"");
-    push_json_escape_loose(&mut out, d.launcher.as_ref().map_or("", |l| &l.query));
-    out.push_str("\",\"power_menu\":");
-    out.push_str(if d.power_menu_open { "true" } else { "false" });
-    out.push_str(",\"clipboard_open\":");
-    out.push_str(if d.clipboard_open { "true" } else { "false" });
-    out.push_str(",\"clock\":\"");
-    push_json_escape_loose(&mut out, &d.clock_text);
-    out.push_str("\",\"calendar\":\"");
-    if let Some(page) = d.calendar {
-        out.push_str(&page.title());
-    }
-    out.push_str("\",\"keyboard_layout\":\"");
-    out.push_str(d.keyboard.layout.id());
-    out.push_str("\",\"caps_lock\":");
-    out.push_str(if d.keyboard.caps_lock { "true" } else { "false" });
-    out.push_str(",\"context_menu\":");
-    if let Some((cx, cy)) = d.context_menu {
-        out.push_str("{\"x\":");
-        push_i32_dec(&mut out, cx as i32);
-        out.push_str(",\"y\":");
-        push_i32_dec(&mut out, cy as i32);
-        out.push('}');
-    } else {
-        out.push_str("null");
-    }
-    out.push_str(",\"gpu_label\":\"");
-    out.push_str(&d.gpu.label());
-    out.push_str("\",\"dock_apps\":[\"launcher\"");
+    let prefix = DesktopStatePrefixView {
+        layout: lay,
+        workspace_1based: d.active_ws + 1,
+        focused: foc,
+        active_input: d.active_input.as_str(),
+        wifi_ssid: &wifi_snap.ssid_input,
+        wifi_passphrase_len: wifi_snap.passphrase_len,
+        wifi_notice: &wifi_notice,
+        models_scanned: s.models_scanned,
+        launcher_open: d.launcher.is_some(),
+        launcher_query: d.launcher.as_ref().map_or("", |l| l.query.as_str()),
+        power_menu_open: d.power_menu_open,
+        clipboard_open: d.clipboard_open,
+        clock_text: &d.clock_text,
+        calendar: d.calendar.map(|page| (page.year, page.month)),
+        keyboard_layout: d.keyboard.layout.id(),
+        caps_lock: d.keyboard.caps_lock,
+        context_menu: d.context_menu.map(|(cx, cy)| (cx as i32, cy as i32)),
+        gpu: desktop_gpu_label_kind(d.gpu),
+    };
+    write_desktop_state_prefix_json_into(out, &prefix);
     for name in crate::dock_ui::program_names(d) {
         out.push_str(",\"");
         out.push_str(&name);
@@ -1557,7 +1552,7 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
             out.push(',');
         }
         write_desktop_window_json_into(
-            &mut out,
+            out,
             id.dock_label_lower(),
             w.workspace + 1,
             w.open,
@@ -1571,44 +1566,25 @@ pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
     }
     let ps = crate::fb::ui_present_stats();
     let (v2_foc_id, managed_rows, dock_task_rows) = crate::live_window::v2_desktop_state_json();
-    out.push_str("],\"focused_window_id\":");
-    match v2_foc_id.or_else(|| d.focused().map(|id| id.index() as u64 + 1)) {
-        Some(id) => push_u64_dec(&mut out, id),
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"recovery_desktop\":");
-    out.push_str(if crate::win_agent_host::recovery_desktop_active() {
-        "true"
-    } else {
-        "false"
-    });
-    out.push_str(",\"managed_windows\":[");
-    for (i, row) in managed_rows.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(row);
-    }
-    out.push_str("],\"dock_tasks\":[");
-    for (i, row) in dock_task_rows.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(row);
-    }
-    out.push_str("],\"ui_present\":{\"mode\":\"");
-    out.push_str(ps.mode);
-    out.push_str("\",\"last_us\":");
-    push_u64_dec(&mut out, ps.last_us);
-    out.push_str(",\"avg_us\":");
-    push_u64_dec(&mut out, ps.avg_us);
-    out.push_str(",\"gpu_blits\":");
-    push_u64_dec(&mut out, ps.gpu_blits);
-    out.push_str(",\"cpu_blits\":");
-    push_u64_dec(&mut out, ps.cpu_blits);
-    out.push_str(",\"total_bytes\":");
-    push_u64_dec(&mut out, ps.total_bytes);
-    out.push_str("}}\n");
+    let focused_window_id = v2_foc_id.or_else(|| d.focused().map(|id| id.index() as u64 + 1));
+    write_desktop_state_suffix_json_into(
+        out,
+        focused_window_id,
+        crate::win_agent_host::recovery_desktop_active(),
+        &managed_rows,
+        &dock_task_rows,
+        ps.mode,
+        ps.last_us,
+        ps.avg_us,
+        ps.gpu_blits,
+        ps.cpu_blits,
+        ps.total_bytes,
+    );
+}
+
+pub fn format_desktop_state_json(s: &crate::ui::UiShared) -> String {
+    let mut out = String::with_capacity(2048);
+    format_desktop_state_json_into(s, &mut out);
     out
 }
 
@@ -1738,26 +1714,27 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
     if trimmed.eq_ignore_ascii_case("sys") {
         let p = crate::power::snapshot();
         let m = crate::mem::stats();
-        return (
-            2,
-            alloc::format!(
-                "{} | CPU {}c | RAM {} MiB (used {} MiB, arena {}/{} MiB) | NVMe {} | SATA: {} | Kiwix: {} | temp CPU={:?}C GPU={:?}C | {}",
-                crate::RELEASE,
-                crate::smp::physical_cores(),
-                m.total_bytes / (1024 * 1024),
-                m.allocated_bytes / (1024 * 1024),
-                m.model_arena_used / (1024 * 1024),
-                m.model_arena_cap / (1024 * 1024),
-                crate::nvme::disk_count(),
-                crate::ahci::summary_line(),
-                crate::zim::archive_count(),
-                p.temp_c,
-                p.gpu_temp_c,
-                crate::net::summary_line(),
-            ),
-            false,
-            false,
+        let ahci_summary = crate::ahci::summary_line();
+        let net_summary = crate::net::summary_line();
+        let view = TerminalSysInfoView {
+            release: crate::RELEASE,
+            physical_cores: crate::smp::physical_cores(),
+            total_bytes: m.total_bytes as u64,
+            allocated_bytes: m.allocated_bytes as u64,
+            model_arena_used: m.model_arena_used as u64,
+            model_arena_cap: m.model_arena_cap as u64,
+            nvme_disks: crate::nvme::disk_count(),
+            ahci_summary: &ahci_summary,
+            zim_archives: crate::zim::archive_count(),
+            cpu_temp_c: p.temp_c.map(i32::from),
+            gpu_temp_c: p.gpu_temp_c.map(i32::from),
+            net_summary: &net_summary,
+        };
+        let mut out = String::with_capacity(
+            160 + view.release.len() + view.ahci_summary.len() + view.net_summary.len(),
         );
+        write_terminal_sys_info_into(&mut out, &view);
+        return (2, out, false, false);
     }
     if trimmed.eq_ignore_ascii_case("smart") {
         let mut s = crate::nvme::smart_and_gpt_report();
@@ -1807,7 +1784,11 @@ pub fn exec_terminal(cmd: &str) -> (u8, String, bool, bool) {
                 write_ring3_ok_into(&mut out, ok.rax, ok.elapsed_ns);
                 (2, out, false, false)
             }
-            Err(e) => (3, alloc::format!("sandbox: {:?}", e), false, false),
+            Err(e) => {
+                let mut out = String::with_capacity(48);
+                let _ = write!(out, "sandbox: {e:?}");
+                (3, out, false, false)
+            }
         };
     }
     match crate::cranscript::run_script(trimmed, None) {

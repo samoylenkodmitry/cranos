@@ -20,8 +20,11 @@ use cranos_runtime::host_desktop::{
     TrackedWindow, WindowDescriptorRef, WindowIdentity, MAX_KEY_TEXT_BYTES, MAX_NOTIFY_BYTES,
     MAX_SNAPSHOT_BYTES, MOD_ALT, MOD_CTRL, MOD_SHIFT,
 };
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    CranvrKeySpec, DesktopBridgeStatusView, map_cranvr_keycode_spec,
+    write_desktop_bridge_status_json_into, write_linux_catalog_id_into,
+};
 use cranos_runtime::linux_app;
-use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::surface::Binding;
 
 use crate::desktop::{ALL_APPS, AppId, TOP_BAR_H, WinRect};
@@ -83,16 +86,16 @@ fn container_persistence(
 
 fn push_linux_catalog_id(idx: usize) -> String {
     let mut id = String::with_capacity(12);
-    id.push_str("linux:");
-    push_u64_dec(&mut id, idx as u64);
+    write_linux_catalog_id_into(&mut id, idx);
     id
 }
 
-fn build_container_catalog(
+fn append_container_catalog(
     entries: &[linux_app::Entry],
     live_surfaces: &[live_window::LiveSurfaceInfo],
-) -> Vec<CatalogItem> {
-    let mut items = Vec::with_capacity(entries.len());
+    items: &mut Vec<CatalogItem>,
+) {
+    items.reserve(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
         let persistence = container_persistence(entries, live_surfaces, idx, entry);
         let mut emitted = false;
@@ -124,7 +127,6 @@ fn build_container_catalog(
             });
         }
     }
-    items
 }
 
 /// Zero-allocation exact equality check between the live catalog inputs and `existing` so
@@ -194,6 +196,7 @@ fn catalog_matches_live(
 struct BspSyncScratch {
     visible: Vec<(AppId, WinRect)>,
     emitted_live: Vec<Binding>,
+    pending_drain: Vec<PendingBridgeAction>,
 }
 
 impl BspSyncScratch {
@@ -201,6 +204,7 @@ impl BspSyncScratch {
         Self {
             visible: Vec::new(),
             emitted_live: Vec::new(),
+            pending_drain: Vec::new(),
         }
     }
 }
@@ -358,32 +362,22 @@ pub fn status_json() -> String {
     let st = BRIDGE.lock();
     let grant = st.policy.active_grant().unwrap_or(0);
     let cursor = fb::cursor_snapshot();
+    let view = DesktopBridgeStatusView {
+        granted: grant != 0,
+        grant_id: grant,
+        content_seq: fb::content_seq(),
+        cursor_seq: cursor.seq,
+        windows: st.policy.windows().len(),
+        snapshots_served: st.snapshots_served,
+        snapshots_unchanged: st.snapshots_unchanged,
+        denied_calls: st.denied_calls,
+        mouse_packets: st.mouse_packets,
+        mouse_button_downs: st.mouse_button_downs,
+        mouse_button_ups: st.mouse_button_ups,
+        last_buttons: st.last_buttons,
+    };
     let mut out = String::with_capacity(280);
-    out.push_str("{\"granted\":");
-    out.push_str(if grant != 0 { "true" } else { "false" });
-    out.push_str(",\"grant_id\":");
-    push_u64_dec(&mut out, grant);
-    out.push_str(",\"content_seq\":");
-    push_u64_dec(&mut out, fb::content_seq());
-    out.push_str(",\"cursor_seq\":");
-    push_u64_dec(&mut out, cursor.seq);
-    out.push_str(",\"windows\":");
-    push_u64_dec(&mut out, st.policy.windows().len() as u64);
-    out.push_str(",\"snapshots_served\":");
-    push_u64_dec(&mut out, st.snapshots_served);
-    out.push_str(",\"snapshots_unchanged\":");
-    push_u64_dec(&mut out, st.snapshots_unchanged);
-    out.push_str(",\"denied_calls\":");
-    push_u64_dec(&mut out, st.denied_calls);
-    out.push_str(",\"mouse_packets\":");
-    push_u64_dec(&mut out, st.mouse_packets);
-    out.push_str(",\"mouse_button_downs\":");
-    push_u64_dec(&mut out, st.mouse_button_downs);
-    out.push_str(",\"mouse_button_ups\":");
-    push_u64_dec(&mut out, st.mouse_button_ups);
-    out.push_str(",\"last_buttons\":");
-    push_u64_dec(&mut out, st.last_buttons as u64);
-    out.push('}');
+    write_desktop_bridge_status_json_into(&mut out, &view);
     out
 }
 
@@ -403,12 +397,16 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
 
     let mut changed = false;
     if has_pending {
-        let pending: Vec<PendingBridgeAction> = {
-            let mut st = BRIDGE.lock();
-            core::mem::take(&mut st.pending)
+        let mut pending = {
+            let mut scratch = BSP_SCRATCH.lock();
+            core::mem::take(&mut scratch.pending_drain)
         };
+        {
+            let mut st = BRIDGE.lock();
+            core::mem::swap(&mut st.pending, &mut pending);
+        }
         let now = crate::cpu::now_nanos();
-        for action in pending {
+        for action in pending.drain(..) {
             match action {
                 PendingBridgeAction::FocusNative { app, open_gen } => {
                     let w = shared.desktop.windows[app.index()];
@@ -444,6 +442,7 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
                 }
             }
         }
+        BSP_SCRATCH.lock().pending_drain = pending;
     }
     if !grant_active {
         if changed {
@@ -544,21 +543,21 @@ pub fn sync_on_bsp(shared: &mut UiShared) -> bool {
     let mut st = BRIDGE.lock();
     st.policy.sync_windows_refs(descs.as_slice());
     if !catalog_matches_live(&st.catalog, native_open_mask, &entries, &live_surfaces) {
-        let mut catalog = Vec::with_capacity(ALL_APPS.len() - 1 + entries.len());
+        st.catalog.clear();
+        st.catalog.reserve(ALL_APPS.len() - 1 + entries.len());
         for app in ALL_APPS {
             if app == AppId::Guest {
                 continue;
             }
             let running = (native_open_mask & (1u32 << app.index())) != 0;
-            catalog.push(CatalogItem {
+            st.catalog.push(CatalogItem {
                 id: String::from(app.native_catalog_id()),
                 title: String::from(app.title()),
                 detail: String::from(app.summary()),
                 kind: CatalogKind::Native { running },
             });
         }
-        catalog.extend(build_container_catalog(&entries, &live_surfaces));
-        st.catalog = catalog;
+        append_container_catalog(&entries, &live_surfaces, &mut st.catalog);
     }
     drop(st);
     drop(descs);
@@ -1264,60 +1263,37 @@ fn char_to_keycode(ch: char) -> Option<KeyCode> {
 }
 
 fn map_cranvr_keycode(code: u16, shift: bool) -> Option<KeyCode> {
-    match code {
-        0..=25 => {
-            let base = if shift { b'A' } else { b'a' };
-            Some(KeyCode::Char((base + code as u8) as char))
-        }
-        26..=35 => {
-            const UNSHIFTED: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-            const SHIFTED: [char; 10] = [')', '!', '@', '#', '$', '%', '^', '&', '*', '('];
-            let idx = (code - 26) as usize;
-            Some(KeyCode::Char(if shift {
-                SHIFTED[idx]
-            } else {
-                UNSHIFTED[idx]
-            }))
-        }
-        36 => Some(KeyCode::Enter),
-        37 => Some(KeyCode::Tab),
-        38 => Some(KeyCode::Char(' ')),
-        39 => Some(KeyCode::Backspace),
-        40 => Some(KeyCode::Delete),
-        41 => Some(KeyCode::Escape),
-        42 => Some(KeyCode::Left),
-        43 => Some(KeyCode::Right),
-        44 => Some(KeyCode::Up),
-        45 => Some(KeyCode::Down),
-        46 => Some(KeyCode::Home),
-        47 => Some(KeyCode::End),
-        48 => Some(KeyCode::PageUp),
-        49 => Some(KeyCode::PageDown),
-        50 => Some(KeyCode::Char(if shift { '_' } else { '-' })),
-        51 => Some(KeyCode::Char(if shift { '+' } else { '=' })),
-        52 => Some(KeyCode::Char(if shift { '{' } else { '[' })),
-        53 => Some(KeyCode::Char(if shift { '}' } else { ']' })),
-        54 => Some(KeyCode::Char(if shift { '|' } else { '\\' })),
-        55 => Some(KeyCode::Char(if shift { ':' } else { ';' })),
-        56 => Some(KeyCode::Char(if shift { '"' } else { '\'' })),
-        57 => Some(KeyCode::Char(if shift { '~' } else { '`' })),
-        58 => Some(KeyCode::Char(if shift { '<' } else { ',' })),
-        59 => Some(KeyCode::Char(if shift { '>' } else { '.' })),
-        60 => Some(KeyCode::Char(if shift { '?' } else { '/' })),
-        61 => Some(KeyCode::F1),
-        62 => Some(KeyCode::F2),
-        63 => Some(KeyCode::F3),
-        64 => Some(KeyCode::F4),
-        65 => Some(KeyCode::F5),
-        66 => Some(KeyCode::F6),
-        67 => Some(KeyCode::F7),
-        68 => Some(KeyCode::F8),
-        69 => Some(KeyCode::F9),
-        70 => Some(KeyCode::F10),
-        71 => Some(KeyCode::F11),
-        72 => Some(KeyCode::F12),
-        73 => Some(KeyCode::F13),
-        74 => Some(KeyCode::PrintScreen),
-        _ => None,
-    }
+    Some(match map_cranvr_keycode_spec(code, shift)? {
+        CranvrKeySpec::Char(c) => KeyCode::Char(c),
+        CranvrKeySpec::Enter => KeyCode::Enter,
+        CranvrKeySpec::Tab => KeyCode::Tab,
+        CranvrKeySpec::Backspace => KeyCode::Backspace,
+        CranvrKeySpec::Delete => KeyCode::Delete,
+        CranvrKeySpec::Escape => KeyCode::Escape,
+        CranvrKeySpec::Left => KeyCode::Left,
+        CranvrKeySpec::Right => KeyCode::Right,
+        CranvrKeySpec::Up => KeyCode::Up,
+        CranvrKeySpec::Down => KeyCode::Down,
+        CranvrKeySpec::Home => KeyCode::Home,
+        CranvrKeySpec::End => KeyCode::End,
+        CranvrKeySpec::PageUp => KeyCode::PageUp,
+        CranvrKeySpec::PageDown => KeyCode::PageDown,
+        CranvrKeySpec::Func(n) => match n {
+            1 => KeyCode::F1,
+            2 => KeyCode::F2,
+            3 => KeyCode::F3,
+            4 => KeyCode::F4,
+            5 => KeyCode::F5,
+            6 => KeyCode::F6,
+            7 => KeyCode::F7,
+            8 => KeyCode::F8,
+            9 => KeyCode::F9,
+            10 => KeyCode::F10,
+            11 => KeyCode::F11,
+            12 => KeyCode::F12,
+            13 => KeyCode::F13,
+            _ => return None,
+        },
+        CranvrKeySpec::PrintScreen => KeyCode::PrintScreen,
+    })
 }

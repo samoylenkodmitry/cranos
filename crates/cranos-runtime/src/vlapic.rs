@@ -6,6 +6,8 @@
 //! shorthand destinations), and a TSC-backed Local APIC timer (one-shot & periodic modes)
 //! so each Linux vCPU runs independent high-resolution timers and low-exit SMP IPIs.
 
+#![forbid(unsafe_code)]
+
 /// First x2APIC MSR index (`IA32_X2APIC_APICID` is `0x802`).
 pub const X2APIC_MSR_BASE: u32 = 0x800;
 /// Last x2APIC MSR index (`IA32_X2APIC_SELF_IPI`).
@@ -120,13 +122,16 @@ impl VirtualLapic {
         self.timer_init = st.timer_init;
         self.timer_dcr = st.timer_dcr;
         self.timer_period_tsc = st.timer_period_tsc;
-        self.timer_deadline_tsc = (st.timer_remaining_tsc > 0)
-            .then(|| now_tsc.saturating_add(st.timer_remaining_tsc));
+        self.timer_deadline_tsc =
+            (st.timer_remaining_tsc > 0).then(|| now_tsc.saturating_add(st.timer_remaining_tsc));
         self.isr = st.isr;
     }
     /// The LAPIC of a guest that starts from a PC firmware.
     pub fn for_pc_firmware(apic_id: u8, tsc_hz: u64) -> Self {
-        Self { bus_hz: PC_LAPIC_BUS_HZ, ..Self::new(apic_id, tsc_hz) }
+        Self {
+            bus_hz: PC_LAPIC_BUS_HZ,
+            ..Self::new(apic_id, tsc_hz)
+        }
     }
 
     pub fn new(apic_id: u8, tsc_hz: u64) -> Self {
@@ -211,7 +216,9 @@ impl VirtualLapic {
 
     fn ticks_to_tsc(&self, ticks: u64) -> u64 {
         let div = self.timer_divisor();
-        let num = (ticks as u128).saturating_mul(div as u128).saturating_mul(self.tsc_hz as u128);
+        let num = (ticks as u128)
+            .saturating_mul(div as u128)
+            .saturating_mul(self.tsc_hz as u128);
         let cycles = num / (self.bus_hz as u128);
         (cycles as u64).max(1)
     }
@@ -310,11 +317,11 @@ impl VirtualLapic {
             0x0F0 => self.svr,
             0x100..=0x170 if (offset & 0xF) == 0 => {
                 let idx = ((offset - 0x100) >> 4) as usize;
-                ((self.isr[idx / 2] >> ((idx % 2) * 32)) & 0xFFFF_FFFF) as u32
+                ((self.isr[idx >> 1] >> ((idx & 1) << 5)) & 0xFFFF_FFFF) as u32
             }
             0x200..=0x270 if (offset & 0xF) == 0 => {
                 let idx = ((offset - 0x200) >> 4) as usize;
-                ((irr[idx / 2] >> ((idx % 2) * 32)) & 0xFFFF_FFFF) as u32
+                ((irr[idx >> 1] >> ((idx & 1) << 5)) & 0xFFFF_FFFF) as u32
             }
             0x300 => self.icr_lo & !(1 << 12), // Delivery status always Idle
             0x310 => self.icr_hi,
@@ -480,12 +487,14 @@ impl VirtualLapic {
     }
 
     /// Returns the highest-priority vector currently in service (`ISR`), if any.
+    #[inline]
     pub fn highest_isr(&self) -> Option<u8> {
         highest_bit(&self.isr)
     }
 
     /// Returns the highest-priority deliverable vector in `irr` whose priority class
     /// exceeds both `TPR` and the highest vector currently in `ISR`.
+    #[inline]
     pub fn select_deliverable(&self, irr: &[u64; 4]) -> Option<u8> {
         if !self.software_enabled() {
             return None;
@@ -505,6 +514,7 @@ impl VirtualLapic {
     }
 
     /// Records `vector` as in-service in `ISR` right as it is injected into `VMCB_EVENTINJ`.
+    #[inline]
     pub fn mark_in_service(&mut self, vector: u8) {
         let word = (vector >> 6) as usize;
         let bit = vector & 63;
@@ -512,6 +522,7 @@ impl VirtualLapic {
     }
 
     /// Clears the highest-priority in-service vector on an `EOI` (`0x0B0`) write.
+    #[inline]
     pub fn eoi(&mut self) {
         if let Some(vec) = self.highest_isr() {
             let word = (vec >> 6) as usize;
@@ -521,15 +532,19 @@ impl VirtualLapic {
     }
 }
 
-fn highest_bit(bits: &[u64; 4]) -> Option<u8> {
-    for word_idx in (0..4).rev() {
-        let w = bits[word_idx];
-        if w != 0 {
-            let bit = 63 - w.leading_zeros();
-            return Some(((word_idx as u32) * 64 + bit) as u8);
-        }
+#[inline]
+const fn highest_bit(bits: &[u64; 4]) -> Option<u8> {
+    if bits[3] != 0 {
+        Some((192 + (63 - bits[3].leading_zeros())) as u8)
+    } else if bits[2] != 0 {
+        Some((128 + (63 - bits[2].leading_zeros())) as u8)
+    } else if bits[1] != 0 {
+        Some((64 + (63 - bits[1].leading_zeros())) as u8)
+    } else if bits[0] != 0 {
+        Some((63 - bits[0].leading_zeros()) as u8)
+    } else {
+        None
     }
-    None
 }
 
 /// Converts remaining virtual LAPIC timer cycles into host LAPIC one-shot ticks capped at
@@ -573,7 +588,11 @@ pub const fn cpuid_x2apic_topology_leaf(
     vcpu_count: u8,
 ) -> (u32, u32, u32, u32) {
     let id = vcpu_id as u32;
-    let count = if vcpu_count == 0 { 1 } else { vcpu_count as u32 };
+    let count = if vcpu_count == 0 {
+        1
+    } else {
+        vcpu_count as u32
+    };
     match subleaf {
         0 => (0, 1, 1 << 8, id),
         1 => (3, count, (2 << 8) | 1, id),
@@ -749,7 +768,7 @@ impl VcpuHltController {
     }
 
     /// Evaluates pending `EVENTINJ` replay and virtual LAPIC interrupt delivery right
-    /// before `VMRUN`, reusing [`VirtualLapic::select_deliverable`].
+    /// before `VMRUN`, reusing [`VirtualLapic::select_deliverable`] semantics in a single bitscan.
     pub fn prepare_entry(
         &mut self,
         lapic: &mut VirtualLapic,
@@ -766,42 +785,54 @@ impl VcpuHltController {
             };
         }
 
-        if let Some(vec) = lapic.select_deliverable(irr) {
-            let if_enabled = (rflags & (1 << 9)) != 0;
-            let shadow_clear = (int_shadow & 1) == 0;
-            if if_enabled && shadow_clear {
-                let word = (vec >> 6) as usize;
-                let bit = vec & 63;
-                irr[word] &= !(1u64 << bit);
-                lapic.mark_in_service(vec);
-                self.wake_if_halted();
+        let top_irr = if lapic.software_enabled() {
+            highest_bit(irr).filter(|&v| v >= 0x10)
+        } else {
+            None
+        };
+        if let Some(vec) = top_irr {
+            let vec_prio = vec >> 4;
+            let tpr_prio = ((lapic.tpr & 0xFF) as u8) >> 4;
+            let isr_prio = lapic.highest_isr().map_or(0, |v| v >> 4);
+            if vec_prio > tpr_prio && vec_prio > isr_prio {
+                let if_enabled = (rflags & (1 << 9)) != 0;
+                let shadow_clear = (int_shadow & 1) == 0;
+                if if_enabled && shadow_clear {
+                    let word = (vec >> 6) as usize;
+                    let bit = vec & 63;
+                    irr[word] &= !(1u64 << bit);
+                    lapic.mark_in_service(vec);
+                    self.wake_if_halted();
+                    return VcpuEntryAction::Run {
+                        inject_vector: Some(vec),
+                        arm_vintr: None,
+                    };
+                }
+                if self.halted {
+                    return VcpuEntryAction::StayHalted;
+                }
                 return VcpuEntryAction::Run {
-                    inject_vector: Some(vec),
-                    arm_vintr: None,
+                    inject_vector: None,
+                    arm_vintr: Some((vec, true)),
                 };
             }
             if self.halted {
                 return VcpuEntryAction::StayHalted;
             }
+            if vec_prio > isr_prio {
+                return VcpuEntryAction::Run {
+                    inject_vector: None,
+                    arm_vintr: Some((vec, false)),
+                };
+            }
             return VcpuEntryAction::Run {
                 inject_vector: None,
-                arm_vintr: Some((vec, true)),
+                arm_vintr: None,
             };
         }
 
         if self.halted {
             return VcpuEntryAction::StayHalted;
-        }
-
-        if lapic.software_enabled()
-            && let Some(pending_vec) = highest_bit(irr)
-            && pending_vec >= 0x10
-            && (pending_vec >> 4) > (lapic.highest_isr().unwrap_or(0) >> 4)
-        {
-            return VcpuEntryAction::Run {
-                inject_vector: None,
-                arm_vintr: Some((pending_vec, false)),
-            };
         }
 
         VcpuEntryAction::Run {

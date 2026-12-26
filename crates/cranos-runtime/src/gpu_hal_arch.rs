@@ -776,192 +776,180 @@ impl QmdV03_00 {
         ])
     }
 
-    /// Sets inclusive multi-word bitfield `MW(hi:lo)` in `0..2048`.
-    pub fn set_bits(&mut self, hi: usize, lo: usize, val: u64) {
-        debug_assert!(lo <= hi && hi < 2048);
-        let width = hi - lo + 1;
-        let mut v = if width >= 64 {
-            val
-        } else {
-            val & ((1u64 << width) - 1)
-        };
-        let mut bit = lo;
-        let mut rem = width;
-        while rem > 0 {
-            let byte_idx = bit / 8;
-            let bit_off = bit % 8;
-            let take = rem.min(8 - bit_off);
-            let mask = (((1u16 << take) - 1) << bit_off) as u8;
-            self.bytes[byte_idx] = (self.bytes[byte_idx] & !mask) | (((v as u8) << bit_off) & mask);
-            v >>= take;
-            bit += take;
-            rem -= take;
-        }
-    }
-
     /// Reads inclusive multi-word bitfield `MW(hi:lo)` in `0..2048`.
     pub fn get_bits(&self, hi: usize, lo: usize) -> u64 {
         debug_assert!(lo <= hi && hi < 2048);
         let width = hi - lo + 1;
-        let mut out = 0u64;
-        let mut shift = 0usize;
-        let mut bit = lo;
-        let mut rem = width;
-        while rem > 0 {
-            let byte_idx = bit / 8;
-            let bit_off = bit % 8;
-            let take = rem.min(8 - bit_off);
-            let mask = ((1u16 << take) - 1) as u8;
-            let chunk = ((self.bytes[byte_idx] >> bit_off) & mask) as u64;
-            out |= chunk << shift;
-            shift += take;
-            bit += take;
-            rem -= take;
+        let qword = lo >> 6;
+        let bit_off = lo & 63;
+        let w0 = read_qmd_qword(&self.bytes, qword);
+        let raw = if bit_off + width <= 64 {
+            w0 >> bit_off
+        } else {
+            let w1 = read_qmd_qword(&self.bytes, qword + 1);
+            (w0 >> bit_off) | (w1 << (64 - bit_off))
+        };
+        if width >= 64 {
+            raw
+        } else {
+            raw & ((1u64 << width) - 1)
         }
-        out
     }
 
-    /// Validates `spec` fail-closed and encodes a hardware-ready 256-byte `QMD v03_00` descriptor.
-    pub fn encode(spec: &QmdV03_00Spec) -> Result<Self, HalError> {
+    /// Sets inclusive multi-word bitfield `MW(hi:lo)` in `0..2048`.
+    pub fn set_bits(&mut self, hi: usize, lo: usize, val: u64) {
+        debug_assert!(lo <= hi && hi < 2048);
+        let width = hi - lo + 1;
+        let mask = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        let v = val & mask;
+        let qword = lo >> 6;
+        let bit_off = lo & 63;
+        let mut w0 = read_qmd_qword(&self.bytes, qword);
+        w0 = (w0 & !(mask << bit_off)) | (v << bit_off);
+        write_qmd_qword(&mut self.bytes, qword, w0);
+        if bit_off + width > 64 {
+            let hi_shift = 64 - bit_off;
+            let hi_mask = mask >> hi_shift;
+            let mut w1 = read_qmd_qword(&self.bytes, qword + 1);
+            w1 = (w1 & !hi_mask) | (v >> hi_shift);
+            write_qmd_qword(&mut self.bytes, qword + 1, w1);
+        }
+    }
+
+    /// Validates `spec` fail-closed and encodes a hardware-ready 256-byte `QMD v03_00` descriptor
+    /// directly into `self` with aligned QWORD/DWORD writes and zero stack churn.
+    pub fn encode_into(&mut self, spec: &QmdV03_00Spec) -> Result<(), HalError> {
         let classes = validate_qmd_v3_spec(spec)?;
         let limits = spec
             .arch
             .limits()
             .ok_or(HalError::UnsupportedArch(spec.arch))?;
 
-        let mut q = Self::zeroed();
         let shmem_aligned = align_up_u32(spec.shared_mem_bytes, 128);
         let smem_cfg = smem_config_code(shmem_aligned);
         let prefetch_blocks =
             ((align_up_u64(spec.code_size_bytes.max(1) as u64, 256)) >> 8).min(0x1FF);
 
+        let mut words = [0u64; 32];
+
         // Scheduling, cache invalidation, and call/sampler flags.
-        q.set_bits(133, 128, 0x3F); // QMD_GROUP_ID
-        q.set_bits(134, 134, 1); // SM_GLOBAL_CACHING_ENABLE
-        q.set_bits(189, 189, 1); // INVALIDATE_SHADER_DATA_CACHE
-        q.set_bits(190, 190, 1); // INVALIDATE_INSTRUCTION_CACHE
-        q.set_bits(191, 191, 1); // INVALIDATE_SHADER_CONSTANT_CACHE
-        q.set_bits(287, 256, (spec.prog_va >> 8) & 0xFFFF_FFFF); // PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED
-        q.set_bits(369, 368, if spec.release0.is_some() { 1 } else { 3 }); // CWD_MEMBAR_TYPE
-        q.set_bits(378, 378, 1); // API_VISIBLE_CALL_LIMIT = NO_CHECK
-        q.set_bits(382, 382, 1); // SAMPLER_INDEX = VIA_HEADER_INDEX
+        words[2] = 0x7Fu64 | (0b111u64 << 61);
+        words[4] = (spec.prog_va >> 8) & 0xFFFF_FFFF;
+        words[5] = ((if spec.release0.is_some() { 1u64 } else { 3u64 }) << 48)
+            | (1u64 << 58)
+            | (1u64 << 62);
 
-        // CTA grid and thread block dimensions.
-        q.set_bits(415, 384, spec.grid[0] as u64); // CTA_RASTER_WIDTH
-        q.set_bits(431, 416, spec.grid[1] as u64); // CTA_RASTER_HEIGHT
-        q.set_bits(463, 448, spec.grid[2] as u64); // CTA_RASTER_DEPTH
-        q.set_bits(607, 592, spec.block[0] as u64); // CTA_THREAD_DIMENSION0
-        q.set_bits(623, 608, spec.block[1] as u64); // CTA_THREAD_DIMENSION1
-        q.set_bits(639, 624, spec.block[2] as u64); // CTA_THREAD_DIMENSION2
+        // CTA grid dimensions and dependent QMD pointer.
+        words[6] = (spec.grid[0] as u64) | ((spec.grid[1] as u64 & 0xFFFF) << 32);
+        let mut w7 = spec.grid[2] as u64 & 0xFFFF;
+        let mut w8 = ((shmem_aligned as u64 & 0x3_FFFF) << 32)
+            | ((u64::from(smem_cfg) & 0x3F) << 50)
+            | ((u64::from(limits.max_sm_config_shared_mem_code) & 0x3F) << 57);
+        if let Some(dep) = spec.dependent_qmd {
+            w7 |= ((dep.next_qmd_va >> 8) & 0xFFFF_FFFF) << 32;
+            w8 |= 1u64 | (((dep.action as u64) & 0x7) << 1) | (u64::from(dep.prefetch) << 4);
+        }
+        words[7] = w7;
+        words[8] = w8;
 
-        // Shared memory configuration, register count, barriers, and QMD v03_00 version.
-        q.set_bits(561, 544, shmem_aligned as u64); // SHARED_MEMORY_SIZE
-        q.set_bits(567, 562, smem_cfg as u64); // MIN_SM_CONFIG_SHARED_MEM_SIZE
-        q.set_bits(574, 569, limits.max_sm_config_shared_mem_code as u64); // MAX_SM_CONFIG_SHARED_MEM_SIZE
-        q.set_bits(579, 576, classes.qmd_minor as u64); // QMD_VERSION = 0
-        q.set_bits(583, 580, classes.qmd_major as u64); // QMD_MAJOR_VERSION = 3
-        q.set_bits(656, 648, spec.register_count as u64); // REGISTER_COUNT_V
-        q.set_bits(662, 657, smem_cfg as u64); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
-        q.set_bits(767, 763, (spec.barrier_count as u64).min(31)); // BARRIER_COUNT
+        // Version and CTA thread block dimensions.
+        words[9] = (u64::from(classes.qmd_minor) & 0xF)
+            | ((u64::from(classes.qmd_major) & 0xF) << 4)
+            | ((spec.block[0] as u64 & 0xFFFF) << 16)
+            | ((spec.block[1] as u64 & 0xFFFF) << 32)
+            | ((spec.block[2] as u64 & 0xFFFF) << 48);
 
-        // Constant buffers 0..8.
+        // Constant buffer valid bitmask, register count, and barrier count.
+        let mut cbuf_valid_mask = 0u8;
         for (bank, slot) in spec.constant_buffers.iter().enumerate() {
             let Some(cb) = slot else { continue };
-            q.set_bits(640 + bank, 640 + bank, 1); // CONSTANT_BUFFER_VALID(i)
-            let base = 1024 + bank * 64;
-            q.set_bits(base + 31, base, cb.gpu_va & 0xFFFF_FFFF); // ADDR_LOWER
-            q.set_bits(base + 48, base + 32, (cb.gpu_va >> 32) & 0x1_FFFF); // ADDR_UPPER (49b)
-            q.set_bits(base + 50, base + 50, if cb.invalidate { 1 } else { 0 }); // INVALIDATE
-            q.set_bits(base + 63, base + 51, ((cb.size_bytes >> 4) & 0x1FFF) as u64); // SIZE_SHIFTED4
+            cbuf_valid_mask |= 1u8 << bank;
+            words[16 + bank] = (cb.gpu_va & MAX_GPU_VA_49)
+                | (u64::from(cb.invalidate) << 50)
+                | ((u64::from((cb.size_bytes >> 4) & 0x1FFF)) << 51);
         }
+        words[10] = u64::from(cbuf_valid_mask)
+            | ((u64::from(spec.register_count) & 0x1FF) << 8)
+            | ((u64::from(smem_cfg) & 0x3F) << 17);
+        words[11] = ((spec.barrier_count as u64).min(31)) << 59;
 
         // Release0 completion semaphore.
         if let Some(rel) = spec.release0 {
-            q.set_bits(799, 768, rel.address & 0xFFFF_FFFF); // RELEASE0_ADDRESS_LOWER
-            q.set_bits(807, 800, (rel.address >> 32) & 0xFF); // RELEASE0_ADDRESS_UPPER (40b)
-            q.set_bits(819, 819, rel.membar as u64); // RELEASE0_MEMBAR_TYPE
-            q.set_bits(823, 823, 1); // RELEASE0_ENABLE
-            q.set_bits(831, 830, rel.structure_size as u64); // RELEASE0_STRUCTURE_SIZE
-            q.set_bits(863, 832, rel.payload & 0xFFFF_FFFF); // RELEASE0_PAYLOAD_LOWER
-            q.set_bits(895, 864, (rel.payload >> 32) & 0xFFFF_FFFF); // RELEASE0_PAYLOAD_UPPER
-        }
-
-        // Dependent QMD pointer chaining.
-        if let Some(dep) = spec.dependent_qmd {
-            q.set_bits(511, 480, (dep.next_qmd_va >> 8) & 0xFFFF_FFFF); // DEPENDENT_QMD0_POINTER
-            q.set_bits(512, 512, 1); // DEPENDENT_QMD0_ENABLE
-            q.set_bits(515, 513, dep.action as u64); // DEPENDENT_QMD0_ACTION
-            q.set_bits(516, 516, if dep.prefetch { 1 } else { 0 }); // DEPENDENT_QMD0_PREFETCH
+            words[12] = (rel.address & MAX_GPU_VA_40)
+                | ((rel.membar as u64 & 1) << 51)
+                | (1u64 << 55)
+                | (((rel.structure_size as u64) & 3) << 62);
+            words[13] = rel.payload;
         }
 
         // 49-bit program entry VA, local mem high size, prefetch upper/size, and DW51 SASS_VERSION.
-        q.set_bits(1567, 1536, spec.prog_va & 0xFFFF_FFFF); // PROGRAM_ADDRESS_LOWER
-        q.set_bits(1584, 1568, (spec.prog_va >> 32) & 0x1_FFFF); // PROGRAM_ADDRESS_UPPER
-        q.set_bits(1623, 1600, spec.local_mem_high_bytes as u64); // SHADER_LOCAL_MEMORY_HIGH_SIZE
-        q.set_bits(1640, 1632, (spec.prog_va >> 40) & 0x1FF); // PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED
-        q.set_bits(1649, 1641, prefetch_blocks); // PROGRAM_PREFETCH_SIZE
-        q.set_bits(1651, 1650, 0); // PROGRAM_PREFETCH_TYPE = PREFETCH_LAUNCH
-        q.set_bits(1663, 1656, classes.sass_version as u64); // SASS_VERSION (`0x86` / `0x89`)
+        words[24] = spec.prog_va & MAX_GPU_VA_49;
+        words[25] = (u64::from(spec.local_mem_high_bytes) & 0xFF_FFFF)
+            | (((spec.prog_va >> 40) & 0x1FF) << 32)
+            | ((prefetch_blocks & 0x1FF) << 41)
+            | (u64::from(classes.sass_version) << 56);
 
+        for (dst, w) in self.bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *dst = w.to_le_bytes();
+        }
+        Ok(())
+    }
+
+    /// Validates `spec` fail-closed and encodes a hardware-ready 256-byte `QMD v03_00` descriptor.
+    pub fn encode(spec: &QmdV03_00Spec) -> Result<Self, HalError> {
+        let mut q = Self::zeroed();
+        q.encode_into(spec)?;
         Ok(q)
     }
 
     /// Decodes core architectural and launch fields back from the 256-byte descriptor.
     pub fn decode(&self) -> QmdV03_00Decoded {
-        let mut cbuf_valid_mask = 0u8;
-        for bank in 0..8 {
-            if self.get_bits(640 + bank, 640 + bank) != 0 {
-                cbuf_valid_mask |= 1u8 << bank;
-            }
-        }
-        let prog_lo = self.get_bits(1567, 1536);
-        let prog_hi = self.get_bits(1584, 1568);
-        let rel_lo = self.get_bits(799, 768);
-        let rel_hi = self.get_bits(807, 800);
-        let rel_p_lo = self.get_bits(863, 832);
-        let rel_p_hi = self.get_bits(895, 864);
-        let dep_ptr = self.get_bits(511, 480);
+        let w6 = read_qmd_qword(&self.bytes, 6);
+        let w7 = read_qmd_qword(&self.bytes, 7);
+        let w8 = read_qmd_qword(&self.bytes, 8);
+        let w9 = read_qmd_qword(&self.bytes, 9);
+        let w10 = read_qmd_qword(&self.bytes, 10);
+        let w12 = read_qmd_qword(&self.bytes, 12);
+        let w13 = read_qmd_qword(&self.bytes, 13);
+        let w24 = read_qmd_qword(&self.bytes, 24);
+        let w25 = read_qmd_qword(&self.bytes, 25);
 
         QmdV03_00Decoded {
-            qmd_major: self.get_bits(583, 580) as u8,
-            qmd_minor: self.get_bits(579, 576) as u8,
-            sass_version: self.get_bits(1663, 1656) as u8,
-            grid: [
-                self.get_bits(415, 384) as u32,
-                self.get_bits(431, 416) as u32,
-                self.get_bits(463, 448) as u32,
-            ],
+            qmd_major: ((w9 >> 4) & 0xF) as u8,
+            qmd_minor: (w9 & 0xF) as u8,
+            sass_version: (w25 >> 56) as u8,
+            grid: [w6 as u32, (w6 >> 32) as u32 & 0xFFFF, w7 as u32 & 0xFFFF],
             block: [
-                self.get_bits(607, 592) as u32,
-                self.get_bits(623, 608) as u32,
-                self.get_bits(639, 624) as u32,
+                ((w9 >> 16) & 0xFFFF) as u32,
+                ((w9 >> 32) & 0xFFFF) as u32,
+                ((w9 >> 48) & 0xFFFF) as u32,
             ],
-            prog_va: prog_lo | (prog_hi << 32),
-            shared_mem_bytes: self.get_bits(561, 544) as u32,
-            register_count: self.get_bits(656, 648) as u32,
-            cbuf_valid_mask,
-            release0_enabled: self.get_bits(823, 823) != 0,
-            release0_addr: rel_lo | (rel_hi << 32),
-            release0_payload: rel_p_lo | (rel_p_hi << 32),
-            dependent_enabled: self.get_bits(512, 512) != 0,
-            dependent_va: dep_ptr << 8,
+            prog_va: w24 & MAX_GPU_VA_49,
+            shared_mem_bytes: ((w8 >> 32) & 0x3_FFFF) as u32,
+            register_count: ((w10 >> 8) & 0x1FF) as u32,
+            cbuf_valid_mask: w10 as u8,
+            release0_enabled: ((w12 >> 55) & 1) != 0,
+            release0_addr: w12 & MAX_GPU_VA_40,
+            release0_payload: w13,
+            dependent_enabled: (w8 & 1) != 0,
+            dependent_va: ((w7 >> 32) & 0xFFFF_FFFF) << 8,
         }
     }
 
     /// Reads constant buffer descriptor for `bank` (`0..8`) if `CONSTANT_BUFFER_VALID(bank)` is set.
     pub fn constant_buffer(&self, bank: usize) -> Option<ConstantBufferDesc> {
-        if bank >= 8 || self.get_bits(640 + bank, 640 + bank) == 0 {
+        if bank >= 8 || (self.bytes[80] & (1u8 << bank)) == 0 {
             return None;
         }
-        let base = 1024 + bank * 64;
-        let lo = self.get_bits(base + 31, base);
-        let hi = self.get_bits(base + 48, base + 32);
-        let invalidate = self.get_bits(base + 50, base + 50) != 0;
-        let size_shifted4 = self.get_bits(base + 63, base + 51) as u32;
+        let w = read_qmd_qword(&self.bytes, 16 + bank);
         Some(ConstantBufferDesc {
-            gpu_va: lo | (hi << 32),
-            size_bytes: size_shifted4 << 4,
-            invalidate,
+            gpu_va: w & MAX_GPU_VA_49,
+            size_bytes: ((w >> 51) as u32) << 4,
+            invalidate: ((w >> 50) & 1) != 0,
         })
     }
 }
@@ -1916,4 +1904,25 @@ fn span_2d(pitch: u32, line_count: u32, line_length_in: u32) -> Result<u64, HalE
         .ok_or(HalError::InvalidDmaRange {
             reason: "2D total span overflow",
         })
+}
+
+#[inline]
+fn read_qmd_qword(bytes: &[u8; 256], qword_idx: usize) -> u64 {
+    let off = qword_idx * 8;
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+#[inline]
+fn write_qmd_qword(bytes: &mut [u8; 256], qword_idx: usize, val: u64) {
+    let off = qword_idx * 8;
+    bytes[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }

@@ -7,6 +7,8 @@
 //! contract, excludes the preserved console prefix from untrusted Venus app PFN grants, and
 //! tracks the host BAR1 gating lifecycle across probe, verification, relocation, and FLR.
 
+#![forbid(unsafe_code)]
+
 use core::ops::Range;
 
 /// Linux `VIDEO_TYPE_EFI` marker written to `screen_info.orig_video_isVGA` (`0x0F`).
@@ -169,7 +171,9 @@ pub fn clip_bar1_row_words(
     if len_pixels == 0 {
         return None;
     }
-    let bar1_byte_off = row_start_bytes.checked_add(skip_bytes)?.checked_sub(shift_bytes)?;
+    let bar1_byte_off = row_start_bytes
+        .checked_add(skip_bytes)?
+        .checked_sub(shift_bytes)?;
     let bar1_word_offset = usize::try_from(bar1_byte_off / 4).ok()?;
     Some(Bar1RowClip {
         skip_pixels,
@@ -234,10 +238,7 @@ impl ScreenInfoPlan {
         if boot_params.len() < 0x40 {
             return Err("boot_params shorter than 64-byte screen_info");
         }
-        let pitch = self
-            .console
-            .pitch_bytes()
-            .ok_or("invalid console pitch")? as u16;
+        let pitch = self.console.pitch_bytes().ok_or("invalid console pitch")? as u16;
         boot_params[0x00..0x40].fill(0);
         boot_params[0x0F] = VIDEO_TYPE_EFI;
         boot_params[0x12..0x14].copy_from_slice(&(self.console.width as u16).to_le_bytes());
@@ -352,9 +353,14 @@ impl SnapshotCheck {
 impl PanelSnapshot {
     /// Returns `true` when at least two captured pixels differ so an all-black buffer cannot
     /// falsely establish BAR1 console identity.
+    #[inline]
     pub fn is_non_uniform(&self) -> bool {
         let first = self.pixels[0];
-        self.pixels.iter().any(|&px| px != first)
+        let mut diff = 0u32;
+        for &px in &self.pixels {
+            diff |= px ^ first;
+        }
+        diff != 0
     }
 
     /// Compares exact offset-0 readbacks (`BAR1[off]`) and optional TU106 `-64 KiB` readbacks
@@ -470,7 +476,9 @@ pub fn classify_bar1_console_overlap(
         return Bar1ConsoleOverlap::Disjoint;
     }
     if console.phys_base == host_bar1_base
-        && console.reserved_bytes().is_some_and(|r| r > 0 && r <= bar1_size)
+        && console
+            .reserved_bytes()
+            .is_some_and(|r| r > 0 && r <= bar1_size)
     {
         Bar1ConsoleOverlap::BaseAligned
     } else {
@@ -515,7 +523,9 @@ pub fn grantable_bar1_excluding_console(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bar1AccessState {
     HostOwned,
-    ProbingSuspended { generation: u64 },
+    ProbingSuspended {
+        generation: u64,
+    },
     ServiceVerified {
         generation: u64,
         guest_bar1_base: u64,
@@ -523,7 +533,9 @@ pub enum Bar1AccessState {
         reserved_bytes: u64,
         mapping: ConsoleBar1Mapping,
     },
-    TeardownSuspended { generation: u64 },
+    TeardownSuspended {
+        generation: u64,
+    },
 }
 
 /// State machine governing when direct host CPU accesses to the UEFI GOP BAR1 aperture are safe.
@@ -692,9 +704,7 @@ impl Bar1ConsoleLifecycle {
     pub fn begin_teardown_for(&mut self, expected_generation: u64) -> bool {
         match self.active_generation() {
             Some(active) if active == expected_generation => {
-                self.state = Bar1AccessState::TeardownSuspended {
-                    generation: active,
-                };
+                self.state = Bar1AccessState::TeardownSuspended { generation: active };
                 true
             }
             _ => false,
@@ -703,7 +713,12 @@ impl Bar1ConsoleLifecycle {
 
     /// Restores host BAR1 ownership only after FLR succeeds, the IOMMU domain is not quarantined,
     /// and the physical GPU BAR1 aperture is verified back in linear non-virtual mode.
-    pub fn restore_host(&mut self, flr_ok: bool, quarantined: bool, bar1_aperture_ok: bool) -> bool {
+    pub fn restore_host(
+        &mut self,
+        flr_ok: bool,
+        quarantined: bool,
+        bar1_aperture_ok: bool,
+    ) -> bool {
         if matches!(self.state, Bar1AccessState::HostOwned) {
             return true;
         }

@@ -6,10 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::fmt::Write as _;
 
 use crate::block_volume::crc32_ieee;
 
@@ -453,6 +453,9 @@ pub struct UsbDevicePolicy {
     lock_mode: LockScreenUsbMode,
     privacy: PrivacySwitchState,
     next_lease_id: u64,
+    device_used_mask: u64,
+    trusted_used_mask: u128,
+    lease_used_mask: u64,
     devices: [Option<AttachedDeviceSlot>; MAX_USB_DEVICES],
     trusted: [Option<TrustedUsbDevice>; MAX_TRUSTED_DEVICES],
     leases: [Option<UsbLease>; MAX_ACTIVE_LEASES],
@@ -475,6 +478,9 @@ impl UsbDevicePolicy {
                 mic_kill_switch: false,
             },
             next_lease_id: 1,
+            device_used_mask: 0,
+            trusted_used_mask: 0,
+            lease_used_mask: 0,
             devices: [None; MAX_USB_DEVICES],
             trusted: [None; MAX_TRUSTED_DEVICES],
             leases: [None; MAX_ACTIVE_LEASES],
@@ -504,21 +510,32 @@ impl UsbDevicePolicy {
     /// Registers a verified [`TrustedUsbDevice`] `(vid, pid, serial_hash, class)` entry.
     pub fn add_trusted_device(&mut self, entry: TrustedUsbDevice) -> Result<(), UsbError> {
         let valid = TrustedUsbDevice::new(entry.vid, entry.pid, entry.serial_hash, entry.class)?;
-        if self.trusted.iter().flatten().any(|t| *t == valid) {
-            return Ok(());
+        let mut mask = self.trusted_used_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.trusted[idx] == Some(valid) {
+                return Ok(());
+            }
         }
-        let Some(slot) = self.trusted.iter_mut().find(|s| s.is_none()) else {
+        if self.trusted_used_mask == u128::MAX {
             return Err(UsbError::TrustedAllowlistFull);
-        };
-        *slot = Some(valid);
+        }
+        let idx = (!self.trusted_used_mask).trailing_zeros() as usize;
+        self.trusted[idx] = Some(valid);
+        self.trusted_used_mask |= 1u128 << idx;
         Ok(())
     }
 
     /// Removes a trusted allowlist entry; returns `true` if removed.
     pub fn remove_trusted_device(&mut self, entry: &TrustedUsbDevice) -> bool {
-        for slot in &mut self.trusted {
-            if slot.as_ref().is_some_and(|t| t == entry) {
-                *slot = None;
+        let mut mask = self.trusted_used_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.trusted[idx].as_ref() == Some(entry) {
+                self.trusted[idx] = None;
+                self.trusted_used_mask &= !(1u128 << idx);
                 return true;
             }
         }
@@ -534,6 +551,9 @@ impl UsbDevicePolicy {
         descriptor.validate()?;
         if self.find_device_slot(descriptor.device_id).is_some() {
             return Err(UsbError::DuplicateDeviceId);
+        }
+        if self.device_used_mask == u64::MAX {
+            return Err(UsbError::TooManyAttachedDevices);
         }
 
         let is_trusted = self.matches_trusted(&descriptor);
@@ -556,14 +576,13 @@ impl UsbDevicePolicy {
             UsbAuthDecision::PendingUserApproval
         };
 
-        let Some(slot) = self.devices.iter_mut().find(|s| s.is_none()) else {
-            return Err(UsbError::TooManyAttachedDevices);
-        };
-        *slot = Some(AttachedDeviceSlot {
+        let idx = (!self.device_used_mask).trailing_zeros() as usize;
+        self.devices[idx] = Some(AttachedDeviceSlot {
             descriptor,
             decision,
             attached_ms: now_ms,
         });
+        self.device_used_mask |= 1u64 << idx;
         Ok(decision)
     }
 
@@ -601,24 +620,22 @@ impl UsbDevicePolicy {
     /// Detaches `device_id`, immediately revoking any exclusive passthrough lease on it.
     pub fn detach_device(&mut self, device_id: UsbDeviceId) -> DetachOutcome {
         let mut was_attached = false;
-        for slot in &mut self.devices {
-            if slot
-                .as_ref()
-                .is_some_and(|s| s.descriptor.device_id == device_id)
-            {
-                *slot = None;
-                was_attached = true;
-                break;
-            }
+        if let Some(idx) = self.find_device_slot(device_id) {
+            self.devices[idx] = None;
+            self.device_used_mask &= !(1u64 << idx);
+            was_attached = true;
         }
         let mut revoked_holder = None;
-        for lease_slot in &mut self.leases {
-            if lease_slot
-                .as_ref()
-                .is_some_and(|l| l.device_id == device_id)
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            if let Some(lease) = self.leases[idx]
+                && lease.device_id == device_id
             {
-                revoked_holder = lease_slot.map(|l| l.holder);
-                *lease_slot = None;
+                revoked_holder = Some(lease.holder);
+                self.leases[idx] = None;
+                self.lease_used_mask &= !(1u64 << idx);
                 break;
             }
         }
@@ -635,18 +652,27 @@ impl UsbDevicePolicy {
         let mut summary = LockTransitionSummary::default();
 
         if active {
-            for slot in self.devices.iter_mut().flatten() {
-                if slot.decision.is_authorized() {
+            let mut dmask = self.device_used_mask;
+            while dmask != 0 {
+                let idx = dmask.trailing_zeros() as usize;
+                dmask &= dmask - 1;
+                if let Some(slot) = self.devices[idx].as_mut()
+                    && slot.decision.is_authorized()
+                {
                     slot.decision = UsbAuthDecision::AuthorizedPreLock;
                     summary.kept_authorized += 1;
                 }
             }
-            for lease_slot in &mut self.leases {
-                if let Some(lease) = *lease_slot
+            let mut lmask = self.lease_used_mask;
+            while lmask != 0 {
+                let idx = lmask.trailing_zeros() as usize;
+                lmask &= lmask - 1;
+                if let Some(lease) = self.leases[idx]
                     && lease.holder != UsbHolder::HostKernel
                     && (lease.class.revocable_on_lock() || lease.has_microphone)
                 {
-                    *lease_slot = None;
+                    self.leases[idx] = None;
+                    self.lease_used_mask &= !(1u64 << idx);
                     summary.revoked_sensitive_leases += 1;
                 }
             }
@@ -654,7 +680,10 @@ impl UsbDevicePolicy {
         }
 
         // Collect decisions without allocating so trusted serials auto-authorize cleanly on unlock.
-        for i in 0..MAX_USB_DEVICES {
+        let mut dmask = self.device_used_mask;
+        while dmask != 0 {
+            let i = dmask.trailing_zeros() as usize;
+            dmask &= dmask - 1;
             let Some(mut slot) = self.devices[i] else {
                 continue;
             };
@@ -681,9 +710,15 @@ impl UsbDevicePolicy {
     pub fn set_privacy_switches(&mut self, state: PrivacySwitchState) -> PrivacyTransitionSummary {
         self.privacy = state;
         let mut summary = PrivacyTransitionSummary::default();
+        if !state.camera_kill_switch && !state.mic_kill_switch {
+            return summary;
+        }
 
-        for lease_slot in &mut self.leases {
-            let Some(lease) = *lease_slot else {
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            let Some(lease) = self.leases[idx] else {
                 continue;
             };
             let kill_cam = state.camera_kill_switch && lease.class == UsbDeviceClass::CameraUvc;
@@ -695,7 +730,8 @@ impl UsbDevicePolicy {
                 summary.revoked_mic_leases += 1;
             }
             if kill_cam || kill_mic {
-                *lease_slot = None;
+                self.leases[idx] = None;
+                self.lease_used_mask &= !(1u64 << idx);
             }
         }
         summary
@@ -709,12 +745,10 @@ impl UsbDevicePolicy {
         holder: UsbHolder,
         now_ms: u64,
     ) -> Result<UsbLease, UsbError> {
-        let slot = self
-            .devices
-            .iter()
-            .flatten()
-            .find(|s| s.descriptor.device_id == device_id)
+        let dev_idx = self
+            .find_device_slot(device_id)
             .ok_or(UsbError::UnknownDevice)?;
+        let slot = self.devices[dev_idx].ok_or(UsbError::UnknownDevice)?;
 
         match slot.decision {
             d if d.is_authorized() => {}
@@ -741,17 +775,15 @@ impl UsbDevicePolicy {
             return Err(UsbError::HostExclusiveClass);
         }
 
-        if let Some(existing) = self
-            .leases
-            .iter()
-            .flatten()
-            .find(|l| l.device_id == device_id)
-        {
+        if let Some(existing) = self.active_lease_for(device_id) {
             return Err(UsbError::DeviceAlreadyLeased {
                 existing_holder: existing.holder,
             });
         }
 
+        if self.lease_used_mask == u64::MAX {
+            return Err(UsbError::TooManyActiveLeases);
+        }
         let lease_id = self.next_lease_id;
         self.next_lease_id = self.next_lease_id.saturating_add(1);
         let lease = UsbLease {
@@ -762,20 +794,23 @@ impl UsbDevicePolicy {
             has_microphone: slot.descriptor.has_microphone,
             granted_ms: now_ms,
         };
-        let Some(empty) = self.leases.iter_mut().find(|s| s.is_none()) else {
-            return Err(UsbError::TooManyActiveLeases);
-        };
-        *empty = Some(lease);
+        let empty_idx = (!self.lease_used_mask).trailing_zeros() as usize;
+        self.leases[empty_idx] = Some(lease);
+        self.lease_used_mask |= 1u64 << empty_idx;
         Ok(lease)
     }
 
     /// Explicitly revokes an active passthrough lease by `lease_id`.
     pub fn release_lease(&mut self, lease_id: u64) -> Result<UsbLease, UsbError> {
-        for slot in &mut self.leases {
-            if let Some(lease) = *slot
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            if let Some(lease) = self.leases[idx]
                 && lease.lease_id == lease_id
             {
-                *slot = None;
+                self.leases[idx] = None;
+                self.lease_used_mask &= !(1u64 << idx);
                 return Ok(lease);
             }
         }
@@ -785,12 +820,15 @@ impl UsbDevicePolicy {
     /// Revokes every active lease held by container `container_id` and returns the count released.
     pub fn on_container_exit(&mut self, container_id: u32) -> usize {
         let mut count = 0usize;
-        for slot in &mut self.leases {
-            if slot
-                .as_ref()
-                .is_some_and(|l| l.holder == UsbHolder::Container(container_id))
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            if let Some(lease) = self.leases[idx]
+                && lease.holder == UsbHolder::Container(container_id)
             {
-                *slot = None;
+                self.leases[idx] = None;
+                self.lease_used_mask &= !(1u64 << idx);
                 count += 1;
             }
         }
@@ -804,12 +842,19 @@ impl UsbDevicePolicy {
         device_id: UsbDeviceId,
         holder: UsbHolder,
     ) -> Result<(), UsbError> {
-        let lease = self
-            .leases
-            .iter()
-            .flatten()
-            .find(|l| l.lease_id == lease_id)
-            .ok_or(UsbError::UnknownLease)?;
+        let mut found = None;
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            if let Some(lease) = self.leases[idx]
+                && lease.lease_id == lease_id
+            {
+                found = Some(lease);
+                break;
+            }
+        }
+        let lease = found.ok_or(UsbError::UnknownLease)?;
         if lease.device_id != device_id || lease.holder != holder {
             return Err(UsbError::LeaseHolderMismatch);
         }
@@ -819,21 +864,16 @@ impl UsbDevicePolicy {
 
     /// Steady-state zero-allocation check whether `device_id` is attached, authorized, and unlocked for host use.
     pub fn device_decision(&self, device_id: UsbDeviceId) -> Option<UsbAuthDecision> {
-        self.devices
-            .iter()
-            .flatten()
-            .find(|s| s.descriptor.device_id == device_id)
-            .map(|s| s.decision)
+        let idx = self.find_device_slot(device_id)?;
+        self.devices[idx].map(|s| s.decision)
     }
 
     /// Steady-state zero-allocation check whether `device_id` may stream UVC video frames.
     pub fn check_camera_permitted(&self, device_id: UsbDeviceId) -> Result<(), UsbError> {
-        let slot = self
-            .devices
-            .iter()
-            .flatten()
-            .find(|s| s.descriptor.device_id == device_id)
+        let idx = self
+            .find_device_slot(device_id)
             .ok_or(UsbError::UnknownDevice)?;
+        let slot = self.devices[idx].ok_or(UsbError::UnknownDevice)?;
         if !slot.decision.is_authorized() {
             return Err(UsbError::DeviceNotAuthorized);
         }
@@ -845,12 +885,10 @@ impl UsbDevicePolicy {
 
     /// Steady-state zero-allocation check whether `device_id` may capture microphone audio.
     pub fn check_mic_permitted(&self, device_id: UsbDeviceId) -> Result<(), UsbError> {
-        let slot = self
-            .devices
-            .iter()
-            .flatten()
-            .find(|s| s.descriptor.device_id == device_id)
+        let idx = self
+            .find_device_slot(device_id)
             .ok_or(UsbError::UnknownDevice)?;
+        let slot = self.devices[idx].ok_or(UsbError::UnknownDevice)?;
         if !slot.decision.is_authorized() {
             return Err(UsbError::DeviceNotAuthorized);
         }
@@ -861,42 +899,65 @@ impl UsbDevicePolicy {
     }
 
     /// Returns the number of currently attached devices.
-    pub fn attached_device_count(&self) -> usize {
-        self.devices.iter().flatten().count()
+    #[inline]
+    pub const fn attached_device_count(&self) -> usize {
+        self.device_used_mask.count_ones() as usize
     }
 
     /// Returns the number of active exclusive leases.
-    pub fn active_lease_count(&self) -> usize {
-        self.leases.iter().flatten().count()
+    #[inline]
+    pub const fn active_lease_count(&self) -> usize {
+        self.lease_used_mask.count_ones() as usize
     }
 
     /// Returns the number of trusted device allowlist entries.
-    pub fn trusted_device_count(&self) -> usize {
-        self.trusted.iter().flatten().count()
+    #[inline]
+    pub const fn trusted_device_count(&self) -> usize {
+        self.trusted_used_mask.count_ones() as usize
     }
 
     /// Returns the attached timestamp in milliseconds for `device_id`, if present.
     pub fn device_attached_ms(&self, device_id: UsbDeviceId) -> Option<u64> {
-        self.devices
-            .iter()
-            .flatten()
-            .find(|s| s.descriptor.device_id == device_id)
-            .map(|s| s.attached_ms)
+        let idx = self.find_device_slot(device_id)?;
+        self.devices[idx].map(|s| s.attached_ms)
     }
 
     /// Returns the active [`UsbLease`] currently bound to `device_id`, if any.
     pub fn active_lease_for(&self, device_id: UsbDeviceId) -> Option<UsbLease> {
-        self.leases
-            .iter()
-            .flatten()
-            .find(|l| l.device_id == device_id)
-            .copied()
+        let mut lmask = self.lease_used_mask;
+        while lmask != 0 {
+            let idx = lmask.trailing_zeros() as usize;
+            lmask &= lmask - 1;
+            if let Some(lease) = self.leases[idx]
+                && lease.device_id == device_id
+            {
+                return Some(lease);
+            }
+        }
+        None
     }
 
-    /// Serializes lock-screen mode, privacy kill-switches, and trusted devices to `CRNUSB01`.
-    pub fn encode_policy(&self) -> String {
-        let mut trusted: Vec<TrustedUsbDevice> = self.trusted.iter().flatten().copied().collect();
-        trusted.sort_by(|a, b| {
+    /// Serializes lock-screen mode, privacy kill-switches, and trusted devices directly into
+    /// caller-owned `out` (`out.clear()` first) with `0` heap allocations when `out` has capacity.
+    pub fn encode_policy_into(&self, out: &mut String) {
+        let dummy = TrustedUsbDevice {
+            vid: 0,
+            pid: 0,
+            serial_hash: [0u8; 32],
+            class: UsbDeviceClass::Hub,
+        };
+        let mut stack = [dummy; MAX_TRUSTED_DEVICES];
+        let mut count = 0usize;
+        let mut tmask = self.trusted_used_mask;
+        while tmask != 0 {
+            let idx = tmask.trailing_zeros() as usize;
+            tmask &= tmask - 1;
+            if let Some(t) = self.trusted[idx] {
+                stack[count] = t;
+                count += 1;
+            }
+        }
+        stack[..count].sort_unstable_by(|a, b| {
             a.vid
                 .cmp(&b.vid)
                 .then_with(|| a.pid.cmp(&b.pid))
@@ -904,23 +965,46 @@ impl UsbDevicePolicy {
                 .then_with(|| a.serial_hash.cmp(&b.serial_hash))
         });
 
-        let mut body = format!(
-            "LOCK_MODE {}\nPRIVACY {} {}\n",
+        out.clear();
+        out.reserve(64 + count * 92);
+        out.push_str(POLICY_MAGIC);
+        out.push_str("\ncrc32=00000000\n");
+        let crc_hex_start = POLICY_MAGIC.len() + 7;
+        let body_start = out.len();
+
+        let _ = writeln!(
+            out,
+            "LOCK_MODE {}\nPRIVACY {} {}",
             self.lock_mode.as_str(),
             bool_bit(self.privacy.camera_kill_switch),
             bool_bit(self.privacy.mic_kill_switch),
         );
-        for t in trusted {
-            body.push_str(&format!(
-                "TRUSTED {:04x} {:04x} {} {}\n",
+        let mut hex_buf = [0u8; 64];
+        for t in &stack[..count] {
+            write_hex_lower(&t.serial_hash, &mut hex_buf);
+            let serial_hex = core::str::from_utf8(&hex_buf).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "TRUSTED {:04x} {:04x} {} {}",
                 t.vid,
                 t.pid,
                 t.class.as_str(),
-                encode_hex_lower(&t.serial_hash),
-            ));
+                serial_hex,
+            );
         }
-        let crc = crc32_ieee(body.as_bytes());
-        format!("{POLICY_MAGIC}\ncrc32={crc:08x}\n{body}")
+
+        let crc = crc32_ieee(&out.as_bytes()[body_start..]);
+        let mut crc_ascii = [0u8; 8];
+        write_hex_lower(&crc.to_be_bytes(), &mut crc_ascii);
+        let crc_str = core::str::from_utf8(&crc_ascii).unwrap_or("00000000");
+        out.replace_range(crc_hex_start..crc_hex_start + 8, crc_str);
+    }
+
+    /// Serializes lock-screen mode, privacy kill-switches, and trusted devices to `CRNUSB01`.
+    pub fn encode_policy(&self) -> String {
+        let mut out = String::with_capacity(64 + self.trusted_device_count() * 92);
+        self.encode_policy_into(&mut out);
+        out
     }
 
     /// Applies a validated [`PersistedUsbPolicy`] onto `self`, enforcing kill-switches immediately.
@@ -935,6 +1019,7 @@ impl UsbDevicePolicy {
             TrustedUsbDevice::new(t.vid, t.pid, t.serial_hash, t.class)?;
         }
         self.trusted = [None; MAX_TRUSTED_DEVICES];
+        self.trusted_used_mask = 0;
         for t in &persisted.trusted {
             self.add_trusted_device(*t)?;
         }
@@ -943,22 +1028,39 @@ impl UsbDevicePolicy {
         Ok(())
     }
 
+    #[inline]
     fn find_device_slot(&self, id: UsbDeviceId) -> Option<usize> {
-        self.devices
-            .iter()
-            .position(|slot| slot.as_ref().is_some_and(|s| s.descriptor.device_id == id))
+        let mut dmask = self.device_used_mask;
+        while dmask != 0 {
+            let idx = dmask.trailing_zeros() as usize;
+            dmask &= dmask - 1;
+            if let Some(slot) = self.devices[idx]
+                && slot.descriptor.device_id == id
+            {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn matches_trusted(&self, desc: &UsbDeviceDescriptor) -> bool {
         if !desc.has_serial || desc.serial_hash == [0u8; 32] {
             return false;
         }
-        self.trusted.iter().flatten().any(|t| {
-            t.vid == desc.vid
+        let mut tmask = self.trusted_used_mask;
+        while tmask != 0 {
+            let idx = tmask.trailing_zeros() as usize;
+            tmask &= tmask - 1;
+            if let Some(t) = self.trusted[idx]
+                && t.vid == desc.vid
                 && t.pid == desc.pid
                 && t.class == desc.class
                 && t.serial_hash == desc.serial_hash
-        })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn check_camera_and_mic(&self, class: UsbDeviceClass, has_mic: bool) -> Result<(), UsbError> {
@@ -972,8 +1074,22 @@ impl UsbDevicePolicy {
     }
 }
 
-/// Decodes and validates a CRC32-signed `CRNUSB01` persistence document.
-pub fn decode_policy(raw: &str) -> Result<PersistedUsbPolicy, UsbError> {
+fn split_exact_fields<const N: usize>(line: &str) -> Option<[&str; N]> {
+    let mut parts = [""; N];
+    let mut iter = line.split(' ');
+    for slot in &mut parts {
+        *slot = iter.next()?;
+    }
+    if iter.next().is_some() {
+        return None;
+    }
+    Some(parts)
+}
+
+/// Decodes and validates a CRC32-signed `CRNUSB01` document into caller-owned `out` without
+/// temporary line `Vec` allocations and with zero heap allocations when `out.trusted` has capacity.
+pub fn decode_policy_into(raw: &str, out: &mut PersistedUsbPolicy) -> Result<(), UsbError> {
+    out.trusted.clear();
     let mut lines = raw.lines();
     let Some(magic) = lines.next() else {
         return Err(UsbError::CorruptLedger("empty CRNUSB01 ledger"));
@@ -1009,8 +1125,10 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUsbPolicy, UsbError> {
     let Some(priv_line) = lines.next() else {
         return Err(UsbError::CorruptLedger("missing PRIVACY line"));
     };
-    let priv_fields: Vec<&str> = priv_line.split(' ').collect();
-    if priv_fields.len() != 3 || priv_fields[0] != "PRIVACY" {
+    let Some(priv_fields) = split_exact_fields::<3>(priv_line) else {
+        return Err(UsbError::CorruptLedger("invalid PRIVACY record"));
+    };
+    if priv_fields[0] != "PRIVACY" {
         return Err(UsbError::CorruptLedger("invalid PRIVACY record"));
     }
     let privacy = PrivacySwitchState {
@@ -1018,16 +1136,17 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUsbPolicy, UsbError> {
         mic_kill_switch: parse_bool_bit(priv_fields[2])?,
     };
 
-    let mut trusted = Vec::new();
     for line in lines {
         if line.is_empty() {
             continue;
         }
-        let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 5 || fields[0] != "TRUSTED" {
+        let Some(fields) = split_exact_fields::<5>(line) else {
+            return Err(UsbError::CorruptLedger("invalid TRUSTED record"));
+        };
+        if fields[0] != "TRUSTED" {
             return Err(UsbError::CorruptLedger("invalid TRUSTED record"));
         }
-        if trusted.len() >= MAX_TRUSTED_DEVICES {
+        if out.trusted.len() >= MAX_TRUSTED_DEVICES {
             return Err(UsbError::TrustedAllowlistFull);
         }
         if fields[1].len() != 4 || fields[2].len() != 4 {
@@ -1041,34 +1160,47 @@ pub fn decode_policy(raw: &str) -> Result<PersistedUsbPolicy, UsbError> {
             .ok_or(UsbError::CorruptLedger("unknown USB device class"))?;
         let serial_hash = decode_sha256_hex(fields[4])?;
         let item = TrustedUsbDevice::new(vid, pid, serial_hash, class)?;
-        if trusted.contains(&item) {
+        if out.trusted.contains(&item) {
             return Err(UsbError::CorruptLedger("duplicate TRUSTED record"));
         }
-        trusted.push(item);
+        out.trusted.push(item);
     }
 
-    Ok(PersistedUsbPolicy {
-        lock_mode,
-        privacy,
-        trusted,
-    })
+    out.lock_mode = lock_mode;
+    out.privacy = privacy;
+    Ok(())
+}
+
+/// Decodes and validates a CRC32-signed `CRNUSB01` persistence document.
+pub fn decode_policy(raw: &str) -> Result<PersistedUsbPolicy, UsbError> {
+    let mut out = PersistedUsbPolicy {
+        lock_mode: LockScreenUsbMode::BlockAllNewUntilUnlock,
+        privacy: PrivacySwitchState::default(),
+        trusted: Vec::new(),
+    };
+    decode_policy_into(raw, &mut out)?;
+    Ok(out)
 }
 
 /// Decodes `CRNUSB01` policy or falls back fail-closed on corruption (camera+mic kills ON, empty allowlist).
 pub fn decode_or_default(raw: &str) -> UsbPolicyRecoveryOutcome {
     match decode_policy(raw) {
         Ok(ok) => UsbPolicyRecoveryOutcome::Recovered(ok),
-        Err(err) => UsbPolicyRecoveryOutcome::ResetFailClosed {
-            reason: format!("{err}"),
-            fallback: PersistedUsbPolicy {
-                lock_mode: LockScreenUsbMode::BlockAllNewUntilUnlock,
-                privacy: PrivacySwitchState {
-                    camera_kill_switch: true,
-                    mic_kill_switch: true,
+        Err(err) => {
+            let mut reason = String::new();
+            let _ = write!(reason, "{err}");
+            UsbPolicyRecoveryOutcome::ResetFailClosed {
+                reason,
+                fallback: PersistedUsbPolicy {
+                    lock_mode: LockScreenUsbMode::BlockAllNewUntilUnlock,
+                    privacy: PrivacySwitchState {
+                        camera_kill_switch: true,
+                        mic_kill_switch: true,
+                    },
+                    trusted: Vec::new(),
                 },
-                trusted: Vec::new(),
-            },
-        },
+            }
+        }
     }
 }
 
@@ -1197,14 +1329,12 @@ fn parse_bool_bit(raw: &str) -> Result<bool, UsbError> {
     }
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
+fn write_hex_lower(bytes: &[u8], dst: &mut [u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    for (&b, pair) in bytes.iter().zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+        pair[0] = HEX[(b >> 4) as usize];
+        pair[1] = HEX[(b & 0x0f) as usize];
     }
-    out
 }
 
 fn decode_sha256_hex(raw: &str) -> Result<[u8; 32], UsbError> {

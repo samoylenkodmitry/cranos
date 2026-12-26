@@ -6,10 +6,12 @@
 //! origin-derived access labels, single-owner `InputOwner` switching, `UncertainAfterDispatch`
 //! non-replay semantics, and session-continuity window reconciliation.
 
-use alloc::collections::BTreeSet;
-use alloc::format;
+#![forbid(unsafe_code)]
+
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::focus_contract::HostWindowId;
 use crate::virtual_nvme::{COW_PAGE_BYTES, CowRejectReason};
@@ -335,7 +337,10 @@ impl AtomicImportManager {
     }
 
     /// Atomically swaps the verified completed import into the active slot.
-    pub fn commit_verified(&mut self, verified_hash: [u8; 32]) -> Result<BaseRevision, StorageMountError> {
+    pub fn commit_verified(
+        &mut self,
+        verified_hash: [u8; 32],
+    ) -> Result<BaseRevision, StorageMountError> {
         let Some(cand) = self.staged else {
             return Err(StorageMountError::MissingManagedImage);
         };
@@ -420,7 +425,7 @@ struct WaitingApp {
     run: RunId,
     label: String,
     command: (String, Vec<String>, String),
-    /// The controller of the running guest has the command.
+    // The controller of the running guest has the command.
     given: bool,
 }
 
@@ -442,8 +447,8 @@ struct SentApp {
 /// dispatch with the same lock. A successful transport enqueue ends cancellation.
 #[derive(Debug)]
 pub struct WindowsLaunchInbox {
-    waiting: Vec<WaitingApp>,
-    recent: Vec<SentApp>,
+    waiting: VecDeque<WaitingApp>,
+    recent: VecDeque<SentApp>,
     next_run: u64,
     revision: u64,
     changed: bool,
@@ -458,8 +463,8 @@ impl Default for WindowsLaunchInbox {
 impl WindowsLaunchInbox {
     pub const fn new() -> Self {
         Self {
-            waiting: Vec::new(),
-            recent: Vec::new(),
+            waiting: VecDeque::new(),
+            recent: VecDeque::new(),
             next_run: 1,
             revision: 0,
             changed: false,
@@ -475,7 +480,7 @@ impl WindowsLaunchInbox {
     ) -> RunId {
         let run = RunId(self.next_run);
         self.next_run = self.next_run.wrapping_add(1).max(1);
-        self.waiting.push(WaitingApp {
+        self.waiting.push_back(WaitingApp {
             run,
             label,
             command: (exe_path, args, working_dir),
@@ -491,7 +496,11 @@ impl WindowsLaunchInbox {
 
     /// A program waits, or Windows did not answer yet whether it opened.
     pub fn is_busy(&self) -> bool {
-        !self.waiting.is_empty() || self.recent.iter().any(|app| matches!(app.status, LaunchStatus::AwaitingResult(_)))
+        !self.waiting.is_empty()
+            || self
+                .recent
+                .iter()
+                .any(|app| matches!(app.status, LaunchStatus::AwaitingResult(_)))
     }
 
     pub fn revision(&self) -> u64 {
@@ -557,18 +566,18 @@ impl WindowsLaunchInbox {
     ) -> Option<RunId> {
         self.sync(ctrl);
         let launch = ctrl.peek_ready_launch()?;
-        let app = self.waiting.first()?;
+        let app = self.waiting.front()?;
         if app.run != launch.run_id || !send(launch) {
             return None;
         }
         let req = ctrl.pop_ready_launch()?.req_id;
-        let sent = self.waiting.remove(0);
+        let sent = self.waiting.pop_front()?;
         self.revision = self.revision.wrapping_add(1);
         // Keep the same bounded history as the shell's window label lookup.
         if self.recent.len() == 128 {
-            self.recent.remove(0);
+            self.recent.pop_front();
         }
-        self.recent.push(SentApp {
+        self.recent.push_back(SentApp {
             run: sent.run,
             label: sent.label,
             status: LaunchStatus::AwaitingResult(req),
@@ -609,17 +618,11 @@ impl WindowsLaunchInbox {
             .recent
             .iter()
             .position(|app| app.status == LaunchStatus::Failed)?;
-        let app = self.recent.remove(i);
-        let mut chars = app.label.trim().chars().filter(|c| !c.is_control());
-        let mut name: String = chars.by_ref().take(15).collect();
-        if name.is_empty() {
-            name.push_str("Windows app");
-        } else if chars.next().is_some() {
-            name.truncate(name.trim_end().len());
-            name.push('…');
-        }
-        name.push_str(" did not start");
-        Some(name)
+        let app = self.recent.remove(i)?;
+        let mut out = String::with_capacity(32);
+        sanitize_host_label_into(&app.label, 15, "Windows app", &mut out);
+        out.push_str(" did not start");
+        Some(out)
     }
 }
 
@@ -695,8 +698,8 @@ pub struct WindowsEnvController {
     input_owner: InputOwner,
     previews_masked: bool,
     host_file_grants_enabled: bool,
-    held_desktop_keys: BTreeSet<u32>,
-    held_agent_keys: BTreeSet<(HostWindowId, u32)>,
+    held_desktop_keys: Vec<u32>,
+    held_agent_keys: Vec<(HostWindowId, u32)>,
     active_grants: BTreeSet<(RunId, GrantId)>,
     windows: Vec<ManagedWin32Window>,
     requests: Vec<FileRequest>,
@@ -716,8 +719,8 @@ impl WindowsEnvController {
             input_owner: InputOwner::None,
             previews_masked: false,
             host_file_grants_enabled: false,
-            held_desktop_keys: BTreeSet::new(),
-            held_agent_keys: BTreeSet::new(),
+            held_desktop_keys: Vec::new(),
+            held_agent_keys: Vec::new(),
             active_grants: BTreeSet::new(),
             windows: Vec::new(),
             requests: Vec::new(),
@@ -905,15 +908,13 @@ impl WindowsEnvController {
         let EnvPhase::Ready { agent_gen, .. } = self.phase else {
             return Vec::new();
         };
-        let mut ready = Vec::new();
-        self.queued_closes.retain(|&(ag, hid)| {
+        let mut ready = Vec::with_capacity(self.queued_closes.len());
+        for &(ag, hid) in &self.queued_closes {
             if ag == agent_gen {
                 ready.push(hid);
-                false
-            } else {
-                false
             }
-        });
+        }
+        self.queued_closes.clear();
         ready
     }
 
@@ -926,7 +927,9 @@ impl WindowsEnvController {
         path: impl Into<String>,
     ) -> Result<(RequestId, GrantId), &'static str> {
         if !self.host_file_grants_enabled {
-            return Err("Host file grants are disabled until Windows agent identity and session handoff are verified.");
+            return Err(
+                "Host file grants are disabled until Windows agent identity and session handoff are verified.",
+            );
         }
         Ok(self.enqueue_file_request(run_id, session_gen, path))
     }
@@ -1050,9 +1053,10 @@ impl WindowsEnvController {
     /// emit matching key-up releases to the Windows agent before desktop input begins.
     pub fn open_recovery_desktop(&mut self) -> Vec<(HostWindowId, u32)> {
         let releases = if matches!(self.input_owner, InputOwner::MultiWindowAgent(_)) {
-            core::mem::take(&mut self.held_agent_keys)
-                .into_iter()
-                .collect()
+            let mut out = Vec::with_capacity(self.held_agent_keys.len());
+            out.extend(self.held_agent_keys.iter().copied());
+            self.held_agent_keys.clear();
+            out
         } else {
             self.held_agent_keys.clear();
             Vec::new()
@@ -1144,9 +1148,9 @@ impl WindowsEnvController {
         self.queued_closes.clear();
 
         let mut summary = ReconcileSummary {
-            survived_host_ids: Vec::new(),
+            survived_host_ids: Vec::with_capacity(live_windows.len()),
             retired_host_ids: Vec::new(),
-            fresh_host_ids: Vec::new(),
+            fresh_host_ids: Vec::with_capacity(live_windows.len()),
             confirmed_requests: Vec::new(),
             uncertain_requests: Vec::new(),
         };
@@ -1154,6 +1158,7 @@ impl WindowsEnvController {
         if !same_session {
             // Different user session: drop all previous user's queued/uncertain requests and
             // retire every previous window ID so zero cross-user leakage can occur.
+            summary.retired_host_ids.reserve(self.windows.len());
             summary
                 .retired_host_ids
                 .extend(self.windows.iter().map(|w| w.host_id));
@@ -1168,36 +1173,46 @@ impl WindowsEnvController {
             return summary;
         }
 
-        // Detect duplicated/missing continuity tokens in the agent snapshot.
-        let mut token_counts = alloc::collections::BTreeMap::<u64, usize>::new();
-        for &(_, proof) in live_windows {
-            if proof.win_token_prop != 0 {
-                *token_counts.entry(proof.win_token_prop).or_insert(0) += 1;
-            }
-        }
-
         let old_windows = core::mem::take(&mut self.windows);
-        let mut matched_old = BTreeSet::<HostWindowId>::new();
+        self.windows.reserve(live_windows.len());
+        let mut matched_bits: u64 = 0;
+        let mut matched_overflow: Option<Vec<bool>> =
+            (old_windows.len() > 64).then(|| alloc::vec![false; old_windows.len()]);
+
         for &(run_id, proof) in live_windows {
-            let unique_token = proof.win_token_prop != 0
-                && token_counts.get(&proof.win_token_prop).copied().unwrap_or(0) == 1;
-            let matched = if unique_token {
-                old_windows.iter().find(|old| {
-                    old.session_gen == session_gen
+            let unique_token = is_unique_nonzero_token(live_windows, proof.win_token_prop);
+            let matched_idx = if unique_token {
+                old_windows.iter().enumerate().find_map(|(idx, old)| {
+                    let already = if let Some(ref bits) = matched_overflow {
+                        bits[idx]
+                    } else {
+                        (matched_bits & (1u64 << idx)) != 0
+                    };
+                    if !already
+                        && old.session_gen == session_gen
                         && old.run_id == run_id
                         && old.proof.win_token_prop == proof.win_token_prop
                         && old.proof.pid == proof.pid
                         && old.proof.process_create_time_100ns == proof.process_create_time_100ns
-                        && !matched_old.contains(&old.host_id)
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
                 })
             } else {
                 None
             };
-            if let Some(old) = matched {
-                matched_old.insert(old.host_id);
-                summary.survived_host_ids.push(old.host_id);
+            if let Some(idx) = matched_idx {
+                if let Some(ref mut bits) = matched_overflow {
+                    bits[idx] = true;
+                } else {
+                    matched_bits |= 1u64 << idx;
+                }
+                let hid = old_windows[idx].host_id;
+                summary.survived_host_ids.push(hid);
                 self.windows.push(ManagedWin32Window {
-                    host_id: old.host_id,
+                    host_id: hid,
                     run_id,
                     session_gen,
                     proof,
@@ -1208,8 +1223,13 @@ impl WindowsEnvController {
                 summary.fresh_host_ids.push(fresh);
             }
         }
-        for old in old_windows {
-            if !matched_old.contains(&old.host_id) {
+        for (idx, old) in old_windows.iter().enumerate() {
+            let matched = if let Some(ref bits) = matched_overflow {
+                bits[idx]
+            } else {
+                (matched_bits & (1u64 << idx)) != 0
+            };
+            if !matched {
                 summary.retired_host_ids.push(old.host_id);
             }
         }
@@ -1238,9 +1258,10 @@ impl WindowsEnvController {
     ///   `InputOwner::RecoveryDesktop` across unlock/readiness.
     pub fn leave_recovery_desktop(&mut self) -> Vec<u32> {
         let releases: Vec<u32> = if self.input_owner == InputOwner::RecoveryDesktop {
-            core::mem::take(&mut self.held_desktop_keys)
-                .into_iter()
-                .collect()
+            let mut out = Vec::with_capacity(self.held_desktop_keys.len());
+            out.extend(self.held_desktop_keys.iter().copied());
+            self.held_desktop_keys.clear();
+            out
         } else {
             Vec::new()
         };
@@ -1272,9 +1293,9 @@ impl WindowsEnvController {
         match self.input_owner {
             InputOwner::RecoveryDesktop => {
                 if pressed {
-                    self.held_desktop_keys.insert(evdev_code);
-                } else {
-                    self.held_desktop_keys.remove(&evdev_code);
+                    insert_sorted_unique(&mut self.held_desktop_keys, evdev_code);
+                } else if let Ok(idx) = self.held_desktop_keys.binary_search(&evdev_code) {
+                    self.held_desktop_keys.remove(idx);
                 }
                 InputRouteResult::DeliveredToRecoveryDesktop
             }
@@ -1290,7 +1311,7 @@ impl WindowsEnvController {
                     return InputRouteResult::DroppedDisabledOrUnowned;
                 }
                 if pressed {
-                    self.held_agent_keys.insert((wid, evdev_code));
+                    insert_sorted_unique(&mut self.held_agent_keys, (wid, evdev_code));
                 } else {
                     self.held_agent_keys.retain(|&(_, code)| code != evdev_code);
                 }
@@ -1324,7 +1345,10 @@ impl WindowsEnvController {
 
     /// Force-stops the VM ONLY with explicit user confirmation (required even with 0 grants
     /// because unsaved local work may exist inside guest RAM).
-    pub fn request_force_stop(&mut self, explicit_user_confirmation: bool) -> Result<(), &'static str> {
+    pub fn request_force_stop(
+        &mut self,
+        explicit_user_confirmation: bool,
+    ) -> Result<(), &'static str> {
         if !explicit_user_confirmation {
             return Err("force-stop requires explicit confirmation to protect unsaved work");
         }
@@ -1422,9 +1446,61 @@ pub enum WindowsReuseDecision {
     ReuseActive,
 }
 
+fn insert_sorted_unique<T: Ord>(vec: &mut Vec<T>, val: T) {
+    if let Err(idx) = vec.binary_search(&val) {
+        vec.insert(idx, val);
+    }
+}
+
+fn is_unique_nonzero_token(live_windows: &[(RunId, WindowContinuityProof)], tok: u64) -> bool {
+    if tok == 0 {
+        return false;
+    }
+    let mut count = 0usize;
+    for &(_, p) in live_windows {
+        if p.win_token_prop == tok {
+            count += 1;
+            if count > 1 {
+                return false;
+            }
+        }
+    }
+    count == 1
+}
+
 fn is_physical_disk_token(tok: &str) -> bool {
-    let lower = tok.to_ascii_lowercase();
-    lower == "auto" || lower.starts_with("disk:") || lower.starts_with("nvme")
+    tok.eq_ignore_ascii_case("auto")
+        || tok
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("disk:"))
+        || tok.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("nvme"))
+}
+
+/// Borrowed UEFI VM `disk_spec` classification returned with zero heap allocations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UefiDiskSpecRef<'a> {
+    /// Single non-physical managed image path eligible for managed profile sharing checks.
+    ManagedImage { image_path: &'a str },
+    /// Empty, `auto`, physical `disk:*`/`nvme*`, or multi-disk/mixed comma list.
+    LegacyWholeDisk { disk_spec: &'a str },
+}
+
+/// Classifies a raw UEFI VM `disk_spec` into [`UefiDiskSpecRef`] with zero heap allocations.
+pub fn classify_uefi_disk_spec_ref(disk_spec: Option<&str>) -> UefiDiskSpecRef<'_> {
+    let Some(raw) = disk_spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return UefiDiskSpecRef::LegacyWholeDisk { disk_spec: "" };
+    };
+    if is_physical_disk_token(raw) {
+        return UefiDiskSpecRef::LegacyWholeDisk { disk_spec: raw };
+    }
+    let mut parts = raw.split(',').map(str::trim).filter(|s| !s.is_empty());
+    let Some(first) = parts.next() else {
+        return UefiDiskSpecRef::LegacyWholeDisk { disk_spec: raw };
+    };
+    if parts.next().is_some() || is_physical_disk_token(first) {
+        return UefiDiskSpecRef::LegacyWholeDisk { disk_spec: raw };
+    }
+    UefiDiskSpecRef::ManagedImage { image_path: first }
 }
 
 /// Classifies a raw UEFI VM `disk_spec` matching `UefiDiskSet::open` semantics:
@@ -1440,33 +1516,18 @@ pub fn classify_uefi_disk_spec_with_mode(
     disk_spec: Option<&str>,
     agent_enabled: bool,
 ) -> ActiveWindowsBacking {
-    let Some(raw) = disk_spec.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ActiveWindowsBacking::LegacyWholeDisk {
-            disk_spec: String::new(),
-        };
-    };
-    if is_physical_disk_token(raw) {
-        return ActiveWindowsBacking::LegacyWholeDisk {
-            disk_spec: String::from(raw),
-        };
-    }
-    let parts: Vec<&str> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() != 1 || is_physical_disk_token(parts[0]) {
-        return ActiveWindowsBacking::LegacyWholeDisk {
-            disk_spec: String::from(raw),
-        };
-    }
-    ActiveWindowsBacking::ManagedImage {
-        profile_id: String::from("win11_shared"),
-        image_path: String::from(parts[0]),
-        overlay_id: String::from("win11_shared.overlay"),
-        base_rev_tag: String::from("unpinned"),
-        shared: true,
-        agent_enabled,
+    match classify_uefi_disk_spec_ref(disk_spec) {
+        UefiDiskSpecRef::LegacyWholeDisk { disk_spec } => ActiveWindowsBacking::LegacyWholeDisk {
+            disk_spec: String::from(disk_spec),
+        },
+        UefiDiskSpecRef::ManagedImage { image_path } => ActiveWindowsBacking::ManagedImage {
+            profile_id: String::from("win11_shared"),
+            image_path: String::from(image_path),
+            overlay_id: String::from("win11_shared.overlay"),
+            base_rev_tag: String::from("unpinned"),
+            shared: true,
+            agent_enabled,
+        },
     }
 }
 
@@ -1651,62 +1712,149 @@ impl TempDiskUsage {
         (self.cap_pages as u64).saturating_mul(COW_PAGE_BYTES as u64)
     }
 
+    /// Formats a payload byte count as a compact binary-unit string (`KiB` / `MiB` / `GiB`) into `out` after clearing it.
+    pub fn format_bytes_human_into(bytes: u64, out: &mut String) {
+        out.clear();
+        append_bytes_human(bytes, out);
+    }
+
     /// Formats a payload byte count as a compact binary-unit string (`KiB` / `MiB` / `GiB`).
     pub fn format_bytes_human(bytes: u64) -> String {
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-        if bytes < MIB {
-            format!("{} KiB", bytes / 1024)
-        } else if bytes < GIB {
-            format!("{} MiB", bytes / MIB)
-        } else {
-            let tenths = ((bytes as u128) * 10) / (GIB as u128);
-            format!("{}.{} GiB", tenths / 10, tenths % 10)
+        let mut out = String::with_capacity(16);
+        Self::format_bytes_human_into(bytes, &mut out);
+        out
+    }
+
+    /// Appends the Apps-view usage readout into `out` after clearing it (zero extra allocations).
+    pub fn format_apps_usage_into(self, out: &mut String) {
+        out.clear();
+        if self.cap_pages == 0 {
+            out.push_str("0 KiB");
+            return;
         }
+        Self::format_bytes_human_into(self.used_payload_bytes(), out);
+        out.push_str(" / ");
+        append_bytes_human(self.cap_payload_bytes(), out);
+        out.push_str(" (up to ");
+        append_bytes_human(self.remaining_payload_bytes_upper_bound(), out);
+        out.push_str(" left)");
     }
 
     /// Persistent one-line usage readout for the Apps view.
     pub fn format_apps_usage(self) -> String {
-        if self.cap_pages == 0 {
-            return String::from("0 KiB");
+        let mut out = String::with_capacity(48);
+        self.format_apps_usage_into(&mut out);
+        out
+    }
+}
+
+fn push_dec_u64(out: &mut String, mut val: u64) {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
         }
-        format!(
-            "{} / {} (up to {} left)",
-            Self::format_bytes_human(self.used_payload_bytes()),
-            Self::format_bytes_human(self.cap_payload_bytes()),
-            Self::format_bytes_human(self.remaining_payload_bytes_upper_bound()),
-        )
+    }
+    if let Ok(s) = core::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+fn append_bytes_human(bytes: u64, out: &mut String) {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if bytes < MIB {
+        push_dec_u64(out, bytes / 1024);
+        out.push_str(" KiB");
+    } else if bytes < GIB {
+        push_dec_u64(out, bytes / MIB);
+        out.push_str(" MiB");
+    } else {
+        let tenths = ((bytes as u128) * 10) / (GIB as u128);
+        push_dec_u64(out, (tenths / 10) as u64);
+        out.push('.');
+        out.push((b'0' + (tenths % 10) as u8) as char);
+        out.push_str(" GiB");
+    }
+}
+
+/// Sanitizes a host-authored container or application label into `out` after clearing it (0 allocations when capacity suffices).
+pub fn sanitize_host_label_into(raw: &str, max_chars: usize, fallback: &str, out: &mut String) {
+    out.clear();
+    let trimmed = raw.trim();
+    if trimmed.is_ascii() {
+        let bytes = trimmed.as_bytes();
+        let mut count = 0usize;
+        let mut has_more = false;
+        let mut clean_start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b < 0x20 || b == 0x7f {
+                out.push_str(&trimmed[clean_start..i]);
+                clean_start = i + 1;
+                continue;
+            }
+            if count == max_chars {
+                out.push_str(&trimmed[clean_start..i]);
+                clean_start = bytes.len();
+                has_more = true;
+                break;
+            }
+            count += 1;
+        }
+        if !has_more && clean_start <= bytes.len() {
+            out.push_str(&trimmed[clean_start..]);
+        }
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        if out.is_empty() {
+            out.push_str(fallback);
+        } else if has_more {
+            out.push('…');
+        }
+        return;
+    }
+    let mut chars = trimmed.chars().filter(|c| !c.is_control());
+    for ch in chars.by_ref().take(max_chars) {
+        out.push(ch);
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    if out.is_empty() {
+        out.push_str(fallback);
+        return;
+    }
+    if chars.next().is_some() {
+        out.push('…');
     }
 }
 
 /// Sanitizes a host-authored container or application label for shell notices (strips control
 /// characters, trims whitespace, truncates cleanly to `max_chars`, and falls back when empty).
 pub fn sanitize_host_label(raw: &str, max_chars: usize, fallback: &str) -> String {
-    let mut chars = raw.trim().chars().filter(|c| !c.is_control());
-    let mut out: String = chars.by_ref().take(max_chars).collect();
-    let trimmed_len = out.trim_end().len();
-    out.truncate(trimmed_len);
-    if out.is_empty() {
-        return String::from(fallback);
-    }
-    if chars.next().is_some() {
-        out.push('…');
-    }
+    let mut out = String::with_capacity(max_chars.min(raw.len()).max(fallback.len()) + 3);
+    sanitize_host_label_into(raw, max_chars, fallback, &mut out);
     out
 }
 
 /// Formats one host-authored fatal notice distinguishing temporary-disk exhaustion from host
 /// memory pressure so a low-heap stop never claims the temporary disk is full.
 pub fn format_temp_disk_fatal_notice(container_name: &str, reason: CowRejectReason) -> String {
-    let name = sanitize_host_label(container_name, 18, "Windows");
-    match reason {
-        CowRejectReason::BudgetExceeded => format!("{name} stopped: temporary disk full"),
-        CowRejectReason::HostMemoryLow => format!("{name} stopped: low system memory"),
-        CowRejectReason::AllocFailed => format!("{name} stopped: out of system memory"),
+    let suffix = match reason {
+        CowRejectReason::BudgetExceeded => " stopped: temporary disk full",
+        CowRejectReason::HostMemoryLow => " stopped: low system memory",
+        CowRejectReason::AllocFailed => " stopped: out of system memory",
         CowRejectReason::BackingReadFailed | CowRejectReason::InvalidRange => {
-            format!("{name} stopped: disk write failed")
+            " stopped: disk write failed"
         }
-    }
+    };
+    let mut out = String::with_capacity(24 + suffix.len());
+    sanitize_host_label_into(container_name, 18, "Windows", &mut out);
+    out.push_str(suffix);
+    out
 }
 
 /// Active non-modal shell banner warning that one live temporary overlay is approaching capacity.
@@ -1725,38 +1873,51 @@ impl TempDiskWarning {
         "Temporary disk almost full"
     }
 
+    /// Formats the warning summary line into `out` after clearing it.
+    pub fn summary_line_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(out, "{}: up to ", self.container_name);
+        append_bytes_human(self.usage.remaining_payload_bytes_upper_bound(), out);
+        out.push_str(" left. Save open work elsewhere.");
+    }
+
     /// Names the affected container once and reports remaining payload space upper bound.
     pub fn summary_line(&self) -> String {
-        format!(
-            "{}: up to {} left. Save open work elsewhere.",
-            self.container_name,
-            TempDiskUsage::format_bytes_human(self.usage.remaining_payload_bytes_upper_bound()),
-        )
+        let mut out = String::with_capacity(self.container_name.len() + 56);
+        self.summary_line_into(&mut out);
+        out
+    }
+
+    /// Formats the warning scope line into `out` after clearing it (zero intermediate allocations).
+    pub fn scope_line_into(&self, out: &mut String) {
+        out.clear();
+        if self.affected_apps.is_empty() {
+            out.push_str(if self.shared {
+                "Shared temporary disk for apps in this container."
+            } else {
+                "Dedicated temporary disk for this container."
+            });
+            return;
+        }
+        out.push_str(if self.shared { "Shared by: " } else { "App: " });
+        let shown = self.affected_apps.len().min(3);
+        for (idx, label) in self.affected_apps.iter().take(shown).enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(label);
+        }
+        if self.affected_apps.len() > shown {
+            let extra = self.affected_apps.len() - shown;
+            let _ = write!(out, " +{extra} more");
+        }
     }
 
     /// Explains which apps bound to this container share the temporary disk.
     pub fn scope_line(&self) -> String {
-        if self.affected_apps.is_empty() {
-            return if self.shared {
-                String::from("Shared temporary disk for apps in this container.")
-            } else {
-                String::from("Dedicated temporary disk for this container.")
-            };
-        }
-        let prefix = if self.shared { "Shared by: " } else { "App: " };
-        let mut line = String::from(prefix);
-        let shown = self.affected_apps.len().min(3);
-        for (idx, label) in self.affected_apps.iter().take(shown).enumerate() {
-            if idx > 0 {
-                line.push_str(", ");
-            }
-            line.push_str(label);
-        }
-        if self.affected_apps.len() > shown {
-            let extra = self.affected_apps.len() - shown;
-            line.push_str(&format!(" +{extra} more"));
-        }
-        line
+        let mut out = String::with_capacity(72);
+        self.scope_line_into(&mut out);
+        out
     }
 }
 
@@ -1767,6 +1928,8 @@ pub struct TempDiskWarningTracker {
     active_overlay: Option<TempDiskContainer>,
     usage: TempDiskUsage,
     affected_apps: Vec<String>,
+    apps_scratch: Vec<String>,
+    label_scratch: String,
     warned_overlay: Option<TempDiskOverlayId>,
     dismissed_overlay: Option<TempDiskOverlayId>,
     fatal_overlay: Option<TempDiskOverlayId>,
@@ -1785,6 +1948,8 @@ impl TempDiskWarningTracker {
                 cap_pages: 0,
             },
             affected_apps: Vec::new(),
+            apps_scratch: Vec::new(),
+            label_scratch: String::new(),
             warned_overlay: None,
             dismissed_overlay: None,
             fatal_overlay: None,
@@ -1829,7 +1994,7 @@ impl TempDiskWarningTracker {
         overlay_id: TempDiskOverlayId,
         usage: TempDiskUsage,
     ) -> bool {
-        self.update_usage_with(overlay_id, usage, || core::iter::empty::<&str>())
+        self.update_usage_with(overlay_id, usage, core::iter::empty::<&str>)
     }
 
     /// Updates live occupancy and, only while the low-space banner is active and undismissed,
@@ -1853,18 +2018,37 @@ impl TempDiskWarningTracker {
         }
         let banner_visible = usage.is_low_space() && self.dismissed_overlay != Some(overlay_id);
         let apps_changed = if banner_visible {
-            let mut clean_apps: Vec<String> = Vec::new();
+            let mut next_len = 0usize;
             for raw in collect_apps() {
-                let clean = sanitize_host_label(raw.as_ref(), 18, "");
-                if !clean.is_empty() && !clean_apps.iter().any(|existing| existing == &clean) {
-                    clean_apps.push(clean);
-                    if clean_apps.len() == 16 {
-                        break;
-                    }
+                sanitize_host_label_into(raw.as_ref(), 18, "", &mut self.label_scratch);
+                if self.label_scratch.is_empty()
+                    || self.apps_scratch[..next_len]
+                        .iter()
+                        .any(|existing| existing == &self.label_scratch)
+                {
+                    continue;
+                }
+                if next_len < self.apps_scratch.len() {
+                    self.apps_scratch[next_len].clear();
+                    self.apps_scratch[next_len].push_str(&self.label_scratch);
+                } else {
+                    self.apps_scratch.push(self.label_scratch.clone());
+                }
+                next_len += 1;
+                if next_len == 16 {
+                    break;
                 }
             }
-            if self.affected_apps != clean_apps {
-                self.affected_apps = clean_apps;
+            if self.affected_apps.as_slice() != &self.apps_scratch[..next_len] {
+                for (idx, src) in self.apps_scratch[..next_len].iter().enumerate() {
+                    if idx < self.affected_apps.len() {
+                        self.affected_apps[idx].clear();
+                        self.affected_apps[idx].push_str(src);
+                    } else {
+                        self.affected_apps.push(src.clone());
+                    }
+                }
+                self.affected_apps.truncate(next_len);
                 true
             } else {
                 false
@@ -1894,7 +2078,8 @@ impl TempDiskWarningTracker {
         } else {
             usage.used_payload_bytes() / (16 * 1024 * 1024)
         };
-        let bucket_changed = mib_bucket != self.last_reported_mib_bucket || usage.cap_pages != prev_cap;
+        let bucket_changed =
+            mib_bucket != self.last_reported_mib_bucket || usage.cap_pages != prev_cap;
         if bucket_changed {
             self.last_reported_mib_bucket = mib_bucket;
         }

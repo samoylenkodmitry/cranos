@@ -434,29 +434,67 @@ fn le64(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+const CRC32_SLICE8: [[u32; 256]; 8] = make_crc32_tables();
+
+const fn make_crc32_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (c & 1).wrapping_neg();
+            c = (c >> 1) ^ (0xEDB8_8320u32 & mask);
+            bit += 1;
         }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut k = 1usize;
+    while k < 8 {
+        let mut idx = 0usize;
+        while idx < 256 {
+            let prev = tables[k - 1][idx];
+            tables[k][idx] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            idx += 1;
+        }
+        k += 1;
+    }
+    tables
+}
+
+/// Incrementally updates a finalized IEEE 802.3 CRC32 checksum across `data` using
+/// pure-safe Slicing-by-8 lookup tables (`0` allocations).
+pub fn crc32_ieee_update(prev_crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !prev_crc;
+    let t = &CRC32_SLICE8;
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
+        let lo = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][((lo >> 8) & 0xFF) as usize]
+            ^ t[5][((lo >> 16) & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][chunk[4] as usize]
+            ^ t[2][chunk[5] as usize]
+            ^ t[1][chunk[6] as usize]
+            ^ t[0][chunk[7] as usize];
+    }
+    for &b in tail {
+        crc = (crc >> 8) ^ t[0][((crc ^ u32::from(b)) & 0xFF) as usize];
     }
     !crc
 }
 
+/// Computes the IEEE 802.3 CRC32 checksum of `data` using pure-safe Slicing-by-8 tables.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32_ieee_update(0, data)
+}
+
 fn header_crc32(sector: &[u8], header_size: usize) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for (idx, &byte) in sector[..header_size].iter().enumerate() {
-        let b = if (16..20).contains(&idx) { 0 } else { byte };
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
+    let crc = crc32_ieee_update(0, &sector[..16]);
+    let crc = crc32_ieee_update(crc, &[0u8; 4]);
+    crc32_ieee_update(crc, &sector[20..header_size])
 }
 
 /// Checks for a strict UEFI protective MBR at LBA 0: exactly one non-empty

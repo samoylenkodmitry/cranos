@@ -29,15 +29,7 @@ pub struct PersistSummary {
 }
 
 pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    cranos_runtime::block_volume::crc32_ieee(data)
 }
 
 fn push_str(out: &mut Vec<u8>, s: &str) -> Result<(), String> {
@@ -54,8 +46,8 @@ fn read_str(data: &[u8], pos: &mut usize) -> Result<String, String> {
     if pos.saturating_add(4) > data.len() {
         return Err(String::from("truncated length field in CRANOS.DAT"));
     }
-    let len = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]])
-        as usize;
+    let len =
+        u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
     *pos += 4;
     if pos.saturating_add(len) > data.len() {
         return Err(String::from("truncated string payload in CRANOS.DAT"));

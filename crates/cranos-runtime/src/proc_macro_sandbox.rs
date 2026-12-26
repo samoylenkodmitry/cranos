@@ -24,6 +24,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sha2::{Digest, Sha256};
 
+use crate::block_volume::crc32_ieee;
+
 /// Stable ABI identifier for the proc-macro sandbox status surface.
 pub const PROC_MACRO_SANDBOX_ABI_VERSION: u64 = 0x504D_5853_0001_0001;
 
@@ -1257,7 +1259,7 @@ pub fn encode_policy(config: &ProcMacroSandboxConfig) -> Result<Vec<u8>, Sandbox
     out.extend_from_slice(&config.max_cargo_directives.to_le_bytes());
     out.extend_from_slice(&config.source_date_epoch.to_le_bytes());
 
-    let crc = ieee_crc32(&out);
+    let crc = crc32_ieee(&out);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(out)
 }
@@ -1280,7 +1282,7 @@ pub fn decode_policy(bytes: &[u8]) -> Result<ProcMacroSandboxConfig, SandboxCode
         bytes[body_len + 2],
         bytes[body_len + 3],
     ]);
-    if ieee_crc32(&bytes[..body_len]) != stored_crc {
+    if crc32_ieee(&bytes[..body_len]) != stored_crc {
         return Err(SandboxCodecError::ChecksumMismatch);
     }
 
@@ -1319,18 +1321,6 @@ pub fn decode_policy_or_default(bytes: &[u8]) -> (ProcMacroSandboxConfig, bool) 
         Ok(cfg) => (cfg, false),
         Err(_) => (ProcMacroSandboxConfig::default(), true),
     }
-}
-
-fn ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 /// Deterministic self-test report emitted by `run_selftest()` and

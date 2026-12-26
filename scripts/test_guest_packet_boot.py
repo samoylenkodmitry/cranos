@@ -130,6 +130,8 @@ def exercise(port: int, wire: Wire) -> None:
         print(f"{what}: median {statistics.median(times):.2f} ms, nine of ten below {times[PACKETS * 9 // 10]:.2f} ms, "
               f"longest {times[-1]:.2f} ms", flush=True)
         assert statistics.median(times) < 8, "the guest gets its packets late"
+    net = call("/api/net")
+    print("the network card: " + ", ".join(f"{name} {net.get(name)}" for name in ("irq_mode", "rx_irqs", "irq_arms", "irq_wakes")), flush=True)
     time.sleep(1)
     before, begin = call("/vm/uefi/status"), time.monotonic()
     time.sleep(QUIET_S)

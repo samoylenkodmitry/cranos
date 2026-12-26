@@ -6,3 +6,7 @@ pub fn queue<S: Default, G>(status: &mut S, line: &mut Option<G>, guest: G) {
     *status = S::default();
     *line = Some(guest);
 }
+
+#[cfg(test)]
+#[path = "tests/guest_start_tests.rs"]
+mod tests;

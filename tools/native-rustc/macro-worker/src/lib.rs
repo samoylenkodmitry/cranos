@@ -94,15 +94,6 @@ impl Output {
     }
 
     #[inline]
-    fn push_char(&mut self, c: char) -> Result<(), &'static str> {
-        if c.len_utf8() > MAX_REPLY - self.0.len() {
-            return Err("reply too large");
-        }
-        self.0.push(c);
-        Ok(())
-    }
-
-    #[inline]
     fn push_usize(&mut self, mut n: usize) -> Result<(), &'static str> {
         let mut buf = [0u8; 20];
         let mut idx = buf.len();
@@ -233,7 +224,7 @@ fn encode_v2_items(stream: &TokenStream<SpanId>, out: &mut Output) -> Result<(),
                 let joint = b'0' + u8::from(p.joint);
                 let hdr = [b'P', b' ', sp, b' '];
                 out.push_str(core::str::from_utf8(&hdr).map_err(|_| "reply too large")?)?;
-                out.push_char(p.ch)?;
+                out.push_usize(usize::from(p.ch))?;
                 let tail = [b' ', joint, b'\n'];
                 out.push_str(core::str::from_utf8(&tail).map_err(|_| "reply too large")?)?;
             }

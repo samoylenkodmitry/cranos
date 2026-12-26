@@ -17,6 +17,10 @@ use alloc::{string::String, vec::Vec};
 
 use cranos_runtime::disk_space::is_full;
 use cranos_runtime::document::{Change, Document, Step, grant_place};
+use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
+    CompactVolName, vfs_ancestor_folder, vfs_checked_read_end, vfs_pack_two_bases,
+    vfs_path_buf_capacity, vfs_slice_bounds, vfs_split_parent_name, vfs_stat_reply_flags,
+};
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_u64_string_into, write_vfs_grant_path_into, write_vfs_service_path_into,
 };
@@ -289,7 +293,7 @@ pub struct GuestPath {
 /// or formats something asks here who uses it.
 pub fn guest_paths() -> Vec<GuestPath> {
     let guard = GRANTS.lock();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(guard.len().saturating_mul(2));
     for session in guard.iter() {
         let _ = visit_session_places(session, false, |vol, tail, writable| {
             let mut path = String::with_capacity(1 + tail.len());
@@ -457,10 +461,7 @@ fn check_direct_read(acc: &ScopedAccess) -> Result<(), i16> {
     let ScopedVfsTarget::Host(HostVfsTarget::Ext4 { path, .. }) = &acc.target else {
         return Ok(());
     };
-    let mut folder = path.trim_end_matches('/');
-    for _ in 0..acc.below {
-        folder = folder.rfind('/').map_or(folder, |end| &folder[..end]);
-    }
+    let folder = vfs_ancestor_folder(path, acc.below);
     if acc.below > 0 && crate::ext4::leaves(path, folder) { Err(STATUS_EACCES) } else { Ok(()) }
 }
 
@@ -528,7 +529,7 @@ pub struct PendingStorageReply {
     op: u16,
     kind: StorageReplyKind,
     guest: Binding,
-    vol: String,
+    vol: CompactVolName,
     sent: Time,
     after: Option<AfterStep>,
     /// The file of a save to the drive.
@@ -610,13 +611,13 @@ impl PendingStorageReply {
             StorageReplyKind::Changed => VfsReply { aux1: self.sent, ..VfsReply::from_raw(self.op, res) },
             StorageReplyKind::Stat { writable, one_writer } => match res {
                 Ok(r) if r.status == STATUS_OK => {
-                    let mut flags = r.arg1 & !(FLAG_WRITABLE | FLAG_ONE_WRITER);
-                    if writable {
-                        flags |= FLAG_WRITABLE;
-                    }
-                    if writable && one_writer {
-                        flags |= FLAG_ONE_WRITER;
-                    }
+                    let flags = vfs_stat_reply_flags(
+                        r.arg1,
+                        writable,
+                        one_writer,
+                        FLAG_WRITABLE,
+                        FLAG_ONE_WRITER,
+                    );
                     VfsReply {
                         op: OP_STAT,
                         status: STATUS_OK,
@@ -653,7 +654,7 @@ impl PendingStorageReply {
 /// Validated `VFS2` request ready to submit to `storage-service` either synchronously or via the
 /// non-blocking pooled broker.
 pub struct StorageVfsForward {
-    vol: String,
+    vol: CompactVolName,
     require_rw: bool,
     op: u16,
     arg0: u64,
@@ -833,7 +834,7 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
                 &mut new_buf,
             ) {
                 Ok((old, new)) => {
-                    let vol = String::from(old.vol);
+                    let vol = CompactVolName::from_str_inline(old.vol);
                     let (old_base, new_base) = (old.base, new.base);
                     drop(guard);
                     VfsRpcDispatch::StorageService(two_paths_from_bufs(
@@ -846,7 +847,8 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
         req if req.is_mutating() => {
             let sess = &guard[sess_idx];
             let req_path = one_path(&req);
-            let mut path_buf = String::with_capacity(req_path.len().saturating_add(32));
+            let mut path_buf =
+                String::with_capacity(vfs_path_buf_capacity(req_path.len(), extra_payload_len(&req)));
             let meta = match resolve_scoped_access_into(
                 req_path,
                 sess.full_ro,
@@ -876,7 +878,7 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
             if !rw_allowed {
                 return VfsRpcDispatch::Immediate(VfsReply::error(op, STATUS_EROFS));
             }
-            let vol = String::from(slice.vol);
+            let vol = CompactVolName::from_str_inline(slice.vol);
             let base = slice.base;
             drop(guard);
             VfsRpcDispatch::StorageService(one_file_from_buf(
@@ -886,7 +888,7 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
         req => {
             let sess = &guard[sess_idx];
             let req_path = one_path(&req);
-            let mut path_buf = String::with_capacity(req_path.len().saturating_add(32));
+            let mut path_buf = String::with_capacity(vfs_path_buf_capacity(req_path.len(), 0));
             let meta = match resolve_scoped_access_into(
                 req_path,
                 sess.full_ro,
@@ -903,7 +905,7 @@ fn prepare_request(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRpcD
                 if let Some((_, vol_rw)) = active_service_vol(slice.vol) {
                     let is_home = matches!(&req, Vfs2Request::Stat { path, .. } if path == "/home");
                     let one_writer = is_home && is_only_writer(&guard, id);
-                    let vol = String::from(slice.vol);
+                    let vol = CompactVolName::from_str_inline(slice.vol);
                     let base = slice.base;
                     drop(guard);
                     let mut forward = one_file_from_buf(
@@ -1050,10 +1052,19 @@ fn one_path(req: &Vfs2Request) -> &str {
     }
 }
 
+fn extra_payload_len(req: &Vfs2Request) -> usize {
+    match req {
+        Vfs2Request::Write { data, .. } => data.len(),
+        Vfs2Request::Symlink { target, .. } => target.len(),
+        Vfs2Request::Fallocate { .. } => 8,
+        _ => 0,
+    }
+}
+
 // Builds the request for one file on a volume of `storage-service` from an already-resolved
 // path buffer, avoiding extra `String` and write-payload reallocations.
 fn one_file_from_buf(
-    vol: String,
+    vol: CompactVolName,
     base: u32,
     path: String,
     req: Vfs2Request,
@@ -1117,13 +1128,21 @@ fn one_file(place: ServicePath, req: Vfs2Request, writable: bool, max_pay: usize
     let vol_rw = matches!(&req, Vfs2Request::Stat { .. })
         .then(|| active_service_vol(&place.vol).is_some_and(|(_, rw)| rw))
         .unwrap_or(true);
-    one_file_from_buf(place.vol, place.base, place.path, req, writable, vol_rw, max_pay)
+    one_file_from_buf(
+        CompactVolName::from_str_inline(&place.vol),
+        place.base,
+        place.path,
+        req,
+        writable,
+        vol_rw,
+        max_pay,
+    )
 }
 
 // Builds a request for two files on one volume from resolved path buffers.
 fn two_paths_from_bufs(
     op: u16,
-    vol: String,
+    vol: CompactVolName,
     old_base: u32,
     old_path: String,
     new_base: u32,
@@ -1141,7 +1160,7 @@ fn two_paths_from_bufs(
         arg0: 0,
         arg1,
         aux0,
-        aux1: old_base | new_base << 16,
+        aux1: vfs_pack_two_bases(old_base, new_base),
         payload,
         kind: StorageReplyKind::Changed,
         after: None,
@@ -1151,7 +1170,15 @@ fn two_paths_from_bufs(
 
 // Builds a request for two files on one volume.
 fn two_paths(op: u16, old: ServicePath, new: ServicePath, arg1: u32) -> StorageVfsForward {
-    two_paths_from_bufs(op, old.vol, old.base, old.path, new.base, new.path, arg1)
+    two_paths_from_bufs(
+        op,
+        CompactVolName::from_str_inline(&old.vol),
+        old.base,
+        old.path,
+        new.base,
+        new.path,
+        arg1,
+    )
 }
 
 // Answers a request for a document that the guest can change while `GRANTS` is already locked.
@@ -1298,7 +1325,7 @@ pub fn handle_rpc_v2(id: Binding, req: Vfs2Request, max_payload: usize) -> VfsRe
 }
 
 fn ambient_root_entries() -> Vec<VfsDirEntry> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(16);
     let mut name_buf = [0u8; 24];
     for (prefix, count) in [
         ("vol", crate::ext4::volume_count()),
@@ -1653,32 +1680,27 @@ fn read_host_target(target: &HostVfsTarget, offset: u64, cap: usize) -> Result<V
             if crate::wifi::is_restricted_secret_path(rel) {
                 return Err(STATUS_EACCES);
             }
-            let want_end = usize::try_from(offset)
-                .ok()
-                .and_then(|o| o.checked_add(cap))
-                .ok_or(STATUS_EIO)?;
-            if want_end > 64 * 1024 * 1024 {
-                return Err(STATUS_EIO);
+            let want_end = vfs_checked_read_end(offset, cap, 64 * 1024 * 1024).ok_or(STATUS_EIO)?;
+            let mut raw = crate::fat32::read_file(rel, want_end.max(1)).map_err(|_| STATUS_ENOENT)?;
+            let (start, end) = vfs_slice_bounds(raw.len(), offset, cap);
+            if start == 0 {
+                raw.truncate(end);
+                Ok(raw)
+            } else {
+                raw.drain(..start);
+                raw.truncate(end - start);
+                Ok(raw)
             }
-            let raw = crate::fat32::read_file(rel, want_end.max(1)).map_err(|_| STATUS_ENOENT)?;
-            let start = (offset as usize).min(raw.len());
-            let end = start.saturating_add(cap).min(raw.len());
-            Ok(raw[start..end].to_vec())
         }
         HostVfsTarget::Ram { path, .. } => {
             let txt = crate::cranscript::ram_read(path).ok_or(STATUS_ENOENT)?;
             let raw = txt.as_bytes();
-            let start = usize::try_from(offset).unwrap_or(raw.len()).min(raw.len());
-            let end = start.saturating_add(cap).min(raw.len());
+            let (start, end) = vfs_slice_bounds(raw.len(), offset, cap);
             Ok(raw[start..end].to_vec())
         }
     }
 }
 
 fn split_parent_name(rel: &str) -> (&str, &str) {
-    let trimmed = rel.trim_end_matches('/');
-    match trimmed.rfind('/') {
-        Some(0) | None => ("/", trimmed.trim_start_matches('/')),
-        Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
-    }
+    vfs_split_parent_name(rel)
 }

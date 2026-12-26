@@ -23,6 +23,14 @@ use cranos_runtime::tool_json_hotpath::{
     extract_json_usize as rt_extract_json_usize, parse_hex16_trimmed, parse_subsys_hex,
     write_custom_tool_schema_into,
 };
+use cranos_runtime::tools_script_mload_hotpath::{
+    EspRescueAction, NetDiagAction, NvmeSmartAction, WifiToolAction, parse_esp_rescue_action,
+    parse_net_diag_action, parse_nvme_smart_action, parse_optional_json_str_field_into,
+    parse_wifi_tool_action, write_calc_result_into, write_dir_entry_line_into,
+    write_hex_dump_rows_into, write_omitted_footer_into, write_pci_device_line_into,
+    write_ram_entry_line_into, write_script_outcome_body_into, write_script_outcome_display_into,
+    write_usb_device_line_into, write_usb_endpoints_line_into, write_usb_interfaces_line_into,
+};
 
 use crate::acpi;
 use crate::cpu;
@@ -615,16 +623,12 @@ impl ToolOutcome {
 }
 
 fn extract_optional_str_field(json: &str, key: &str) -> Result<Option<String>, &'static str> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
-        return Err("invalid JSON payload");
-    };
-    let Some(obj) = val.as_object() else {
-        return Err("expected JSON object");
-    };
-    match obj.get(key) {
-        None => Ok(None),
-        Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
-        Some(_) => Err("field must be a string"),
+    let mut out = String::new();
+    let mut key_scratch = String::new();
+    if parse_optional_json_str_field_into(json, key, &mut out, &mut key_scratch)? {
+        Ok(Some(out))
+    } else {
+        Ok(None)
     }
 }
 
@@ -950,20 +954,9 @@ fn eval_arithmetic(expr: &str) -> Result<f64, &'static str> {
 }
 
 fn format_calc_result(v: f64) -> String {
-    let rounded = libm::round(v);
-    if libm::fabs(v - rounded) < 1e-9 && libm::fabs(rounded) < 1e15 {
-        let iv = rounded as i64;
-        if (0..=0xFFFF_FFFF).contains(&iv) && iv >= 16 {
-            format!("{} (0x{:X})", iv, iv as u64)
-        } else {
-            format!("{}", iv)
-        }
-    } else {
-        format!("{:.6}", v)
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .into()
-    }
+    let mut out = String::with_capacity(32);
+    write_calc_result_into(&mut out, v);
+    out
 }
 
 fn format_script_result(
@@ -972,31 +965,23 @@ fn format_script_result(
 ) -> ToolOutcome {
     match res {
         Ok(r) => {
-            let mut body = String::new();
-            if !r.output.is_empty() {
-                body.push_str(&r.output);
-            }
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
-            }
-            if r.drew_canvas {
-                body.push_str(&format!(
-                    "return={} | steps={} | time={}us | drew_framebuffer=true",
-                    r.return_val, r.steps, r.elapsed_us
-                ));
-            } else {
-                body.push_str(&format!(
-                    "return={} | steps={} | time={}us",
-                    r.return_val, r.steps, r.elapsed_us
-                ));
-            }
-            let display = format!(
-                "[tool {} -> ret={} ({} steps, {}us{})]",
-                label,
-                r.return_val,
+            let mut body = String::with_capacity(r.output.len() + r.return_val.len() + 72);
+            write_script_outcome_body_into(
+                &mut body,
+                &r.output,
+                &r.return_val,
                 r.steps,
                 r.elapsed_us,
-                if r.drew_canvas { ", drew canvas" } else { "" }
+                r.drew_canvas,
+            );
+            let mut display = String::with_capacity(label.len() + r.return_val.len() + 56);
+            write_script_outcome_display_into(
+                &mut display,
+                label,
+                &r.return_val,
+                r.steps,
+                r.elapsed_us,
+                r.drew_canvas,
             );
             let mut out = ToolOutcome::plain(String::from(label), display, body);
             out.canvas_dirty = r.drew_canvas;
@@ -1004,11 +989,16 @@ fn format_script_result(
             out
         }
         Err(e) => {
-            let mut out = ToolOutcome::plain(
-                String::from(label),
-                format!("[tool {} -> error: {}]", label, e.message),
-                format!("error: {}", e.message),
-            );
+            let mut display = String::with_capacity(label.len() + e.message.len() + 20);
+            display.push_str("[tool ");
+            display.push_str(label);
+            display.push_str(" -> error: ");
+            display.push_str(&e.message);
+            display.push(']');
+            let mut body = String::with_capacity(7 + e.message.len());
+            body.push_str("error: ");
+            body.push_str(&e.message);
+            let mut out = ToolOutcome::plain(String::from(label), display, body);
             out.canvas_dirty = e.drew_canvas;
             out.interactive_canvas = e.interactive_canvas || e.drew_canvas;
             out
@@ -1032,24 +1022,27 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "esp_rescue" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("list"));
             let path = extract_json_str(json_payload, "path").unwrap_or_else(|| String::from("/"));
-            let res: Result<String, &'static str> = match action.trim().to_ascii_lowercase().as_str() {
-                "boot_entries" | "boot" | "uefi" => Ok(forensics::uefi_boot_entries_report()),
-                "list" | "ls" => fat32::list_dir(&path).map(|items| {
-                    let visible: Vec<_> = items
-                        .into_iter()
+            let res: Result<String, &'static str> = match parse_esp_rescue_action(&action) {
+                Some(EspRescueAction::BootEntries) => Ok(forensics::uefi_boot_entries_report()),
+                Some(EspRescueAction::List) => fat32::list_dir(&path).map(|items| {
+                    let visible_count = items
+                        .iter()
                         .filter(|(name, _, _)| !crate::wifi::is_restricted_secret_path(name))
-                        .collect();
-                    let mut out = format!("ESP {} ({} entries):\n", path, visible.len());
-                    for (name, is_dir, sz) in visible {
-                        if is_dir {
-                            out.push_str(&format!("  [DIR]  {}/\n", name));
-                        } else {
-                            out.push_str(&format!("  [FILE] {} ({} B)\n", name, sz));
+                        .count();
+                    let mut out = String::with_capacity(32 + path.len() + visible_count * 36);
+                    out.push_str("ESP ");
+                    out.push_str(&path);
+                    out.push_str(" (");
+                    push_u64_dec(&mut out, visible_count as u64);
+                    out.push_str(" entries):\n");
+                    for (name, is_dir, sz) in items {
+                        if !crate::wifi::is_restricted_secret_path(&name) {
+                            write_dir_entry_line_into(&mut out, &name, is_dir, sz as u64, false);
                         }
                     }
                     out
                 }),
-                "read" | "cat" => {
+                Some(EspRescueAction::Read) => {
                     if crate::wifi::is_restricted_secret_path(&path) {
                         Err("access denied: reserved credential file")
                     } else {
@@ -1057,7 +1050,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                             .map(|b| String::from_utf8_lossy(&b).into_owned())
                     }
                 }
-                "write" | "repair" => {
+                Some(EspRescueAction::Write) => {
                     if crate::wifi::is_restricted_secret_write_path(&path) {
                         Err("access denied: reserved credential file")
                     } else if !ring0::is_write_unlocked() {
@@ -1067,7 +1060,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         fat32::write_file_safe(&path, content.as_bytes())
                     }
                 }
-                _ => Err("unknown esp_rescue action (use list|read|write|boot_entries)"),
+                None => Err("unknown esp_rescue action (use list|read|write|boot_entries)"),
             };
             match res {
                 Ok(out) => ToolOutcome::plain(
@@ -1087,10 +1080,12 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "wifi" => {
             let action =
                 extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("status"));
-            let res: Result<String, String> = match action.trim().to_ascii_lowercase().as_str() {
-                "status" => Ok(crate::wifi::status_json()),
-                "scan" => crate::wifi::request_scan().map(|()| crate::wifi::status_json()),
-                "connect" => {
+            let res: Result<String, String> = match parse_wifi_tool_action(&action) {
+                Some(WifiToolAction::Status) => Ok(crate::wifi::status_json()),
+                Some(WifiToolAction::Scan) => {
+                    crate::wifi::request_scan().map(|()| crate::wifi::status_json())
+                }
+                Some(WifiToolAction::Connect) => {
                     let ssid = extract_json_str(json_payload, "ssid").unwrap_or_default();
                     let saved = extract_json_bool(json_payload, "saved").unwrap_or(false);
                     let open = extract_json_bool(json_payload, "open").unwrap_or(false);
@@ -1112,14 +1107,23 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     };
                     op.map(|()| crate::wifi::status_json())
                 }
-                "disconnect" => crate::wifi::disconnect().map(|()| crate::wifi::status_json()),
-                "forget" => {
+                Some(WifiToolAction::Disconnect) => {
+                    crate::wifi::disconnect().map(|()| crate::wifi::status_json())
+                }
+                Some(WifiToolAction::Forget) => {
                     let ssid = extract_json_str(json_payload, "ssid").unwrap_or_default();
                     crate::wifi::forget_profile(&ssid).map(|removed| {
-                        format!("{{\"removed\":{},\"status\":{}}}", removed, crate::wifi::status_json())
+                        let status = crate::wifi::status_json();
+                        let mut out = String::with_capacity(28 + status.len());
+                        out.push_str("{\"removed\":");
+                        out.push_str(if removed { "true" } else { "false" });
+                        out.push_str(",\"status\":");
+                        out.push_str(&status);
+                        out.push('}');
+                        out
                     })
                 }
-                _ => Err(String::from(
+                None => Err(String::from(
                     "unknown wifi action (use status|scan|connect|disconnect|forget)",
                 )),
             };
@@ -1139,8 +1143,8 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
         "nvme_smart" => {
             let action = extract_json_str(json_payload, "action").unwrap_or_else(|| String::from("smart"));
             let ctrl = extract_json_usize(json_payload, "ctrl");
-            match action.trim().to_ascii_lowercase().as_str() {
-                "error_log" | "errors" | "errlog" => {
+            match parse_nvme_smart_action(&action) {
+                NvmeSmartAction::ErrorLog => {
                     let report = nvme::error_log_report(ctrl);
                     ToolOutcome::plain(
                         resolved,
@@ -1148,21 +1152,21 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         report,
                     )
                 }
-                "self_test_short" | "short_test" => {
+                NvmeSmartAction::SelfTestShort => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, false) {
                         Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> short test nvme{}]", c), msg),
                         Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
                     }
                 }
-                "self_test_ext" | "extended_test" => {
+                NvmeSmartAction::SelfTestExt => {
                     let c = ctrl.unwrap_or(0);
                     match nvme::run_device_self_test(c, true) {
                         Ok(msg) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> extended test nvme{}]", c), msg),
                         Err(e) => ToolOutcome::plain(resolved, format!("[tool nvme_smart -> error: {}]", e), format!("error: {}", e)),
                     }
                 }
-                "self_test_log" | "test_log" => {
+                NvmeSmartAction::SelfTestLog => {
                     let report = nvme::self_test_log_report(ctrl);
                     ToolOutcome::plain(
                         resolved,
@@ -1170,7 +1174,7 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         report,
                     )
                 }
-                _ => {
+                NvmeSmartAction::Smart => {
                     let report = nvme::smart_and_gpt_report();
                     let display = format!("[tool nvme_smart -> {} NVMe disk(s) audited]", nvme::disk_count());
                     ToolOutcome::plain(resolved, display, report)
@@ -1252,15 +1256,15 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 .or_else(|| extract_json_str(json_payload, "host"))
                 .or_else(|| extract_json_str(json_payload, "url"))
                 .unwrap_or_default();
-            let res: Result<String, &'static str> = match action.trim().to_ascii_lowercase().as_str() {
-                "info" | "status" => Ok(net::info_report()),
-                "dhcp" | "renew" => net::run_dhcp_refresh(),
-                "ping" => {
+            let res: Result<String, &'static str> = match parse_net_diag_action(&action) {
+                Some(NetDiagAction::Info) => Ok(net::info_report()),
+                Some(NetDiagAction::Dhcp) => net::run_dhcp_refresh(),
+                Some(NetDiagAction::Ping) => {
                     let t = if target.is_empty() { "1.1.1.1" } else { target.as_str() };
                     net::ping(t, 4)
                 }
-                "arp" | "arp_scan" | "scan" | "lan" => net::arp_scan_lan(),
-                "port_scan" | "ports" => {
+                Some(NetDiagAction::ArpScan) => net::arp_scan_lan(),
+                Some(NetDiagAction::PortScan) => {
                     let ports_s = extract_json_str(json_payload, "ports").unwrap_or_default();
                     let ports: Vec<u16> = ports_s
                         .split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -1272,11 +1276,11 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         net::tcp_port_scan(&target, &ports)
                     }
                 }
-                "sniff" | "capture" => {
+                Some(NetDiagAction::Sniff) => {
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1000);
                     net::sniff_wire(ms)
                 }
-                "pcap" => {
+                Some(NetDiagAction::Pcap) => {
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
                     net::capture_pcap(ms).map(|(bytes, count)| {
                         format!(
@@ -1288,25 +1292,25 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                         )
                     })
                 }
-                "wol" | "wake" => {
+                Some(NetDiagAction::Wol) => {
                     if target.is_empty() {
                         Err("wol requires 'target' MAC address (aa:bb:cc:dd:ee:ff)")
                     } else {
                         net::send_wol(&target)
                     }
                 }
-                "dhcp_audit" | "rogue_dhcp" => {
+                Some(NetDiagAction::DhcpAudit) => {
                     let ms = extract_json_u64(json_payload, "ms").unwrap_or(1500);
                     net::detect_dhcp_servers(ms)
                 }
-                "http" | "http_get" | "get" => {
+                Some(NetDiagAction::HttpGet) => {
                     if target.is_empty() {
                         Err("http_get requires 'target' (e.g. 'http://192.168.50.1/')")
                     } else {
                         net::http_get(&target)
                     }
                 }
-                _ => Err("unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)"),
+                None => Err("unknown net_diag action (use info|dhcp|dhcp_audit|ping|arp_scan|port_scan|sniff|pcap|wol|http_get)"),
             };
             match res {
                 Ok(out) => ToolOutcome::plain(
@@ -1759,7 +1763,14 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 .collect();
             let db_src = crate::hwids::pci_db_source()
                 .unwrap_or_else(|| String::from("none (place pci.ids in /cranos/refs/pci.ids)"));
-            let mut out = format!("PCI/PCIe ({}/{} shown, db: {db_src}):\n", filtered.len(), devs.len());
+            let mut out = String::with_capacity(64 + db_src.len() + filtered.len().min(48) * 76);
+            out.push_str("PCI/PCIe (");
+            push_u64_dec(&mut out, filtered.len() as u64);
+            out.push('/');
+            push_u64_dec(&mut out, devs.len() as u64);
+            out.push_str(" shown, db: ");
+            out.push_str(&db_src);
+            out.push_str("):\n");
             for d in filtered.iter().take(48) {
                 let hdr = ((crate::ring0::pci_read32(d.bus, d.dev, d.func, 0x0C) >> 16) & 0x7F) as u8;
                 let subsys = if hdr == 0 {
@@ -1768,15 +1779,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 } else {
                     None
                 };
-                let label = crate::hwids::lookup_pci(d.vendor, d.device, subsys)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                let cls = crate::hwids::lookup_pci_class(d.class, d.subclass)
-                    .unwrap_or_else(|| String::from(d.class_name()));
-                out.push_str(&format!(
-                    "  {:02x}:{:02x}.{} {:04x}:{:04x}{} [{}] BAR0={:#x}\n",
-                    d.bus, d.dev, d.func, d.vendor, d.device, label, cls, d.bar0
-                ));
+                let label = crate::hwids::lookup_pci(d.vendor, d.device, subsys);
+                let cls_owned = crate::hwids::lookup_pci_class(d.class, d.subclass);
+                let cls = cls_owned.as_deref().unwrap_or(d.class_name());
+                write_pci_device_line_into(
+                    &mut out,
+                    d.bus,
+                    d.dev,
+                    d.func,
+                    d.vendor,
+                    d.device,
+                    label.as_deref(),
+                    cls,
+                    d.bar0,
+                );
             }
             let display = format!(
                 "[tool pci_list -> {}/{} PCI devices]",
@@ -1789,69 +1805,49 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let devs = crate::xhci::list_devices();
             let db_src = crate::hwids::usb_db_source()
                 .unwrap_or_else(|| String::from("none (place usb.ids in /cranos/refs/usb.ids)"));
-            let mut out = format!(
-                "USB ({} device(s) across {} xHCI controller(s), db: {db_src}):\n",
-                devs.len(),
-                crate::xhci::controller_count()
-            );
+            let mut out = String::with_capacity(80 + db_src.len() + devs.len() * 192);
+            out.push_str("USB (");
+            push_u64_dec(&mut out, devs.len() as u64);
+            out.push_str(" device(s) across ");
+            push_u64_dec(&mut out, crate::xhci::controller_count() as u64);
+            out.push_str(" xHCI controller(s), db: ");
+            out.push_str(&db_src);
+            out.push_str("):\n");
+            let mut iface_scratch = String::new();
             for d in &devs {
-                let speed = match d.speed {
-                    1 => "FS-12M",
-                    2 => "LS-1.5M",
-                    3 => "HS-480M",
-                    4 => "SS-5G",
-                    5 => "SSP-10G",
-                    _ => "?",
-                };
-                let name = crate::hwids::lookup_usb(d.vendor, d.product)
-                    .map(|n| format!(" ({n})"))
-                    .unwrap_or_default();
-                let dcls = crate::hwids::lookup_usb_class(d.dev_class, d.dev_subclass)
-                    .unwrap_or_else(|| format!("{:02x}.{:02x}.{:02x}", d.dev_class, d.dev_subclass, d.dev_proto));
-                out.push_str(&format!(
-                    "  xhci {:02x}:{:02x}.{} port={} {} usb={:x}.{:02x} {:04x}:{:04x}{} dev=[{}]\n",
+                let port_str = crate::xhci::format_port(d.port, d.route);
+                let name = crate::hwids::lookup_usb(d.vendor, d.product);
+                let dcls = crate::hwids::lookup_usb_class(d.dev_class, d.dev_subclass);
+                write_usb_device_line_into(
+                    &mut out,
                     d.controller_pci.0,
                     d.controller_pci.1,
                     d.controller_pci.2,
-                    crate::xhci::format_port(d.port, d.route),
-                    speed,
-                    d.bcd_usb >> 8,
-                    d.bcd_usb & 0xFF,
+                    &port_str,
+                    d.speed,
+                    d.bcd_usb,
                     d.vendor,
                     d.product,
-                    name,
-                    dcls
-                ));
-                if !d.interfaces.is_empty() {
-                    let ifaces: Vec<String> = d
-                        .interfaces
-                        .iter()
-                        .map(|&(num, c, s, p)| {
-                            let cn = crate::hwids::lookup_usb_class(c, s)
-                                .map(|t| format!(" {t}"))
-                                .unwrap_or_default();
-                            format!("if{num}={c:02x}.{s:02x}.{p:02x}{cn}")
-                        })
-                        .collect();
-                    out.push_str(&format!("    interfaces: {}\n", ifaces.join(", ")));
-                }
-                if !d.endpoints.is_empty() {
-                    let eps: Vec<String> = d
-                        .endpoints
-                        .iter()
-                        .map(|&(addr, attrs, mps, iv)| {
-                            let dir = if (addr & 0x80) != 0 { "IN" } else { "OUT" };
-                            let ty = match attrs & 0x3 {
-                                0 => "ctrl",
-                                1 => "iso",
-                                2 => "bulk",
-                                _ => "intr",
-                            };
-                            format!("{addr:#04x}({dir}/{ty} mps={mps} iv={iv})")
-                        })
-                        .collect();
-                    out.push_str(&format!("    endpoints: {}\n", eps.join(", ")));
-                }
+                    name.as_deref(),
+                    dcls.as_deref(),
+                    d.dev_class,
+                    d.dev_subclass,
+                    d.dev_proto,
+                );
+                write_usb_interfaces_line_into(
+                    &mut out,
+                    &d.interfaces,
+                    |c, s, dst| {
+                        if let Some(t) = crate::hwids::lookup_usb_class(c, s) {
+                            dst.push_str(&t);
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    &mut iface_scratch,
+                );
+                write_usb_endpoints_line_into(&mut out, &d.endpoints);
             }
             let hid_lines = crate::xhci::hid_status_lines();
             if !hid_lines.is_empty() {
@@ -1929,21 +1925,21 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                     Some(bytes) => {
                         let start = offset.min(bytes.len());
                         let end = start.saturating_add(2048).min(bytes.len());
-                        let mut out = format!(
-                            "ACPI '{}'[{}] ({} bytes, showing {}..{}):\n",
-                            sig.trim(),
-                            index,
-                            bytes.len(),
-                            start,
-                            end
-                        );
-                        for (row, chunk) in bytes[start..end].chunks(16).enumerate() {
-                            out.push_str(&format!("{:04x}: ", start + row * 16));
-                            for b in chunk {
-                                out.push_str(&format!("{b:02x} "));
-                            }
-                            out.push('\n');
-                        }
+                        let span = end.saturating_sub(start);
+                        let rows = span.div_ceil(16);
+                        let mut out = String::with_capacity(64 + rows * 56);
+                        out.push_str("ACPI '");
+                        out.push_str(sig.trim());
+                        out.push_str("'[");
+                        push_u64_dec(&mut out, index as u64);
+                        out.push_str("] (");
+                        push_u64_dec(&mut out, bytes.len() as u64);
+                        out.push_str(" bytes, showing ");
+                        push_u64_dec(&mut out, start as u64);
+                        out.push_str("..");
+                        push_u64_dec(&mut out, end as u64);
+                        out.push_str("):\n");
+                        write_hex_dump_rows_into(&mut out, &bytes[start..end], start);
                         ToolOutcome::plain(
                             resolved,
                             format!("[tool acpi_tables({}[{}]) -> {}B]", sig.trim(), index, bytes.len()),
@@ -2124,9 +2120,12 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             let trimmed = raw_path.trim();
             if trimmed == "/ram" || trimmed == "/ram/" || trimmed == "ram" {
                 let files = cranscript::ram_list();
-                let mut out = format!("dir /ram ({} files):\n", files.len());
+                let mut out = String::with_capacity(28 + files.len() * 36);
+                out.push_str("dir /ram (");
+                push_u64_dec(&mut out, files.len() as u64);
+                out.push_str(" files):\n");
                 for (p, sz) in &files {
-                    out.push_str(&format!("  [RAM]  {} ({} B)\n", p, sz));
+                    write_ram_entry_line_into(&mut out, p, *sz);
                 }
                 return ToolOutcome::plain(
                     resolved,
@@ -2151,18 +2150,20 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 return match rows {
                     Ok(entries) => {
                         let total = entries.len();
-                        let mut out = format!("{label} dir {trimmed} ({total} entries):\n");
+                        let mut out = String::with_capacity(
+                            40 + label.len() + trimmed.len() + total.min(60) * 36,
+                        );
+                        out.push_str(label);
+                        out.push_str(" dir ");
+                        out.push_str(trimmed);
+                        out.push_str(" (");
+                        push_u64_dec(&mut out, total as u64);
+                        out.push_str(" entries):\n");
                         for (name, is_dir, size) in entries.iter().take(60) {
-                            if *is_dir {
-                                out.push_str(&format!("  [DIR]  {name}/\n"));
-                            } else if *size >= 1024 * 1024 {
-                                out.push_str(&format!("  [FILE] {name} ({} MiB)\n", size / (1024 * 1024)));
-                            } else {
-                                out.push_str(&format!("  [FILE] {name} ({size} B)\n"));
-                            }
+                            write_dir_entry_line_into(&mut out, name, *is_dir, *size, true);
                         }
                         if total > 60 {
-                            out.push_str(&format!("  ... ({} more omitted)\n", total - 60));
+                            write_omitted_footer_into(&mut out, total - 60);
                         }
                         ToolOutcome::plain(
                             resolved,
@@ -2181,18 +2182,17 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
                 return match ntfs::list_dir(trimmed) {
                     Ok(entries) => {
                         let total = entries.len();
-                        let mut out = format!("NTFS dir {} ({} entries):\n", trimmed, total);
+                        let mut out = String::with_capacity(40 + trimmed.len() + total.min(50) * 36);
+                        out.push_str("NTFS dir ");
+                        out.push_str(trimmed);
+                        out.push_str(" (");
+                        push_u64_dec(&mut out, total as u64);
+                        out.push_str(" entries):\n");
                         for e in entries.iter().take(50) {
-                            if e.is_dir {
-                                out.push_str(&format!("  [DIR]  {}/\n", e.name));
-                            } else if e.size >= 1024 * 1024 {
-                                out.push_str(&format!("  [FILE] {} ({} MiB)\n", e.name, e.size / (1024 * 1024)));
-                            } else {
-                                out.push_str(&format!("  [FILE] {} ({} B)\n", e.name, e.size));
-                            }
+                            write_dir_entry_line_into(&mut out, &e.name, e.is_dir, e.size, true);
                         }
                         if total > 50 {
-                            out.push_str(&format!("  ... ({} more omitted)\n", total - 50));
+                            write_omitted_footer_into(&mut out, total - 50);
                         }
                         ToolOutcome::plain(
                             resolved,
@@ -2212,27 +2212,25 @@ pub fn execute_tool(header_name: &str, json_payload: &str, ctx: &ToolContext<'_>
             } else if trimmed.starts_with('/') || trimmed.starts_with("vol") {
                 String::from(trimmed)
             } else {
-                format!("/{}", trimmed)
+                let mut p = String::with_capacity(1 + trimmed.len());
+                p.push('/');
+                p.push_str(trimmed);
+                p
             };
             match ext4::list_dir(&norm) {
                 Ok(entries) => {
                     let total = entries.len();
-                    let mut out = format!("dir {} ({} entries):\n", norm, total);
+                    let mut out = String::with_capacity(32 + norm.len() + total.min(40) * 36);
+                    out.push_str("dir ");
+                    out.push_str(&norm);
+                    out.push_str(" (");
+                    push_u64_dec(&mut out, total as u64);
+                    out.push_str(" entries):\n");
                     for e in entries.iter().take(40) {
-                        if e.is_dir {
-                            out.push_str(&format!("  [DIR]  {}/\n", e.name));
-                        } else if e.size >= 1024 * 1024 {
-                            out.push_str(&format!(
-                                "  [FILE] {} ({} MiB)\n",
-                                e.name,
-                                e.size / (1024 * 1024)
-                            ));
-                        } else {
-                            out.push_str(&format!("  [FILE] {} ({} B)\n", e.name, e.size));
-                        }
+                        write_dir_entry_line_into(&mut out, &e.name, e.is_dir, e.size, true);
                     }
                     if total > 40 {
-                        out.push_str(&format!("  ... ({} more omitted)\n", total - 40));
+                        write_omitted_footer_into(&mut out, total - 40);
                     }
                     ToolOutcome::plain(
                         resolved,

@@ -14,7 +14,6 @@
 //! 7. Stepped GPU weight upload (`nvgpu_llm::GpuUploadJob`, `<= 6 ms` per desktop pass).
 
 use alloc::boxed::Box;
-use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,9 +27,11 @@ use cranos_runtime::gpu_startup_policy::{
     SharedServiceState, evaluate_model_load_gpu, select_gpu_startup_mode,
 };
 use cranos_runtime::model_load::FOREGROUND_STEP_BUDGET_NS;
-use cranos_runtime::openai_sse::{push_json_escape_loose, push_u64_dec};
-use cranos_runtime::tool_json_hotpath::{
-    contains_ascii_case_insensitive, write_gpu_upload_progress_into,
+use cranos_runtime::tool_json_hotpath::write_gpu_upload_progress_into;
+use cranos_runtime::tools_script_mload_hotpath::{
+    resolve_model_selector_index, write_dev_error_json_into, write_gguf_activation_failed_into,
+    write_gpu_start_failed_toast_into, write_model_loaded_json_into,
+    write_model_not_found_json_into,
 };
 
 use crate::cpu;
@@ -559,9 +560,7 @@ impl ActiveModelLoad {
                 net::set_model_loading(false);
                 if let Some(client) = http_client {
                     let mut body = String::with_capacity(48 + selector.len());
-                    body.push_str("{\"ok\":false,\"error\":\"no model matched '");
-                    push_json_escape_loose(&mut body, &selector);
-                    body.push_str("'\"}\n");
+                    write_model_not_found_json_into(&mut body, &selector);
                     client.answer_status("404 Not Found", &body);
                 }
             }
@@ -630,9 +629,7 @@ impl ActiveModelLoad {
         }
         if let Some(client) = task.http_client {
             let mut body = String::with_capacity(32 + reason.len());
-            body.push_str("{\"ok\":false,\"error\":\"");
-            push_json_escape_loose(&mut body, reason);
-            body.push_str("\"}\n");
+            write_dev_error_json_into(&mut body, reason);
             client.answer_status("500 Internal Server Error", &body);
         }
         true
@@ -702,10 +699,8 @@ impl ActiveModelLoad {
                                 s.notify();
                             }
                             if let Some(client) = task.http_client {
-                                let body = format!(
-                                    "{{\"ok\":false,\"error\":\"no model matched '{}'\"}}\n",
-                                    tools::json_escape(&selector)
-                                );
+                                let mut body = String::with_capacity(48 + selector.len());
+                                write_model_not_found_json_into(&mut body, &selector);
                                 client.answer_status("404 Not Found", &body);
                             }
                         }
@@ -792,12 +787,9 @@ impl ActiveModelLoad {
                             let mut s = shared.borrow_mut();
                             s.gpu_ready = false;
                             s.gpu_status = String::from("The graphics card did not start");
-                            s.desktop.show_toast(
-                                format!(
-                                    "The graphics card did not start. The processor does its work: {e}"
-                                ),
-                                cpu::now_nanos(),
-                            );
+                            let mut toast = String::with_capacity(64 + e.len());
+                            write_gpu_start_failed_toast_into(&mut toast, &e);
+                            s.desktop.show_toast(toast, cpu::now_nanos());
                             s.load_error = Some(e);
                             s.notify();
                         }
@@ -1150,12 +1142,9 @@ impl ActiveModelLoad {
                             let mut s = shared.borrow_mut();
                             s.gpu_ready = false;
                             s.gpu_status = String::from("The graphics card did not start");
-                            s.desktop.show_toast(
-                                format!(
-                                    "The graphics card did not start. The processor does its work: {e}"
-                                ),
-                                cpu::now_nanos(),
-                            );
+                            let mut toast = String::with_capacity(64 + e.len());
+                            write_gpu_start_failed_toast_into(&mut toast, &e);
+                            s.desktop.show_toast(toast, cpu::now_nanos());
                             s.load_error = Some(e);
                             s.notify();
                         }
@@ -2012,20 +2001,16 @@ impl ActiveModelLoad {
                 );
                 let http_body = task.http_client.map(|_| {
                     let inf_json = net::inference_json(Some(sess.inference()));
-                    let mut body = String::with_capacity(
-                        96 + sess.model_name().len() + inf_json.len(),
+                    let mut body =
+                        String::with_capacity(96 + sess.model_name().len() + inf_json.len());
+                    write_model_loaded_json_into(
+                        &mut body,
+                        idx,
+                        sess.model_name(),
+                        sess.model_size_mib(),
+                        sess.parse_ms,
+                        &inf_json,
                     );
-                    body.push_str("{\"ok\":true,\"index\":");
-                    push_u64_dec(&mut body, idx as u64);
-                    body.push_str(",\"model\":\"");
-                    push_json_escape_loose(&mut body, sess.model_name());
-                    body.push_str("\",\"size_mib\":");
-                    push_u64_dec(&mut body, sess.model_size_mib());
-                    body.push_str(",\"parse_ms\":");
-                    push_u64_dec(&mut body, sess.parse_ms);
-                    body.push_str(",\"inference\":");
-                    body.push_str(&inf_json);
-                    body.push_str("}\n");
                     body
                 });
                 let queued = {
@@ -2085,7 +2070,9 @@ impl ActiveModelLoad {
         net::record_boot_recovery(err, cancelled);
         let ui_msg = if prefix_activation {
             kprintln!("[llm] GGUF activation failed for {}: {}", model_path, err);
-            format!("GGUF activation failed: {}", err)
+            let mut msg = String::with_capacity(24 + err.len());
+            write_gguf_activation_failed_into(&mut msg, err);
+            msg
         } else {
             kprintln!("[llm] Model stream stopped for {}: {}", model_path, err);
             String::from(err)
@@ -2099,9 +2086,7 @@ impl ActiveModelLoad {
         }
         if let Some(client) = task.http_client {
             let mut body = String::with_capacity(32 + ui_msg.len());
-            body.push_str("{\"ok\":false,\"error\":\"");
-            push_json_escape_loose(&mut body, &ui_msg);
-            body.push_str("\"}\n");
+            write_dev_error_json_into(&mut body, &ui_msg);
             client.answer_status("500 Internal Server Error", &body);
         }
     }
@@ -2149,20 +2134,12 @@ fn resolve_model_selector(
     models: &[DiscoveredModel],
     selector: &str,
 ) -> Option<(usize, DiscoveredModel)> {
-    let trimmed = selector.trim();
-    if let Ok(idx) = trimmed.parse::<usize>()
-        && let Some(m) = models.get(idx)
-    {
-        return Some((idx, m.clone()));
-    }
-    models.iter().enumerate().find_map(|(idx, m)| {
-        if contains_ascii_case_insensitive(&m.title, trimmed)
-            || contains_ascii_case_insensitive(&m.filename, trimmed)
-            || contains_ascii_case_insensitive(&m.path, trimmed)
-        {
-            Some((idx, m.clone()))
-        } else {
-            None
-        }
-    })
+    let idx = resolve_model_selector_index(
+        models,
+        selector,
+        |m| &m.title,
+        |m| &m.filename,
+        |m| &m.path,
+    )?;
+    Some((idx, models[idx].clone()))
 }

@@ -123,6 +123,7 @@ pub fn enqueue_app_launch(
         .launches
         .enqueue(display_label, exe_path, args, working_dir);
     crate::smp::wake_bsp();
+    crate::svm_uefi::wake();
     Ok(run_id.0)
 }
 
@@ -145,7 +146,9 @@ pub fn is_waited_for() -> bool {
 }
 
 pub fn cancel_launch(run: RunId) -> bool {
-    QUEUE.lock().launches.cancel(run)
+    let cancelled = QUEUE.lock().launches.cancel(run);
+    crate::svm_uefi::wake();
+    cancelled
 }
 
 pub fn take_launch_failure_notice() -> Option<String> {
@@ -186,6 +189,7 @@ pub fn set_recovery_desktop(open: bool) -> Result<(), String> {
     }
     drop(q);
     crate::smp::wake_bsp();
+    crate::svm_uefi::wake();
     Ok(())
 }
 

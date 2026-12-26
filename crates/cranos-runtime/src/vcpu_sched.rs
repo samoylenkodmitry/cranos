@@ -880,6 +880,14 @@ impl PoolScheduler {
         wake
     }
 
+    /// [`Self::wake_vcpu_at`] for a vCPU that looks for its events between two steps. One that runs needs no
+    /// interrupt for an event, and it does not sleep before it looked again.
+    pub fn wake_sleeper(&mut self, slot: usize, vcpu_id: usize, now_tsc: u64) -> Option<u32> {
+        let vcpu = self.vcpus.get(slot).and_then(|vcpus| vcpus.get(vcpu_id));
+        let runs = vcpu.is_some_and(|vcpu| matches!(vcpu.state, VcpuRunState::Running { .. }));
+        self.wake_vcpu_at(slot, vcpu_id, now_tsc).filter(|_| !runs)
+    }
+
     /// The waits of a guest since its start. A vCPU that lost its core to another one does not count.
     pub fn core_waits(&self, slot: usize) -> CoreWaits {
         self.vm_waits.get(slot).copied().unwrap_or_default()

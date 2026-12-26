@@ -124,6 +124,7 @@ pub mod guest_memory;
 pub mod guest_net;
 pub mod guest_room;
 pub mod guest_request;
+pub mod guest_talk;
 pub mod guest_tcp;
 pub mod guest_tools;
 pub mod guest_user;

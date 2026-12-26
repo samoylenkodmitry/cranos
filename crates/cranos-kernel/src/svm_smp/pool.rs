@@ -511,13 +511,16 @@ pub(crate) fn ensure_pool_workers_for_demand() -> Result<usize, String> {
 /// and regrows pool workers if active guest demand rose above the current active worker count.
 pub(crate) fn reap_drained_workers() -> usize {
     let reaped = reap_drained_workers_inner(true);
-    if POOL_RUNNABLE.load(Ordering::Relaxed) > 0
-        && POOL_ACTIVE_WORKERS.load(Ordering::Acquire)
-            < POOL_REGISTERED_VCPUS.load(Ordering::Acquire)
-    {
+    if needs_more_workers() {
         let _ = ensure_pool_workers_for_demand();
     }
     reaped
+}
+
+/// A vCPU waits, and the pool has fewer workers than vCPUs.
+fn needs_more_workers() -> bool {
+    POOL_RUNNABLE.load(Ordering::Relaxed) > 0
+        && POOL_ACTIVE_WORKERS.load(Ordering::Acquire) < POOL_REGISTERED_VCPUS.load(Ordering::Acquire)
 }
 
 fn reap_drained_workers_inner(allow_regrow: bool) -> usize {
@@ -856,16 +859,32 @@ pub(super) fn deliver_vm_sipi(slot_idx: usize, vcpu_id: usize) {
 /// Wakes `(slot_idx, vcpu_id)` if `slot_idx` is registered in the shared AP pool.
 /// Returns `true` if the slot belongs to the pool.
 pub(super) fn wake_vm_vcpu(slot_idx: usize, vcpu_id: usize) -> bool {
+    wake_with(slot_idx, vcpu_id, PoolScheduler::wake_vcpu_at)
+}
+
+/// An event waits for a vCPU that looks for its events itself, see [`PoolScheduler::wake_sleeper`].
+pub(crate) fn wake_sleeper(slot_idx: usize, vcpu_id: usize) {
+    wake_with(slot_idx, vcpu_id, PoolScheduler::wake_sleeper);
+}
+
+fn wake_with(
+    slot_idx: usize,
+    vcpu_id: usize,
+    wake: impl FnOnce(&mut PoolScheduler, usize, usize, u64) -> Option<u32>,
+) -> bool {
     let (in_pool, wake) = with_pool(|inner| {
         if slot_idx >= MAX_POOL_SLOTS || inner.vms[slot_idx].is_none() {
             return (false, None);
         }
-        let w = inner.sched.wake_vcpu_at(slot_idx, vcpu_id, unsafe { core::arch::x86_64::_rdtsc() });
+        let w = wake(&mut inner.sched, slot_idx, vcpu_id, unsafe { core::arch::x86_64::_rdtsc() });
         inner.publish_demand();
         (true, w)
     });
     if let Some(apic_id) = wake {
         crate::smp::wake_ap(apic_id);
+    } else if needs_more_workers() && crate::smp::available_dedicated_aps() > 0 {
+        // Only the desktop core gives a free core to the pool.
+        crate::smp::wake_bsp();
     }
     in_pool
 }

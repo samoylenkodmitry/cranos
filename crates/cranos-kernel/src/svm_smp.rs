@@ -41,7 +41,7 @@ use cranos_runtime::vm_snapshot::{
 
 pub(crate) use pool::{
     Attached, PooledGuest, Turn, core_waits_json, ensure_pool_workers_for_demand, reap_drained_workers,
-    vcpu_pool_stats_json,
+    vcpu_pool_stats_json, wake_sleeper,
 };
 pub use pool::{
     LlmComputePoolClaim, guests_run, reclaim_idle_pool_aps_nonblocking,

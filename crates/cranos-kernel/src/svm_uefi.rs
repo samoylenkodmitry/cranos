@@ -137,8 +137,8 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 }
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
-/// The cores of the pool run the guest, not the desktop core.
-static UEFI_IN_POOL: AtomicBool = AtomicBool::new(false);
+/// The session of the guest that the cores of the pool run. Without one it is 0.
+static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -156,6 +156,7 @@ pub fn gives_memory() -> bool {
     let runs = UEFI_NOBODY_WAITS.load(Ordering::Acquire) && crate::win_agent_host::pending_launches().is_empty();
     if runs {
         UEFI_GIVES_MEMORY.store(true, Ordering::Release);
+        wake();
     }
     runs
 }
@@ -231,7 +232,7 @@ pub fn is_running() -> bool {
 
 /// The desktop core runs the guest, so it must not sleep.
 pub fn is_on_desktop_core() -> bool {
-    is_running() && !UEFI_IN_POOL.load(Ordering::Acquire)
+    is_running() && UEFI_IN_POOL.load(Ordering::Acquire) == 0
 }
 
 /// CranOS starts a Windows for its copy. It shows nothing and takes no program.
@@ -633,10 +634,26 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
     serial_tail: String::new(),
 });
 
+/// An event for the guest waits. The guest finds it at its next look, so the event must be there before this
+/// call. Outside of the pool the guest looks at each turn of the desktop.
+pub fn wake() {
+    if UEFI_IN_POOL.load(Ordering::Acquire) != 0 {
+        svm_smp::wake_sleeper(UEFI_SLOT, 0);
+    }
+}
+
+/// [`wake`] for an event of one guest.
+pub fn wake_for(id: Binding) {
+    if UEFI_IN_POOL.load(Ordering::Acquire) == id.instance {
+        wake();
+    }
+}
+
 /// Stores the running guest at its next halt, see [`stored`]. The guest ends there.
 pub fn request_store() -> bool {
     let running = UEFI_RUNNING.load(Ordering::Acquire);
     UEFI_STORE_REQ.store(running, Ordering::Release);
+    wake();
     running
 }
 
@@ -644,6 +661,7 @@ pub fn request_store() -> bool {
 pub fn request_stop() -> bool {
     if UEFI_RUNNING.load(Ordering::Acquire) {
         UEFI_STOP_REQ.store(true, Ordering::Release);
+        wake();
         true
     } else {
         false
@@ -660,6 +678,7 @@ pub fn accepts_graceful_shutdown() -> bool {
 pub fn request_graceful_shutdown() -> bool {
     if UEFI_RUNNING.load(Ordering::Acquire) {
         UEFI_GRACEFUL_SHUTDOWN_REQ.store(true, Ordering::Release);
+        wake();
         true
     } else {
         false
@@ -701,7 +720,7 @@ pub fn status_json() -> String {
     });
     let mut out = serde_json::json!({
         "running": running || st.running,
-        "in_pool": UEFI_IN_POOL.load(Ordering::Acquire),
+        "in_pool": UEFI_IN_POOL.load(Ordering::Acquire) != 0,
         "core_waits": svm_smp::core_waits_json(UEFI_SLOT),
         "firmware": st.firmware,
         "disk": st.disk,
@@ -2780,9 +2799,9 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         stop: AtomicBool::new(false),
         ended: AtomicBool::new(false),
     };
+    let in_pool = InPool::new(session_id);
     match svm_smp::Attached::new(UEFI_SLOT, &[InitialVcpuState::Runnable], &guest) {
         Ok(place) => {
-            let _in_pool = InPool::new();
             while !guest.ended.load(Ordering::Acquire) {
                 let _ = svm_smp::reap_drained_workers();
                 // Nobody sees the work of a preparation, so the programs go first.
@@ -2791,6 +2810,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
             }
         }
         Err(why) => {
+            drop(in_pool);
             kprintln!("[uefi] the desktop core runs the guest: {why}");
             let _efer_guard = unsafe { SvmEferGuard::enable(pages.hsave_pa) };
             let mut core = Turn {
@@ -2814,15 +2834,15 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
 struct InPool;
 
 impl InPool {
-    fn new() -> Self {
-        UEFI_IN_POOL.store(true, Ordering::Release);
+    fn new(session_id: u64) -> Self {
+        UEFI_IN_POOL.store(session_id, Ordering::Release);
         Self
     }
 }
 
 impl Drop for InPool {
     fn drop(&mut self) {
-        UEFI_IN_POOL.store(false, Ordering::Release);
+        UEFI_IN_POOL.store(0, Ordering::Release);
     }
 }
 
@@ -3300,7 +3320,8 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn
                     let ticks = u128::from(tsc.saturating_sub(unsafe { _rdtsc() }));
                     yield_t0.saturating_add((ticks * 1_000_000_000 / u128::from(tsc_hz)) as u64)
                 });
-                let until_ns = timer.min(b.exec.e1000.irq_due_ns().unwrap_or(u64::MAX));
+                let packet = s.net_lease.as_ref().and_then(|lease| crate::net::guest::next_look_ns(lease.binding(), yield_t0));
+                let until_ns = timer.min(b.exec.e1000.irq_due_ns().unwrap_or(u64::MAX)).min(packet.unwrap_or(u64::MAX));
                 return Ok(Slice::Rest { until_ns });
             }
             VcpuEntryAction::Run {

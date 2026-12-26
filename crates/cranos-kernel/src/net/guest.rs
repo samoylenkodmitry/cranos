@@ -4,6 +4,7 @@ use super::{ETH_TYPE_IPV4, IfaceId, NET_STATE, NetStack, cpu, is_airgap, is_read
 use crate::sync::{SpinMutex, SpinMutexGuard};
 use cranos_runtime::{
     guest_net::{Link, Ports, Router, VrPeerGrant},
+    guest_talk::Talk,
     surface::Binding,
 };
 
@@ -13,6 +14,7 @@ enum GuestNetSlot {
         iface: IfaceId,
         router: Router,
         vr_grant: Option<VrPeerGrant>,
+        talk: Talk,
     },
     Pending {
         id: Binding,
@@ -155,6 +157,7 @@ fn bind_slot(
         iface: selected_iface,
         router,
         vr_grant,
+        talk: Talk::default(),
     })
 }
 
@@ -297,8 +300,10 @@ pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
     let mut routers = active();
     for slot in routers.iter_mut() {
         let Some(GuestNetSlot::Bound {
+            id,
             iface: slot_iface,
             router,
+            talk,
             ..
         }) = slot.as_mut()
         else {
@@ -310,10 +315,22 @@ pub(super) fn incoming(st: &NetStack, iface: IfaceId, packet: &[u8]) -> bool {
         if cur != Some(router.link) {
             *slot = None;
         } else if router.incoming(packet, now) {
+            talk.packet(cpu::now_nanos());
+            let id = *id;
+            drop(routers);
+            crate::svm_uefi::wake_for(id);
             return true;
         }
     }
     false
+}
+
+/// When this guest looks at the network card again although nobody wakes it, see [`Talk`].
+pub fn next_look_ns(id: Binding, now_ns: u64) -> Option<u64> {
+    active().iter().flatten().find_map(|slot| match slot {
+        GuestNetSlot::Bound { id: owner, talk, .. } if *owner == id => talk.next_look_ns(now_ns),
+        _ => None,
+    })
 }
 
 fn pop_packet(id: Binding, st: Option<&NetStack>, page: &mut [u8]) -> Option<usize> {
@@ -405,6 +422,7 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     let Some(GuestNetSlot::Bound {
         iface: slot_iface,
         router: r,
+        talk,
         ..
     }) = slot.as_mut()
     else {
@@ -418,6 +436,7 @@ pub fn transfer(id: Binding, page: &mut [u8], send: bool) -> Option<usize> {
     let Some(dst) = r.outgoing(page, cpu::now_nanos() / 1_000_000_000) else {
         return Some(0);
     };
+    talk.packet(cpu::now_nanos());
     if let Some(route) = st.router.select_egress(Some(bound_iface), dst) {
         if let Some(mac) = route.next_hop_mac {
             if st.send_eth_on(bound_iface, mac, ETH_TYPE_IPV4, page) {

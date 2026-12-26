@@ -846,3 +846,23 @@ fn the_uefi_guest_has_a_place_beside_all_linux_guests() {
     assert_eq!(sched.active_vm_count(), MAX_POOL_SLOTS);
     assert!(sched.register_vm(MAX_POOL_SLOTS, 1).is_none());
 }
+
+#[test]
+fn an_event_never_gets_lost_between_the_last_look_and_the_sleep() {
+    let mut sched = PoolScheduler::new(32_768);
+    let ap = sched.add_worker(10).unwrap();
+    let guest = VcpuKey::new(UEFI_SLOT, 0);
+    sched.register_vm(UEFI_SLOT, 1).unwrap();
+    let runs = |sched: &mut PoolScheduler, now| {
+        matches!(sched.pick_next(ap, now), PickDecision::Run { key, .. } if key == guest)
+    };
+    let far = YieldOutcome::Halted { deadline_tsc: Some(1_000_000) };
+    assert!(runs(&mut sched, 100));
+    assert_eq!(sched.wake_sleeper(UEFI_SLOT, 0, 150), None, "a running processor needs no interrupt");
+    sched.yield_vcpu(ap, guest, far);
+    assert!(runs(&mut sched, 200), "the processor sleeps, and the event waits");
+    sched.yield_vcpu(ap, guest, far);
+    assert!(!runs(&mut sched, 300));
+    assert_eq!(sched.wake_sleeper(UEFI_SLOT, 0, 400), Some(10));
+    assert!(runs(&mut sched, 450));
+}

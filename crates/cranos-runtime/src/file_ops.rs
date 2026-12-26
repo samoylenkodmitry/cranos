@@ -535,9 +535,9 @@ impl<S: Storage> Disk<'_, S> {
         args: (u64, u32, u32),
         data: &[u8],
     ) -> Result<VfsMessage, Fault> {
-        let (mut payload, base) = place.request_path()?;
+        let mut payload = Vec::with_capacity(place.request_path_len() + data.len());
+        let base = place.write_request_path(&mut payload)?;
         if !data.is_empty() {
-            payload.reserve_exact(data.len());
             payload.extend_from_slice(data);
         }
         let (arg0, arg1, aux0) = args;
@@ -628,7 +628,8 @@ impl<S: Storage> Disk<'_, S> {
     }
 
     async fn write_at(&self, file: &Place, mut offset: u64, mut data: &[u8]) -> Result<(), Fault> {
-        let (path_bytes, base) = file.request_path()?;
+        let mut path_buf = [0u8; MAX_VFS_PATH_BYTES];
+        let (path_bytes, base) = file.request_path_stack(&mut path_buf)?;
         let path_len = path_bytes.len();
         let vol = file.vol();
         while !data.is_empty() {
@@ -639,7 +640,7 @@ impl<S: Storage> Disk<'_, S> {
                     true,
                     OP_WRITE,
                     (offset, 0, path_len as u32),
-                    (&path_bytes, base),
+                    (path_bytes, base),
                     part,
                 )
                 .await?
@@ -658,11 +659,10 @@ impl<S: Storage> Disk<'_, S> {
         if from.vol() != to.vol() {
             return Err(Fault::Status(STATUS_EXDEV));
         }
-        let (mut payload, base) = from.request_path()?;
-        let (target, target_base) = to.request_path()?;
+        let mut payload = Vec::with_capacity(from.request_path_len() + to.request_path_len());
+        let base = from.write_request_path(&mut payload)?;
         let aux0 = payload.len() as u32;
-        payload.reserve_exact(target.len());
-        payload.extend_from_slice(&target);
+        let target_base = to.write_request_path(&mut payload)?;
         let request = Request {
             vol: from.vol().into(),
             write: true,
@@ -713,10 +713,10 @@ impl<S: Storage> Disk<'_, S> {
     fn check_new(&self, survey: &Survey, place: &Place) -> Result<(), Fault> {
         // The next copy into the folder deletes an item with such a name.
         if is_unfinished(place.name()) {
-            return Err(Fault::Refused(alloc::format!(
-                "{} is the name of a copy that is not complete. Use another name.",
-                place.name()
-            )));
+            let mut msg = String::with_capacity(place.name().len() + 58);
+            msg.push_str(place.name());
+            msg.push_str(" is the name of a copy that is not complete. Use another name.");
+            return Err(Fault::Refused(msg));
         }
         rules::refusal(survey, &[], place).map_or(Ok(()), |why| Err(Fault::Refused(why)))
     }
@@ -737,10 +737,10 @@ impl<S: Storage> Disk<'_, S> {
         if same {
             Ok(())
         } else {
-            Err(Fault::Refused(alloc::format!(
-                "{} changed. Open the folder again.",
-                item.place.name()
-            )))
+            let mut msg = String::with_capacity(item.place.name().len() + 34);
+            msg.push_str(item.place.name());
+            msg.push_str(" changed. Open the folder again.");
+            Err(Fault::Refused(msg))
         }
     }
 
@@ -773,8 +773,11 @@ impl<S: Storage> Disk<'_, S> {
             }
         };
         let place = made.await.map_err(|fault| fault.text(wanted))?;
+        let mut message = String::with_capacity(5 + place.name().len());
+        message.push_str("Made ");
+        message.push_str(place.name());
         Ok(Done {
-            message: alloc::format!("Made {}", place.name()),
+            message,
             places: vec![place],
             ..Done::default()
         })
@@ -794,9 +797,10 @@ impl<S: Storage> Disk<'_, S> {
             }
             match self.rename(from, &to).await {
                 Err(Fault::Status(STATUS_EEXIST)) => {
-                    return Err(Fault::Refused(alloc::format!(
-                        "The folder has another item with the name {name}"
-                    )));
+                    let mut msg = String::with_capacity(43 + name.len());
+                    msg.push_str("The folder has another item with the name ");
+                    msg.push_str(name);
+                    return Err(Fault::Refused(msg));
                 }
                 done => done?,
             }
@@ -804,8 +808,11 @@ impl<S: Storage> Disk<'_, S> {
             Ok(to)
         };
         let place = renamed.await.map_err(|fault| fault.text(from.name()))?;
+        let mut message = String::with_capacity(11 + place.name().len());
+        message.push_str("Renamed to ");
+        message.push_str(place.name());
         Ok(Done {
-            message: alloc::format!("Renamed to {}", place.name()),
+            message,
             places: vec![place],
             ..Done::default()
         })

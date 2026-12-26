@@ -20,28 +20,28 @@ use crate::vfs_bridge::{
 
 /// Every hidden file starts with this name.
 pub const HIDDEN: &str = ".cran-save-";
-/// The files that a program can have next to the document at one time.
+// The files that a program can have next to the document at one time.
 const MAX_FILES: usize = 16;
 const MAX_WASTE: usize = 32;
 /// The request to make a new file fails when the name exists.
 pub const O_EXCL: u32 = 0o200;
 const RENAME_NOREPLACE: u32 = 1;
 
-/// The state of the document name in the guest.
+// The state of the document name in the guest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Name {
-    /// The guest sees the real document.
+    // The guest sees the real document.
     Document,
-    /// The guest deleted or renamed it.
+    // The guest deleted or renamed it.
     Gone,
-    /// The guest made a new file with this name. A hidden file has its content until the next flush.
+    // The guest made a new file with this name. A hidden file has its content until the next flush.
     New(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Place {
     Hidden(String),
-    /// The real document under another name. The guest can only read it.
+    // The real document under another name. The guest can only read it.
     Document,
 }
 
@@ -115,22 +115,22 @@ impl Plan {
 
 #[derive(Clone, Debug)]
 pub struct Document {
-    /// The name in the guest. It has only simple letters.
+    // The name in the guest. It has only simple letters.
     shown: String,
-    /// The name on the volume.
+    // The name on the volume.
     real: String,
-    /// The start of all hidden names of this session.
+    // The start of all hidden names of this session.
     mark: String,
     next: u32,
     name: Name,
     files: Vec<File>,
-    /// Hidden files without a name in the guest.
+    // Hidden files without a name in the guest.
     waste: Vec<String>,
-    /// The volume has not confirmed this new file yet. The guest can end before that.
+    // The volume has not confirmed this new file yet. The guest can end before that.
     unconfirmed: Option<String>,
-    /// Requests of the guest that change a file and have no answer yet.
+    // Requests of the guest that change a file and have no answer yet.
     running: u32,
-    /// The person took the right back.
+    // The person took the right back.
     stopped: bool,
 }
 
@@ -193,16 +193,23 @@ impl Document {
         self.files.retain(|f| f.place != Place::Document);
     }
 
-    /// Ends the access and returns the hidden files. The document needs none of them.
-    pub fn end(&mut self) -> Vec<String> {
+    /// Appends all hidden files held by this session into `out` after clearing it, reusing capacity.
+    pub fn end_into(&mut self, out: &mut Vec<String>) {
         self.set_name(Name::Document);
-        let mut out = self.take_waste();
+        out.clear();
+        out.append(&mut self.waste);
         out.extend(self.unconfirmed.take());
         for file in self.files.drain(..) {
             if let Place::Hidden(hidden) = file.place {
                 out.push(hidden);
             }
         }
+    }
+
+    /// Ends the access and returns the hidden files. The document needs none of them.
+    pub fn end(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.end_into(&mut out);
         out
     }
 
@@ -252,44 +259,93 @@ impl Document {
             {
                 None
             }
-            Vfs2Request::Write { .. }
-            | Vfs2Request::Truncate { .. }
-            | Vfs2Request::Fallocate { .. }
-            | Vfs2Request::Chmod { .. }
-            | Vfs2Request::Utimens { .. }
-                if self.is_old_document(name) =>
-            {
-                Some(Err(STATUS_EACCES))
-            }
             Vfs2Request::Mkdir { .. } | Vfs2Request::Rmdir { .. } | Vfs2Request::Symlink { .. } => {
                 Some(Err(STATUS_EACCES))
             }
-            _ => Some(self.resolve_same(name)),
+            _ => {
+                let Some(place) = self.place_ref(name) else {
+                    return Some(Err(STATUS_ENOENT));
+                };
+                match place {
+                    PlaceRef::Document
+                        if name != self.shown
+                            && matches!(
+                                request,
+                                Vfs2Request::Write { .. }
+                                    | Vfs2Request::Truncate { .. }
+                                    | Vfs2Request::Fallocate { .. }
+                                    | Vfs2Request::Chmod { .. }
+                                    | Vfs2Request::Utimens { .. }
+                            ) =>
+                    {
+                        Some(Err(STATUS_EACCES))
+                    }
+                    PlaceRef::Document => Some(Ok(self.real.as_str())),
+                    PlaceRef::Hidden(hidden) => Some(Ok(hidden)),
+                }
+            }
+        }
+    }
+
+    /// Plans a request for `name` directly into `out`, reusing existing `Step::Same` string capacity
+    /// with zero steady-state heap allocations on read/write/stat/metadata requests.
+    pub fn plan_into(
+        &mut self,
+        name: &str,
+        request: &Vfs2Request,
+        out: &mut Plan,
+    ) -> Result<(), i16> {
+        match request {
+            Vfs2Request::Create { flags, .. } => {
+                *out = self.create(name, *flags)?;
+                Ok(())
+            }
+            Vfs2Request::Unlink { .. } => {
+                *out = self.remove(name)?;
+                Ok(())
+            }
+            Vfs2Request::Fsync { .. } if name == self.shown => match &self.name {
+                Name::New(hidden) => {
+                    let hidden = hidden.clone();
+                    *out = self.replace(hidden, None);
+                    Ok(())
+                }
+                _ => {
+                    let real = self.resolve_same(name)?;
+                    assign_plan_same(out, real);
+                    Ok(())
+                }
+            },
+            _ => match self.plan_readonly_or_same(name, request) {
+                Some(Ok(real_name)) => {
+                    assign_plan_same(out, real_name);
+                    Ok(())
+                }
+                Some(Err(status)) => Err(status),
+                None => {
+                    let real = self.resolve_same(name)?;
+                    assign_plan_same(out, real);
+                    Ok(())
+                }
+            },
         }
     }
 
     /// Plans a request for the file `name`. `Err` holds the status for the guest.
     pub fn plan(&mut self, name: &str, request: &Vfs2Request) -> Result<Plan, i16> {
-        match request {
-            Vfs2Request::Create { flags, .. } => self.create(name, *flags),
-            Vfs2Request::Unlink { .. } => self.remove(name),
-            Vfs2Request::Fsync { .. } if name == self.shown => match &self.name {
-                Name::New(hidden) => {
-                    let hidden = hidden.clone();
-                    Ok(self.replace(hidden, None))
-                }
-                _ => self.same(name),
-            },
-            _ => match self.plan_readonly_or_same(name, request) {
-                Some(Ok(real_name)) => Ok(Plan::only(Step::Same(String::from(real_name)))),
-                Some(Err(status)) => Err(status),
-                None => self.same(name),
-            },
-        }
+        let mut out = Plan::only(Step::Nothing);
+        self.plan_into(name, request, &mut out)?;
+        Ok(out)
     }
 
-    /// Plans a rename in the folder of the document.
-    pub fn plan_rename(&mut self, from: &str, to: &str, flags: u32) -> Result<Plan, i16> {
+    /// Plans a rename directly into `out`, reusing buffers cleanly on no-op and revert paths.
+    pub fn plan_rename_into(
+        &mut self,
+        from: &str,
+        to: &str,
+        flags: u32,
+        out: &mut Plan,
+    ) -> Result<(), i16> {
         if flags & !RENAME_NOREPLACE != 0 {
             return Err(STATUS_EINVAL);
         }
@@ -298,20 +354,24 @@ impl Document {
             return Err(STATUS_EEXIST);
         }
         if from == to {
-            return Ok(Plan::only(Step::Nothing));
+            out.step = Step::Nothing;
+            out.change = Change::None;
+            return Ok(());
         }
         if to == self.shown {
-            return Ok(match place_from {
+            match place_from {
                 PlaceRef::Hidden(hidden) => {
                     let hidden = String::from(hidden);
-                    self.replace(hidden, Some(String::from(from)))
+                    *out = self.replace(hidden, Some(String::from(from)));
                 }
                 // The program takes its rename back.
                 PlaceRef::Document => {
                     self.show_again();
-                    Plan::only(Step::Nothing)
+                    out.step = Step::Nothing;
+                    out.change = Change::None;
                 }
-            });
+            }
+            return Ok(());
         }
         check_name(to)?;
         self.forget(to);
@@ -328,7 +388,16 @@ impl Document {
             file.name.clear();
             file.name.push_str(to);
         }
-        Ok(Plan::only(Step::Nothing))
+        out.step = Step::Nothing;
+        out.change = Change::None;
+        Ok(())
+    }
+
+    /// Plans a rename in the folder of the document.
+    pub fn plan_rename(&mut self, from: &str, to: &str, flags: u32) -> Result<Plan, i16> {
+        let mut out = Plan::only(Step::Nothing);
+        self.plan_rename_into(from, to, flags, &mut out)?;
+        Ok(out)
     }
 
     /// Notes that the step of a plan succeeded. `kept_old` is the answer of a replace.
@@ -390,16 +459,17 @@ impl Document {
             Some(PlaceRef::Document) => Ok(Plan::only(Step::Same(self.real.clone()))),
             None => {
                 check_name(name)?;
+                if name != self.shown && self.files.len() >= MAX_FILES {
+                    return Err(STATUS_ENOSPC);
+                }
                 let hidden = self.new_hidden()?;
                 let change = if name == self.shown {
                     Change::DocumentIs(NewName::File(hidden.clone()))
-                } else if self.files.len() < MAX_FILES {
+                } else {
                     Change::Add {
                         name: String::from(name),
                         hidden: hidden.clone(),
                     }
-                } else {
-                    return Err(STATUS_ENOSPC);
                 };
                 self.unconfirmed = Some(hidden.clone());
                 Ok(Plan {
@@ -440,11 +510,6 @@ impl Document {
         }
     }
 
-    fn same(&self, name: &str) -> Result<Plan, i16> {
-        self.resolve_same(name)
-            .map(|real| Plan::only(Step::Same(String::from(real))))
-    }
-
     #[inline]
     fn place_ref(&self, name: &str) -> Option<PlaceRef<'_>> {
         if name == self.shown {
@@ -461,10 +526,6 @@ impl Document {
                 Place::Hidden(hidden) => PlaceRef::Hidden(hidden.as_str()),
                 Place::Document => PlaceRef::Document,
             })
-    }
-
-    fn is_old_document(&self, name: &str) -> bool {
-        name != self.shown && self.place_ref(name) == Some(PlaceRef::Document)
     }
 
     fn set_name(&mut self, name: Name) {
@@ -506,6 +567,17 @@ impl Document {
         }
         self.next += 1;
         Ok(name)
+    }
+}
+
+#[inline]
+fn assign_plan_same(out: &mut Plan, real: &str) {
+    out.change = Change::None;
+    if let Step::Same(existing) = &mut out.step {
+        existing.clear();
+        existing.push_str(real);
+    } else {
+        out.step = Step::Same(String::from(real));
     }
 }
 

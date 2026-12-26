@@ -68,12 +68,12 @@ pub struct Saved {
     pub outcome: Outcome,
 }
 
-/// A volume with changes of a running guest.
+// A volume with changes of a running guest.
 struct Change {
     guest: Binding,
     vol: String,
     last_ns: u64,
-    /// The disk refused an earlier sync, so a change of this guest can be gone.
+    // The disk refused an earlier sync, so a change of this guest can be gone.
     refused: Option<i16>,
 }
 
@@ -96,22 +96,51 @@ struct Sync<T> {
 pub struct LastSaves<T> {
     changes: Vec<Change>,
     ends: Vec<End>,
+    ends_scratch: Vec<End>,
     syncs: Vec<Sync<T>>,
-    /// The answers that need no sync.
+    syncs_scratch: Vec<Sync<T>>,
+    // The answers that need no sync.
     ready: Vec<Saved>,
     last_number: u64,
 }
 
 impl<T: Copy> LastSaves<T> {
     pub const fn new() -> Self {
-        Self { changes: Vec::new(), ends: Vec::new(), syncs: Vec::new(), ready: Vec::new(), last_number: 0 }
+        Self {
+            changes: Vec::new(),
+            ends: Vec::new(),
+            ends_scratch: Vec::new(),
+            syncs: Vec::new(),
+            syncs_scratch: Vec::new(),
+            ready: Vec::new(),
+            last_number: 0,
+        }
+    }
+
+    /// Returns the number of volumes with an in-flight flush/sync cycle.
+    pub fn active_sync_count(&self) -> usize {
+        self.syncs.len()
+    }
+
+    /// Returns the number of ended program entries still waiting for disk persistence.
+    pub fn pending_end_count(&self) -> usize {
+        self.ends.len()
     }
 
     /// The service has a request of this guest that changes the volume. Take the time after the request.
     pub fn changed(&mut self, guest: Binding, vol: &str, now_ns: u64) {
-        match self.changes.iter_mut().find(|c| c.guest == guest && c.vol == vol) {
+        match self
+            .changes
+            .iter_mut()
+            .find(|c| c.guest == guest && c.vol == vol)
+        {
             Some(change) => change.last_ns = now_ns,
-            None => self.changes.push(Change { guest, vol: vol.into(), last_ns: now_ns, refused: None }),
+            None => self.changes.push(Change {
+                guest,
+                vol: vol.into(),
+                last_ns: now_ns,
+                refused: None,
+            }),
         }
     }
 
@@ -122,9 +151,22 @@ impl<T: Copy> LastSaves<T> {
             match change.refused {
                 Some(status) => {
                     let outcome = Outcome::Refused(status);
-                    self.ready.push(Saved { program, vol, hidden, took_ns: 0, began_ns: now_ns, outcome });
+                    self.ready.push(Saved {
+                        program,
+                        vol,
+                        hidden,
+                        took_ns: 0,
+                        began_ns: now_ns,
+                        outcome,
+                    });
                 }
-                None => self.ends.push(End { guest, program, vol, hidden, at_ns: now_ns }),
+                None => self.ends.push(End {
+                    guest,
+                    program,
+                    vol,
+                    hidden,
+                    at_ns: now_ns,
+                }),
             }
         }
     }
@@ -134,7 +176,9 @@ impl<T: Copy> LastSaves<T> {
     pub fn guest_ended(&mut self, guest: Binding, programs: &[String], hidden: bool, now_ns: u64) {
         let ends = &self.ends;
         self.changes.retain(|change| {
-            let waits = |end: &End| end.guest == guest && end.vol == change.vol && end.at_ns >= change.last_ns;
+            let waits = |end: &End| {
+                end.guest == guest && end.vol == change.vol && end.at_ns >= change.last_ns
+            };
             change.guest != guest || !ends.iter().any(waits)
         });
         for program in programs {
@@ -145,17 +189,26 @@ impl<T: Copy> LastSaves<T> {
 
     /// True until the disk has the files of the program.
     pub fn is_saving(&self, program: &str) -> bool {
-        self.ends.iter().any(|end| !end.hidden && end.program == program)
+        self.ends
+            .iter()
+            .any(|end| !end.hidden && end.program == program)
+    }
+
+    /// Appends the unique program names with files still syncing into `out` after clearing it (0 allocs when reused).
+    pub fn programs_into<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.clear();
+        for end in &self.ends {
+            let name = end.program.as_str();
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
     }
 
     /// The programs with files on their way, each one once.
     pub fn programs(&self) -> Vec<&str> {
-        let mut programs: Vec<&str> = Vec::new();
-        for end in &self.ends {
-            if !programs.contains(&end.program.as_str()) {
-                programs.push(&end.program);
-            }
-        }
+        let mut programs: Vec<&str> = Vec::with_capacity(self.ends.len());
+        self.programs_into(&mut programs);
         programs
     }
 
@@ -164,28 +217,62 @@ impl<T: Copy> LastSaves<T> {
         !self.ends.is_empty() || !self.ready.is_empty()
     }
 
-    /// Sends the requests and takes the answers. Returns the programs that wait no longer.
-    pub fn poll(&mut self, now_ns: u64, service: &mut impl Service<Ticket = T>) -> Vec<Saved> {
-        let mut done = core::mem::take(&mut self.ready);
+    /// Polls in-flight syncs and appends any newly completed saves into `done` after clearing it,
+    /// reusing internal scratch vectors and moving strings out without cloning.
+    pub fn poll_into(
+        &mut self,
+        now_ns: u64,
+        service: &mut impl Service<Ticket = T>,
+        done: &mut Vec<Saved>,
+    ) {
+        done.clear();
+        done.append(&mut self.ready);
+        if self.ends.is_empty() && self.syncs.is_empty() {
+            return;
+        }
         for at in 0..self.ends.len() {
             let vol = &self.ends[at].vol;
             if !self.syncs.iter().any(|sync| sync.vol == *vol) {
                 self.last_number += 1;
                 let (vol, number) = (vol.clone(), self.last_number);
-                self.syncs.push(Sync { vol, number, began_ns: now_ns, ticket: None, ask_ns: now_ns });
+                self.syncs.push(Sync {
+                    vol,
+                    number,
+                    began_ns: now_ns,
+                    ticket: None,
+                    ask_ns: now_ns,
+                });
             }
         }
-        let mut open = Vec::new();
-        for mut sync in core::mem::take(&mut self.syncs) {
+        self.syncs_scratch.clear();
+        for mut sync in self.syncs.drain(..) {
             let lost_before = service.lost_before(&sync.vol);
-            self.changes.retain(|change| change.vol != sync.vol || change.last_ns >= lost_before);
-            self.finish(&sync, lost_before, now_ns, Outcome::Crashed, &mut done);
+            self.changes
+                .retain(|change| change.vol != sync.vol || change.last_ns >= lost_before);
+            finish_ends(
+                &mut self.ends,
+                &mut self.ends_scratch,
+                &sync,
+                lost_before,
+                now_ns,
+                Outcome::Crashed,
+                done,
+            );
             // Its proof holds for the files that were in the memory of this service.
-            let outcome = if sync.began_ns < lost_before { Some(Outcome::Crashed) } else { step(&mut sync, now_ns, service) };
-            let oldest = self.ends.iter().filter(|end| end.vol == sync.vol).map(|end| end.at_ns).min();
+            let outcome = if sync.began_ns < lost_before {
+                Some(Outcome::Crashed)
+            } else {
+                step(&mut sync, now_ns, service)
+            };
+            let oldest = self
+                .ends
+                .iter()
+                .filter(|end| end.vol == sync.vol)
+                .map(|end| end.at_ns)
+                .min();
             let outcome = match (outcome, oldest) {
                 (None, Some(oldest)) if now_ns < oldest.saturating_add(LIMIT_NS) => {
-                    open.push(sync);
+                    self.syncs_scratch.push(sync);
                     continue;
                 }
                 (None, _) => Outcome::Late,
@@ -195,36 +282,74 @@ impl<T: Copy> LastSaves<T> {
                 service.leave(ticket);
             }
             match outcome {
-                Outcome::Saved => self.changes.retain(|c| c.vol != sync.vol || c.last_ns >= sync.began_ns),
+                Outcome::Saved => self
+                    .changes
+                    .retain(|c| c.vol != sync.vol || c.last_ns >= sync.began_ns),
                 Outcome::Refused(status) => {
                     // The service hears of a lost write once. The file can belong to each of these guests.
-                    self.changes.iter_mut().filter(|c| c.vol == sync.vol).for_each(|c| c.refused = Some(status));
+                    self.changes
+                        .iter_mut()
+                        .filter(|c| c.vol == sync.vol)
+                        .for_each(|c| c.refused = Some(status));
                 }
                 _ => {}
             }
             // An end after the start of this sync waits for the next one, unless that one could hide an error.
             let all = matches!(outcome, Outcome::Late | Outcome::Refused(_));
-            let before = if all { u64::MAX } else { sync.began_ns.saturating_add(1) };
+            let before = if all {
+                u64::MAX
+            } else {
+                sync.began_ns.saturating_add(1)
+            };
             if outcome != Outcome::Crashed {
-                self.finish(&sync, before, now_ns, outcome, &mut done);
+                finish_ends(
+                    &mut self.ends,
+                    &mut self.ends_scratch,
+                    &sync,
+                    before,
+                    now_ns,
+                    outcome,
+                    done,
+                );
             }
         }
-        self.syncs = open;
-        done
+        core::mem::swap(&mut self.syncs, &mut self.syncs_scratch);
     }
 
-    /// Removes the ends from before this time.
-    fn finish(&mut self, sync: &Sync<T>, before_ns: u64, now_ns: u64, outcome: Outcome, done: &mut Vec<Saved>) {
-        self.ends.retain(|end| {
-            let stays = end.vol != sync.vol || end.at_ns >= before_ns;
-            if !stays {
-                let took_ns = now_ns.saturating_sub(end.at_ns);
-                let (program, vol) = (end.program.clone(), end.vol.clone());
-                done.push(Saved { program, vol, hidden: end.hidden, took_ns, began_ns: sync.began_ns, outcome });
-            }
-            stays
-        });
+    /// Sends the requests and takes the answers. Returns the programs that wait no longer.
+    pub fn poll(&mut self, now_ns: u64, service: &mut impl Service<Ticket = T>) -> Vec<Saved> {
+        let mut done = Vec::new();
+        self.poll_into(now_ns, service, &mut done);
+        done
     }
+}
+
+fn finish_ends<T>(
+    ends: &mut Vec<End>,
+    scratch: &mut Vec<End>,
+    sync: &Sync<T>,
+    before_ns: u64,
+    now_ns: u64,
+    outcome: Outcome,
+    done: &mut Vec<Saved>,
+) {
+    scratch.clear();
+    for end in ends.drain(..) {
+        if end.vol == sync.vol && end.at_ns < before_ns {
+            let took_ns = now_ns.saturating_sub(end.at_ns);
+            done.push(Saved {
+                program: end.program,
+                vol: end.vol,
+                hidden: end.hidden,
+                took_ns,
+                began_ns: sync.began_ns,
+                outcome,
+            });
+        } else {
+            scratch.push(end);
+        }
+    }
+    core::mem::swap(ends, scratch);
 }
 
 impl<T: Copy> Default for LastSaves<T> {
@@ -233,7 +358,7 @@ impl<T: Copy> Default for LastSaves<T> {
     }
 }
 
-/// Goes on with one sync. Returns `None` while it is not ready.
+// Goes on with one sync. Returns `None` while it is not ready.
 fn step<S: Service>(sync: &mut Sync<S::Ticket>, now_ns: u64, service: &mut S) -> Option<Outcome> {
     if let Some(ticket) = sync.ticket {
         let answer = service.answer(ticket)?;

@@ -52,9 +52,19 @@ pub struct Partition<'a> {
 /// Finds the file system with this label.
 pub fn kind_of(label: &str) -> FsKind {
     const KINDS: [FsKind; 8] = [
-        FsKind::Ext4, FsKind::Ntfs, FsKind::Btrfs, FsKind::Xfs, FsKind::Exfat, FsKind::Vfat, FsKind::F2fs, FsKind::Iso9660,
+        FsKind::Ext4,
+        FsKind::Ntfs,
+        FsKind::Btrfs,
+        FsKind::Xfs,
+        FsKind::Exfat,
+        FsKind::Vfat,
+        FsKind::F2fs,
+        FsKind::Iso9660,
     ];
-    KINDS.into_iter().find(|kind| kind.label() == label).unwrap_or(FsKind::Unknown)
+    KINDS
+        .into_iter()
+        .find(|kind| kind.label() == label)
+        .unwrap_or(FsKind::Unknown)
 }
 
 /// Decides who can write to a partition.
@@ -67,7 +77,9 @@ pub fn access(part: Partition) -> Access {
     }
     // The driver can write, but no test covers changes of Files on NTFS yet.
     if part.fs == FsKind::Ntfs {
-        return Access::Closed("Files does not change Windows disks with NTFS yet. It can read them.");
+        return Access::Closed(
+            "Files does not change Windows disks with NTFS yet. It can read them.",
+        );
     }
     if !part.fs.supports_rw() {
         return Access::Closed("CranOS cannot write to this kind of disk.");
@@ -76,20 +88,28 @@ pub fn access(part: Partition) -> Access {
         return Access::Closed("CranOS only reads disks on USB and SATA.");
     }
     if !part.service_can_run && !part.service_runs {
-        return Access::Closed("Changes need the virtualization of an AMD processor. This computer does not offer it.");
+        return Access::Closed(
+            "Changes need the virtualization of an AMD processor. This computer does not offer it.",
+        );
     }
     if part.service_runs && !part.service_keeps_inside {
-        return Access::Closed("The file service on the boot volume is older than CranOS. Install CranOS again to change files.");
+        return Access::Closed(
+            "The file service on the boot volume is older than CranOS. Install CranOS again to change files.",
+        );
     }
     if let Some(why) = part.closed.or(part.windows) {
         return Access::Closed(why);
     }
     match part.owner {
         "storage_service" if part.rw => Access::Write,
-        "storage_service" => Access::Closed("The disk is open for reading only. It needs a check, or the file service on the boot volume is older than CranOS."),
+        "storage_service" => Access::Closed(
+            "The disk is open for reading only. It needs a check, or the file service on the boot volume is older than CranOS.",
+        ),
         "storage_mounting" => Access::Later,
         "unmounting" => Access::Closed("The disk is being ejected."),
-        "legacy_cranvol" => Access::Closed("A running program uses this whole partition as its home."),
+        "legacy_cranvol" => {
+            Access::Closed("A running program uses this whole partition as its home.")
+        }
         _ if part.service_runs => Access::Closed("The file service did not open this disk."),
         _ => Access::Later,
     }
@@ -101,9 +121,12 @@ pub fn closed_source(part: Partition, mounted: bool) -> Option<&'static str> {
     if part.boot {
         Some("Files cannot copy from the volume that starts CranOS.")
     } else if part.service_runs {
-        (!mounted).then_some("The file service did not open this disk, so Files cannot copy from it.")
+        (!mounted)
+            .then_some("The file service did not open this disk, so Files cannot copy from it.")
     } else {
-        (!part.service_can_run).then_some("A copy needs the virtualization of an AMD processor. This computer does not offer it.")
+        (!part.service_can_run).then_some(
+            "A copy needs the virtualization of an AMD processor. This computer does not offer it.",
+        )
     }
 }
 
@@ -147,7 +170,10 @@ pub struct Volume {
 /// Windows. The older driver trusts only a page of zeros. A Windows that woke up writes `wake`, so
 /// this test accepts zeros and `wake`. Every other start counts as sleep.
 pub fn windows_sleeps(size: u64, start: &[u8]) -> bool {
-    let Some(page) = start.get(..HIBERFILE_BYTES).filter(|_| size >= HIBERFILE_BYTES as u64) else {
+    let Some(page) = start
+        .get(..HIBERFILE_BYTES)
+        .filter(|_| size >= HIBERFILE_BYTES as u64)
+    else {
         return true;
     };
     !(page[..4].eq_ignore_ascii_case(b"wake") || page.iter().all(|byte| *byte == 0))
@@ -162,7 +188,7 @@ enum System {
 /// What a volume holds, as far as the rules need it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Survey {
-    /// Installed systems and the folders that are their roots.
+    // Installed systems and the folders that are their roots.
     systems: Vec<(System, Place)>,
     windows_names: bool,
     snapshots: bool,
@@ -185,47 +211,104 @@ const fn windows_reads(fs: FsKind) -> bool {
     matches!(fs, FsKind::Ntfs | FsKind::Exfat | FsKind::Vfat)
 }
 
-/// Folders that can be the root of a Linux system. The other names are subvolumes of Btrfs in the
-/// installers of Arch and Ubuntu, Debian, and Fedora.
+// Folders that can be the root of a Linux system. The other names are subvolumes of Btrfs in the
+// installers of Arch and Ubuntu, Debian, and Fedora.
 const LINUX_ROOTS: [&str; 4] = ["", "@", "@rootfs", "root"];
 
-/// Entries in the root of a Linux system. A person installs programs there with a package manager.
+// Entries in the root of a Linux system. A person installs programs there with a package manager.
 const LINUX_NAMES: [&str; 29] = [
-    "bin", "boot", "dev", "efi", "etc", "gnu", "initrd.img", "initrd.img.old", "lib", "lib32", "lib64", "libx32", "nix", "opt",
-    "ostree", "proc", "root", "run", "sbin", "snap", "swap.img", "swapfile", "sys", "sysroot", "tmp", "usr", "var", "vmlinuz",
+    "bin",
+    "boot",
+    "dev",
+    "efi",
+    "etc",
+    "gnu",
+    "initrd.img",
+    "initrd.img.old",
+    "lib",
+    "lib32",
+    "lib64",
+    "libx32",
+    "nix",
+    "opt",
+    "ostree",
+    "proc",
+    "root",
+    "run",
+    "sbin",
+    "snap",
+    "swap.img",
+    "swapfile",
+    "sys",
+    "sysroot",
+    "tmp",
+    "usr",
+    "var",
+    "vmlinuz",
     "vmlinuz.old",
 ];
 
-/// Entries in the root of a Windows system.
+// Entries in the root of a Windows system.
 const WINDOWS_NAMES: [&str; 20] = [
-    "$SysReset", "$WINDOWS.~BT", "$WINDOWS.~WS", "$WinREAgent", "Boot", "BOOTNXT", "bootmgr", "Config.Msi", "Documents and Settings",
-    "DumpStack.log", "DumpStack.log.tmp", "EFI", "MSOCache", "PerfLogs", "Program Files", "Program Files (Arm)",
-    "Program Files (x86)", "ProgramData", "Windows", "Windows.old",
+    "$SysReset",
+    "$WINDOWS.~BT",
+    "$WINDOWS.~WS",
+    "$WinREAgent",
+    "Boot",
+    "BOOTNXT",
+    "bootmgr",
+    "Config.Msi",
+    "Documents and Settings",
+    "DumpStack.log",
+    "DumpStack.log.tmp",
+    "EFI",
+    "MSOCache",
+    "PerfLogs",
+    "Program Files",
+    "Program Files (Arm)",
+    "Program Files (x86)",
+    "ProgramData",
+    "Windows",
+    "Windows.old",
 ];
 
-/// Entries that a file system or Windows keeps in the root of any volume.
+// Entries that a file system or Windows keeps in the root of any volume.
 const VOLUME_NAMES: [&str; 8] = [
-    "$RECYCLE.BIN", "hiberfil.sys", "lost+found", "pagefile.sys", "Recovery", "RECYCLER", "swapfile.sys", "System Volume Information",
+    "$RECYCLE.BIN",
+    "hiberfil.sys",
+    "lost+found",
+    "pagefile.sys",
+    "Recovery",
+    "RECYCLER",
+    "swapfile.sys",
+    "System Volume Information",
 ];
 
-/// Folder with the images, the homes and the saved states of the programs.
+// Folder with the images, the homes and the saved states of the programs.
 const PROGRAMS: &str = "cranos";
 const HOMES: &str = "homes";
 const IMAGES: &str = "images";
 
-/// True when CranOS needs this entry to run programs. The kernel can read and write the blocks of an
-/// image while the service holds the volume, so the image has to stay. The files in the home folder
-/// of a program are free.
+// True when CranOS needs this entry to run programs. The kernel can read and write the blocks of an
+// image while the service holds the volume, so the image has to stay. The files in the home folder
+// of a program are free.
 pub(super) fn keeps_programs(place: &Place) -> bool {
     let mut names = place.names();
-    if !names.next().is_some_and(|name| name.eq_ignore_ascii_case(PROGRAMS)) {
+    if !names
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PROGRAMS))
+    {
         return false;
     }
-    let image = |name: &str| name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img");
+    let image = |name: &str| {
+        name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img")
+    };
     match (names.next(), names.next(), names.next()) {
         (None, ..) => true,
         (Some(name), None, _) => listed(&[HOMES, IMAGES], name) || image(name),
-        (Some(folder), Some(name), None) => folder.eq_ignore_ascii_case(HOMES) || folder.eq_ignore_ascii_case(IMAGES) && image(name),
+        (Some(folder), Some(name), None) => {
+            folder.eq_ignore_ascii_case(HOMES) || folder.eq_ignore_ascii_case(IMAGES) && image(name)
+        }
         _ => false,
     }
 }
@@ -243,7 +326,11 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     match volume.access {
         Access::Write => {}
         Access::Closed(why) => return Err(Fault::Refused(why.into())),
-        Access::Later => return Err(Fault::Refused("The file service has not opened this disk yet.".into())),
+        Access::Later => {
+            return Err(Fault::Refused(
+                "The file service has not opened this disk yet.".into(),
+            ));
+        }
     }
     let disk = Disk(storage);
     // Windows keeps open state for every disk that it reads, not only for its own.
@@ -257,7 +344,11 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     let mut systems = Vec::new();
     let root = Place::root(vol);
     for name in LINUX_ROOTS {
-        let base = if name.is_empty() { root.clone() } else { root.child(name) };
+        let base = if name.is_empty() {
+            root.clone()
+        } else {
+            root.child(name)
+        };
         let etc = base.child("etc");
         if disk.exists(&etc.child("os-release")).await? || disk.exists(&etc.child("fstab")).await? {
             systems.push((System::Linux, base));
@@ -268,14 +359,21 @@ pub async fn survey(storage: &impl Storage, vol: &str) -> Result<Survey, Fault> 
     {
         systems.push((System::Windows, root));
     }
-    Ok(Survey { systems, windows_names: windows_reads(volume.fs), snapshots: volume.fs == FsKind::Btrfs })
+    Ok(Survey {
+        systems,
+        windows_names: windows_reads(volume.fs),
+        snapshots: volume.fs == FsKind::Btrfs,
+    })
 }
 
 impl<S: Storage> Disk<'_, S> {
-    /// Finds a folder. Windows ignores the case of its name.
+    // Finds a folder. Windows ignores the case of its name.
     async fn find_folder(&self, parent: &Place, name: &str) -> Result<Option<Place>, Fault> {
         let entries = self.list(parent).await?;
-        Ok(entries.iter().find(|entry| entry.is_dir && entry.name.eq_ignore_ascii_case(name)).map(|entry| parent.child(&entry.name)))
+        Ok(entries
+            .iter()
+            .find(|entry| entry.is_dir && entry.name.eq_ignore_ascii_case(name))
+            .map(|entry| parent.child(&entry.name)))
     }
 
     async fn windows_sleeps_on(&self, volume: &Volume) -> Result<bool, Fault> {
@@ -291,7 +389,10 @@ impl<S: Storage> Disk<'_, S> {
         }
         let root = Place::root(&volume.name);
         let entries = self.list(&root).await?;
-        let Some(entry) = entries.iter().find(|entry| entry.name.eq_ignore_ascii_case(HIBERFILE)) else {
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(HIBERFILE))
+        else {
             return Ok(false);
         };
         let start = self.read(&root.child(&entry.name), HIBERFILE_BYTES).await?;
@@ -309,85 +410,281 @@ pub struct Claim {
     pub running: bool,
 }
 
+/// Appends all places a program needs directly into `out` after clearing it, avoiding intermediate
+/// path strings and `Vec<String>` allocations.
+pub fn needs_into<'a>(
+    label: &str,
+    running: bool,
+    image: &str,
+    folders: impl IntoIterator<Item = &'a str>,
+    vols: &[&str],
+    out: &mut Vec<Claim>,
+) {
+    out.clear();
+    for path in folders {
+        if let Ok(place) = Place::parse(path) {
+            out.push(Claim {
+                place,
+                label: String::from(label),
+                running,
+            });
+        }
+    }
+    let trimmed = image.trim();
+    let name = trimmed.trim_end_matches(".img");
+    if name.contains('/') {
+        if let Ok(place) = Place::parse(trimmed) {
+            out.push(Claim {
+                place,
+                label: String::from(label),
+                running,
+            });
+        }
+    } else if !name.is_empty() && name.len() + 4 <= crate::vfs_bridge::MAX_VFS_PATH_BYTES {
+        let mut img_buf = [0u8; crate::vfs_bridge::MAX_VFS_PATH_BYTES];
+        img_buf[..name.len()].copy_from_slice(name.as_bytes());
+        img_buf[name.len()..name.len() + 4].copy_from_slice(b".img");
+        if let Ok(img_name) = core::str::from_utf8(&img_buf[..name.len() + 4]) {
+            for &vol in vols {
+                let direct = Place::with_segments(vol, [PROGRAMS, img_name]);
+                if direct.check().is_ok() {
+                    out.push(Claim {
+                        place: direct,
+                        label: String::from(label),
+                        running,
+                    });
+                }
+                let nested = Place::with_segments(vol, [PROGRAMS, IMAGES, img_name]);
+                if nested.check().is_ok() {
+                    out.push(Claim {
+                        place: nested,
+                        label: String::from(label),
+                        running,
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// Returns the places that a program needs. `image` is the path of a disk image, or the name of an
 /// image in the folder of the programs on one of the disks `vols`. `folders` holds the home and the
 /// folders that the program mounts.
-pub fn needs<'a>(label: &str, running: bool, image: &str, folders: impl IntoIterator<Item = &'a str>, vols: &[&str]) -> Vec<Claim> {
-    let mut paths: Vec<String> = folders.into_iter().map(String::from).collect();
-    let name = image.trim().trim_end_matches(".img");
-    if name.contains('/') {
-        paths.push(image.trim().into());
-    } else if !name.is_empty() {
-        for vol in vols {
-            paths.push(format!("/{vol}/{PROGRAMS}/{name}.img"));
-            paths.push(format!("/{vol}/{PROGRAMS}/images/{name}.img"));
+pub fn needs<'a>(
+    label: &str,
+    running: bool,
+    image: &str,
+    folders: impl IntoIterator<Item = &'a str>,
+    vols: &[&str],
+) -> Vec<Claim> {
+    let mut claims = Vec::new();
+    needs_into(label, running, image, folders, vols, &mut claims);
+    claims
+}
+
+/// Checks whether a program needs `place` or something below it, writing the refusal reason into
+/// `out` and returning `true` when claimed (0 allocations when unclaimed or when `out` capacity fits).
+pub fn claimed_into(claims: &[Claim], place: &Place, out: &mut String) -> bool {
+    let name = place.name();
+    for claim in claims {
+        if claim.running && (claim.place.holds(place) || place.holds(&claim.place)) {
+            out.clear();
+            let need = claim.label.len() + name.len() + 34;
+            if out.capacity() < need {
+                out.reserve(need - out.capacity());
+            }
+            out.push_str(&claim.label);
+            out.push_str(" runs and uses ");
+            out.push_str(name);
+            out.push_str(". Close it first.");
+            return true;
+        }
+        if place.holds(&claim.place) {
+            out.clear();
+            let need = claim.label.len() + name.len() + 34;
+            if out.capacity() < need {
+                out.reserve(need - out.capacity());
+            }
+            out.push_str(&claim.label);
+            out.push_str(" needs ");
+            out.push_str(name);
+            out.push_str(". Remove the program first.");
+            return true;
         }
     }
-    paths.iter().filter_map(|path| Place::parse(path).ok()).map(|place| Claim { place, label: label.into(), running }).collect()
+    false
 }
 
 /// Returns the reason when a program needs `place` or something below it.
 pub fn claimed(claims: &[Claim], place: &Place) -> Option<String> {
-    let name = place.name();
-    claims.iter().find_map(|claim| {
-        if claim.running && (claim.place.holds(place) || place.holds(&claim.place)) {
-            return Some(format!("{} runs and uses {name}. Close it first.", claim.label));
-        }
-        place.holds(&claim.place).then(|| format!("{} needs {name}. Remove the program first.", claim.label))
-    })
+    let mut out = String::new();
+    claimed_into(claims, place, &mut out).then_some(out)
+}
+
+/// Zero-allocation check for whether creating an entry inside `folder` is refused, writing any
+/// refusal message into `out` when returning `true`.
+pub fn refuses_new_into(survey: &Survey, folder: &Place, out: &mut String) -> bool {
+    refuses_place_with_extra(survey, folder, Some(names::NEW_FOLDER), out)
+        || (keeps_programs_with_extra(folder, Some(names::NEW_FOLDER)) && {
+            out.clear();
+            out.push_str("CranOS keeps its programs here.");
+            true
+        })
 }
 
 /// Returns the reason when nobody may create an entry in `folder`. A new entry takes nothing away
 /// from a program that uses the folder. In the folder with the homes it would count as a home.
 pub fn refuses_new(survey: &Survey, folder: &Place) -> Option<String> {
-    refusal(survey, &[], &folder.child(names::NEW_FOLDER))
+    let mut out = String::new();
+    refuses_new_into(survey, folder, &mut out).then_some(out)
+}
+
+/// Checks whether renaming, moving, or deleting `place` is refused, writing any reason into `out`
+/// with 0 heap allocations on permitted paths and when `out` capacity fits.
+pub fn refusal_into(survey: &Survey, claims: &[Claim], place: &Place, out: &mut String) -> bool {
+    refuses_place_into(survey, place, out)
+        || (keeps_programs(place) && {
+            out.clear();
+            out.push_str("CranOS keeps its programs here.");
+            true
+        })
+        || claimed_into(claims, place, out)
 }
 
 /// Returns the reason when nobody may rename, move or delete the entry at `place`.
 pub fn refusal(survey: &Survey, claims: &[Claim], place: &Place) -> Option<String> {
-    refuses_place(survey, place)
-        .or_else(|| keeps_programs(place).then(|| "CranOS keeps its programs here.".into()))
-        .or_else(|| claimed(claims, place))
+    let mut out = String::new();
+    refusal_into(survey, claims, place, &mut out).then_some(out)
 }
 
-/// Returns the reason when the disk or an installed system needs `place`.
-pub(super) fn refuses_place(survey: &Survey, place: &Place) -> Option<String> {
-    let name = place.name();
-    let mut names = place.names();
+fn keeps_programs_with_extra(place: &Place, extra: Option<&str>) -> bool {
+    let mut names = place.names().chain(extra);
+    if !names
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(PROGRAMS))
+    {
+        return false;
+    }
+    let image = |name: &str| {
+        name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".img")
+    };
+    match (names.next(), names.next(), names.next()) {
+        (None, ..) => true,
+        (Some(name), None, _) => listed(&[HOMES, IMAGES], name) || image(name),
+        (Some(folder), Some(name), None) => {
+            folder.eq_ignore_ascii_case(HOMES) || folder.eq_ignore_ascii_case(IMAGES) && image(name)
+        }
+        _ => false,
+    }
+}
+
+fn holds_with_extra(a: &Place, extra_a: Option<&str>, b: &Place, extra_b: Option<&str>) -> bool {
+    a.vol() == b.vol() && {
+        let mut names = b.names().chain(extra_b);
+        a.names().chain(extra_a).all(|name| {
+            names
+                .next()
+                .is_some_and(|other| other.eq_ignore_ascii_case(name))
+        })
+    }
+}
+
+pub(super) fn refuses_place_into(survey: &Survey, place: &Place, out: &mut String) -> bool {
+    refuses_place_with_extra(survey, place, None, out)
+}
+
+fn refuses_place_with_extra(
+    survey: &Survey,
+    place: &Place,
+    extra: Option<&str>,
+    out: &mut String,
+) -> bool {
+    let name = extra.unwrap_or_else(|| place.name());
+    let mut names = place.names().chain(extra);
     let Some(first) = names.next() else {
-        return Some(format!("{name} is a whole disk."));
+        out.clear();
+        out.reserve(name.len() + 18);
+        out.push_str(name);
+        out.push_str(" is a whole disk.");
+        return true;
     };
     let (second, deeper) = (names.next(), names.next().is_some());
     if first == TRASH {
-        return Some("The Trash is not a folder for other files. Use Put Back.".into());
+        out.clear();
+        out.push_str("The Trash is not a folder for other files. Use Put Back.");
+        return true;
     }
     if listed(&VOLUME_NAMES, first) {
-        return Some(format!("{first} belongs to the disk."));
+        out.clear();
+        out.reserve(first.len() + 21);
+        out.push_str(first);
+        out.push_str(" belongs to the disk.");
+        return true;
     }
     for (system, base) in &survey.systems {
-        let holds_system = !base.is_root() && place.holds(base);
-        let entry = if base.holds(place) { place.names().nth(base.names().count()) } else { None };
+        let holds_system = !base.is_root() && holds_with_extra(place, extra, base, None);
+        let entry = if holds_with_extra(base, None, place, extra) {
+            place.names().chain(extra).nth(base.names().count())
+        } else {
+            None
+        };
         let (known, label): (&[&str], _) = match system {
             System::Linux => (&LINUX_NAMES, "Linux"),
             System::Windows => (&WINDOWS_NAMES, "Windows"),
         };
         if holds_system || entry.is_some_and(|entry| listed(known, entry)) {
-            return Some(format!("{name} belongs to the installed {label}. Change it there."));
+            out.clear();
+            out.reserve(name.len() + label.len() + 42);
+            out.push_str(name);
+            out.push_str(" belongs to the installed ");
+            out.push_str(label);
+            out.push_str(". Change it there.");
+            return true;
         }
         let homes: &[&str] = match system {
             System::Linux => &["home", "@home"],
             System::Windows => &["Users"],
         };
         if !deeper && listed(homes, first) {
-            return Some(match second {
-                None => format!("{first} holds the home folders of the installed {label}."),
-                Some(person) => format!("{person} is a home folder of the installed {label}."),
-            });
+            out.clear();
+            match second {
+                None => {
+                    out.reserve(first.len() + label.len() + 46);
+                    out.push_str(first);
+                    out.push_str(" holds the home folders of the installed ");
+                    out.push_str(label);
+                    out.push('.');
+                }
+                Some(person) => {
+                    out.reserve(person.len() + label.len() + 36);
+                    out.push_str(person);
+                    out.push_str(" is a home folder of the installed ");
+                    out.push_str(label);
+                    out.push('.');
+                }
+            }
+            return true;
         }
         // The other subvolumes of an installed system, like its log and its snapshots.
-        if *system == System::Linux && !base.is_root() && first.starts_with('@') && !listed(homes, first) {
-            return Some(format!("{first} belongs to the installed {label}. Change it there."));
+        if *system == System::Linux
+            && !base.is_root()
+            && first.starts_with('@')
+            && !listed(homes, first)
+        {
+            out.clear();
+            out.reserve(first.len() + label.len() + 42);
+            out.push_str(first);
+            out.push_str(" belongs to the installed ");
+            out.push_str(label);
+            out.push_str(". Change it there.");
+            return true;
         }
     }
-    None
+    false
+}
+
+// Returns the reason when the disk or an installed system needs `place`.
+pub(super) fn refuses_place(survey: &Survey, place: &Place) -> Option<String> {
+    let mut out = String::new();
+    refuses_place_into(survey, place, &mut out).then_some(out)
 }

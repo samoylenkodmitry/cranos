@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use cranos_llm::math::build_rope_tables_recurrence;
 use cranos_llm::{DFlash2Mat, DFlash2Model, GgufFile, Qwen4ExpModel, Qwen4Mat};
+use cranos_runtime::vr_host_hotpath::contains_ascii_ignore_case;
 
 use crate::cpu;
 use crate::ext4;
@@ -89,8 +90,8 @@ impl DFlash2DiskLoader {
         let picked = drafters
             .iter()
             .find(|d| {
-                let n = d.filename.to_ascii_lowercase();
-                n.contains("qwen4") && n.contains("dflash")
+                contains_ascii_ignore_case(&d.filename, "qwen4")
+                    && contains_ascii_ignore_case(&d.filename, "dflash")
             })
             .or_else(|| drafters.first())?
             .clone();
@@ -435,18 +436,18 @@ impl DFlash2UploadJob {
             let c = &model.config;
             let rope_half = c.rope_dim / 2;
             let rope_elems = self.max_seq_len * rope_half;
-            let mut cos_tbl = vec![0.0f32; rope_elems];
-            let mut sin_tbl = vec![0.0f32; rope_elems];
+            let mut rope_tbl = vec![0.0f32; rope_elems * 2];
+            let (cos_tbl, sin_tbl) = rope_tbl.split_at_mut(rope_elems);
             build_rope_tables_recurrence(
-                &mut cos_tbl,
-                &mut sin_tbl,
+                cos_tbl,
+                sin_tbl,
                 self.max_seq_len,
                 c.rope_dim,
                 c.rope_base,
             );
             let res: Result<(), String> = (|| {
-                self.cos_va = upload_f32(st, w_slab, &cos_tbl)?;
-                self.sin_va = upload_f32(st, w_slab, &sin_tbl)?;
+                self.cos_va = upload_f32(st, w_slab, cos_tbl)?;
+                self.sin_va = upload_f32(st, w_slab, sin_tbl)?;
                 self.fc = upload_dense_mat(st, w_slab, as_q4(model.fc), self.df_q4, stg)?;
                 self.enc_output_norm = upload_f32(st, w_slab, model.enc_output_norm)?;
                 self.output_norm = upload_f32(st, w_slab, model.output_norm)?;
@@ -567,14 +568,15 @@ impl DFlash2UploadJob {
         let cand_ids_sys = sys.slice(73728, 2048);
         let cand_vals_sys = sys.slice(75776, 2048);
 
-        let mut mask_embd = vec![0.0f32; dim];
-        target.lookup_token_embd(c.mask_token_id, &mut mask_embd);
+        let mut emb_host = vec![0.0f32; dim];
+        target.lookup_token_embd(c.mask_token_id, &mut emb_host);
         // Pre-populate constant MASK embedding rows `1..MAX_BLOCK` once in coherent `emb_sys` so
         // each `draft()` call only writes and flushes row 0 (`anchor_tok`, 8 KiB instead of 64 KiB).
         for t in 1..MAX_BLOCK {
-            emb_sys.write_f32_slice(t * dim * 4, &mask_embd)?;
+            emb_sys.write_f32_slice(t * dim * 4, &emb_host)?;
         }
         emb_sys.flush(dim * 4, (MAX_BLOCK - 1) * dim * 4);
+        emb_host.fill(0.0);
 
         let vram_mib = st.vram_used_mib().saturating_sub(self.before_mib);
         let target_layers = c.target_layers.clone();
@@ -648,7 +650,7 @@ impl DFlash2UploadJob {
             gates_sys,
             cand_ids_sys,
             cand_vals_sys,
-            emb_host: vec![0.0f32; dim],
+            emb_host,
             cand_ids_host: vec![0u32; MAX_BLOCK * top_k],
             cand_vals_host: vec![0.0f32; MAX_BLOCK * top_k],
             gates_host: vec![0.0f32; MAX_BLOCK * rank],

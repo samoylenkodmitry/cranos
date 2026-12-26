@@ -197,6 +197,7 @@ pub mod resource_quota;
 pub mod s3_device_policy;
 pub mod saved_apps;
 pub mod scheduler;
+pub mod screen_share_portal;
 pub mod sealed;
 pub mod secret_vault_policy;
 pub mod serial_fifo;

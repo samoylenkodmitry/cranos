@@ -1098,6 +1098,35 @@ enum Slice {
     Ended,
 }
 
+/// The guest or one of its devices can need new memory now. Without memory the guest stands still before this step,
+/// so it loses nothing. The step runs again when another program gave memory back.
+fn waits_for_memory(
+    question: &mut Option<MemoryQuestion>,
+    npt: &NptTable,
+    role: Role,
+    guest: Binding,
+    name: &str,
+    p: &mut Processor,
+) -> Result<Option<Slice>, String> {
+    if mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
+        if role == Role::Preparation {
+            return Err(String::from(OTHERS_NEED_MEMORY));
+        }
+        if question.is_none() {
+            kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
+            *question = Some(MemoryQuestion::new(guest, name));
+            UEFI_STATUS.lock().waits_for_memory = true;
+        }
+        p.hlt.on_yield();
+        return Ok(Some(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS }));
+    }
+    if question.take().is_some() {
+        kprintln!("[uefi] the guest has memory and goes on");
+        UEFI_STATUS.lock().waits_for_memory = false;
+    }
+    Ok(None)
+}
+
 /// The emulated devices of a guest.
 struct UefiExecBox {
     pci: VirtualPciBus,
@@ -1118,6 +1147,7 @@ struct UefiExecBox {
 }
 
 /// Where the unchanged blocks of a disk come from. CranOS never writes there.
+#[derive(Clone)]
 enum DiskSource {
     /// `vol0:/cranos/win11.img`
     File { path: String, file: crate::ext4::OpenFile },
@@ -1153,15 +1183,83 @@ struct ImageReads {
     blocks: Arc<SpinMutex<ReadBlocks>>,
     bytes: u64,
     again: u64,
+    /// A second handle of the image. It is away while a processor reads with it.
+    reader: Option<DiskSource>,
+    away: bool,
+    /// The next read for a command of the guest.
+    wanted: Option<(u64, usize)>,
+    /// The blocks that came for the waiting commands.
+    here: Vec<Piece>,
+    /// The last command found no block.
+    missing: bool,
+}
+
+/// Bytes of an image and their place in it.
+struct Piece {
+    at: u64,
+    bytes: Vec<u8>,
+    good: bool,
+    /// The running command took bytes of it.
+    used: bool,
+}
+
+/// How a reader of a disk gets blocks from the image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocks {
+    /// It waits for the disk.
+    Now,
+    /// A command of the guest ends without them. It runs again after a processor fetched them, see [`Fetch`].
+    Later,
+}
+
+/// One read of an image for a command of the guest. A processor of the guest does it without the lock of the guest.
+struct Fetch {
+    /// The number of the disk.
+    disk: usize,
+    source: DiskSource,
+    piece: Piece,
+    took_ns: u64,
+}
+
+impl Fetch {
+    fn read(&mut self) {
+        let since = cpu::now_nanos();
+        self.piece.good = self.source.read(self.piece.at, &mut self.piece.bytes);
+        self.took_ns = cpu::now_nanos().saturating_sub(since);
+    }
 }
 
 impl ImageReads {
-    fn read(&mut self, source: &mut DiskSource, at: u64, to: &mut [u8]) -> bool {
-        if !matches!(source, DiskSource::Memory { .. }) {
-            self.bytes += to.len() as u64;
-            self.again += self.blocks.lock().note(at, to.len());
+    fn read(&mut self, source: &mut DiskSource, at: u64, to: &mut [u8], blocks: Blocks) -> bool {
+        if matches!(source, DiskSource::Memory { .. }) {
+            return source.read(at, to);
         }
+        let end = at + to.len() as u64;
+        if let Some(piece) = self.here.iter_mut().find(|piece| piece.at <= at && end <= piece.at + piece.bytes.len() as u64) {
+            piece.used = true;
+            to.copy_from_slice(&piece.bytes[(at - piece.at) as usize..][..to.len()]);
+            return piece.good;
+        }
+        if blocks == Blocks::Later {
+            self.missing = true;
+            if !self.away {
+                self.wanted.get_or_insert((at, to.len()));
+            }
+            return false;
+        }
+        self.count(at, to.len());
         source.read(at, to)
+    }
+
+    fn count(&mut self, at: u64, bytes: usize) {
+        self.bytes += bytes as u64;
+        self.again += self.blocks.lock().note(at, bytes);
+    }
+
+    /// A command with an answer needs its blocks no more. The blocks of a waiting command stay.
+    fn command_ended(&mut self) {
+        let waits = self.missing;
+        self.here.retain_mut(|piece| !core::mem::take(&mut piece.used) || waits);
     }
 }
 
@@ -1183,6 +1281,8 @@ struct UefiDiskSet {
     /// Empty for a guest without a disk, such as the UEFI shell.
     namespaces: Vec<GuestDisk>,
     budget: CowBudget,
+    /// Blocks of an image came. The commands can run again.
+    arrived: bool,
 }
 
 impl UefiDiskSet {
@@ -1192,6 +1292,7 @@ impl UefiDiskSet {
             return Ok(Self {
                 namespaces: Vec::new(),
                 budget,
+                arrived: false,
             });
         };
         if raw.eq_ignore_ascii_case("disk:auto") || raw.eq_ignore_ascii_case("auto") {
@@ -1217,7 +1318,7 @@ impl UefiDiskSet {
             if namespaces.is_empty() {
                 return Err(String::from("no NVMe disks or Windows image found for disk:auto"));
             }
-            return Ok(Self { namespaces, budget });
+            return Ok(Self { namespaces, budget, arrived: false });
         }
         // Accept comma-separated multi-disk specs (e.g. "vol0:/cranos/win_boot_esp.img,disk:0,disk:1").
         if raw.contains(',') {
@@ -1225,12 +1326,38 @@ impl UefiDiskSet {
             for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 namespaces.push(GuestDisk::open(part)?);
             }
-            return Ok(Self { namespaces, budget });
+            return Ok(Self { namespaces, budget, arrived: false });
         }
         Ok(Self {
             namespaces: alloc::vec![GuestDisk::open(raw)?],
             budget,
+            arrived: false,
         })
+    }
+
+    /// A command waits for blocks and nobody reads them.
+    fn wants_blocks(&self) -> bool {
+        self.namespaces.iter().any(|disk| disk.image.wanted.is_some())
+    }
+
+    /// Takes the next read. The caller drops the lock of the guest, reads and brings the blocks back.
+    fn take_fetch(&mut self) -> Option<Fetch> {
+        let (at, disk) = self.namespaces.iter_mut().enumerate().find(|(_, disk)| disk.image.wanted.is_some())?;
+        let (from, bytes) = disk.image.wanted.take()?;
+        disk.image.count(from, bytes);
+        disk.image.away = true;
+        let source = disk.image.reader.take().unwrap_or_else(|| disk.source.clone());
+        Some(Fetch { disk: at, source, piece: Piece { at: from, bytes: alloc::vec![0; bytes], good: false, used: false }, took_ns: 0 })
+    }
+
+    /// The image never changes, so the blocks are right for each later command too.
+    fn bring(&mut self, fetch: Fetch) {
+        let disk = &mut self.namespaces[fetch.disk];
+        disk.image.reader = Some(fetch.source);
+        disk.image.away = false;
+        disk.image.here.push(fetch.piece);
+        disk.read_ns = disk.read_ns.saturating_add(fetch.took_ns);
+        self.arrived = true;
     }
 
     /// Lets the disks begin with the changes of a stored guest. New changes go above them.
@@ -1353,7 +1480,7 @@ impl NvmeBackend for UefiDiskSet {
 
     fn read_ns_sectors(&mut self, nsid: u32, lba: u64, dst: &mut [u8]) -> bool {
         if nsid >= 1 && (nsid as usize) <= self.namespaces.len() {
-            self.namespaces[(nsid - 1) as usize].read_sectors(lba, dst)
+            self.namespaces[(nsid - 1) as usize].read_sectors(lba, dst, Blocks::Later)
         } else {
             false
         }
@@ -1366,8 +1493,10 @@ impl NvmeBackend for UefiDiskSet {
                 lba,
                 src,
                 &mut self.budget,
+                Blocks::Later,
             ) {
                 Ok(()) => true,
+                Err(_) if self.namespaces[(nsid - 1) as usize].image.missing => false,
                 Err(reason) => {
                     if self.budget.record_reject(nsid, lba, sectors, reason) {
                         kprintln!(
@@ -1388,6 +1517,10 @@ impl NvmeBackend for UefiDiskSet {
         } else {
             false
         }
+    }
+
+    fn take_missing(&mut self) -> bool {
+        self.namespaces.iter_mut().any(|disk| core::mem::take(&mut disk.image.missing))
     }
 
     /// The guest dropped files. Their changed blocks go out of the memory of the computer.
@@ -1449,6 +1582,7 @@ impl GuestDisk {
         lba: u64,
         src: &[u8],
         budget: &mut CowBudget,
+        blocks: Blocks,
     ) -> Result<(), CowRejectReason> {
         let sectors = (src.len() as u64) / NVME_SECTOR_BYTES;
         if lba.saturating_add(sectors) > self.total_sectors {
@@ -1457,21 +1591,23 @@ impl GuestDisk {
         let t0 = cpu::now_nanos();
         let (source, image) = (&mut self.source, &mut self.image);
         let res = self.cow.write_range_budgeted(lba * NVME_SECTOR_BYTES, src, budget, mem::heap_free_bytes, |off, buf| {
-            image.read(source, off, buf)
+            image.read(source, off, buf, blocks)
         });
+        self.image.command_ended();
         self.write_ns = self.write_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.writes = self.writes.saturating_add(u64::from(res.is_ok()));
         res
     }
 
-    fn read_sectors(&mut self, lba: u64, dst: &mut [u8]) -> bool {
+    fn read_sectors(&mut self, lba: u64, dst: &mut [u8], blocks: Blocks) -> bool {
         let sectors = (dst.len() as u64) / NVME_SECTOR_BYTES;
         if lba.saturating_add(sectors) > self.total_sectors {
             return false;
         }
         let t0 = cpu::now_nanos();
         let (source, image) = (&mut self.source, &mut self.image);
-        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| image.read(source, off, buf));
+        let ok = self.cow.read_range(lba * NVME_SECTOR_BYTES, dst, |off, buf| image.read(source, off, buf, blocks));
+        self.image.command_ended();
         self.read_ns = self.read_ns.saturating_add(cpu::now_nanos().saturating_sub(t0));
         self.reads = self.reads.saturating_add(u64::from(ok));
         ok
@@ -3361,6 +3497,27 @@ impl Guest<'_> {
         Ok(None)
     }
 
+    /// The blocks of an image are there. The commands of the guest that waited for them go on.
+    fn go_on_with_disk(&mut self, b: &mut Boot, p: &mut Processor) -> Result<Option<Slice>, String> {
+        let question = &mut self.memory_question;
+        if let Some(slice) = waits_for_memory(question, &b.npt, self.cfg.role, self.net_binding, &self.win_title, p)? {
+            return Ok(Some(slice));
+        }
+        self.disk.arrived = false;
+        let (vm_id, exec) = (b.vm_id, &mut *b.exec);
+        NvmeIrqCtx {
+            pci: &mut exec.pci,
+            nvme: &mut exec.nvme,
+            xhci: &mut exec.xhci,
+            ioapic: &mut exec.ioapic,
+            apics: &mut b.apics,
+            nvme_trace: &mut self.nvme_trace,
+            exits: self.exits,
+        }
+        .go_on_nvme(&mut SharedNvmeMem { npt: &mut b.npt, mem: &b.guest_mem, vm_id }, &mut self.disk);
+        Ok(None)
+    }
+
     /// What the guest wants after it ran. The processor holds the lock of the guest again. `None`: it goes on
     /// with [`Self::before`].
     fn after(&mut self, b: &mut Boot, p: &mut Processor, core: &mut Turn) -> Result<Option<Slice>, String> {
@@ -3406,24 +3563,10 @@ impl Guest<'_> {
         s.last_exit_code = exit_code;
         s.last_rip = rip;
 
-        // The guest or one of its devices can need new memory now. Without memory the guest stands still
-        // before this step, so it loses nothing. The step runs again when another program gave memory back.
-        let takes_memory = matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO);
-        if takes_memory && mem::free_guest_ram_bytes() < ROOM_FOR_DEVICES && npt.can_grow() {
-            if cfg.role == Role::Preparation {
-                return Err(String::from(OTHERS_NEED_MEMORY));
-            }
-            if memory_question.is_none() {
-                kprintln!("[uefi] the guest stands still: {} MiB are free", mem::free_guest_ram_bytes() >> 20);
-                *memory_question = Some(MemoryQuestion::new(net_binding, win_title));
-                UEFI_STATUS.lock().waits_for_memory = true;
-            }
-            p.hlt.on_yield();
-            return Ok(Some(Slice::Rest { until_ns: cpu::now_nanos() + LOOK_FOR_MEMORY_NS }));
-        }
-        if takes_memory && memory_question.take().is_some() {
-            kprintln!("[uefi] the guest has memory and goes on");
-            UEFI_STATUS.lock().waits_for_memory = false;
+        if matches!(exit_code, VMEXIT_NPF | VMEXIT_IOIO)
+            && let Some(slice) = waits_for_memory(memory_question, npt, cfg.role, net_binding, win_title, p)?
+        {
+            return Ok(Some(slice));
         }
 
         match exit_code {

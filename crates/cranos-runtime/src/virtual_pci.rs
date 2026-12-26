@@ -904,6 +904,19 @@ impl VirtualPciBus {
         self.recompute_nvme_irq(nvme.irq_asserted(), new_completion)
     }
 
+    /// Runs the commands again that waited for blocks, see [`VirtualNvme::go_on`].
+    pub fn nvme_go_on<M: NvmeGuestMem, B: NvmeBackend>(
+        &mut self,
+        nvme: &mut VirtualNvme,
+        mem: &mut M,
+        backend: &mut B,
+    ) -> NvmeIrqUpdate {
+        let before_posts = nvme.interrupting_cqe_posts();
+        nvme.go_on(mem, backend);
+        let new_completion = nvme.interrupting_cqe_posts() != before_posts;
+        self.recompute_nvme_irq(nvme.irq_asserted(), new_completion)
+    }
+
     /// Executes a 64-bit NVMe BAR0 MMIO write as two consecutive 32-bit writes (`off`, then
     /// `off + 4`), returning both interrupt updates in order so paired SQ/CQ doorbells never lose
     /// or duplicate an interrupt.

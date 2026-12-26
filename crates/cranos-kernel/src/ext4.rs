@@ -1324,6 +1324,7 @@ pub type Places = (usize, Vec<(Option<u64>, usize)>);
 /// Cached random-access reader for large ext4 files (such as >100 GiB `.zim` archives).
 /// Holds the resolved `Inode` plus a 32-slot LRU cache of extent-tree internal blocks
 /// so O(log N) random seeks avoid repeating path/inode/extent-node disk reads.
+#[derive(Clone)]
 pub struct OpenFile {
     vol_idx: usize,
     number: u32,

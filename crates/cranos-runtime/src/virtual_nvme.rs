@@ -105,6 +105,11 @@ pub trait NvmeBackend {
     fn deallocate_ns_sectors(&mut self, _nsid: u32, _lba: u64, _sector_count: u32) -> bool {
         true
     }
+    /// The last command found no block, because somebody still has to fetch it. Then the command did nothing and
+    /// stays in its queue until [`VirtualNvme::go_on`].
+    fn take_missing(&mut self) -> bool {
+        false
+    }
 }
 
 /// Guest physical memory DMA interface for SQ/CQ/PRP reads and writes.
@@ -1572,6 +1577,11 @@ impl VirtualNvme {
         }
     }
 
+    /// The missing blocks can be there now, so the commands that wait for them run again.
+    pub fn go_on<M: NvmeGuestMem, B: NvmeBackend>(&mut self, mem: &mut M, backend: &mut B) {
+        (0..MAX_IO_QUEUES).for_each(|cq_idx| self.process_io(cq_idx, mem, backend));
+    }
+
     /// Writes one completion. The caller checks `has_room` before it runs the command. A failed
     /// guest write leaves the CQ and the interrupt untouched and returns false.
     fn post_cqe<M: NvmeGuestMem>(
@@ -2293,6 +2303,11 @@ impl VirtualNvme {
                 }
                 _ => 0x0001,
             };
+            if backend.take_missing() {
+                self.io_sq[qidx].head = sq.head;
+                self.next_sq[cq_idx] = qidx;
+                return;
+            }
 
             if !Self::post_cqe(
                 &mut self.io_cq[cq_idx],

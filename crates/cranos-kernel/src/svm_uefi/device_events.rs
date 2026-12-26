@@ -225,6 +225,14 @@ impl NvmeIrqCtx<'_> {
         trace_nvme_mmio_write(self.nvme_trace, self.exits, off, val, self.nvme);
         self.apply_update(upd);
     }
+    pub(super) fn go_on_nvme<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
+        &mut self,
+        nvme_mem: &mut M,
+        disk: &mut B,
+    ) {
+        let upd = self.pci.nvme_go_on(self.nvme, nvme_mem, disk);
+        self.apply_update(upd);
+    }
     pub(super) fn write_nvme_qword<M: cranos_runtime::virtual_nvme::NvmeGuestMem, B: cranos_runtime::virtual_nvme::NvmeBackend>(
         &mut self,
         off: u64,

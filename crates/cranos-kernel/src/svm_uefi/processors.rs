@@ -247,6 +247,17 @@ impl Processors {
     }
 }
 
+/// What a processor did before it took the lock of its guest.
+#[derive(Clone, Copy)]
+enum Came {
+    /// It just got its core.
+    FromOutside,
+    /// It ran the guest in the start with this number.
+    FromGuest(u64),
+    /// It read blocks of an image, see [`super::Fetch`].
+    FromDisk,
+}
+
 /// The whole life of a guest, from the first start to the end after its last reset.
 pub(super) struct Run<'a> {
     pub(super) guest: Guest<'a>,
@@ -258,17 +269,17 @@ pub(super) struct Run<'a> {
 }
 
 impl Run<'_> {
-    /// Goes on with one processor up to its entry into the guest (`None`) or to the end of its turn. `ran` is the
-    /// start in which it just ran the guest. A core of the guest also starts and closes it, because this takes
+    /// Goes on with one processor up to its entry into the guest (`None`) or to the end of its turn. `came` tells
+    /// what it did before. A core of the guest also starts and closes it, because this takes
     /// long. [`Slice::Ended`] comes with the result.
-    fn go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, ran: Option<u64>) -> Option<Slice> {
+    fn go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, came: Came) -> Option<Slice> {
         if self.result.is_some() {
             return Some(Slice::Ended);
         }
-        if ran.is_some_and(|start| start != self.starts || self.now.is_none()) {
+        if matches!(came, Came::FromGuest(start) if start != self.starts || self.now.is_none()) {
             return Some(Slice::Preempted);
         }
-        let result = match self.try_go_on(all, id, core, ran.is_some()) {
+        let result = match self.try_go_on(all, id, core, came) {
             Ok(Some(Slice::Ended)) => {
                 all.others_leave();
                 let boot = self.now.as_mut().expect("the end follows a start");
@@ -294,7 +305,7 @@ impl Run<'_> {
         Some(Slice::Ended)
     }
 
-    fn try_go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, ran: bool) -> Result<Option<Slice>, String> {
+    fn try_go_on(&mut self, all: &Processors, id: usize, core: &mut Turn, came: Came) -> Result<Option<Slice>, String> {
         if self.now.is_none() {
             // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
             self.now = Some(self.guest.start(self.copy.take(), all)?);
@@ -304,15 +315,23 @@ impl Run<'_> {
         boot.apics.set_holder(id);
         // SAFETY: this core runs the processor.
         let p = unsafe { all.at(id) };
-        if ran {
+        match came {
             // INIT came while the processor was inside the guest. Then its last step does not count.
-            if boot.apics[id].start == Start::Runs
-                && let Some(slice) = self.guest.after(boot, p, core)?
-            {
-                return Ok(Some(slice));
+            Came::FromGuest(_) if boot.apics[id].start == Start::Runs => {
+                if let Some(slice) = self.guest.after(boot, p, core)? {
+                    return Ok(Some(slice));
+                }
             }
-        } else {
-            self.guest.go_on(p);
+            Came::FromGuest(_) | Came::FromDisk => {}
+            Came::FromOutside => self.guest.go_on(p),
+        }
+        if self.guest.disk.arrived
+            && let Some(slice) = self.guest.go_on_with_disk(boot, p)?
+        {
+            return Ok(Some(slice));
+        }
+        if self.guest.disk.wants_blocks() {
+            return Ok(Some(Slice::Preempted));
         }
         unsafe { p.come_to(core) };
         self.guest.before(boot, all, p, core)
@@ -368,15 +387,23 @@ impl<'a> PooledRun<'a> {
 
     /// Runs one processor until it rests, until other work must have a turn or until the end of the guest.
     pub(super) fn step(&self, id: usize, core: &mut Turn) -> Slice {
-        let mut ran = None;
+        let mut came = Came::FromOutside;
         loop {
             let mut run = self.lock();
-            let slice = run.go_on(&self.all, id, core, ran);
-            ran = Some(run.starts);
+            let slice = run.go_on(&self.all, id, core, came);
+            came = Came::FromGuest(run.starts);
             let wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes());
+            // This processor is outside the guest, so nobody waits for it during the read.
+            let fetch = matches!(slice, Some(Slice::Preempted)).then(|| run.guest.disk.take_fetch()).flatten();
             drop(run);
             for other in wakes.into_iter().flatten() {
                 svm_smp::wake_processor(UEFI_SLOT, other);
+            }
+            if let Some(mut fetch) = fetch {
+                fetch.read();
+                self.lock().guest.disk.bring(fetch);
+                came = Came::FromDisk;
+                continue;
             }
             if let Some(slice) = slice {
                 return slice;

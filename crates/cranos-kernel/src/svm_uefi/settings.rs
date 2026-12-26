@@ -68,14 +68,14 @@ impl Layer<'_> {
         self.read(first * NVME_SECTOR_BYTES, &mut sectors)?;
         sectors[skip..skip + from.len()].copy_from_slice(from);
         let (disk, budget) = &mut *self.0.borrow_mut();
-        disk.write_sectors_budgeted(first, &sectors, budget).map_err(|_| "CranOS has no memory for the settings of Windows")
+        disk.write_sectors_budgeted(first, &sectors, budget, Blocks::Now).map_err(|_| "CranOS has no memory for the settings of Windows")
     }
 }
 
 impl Disk for &Layer<'_> {
     fn read(&self, at: u64, to: &mut [u8]) -> Result<(), &'static str> {
         let (first, skip, mut sectors) = Layer::sectors(at, to.len());
-        if !self.0.borrow_mut().0.read_sectors(first, &mut sectors) {
+        if !self.0.borrow_mut().0.read_sectors(first, &mut sectors, Blocks::Now) {
             return Err("CranOS cannot read the disk of the guest");
         }
         to.copy_from_slice(&sectors[skip..skip + to.len()]);

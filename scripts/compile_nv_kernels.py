@@ -732,10 +732,9 @@ DONE:
 }
 
 // 10. gqa_attn_f16_hd128(q, k_cache, v_cache, out, kv_group, kv_dim, seq_len, attn_scale)
-// Specialized for head_dim=128 (ZeroApp-2B & Qwen3!).
-// 4 warps (128 threads) per query head, grid=(n_heads, 1, 1), block=(128, 1, 1).
-// Each lane holds 4 elements of q_h and 4 f32 online-softmax accumulators in registers.
-// Warps stride over t = warp_id, warp_id + 4, ... then merge via shared memory!
+// For a head dimension of 128 (ZeroApp-2B and Qwen3). One block of 32 warps for each query head: grid=(n_heads, 1, 1),
+// block=(1024, 1, 1). A warp waits for the memory most of the time, and an SM of Turing holds 32 warps. With 4 warps
+// each earlier token of an answer cost about 10 us, so an answer of 3000 tokens ended at 40 % of its first speed.
 .visible .entry gqa_attn_f16_hd128(
     .param .u64 p_q,
     .param .u64 p_kc,
@@ -746,211 +745,179 @@ DONE:
     .param .u32 p_seq_len,
     .param .f32 p_scale
 ) {
-    // 4 warps * (m: f32, l: f32, acc[128]: f32) -> 4*4 + 4*4 + 4*128*4 = 2080 bytes
-    .shared .align 16 .f32 sm_m[4];
-    .shared .align 16 .f32 sm_l[4];
-    .shared .align 16 .f32 sm_acc[512];
-
-    .reg .pred %p<4>;
-    .reg .b16 %h<8>;
-    .reg .b32 %r<16>;
-    .reg .f32 %q<4>;
-    .reg .f32 %a<4>;
-    .reg .f32 %f<20>;
+    .shared .align 16 .f32 sm_m[32];
+    .shared .align 16 .f32 sm_l[32];
+    .shared .align 16 .f32 sm_acc[4096];
+    .reg .pred %p<4>; .reg .b16 %h<24>; .reg .b32 %r<32>; .reg .b32 %w<12>;
+    .reg .f32 %q<4>; .reg .f32 %a<4>; .reg .f32 %f<24>; .reg .f32 %s<3>;
     .reg .b64 %rd<12>;
-
-    mov.u32 %r1, %ctaid.x;        // head h
-    mov.u32 %r2, %tid.x;          // 0..127
-    and.b32 %r3, %r2, 31;         // lane 0..31
-    shr.u32 %r4, %r2, 5;          // warp 0..3
-
-    ld.param.u64 %rd1, [p_q];
-    ld.param.u64 %rd2, [p_kc];
-    ld.param.u64 %rd3, [p_vc];
-    ld.param.u64 %rd4, [p_out];
-    ld.param.u32 %r5, [p_kv_group];
-    ld.param.u32 %r6, [p_kv_dim];
-    ld.param.u32 %r7, [p_seq_len];
-    ld.param.f32 %f0, [p_scale];
-
-    // Load 4 floats of Q[h * 128 + lane * 4] into registers (scaled by attn_scale!)
-    shl.b32 %r8, %r1, 7;          // h * 128
-    shl.b32 %r9, %r3, 2;          // lane * 4
+    // r1: head, r3: lane, r4: warp
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %tid.x;
+    and.b32 %r3, %r2, 31;
+    shr.u32 %r4, %r2, 5;
+    ld.param.u64 %rd1, [p_q]; ld.param.u64 %rd2, [p_kc]; ld.param.u64 %rd3, [p_vc]; ld.param.u64 %rd4, [p_out];
+    ld.param.u32 %r5, [p_kv_group]; ld.param.u32 %r6, [p_kv_dim]; ld.param.u32 %r7, [p_seq_len]; ld.param.f32 %f0, [p_scale];
+    // Lane i holds 4 numbers of the query of this head, times the scale.
+    shl.b32 %r8, %r1, 7;
+    shl.b32 %r9, %r3, 2;
     add.u32 %r10, %r8, %r9;
     mul.wide.u32 %rd5, %r10, 4;
     add.u64 %rd5, %rd1, %rd5;
     ld.global.nc.v4.f32 {%q0, %q1, %q2, %q3}, [%rd5];
-    mul.f32 %q0, %q0, %f0;
-    mul.f32 %q1, %q1, %f0;
-    mul.f32 %q2, %q2, %f0;
-    mul.f32 %q3, %q3, %f0;
-
-    // kv_h_off = (h / kv_group) * 128 + lane * 4
+    mul.f32 %q0, %q0, %f0; mul.f32 %q1, %q1, %f0; mul.f32 %q2, %q2, %f0; mul.f32 %q3, %q3, %f0;
+    // The place of the 4 numbers in one step of the cache
     div.u32 %r11, %r1, %r5;
     shl.b32 %r11, %r11, 7;
     add.u32 %r11, %r11, %r9;
-
-    // Online softmax state per warp: m = -inf, l = 0, a0..a3 = 0
-    mov.f32 %f1, 0fff800000;      // -inf
-    mov.f32 %f2, 0.0;             // l
-    mov.f32 %a0, 0.0;
-    mov.f32 %a1, 0.0;
-    mov.f32 %a2, 0.0;
-    mov.f32 %a3, 0.0;
-
-    mov.u32 %r12, %r4;            // t = warp_id
-    mul.wide.u32 %rd6, %r6, 8;    // stride = 4 * kv_dim * 2 bytes
+    // The softmax of this warp so far: highest score f1, sum f2, values a0..a3
+    mov.f32 %f1, 0fff800000;
+    mov.f32 %f2, 0.0;
+    mov.f32 %a0, 0.0; mov.f32 %a1, 0.0; mov.f32 %a2, 0.0; mov.f32 %a3, 0.0;
+    // Warp w takes the steps w, w + 32, w + 64 ...
+    mov.u32 %r12, %r4;
+    mul.wide.u32 %rd6, %r6, 64;
     mad.lo.u32 %r13, %r12, %r6, %r11;
     mul.wide.u32 %rd7, %r13, 2;
-    add.u64 %rd8, %rd2, %rd7;     // cur k_ptr
-    add.u64 %rd9, %rd3, %rd7;     // cur v_ptr
-
-T_LOOP:
-    setp.ge.u32 %p1, %r12, %r7;
-    @%p1 bra T_DONE;
-
-    ld.global.nc.v2.u32 {%r14, %r15}, [%rd8];
-    mov.b32 {%h0, %h1}, %r14;
-    mov.b32 {%h2, %h3}, %r15;
+    add.u64 %rd8, %rd2, %rd7;
+    add.u64 %rd9, %rd3, %rd7;
+    // Two steps at once. All four loads begin before the first wait.
+U_LOOP:
+    add.u32 %r14, %r12, 32;
+    setp.ge.u32 %p1, %r14, %r7;
+    @%p1 bra T_LOOP;
+    ld.global.nc.v2.u32 {%w0, %w1}, [%rd8];
+    ld.global.nc.v2.u32 {%w2, %w3}, [%rd9];
+    add.u64 %rd8, %rd8, %rd6;
+    add.u64 %rd9, %rd9, %rd6;
+    ld.global.nc.v2.u32 {%w4, %w5}, [%rd8];
+    ld.global.nc.v2.u32 {%w6, %w7}, [%rd9];
+    add.u64 %rd8, %rd8, %rd6;
+    add.u64 %rd9, %rd9, %rd6;
+    mov.b32 {%h0, %h1}, %w0; mov.b32 {%h2, %h3}, %w1;
     cvt.f32.f16 %f3, %h0;
     cvt.f32.f16 %f4, %h1;
     cvt.f32.f16 %f5, %h2;
     cvt.f32.f16 %f6, %h3;
-
-    mul.f32 %f7, %q0, %f3;
-    fma.rn.f32 %f7, %q1, %f4, %f7;
-    fma.rn.f32 %f7, %q2, %f5, %f7;
-    fma.rn.f32 %f7, %q3, %f6, %f7;
-
+    mul.f32 %f7, %q0, %f3; fma.rn.f32 %f7, %q1, %f4, %f7; fma.rn.f32 %f7, %q2, %f5, %f7; fma.rn.f32 %f7, %q3, %f6, %f7;
     shfl.sync.bfly.b32 %f8, %f7, 16, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
-    shfl.sync.bfly.b32 %f8, %f7,  8, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
-    shfl.sync.bfly.b32 %f8, %f7,  4, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
-    shfl.sync.bfly.b32 %f8, %f7,  2, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
-    shfl.sync.bfly.b32 %f8, %f7,  1, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
-
-    // m_new = max(m, score)
-    max.f32 %f9, %f1, %f7;
-    // alpha = (l > 0) ? exp(m - m_new) : 0
-    sub.f32 %f10, %f1, %f9;
-    mul.f32 %f10, %f10, 0f3fb8aa3b;
-    ex2.approx.f32 %f10, %f10;
-    setp.eq.f32 %p2, %f2, 0.0;
-    @%p2 mov.f32 %f10, 0.0;
-    // w = exp(score - m_new)
-    sub.f32 %f11, %f7, %f9;
-    mul.f32 %f11, %f11, 0f3fb8aa3b;
-    ex2.approx.f32 %f11, %f11;
-
-    // l = l * alpha + w, m = m_new
-    fma.rn.f32 %f2, %f2, %f10, %f11;
+    shfl.sync.bfly.b32 %f8, %f7, 8, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 4, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 2, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 1, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    mov.f32 %s0, %f7;
+    mov.b32 {%h8, %h9}, %w4; mov.b32 {%h10, %h11}, %w5;
+    cvt.f32.f16 %f3, %h8;
+    cvt.f32.f16 %f4, %h9;
+    cvt.f32.f16 %f5, %h10;
+    cvt.f32.f16 %f6, %h11;
+    mul.f32 %f7, %q0, %f3; fma.rn.f32 %f7, %q1, %f4, %f7; fma.rn.f32 %f7, %q2, %f5, %f7; fma.rn.f32 %f7, %q3, %f6, %f7;
+    shfl.sync.bfly.b32 %f8, %f7, 16, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 8, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 4, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 2, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 1, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    mov.f32 %s1, %f7;
+    mov.f32 %f9, %f1;
+    max.f32 %f9, %f9, %s0;
+    max.f32 %f9, %f9, %s1;
+    sub.f32 %f10, %f1, %f9; mul.f32 %f10, %f10, 0f3fb8aa3b; ex2.approx.f32 %f10, %f10;
+    setp.eq.f32 %p2, %f2, 0.0; @%p2 mov.f32 %f10, 0.0;
     mov.f32 %f1, %f9;
-
-    ld.global.nc.v2.u32 {%r14, %r15}, [%rd9];
-    mov.b32 {%h4, %h5}, %r14;
-    mov.b32 {%h6, %h7}, %r15;
-    cvt.f32.f16 %f3, %h4;
-    cvt.f32.f16 %f4, %h5;
-    cvt.f32.f16 %f5, %h6;
-    cvt.f32.f16 %f6, %h7;
-
-    mul.f32 %a0, %a0, %f10; fma.rn.f32 %a0, %f11, %f3, %a0;
-    mul.f32 %a1, %a1, %f10; fma.rn.f32 %a1, %f11, %f4, %a1;
-    mul.f32 %a2, %a2, %f10; fma.rn.f32 %a2, %f11, %f5, %a2;
-    mul.f32 %a3, %a3, %f10; fma.rn.f32 %a3, %f11, %f6, %a3;
-
+    mul.f32 %f2, %f2, %f10;
+    mul.f32 %a0, %a0, %f10;
+    mul.f32 %a1, %a1, %f10;
+    mul.f32 %a2, %a2, %f10;
+    mul.f32 %a3, %a3, %f10;
+    sub.f32 %f11, %s0, %f9; mul.f32 %f11, %f11, 0f3fb8aa3b; ex2.approx.f32 %f11, %f11; add.f32 %f2, %f2, %f11;
+    mov.b32 {%h4, %h5}, %w2; mov.b32 {%h6, %h7}, %w3;
+    cvt.f32.f16 %f3, %h4; fma.rn.f32 %a0, %f11, %f3, %a0;
+    cvt.f32.f16 %f4, %h5; fma.rn.f32 %a1, %f11, %f4, %a1;
+    cvt.f32.f16 %f5, %h6; fma.rn.f32 %a2, %f11, %f5, %a2;
+    cvt.f32.f16 %f6, %h7; fma.rn.f32 %a3, %f11, %f6, %a3;
+    sub.f32 %f11, %s1, %f9; mul.f32 %f11, %f11, 0f3fb8aa3b; ex2.approx.f32 %f11, %f11; add.f32 %f2, %f2, %f11;
+    mov.b32 {%h12, %h13}, %w6; mov.b32 {%h14, %h15}, %w7;
+    cvt.f32.f16 %f3, %h12; fma.rn.f32 %a0, %f11, %f3, %a0;
+    cvt.f32.f16 %f4, %h13; fma.rn.f32 %a1, %f11, %f4, %a1;
+    cvt.f32.f16 %f5, %h14; fma.rn.f32 %a2, %f11, %f5, %a2;
+    cvt.f32.f16 %f6, %h15; fma.rn.f32 %a3, %f11, %f6, %a3;
+    add.u32 %r12, %r12, 64;
+    bra U_LOOP;
+    // The last step, if one is left
+T_LOOP:
+    setp.ge.u32 %p1, %r12, %r7;
+    @%p1 bra T_DONE;
+    ld.global.nc.v2.u32 {%w0, %w1}, [%rd8];
+    ld.global.nc.v2.u32 {%w2, %w3}, [%rd9];
     add.u64 %rd8, %rd8, %rd6;
     add.u64 %rd9, %rd9, %rd6;
-    add.u32 %r12, %r12, 4;
+    mov.b32 {%h0, %h1}, %w0; mov.b32 {%h2, %h3}, %w1;
+    cvt.f32.f16 %f3, %h0;
+    cvt.f32.f16 %f4, %h1;
+    cvt.f32.f16 %f5, %h2;
+    cvt.f32.f16 %f6, %h3;
+    mul.f32 %f7, %q0, %f3; fma.rn.f32 %f7, %q1, %f4, %f7; fma.rn.f32 %f7, %q2, %f5, %f7; fma.rn.f32 %f7, %q3, %f6, %f7;
+    shfl.sync.bfly.b32 %f8, %f7, 16, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 8, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 4, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 2, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    shfl.sync.bfly.b32 %f8, %f7, 1, 31, 0xffffffff; add.f32 %f7, %f7, %f8;
+    mov.f32 %s0, %f7;
+    mov.f32 %f9, %f1;
+    max.f32 %f9, %f9, %s0;
+    sub.f32 %f10, %f1, %f9; mul.f32 %f10, %f10, 0f3fb8aa3b; ex2.approx.f32 %f10, %f10;
+    setp.eq.f32 %p2, %f2, 0.0; @%p2 mov.f32 %f10, 0.0;
+    mov.f32 %f1, %f9;
+    mul.f32 %f2, %f2, %f10;
+    mul.f32 %a0, %a0, %f10;
+    mul.f32 %a1, %a1, %f10;
+    mul.f32 %a2, %a2, %f10;
+    mul.f32 %a3, %a3, %f10;
+    sub.f32 %f11, %s0, %f9; mul.f32 %f11, %f11, 0f3fb8aa3b; ex2.approx.f32 %f11, %f11; add.f32 %f2, %f2, %f11;
+    mov.b32 {%h4, %h5}, %w2; mov.b32 {%h6, %h7}, %w3;
+    cvt.f32.f16 %f3, %h4; fma.rn.f32 %a0, %f11, %f3, %a0;
+    cvt.f32.f16 %f4, %h5; fma.rn.f32 %a1, %f11, %f4, %a1;
+    cvt.f32.f16 %f5, %h6; fma.rn.f32 %a2, %f11, %f5, %a2;
+    cvt.f32.f16 %f6, %h7; fma.rn.f32 %a3, %f11, %f6, %a3;
+    add.u32 %r12, %r12, 32;
     bra T_LOOP;
-
 T_DONE:
-    // Store each warp's (m, l, acc[128]) into shared memory.
+    // Each warp puts its softmax into the shared memory.
     setp.eq.u32 %p2, %r3, 0;
     @!%p2 bra SKIP_ML;
     shl.b32 %r13, %r4, 2;
-    mov.u32 %r14, sm_m;
-    add.u32 %r14, %r14, %r13;
-    st.shared.f32 [%r14], %f1;
-    mov.u32 %r14, sm_l;
-    add.u32 %r14, %r14, %r13;
-    st.shared.f32 [%r14], %f2;
+    mov.u32 %r14, sm_m; add.u32 %r14, %r14, %r13; st.shared.f32 [%r14], %f1;
+    mov.u32 %r14, sm_l; add.u32 %r14, %r14, %r13; st.shared.f32 [%r14], %f2;
 SKIP_ML:
-    // sm_acc[warp * 128 + lane * 4]
-    shl.b32 %r13, %r4, 7;
-    add.u32 %r13, %r13, %r9;
-    shl.b32 %r13, %r13, 2;
-    mov.u32 %r14, sm_acc;
-    add.u32 %r14, %r14, %r13;
+    shl.b32 %r13, %r4, 7; add.u32 %r13, %r13, %r9; shl.b32 %r13, %r13, 2;
+    mov.u32 %r14, sm_acc; add.u32 %r14, %r14, %r13;
     st.shared.v4.f32 [%r14], {%a0, %a1, %a2, %a3};
     bar.sync 0;
-
-    // Warp 0 merges all 4 warps and writes out[h * 128 + lane * 4]
     setp.eq.u32 %p2, %r4, 0;
     @!%p2 bra EXIT;
-
-    ld.shared.f32 %f3, [sm_m+0];
-    ld.shared.f32 %f4, [sm_m+4];
-    ld.shared.f32 %f5, [sm_m+8];
-    ld.shared.f32 %f6, [sm_m+12];
-    max.f32 %f7, %f3, %f4;
-    max.f32 %f8, %f5, %f6;
-    max.f32 %f7, %f7, %f8;        // global m
-
-    ld.shared.f32 %f12, [sm_l+0];
-    ld.shared.f32 %f13, [sm_l+4];
-    ld.shared.f32 %f14, [sm_l+8];
-    ld.shared.f32 %f15, [sm_l+12];
-
+    // Warp 0 joins them. Only warps with a step count.
+    min.u32 %r15, %r7, 32;
+    // The highest maximum of all warps
+    mov.f32 %f7, 0fff800000;
+    mov.u32 %r16, 0; mov.u32 %r17, sm_m;
+M_LOOP:
+    ld.shared.f32 %f3, [%r17]; max.f32 %f7, %f7, %f3;
+    add.u32 %r17, %r17, 4; add.u32 %r16, %r16, 1;
+    setp.lt.u32 %p3, %r16, %r15; @%p3 bra M_LOOP;
+    mov.f32 %f16, 0.0; mov.f32 %a0, 0.0; mov.f32 %a1, 0.0; mov.f32 %a2, 0.0; mov.f32 %a3, 0.0;
+    mov.u32 %r16, 0; mov.u32 %r17, sm_m; mov.u32 %r18, sm_l;
+    shl.b32 %r13, %r9, 2; mov.u32 %r14, sm_acc; add.u32 %r14, %r14, %r13;
+A_LOOP:
+    ld.shared.f32 %f3, [%r17]; ld.shared.f32 %f4, [%r18]; ld.shared.v4.f32 {%f12, %f13, %f14, %f15}, [%r14];
     sub.f32 %f3, %f3, %f7; mul.f32 %f3, %f3, 0f3fb8aa3b; ex2.approx.f32 %f3, %f3;
-    setp.eq.f32 %p3, %f12, 0.0; @%p3 mov.f32 %f3, 0.0;
-    sub.f32 %f4, %f4, %f7; mul.f32 %f4, %f4, 0f3fb8aa3b; ex2.approx.f32 %f4, %f4;
-    setp.eq.f32 %p3, %f13, 0.0; @%p3 mov.f32 %f4, 0.0;
-    sub.f32 %f5, %f5, %f7; mul.f32 %f5, %f5, 0f3fb8aa3b; ex2.approx.f32 %f5, %f5;
-    setp.eq.f32 %p3, %f14, 0.0; @%p3 mov.f32 %f5, 0.0;
-    sub.f32 %f6, %f6, %f7; mul.f32 %f6, %f6, 0f3fb8aa3b; ex2.approx.f32 %f6, %f6;
-    setp.eq.f32 %p3, %f15, 0.0; @%p3 mov.f32 %f6, 0.0;
-
-    mul.f32 %f16, %f12, %f3;
-    fma.rn.f32 %f16, %f13, %f4, %f16;
-    fma.rn.f32 %f16, %f14, %f5, %f16;
-    fma.rn.f32 %f16, %f15, %f6, %f16; // total l
+    fma.rn.f32 %f16, %f4, %f3, %f16;
+    fma.rn.f32 %a0, %f12, %f3, %a0; fma.rn.f32 %a1, %f13, %f3, %a1; fma.rn.f32 %a2, %f14, %f3, %a2; fma.rn.f32 %a3, %f15, %f3, %a3;
+    add.u32 %r17, %r17, 4; add.u32 %r18, %r18, 4; add.u32 %r14, %r14, 512; add.u32 %r16, %r16, 1;
+    setp.lt.u32 %p3, %r16, %r15; @%p3 bra A_LOOP;
     rcp.rn.f32 %f17, %f16;
     setp.eq.f32 %p3, %f16, 0.0; @%p3 mov.f32 %f17, 0.0;
-
-    // a0..a3 currently hold warp 0's accumulator
-    mul.f32 %a0, %a0, %f3;
-    mul.f32 %a1, %a1, %f3;
-    mul.f32 %a2, %a2, %f3;
-    mul.f32 %a3, %a3, %f3;
-
-    shl.b32 %r13, %r9, 2;
-    mov.u32 %r14, sm_acc;
-    add.u32 %r14, %r14, %r13;
-    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%r14+512];
-    fma.rn.f32 %a0, %q0, %f4, %a0;
-    fma.rn.f32 %a1, %q1, %f4, %a1;
-    fma.rn.f32 %a2, %q2, %f4, %a2;
-    fma.rn.f32 %a3, %q3, %f4, %a3;
-
-    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%r14+1024];
-    fma.rn.f32 %a0, %q0, %f5, %a0;
-    fma.rn.f32 %a1, %q1, %f5, %a1;
-    fma.rn.f32 %a2, %q2, %f5, %a2;
-    fma.rn.f32 %a3, %q3, %f5, %a3;
-
-    ld.shared.v4.f32 {%q0, %q1, %q2, %q3}, [%r14+1536];
-    fma.rn.f32 %a0, %q0, %f6, %a0;
-    fma.rn.f32 %a1, %q1, %f6, %a1;
-    fma.rn.f32 %a2, %q2, %f6, %a2;
-    fma.rn.f32 %a3, %q3, %f6, %a3;
-
-    mul.f32 %a0, %a0, %f17;
-    mul.f32 %a1, %a1, %f17;
-    mul.f32 %a2, %a2, %f17;
-    mul.f32 %a3, %a3, %f17;
-
-    mul.wide.u32 %rd10, %r10, 4;
-    add.u64 %rd10, %rd4, %rd10;
+    mul.f32 %a0, %a0, %f17; mul.f32 %a1, %a1, %f17; mul.f32 %a2, %a2, %f17; mul.f32 %a3, %a3, %f17;
+    mul.wide.u32 %rd10, %r10, 4; add.u64 %rd10, %rd4, %rd10;
     st.global.v4.f32 [%rd10], {%a0, %a1, %a2, %a3};
 EXIT:
     ret;
@@ -1275,8 +1242,8 @@ def verify_and_bench_cuda(elf: bytes) -> None:
     assert sw_err < 0.08, f"swiglu err={sw_err}"
     print(f"[OK] swiglu_quant_q8_0 (max dequant err={sw_err:.5f})")
 
-    # rope_kv_store_f16 + gqa_attn_f16_hd128 (seq_len=37)
-    nh, nkvh, hd, seq_len = 16, 2, 128, 37
+    # rope_kv_store_f16 + gqa_attn_f16_hd128
+    nh, nkvh, hd, seq_len = 16, 2, 128, 101
     kv_dim = nkvh * hd
     half = hd // 2
     cos_tbl = [math.cos(p / (5000000.0 ** (2 * i / hd))) for p in range(seq_len) for i in range(half)]
@@ -1326,25 +1293,27 @@ def verify_and_bench_cuda(elf: bytes) -> None:
         ref_kc.append([struct.unpack("<e", struct.pack("<e", x))[0] for x in kr])
         ref_vc.append([struct.unpack("<e", struct.pack("<e", x))[0] for x in hv])
     scale = 1.0 / math.sqrt(hd)
-    launch(
-        get_fn("gqa_attn_f16_hd128"), nh, 128,
-        dq, dkc, dvc, daout,
-        ctypes.c_uint32(nh // nkvh), ctypes.c_uint32(kv_dim),
-        ctypes.c_uint32(seq_len), ctypes.c_float(scale),
-    )
-    chk(cu.cuCtxSynchronize(), "gqa_attn")
-    got_aout = struct.unpack(f"<{nh*hd}f", d2h(daout, nh * hd * 4))
     max_aerr = 0.0
-    for h in range(nh):
-        kvh = h // (nh // nkvh)
-        qh = last_q_rot[h * hd : (h + 1) * hd]
-        sc = [sum(qh[j] * ref_kc[t][kvh * hd + j] for j in range(hd)) * scale for t in range(seq_len)]
-        mx = max(sc)
-        ex = [math.exp(s - mx) for s in sc]
-        inv = 1.0 / sum(ex)
-        for j in range(hd):
-            rv = sum(ex[t] * inv * ref_vc[t][kvh * hd + j] for t in range(seq_len))
-            max_aerr = max(max_aerr, abs(got_aout[h * hd + j] - rv))
+    # One step, a block of warps with and without a rest, and two steps of a warp at once
+    for steps in (1, 31, 32, 33, 64, 65, seq_len):
+        launch(
+            get_fn("gqa_attn_f16_hd128"), nh, 1024,
+            dq, dkc, dvc, daout,
+            ctypes.c_uint32(nh // nkvh), ctypes.c_uint32(kv_dim),
+            ctypes.c_uint32(steps), ctypes.c_float(scale),
+        )
+        chk(cu.cuCtxSynchronize(), "gqa_attn")
+        got_aout = struct.unpack(f"<{nh*hd}f", d2h(daout, nh * hd * 4))
+        for h in range(nh):
+            kvh = h // (nh // nkvh)
+            qh = last_q_rot[h * hd : (h + 1) * hd]
+            sc = [sum(qh[j] * ref_kc[t][kvh * hd + j] for j in range(hd)) * scale for t in range(steps)]
+            mx = max(sc)
+            ex = [math.exp(s - mx) for s in sc]
+            inv = 1.0 / sum(ex)
+            for j in range(hd):
+                rv = sum(ex[t] * inv * ref_vc[t][kvh * hd + j] for t in range(steps))
+                max_aerr = max(max_aerr, abs(got_aout[h * hd + j] - rv))
     assert max_aerr < 2e-3, f"gqa_attn err={max_aerr}"
     print(f"[OK] rope_kv_store_f16 + gqa_attn_f16_hd128 (max err={max_aerr:.2e})")
 
@@ -1360,6 +1329,22 @@ def verify_and_bench_cuda(elf: bytes) -> None:
     got_i, = struct.unpack("<I", d2h(di, 4))
     assert got_i == 98765, f"argmax got {got_i}"
     print("[OK] argmax_f32")
+
+    # The attention of all 42 layers for one token late in an answer
+    d_long = [dalloc(4096 * kv_dim * 2) for _ in range(2)]
+    for steps in (512, 2048, 4096):
+        best = float("inf")
+        for _ in range(4):
+            chk(cu.cuCtxSynchronize(), "attn bench")
+            t0 = time.perf_counter()
+            for _ in range(42):
+                launch(
+                    get_fn("gqa_attn_f16_hd128"), nh, 1024, dq, d_long[0], d_long[1], daout,
+                    ctypes.c_uint32(nh // nkvh), ctypes.c_uint32(kv_dim), ctypes.c_uint32(steps), ctypes.c_float(scale),
+                )
+            chk(cu.cuCtxSynchronize(), "attn bench")
+            best = min(best, time.perf_counter() - t0)
+        print(f"[BENCH] gqa_attn_f16_hd128 with {steps} tokens, 42 layers: {best * 1e3:.2f} ms")
 
     # Quick bandwidth benchmark on RTX 2070 (bw_read 256 MiB & matvec_q8_0_dp4a 130560x2048 = 284 MB!)
     bw_bytes = 256 << 20

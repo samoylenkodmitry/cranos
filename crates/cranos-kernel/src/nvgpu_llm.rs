@@ -1098,7 +1098,7 @@ impl DenseUploadJob {
                 &nvgpu_kernels::K_GQA_ATTN_F16_HD128,
                 ks.gqa_attn_f16_hd128,
                 nh as u32,
-                128,
+                1024,
                 &ap,
             );
             attn_seq_offs.push(gb.param_byte_off(aslot, 40));

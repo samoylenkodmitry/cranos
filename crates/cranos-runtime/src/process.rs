@@ -52,7 +52,7 @@ pub fn image(bytes: &[u8]) -> Result<elf::Image, String> {
             .start
             .checked_add(segment.len as u64)
             .ok_or("application address overflow")?;
-        if segment.start % 4096 != 0 || segment.start < next || end > IMAGE_END {
+        if !segment.start.is_multiple_of(4096) || segment.start < next || end > IMAGE_END {
             return Err("overlapping, unaligned or out-of-range segment".into());
         }
         if segment.executable
@@ -68,8 +68,8 @@ pub fn image(bytes: &[u8]) -> Result<elf::Image, String> {
     Ok(image)
 }
 
-/// An opt-in frame type enables keyboard and resize events. Existing fixed
-/// producers keep the original type and receive pointer events only.
+// An opt-in frame type enables keyboard and resize events. Existing fixed
+// producers keep the original type and receive pointer events only.
 const ADAPTIVE: u64 = 0x4352_0002_0000_0000;
 pub const fn window_reply(width: u32, height: u32) -> u64 {
     ADAPTIVE | ((width as u64) << 16) | height as u64
@@ -84,8 +84,8 @@ pub fn window_size(reply: u64) -> Option<(u32, u32, usize, bool)> {
     Some((w, h, n, adaptive))
 }
 
-/// The next frame request expires when the view closes. A later window_reply
-/// stops animation without changing the window's input capabilities.
+// The next frame request expires when the view closes. A later window_reply
+// stops animation without changing the window's input capabilities.
 const ANIMATED: u64 = 0x4352_0003_0000_0000;
 pub const fn animation_reply(width: u32, height: u32) -> u64 {
     ANIMATED | ((width as u64) << 16) | height as u64

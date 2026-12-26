@@ -4,7 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// The oldest panel leaves when a computer loses more programs than this.
+// The oldest panel leaves when a computer loses more programs than this.
 const MAX_PANELS: usize = 4;
 
 /// What the desktop knows about the end of a program.
@@ -60,17 +60,62 @@ pub struct Panels<P> {
 
 impl<P: PartialEq> Panels<P> {
     pub const fn new() -> Self {
-        Self { panels: Vec::new(), last_id: 0 }
+        Self {
+            panels: Vec::new(),
+            last_id: 0,
+        }
+    }
+
+    /// Replaces any existing panel for `(name, program)` or evicts the oldest once at capacity,
+    /// reusing existing `String` buffers in place when available.
+    pub fn add_borrowed(&mut self, name: &str, program: Option<P>, closed_home: Option<&str>) {
+        self.last_id += 1;
+        let id = self.last_id;
+        let reuse_idx = self
+            .panels
+            .iter()
+            .position(|panel| panel.name == name && panel.program == program)
+            .or_else(|| (self.panels.len() == MAX_PANELS).then_some(0));
+        if let Some(idx) = reuse_idx {
+            let mut panel = self.panels.remove(idx);
+            panel.id = id;
+            panel.name.clear();
+            panel.name.push_str(name);
+            panel.program = program;
+            match (&mut panel.closed_home, closed_home) {
+                (Some(dst), Some(src)) => {
+                    dst.clear();
+                    dst.push_str(src);
+                }
+                (dst, src) => {
+                    *dst = src.map(String::from);
+                }
+            }
+            self.panels.push(panel);
+        } else {
+            self.panels.push(Panel {
+                id,
+                name: String::from(name),
+                program,
+                closed_home: closed_home.map(String::from),
+            });
+        }
     }
 
     /// A second end of the same program takes the place of the first one.
     pub fn add(&mut self, name: String, program: Option<P>, closed_home: Option<String>) {
-        self.panels.retain(|panel| panel.name != name || panel.program != program);
+        self.panels
+            .retain(|panel| panel.name != name || panel.program != program);
         if self.panels.len() == MAX_PANELS {
             self.panels.remove(0);
         }
         self.last_id += 1;
-        self.panels.push(Panel { id: self.last_id, name, program, closed_home });
+        self.panels.push(Panel {
+            id: self.last_id,
+            name,
+            program,
+            closed_home,
+        });
     }
 
     pub fn take(&mut self, id: u64) -> Option<Panel<P>> {

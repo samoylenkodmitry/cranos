@@ -1,7 +1,7 @@
+#![forbid(unsafe_code)]
 //! Boot-time model selection, inference profile, fallback policy, readiness milestones,
 //! and queued/cancellable first-prompt state.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -129,12 +129,14 @@ fn parse_bool_flag(raw: &str) -> Result<bool, &'static str> {
     }
 }
 
-/// Parses `MODEL.CFG` bytes into `(model_path, BootProfile)`.
+/// Parses `MODEL.CFG` bytes into borrowed `(model_path, BootProfile)` without allocating.
 ///
 /// Accepts either a single bare model path line (legacy format) or newline-separated `key=value`
 /// entries (`model`, `backend`, `fallback`, `thinking`, `tools`, `open_chat`), rejecting empty,
 /// oversized, non-UTF-8, duplicate, or unknown entries.
-pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'static str> {
+pub fn parse_model_cfg_ref<'a>(
+    bytes: &'a [u8],
+) -> Result<(Option<&'a str>, BootProfile), &'static str> {
     if bytes.len() > 1024 {
         return Err("Expected one model path in MODEL.CFG");
     }
@@ -146,7 +148,7 @@ pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'
         return Err("Expected one model path in MODEL.CFG");
     }
 
-    let mut model: Option<String> = None;
+    let mut model: Option<&'a str> = None;
     let mut profile = BootProfile::new();
     let mut saw_backend = false;
     let mut saw_fallback = false;
@@ -169,7 +171,7 @@ pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'
                     if model.is_some() || val.is_empty() {
                         return Err("Expected one model path in MODEL.CFG");
                     }
-                    model = Some(String::from(val));
+                    model = Some(val);
                 }
                 "backend" => {
                     if saw_backend {
@@ -212,7 +214,7 @@ pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'
             if model.is_some() {
                 return Err("Expected one model path in MODEL.CFG");
             }
-            model = Some(String::from(line));
+            model = Some(line);
         }
     }
 
@@ -220,6 +222,16 @@ pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'
         return Err("Expected one model path in MODEL.CFG");
     }
     Ok((model, profile))
+}
+
+/// Parses `MODEL.CFG` bytes into `(model_path, BootProfile)`.
+///
+/// Accepts either a single bare model path line (legacy format) or newline-separated `key=value`
+/// entries (`model`, `backend`, `fallback`, `thinking`, `tools`, `open_chat`), rejecting empty,
+/// oversized, non-UTF-8, duplicate, or unknown entries.
+pub fn parse_model_cfg(bytes: &[u8]) -> Result<(Option<String>, BootProfile), &'static str> {
+    let (model, profile) = parse_model_cfg_ref(bytes)?;
+    Ok((model.map(String::from), profile))
 }
 
 /// Resolves boot-time model activation from firmware preload, optional `MODEL.CFG`, and exact
@@ -231,7 +243,7 @@ pub fn resolve_boot_config(
 ) -> Result<BootModelPlan, &'static str> {
     if preloaded {
         let profile = match config {
-            Some(bytes) => parse_model_cfg(bytes)?.1,
+            Some(bytes) => parse_model_cfg_ref(bytes)?.1,
             None => BootProfile::new(),
         };
         return Ok(BootModelPlan::Preloaded(profile));
@@ -239,7 +251,7 @@ pub fn resolve_boot_config(
     let Some(bytes) = config else {
         return Ok(BootModelPlan::Manual);
     };
-    let (model, profile) = parse_model_cfg(bytes)?;
+    let (model, profile) = parse_model_cfg_ref(bytes)?;
     let Some(path) = model else {
         return Err("Expected one model path in MODEL.CFG");
     };
@@ -322,6 +334,20 @@ impl BootMilestones {
     pub fn mark_recovery(&mut self, reason: impl Into<String>, cancelled: bool) {
         self.load_cancelled = cancelled;
         self.recovery_reason = Some(reason.into());
+    }
+
+    /// Records a boot/load recovery or cancellation reason reusing any existing string buffer.
+    pub fn mark_recovery_str(&mut self, reason: &str, cancelled: bool) {
+        self.load_cancelled = cancelled;
+        match &mut self.recovery_reason {
+            Some(buf) => {
+                buf.clear();
+                buf.push_str(reason);
+            }
+            None => {
+                self.recovery_reason = Some(String::from(reason));
+            }
+        }
     }
 }
 
@@ -463,6 +489,11 @@ fn diff_checked(start: Option<u64>, end: Option<u64>) -> Option<u64> {
 
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
+    if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     for ch in s.chars() {
         match ch {
             '"' => out.push_str("\\\""),
@@ -477,8 +508,13 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn opt_u64_json(v: Option<u64>) -> String {
-    v.map_or_else(|| String::from("null"), |n| format!("{n}"))
+fn write_opt_u64(out: &mut String, v: Option<u64>) {
+    match v {
+        Some(n) => {
+            let _ = write!(out, "{n}");
+        }
+        None => out.push_str("null"),
+    }
 }
 
 fn opt_bool_json(v: Option<bool>) -> &'static str {
@@ -489,15 +525,286 @@ fn opt_bool_json(v: Option<bool>) -> &'static str {
     }
 }
 
+fn write_phase_json(out: &mut String, first: &mut bool, name: &str, at_us: u64, delta_us: u64) {
+    if !*first {
+        out.push(',');
+    }
+    *first = false;
+    out.push_str("{\"name\":");
+    push_json_str(out, name);
+    let _ = write!(out, ",\"at_us\":{at_us},\"delta_us\":{delta_us}}}");
+}
+
+struct TraceMetrics {
+    uefi_gop_us: Option<u64>,
+    uefi_esp_us: Option<u64>,
+    uefi_kernel_load_us: Option<u64>,
+    uefi_paging_us: Option<u64>,
+    uefi_exit_us: Option<u64>,
+    kernel_entry_us: u64,
+    uefi_to_first_frame_ms: Option<u64>,
+    within_1500ms_target: Option<bool>,
+    milestones: ColdBootMilestones,
+    stage_durations_us: StageDurationsUs,
+}
+
+fn compute_trace_metrics(raw: &RawBootTrace) -> TraceMetrics {
+    let base = raw.base_tsc;
+    let hz = raw.tsc_hz.max(1);
+    let to_us = |tsc: u64| elapsed_us(base, tsc, hz);
+    let opt_us = |tsc: Option<u64>| tsc.and_then(|t| elapsed_us(base, t, hz));
+
+    let (uefi_gop_us, uefi_esp_us, uefi_kernel_load_us, uefi_paging_us, uefi_exit_us) =
+        if let Some(u) = raw.uefi_timing.filter(|_| raw.has_efi_handoff) {
+            (
+                to_us(u.gop),
+                to_us(u.esp),
+                to_us(u.kernel),
+                to_us(u.paging),
+                to_us(u.exit),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
+
+    let kernel_entry_us = to_us(raw.kernel_entry_tsc).unwrap_or(0);
+    let mut smp_ready_us = None;
+    let mut first_desktop_frame_us = None;
+    let mut ready_us = None;
+
+    for &(name, tsc) in &raw.phases {
+        let Some(us) = to_us(tsc) else { continue };
+        match name {
+            "smp" if smp_ready_us.is_none() => smp_ready_us = Some(us),
+            "frame" if first_desktop_frame_us.is_none() => first_desktop_frame_us = Some(us),
+            "ready" if ready_us.is_none() => ready_us = Some(us),
+            _ => {}
+        }
+    }
+
+    let efi_entry_us = raw.has_efi_handoff.then_some(0);
+    let nic_link_us = opt_us(raw.nic_link_tsc);
+    let ipv4_ready_us = opt_us(raw.ipv4_ready_tsc);
+    let dhcp_ready_us = opt_us(raw.dhcp_ready_tsc);
+    let dns_configured_us = opt_us(raw.dns_configured_tsc);
+    let dns_resolved_us = opt_us(raw.dns_resolved_tsc);
+    let dns_ready_us = dns_resolved_us.or(dns_configured_us);
+    let snapshot_store_ready_us = opt_us(raw.snapshot_store_ready_tsc);
+    let snapshot_ready_us = opt_us(raw.snapshot_ready_tsc);
+    let zygote_ready_us = opt_us(raw.zygote_ready_tsc);
+    let first_app_pixel_us = opt_us(raw.first_app_pixel_tsc);
+
+    let milestones = ColdBootMilestones {
+        efi_entry_us,
+        uefi_gop_us,
+        uefi_esp_us,
+        uefi_kernel_load_us,
+        uefi_paging_us,
+        uefi_exit_us,
+        kernel_entry_us,
+        smp_ready_us,
+        first_desktop_frame_us,
+        nic_link_us,
+        ipv4_ready_us,
+        dhcp_ready_us,
+        dns_configured_us,
+        dns_resolved_us,
+        dns_ready_us,
+        snapshot_store_ready_us,
+        snapshot_ready_us,
+        zygote_ready_us,
+        first_app_pixel_us,
+        ready_us,
+    };
+
+    let stage_durations_us = StageDurationsUs {
+        efi_total_us: diff_checked(efi_entry_us, uefi_exit_us),
+        uefi_to_kernel_entry_us: diff_checked(uefi_exit_us, Some(kernel_entry_us)),
+        kernel_to_smp_us: diff_checked(Some(kernel_entry_us), smp_ready_us),
+        smp_to_first_desktop_frame_us: diff_checked(smp_ready_us, first_desktop_frame_us),
+        efi_to_first_desktop_frame_us: diff_checked(efi_entry_us, first_desktop_frame_us),
+        nic_link_to_dhcp_us: diff_checked(nic_link_us, dhcp_ready_us),
+        efi_to_snapshot_ready_us: diff_checked(efi_entry_us, snapshot_ready_us),
+        efi_to_zygote_ready_us: diff_checked(efi_entry_us, zygote_ready_us),
+        efi_to_first_app_pixel_us: diff_checked(efi_entry_us, first_app_pixel_us),
+    };
+
+    let uefi_to_first_frame_ms = if raw.has_efi_handoff {
+        first_desktop_frame_us.map(|us| us / 1000)
+    } else {
+        None
+    };
+    let within_1500ms_target = uefi_to_first_frame_ms.map(|ms| ms < COLD_BOOT_TARGET_MS);
+
+    TraceMetrics {
+        uefi_gop_us,
+        uefi_esp_us,
+        uefi_kernel_load_us,
+        uefi_paging_us,
+        uefi_exit_us,
+        kernel_entry_us,
+        uefi_to_first_frame_ms,
+        within_1500ms_target,
+        milestones,
+        stage_durations_us,
+    }
+}
+
+struct TraceJsonHeader<'a> {
+    clock_source: &'a str,
+    tsc_hz: u64,
+    has_efi_handoff: bool,
+    target_first_pixel_ms: u64,
+    uefi_to_first_frame_ms: Option<u64>,
+    within_1500ms_target: Option<bool>,
+    snapshot_label: Option<&'a str>,
+    milestones: &'a ColdBootMilestones,
+    stage_durations_us: &'a StageDurationsUs,
+}
+
+fn write_trace_prefix_json(out: &mut String, header: &TraceJsonHeader<'_>) {
+    out.push_str("{\"clock_source\":");
+    push_json_str(out, header.clock_source);
+    let _ = write!(
+        out,
+        ",\"tsc_hz\":{},\"has_efi_handoff\":{},\"target_first_pixel_ms\":{},\"uefi_to_first_frame_ms\":",
+        header.tsc_hz, header.has_efi_handoff, header.target_first_pixel_ms,
+    );
+    write_opt_u64(out, header.uefi_to_first_frame_ms);
+    let _ = write!(
+        out,
+        ",\"within_1500ms_target\":{},\"snapshot_label\":",
+        opt_bool_json(header.within_1500ms_target),
+    );
+    match header.snapshot_label {
+        Some(label) => push_json_str(out, label),
+        None => out.push_str("null"),
+    }
+
+    let m = header.milestones;
+    let d = header.stage_durations_us;
+    out.push_str(",\"milestones\":{\"efi_entry_us\":");
+    write_opt_u64(out, m.efi_entry_us);
+    out.push_str(",\"uefi_gop_us\":");
+    write_opt_u64(out, m.uefi_gop_us);
+    out.push_str(",\"uefi_esp_us\":");
+    write_opt_u64(out, m.uefi_esp_us);
+    out.push_str(",\"uefi_kernel_load_us\":");
+    write_opt_u64(out, m.uefi_kernel_load_us);
+    out.push_str(",\"uefi_paging_us\":");
+    write_opt_u64(out, m.uefi_paging_us);
+    out.push_str(",\"uefi_exit_us\":");
+    write_opt_u64(out, m.uefi_exit_us);
+    let _ = write!(out, ",\"kernel_entry_us\":{}", m.kernel_entry_us);
+    out.push_str(",\"smp_ready_us\":");
+    write_opt_u64(out, m.smp_ready_us);
+    out.push_str(",\"first_desktop_frame_us\":");
+    write_opt_u64(out, m.first_desktop_frame_us);
+    out.push_str(",\"nic_link_us\":");
+    write_opt_u64(out, m.nic_link_us);
+    out.push_str(",\"ipv4_ready_us\":");
+    write_opt_u64(out, m.ipv4_ready_us);
+    out.push_str(",\"dhcp_ready_us\":");
+    write_opt_u64(out, m.dhcp_ready_us);
+    out.push_str(",\"dns_configured_us\":");
+    write_opt_u64(out, m.dns_configured_us);
+    out.push_str(",\"dns_resolved_us\":");
+    write_opt_u64(out, m.dns_resolved_us);
+    out.push_str(",\"dns_ready_us\":");
+    write_opt_u64(out, m.dns_ready_us);
+    out.push_str(",\"snapshot_store_ready_us\":");
+    write_opt_u64(out, m.snapshot_store_ready_us);
+    out.push_str(",\"snapshot_ready_us\":");
+    write_opt_u64(out, m.snapshot_ready_us);
+    out.push_str(",\"zygote_ready_us\":");
+    write_opt_u64(out, m.zygote_ready_us);
+    out.push_str(",\"first_app_pixel_us\":");
+    write_opt_u64(out, m.first_app_pixel_us);
+    out.push_str(",\"ready_us\":");
+    write_opt_u64(out, m.ready_us);
+
+    out.push_str("},\"stage_durations_us\":{\"efi_total_us\":");
+    write_opt_u64(out, d.efi_total_us);
+    out.push_str(",\"uefi_to_kernel_entry_us\":");
+    write_opt_u64(out, d.uefi_to_kernel_entry_us);
+    out.push_str(",\"kernel_to_smp_us\":");
+    write_opt_u64(out, d.kernel_to_smp_us);
+    out.push_str(",\"smp_to_first_desktop_frame_us\":");
+    write_opt_u64(out, d.smp_to_first_desktop_frame_us);
+    out.push_str(",\"efi_to_first_desktop_frame_us\":");
+    write_opt_u64(out, d.efi_to_first_desktop_frame_us);
+    out.push_str(",\"nic_link_to_dhcp_us\":");
+    write_opt_u64(out, d.nic_link_to_dhcp_us);
+    out.push_str(",\"efi_to_snapshot_ready_us\":");
+    write_opt_u64(out, d.efi_to_snapshot_ready_us);
+    out.push_str(",\"efi_to_zygote_ready_us\":");
+    write_opt_u64(out, d.efi_to_zygote_ready_us);
+    out.push_str(",\"efi_to_first_app_pixel_us\":");
+    write_opt_u64(out, d.efi_to_first_app_pixel_us);
+    out.push_str("},\"phases\":[");
+}
+
+impl RawBootTrace {
+    /// Streams `/boot/trace` JSON directly from raw timestamps into `out` with zero intermediate allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        let metrics = compute_trace_metrics(self);
+        out.clear();
+        out.reserve(1536 + self.phases.len() * 48);
+        write_trace_prefix_json(
+            out,
+            &TraceJsonHeader {
+                clock_source: &self.clock_source,
+                tsc_hz: self.tsc_hz,
+                has_efi_handoff: self.has_efi_handoff,
+                target_first_pixel_ms: COLD_BOOT_TARGET_MS,
+                uefi_to_first_frame_ms: metrics.uefi_to_first_frame_ms,
+                within_1500ms_target: metrics.within_1500ms_target,
+                snapshot_label: self.snapshot_label.as_deref(),
+                milestones: &metrics.milestones,
+                stage_durations_us: &metrics.stage_durations_us,
+            },
+        );
+
+        let base = self.base_tsc;
+        let hz = self.tsc_hz.max(1);
+        let mut prev_us = 0u64;
+        let mut first = true;
+        let mut emit_phase = |name: &str, at_us: u64| {
+            let monotonic_at = at_us.max(prev_us);
+            let delta_us = monotonic_at - prev_us;
+            prev_us = monotonic_at;
+            write_phase_json(out, &mut first, name, monotonic_at, delta_us);
+        };
+
+        for (name, val) in [
+            ("uefi_gop", metrics.uefi_gop_us),
+            ("uefi_esp", metrics.uefi_esp_us),
+            ("uefi_kernel", metrics.uefi_kernel_load_us),
+            ("uefi_paging", metrics.uefi_paging_us),
+            ("uefi_exit", metrics.uefi_exit_us),
+        ] {
+            if let Some(v) = val {
+                emit_phase(name, v);
+            }
+        }
+        emit_phase("entry", metrics.kernel_entry_us);
+        for &(name, tsc) in &self.phases {
+            let Some(us) = elapsed_us(base, tsc, hz) else {
+                continue;
+            };
+            emit_phase(name, us);
+        }
+        out.push_str("]}\n");
+    }
+}
+
 impl ColdBootTrace {
     /// Converts raw TSC marks into calibrated microsecond stages, milestone breakdowns, and deltas.
     pub fn from_raw(raw: &RawBootTrace) -> Self {
+        let metrics = compute_trace_metrics(raw);
         let base = raw.base_tsc;
         let hz = raw.tsc_hz.max(1);
-        let to_us = |tsc: u64| elapsed_us(base, tsc, hz);
-        let opt_us = |tsc: Option<u64>| tsc.and_then(|t| elapsed_us(base, t, hz));
-
-        let mut phases = Vec::new();
+        let mut phases = Vec::with_capacity(raw.phases.len() + 6);
         let mut prev_us = 0u64;
         let mut push_phase = |name: &str, at_us: u64| {
             let monotonic_at = at_us.max(prev_us);
@@ -510,182 +817,68 @@ impl ColdBootTrace {
             });
         };
 
-        let (uefi_gop_us, uefi_esp_us, uefi_kernel_load_us, uefi_paging_us, uefi_exit_us) =
-            if let Some(u) = raw.uefi_timing.filter(|_| raw.has_efi_handoff) {
-                let gop = to_us(u.gop);
-                let esp = to_us(u.esp);
-                let kernel = to_us(u.kernel);
-                let paging = to_us(u.paging);
-                let exit = to_us(u.exit);
-                for (name, val) in [
-                    ("uefi_gop", gop),
-                    ("uefi_esp", esp),
-                    ("uefi_kernel", kernel),
-                    ("uefi_paging", paging),
-                    ("uefi_exit", exit),
-                ] {
-                    if let Some(v) = val {
-                        push_phase(name, v);
-                    }
-                }
-                (gop, esp, kernel, paging, exit)
-            } else {
-                (None, None, None, None, None)
-            };
-
-        let kernel_entry_us = to_us(raw.kernel_entry_tsc).unwrap_or(0);
-        push_phase("entry", kernel_entry_us);
-
-        let mut smp_ready_us = None;
-        let mut first_desktop_frame_us = None;
-        let mut ready_us = None;
-
-        for &(name, tsc) in &raw.phases {
-            let Some(us) = to_us(tsc) else { continue };
-            push_phase(name, us);
-            match name {
-                "smp" if smp_ready_us.is_none() => smp_ready_us = Some(us),
-                "frame" if first_desktop_frame_us.is_none() => first_desktop_frame_us = Some(us),
-                "ready" if ready_us.is_none() => ready_us = Some(us),
-                _ => {}
+        for (name, val) in [
+            ("uefi_gop", metrics.uefi_gop_us),
+            ("uefi_esp", metrics.uefi_esp_us),
+            ("uefi_kernel", metrics.uefi_kernel_load_us),
+            ("uefi_paging", metrics.uefi_paging_us),
+            ("uefi_exit", metrics.uefi_exit_us),
+        ] {
+            if let Some(v) = val {
+                push_phase(name, v);
             }
         }
-
-        let efi_entry_us = raw.has_efi_handoff.then_some(0);
-        let nic_link_us = opt_us(raw.nic_link_tsc);
-        let ipv4_ready_us = opt_us(raw.ipv4_ready_tsc);
-        let dhcp_ready_us = opt_us(raw.dhcp_ready_tsc);
-        let dns_configured_us = opt_us(raw.dns_configured_tsc);
-        let dns_resolved_us = opt_us(raw.dns_resolved_tsc);
-        let dns_ready_us = dns_resolved_us.or(dns_configured_us);
-        let snapshot_store_ready_us = opt_us(raw.snapshot_store_ready_tsc);
-        let snapshot_ready_us = opt_us(raw.snapshot_ready_tsc);
-        let zygote_ready_us = opt_us(raw.zygote_ready_tsc);
-        let first_app_pixel_us = opt_us(raw.first_app_pixel_tsc);
-
-        let milestones = ColdBootMilestones {
-            efi_entry_us,
-            uefi_gop_us,
-            uefi_esp_us,
-            uefi_kernel_load_us,
-            uefi_paging_us,
-            uefi_exit_us,
-            kernel_entry_us,
-            smp_ready_us,
-            first_desktop_frame_us,
-            nic_link_us,
-            ipv4_ready_us,
-            dhcp_ready_us,
-            dns_configured_us,
-            dns_resolved_us,
-            dns_ready_us,
-            snapshot_store_ready_us,
-            snapshot_ready_us,
-            zygote_ready_us,
-            first_app_pixel_us,
-            ready_us,
-        };
-
-        let stage_durations_us = StageDurationsUs {
-            efi_total_us: diff_checked(efi_entry_us, uefi_exit_us),
-            uefi_to_kernel_entry_us: diff_checked(uefi_exit_us, Some(kernel_entry_us)),
-            kernel_to_smp_us: diff_checked(Some(kernel_entry_us), smp_ready_us),
-            smp_to_first_desktop_frame_us: diff_checked(smp_ready_us, first_desktop_frame_us),
-            efi_to_first_desktop_frame_us: diff_checked(efi_entry_us, first_desktop_frame_us),
-            nic_link_to_dhcp_us: diff_checked(nic_link_us, dhcp_ready_us),
-            efi_to_snapshot_ready_us: diff_checked(efi_entry_us, snapshot_ready_us),
-            efi_to_zygote_ready_us: diff_checked(efi_entry_us, zygote_ready_us),
-            efi_to_first_app_pixel_us: diff_checked(efi_entry_us, first_app_pixel_us),
-        };
-
-        let uefi_to_first_frame_ms = if raw.has_efi_handoff {
-            first_desktop_frame_us.map(|us| us / 1000)
-        } else {
-            None
-        };
-        let within_1500ms_target = uefi_to_first_frame_ms.map(|ms| ms < COLD_BOOT_TARGET_MS);
+        push_phase("entry", metrics.kernel_entry_us);
+        for &(name, tsc) in &raw.phases {
+            let Some(us) = elapsed_us(base, tsc, hz) else {
+                continue;
+            };
+            push_phase(name, us);
+        }
 
         Self {
             clock_source: raw.clock_source.clone(),
             tsc_hz: raw.tsc_hz,
             has_efi_handoff: raw.has_efi_handoff,
             target_first_pixel_ms: COLD_BOOT_TARGET_MS,
-            uefi_to_first_frame_ms,
-            within_1500ms_target,
+            uefi_to_first_frame_ms: metrics.uefi_to_first_frame_ms,
+            within_1500ms_target: metrics.within_1500ms_target,
             snapshot_label: raw.snapshot_label.clone(),
-            milestones,
-            stage_durations_us,
+            milestones: metrics.milestones,
+            stage_durations_us: metrics.stage_durations_us,
             phases,
         }
     }
 
-    /// Serializes the cold-boot stage breakdown for `GET /boot/trace`.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(1024);
-        out.push_str("{\"clock_source\":");
-        push_json_str(&mut out, &self.clock_source);
-        let _ = write!(
+    /// Streams the cold-boot stage breakdown JSON for `GET /boot/trace` into `out` without extra allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(1536 + self.phases.len() * 48);
+        write_trace_prefix_json(
             out,
-            ",\"tsc_hz\":{},\"has_efi_handoff\":{},\"target_first_pixel_ms\":{},\"uefi_to_first_frame_ms\":{},\"within_1500ms_target\":{},\"snapshot_label\":",
-            self.tsc_hz,
-            self.has_efi_handoff,
-            self.target_first_pixel_ms,
-            opt_u64_json(self.uefi_to_first_frame_ms),
-            opt_bool_json(self.within_1500ms_target),
+            &TraceJsonHeader {
+                clock_source: &self.clock_source,
+                tsc_hz: self.tsc_hz,
+                has_efi_handoff: self.has_efi_handoff,
+                target_first_pixel_ms: self.target_first_pixel_ms,
+                uefi_to_first_frame_ms: self.uefi_to_first_frame_ms,
+                within_1500ms_target: self.within_1500ms_target,
+                snapshot_label: self.snapshot_label.as_deref(),
+                milestones: &self.milestones,
+                stage_durations_us: &self.stage_durations_us,
+            },
         );
-        match self.snapshot_label.as_deref() {
-            Some(label) => push_json_str(&mut out, label),
-            None => out.push_str("null"),
-        }
-        let m = &self.milestones;
-        let _ = write!(
-            out,
-            ",\"milestones\":{{\"efi_entry_us\":{},\"uefi_gop_us\":{},\"uefi_esp_us\":{},\"uefi_kernel_load_us\":{},\"uefi_paging_us\":{},\"uefi_exit_us\":{},\"kernel_entry_us\":{},\"smp_ready_us\":{},\"first_desktop_frame_us\":{},\"nic_link_us\":{},\"ipv4_ready_us\":{},\"dhcp_ready_us\":{},\"dns_configured_us\":{},\"dns_resolved_us\":{},\"dns_ready_us\":{},\"snapshot_store_ready_us\":{},\"snapshot_ready_us\":{},\"zygote_ready_us\":{},\"first_app_pixel_us\":{},\"ready_us\":{}}}",
-            opt_u64_json(m.efi_entry_us),
-            opt_u64_json(m.uefi_gop_us),
-            opt_u64_json(m.uefi_esp_us),
-            opt_u64_json(m.uefi_kernel_load_us),
-            opt_u64_json(m.uefi_paging_us),
-            opt_u64_json(m.uefi_exit_us),
-            m.kernel_entry_us,
-            opt_u64_json(m.smp_ready_us),
-            opt_u64_json(m.first_desktop_frame_us),
-            opt_u64_json(m.nic_link_us),
-            opt_u64_json(m.ipv4_ready_us),
-            opt_u64_json(m.dhcp_ready_us),
-            opt_u64_json(m.dns_configured_us),
-            opt_u64_json(m.dns_resolved_us),
-            opt_u64_json(m.dns_ready_us),
-            opt_u64_json(m.snapshot_store_ready_us),
-            opt_u64_json(m.snapshot_ready_us),
-            opt_u64_json(m.zygote_ready_us),
-            opt_u64_json(m.first_app_pixel_us),
-            opt_u64_json(m.ready_us),
-        );
-        let d = &self.stage_durations_us;
-        let _ = write!(
-            out,
-            ",\"stage_durations_us\":{{\"efi_total_us\":{},\"uefi_to_kernel_entry_us\":{},\"kernel_to_smp_us\":{},\"smp_to_first_desktop_frame_us\":{},\"efi_to_first_desktop_frame_us\":{},\"nic_link_to_dhcp_us\":{},\"efi_to_snapshot_ready_us\":{},\"efi_to_zygote_ready_us\":{},\"efi_to_first_app_pixel_us\":{}}}",
-            opt_u64_json(d.efi_total_us),
-            opt_u64_json(d.uefi_to_kernel_entry_us),
-            opt_u64_json(d.kernel_to_smp_us),
-            opt_u64_json(d.smp_to_first_desktop_frame_us),
-            opt_u64_json(d.efi_to_first_desktop_frame_us),
-            opt_u64_json(d.nic_link_to_dhcp_us),
-            opt_u64_json(d.efi_to_snapshot_ready_us),
-            opt_u64_json(d.efi_to_zygote_ready_us),
-            opt_u64_json(d.efi_to_first_app_pixel_us),
-        );
-        out.push_str(",\"phases\":[");
-        for (i, phase) in self.phases.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":");
-            push_json_str(&mut out, &phase.name);
-            let _ = write!(out, ",\"at_us\":{},\"delta_us\":{}}}", phase.at_us, phase.delta_us);
+        let mut first = true;
+        for phase in &self.phases {
+            write_phase_json(out, &mut first, &phase.name, phase.at_us, phase.delta_us);
         }
         out.push_str("]}\n");
+    }
+
+    /// Serializes the cold-boot stage breakdown for `GET /boot/trace`.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json_into(&mut out);
         out
     }
 }

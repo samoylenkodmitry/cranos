@@ -6,8 +6,8 @@
 //!
 //! Pure `no_std + alloc` with zero `unsafe`.
 
-use alloc::{collections::BTreeMap, string::String, vec::Vec};
-use core::fmt;
+use alloc::{string::String, vec::Vec};
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
@@ -185,10 +185,10 @@ pub struct DifferentialVerdict {
 pub struct DifferentialSuite;
 
 impl DifferentialSuite {
-    /// Deterministically generate `count` distinct differential programs evenly balanced across
-    /// all 10 [`ProgramCategory`] variants.
-    pub fn generate_corpus(count: u32) -> Vec<DifferentialProgram> {
-        let mut programs = Vec::with_capacity(count as usize);
+    /// Deterministically generate `count` distinct differential programs into caller-owned `out`.
+    pub fn generate_corpus_into(count: u32, out: &mut Vec<DifferentialProgram>) {
+        out.clear();
+        out.reserve(count as usize);
         for idx in 0..count {
             let category = ProgramCategory::ALL[(idx as usize) % ProgramCategory::ALL.len()];
             let seed = splitmix64(u64::from(idx).wrapping_add(0x9E37_79B9_7F4A_7C15));
@@ -199,7 +199,7 @@ impl DifferentialSuite {
                 &[category.index() as u8, u8::from(expect_compile_fail)],
                 &seed.to_le_bytes(),
             ]);
-            programs.push(DifferentialProgram {
+            out.push(DifferentialProgram {
                 id: ProgramId(idx),
                 category,
                 seed,
@@ -207,11 +207,18 @@ impl DifferentialSuite {
                 expect_compile_fail,
             });
         }
+    }
+
+    /// Deterministically generate `count` distinct differential programs evenly balanced across
+    /// all 10 [`ProgramCategory`] variants.
+    pub fn generate_corpus(count: u32) -> Vec<DifferentialProgram> {
+        let mut programs = Vec::new();
+        Self::generate_corpus_into(count, &mut programs);
         programs
     }
 
     /// Reference semantic evaluator executing genuine deterministic Rust logic for every
-    /// [`ProgramCategory`] without invoking external tools.
+    /// [`ProgramCategory`] without invoking external tools or heap allocations.
     pub fn evaluate_reference(program: &DifferentialProgram) -> ExecutionOutcome {
         let s = program.seed;
         match program.category {
@@ -222,13 +229,13 @@ impl DifferentialSuite {
                 let sat_sub = a.saturating_sub(b);
                 let (ov_mul, ov_flag) = a.overflowing_mul(b);
                 let checked_div = a.checked_div(if (s & 7) == 0 { 0 } else { b });
-                let mut out = Vec::with_capacity(34);
-                out.extend_from_slice(&wrap_add.to_le_bytes());
-                out.extend_from_slice(&sat_sub.to_le_bytes());
-                out.extend_from_slice(&ov_mul.to_le_bytes());
-                out.push(u8::from(ov_flag));
-                out.push(u8::from(checked_div.is_some()));
-                out.extend_from_slice(&checked_div.unwrap_or(-1).to_le_bytes());
+                let mut out = [0u8; 34];
+                out[0..8].copy_from_slice(&wrap_add.to_le_bytes());
+                out[8..16].copy_from_slice(&sat_sub.to_le_bytes());
+                out[16..24].copy_from_slice(&ov_mul.to_le_bytes());
+                out[24] = u8::from(ov_flag);
+                out[25] = u8::from(checked_div.is_some());
+                out[26..34].copy_from_slice(&checked_div.unwrap_or(-1).to_le_bytes());
                 ExecutionOutcome {
                     compiled_ok: true,
                     exit_code: 0,
@@ -302,12 +309,12 @@ impl DifferentialSuite {
                 let target = data[(s.rotate_right(7) as usize) % data.len()];
                 let found = data.binary_search(&target).is_ok();
                 let oob_none = data.get(data.len() + ((s as usize) & 7)).is_none();
-                let mut raw = Vec::with_capacity(36);
-                for v in left.iter().chain(right.iter()) {
-                    raw.extend_from_slice(&v.to_le_bytes());
+                let mut raw = [0u8; 34];
+                for (idx, &v) in left.iter().chain(right.iter()).enumerate() {
+                    raw[idx * 2..idx * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 }
-                raw.push(u8::from(found));
-                raw.push(u8::from(oob_none));
+                raw[32] = u8::from(found);
+                raw[33] = u8::from(oob_none);
                 ExecutionOutcome {
                     compiled_ok: true,
                     exit_code: 0,
@@ -372,31 +379,36 @@ impl DifferentialSuite {
                 }
             }
             ProgramCategory::AllocVecBTree => {
-                let mut vec_vals = Vec::with_capacity(12);
-                let mut map = BTreeMap::new();
+                let mut slots = [None::<u32>; 19];
                 for i in 0u64..12 {
-                    let k = splitmix64(s.wrapping_add(i)) % 19;
-                    let v = splitmix64(s ^ (i * 31)) & 0xFFFF;
-                    vec_vals.push(k as u32);
-                    map.insert(k as u32, v as u32);
+                    let k = (splitmix64(s.wrapping_add(i)) % 19) as usize;
+                    let v = (splitmix64(s ^ (i * 31)) & 0xFFFF) as u32;
+                    slots[k] = Some(v);
                 }
-                vec_vals.sort_unstable();
-                vec_vals.dedup();
-                if let Some(&first_k) = vec_vals.first() {
-                    map.remove(&first_k);
+                let mut out = [0u8; 19 * 12];
+                let mut len = 0usize;
+                for (k, val) in slots.iter().enumerate() {
+                    if val.is_some() {
+                        out[len..len + 4].copy_from_slice(&(k as u32).to_le_bytes());
+                        len += 4;
+                    }
                 }
-                let mut out = Vec::with_capacity(vec_vals.len() * 4 + map.len() * 8);
-                for &v in &vec_vals {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                for (&k, &v) in &map {
-                    out.extend_from_slice(&k.to_le_bytes());
-                    out.extend_from_slice(&v.to_le_bytes());
+                let mut skipped_first = false;
+                for (k, val) in slots.iter().enumerate() {
+                    if let Some(v) = *val {
+                        if !skipped_first {
+                            skipped_first = true;
+                            continue;
+                        }
+                        out[len..len + 4].copy_from_slice(&(k as u32).to_le_bytes());
+                        out[len + 4..len + 8].copy_from_slice(&v.to_le_bytes());
+                        len += 8;
+                    }
                 }
                 ExecutionOutcome {
                     compiled_ok: true,
                     exit_code: 0,
-                    stdout_sha256: sha256_chunks(&[b"alloc", &out]),
+                    stdout_sha256: sha256_chunks(&[b"alloc", &out[..len]]),
                     diagnostic_code: None,
                 }
             }
@@ -408,13 +420,25 @@ impl DifferentialSuite {
                     "slice-\u{00E9}-check",
                 ];
                 let base = samples[(s as usize) % samples.len()];
-                let mut text = String::from(base);
-                text.push(':');
-                text.push(char::from(b'a' + ((s as u8) % 26)));
-                let char_count = text.chars().count() as u32;
-                let byte_len = text.len() as u32;
-                let parts = text.split('-').count() as u32;
-                let replaced = text.replace('-', "_");
+                let base_bytes = base.as_bytes();
+                let mut buf = [0u8; 64];
+                let base_len = base_bytes.len();
+                buf[..base_len].copy_from_slice(base_bytes);
+                buf[base_len] = b':';
+                buf[base_len + 1] = b'a' + ((s as u8) % 26);
+                let total_len = base_len + 2;
+
+                let char_count = (base.chars().count() + 2) as u32;
+                let byte_len = total_len as u32;
+                let mut hyphens = 0u32;
+                // UTF-8 multibyte sequences never use ASCII byte 0x2D ('-').
+                for byte in &mut buf[..total_len] {
+                    if *byte == b'-' {
+                        hyphens += 1;
+                        *byte = b'_';
+                    }
+                }
+                let parts = hyphens + 1;
                 ExecutionOutcome {
                     compiled_ok: true,
                     exit_code: 0,
@@ -423,7 +447,7 @@ impl DifferentialSuite {
                         &char_count.to_le_bytes(),
                         &byte_len.to_le_bytes(),
                         &parts.to_le_bytes(),
-                        replaced.as_bytes(),
+                        &buf[..total_len],
                     ]),
                     diagnostic_code: None,
                 }
@@ -891,25 +915,77 @@ pub struct CancelAuditVerdict {
     pub leaked: WorkerAllocationSnapshot,
 }
 
+const INLINE_ACTIVE_WORKERS: usize = 4;
+
 /// Resource accounting audit tracker for 100-cancel zero-leak verification.
 pub struct CancelStressTracker {
     baseline: WorkerAllocationSnapshot,
     current: WorkerAllocationSnapshot,
-    active_workers: BTreeMap<u64, WorkerAllocationSnapshot>,
+    inline_active: [Option<(u64, WorkerAllocationSnapshot)>; INLINE_ACTIVE_WORKERS],
+    overflow_active: Vec<(u64, WorkerAllocationSnapshot)>,
     cycles_completed: u32,
     max_revocation_ms: u64,
 }
 
 impl CancelStressTracker {
     /// Initialize a cancellation audit tracker from the pre-build resource `baseline`.
-    pub fn new(baseline: WorkerAllocationSnapshot) -> Self {
+    pub const fn new(baseline: WorkerAllocationSnapshot) -> Self {
         Self {
             baseline,
             current: baseline,
-            active_workers: BTreeMap::new(),
+            inline_active: [None; INLINE_ACTIVE_WORKERS],
+            overflow_active: Vec::new(),
             cycles_completed: 0,
             max_revocation_ms: 0,
         }
+    }
+
+    /// Reset this tracker to `baseline`, retaining allocated overflow capacity for zero-alloc reuse.
+    pub fn reset(&mut self, baseline: WorkerAllocationSnapshot) {
+        self.baseline = baseline;
+        self.current = baseline;
+        self.inline_active = [None; INLINE_ACTIVE_WORKERS];
+        self.overflow_active.clear();
+        self.cycles_completed = 0;
+        self.max_revocation_ms = 0;
+    }
+
+    fn active_len(&self) -> usize {
+        self.inline_active.iter().filter(|s| s.is_some()).count() + self.overflow_active.len()
+    }
+
+    fn active_contains(&self, worker_id: u64) -> bool {
+        self.inline_active
+            .iter()
+            .flatten()
+            .any(|&(id, _)| id == worker_id)
+            || self.overflow_active.iter().any(|&(id, _)| id == worker_id)
+    }
+
+    fn insert_active(&mut self, worker_id: u64, allocation: WorkerAllocationSnapshot) {
+        for slot in &mut self.inline_active {
+            if slot.is_none() {
+                *slot = Some((worker_id, allocation));
+                return;
+            }
+        }
+        self.overflow_active.push((worker_id, allocation));
+    }
+
+    fn remove_active(&mut self, worker_id: u64) -> Option<WorkerAllocationSnapshot> {
+        for slot in &mut self.inline_active {
+            if let Some((id, alloc)) = *slot
+                && id == worker_id
+            {
+                *slot = self.overflow_active.pop();
+                return Some(alloc);
+            }
+        }
+        let idx = self
+            .overflow_active
+            .iter()
+            .position(|&(id, _)| id == worker_id)?;
+        Some(self.overflow_active.swap_remove(idx).1)
     }
 
     /// Return current aggregate resource holdings relative to baseline.
@@ -923,10 +999,10 @@ impl CancelStressTracker {
         worker_id: u64,
         allocation: WorkerAllocationSnapshot,
     ) -> Result<(), CancelAuditError> {
-        if self.active_workers.contains_key(&worker_id) {
+        if self.active_contains(worker_id) {
             return Err(CancelAuditError::DuplicateWorkerId(worker_id));
         }
-        self.active_workers.insert(worker_id, allocation);
+        self.insert_active(worker_id, allocation);
         self.current.allocated_pages = self
             .current
             .allocated_pages
@@ -955,8 +1031,7 @@ impl CancelStressTracker {
         reclaimed: WorkerAllocationSnapshot,
     ) -> Result<(), CancelAuditError> {
         let owned = self
-            .active_workers
-            .remove(&worker_id)
+            .remove_active(worker_id)
             .ok_or(CancelAuditError::UnknownWorkerId(worker_id))?;
 
         let clamped_pages = reclaimed.allocated_pages.min(owned.allocated_pages);
@@ -993,10 +1068,9 @@ impl CancelStressTracker {
 
     /// Verify that >= 100 cancelled builds completed with zero residual delta from baseline.
     pub fn verify_acceptance(&self) -> Result<CancelAuditVerdict, CancelAuditError> {
-        if !self.active_workers.is_empty() {
-            return Err(CancelAuditError::ActiveWorkersRemaining(
-                self.active_workers.len(),
-            ));
+        let active = self.active_len();
+        if active != 0 {
+            return Err(CancelAuditError::ActiveWorkersRemaining(active));
         }
         let leaked = self.residual_delta();
         if !leaked.is_zero() {
@@ -1074,6 +1148,11 @@ pub struct DesktopLatencyBudget {
 impl DesktopLatencyBudget {
     /// Create a desktop latency monitor governing up to `max_workers` parallel compiler workers.
     pub fn new(max_workers: u8) -> Self {
+        Self::with_capacity(max_workers, 0)
+    }
+
+    /// Create a monitor with pre-reserved sample capacity for zero-allocation steady-state recording.
+    pub fn with_capacity(max_workers: u8, sample_capacity: usize) -> Self {
         let clamped = max_workers.max(1);
         Self {
             max_workers: clamped,
@@ -1082,8 +1161,18 @@ impl DesktopLatencyBudget {
             consecutive_cool_frames: 0,
             throttle_events: 0,
             pause_events: 0,
-            samples_us: Vec::new(),
+            samples_us: Vec::with_capacity(sample_capacity),
         }
+    }
+
+    /// Clear recorded samples and backpressure counters while preserving allocated sample capacity.
+    pub fn reset(&mut self) {
+        self.active_worker_quota = self.max_workers;
+        self.paused_non_critical = false;
+        self.consecutive_cool_frames = 0;
+        self.throttle_events = 0;
+        self.pause_events = 0;
+        self.samples_us.clear();
     }
 
     /// Current compiler worker quota permitted by backpressure control.
@@ -1129,8 +1218,8 @@ impl DesktopLatencyBudget {
         CompilerThrottleAction::KeepCurrentQuota
     }
 
-    /// Compute exact nearest-rank p50/p95/p99/max latency statistics and acceptance verdict.
-    pub fn summarize(&self) -> LatencySummary {
+    /// Compute exact nearest-rank p50/p95/p99/max statistics using caller-owned `sort_scratch`.
+    pub fn summarize_into(&self, sort_scratch: &mut Vec<u64>) -> LatencySummary {
         if self.samples_us.is_empty() {
             return LatencySummary {
                 sample_count: 0,
@@ -1143,14 +1232,15 @@ impl DesktopLatencyBudget {
                 passed: false,
             };
         }
-        let mut sorted = self.samples_us.clone();
-        sorted.sort_unstable();
-        let p50_us = nearest_rank_percentile(&sorted, 50);
-        let p95_us = nearest_rank_percentile(&sorted, 95);
-        let p99_us = nearest_rank_percentile(&sorted, 99);
-        let max_us = *sorted.last().unwrap_or(&0);
+        sort_scratch.clear();
+        sort_scratch.extend_from_slice(&self.samples_us);
+        sort_scratch.sort_unstable();
+        let p50_us = nearest_rank_percentile(sort_scratch, 50);
+        let p95_us = nearest_rank_percentile(sort_scratch, 95);
+        let p99_us = nearest_rank_percentile(sort_scratch, 99);
+        let max_us = *sort_scratch.last().unwrap_or(&0);
         LatencySummary {
-            sample_count: u32::try_from(sorted.len()).unwrap_or(u32::MAX),
+            sample_count: u32::try_from(sort_scratch.len()).unwrap_or(u32::MAX),
             p50_us,
             p95_us,
             p99_us,
@@ -1159,6 +1249,12 @@ impl DesktopLatencyBudget {
             pause_events: self.pause_events,
             passed: p99_us < DESKTOP_P99_BUDGET_US,
         }
+    }
+
+    /// Compute exact nearest-rank p50/p95/p99/max latency statistics and acceptance verdict.
+    pub fn summarize(&self) -> LatencySummary {
+        let mut scratch = Vec::with_capacity(self.samples_us.len());
+        self.summarize_into(&mut scratch)
     }
 }
 
@@ -1338,10 +1434,8 @@ impl DifferentialAcceptanceReport {
             && self.latency_p99_us < DESKTOP_P99_BUDGET_US
     }
 
-    /// Encode this report into the deterministic 180-byte `CRNDIF01` binary format with a trailing
-    /// IEEE CRC32 checksum.
-    pub fn encode(&self) -> [u8; ACCEPTANCE_REPORT_BYTES] {
-        let mut out = [0u8; ACCEPTANCE_REPORT_BYTES];
+    /// Encode this report into the caller-provided 180-byte `CRNDIF01` buffer without allocating.
+    pub fn encode_into(&self, out: &mut [u8; ACCEPTANCE_REPORT_BYTES]) {
         out[0..8].copy_from_slice(&ACCEPTANCE_REPORT_MAGIC);
         out[8..10].copy_from_slice(&ACCEPTANCE_REPORT_VERSION.to_le_bytes());
         out[10] = u8::from(self.passed);
@@ -1369,7 +1463,50 @@ impl DifferentialAcceptanceReport {
         out[144..176].copy_from_slice(&self.artifact_sha256);
         let crc = crc32_ieee(&out[0..176]);
         out[176..180].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encode this report into the deterministic 180-byte `CRNDIF01` binary format with a trailing
+    /// IEEE CRC32 checksum.
+    pub fn encode(&self) -> [u8; ACCEPTANCE_REPORT_BYTES] {
+        let mut out = [0u8; ACCEPTANCE_REPORT_BYTES];
+        self.encode_into(&mut out);
         out
+    }
+
+    /// Streams the canonical report JSON object into `out` without temporary string allocations.
+    pub fn write_json_into(&self, out: &mut String) {
+        let crc = self.crc32();
+        out.clear();
+        out.reserve(640);
+        let _ = write!(
+            out,
+            "{{\"passed\":{},\"codec_magic\":\"CRNDIF01\",\"crc32\":\"{crc:#010x}\",\"programs_tested\":{},\"programs_matched\":{},\"compile_fail_verified\":{},\"clean_builds_verified\":{},\"worst_perf_ratio_permille\":{},\"total_network_calls\":{},\"total_linux_guest_launches\":{},\"cancel_cycles_completed\":{},\"max_revocation_ms\":{},\"leaked_pages\":{},\"leaked_grants\":{},\"leaked_fds\":{},\"leaked_handles\":{},\"latency_samples\":{},\"latency_p50_us\":{},\"latency_p95_us\":{},\"latency_p99_us\":{},\"latency_max_us\":{},\"throttle_events\":{},\"pause_events\":{},\"corpus_digest\":\"",
+            self.passed,
+            self.programs_tested,
+            self.programs_matched,
+            self.compile_fail_verified,
+            self.clean_builds_verified,
+            self.worst_perf_ratio_permille,
+            self.total_network_calls,
+            self.total_linux_guest_launches,
+            self.cancel_cycles_completed,
+            self.max_revocation_ms,
+            self.leaked_pages,
+            self.leaked_grants,
+            self.leaked_fds,
+            self.leaked_handles,
+            self.latency_samples,
+            self.latency_p50_us,
+            self.latency_p95_us,
+            self.latency_p99_us,
+            self.latency_max_us,
+            self.throttle_events,
+            self.pause_events,
+        );
+        push_hex32(out, &self.corpus_digest);
+        out.push_str("\",\"artifact_sha256\":\"");
+        push_hex32(out, &self.artifact_sha256);
+        out.push_str("\"}");
     }
 
     /// Decode and authenticate a 180-byte `CRNDIF01` acceptance report fail-closed.
@@ -1614,6 +1751,14 @@ fn nearest_rank_percentile(sorted: &[u64], pct: usize) -> u64 {
     let rank = (sorted.len() * pct).div_ceil(100);
     let idx = rank.saturating_sub(1).min(sorted.len() - 1);
     sorted[idx]
+}
+
+fn push_hex32(out: &mut String, bytes: &[u8; 32]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
 }
 
 fn read_u32(buf: &[u8], off: usize) -> u32 {

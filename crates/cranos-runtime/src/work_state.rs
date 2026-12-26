@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Explicit three-state unsaved-work tracking and separate logout-hold tracking (#415 point 68).
 //!
 //! Design invariants:
@@ -15,6 +16,9 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+const MAX_RECYCLED_STRINGS: usize = 16;
 
 /// Whether a document, application, or container is known to hold unsaved work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -99,7 +103,8 @@ pub struct DocumentWork {
     durable_revision: Option<u64>,
     volatile_revision: Option<u64>,
     next_attempt_id: u64,
-    pending_saves: Vec<SaveToken>,
+    inline_pending: Option<SaveToken>,
+    extra_pending: Vec<SaveToken>,
     known_baseline: bool,
     crashed: bool,
     crashed_unsaved: bool,
@@ -114,7 +119,8 @@ impl DocumentWork {
             durable_revision: None,
             volatile_revision: None,
             next_attempt_id: 1,
-            pending_saves: Vec::new(),
+            inline_pending: None,
+            extra_pending: Vec::new(),
             known_baseline: false,
             crashed: false,
             crashed_unsaved: false,
@@ -129,7 +135,8 @@ impl DocumentWork {
             durable_revision: Some(1),
             volatile_revision: None,
             next_attempt_id: 1,
-            pending_saves: Vec::new(),
+            inline_pending: None,
+            extra_pending: Vec::new(),
             known_baseline: true,
             crashed: false,
             crashed_unsaved: false,
@@ -144,7 +151,8 @@ impl DocumentWork {
             durable_revision: None,
             volatile_revision: None,
             next_attempt_id: 1,
-            pending_saves: Vec::new(),
+            inline_pending: None,
+            extra_pending: Vec::new(),
             known_baseline: true,
             crashed: false,
             crashed_unsaved: false,
@@ -182,8 +190,16 @@ impl DocumentWork {
     pub fn begin_save(&mut self) -> SaveToken {
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.saturating_add(1).max(1);
-        let token = SaveToken { instance_id: self.instance_id, revision: self.revision, attempt_id };
-        self.pending_saves.push(token);
+        let token = SaveToken {
+            instance_id: self.instance_id,
+            revision: self.revision,
+            attempt_id,
+        };
+        if self.inline_pending.is_none() {
+            self.inline_pending = Some(token);
+        } else {
+            self.extra_pending.push(token);
+        }
         token
     }
 
@@ -196,10 +212,18 @@ impl DocumentWork {
         if token.instance_id != self.instance_id {
             return false;
         }
-        let Some(idx) = self.pending_saves.iter().position(|&pending| pending == token) else {
-            return false;
-        };
-        self.pending_saves.swap_remove(idx);
+        if self.inline_pending == Some(token) {
+            self.inline_pending = self.extra_pending.pop();
+        } else {
+            let Some(idx) = self
+                .extra_pending
+                .iter()
+                .position(|&pending| pending == token)
+            else {
+                return false;
+            };
+            self.extra_pending.swap_remove(idx);
+        }
         match outcome {
             SaveOutcome::Durable => {
                 if token.revision <= self.revision {
@@ -230,12 +254,13 @@ impl DocumentWork {
             self.crashed_unsaved = true;
         }
         self.crashed = true;
-        self.pending_saves.clear();
+        self.inline_pending = None;
+        self.extra_pending.clear();
     }
 
     /// Computes the current [`WorkState`] for this document.
     pub fn state(&self) -> WorkState {
-        if self.crashed_unsaved || !self.pending_saves.is_empty() {
+        if self.crashed_unsaved || self.inline_pending.is_some() || !self.extra_pending.is_empty() {
             return WorkState::Unsaved;
         }
         if !self.crashed
@@ -283,8 +308,12 @@ impl Participant {
     fn state(&self) -> WorkState {
         match &self.kind {
             ParticipantKind::Explicit(doc) => doc.state(),
-            ParticipantKind::Opaque { unsaved_observed: true } => WorkState::Unsaved,
-            ParticipantKind::Opaque { unsaved_observed: false } => WorkState::Unknown,
+            ParticipantKind::Opaque {
+                unsaved_observed: true,
+            } => WorkState::Unsaved,
+            ParticipantKind::Opaque {
+                unsaved_observed: false,
+            } => WorkState::Unknown,
         }
     }
 }
@@ -300,6 +329,7 @@ pub struct CapturedWork {
 #[derive(Default)]
 pub struct ContainerWork {
     participants: Vec<Participant>,
+    recycled_ids: Vec<String>,
     group_revision: u64,
     crashed_state: Option<WorkState>,
 }
@@ -307,7 +337,12 @@ pub struct ContainerWork {
 impl ContainerWork {
     /// Creates an empty container tracker (starts [`WorkState::Unknown`]).
     pub const fn new() -> Self {
-        Self { participants: Vec::new(), group_revision: 0, crashed_state: None }
+        Self {
+            participants: Vec::new(),
+            recycled_ids: Vec::new(),
+            group_revision: 0,
+            crashed_state: None,
+        }
     }
 
     fn bump(&mut self) {
@@ -319,6 +354,19 @@ impl ContainerWork {
         self.group_revision
     }
 
+    /// Number of currently active participants.
+    pub fn active_count(&self) -> usize {
+        self.participants.len()
+    }
+
+    /// Number of active participants currently reporting [`WorkState::Unsaved`].
+    pub fn unsaved_count(&self) -> usize {
+        self.participants
+            .iter()
+            .filter(|p| p.state() == WorkState::Unsaved)
+            .count()
+    }
+
     /// Registers a new launch with a unique active `instance_id` (safe when `app_id` is reused).
     ///
     /// Returns `false` without altering state if `instance_id` is already active in this container.
@@ -328,11 +376,48 @@ impl ContainerWork {
         instance_id: u64,
         init: ParticipantInit,
     ) -> bool {
-        if self.participants.iter().any(|p| p.instance_id == instance_id) {
+        if self
+            .participants
+            .iter()
+            .any(|p| p.instance_id == instance_id)
+        {
             return false;
         }
+        self.push_participant(app_id.into(), instance_id, init);
+        true
+    }
+
+    /// Registers a launch from `&str`, recycling cleared internal string buffers after prior exits.
+    pub fn register_launch_str(
+        &mut self,
+        app_id: &str,
+        instance_id: u64,
+        init: ParticipantInit,
+    ) -> bool {
+        if self
+            .participants
+            .iter()
+            .any(|p| p.instance_id == instance_id)
+        {
+            return false;
+        }
+        let owned = match self.recycled_ids.pop() {
+            Some(mut reused) => {
+                reused.clear();
+                reused.push_str(app_id);
+                reused
+            }
+            None => String::from(app_id),
+        };
+        self.push_participant(owned, instance_id, init);
+        true
+    }
+
+    fn push_participant(&mut self, app_id: String, instance_id: u64, init: ParticipantInit) {
         let kind = match init {
-            ParticipantInit::Opaque => ParticipantKind::Opaque { unsaved_observed: false },
+            ParticipantInit::Opaque => ParticipantKind::Opaque {
+                unsaved_observed: false,
+            },
             ParticipantInit::ExplicitUnknown => {
                 ParticipantKind::Explicit(DocumentWork::new_unknown(instance_id))
             }
@@ -343,14 +428,20 @@ impl ContainerWork {
                 ParticipantKind::Explicit(DocumentWork::new_unsaved(instance_id))
             }
         };
-        self.participants.push(Participant { app_id: app_id.into(), instance_id, kind });
+        self.participants.push(Participant {
+            app_id,
+            instance_id,
+            kind,
+        });
         self.bump();
-        true
     }
 
     /// Records an edit on an explicit participant identified by `instance_id`.
     pub fn edit(&mut self, instance_id: u64) -> Option<u64> {
-        let p = self.participants.iter_mut().find(|p| p.instance_id == instance_id)?;
+        let p = self
+            .participants
+            .iter_mut()
+            .find(|p| p.instance_id == instance_id)?;
         let ParticipantKind::Explicit(doc) = &mut p.kind else {
             return None;
         };
@@ -361,7 +452,11 @@ impl ContainerWork {
 
     /// Marks an opaque participant as having observed unsaved state (sticky until clean exit).
     pub fn mark_opaque_unsaved(&mut self, instance_id: u64) -> bool {
-        let Some(p) = self.participants.iter_mut().find(|p| p.instance_id == instance_id) else {
+        let Some(p) = self
+            .participants
+            .iter_mut()
+            .find(|p| p.instance_id == instance_id)
+        else {
             return false;
         };
         let ParticipantKind::Opaque { unsaved_observed } = &mut p.kind else {
@@ -374,7 +469,10 @@ impl ContainerWork {
 
     /// Begins a save on an explicit participant identified by `instance_id`.
     pub fn begin_save(&mut self, instance_id: u64) -> Option<SaveToken> {
-        let p = self.participants.iter_mut().find(|p| p.instance_id == instance_id)?;
+        let p = self
+            .participants
+            .iter_mut()
+            .find(|p| p.instance_id == instance_id)?;
         let ParticipantKind::Explicit(doc) = &mut p.kind else {
             return None;
         };
@@ -385,7 +483,11 @@ impl ContainerWork {
 
     /// Applies a save completion only if the exact `(instance_id, revision)` participant is active.
     pub fn finish_save(&mut self, token: SaveToken, outcome: SaveOutcome) -> bool {
-        let Some(p) = self.participants.iter_mut().find(|p| p.instance_id == token.instance_id) else {
+        let Some(p) = self
+            .participants
+            .iter_mut()
+            .find(|p| p.instance_id == token.instance_id)
+        else {
             return false;
         };
         let ParticipantKind::Explicit(doc) = &mut p.kind else {
@@ -404,7 +506,11 @@ impl ContainerWork {
     /// preserves any earlier `Unsaved` warning (including in-flight saves) and prevents a crash
     /// from upgrading the container to `Saved`.
     pub fn exit_participant(&mut self, instance_id: u64, clean: bool) -> bool {
-        let Some(idx) = self.participants.iter().position(|p| p.instance_id == instance_id) else {
+        let Some(idx) = self
+            .participants
+            .iter()
+            .position(|p| p.instance_id == instance_id)
+        else {
             return false;
         };
         if !clean {
@@ -423,18 +529,35 @@ impl ContainerWork {
                 None => crashed,
             });
         }
-        self.participants.remove(idx);
+        let mut removed = self.participants.remove(idx);
+        if self.recycled_ids.len() < MAX_RECYCLED_STRINGS {
+            removed.app_id.clear();
+            self.recycled_ids.push(removed.app_id);
+        }
         self.bump();
         true
     }
 
+    /// Visits active participants currently reporting [`WorkState::Unsaved`] with zero allocations.
+    pub fn for_each_unsaved_app_id<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
+        for p in &self.participants {
+            if p.state() == WorkState::Unsaved {
+                visit(p.app_id.as_str());
+            }
+        }
+    }
+
+    /// Populates `out` with active participants currently reporting [`WorkState::Unsaved`] without allocating.
+    pub fn write_unsaved_app_ids<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.clear();
+        self.for_each_unsaved_app_id(|id| out.push(id));
+    }
+
     /// Names of active participants currently reporting [`WorkState::Unsaved`].
     pub fn unsaved_app_ids(&self) -> Vec<&str> {
-        self.participants
-            .iter()
-            .filter(|p| p.state() == WorkState::Unsaved)
-            .map(|p| p.app_id.as_str())
-            .collect()
+        let mut out = Vec::with_capacity(self.unsaved_count());
+        self.write_unsaved_app_ids(&mut out);
+        out
     }
 
     /// Aggregate [`WorkState`] across all current participants (empty group -> `Unknown`).
@@ -449,7 +572,10 @@ impl ContainerWork {
 
     /// Captures an immutable [`CapturedWork`] bound to the current `group_revision`.
     pub fn capture(&self) -> CapturedWork {
-        CapturedWork { state: self.state(), group_revision: self.group_revision }
+        CapturedWork {
+            state: self.state(),
+            group_revision: self.group_revision,
+        }
     }
 }
 
@@ -467,6 +593,7 @@ struct ActiveHold {
 pub struct LogoutHold {
     next_cookie: u32,
     holds: Vec<ActiveHold>,
+    recycled_reasons: Vec<String>,
 }
 
 impl Default for LogoutHold {
@@ -477,15 +604,45 @@ impl Default for LogoutHold {
 
 impl LogoutHold {
     pub const fn new() -> Self {
-        Self { next_cookie: 1, holds: Vec::new() }
+        Self {
+            next_cookie: 1,
+            holds: Vec::new(),
+            recycled_reasons: Vec::new(),
+        }
     }
 
     /// Registers a logout hold for `sender_id` and returns a non-zero cookie.
     pub fn acquire(&mut self, sender_id: u64, reason: Option<String>) -> u32 {
         let cookie = self.next_cookie;
         self.next_cookie = self.next_cookie.wrapping_add(1).max(1);
-        self.holds.push(ActiveHold { cookie, sender_id, reason });
+        self.holds.push(ActiveHold {
+            cookie,
+            sender_id,
+            reason,
+        });
         cookie
+    }
+
+    /// Registers a logout hold from a borrowed optional reason, recycling released reason buffers.
+    pub fn acquire_str(&mut self, sender_id: u64, reason: Option<&str>) -> u32 {
+        let owned = reason.map(|text| match self.recycled_reasons.pop() {
+            Some(mut reused) => {
+                reused.clear();
+                reused.push_str(text);
+                reused
+            }
+            None => String::from(text),
+        });
+        self.acquire(sender_id, owned)
+    }
+
+    fn recycle_reason(&mut self, reason: Option<String>) {
+        if let Some(mut text) = reason
+            && self.recycled_reasons.len() < MAX_RECYCLED_STRINGS
+        {
+            text.clear();
+            self.recycled_reasons.push(text);
+        }
     }
 
     /// Releases a previously acquired cookie.
@@ -493,15 +650,25 @@ impl LogoutHold {
         let Some(idx) = self.holds.iter().position(|h| h.cookie == cookie) else {
             return false;
         };
-        self.holds.swap_remove(idx);
+        let removed = self.holds.swap_remove(idx);
+        self.recycle_reason(removed.reason);
         true
     }
 
     /// Releases every hold owned by `sender_id` (e.g. on D-Bus `NameOwnerChanged` disconnect).
     pub fn release_sender(&mut self, sender_id: u64) -> usize {
-        let before = self.holds.len();
-        self.holds.retain(|h| h.sender_id != sender_id);
-        before - self.holds.len()
+        let mut released = 0usize;
+        let mut idx = 0usize;
+        while idx < self.holds.len() {
+            if self.holds[idx].sender_id == sender_id {
+                let removed = self.holds.swap_remove(idx);
+                self.recycle_reason(removed.reason);
+                released += 1;
+            } else {
+                idx += 1;
+            }
+        }
+        released
     }
 
     /// Whether any logout delay hold is currently active.
@@ -509,9 +676,26 @@ impl LogoutHold {
         !self.holds.is_empty()
     }
 
+    /// Visits transient in-memory reasons with zero allocations.
+    pub fn for_each_transient_reason<'a>(&'a self, mut visit: impl FnMut(&'a str)) {
+        for hold in &self.holds {
+            if let Some(reason) = hold.reason.as_deref() {
+                visit(reason);
+            }
+        }
+    }
+
+    /// Populates `out` with transient in-memory reasons without allocating in steady state.
+    pub fn write_transient_reasons<'a>(&'a self, out: &mut Vec<&'a str>) {
+        out.clear();
+        self.for_each_transient_reason(|reason| out.push(reason));
+    }
+
     /// Transient in-memory reasons for live UI display only (never persist or log).
     pub fn transient_reasons(&self) -> Vec<&str> {
-        self.holds.iter().filter_map(|h| h.reason.as_deref()).collect()
+        let mut out = Vec::new();
+        self.write_transient_reasons(&mut out);
+        out
     }
 }
 
@@ -526,6 +710,49 @@ pub enum EvictionPlan {
     PreserveUnsaved,
 }
 
+/// Plans cached RAM buffer evictions into a caller-owned `out_drop_indices` buffer without extra allocations.
+///
+/// Returns `true` when `incoming_bytes` can be admitted (with exact indices populated in
+/// `out_drop_indices`), or `false` when unsaved/unknown entries must be preserved.
+pub fn plan_ram_eviction_into(
+    entries: &[(WorkState, usize)],
+    incoming_bytes: usize,
+    limit_bytes: usize,
+    out_drop_indices: &mut Vec<usize>,
+) -> bool {
+    out_drop_indices.clear();
+    let (mut used, saved_sum) = entries.iter().fold((0usize, 0usize), |(u, s), &(st, b)| {
+        (
+            u.saturating_add(b),
+            if st == WorkState::Saved && b > 0 {
+                s.saturating_add(b)
+            } else {
+                s
+            },
+        )
+    });
+    if used
+        .saturating_sub(saved_sum)
+        .saturating_add(incoming_bytes)
+        > limit_bytes
+    {
+        return false;
+    }
+    if used.saturating_add(incoming_bytes) <= limit_bytes {
+        return true;
+    }
+    for (idx, &(state, bytes)) in entries.iter().enumerate() {
+        if used.saturating_add(incoming_bytes) <= limit_bytes {
+            break;
+        }
+        if state == WorkState::Saved && bytes > 0 {
+            used = used.saturating_sub(bytes);
+            out_drop_indices.push(idx);
+        }
+    }
+    used.saturating_add(incoming_bytes) <= limit_bytes
+}
+
 /// Plans which cached RAM buffers may be dropped to admit `incoming_bytes` within `limit_bytes`.
 ///
 /// Only entries with [`WorkState::Saved`] and non-zero cached RAM bytes may drop their RAM copy.
@@ -535,20 +762,54 @@ pub fn plan_ram_eviction(
     incoming_bytes: usize,
     limit_bytes: usize,
 ) -> EvictionPlan {
-    let mut used: usize = entries.iter().fold(0usize, |acc, &(_, b)| acc.saturating_add(b));
     let mut to_drop = Vec::new();
-    for (idx, &(state, bytes)) in entries.iter().enumerate() {
-        if used.saturating_add(incoming_bytes) <= limit_bytes {
-            break;
-        }
-        if state == WorkState::Saved && bytes > 0 {
-            used = used.saturating_sub(bytes);
-            to_drop.push(idx);
-        }
-    }
-    if used.saturating_add(incoming_bytes) <= limit_bytes {
+    if plan_ram_eviction_into(entries, incoming_bytes, limit_bytes, &mut to_drop) {
         EvictionPlan::DropSavedCaches(to_drop)
     } else {
         EvictionPlan::PreserveUnsaved
     }
+}
+
+/// Snapshot rendered by [`write_status_json_into`] for `/desktop/work_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkStatusSnapshot {
+    pub editor_state: WorkState,
+    pub editor_revision: u64,
+    pub durable_revision: Option<u64>,
+    pub volatile_revision: Option<u64>,
+    pub volatile_ram: bool,
+    pub captures_state: WorkState,
+    pub native_state: WorkState,
+}
+
+/// Streams `/desktop/work_state` summary JSON into `out` without temporary string allocations.
+pub fn write_status_json_into(snapshot: &WorkStatusSnapshot, out: &mut String) {
+    out.clear();
+    out.reserve(160);
+    let _ = write!(
+        out,
+        "{{\"editor\":{{\"state\":\"{}\",\"revision\":{},\"durable_revision\":",
+        snapshot.editor_state.as_str(),
+        snapshot.editor_revision,
+    );
+    match snapshot.durable_revision {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"volatile_revision\":");
+    match snapshot.volatile_revision {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(
+        out,
+        ",\"volatile_ram\":{}}},\"captures\":\"{}\",\"native\":\"{}\"}}",
+        snapshot.volatile_ram,
+        snapshot.captures_state.as_str(),
+        snapshot.native_state.as_str(),
+    );
 }

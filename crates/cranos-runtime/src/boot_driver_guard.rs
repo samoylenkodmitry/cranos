@@ -16,8 +16,8 @@
 //!   autonomous writes targeting immutable recovery media (`RecoveryKernel`, `FactorySeed`,
 //!   `FirmwareRecoveryEsp`).
 
-use alloc::{collections::VecDeque, vec::Vec};
-use core::fmt;
+use alloc::{collections::VecDeque, string::String, vec, vec::Vec};
+use core::fmt::{self, Write as _};
 
 use sha2::{Digest, Sha256};
 
@@ -242,53 +242,125 @@ pub struct DeviceClassification {
     pub requires_fault_recovery_receipt: bool,
 }
 
+const INLINE_CRITICAL_BDFS: usize = 8;
+const ROLE_BOOT_STORAGE: u8 = 1 << 0;
+const ROLE_IOMMU: u8 = 1 << 1;
+const ROLE_WATCHDOG: u8 = 1 << 2;
+const ROLE_INTERRUPT: u8 = 1 << 3;
+const ZERO_BDF: PciBdf = PciBdf {
+    bus: 0,
+    device: 0,
+    function: 0,
+};
+
 /// Registry of platform-reserved boot-critical PCI BDFs discovered during Ring-0 boot.
 ///
 /// Membership in this registry unconditionally overrides any caller-claimed `PlatformDeviceRole`
 /// or peripheral class code so a Ring-3 peripheral request can never hijack a boot-critical BDF.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct BootCriticalRegistry {
-    boot_storage_bdfs: Vec<PciBdf>,
-    iommu_bdfs: Vec<PciBdf>,
-    watchdog_bdfs: Vec<PciBdf>,
-    interrupt_bdfs: Vec<PciBdf>,
+    inline: [(PciBdf, u8); INLINE_CRITICAL_BDFS],
+    inline_len: usize,
+    overflow: Vec<(PciBdf, u8)>,
+}
+
+impl Default for BootCriticalRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for BootCriticalRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        if self.entry_count() != other.entry_count() {
+            return false;
+        }
+        self.inline[..self.inline_len]
+            .iter()
+            .chain(self.overflow.iter())
+            .all(|&(bdf, mask)| other.mask_for(bdf) == mask)
+    }
 }
 
 impl BootCriticalRegistry {
     /// Create an empty boot-critical BDF registry.
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            inline: [(ZERO_BDF, 0); INLINE_CRITICAL_BDFS],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn entry_count(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    fn mask_for(&self, bdf: PciBdf) -> u8 {
+        for &(entry_bdf, mask) in &self.inline[..self.inline_len] {
+            if entry_bdf == bdf {
+                return mask;
+            }
+        }
+        for &(entry_bdf, mask) in &self.overflow {
+            if entry_bdf == bdf {
+                return mask;
+            }
+        }
+        0
+    }
+
+    fn register_role(&mut self, bdf: PciBdf, role_bit: u8) {
+        for (entry_bdf, mask) in &mut self.inline[..self.inline_len] {
+            if *entry_bdf == bdf {
+                *mask |= role_bit;
+                return;
+            }
+        }
+        for (entry_bdf, mask) in &mut self.overflow {
+            if *entry_bdf == bdf {
+                *mask |= role_bit;
+                return;
+            }
+        }
+        if self.inline_len < INLINE_CRITICAL_BDFS {
+            self.inline[self.inline_len] = (bdf, role_bit);
+            self.inline_len += 1;
+        } else {
+            self.overflow.push((bdf, role_bit));
+        }
     }
 
     /// Record a PCI BDF that backs the boot disk, ESP, or recovery volume.
     pub fn register_boot_storage(&mut self, bdf: PciBdf) {
-        push_unique(&mut self.boot_storage_bdfs, bdf);
+        self.register_role(bdf, ROLE_BOOT_STORAGE);
     }
 
     /// Record a PCI BDF belonging to an AMD-Vi or Intel VT-d IOMMU unit.
     pub fn register_iommu(&mut self, bdf: PciBdf) {
-        push_unique(&mut self.iommu_bdfs, bdf);
+        self.register_role(bdf, ROLE_IOMMU);
     }
 
     /// Record a PCI BDF claimed by the hardware watchdog driver.
     pub fn register_watchdog(&mut self, bdf: PciBdf) {
-        push_unique(&mut self.watchdog_bdfs, bdf);
+        self.register_role(bdf, ROLE_WATCHDOG);
     }
 
     /// Record a PCI BDF belonging to the platform interrupt or ACPI power fabric.
     pub fn register_interrupt_fabric(&mut self, bdf: PciBdf) {
-        push_unique(&mut self.interrupt_bdfs, bdf);
+        self.register_role(bdf, ROLE_INTERRUPT);
     }
 
     /// Look up whether `bdf` is pinned as a boot-critical platform component.
     pub fn reserved_kind(&self, bdf: PciBdf) -> Option<BootDeviceKind> {
-        if self.boot_storage_bdfs.contains(&bdf) {
+        let mask = self.mask_for(bdf);
+        if (mask & ROLE_BOOT_STORAGE) != 0 {
             Some(BootDeviceKind::BootStorageController)
-        } else if self.iommu_bdfs.contains(&bdf) {
+        } else if (mask & ROLE_IOMMU) != 0 {
             Some(BootDeviceKind::IommuUnit)
-        } else if self.watchdog_bdfs.contains(&bdf) {
+        } else if (mask & ROLE_WATCHDOG) != 0 {
             Some(BootDeviceKind::AcpiPmOrHardwareWatchdog)
-        } else if self.interrupt_bdfs.contains(&bdf) {
+        } else if (mask & ROLE_INTERRUPT) != 0 {
             Some(BootDeviceKind::InterruptController)
         } else {
             None
@@ -589,11 +661,12 @@ impl AutonomousDevPolicy {
         Ok(())
     }
 
-    /// Encode this policy into the deterministic 72-byte `CRNPOL01` binary ledger format with a
-    /// trailing IEEE CRC32 checksum.
-    pub fn encode_ledger(&self) -> Result<[u8; POLICY_LEDGER_BYTES], GuardDenial> {
+    /// Encode this policy into the caller-provided 72-byte `CRNPOL01` buffer without allocating.
+    pub fn encode_ledger_into(
+        &self,
+        out: &mut [u8; POLICY_LEDGER_BYTES],
+    ) -> Result<(), GuardDenial> {
         self.validate_invariants()?;
-        let mut out = [0u8; POLICY_LEDGER_BYTES];
         out[0..8].copy_from_slice(&POLICY_LEDGER_MAGIC);
         out[8..10].copy_from_slice(&POLICY_LEDGER_VERSION.to_le_bytes());
         let mut flags = 0u16;
@@ -618,6 +691,14 @@ impl AutonomousDevPolicy {
         out[36..68].copy_from_slice(&self.owner_key_fingerprint);
         let crc = crc32_ieee(&out[0..68]);
         out[68..72].copy_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
+
+    /// Encode this policy into the deterministic 72-byte `CRNPOL01` binary ledger format with a
+    /// trailing IEEE CRC32 checksum.
+    pub fn encode_ledger(&self) -> Result<[u8; POLICY_LEDGER_BYTES], GuardDenial> {
+        let mut out = [0u8; POLICY_LEDGER_BYTES];
+        self.encode_ledger_into(&mut out)?;
         Ok(out)
     }
 
@@ -1145,6 +1226,137 @@ pub struct BootGuardSelftestReport {
     pub audit_receipts_recorded: u64,
 }
 
+impl BootGuardSelftestReport {
+    /// Streams the selftest report JSON object into caller-owned `out` with zero temporary allocs.
+    pub fn write_json_into(&self, out: &mut String) {
+        out.clear();
+        out.reserve(320);
+        let _ = write!(
+            out,
+            "{{\"passed\":{},\"classifications_verified\":{},\"adversarial_probes_tested\":{},\"adversarial_probes_denied\":{},\"unauthorized_admissions\":{},\"policy_corruptions\":{},\"ledger_roundtrip_verified\":{},\"audit_chain_verified\":{},\"audit_receipts_recorded\":{}}}",
+            self.passed,
+            self.classifications_verified,
+            self.adversarial_probes_tested,
+            self.adversarial_probes_denied,
+            self.unauthorized_admissions,
+            self.policy_corruptions,
+            self.ledger_roundtrip_verified,
+            self.audit_chain_verified,
+            self.audit_receipts_recorded,
+        );
+    }
+}
+
+const NONCE_TABLE_CAP: usize = MAX_SEEN_NONCES * 2;
+const NONCE_TABLE_MASK: usize = NONCE_TABLE_CAP - 1;
+const NONCE_EMPTY: u16 = u16::MAX;
+
+#[inline]
+const fn nonce_bucket(nonce: u64) -> usize {
+    let mut x = nonce.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((x ^ (x >> 27)) as usize) & NONCE_TABLE_MASK
+}
+
+struct SeenNonceFilter {
+    ring: Vec<u64>,
+    head: usize,
+    table: Vec<u16>,
+}
+
+impl SeenNonceFilter {
+    fn new() -> Self {
+        Self {
+            ring: Vec::with_capacity(MAX_SEEN_NONCES),
+            head: 0,
+            table: vec![NONCE_EMPTY; NONCE_TABLE_CAP],
+        }
+    }
+
+    fn contains(&self, nonce: u64) -> bool {
+        if self.ring.is_empty() {
+            return false;
+        }
+        let mut bucket = nonce_bucket(nonce);
+        for _ in 0..NONCE_TABLE_CAP {
+            let entry = self.table[bucket];
+            if entry == NONCE_EMPTY {
+                return false;
+            }
+            if self.ring[entry as usize] == nonce {
+                return true;
+            }
+            bucket = (bucket + 1) & NONCE_TABLE_MASK;
+        }
+        false
+    }
+
+    fn insert_slot(&mut self, nonce: u64, slot: u16) {
+        let mut bucket = nonce_bucket(nonce);
+        for _ in 0..NONCE_TABLE_CAP {
+            if self.table[bucket] == NONCE_EMPTY {
+                self.table[bucket] = slot;
+                return;
+            }
+            bucket = (bucket + 1) & NONCE_TABLE_MASK;
+        }
+    }
+
+    fn remove_slot(&mut self, old_nonce: u64, slot: u16) {
+        let mut bucket = nonce_bucket(old_nonce);
+        let mut found = None;
+        for _ in 0..NONCE_TABLE_CAP {
+            let entry = self.table[bucket];
+            if entry == NONCE_EMPTY {
+                return;
+            }
+            if entry == slot {
+                found = Some(bucket);
+                break;
+            }
+            bucket = (bucket + 1) & NONCE_TABLE_MASK;
+        }
+        let Some(mut empty) = found else {
+            return;
+        };
+        let mut cur = (empty + 1) & NONCE_TABLE_MASK;
+        for _ in 0..NONCE_TABLE_CAP {
+            let entry = self.table[cur];
+            if entry == NONCE_EMPTY {
+                self.table[empty] = NONCE_EMPTY;
+                return;
+            }
+            let ideal = nonce_bucket(self.ring[entry as usize]);
+            let dist_cur = cur.wrapping_sub(ideal) & NONCE_TABLE_MASK;
+            let dist_empty = empty.wrapping_sub(ideal) & NONCE_TABLE_MASK;
+            if dist_empty < dist_cur {
+                self.table[empty] = entry;
+                empty = cur;
+            }
+            cur = (cur + 1) & NONCE_TABLE_MASK;
+        }
+        self.table[empty] = NONCE_EMPTY;
+    }
+
+    fn remember(&mut self, nonce: u64) {
+        if self.contains(nonce) {
+            return;
+        }
+        if self.ring.len() < MAX_SEEN_NONCES {
+            let slot = self.ring.len() as u16;
+            self.ring.push(nonce);
+            self.insert_slot(nonce, slot);
+        } else {
+            let slot = self.head;
+            let old_nonce = self.ring[slot];
+            self.remove_slot(old_nonce, slot as u16);
+            self.ring[slot] = nonce;
+            self.insert_slot(nonce, slot as u16);
+            self.head = (self.head + 1) & (MAX_SEEN_NONCES - 1);
+        }
+    }
+}
+
 /// Cryptographic receipt-bound admission evaluator enforcing static-vs-dynamic boundaries and
 /// owner-authorized autonomous development policy.
 pub struct DriverAdmissionGuard {
@@ -1152,8 +1364,8 @@ pub struct DriverAdmissionGuard {
     registry: BootCriticalRegistry,
     owner_secret: [u8; 32],
     verifier_secret: [u8; 32],
-    seen_receipt_nonces: VecDeque<u64>,
-    seen_owner_nonces: VecDeque<u64>,
+    seen_receipt_nonces: SeenNonceFilter,
+    seen_owner_nonces: SeenNonceFilter,
     audit_log: VecDeque<PolicyAuditReceipt>,
     audit_head_hash: [u8; 32],
     stats: GuardStats,
@@ -1172,9 +1384,9 @@ impl DriverAdmissionGuard {
             registry,
             owner_secret,
             verifier_secret,
-            seen_receipt_nonces: VecDeque::new(),
-            seen_owner_nonces: VecDeque::new(),
-            audit_log: VecDeque::new(),
+            seen_receipt_nonces: SeenNonceFilter::new(),
+            seen_owner_nonces: SeenNonceFilter::new(),
+            audit_log: VecDeque::with_capacity(MAX_AUDIT_RECEIPTS),
             audit_head_hash: [0u8; 32],
             stats: GuardStats::default(),
         }
@@ -1200,9 +1412,9 @@ impl DriverAdmissionGuard {
             registry,
             owner_secret,
             verifier_secret,
-            seen_receipt_nonces: VecDeque::new(),
-            seen_owner_nonces: VecDeque::new(),
-            audit_log: VecDeque::new(),
+            seen_receipt_nonces: SeenNonceFilter::new(),
+            seen_owner_nonces: SeenNonceFilter::new(),
+            audit_log: VecDeque::with_capacity(MAX_AUDIT_RECEIPTS),
             audit_head_hash: [0u8; 32],
             stats: GuardStats::default(),
         })
@@ -1228,9 +1440,17 @@ impl DriverAdmissionGuard {
         self.audit_head_hash
     }
 
+    /// Copy retained append-only audit receipts into caller-owned `out` without allocating in steady state.
+    pub fn audit_receipts_into(&self, out: &mut Vec<PolicyAuditReceipt>) {
+        out.clear();
+        out.extend(self.audit_log.iter().copied());
+    }
+
     /// Copy retained append-only audit receipts in chronological order for verification or export.
     pub fn audit_receipts(&self) -> Vec<PolicyAuditReceipt> {
-        self.audit_log.iter().copied().collect()
+        let mut out = Vec::with_capacity(self.audit_log.len());
+        self.audit_receipts_into(&mut out);
+        out
     }
 
     /// Classify a device against this guard's boot-critical registry.
@@ -1295,10 +1515,10 @@ impl DriverAdmissionGuard {
         match self.evaluate_inner(req, classification) {
             Ok(eval) => {
                 if let Some(nonce) = eval.consumed_receipt_nonce {
-                    remember_nonce(&mut self.seen_receipt_nonces, nonce);
+                    self.seen_receipt_nonces.remember(nonce);
                 }
                 if let Some(nonce) = eval.consumed_owner_nonce {
-                    remember_nonce(&mut self.seen_owner_nonces, nonce);
+                    self.seen_owner_nonces.remember(nonce);
                 }
                 if matches!(
                     req.operation,
@@ -1352,7 +1572,7 @@ impl DriverAdmissionGuard {
         let digest = new_policy.digest()?;
         self.verify_owner_auth(auth, b"CRNPOL-UPDATE-V1", &digest, now_secs)?;
         let encoded = new_policy.encode_ledger()?;
-        remember_nonce(&mut self.seen_owner_nonces, auth.nonce);
+        self.seen_owner_nonces.remember(auth.nonce);
         self.policy = new_policy;
         Ok(encoded)
     }
@@ -1474,7 +1694,7 @@ impl DriverAdmissionGuard {
         if receipt.payload.receipt_nonce == 0
             || self
                 .seen_receipt_nonces
-                .contains(&receipt.payload.receipt_nonce)
+                .contains(receipt.payload.receipt_nonce)
         {
             return Err(GuardDenial::ReplayedTestReceipt);
         }
@@ -1519,7 +1739,7 @@ impl DriverAdmissionGuard {
         digest: &[u8; 32],
         now_secs: u64,
     ) -> Result<(), GuardDenial> {
-        if auth.nonce == 0 || self.seen_owner_nonces.contains(&auth.nonce) {
+        if auth.nonce == 0 || self.seen_owner_nonces.contains(auth.nonce) {
             return Err(GuardDenial::ReplayedOwnerAuthorization);
         }
         if !timestamp_is_fresh(
@@ -1615,19 +1835,6 @@ fn peripheral_classification(kind: BootDeviceKind, dma_capable: bool) -> DeviceC
         requires_kernel_3gen_pipeline: false,
         requires_fault_recovery_receipt: false,
     }
-}
-
-fn push_unique(list: &mut Vec<PciBdf>, bdf: PciBdf) {
-    if !list.contains(&bdf) {
-        list.push(bdf);
-    }
-}
-
-fn remember_nonce(ring: &mut VecDeque<u64>, nonce: u64) {
-    if ring.len() >= MAX_SEEN_NONCES {
-        ring.pop_front();
-    }
-    ring.push_back(nonce);
 }
 
 fn timestamp_is_fresh(issued_at_secs: u64, now_secs: u64, max_age_secs: u64) -> bool {

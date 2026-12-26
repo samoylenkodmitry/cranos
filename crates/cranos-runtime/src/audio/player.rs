@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! The playback clock of the mixer. The driver supplies the device position and the time.
 //!
 //! One render feeds both outputs. The headset receives a copy of the frames
@@ -14,9 +15,9 @@ const PACKET_NS: u64 = PACKET_FRAMES as u64 * 1_000_000_000 / RATE as u64;
 const QUEUE_FRAMES: usize = CAPACITY / FRAME_BYTES;
 /// A device that stops the position for longer than this time is lost.
 pub const STALL_NS: u64 = 250_000_000;
-/// The clock runs through short gaps of a client with bursty output.
+// The clock runs through short gaps of a client with bursty output.
 const PARK_NS: u64 = 200_000_000;
-/// A device can fill its own buffer at its start. It has done so after this time.
+// A device can fill its own buffer at its start. It has done so after this time.
 const WARM_NS: u64 = 500_000_000;
 
 pub type Frame = [i16; 2];
@@ -63,18 +64,18 @@ pub enum Action {
 pub fn position(control: u32, bytes: u32) -> Option<usize> {
     let running = control & 2 != 0 && control != u32::MAX;
     (running && bytes as usize <= super::PLAYBACK_BYTES)
-        .then(|| bytes as usize / FRAME_BYTES % (super::PLAYBACK_BYTES / FRAME_BYTES))
+        .then_some(bytes as usize / FRAME_BYTES % (super::PLAYBACK_BYTES / FRAME_BYTES))
 }
 
 pub struct Player {
     pub mixer: Mixer,
     pub peak: u16,
     cursor: Cursor,
-    /// The time of the last step with a device position.
+    // The time of the last step with a device position.
     polled_ns: u64,
-    /// The time of the last step with a new device position.
+    // The time of the last step with a new device position.
     moved_ns: u64,
-    /// The start of the device and the frames that it took since then.
+    // The start of the device and the frames that it took since then.
     started_ns: u64,
     played: u64,
     /// The frames that the device took beyond the nominal rate in the first half second after its last
@@ -82,7 +83,7 @@ pub struct Player {
     /// of the two clocks.
     pub start_ahead: Option<i64>,
     measured: bool,
-    /// The real time up to which a route without speakers consumed the queues.
+    // The real time up to which a route without speakers consumed the queues.
     drained_ns: u64,
     idle_since: Option<u64>,
     flush: bool,
@@ -185,9 +186,13 @@ impl Player {
                 self.mixer.starved(empty_ns);
                 self.cursor.queued = 0;
             }
-            let first = played.min(size - old);
-            buffer[old..old + first].fill([0; 2]);
-            buffer[..played - first].fill([0; 2]);
+            if played > 0 {
+                let first = played.min(size - old);
+                buffer[old..old + first].fill([0; 2]);
+                if played > first {
+                    buffer[..played - first].fill([0; 2]);
+                }
+            }
         }
         if position.is_none() {
             // A source that ended on another route must not hold up this one.
@@ -227,14 +232,16 @@ impl Player {
         loop {
             // A source that runs dry leaves the mix. The others can then fill the lead.
             let (offset, frames) =
-                self.cursor.refill(size, self.mixer.pending(), self.mixer.ready());
+                self.cursor
+                    .refill(size, self.mixer.pending(), self.mixer.ready());
             if frames == 0 {
                 break;
             }
             level = None;
             let first = frames.min(size - offset);
-            for (start, count) in [(offset, first), (0, frames - first)] {
-                self.render(&mut buffer[start..start + count], route);
+            self.render(&mut buffer[offset..offset + first], route);
+            if frames > first {
+                self.render(&mut buffer[..frames - first], route);
             }
         }
         // The peak describes the last rendered frames.
@@ -246,7 +253,7 @@ impl Player {
         }
     }
 
-    /// Consume the queues in real time without a device clock.
+    // Consume the queues in real time without a device clock.
     fn drain(&mut self, now: u64, route: Route) {
         self.peak = 0;
         self.mixer.moment = Moment::without_device(now);
@@ -260,11 +267,12 @@ impl Player {
         if self.drained_ns == 0 || now.saturating_sub(self.drained_ns) > longest {
             self.drained_ns = now.saturating_sub(PACKET_NS);
         }
+        let mut vr_buf = [[0; 2]; PACKET_FRAMES];
         while now.saturating_sub(self.drained_ns) >= PACKET_NS {
             self.drained_ns += PACKET_NS;
             let frames = self.mixer.pending().min(PACKET_FRAMES);
             if route.headset {
-                self.render(&mut [[0; 2]; PACKET_FRAMES][..frames], route);
+                self.render(&mut vr_buf[..frames], route);
             } else {
                 self.mixer.discard(frames);
             }
@@ -273,33 +281,53 @@ impl Player {
 
     fn render(&mut self, frames: &mut [Frame], route: Route) {
         if route.speakers && route.headset {
-            for chunk in frames.chunks_mut(PACKET_FRAMES) {
-                let mut vr_buf = [[0; 2]; PACKET_FRAMES];
-                let vr_slice = &mut vr_buf[..chunk.len()];
-                self.peak = self.peak.max(self.mixer.render_routes(
-                    Some((chunk, route.speakers_volume_pct)),
-                    Some((vr_slice, route.headset_volume_pct)),
+            if route.speakers_volume_pct == route.headset_volume_pct {
+                self.peak = self.peak.max(self.mixer.render_scaled(
+                    frames,
+                    route.speakers_volume_pct,
+                    false,
                 ));
-                self.push_headset_frames(vr_slice);
+                for chunk in frames.chunks(PACKET_FRAMES) {
+                    self.push_headset_frames(chunk);
+                }
+            } else {
+                let mut vr_buf = [[0; 2]; PACKET_FRAMES];
+                for chunk in frames.chunks_mut(PACKET_FRAMES) {
+                    let vr_slice = &mut vr_buf[..chunk.len()];
+                    self.peak = self.peak.max(self.mixer.render_routes(
+                        Some((chunk, route.speakers_volume_pct)),
+                        Some((vr_slice, route.headset_volume_pct)),
+                    ));
+                    self.push_headset_frames(vr_slice);
+                }
             }
         } else if route.speakers {
-            self.peak = self.peak.max(
-                self.mixer
-                    .render_scaled(frames, route.speakers_volume_pct, false),
-            );
+            self.peak = self.peak.max(self.mixer.render_scaled(
+                frames,
+                route.speakers_volume_pct,
+                false,
+            ));
         } else if route.headset {
-            for chunk in frames.chunks_mut(PACKET_FRAMES) {
-                let vr_slice = &mut chunk[..];
-                self.peak = self.peak.max(
-                    self.mixer
-                        .render_scaled(vr_slice, route.headset_volume_pct, false),
-                );
-                self.push_headset_frames(vr_slice);
+            self.peak = self.peak.max(self.mixer.render_scaled(
+                frames,
+                route.headset_volume_pct,
+                false,
+            ));
+            for chunk in frames.chunks(PACKET_FRAMES) {
+                self.push_headset_frames(chunk);
             }
         }
     }
 
     fn push_headset_frames(&mut self, frames: &[Frame]) {
+        if self.headset.capacity() < QUEUE_FRAMES {
+            self.headset.reserve(QUEUE_FRAMES - self.headset.len());
+        }
+        let frames = if frames.len() > QUEUE_FRAMES {
+            &frames[frames.len() - QUEUE_FRAMES..]
+        } else {
+            frames
+        };
         let extra = (self.headset.len() + frames.len()).saturating_sub(QUEUE_FRAMES);
         self.headset.drain(..extra.min(self.headset.len()));
         self.headset.extend(frames.iter());
@@ -308,11 +336,27 @@ impl Player {
     /// Take the next packet for the headset.
     pub fn headset_packet(&mut self, packet: &mut [u8; PACKET_BYTES]) -> usize {
         let frames = self.headset.len().min(PACKET_FRAMES);
-        for (out, frame) in packet.chunks_exact_mut(FRAME_BYTES).zip(self.headset.drain(..frames)) {
-            out[..2].copy_from_slice(&frame[0].to_le_bytes());
-            out[2..].copy_from_slice(&frame[1].to_le_bytes());
+        if frames == 0 {
+            return 0;
         }
+        let (out_frames, _) = packet.as_chunks_mut::<FRAME_BYTES>();
+        let (front, back) = self.headset.as_slices();
+        let first = front.len().min(frames);
+        encode_frames(&front[..first], &mut out_frames[..first]);
+        if first < frames {
+            encode_frames(&back[..frames - first], &mut out_frames[first..frames]);
+        }
+        self.headset.drain(..frames);
         frames * FRAME_BYTES
+    }
+}
+
+#[inline]
+fn encode_frames(src: &[Frame], dst: &mut [[u8; FRAME_BYTES]]) {
+    for (out, &frame) in dst.iter_mut().zip(src) {
+        let l = frame[0].to_le_bytes();
+        let r = frame[1].to_le_bytes();
+        *out = [l[0], l[1], r[0], r[1]];
     }
 }
 

@@ -44,8 +44,6 @@ const LEAST_BYTES: u64 = 1 << 30;
 const EARLY_NS: u64 = 60 * SECOND;
 /// This build of CranOS. Another one can perhaps keep a program that this one cannot.
 const BUILD: u32 = (crate::local_time::BUILT / 60) as u32;
-/// The processor is hot from here on.
-const HOT_C: u8 = 80;
 
 /// The state of the program that starts now.
 enum Phase {
@@ -326,7 +324,7 @@ fn look_at_computer(rests_ns: u64) -> Computer {
             || crate::file_ops::is_busy()
             || live_window::is_starting()
             || crate::session_end::is_active(),
-        hot: crate::power::snapshot().temp_c.is_some_and(|temp| temp >= HOT_C),
+        hot: crate::power::is_too_warm(),
         free_bytes: crate::guest_room::free_bytes(),
         free_places: crate::tools::free_places(),
     }

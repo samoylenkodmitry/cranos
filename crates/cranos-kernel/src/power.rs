@@ -29,8 +29,8 @@ use cranos_runtime::power_policy::{
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, SUSTAINED_CPU_HITS, SUSTAINED_GPU_HITS,
     advance_thermal_tier_for_workload, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
     evaluate_cpu_temp_sample, evaluate_workload, gpu_cooling, gpu_poll_interval_ns, is_within_hold,
-    is_light_work, select_fan_curves, select_fan_duty_step, select_pstate, should_poll_gpu_temp,
-    should_reconcile_pstate, speed_tier,
+    is_light_work, is_too_warm_for_extra_work, select_fan_curves, select_fan_duty_step, select_pstate,
+    should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
 };
 pub use cranos_runtime::power_policy::PowerProfile;
 
@@ -150,6 +150,7 @@ static ACTIVITY_GPU_HITS: AtomicU32 = AtomicU32::new(0);
 static FORCE_TICK: AtomicBool = AtomicBool::new(false);
 // 0 = P0+boost, 1 = P0 no-boost, 2 = P1 no-boost, 3 = P2 no-boost
 static THERMAL_TIER: AtomicU8 = AtomicU8::new(0);
+static TOO_WARM: AtomicBool = AtomicBool::new(false);
 
 // 10-sample moving average ring buffers (`SMOOTH_SAMPLES=10`)
 // so single-sample Tctl spikes never rev fans or jitter the header pill.
@@ -638,6 +639,11 @@ pub fn thermal_tier() -> u8 {
     THERMAL_TIER.load(Ordering::Acquire)
 }
 
+/// See [`is_too_warm_for_extra_work`].
+pub fn is_too_warm() -> bool {
+    TOO_WARM.load(Ordering::Relaxed)
+}
+
 pub fn is_gpu_cooling() -> bool {
     GPU_COOLING.load(Ordering::Acquire)
 }
@@ -794,6 +800,7 @@ pub fn tick(busy: bool) -> bool {
             t
         }
         CpuTempStep::FailClosedToFirmware => {
+            TOO_WARM.store(true, Ordering::Relaxed);
             restore_auto_fans();
             if HAS_AMD_PSTATES.load(Ordering::Acquire) {
                 let max_p = MAX_PSTATE.load(Ordering::Relaxed);
@@ -849,6 +856,10 @@ pub fn tick(busy: bool) -> bool {
         vr_active,
     );
     THERMAL_TIER.store(tier, Ordering::Relaxed);
+    let too_warm = is_too_warm_for_extra_work(is_too_warm(), eff_cpu);
+    if TOO_WARM.swap(too_warm, Ordering::Relaxed) != too_warm {
+        kprintln!("[power] {cpu_t} C, extra work {}", if too_warm { "waits" } else { "goes on" });
+    }
 
     let prof = profile();
     let max_p = MAX_PSTATE.load(Ordering::Relaxed);

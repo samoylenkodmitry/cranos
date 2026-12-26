@@ -28,6 +28,7 @@ pub mod capture_storage;
 pub mod card_link;
 pub mod card_queue;
 pub mod cargo_graph;
+pub mod cargo_pipeline;
 pub mod clipboard;
 pub mod clock_rate;
 pub mod close_wait;

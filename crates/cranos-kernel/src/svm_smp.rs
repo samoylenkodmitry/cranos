@@ -24,7 +24,7 @@ use cranos_runtime::guest_mem::GuestMemTable;
 use cranos_runtime::guest_user::CopyError;
 use cranos_runtime::mp_table::{GPU_SERVICE_MAX_VCPUS, MAX_VM_VCPUS};
 use cranos_runtime::page_change::{Changes, Inside};
-use cranos_runtime::start_record::{StartRecord, Step};
+use cranos_runtime::start_record::{Part, StartRecord, Step};
 use cranos_runtime::storage_rpc::{
     FreezeVfsAction, PooledVfsChannel, PooledVfsReq, PooledVfsResume, PooledVfsSubmit, RpcTicket, STATUS_NOT_SENT,
 };
@@ -1111,6 +1111,13 @@ impl<'a> SmpShared<'a> {
         }
     }
 
+    /// The time since `began`, a value of the counter of the processor.
+    fn ns_since(&self, began: u64) -> u64 {
+        // SAFETY: the instruction only reads the clock of this processor.
+        let ticks = unsafe { core::arch::x86_64::_rdtsc() }.saturating_sub(began);
+        ticks.saturating_mul(1000) / (self.tsc_hz / 1_000_000).max(1)
+    }
+
     fn ensure_ram_mapped(&self, gpa: u64, len: usize) -> bool {
         if self.cow_active.load(Ordering::Acquire) {
             // Check CoW BEFORE demand (matching `reclaim_demand_chunk`'s demand -> fence -> CoW
@@ -1127,7 +1134,8 @@ impl<'a> SmpShared<'a> {
             if !need_cow && !need_demand {
                 return true;
             }
-            return self.npt.lock().as_mut().is_some_and(|npt| {
+            let began = unsafe { core::arch::x86_64::_rdtsc() };
+            let done = self.npt.lock().as_mut().is_some_and(|npt| {
                 npt.ensure_ram_range_writable_with(
                     gpa,
                     len,
@@ -1136,13 +1144,18 @@ impl<'a> SmpShared<'a> {
                 )
                 .is_ok()
             });
+            self.start.part(if need_cow { Part::Copy } else { Part::Empty }, || self.ns_since(began));
+            return done;
         }
         if let Some(ref bm) = self.demand_bitmap
             && !bm.is_range_mapped(gpa, len)
         {
-            return self.npt.lock().as_mut().is_some_and(|npt| {
+            let began = unsafe { core::arch::x86_64::_rdtsc() };
+            let done = self.npt.lock().as_mut().is_some_and(|npt| {
                 npt.ensure_ram_range_mapped_with(gpa, len, || self.alloc_sparse_frame()).is_ok()
             });
+            self.start.part(Part::Empty, || self.ns_since(began));
+            return done;
         }
         true
     }
@@ -2333,6 +2346,7 @@ pub(super) unsafe fn run_vcpu_slice(
                                 core::hint::spin_loop();
                             }
                         }
+                        shared.start.part(Part::Wait, || shared.ns_since(check_now));
                         // SeqCst barrier ensures any concurrent sender seeing `polling == true`
                         // has already made its IRR bit or Venus/NVENC/service hint visible
                         // before the next `check_wake` or `hlt`.
@@ -2410,6 +2424,7 @@ pub(super) unsafe fn run_vcpu_slice(
                 notify.seen_npt_gen.store(local_npt_gen, Ordering::SeqCst);
             }
             wr_u32(v, VMCB_CLEAN, if vmcb_clean_supported { vmcb_clean } else { 0 });
+            let entered = core::arch::x86_64::_rdtsc();
             run_vmrun_with_state(
                 v,
                 ap.host_vmcb_pa,
@@ -2419,6 +2434,7 @@ pub(super) unsafe fn run_vcpu_slice(
                 host_xsave,
                 guest_xcr0,
             );
+            shared.start.part(Part::Inside, || shared.ns_since(entered));
             notify.inside.leave();
             if pages_changed && shared.has_deferred_frees.load(Ordering::SeqCst) {
                 shared.drain_deferred_frees();
@@ -2790,7 +2806,9 @@ pub(super) unsafe fn run_vcpu_slice(
                         && let Some(ram_off) = shared.mem.layout().gpa_to_offset(exit_info2, 1)
                     {
                         let flush_ctrl = if ap.flush_by_asid { 3u8 } else { 1u8 };
-                        let handled = if (exit_info1 & 0x03) == 0x03 {
+                        let began = core::arch::x86_64::_rdtsc();
+                        let is_copy = (exit_info1 & 0x03) == 0x03;
+                        let handled = if is_copy {
                             let cow_src = shared
                                 .npt
                                 .lock()
@@ -2908,6 +2926,7 @@ pub(super) unsafe fn run_vcpu_slice(
                             }
                         };
                         if handled {
+                            shared.start.part(if is_copy { Part::Copy } else { Part::Empty }, || shared.ns_since(began));
                             continue;
                         }
                     }

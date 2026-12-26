@@ -5,8 +5,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use cranos_llm::{ChatMessage, ChatRole, ChatToolCall};
-
-use crate::tools::json_escape;
+use cranos_runtime::openai_sse::{
+    SseToolCall, SseUsage, push_json_escape_strict, write_completion_json_into,
+    write_sse_content_chunk_into, write_sse_done_into, write_sse_role_chunk_into,
+    write_sse_tool_call_chunk_into,
+};
 
 /// How the request wants tool calling handled.
 #[derive(Clone, Debug)]
@@ -119,7 +122,7 @@ impl JsonVal {
             JsonVal::Num(_, raw) => out.push_str(raw),
             JsonVal::Str(s) => {
                 out.push('"');
-                out.push_str(&json_escape_strict(s));
+                push_json_escape_strict(out, s);
                 out.push('"');
             }
             JsonVal::Arr(items) => {
@@ -139,7 +142,7 @@ impl JsonVal {
                         out.push(',');
                     }
                     out.push('"');
-                    out.push_str(&json_escape_strict(k));
+                    push_json_escape_strict(out, k);
                     out.push_str("\":");
                     v.write_json(out);
                 }
@@ -152,21 +155,7 @@ impl JsonVal {
 /// Strict RFC 8259 JSON string escaper (escapes all control chars `< 0x20`).
 pub fn json_escape_strict(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x08' => out.push_str("\\b"),
-            '\x0C' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
+    push_json_escape_strict(&mut out, s);
     out
 }
 
@@ -237,7 +226,25 @@ impl<'a> JsonParser<'a> {
             return None;
         }
         self.pos += 1;
-        let mut out = String::new();
+        // Fast path: scan unescaped string up to closing `"` for a single exact-size allocation.
+        let fast_start = self.pos;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = core::str::from_utf8(&self.bytes[fast_start..self.pos]).ok()?;
+                self.pos += 1;
+                return Some(String::from(s));
+            }
+            if b == b'\\' {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = String::with_capacity((self.pos - fast_start) + 16);
+        if self.pos > fast_start {
+            let prefix = core::str::from_utf8(&self.bytes[fast_start..self.pos]).ok()?;
+            out.push_str(prefix);
+        }
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
@@ -617,7 +624,7 @@ pub fn parse_single_tool_call_body(body: &str) -> Option<(String, String)> {
             }
             first = false;
             json.push('"');
-            json.push_str(&json_escape_strict(pkey));
+            push_json_escape_strict(&mut json, pkey);
             json.push_str("\":");
             let vt = val.trim();
             let is_typed_json = (vt == "true" || vt == "false" || vt == "null")
@@ -632,7 +639,7 @@ pub fn parse_single_tool_call_body(body: &str) -> Option<(String, String)> {
                 json.push_str(vt);
             } else {
                 json.push('"');
-                json.push_str(&json_escape_strict(val));
+                push_json_escape_strict(&mut json, val);
                 json.push('"');
             }
             cursor = rest;
@@ -688,23 +695,6 @@ pub fn extract_inline_tool_calls(
     (visible, calls)
 }
 
-fn format_tool_calls_array(calls: &[EmittedToolCall]) -> String {
-    let mut out = String::from("[");
-    for (i, tc) in calls.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&format!(
-            "{{\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}",
-            json_escape_strict(&tc.id),
-            json_escape_strict(&tc.name),
-            json_escape_strict(&tc.arguments_json),
-        ));
-    }
-    out.push(']');
-    out
-}
-
 /// Usage metadata for OpenAI Chat Completions responses and SSE streams.
 #[derive(Clone, Copy, Default)]
 pub struct UsageStats {
@@ -713,17 +703,19 @@ pub struct UsageStats {
     pub completion_tokens: usize,
 }
 
-fn format_usage_json(u: UsageStats) -> String {
-    format!(
-        "{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{},\"prompt_tokens_details\":{{\"cached_tokens\":{}}}}}",
-        u.prompt_tokens,
-        u.completion_tokens,
-        u.prompt_tokens + u.completion_tokens,
-        u.cached_tokens,
-    )
+impl UsageStats {
+    #[inline]
+    const fn to_sse(self) -> SseUsage {
+        SseUsage {
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.completion_tokens,
+        }
+    }
 }
 
 /// Formats a complete non-streaming `chat.completion` JSON response.
+#[allow(clippy::too_many_arguments)]
 pub fn format_completion_json(
     req_id: &str,
     created: u64,
@@ -734,51 +726,55 @@ pub fn format_completion_json(
     usage: UsageStats,
     token_ids: Option<&[u32]>,
 ) -> String {
-    let content_field = if content.is_empty() && !tool_calls.is_empty() {
-        String::from("null")
+    let mut out = String::new();
+    if tool_calls.is_empty() {
+        write_completion_json_into(
+            &mut out,
+            req_id,
+            created,
+            model,
+            content,
+            &[],
+            finish_reason,
+            usage.to_sse(),
+            token_ids,
+        );
     } else {
-        format!("\"{}\"", json_escape_strict(content))
-    };
-    let tc_field = if tool_calls.is_empty() {
-        String::new()
-    } else {
-        format!(",\"tool_calls\":{}", format_tool_calls_array(tool_calls))
-    };
-    let ids = token_ids.map_or_else(String::new, |tokens| {
-        let array = serde_json::to_string(tokens).expect("u32 token IDs are JSON numbers");
-        format!(",\"token_ids\":{array}")
-    });
-    format!(
-        "{{\"id\":\"{}\",\"object\":\"chat.completion\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}{}}},\"finish_reason\":\"{}\"{ids}}}],\"usage\":{}}}\n",
-        json_escape(req_id),
-        created,
-        json_escape_strict(model),
-        content_field,
-        tc_field,
-        finish_reason,
-        format_usage_json(usage),
-    )
+        let mut views = Vec::with_capacity(tool_calls.len());
+        for tc in tool_calls {
+            views.push(SseToolCall {
+                id: &tc.id,
+                name: &tc.name,
+                arguments_json: &tc.arguments_json,
+            });
+        }
+        write_completion_json_into(
+            &mut out,
+            req_id,
+            created,
+            model,
+            content,
+            &views,
+            finish_reason,
+            usage.to_sse(),
+            token_ids,
+        );
+    }
+    out
 }
 
 /// Formats the initial SSE chunk announcing `delta.role = "assistant"`.
 pub fn format_sse_role_chunk(req_id: &str, created: u64, model: &str) -> String {
-    format!(
-        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"\"}},\"finish_reason\":null}}]}}\n\n",
-        json_escape(req_id),
-        created,
-        json_escape_strict(model),
-    )
+    let mut out = String::new();
+    write_sse_role_chunk_into(&mut out, req_id, created, model);
+    out
 }
 
 /// Formats one incremental SSE `delta.content` chunk.
 pub fn format_sse_content_chunk(req_id: &str, created: u64, model: &str, text: &str) -> String {
-    format!(
-        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
-        json_escape(req_id),
-        created,
-        json_escape_strict(model),
-        json_escape_strict(text),
-    )
+    let mut out = String::new();
+    write_sse_content_chunk_into(&mut out, req_id, created, model, text);
+    out
 }
 
 /// Formats one SSE `delta.tool_calls` chunk for index `tc_index`.
@@ -789,16 +785,20 @@ pub fn format_sse_tool_call_chunk(
     tc_index: usize,
     tc: &EmittedToolCall,
 ) -> String {
-    format!(
-        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":{},\"id\":\"{}\",\"type\":\"function\",\"function\":{{\"name\":\"{}\",\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
-        json_escape(req_id),
+    let mut out = String::new();
+    write_sse_tool_call_chunk_into(
+        &mut out,
+        req_id,
         created,
-        json_escape_strict(model),
+        model,
         tc_index,
-        json_escape_strict(&tc.id),
-        json_escape_strict(&tc.name),
-        json_escape_strict(&tc.arguments_json),
-    )
+        SseToolCall {
+            id: &tc.id,
+            name: &tc.name,
+            arguments_json: &tc.arguments_json,
+        },
+    );
+    out
 }
 
 /// Formats the terminal SSE chunk (`finish_reason`), optional `usage` chunk, and `[DONE]`.
@@ -809,22 +809,14 @@ pub fn format_sse_done(
     finish_reason: &str,
     usage: Option<UsageStats>,
 ) -> String {
-    let mut out = format!(
-        "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{}\"}}]}}\n\n",
-        json_escape(req_id),
+    let mut out = String::new();
+    write_sse_done_into(
+        &mut out,
+        req_id,
         created,
-        json_escape_strict(model),
+        model,
         finish_reason,
+        usage.map(UsageStats::to_sse),
     );
-    if let Some(u) = usage {
-        out.push_str(&format!(
-            "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",\"created\":{},\"model\":\"{}\",\"choices\":[],\"usage\":{}}}\n\n",
-            json_escape(req_id),
-            created,
-            json_escape_strict(model),
-            format_usage_json(u),
-        ));
-    }
-    out.push_str("data: [DONE]\n\n");
     out
 }

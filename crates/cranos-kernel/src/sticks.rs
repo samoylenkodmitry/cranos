@@ -13,6 +13,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
+use cranos_runtime::kernel_apps_bridge_hotpath::{StickStatusEntry, write_sticks_status_json_into};
 use cranos_runtime::stick::{Blocks, Volume, volumes};
 use cranos_runtime::sticks::{End, Row, Step, Sticks};
 use cranos_runtime::storage_service::PartitionDesc;
@@ -45,6 +46,9 @@ struct Work {
     started: bool,
     /// The rows of the last pass.
     shown: Vec<Row>,
+    // Reused buffers for steady-state zero-alloc polling and departure sweeps.
+    scratch_rows: Vec<Row>,
+    scratch_gone: Vec<usize>,
 }
 
 static WORK: SpinMutex<Work> = SpinMutex::new(Work {
@@ -54,6 +58,8 @@ static WORK: SpinMutex<Work> = SpinMutex::new(Work {
     quiet: Vec::new(),
     started: false,
     shown: Vec::new(),
+    scratch_rows: Vec::new(),
+    scratch_gone: Vec::new(),
 });
 /// Counts the changes of the rows.
 static REVISION: AtomicU32 = AtomicU32::new(0);
@@ -89,10 +95,16 @@ pub fn poll() -> bool {
     JOBS.lock().append(&mut jobs);
     look();
     let mut work = WORK.lock();
-    let rows = work.sticks.rows();
-    let changed = rows != work.shown;
+    let Work {
+        sticks,
+        shown,
+        scratch_rows,
+        ..
+    } = &mut *work;
+    sticks.write_rows_into(scratch_rows);
+    let changed = scratch_rows != shown;
     if changed {
-        work.shown = rows;
+        core::mem::swap(shown, scratch_rows);
         REVISION.fetch_add(1, Ordering::Relaxed);
     }
     changed
@@ -149,9 +161,9 @@ fn drop_gone(work: &mut Work) {
     let there = |number: usize| xhci::disk_info(number).is_some();
     work.known.retain(|number| there(*number));
     work.looks.retain(|look| there(look.number));
-    let gone = work.sticks.keep(there);
-    for number in &gone {
-        LEASES.lock().remove_disk(crate::block::usb_disk(*number));
+    work.sticks.keep_into(there, &mut work.scratch_gone);
+    for &number in &work.scratch_gone {
+        LEASES.lock().remove_disk(crate::block::usb_disk(number));
         crate::kprintln!("[sticks] usb disk {number} is gone");
     }
 }
@@ -298,7 +310,19 @@ fn start_open(vol: &str) {
 /// Runs a request of the desktop API: `op` is `open` or `eject`, `vol` is the name of a volume.
 pub fn api(payload: &str) -> Result<(), String> {
     let json: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The request is not JSON")?;
-    let vol = json["vol"].as_str().filter(|vol| rows().iter().any(|row| row.vol == *vol)).ok_or("CranOS has no such stick")?;
+    let vol = json["vol"]
+        .as_str()
+        .filter(|vol| {
+            let mut work = WORK.lock();
+            let Work {
+                sticks,
+                scratch_rows,
+                ..
+            } = &mut *work;
+            sticks.write_rows_into(scratch_rows);
+            scratch_rows.iter().any(|row| row.vol == *vol)
+        })
+        .ok_or("CranOS has no such stick")?;
     match json["op"].as_str() {
         Some("open") => start_open(vol),
         Some("eject") => start_eject(vol),
@@ -310,17 +334,32 @@ pub fn api(payload: &str) -> Result<(), String> {
 /// The sticks for the desktop API.
 pub fn status_json() -> String {
     let parts = bridge::partitions();
-    let sticks: Vec<serde_json::Value> = rows()
-        .into_iter()
-        .map(|row| {
-            let part = parts.iter().find(|part| part.vol == row.vol);
-            let ready = bridge::active_service_vol(&row.vol);
-            let why = if ready.is_some() { None } else { why_gone(&row.vol) };
-            serde_json::json!({
-                "vol": row.vol, "title": row.title, "fs": part.map(|part| part.fs.as_str()), "mib": part.map(|part| part.mib),
-                "open": row.open, "ends": row.ends, "ready": ready.is_some(), "rw": ready.is_some_and(|(_, rw)| rw), "why": why,
-            })
-        })
-        .collect();
-    serde_json::json!({ "sticks": sticks }).to_string()
+    let all_rows = rows();
+    let mut whys: Vec<Option<String>> = Vec::with_capacity(all_rows.len());
+    let mut readys: Vec<(bool, bool)> = Vec::with_capacity(all_rows.len());
+    for row in &all_rows {
+        let ready = bridge::active_service_vol(&row.vol);
+        let why = if ready.is_some() { None } else { why_gone(&row.vol) };
+        readys.push((ready.is_some(), ready.is_some_and(|(_, rw)| rw)));
+        whys.push(why);
+    }
+    let mut entries: Vec<StickStatusEntry<'_>> = Vec::with_capacity(all_rows.len());
+    for (idx, row) in all_rows.iter().enumerate() {
+        let part = parts.iter().find(|part| part.vol == row.vol);
+        let (ready, rw) = readys[idx];
+        entries.push(StickStatusEntry {
+            vol: &row.vol,
+            title: &row.title,
+            fs: part.map(|part| part.fs.as_str()),
+            mib: part.map(|part| part.mib),
+            open: row.open,
+            ends: row.ends,
+            ready,
+            rw,
+            why: whys[idx].as_deref(),
+        });
+    }
+    let mut out = String::with_capacity(16 + entries.len() * 192);
+    write_sticks_status_json_into(&mut out, &entries);
+    out
 }

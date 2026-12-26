@@ -452,36 +452,54 @@ pub struct GptPartition {
 
 /// Enumerates all GPT partitions across every NVMe namespace.
 pub fn gpt_partitions() -> Vec<GptPartition> {
+    use cranos_runtime::fs_hotpath::{parse_gpt_entry, parse_gpt_header};
+
     let mut parts = Vec::new();
     let count = disk_count();
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf = Vec::new();
     for di in 0..count {
         let Some(info) = disk_info(di) else {
             continue;
         };
-        let mut hdr = vec![0u8; info.sector_size];
-        if read_bytes(di, info.sector_size as u64, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+        let hdr_slice = if info.sector_size <= stack_buf.len() {
+            &mut stack_buf[..info.sector_size]
+        } else {
+            heap_buf.resize(info.sector_size, 0);
+            &mut heap_buf[..info.sector_size]
+        };
+        if read_bytes(di, info.sector_size as u64, hdr_slice).is_err() {
             continue;
         }
-        let part_lba = le_u128_lo(&hdr[72..80]);
-        let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
-        let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
-        let mut entries = vec![0u8; num_parts * entry_sz];
-        if read_bytes(di, part_lba * info.sector_size as u64, &mut entries).is_err() {
+        let Some(hdr) = parse_gpt_header(hdr_slice) else {
+            continue;
+        };
+        let Some(entries_len) = hdr.num_parts.checked_mul(hdr.entry_size) else {
+            continue;
+        };
+        let Some(entries_off) = hdr.part_lba.checked_mul(info.sector_size as u64) else {
+            continue;
+        };
+        let entries_slice = if entries_len <= stack_buf.len() {
+            &mut stack_buf[..entries_len]
+        } else {
+            heap_buf.resize(entries_len, 0);
+            &mut heap_buf[..entries_len]
+        };
+        if read_bytes(di, entries_off, entries_slice).is_err() {
             continue;
         }
-        for p in 0..num_parts {
-            let e = &entries[p * entry_sz..(p + 1) * entry_sz];
-            if e[0..16].iter().all(|&x| x == 0) {
+        for p in 0..hdr.num_parts {
+            let e = &entries_slice[p * hdr.entry_size..(p + 1) * hdr.entry_size];
+            let Some(parsed) = parse_gpt_entry(e) else {
                 continue;
-            }
-            let kind = decode_gpt_type_guid(&e[0..16]);
-            let start_lba = le_u128_lo(&e[32..40]);
+            };
             parts.push(GptPartition {
-                guid: e[16..32].try_into().unwrap(),
+                guid: parsed.guid,
                 disk_idx: di,
                 part_num: p + 1,
-                kind,
-                start_lba,
+                kind: parsed.kind,
+                start_lba: parsed.start_lba,
                 sector_size: info.sector_size,
             });
         }
@@ -498,46 +516,6 @@ fn le_u128_lo(bytes: &[u8]) -> u64 {
     ])
 }
 
-fn decode_gpt_type_guid(g: &[u8]) -> &'static str {
-    if g.len() < 16 {
-        return "Unknown";
-    }
-    // Standard GPT Partition Type GUIDs (mixed-endian binary representation)
-    const EFI_SYS: [u8; 16] = [
-        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
-    ];
-    const LINUX_FS: [u8; 16] = [
-        0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4,
-    ];
-    const LINUX_SWAP: [u8; 16] = [
-        0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F,
-    ];
-    const MS_BASIC: [u8; 16] = [
-        0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
-    ];
-    const MS_RES: [u8; 16] = [
-        0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE,
-    ];
-    const MS_RECOV: [u8; 16] = [
-        0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC,
-    ];
-    if g == EFI_SYS {
-        "EFI System"
-    } else if g == LINUX_FS {
-        "Linux Data"
-    } else if g == LINUX_SWAP {
-        "Linux Swap"
-    } else if g == MS_BASIC {
-        "Windows/NTFS"
-    } else if g == MS_RES {
-        "MS Reserved"
-    } else if g == MS_RECOV {
-        "Win Recovery"
-    } else {
-        "GPT Part"
-    }
-}
-
 /// Health and error-log snapshot for one NVMe controller, shared by sync and async triage paths.
 pub struct ControllerHealth {
     index: usize,
@@ -551,10 +529,12 @@ pub struct ControllerHealth {
     error_log: Option<Vec<u8>>,
 }
 
-/// Reads one controller-level NVMe Admin `Get Log Page` synchronously after preparing the queue.
-fn read_sync_admin_log(c: &mut NvmeController, lid: u8, len: usize) -> Option<Vec<u8>> {
-    if !c.admin_ready() {
-        return None;
+/// Reads one controller-level NVMe Admin `Get Log Page` directly into `dst` without heap
+/// allocation after preparing the queue.
+fn read_sync_admin_log_into(c: &mut NvmeController, lid: u8, dst: &mut [u8]) -> bool {
+    let len = dst.len();
+    if !c.admin_ready() || len < 4 || len > 4096 || !len.is_multiple_of(4) {
+        return false;
     }
     unsafe {
         core::ptr::write_bytes(c.admin_buf_phys as *mut u8, 0, len);
@@ -564,10 +544,24 @@ fn read_sync_admin_log(c: &mut NvmeController, lid: u8, len: usize) -> Option<Ve
         cmd.prp1 = c.admin_buf_phys;
         cmd.cdw10 = (((len / 4 - 1) as u32) << 16) | lid as u32;
         if c.admin_q.submit_and_wait(cmd, 2_000).is_ok() {
-            Some(core::slice::from_raw_parts(c.admin_buf_phys as *const u8, len).to_vec())
+            dst.copy_from_slice(core::slice::from_raw_parts(
+                c.admin_buf_phys as *const u8,
+                len,
+            ));
+            true
         } else {
-            None
+            false
         }
+    }
+}
+
+/// Reads one controller-level NVMe Admin `Get Log Page` synchronously after preparing the queue.
+fn read_sync_admin_log(c: &mut NvmeController, lid: u8, len: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    if read_sync_admin_log_into(c, lid, &mut out) {
+        Some(out)
+    } else {
+        None
     }
 }
 
@@ -595,8 +589,8 @@ pub fn collect_health(include_error_log: bool, ctrl_filter: Option<usize>) -> Ve
                 });
                 continue;
             }
-            let smart = read_sync_admin_log(c, 0x02, 512)
-                .and_then(|bytes| <[u8; 512]>::try_from(bytes).ok());
+            let mut smart_buf = [0u8; 512];
+            let smart = read_sync_admin_log_into(c, 0x02, &mut smart_buf).then_some(smart_buf);
             let error_log = if include_error_log {
                 read_sync_admin_log(c, 0x01, 1024)
             } else {
@@ -676,53 +670,60 @@ pub async fn health_later() -> Vec<ControllerHealth> {
 
 /// Reads GPT partition tables across all NVMe namespaces. Safe to run inside `read_later::read_later`.
 pub fn gpt_report() -> String {
+    use core::fmt::Write;
+    use cranos_runtime::fs_hotpath::{gpt_entry_name_ascii_push, parse_gpt_entry, parse_gpt_header};
+
     let mut out = String::new();
     let disks = unsafe { &*(&raw const NVME_DISKS) };
+    let mut stack_buf = [0u8; 4096];
+    let mut heap_buf = Vec::new();
     for (di, d) in disks.iter().enumerate() {
         let total_gib = (d.total_sectors as u128 * d.sector_size as u128) / (1024 * 1024 * 1024);
-        out.push_str(&format!(
-            "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):\n",
+        let _ = writeln!(
+            out,
+            "  Disk {} (nvme{}n{}, {} GiB, {}B/sec):",
             di, d.ctrl_idx, d.nsid, total_gib, d.sector_size
-        ));
-        let mut hdr = vec![0u8; d.sector_size];
-        if read_bytes(di, d.sector_size as u64, &mut hdr).is_ok() && &hdr[0..8] == b"EFI PART" {
-            let part_lba = le_u128_lo(&hdr[72..80]);
-            let num_parts = u32::from_le_bytes([hdr[80], hdr[81], hdr[82], hdr[83]]).min(32) as usize;
-            let entry_sz = u32::from_le_bytes([hdr[84], hdr[85], hdr[86], hdr[87]]).clamp(128, 512) as usize;
-            let mut entries = vec![0u8; num_parts * entry_sz];
-            if read_bytes(di, part_lba * d.sector_size as u64, &mut entries).is_ok() {
-                for p in 0..num_parts {
-                    let e = &entries[p * entry_sz..(p + 1) * entry_sz];
-                    if e[0..16].iter().all(|&x| x == 0) {
-                        continue;
+        );
+        let hdr_slice = if d.sector_size <= stack_buf.len() {
+            &mut stack_buf[..d.sector_size]
+        } else {
+            heap_buf.resize(d.sector_size, 0);
+            &mut heap_buf[..d.sector_size]
+        };
+        if read_bytes(di, d.sector_size as u64, hdr_slice).is_ok()
+            && let Some(hdr) = parse_gpt_header(hdr_slice)
+        {
+            if let (Some(entries_len), Some(entries_off)) = (
+                hdr.num_parts.checked_mul(hdr.entry_size),
+                hdr.part_lba.checked_mul(d.sector_size as u64),
+            ) {
+                let entries_slice = if entries_len <= stack_buf.len() {
+                    &mut stack_buf[..entries_len]
+                } else {
+                    heap_buf.resize(entries_len, 0);
+                    &mut heap_buf[..entries_len]
+                };
+                if read_bytes(di, entries_off, entries_slice).is_ok() {
+                    for p in 0..hdr.num_parts {
+                        let e = &entries_slice[p * hdr.entry_size..(p + 1) * hdr.entry_size];
+                        let Some(parsed) = parse_gpt_entry(e) else {
+                            continue;
+                        };
+                        let mib = ((parsed.end_lba.saturating_sub(parsed.start_lba) + 1) as u128
+                            * d.sector_size as u128)
+                            / (1024 * 1024);
+                        let _ = write!(
+                            out,
+                            "    p{}: {:12} {:>7} MiB (LBA {}..{}) '",
+                            p + 1,
+                            parsed.kind,
+                            mib,
+                            parsed.start_lba,
+                            parsed.end_lba,
+                        );
+                        gpt_entry_name_ascii_push(e, &mut out);
+                        out.push_str("'\n");
                     }
-                    let kind = decode_gpt_type_guid(&e[0..16]);
-                    let s_lba = le_u128_lo(&e[32..40]);
-                    let e_lba = le_u128_lo(&e[40..48]);
-                    let mib = ((e_lba.saturating_sub(s_lba) + 1) as u128 * d.sector_size as u128) / (1024 * 1024);
-                    let mut name = String::new();
-                    for ch_i in 0..36 {
-                        let off = 56 + ch_i * 2;
-                        if off + 1 >= e.len() {
-                            break;
-                        }
-                        let code = u16::from_le_bytes([e[off], e[off + 1]]);
-                        if code == 0 {
-                            break;
-                        }
-                        if (0x20..=0x7E).contains(&code) {
-                            name.push(code as u8 as char);
-                        }
-                    }
-                    out.push_str(&format!(
-                        "    p{}: {:12} {:>7} MiB (LBA {}..{}) '{}'\n",
-                        p + 1,
-                        kind,
-                        mib,
-                        s_lba,
-                        e_lba,
-                        name
-                    ));
                 }
             }
         } else {
@@ -945,10 +946,11 @@ pub fn self_test_log_report(ctrl_filter: Option<usize>) -> String {
                 continue;
             }
             out.push_str(&format!("  [nvme{}] '{}':\n", ci, c.model));
-            let Some(b) = read_sync_admin_log(c, 0x06, 564) else {
+            let mut b = [0u8; 564];
+            if !read_sync_admin_log_into(c, 0x06, &mut b) {
                 out.push_str("    self-test log page 0x06 unsupported or unavailable\n");
                 continue;
-            };
+            }
             let cur_op = b[0] & 0x0F;
             let cur_pct = b[1] & 0x7F;
             let op_s = match cur_op {

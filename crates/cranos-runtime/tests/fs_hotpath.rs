@@ -6,11 +6,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use cranos_runtime::fs_hotpath::{
-    EXT4_EXT_MAGIC, NtfsAttrIter, NtfsDataRun, NtfsDataRunIter, apply_ntfs_usa_fixup,
-    decode_ntfs_data_runs_into, decode_utf16le_fast, decode_utf16le_into, ext4_range_start_index,
-    ext4_upper_bound, find_ext4_dir_entry_in_block, ntfs_index_find_child,
-    ntfs_non_resident_run_slice, ntfs_resident_payload, parse_ext4_extent_header,
-    parse_ext4_extent_idx, parse_ext4_extent_leaf, push_coalesced_disk_extent, utf16le_eq_ascii,
+    EXT4_EXT_MAGIC, Fat32ClusterRun, Fat32ClusterRunIter, Fat32DirSearch, Fat32LfnAccum,
+    Fat32RawEntry, NtfsAttrIter, NtfsDataRun, NtfsDataRunIter, apply_ntfs_usa_fixup,
+    decode_gpt_type_guid, decode_ntfs_data_runs_into, decode_utf16le_fast, decode_utf16le_into,
+    ext4_range_start_index, ext4_upper_bound, fat32_find_entry_in_cluster, fat32_format_short_name,
+    fat32_short_name_eq_ignore_ascii_case, find_ext4_dir_entry_in_block, gpt_entry_name_ascii_push,
+    ntfs_index_find_child, ntfs_non_resident_run_slice, ntfs_resident_payload,
+    parse_ext4_extent_header, parse_ext4_extent_idx, parse_ext4_extent_leaf, parse_gpt_entry,
+    parse_gpt_header, plan_sector_dma_transfer, push_coalesced_disk_extent, utf16le_eq_ascii,
     utf16le_eq_ignore_ascii_case,
 };
 use cranos_runtime::model_load::DiskExtent;
@@ -870,5 +873,668 @@ fn bench_ext4_and_ntfs_hotpaths_abab() {
         nb / 1e6,
         ntfs_alloc_b,
         na / nb,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. FAT32, GPT, and AHCI Aligned-Interior DMA Parity, Fuzz, 0-Alloc & ABAB
+// ---------------------------------------------------------------------------
+
+fn build_lfn_slots(name: &str, csum: u8) -> Vec<[u8; 32]> {
+    let mut units: Vec<u16> = name.encode_utf16().collect();
+    let n_chunks = units.len().div_ceil(13);
+    if !units.len().is_multiple_of(13) {
+        units.push(0x0000);
+        while !units.len().is_multiple_of(13) {
+            units.push(0xFFFF);
+        }
+    }
+    let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    let mut out = Vec::with_capacity(n_chunks);
+    for rev in (0..n_chunks).rev() {
+        let mut e = [0u8; 32];
+        e[0] = (rev + 1) as u8 | if rev + 1 == n_chunks { 0x40 } else { 0 };
+        e[11] = 0x0F;
+        e[13] = csum;
+        let chunk = &units[rev * 13..(rev + 1) * 13];
+        for (i, &o) in offs.iter().enumerate() {
+            e[o..o + 2].copy_from_slice(&chunk[i].to_le_bytes());
+        }
+        out.push(e);
+    }
+    out
+}
+
+fn build_short_slot(short11: [u8; 11], attr: u8, first_cluster: u32, size: u32) -> [u8; 32] {
+    let mut e = [0u8; 32];
+    e[0..11].copy_from_slice(&short11);
+    e[11] = attr;
+    e[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+    e[26..28].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
+    e[28..32].copy_from_slice(&size.to_le_bytes());
+    e
+}
+
+fn baseline_fat32_decode_and_find(
+    clusters: &[(u64, &[u8])],
+    target: &str,
+) -> Option<Fat32RawEntry> {
+    let mut lfn_parts: Vec<(u8, String)> = Vec::new();
+    let mut entries: Vec<(String, Fat32RawEntry)> = Vec::new();
+    let offs = [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+    'outer: for &(base, cbuf) in clusters {
+        let mut off = 0usize;
+        while off + 32 <= cbuf.len() {
+            let d = &cbuf[off..off + 32];
+            if d[0] == 0x00 {
+                break 'outer;
+            }
+            if d[0] == 0xE5 {
+                lfn_parts.clear();
+                off += 32;
+                continue;
+            }
+            let attr = d[11];
+            if attr == 0x0F {
+                if (d[0] & 0x40) != 0 {
+                    lfn_parts.clear();
+                }
+                let seq = d[0] & 0x3F;
+                let mut units = Vec::new();
+                for &o in &offs {
+                    let ch = u16::from_le_bytes([d[o], d[o + 1]]);
+                    if ch == 0x0000 || ch == 0xFFFF {
+                        break;
+                    }
+                    units.push(ch);
+                }
+                lfn_parts.push((seq, String::from_utf16_lossy(&units)));
+                off += 32;
+                continue;
+            }
+            if (attr & 0x08) != 0 {
+                lfn_parts.clear();
+                off += 32;
+                continue;
+            }
+            let name = if !lfn_parts.is_empty() {
+                lfn_parts.sort_by_key(|p| p.0);
+                let mut full = String::new();
+                for (_, s) in lfn_parts.drain(..) {
+                    full.push_str(&s);
+                }
+                full
+            } else {
+                let b = core::str::from_utf8(&d[0..8]).unwrap_or("").trim_end();
+                let ext = core::str::from_utf8(&d[8..11]).unwrap_or("").trim_end();
+                if ext.is_empty() {
+                    String::from(b)
+                } else {
+                    format!("{b}.{ext}")
+                }
+            };
+            if name != "." && name != ".." {
+                let hi = u32::from(u16::from_le_bytes([d[20], d[21]]));
+                let lo = u32::from(u16::from_le_bytes([d[26], d[27]]));
+                entries.push((
+                    name,
+                    Fat32RawEntry {
+                        is_dir: (attr & 0x10) != 0,
+                        first_cluster: (hi << 16) | lo,
+                        size: u32::from_le_bytes([d[28], d[29], d[30], d[31]]),
+                        entry_disk_byte: base + off as u64,
+                    },
+                ));
+            }
+            off += 32;
+        }
+    }
+    entries
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(target))
+        .map(|(_, e)| e)
+}
+
+fn optimized_fat32_find(clusters: &[(u64, &[u8])], target: &str) -> Option<Fat32RawEntry> {
+    let mut lfn = Fat32LfnAccum::new();
+    for &(base, cbuf) in clusters {
+        match fat32_find_entry_in_cluster(base, cbuf, &mut lfn, target) {
+            Fat32DirSearch::Found(e) => return Some(e),
+            Fat32DirSearch::EndOfDir => return None,
+            Fat32DirSearch::Continue => {}
+        }
+    }
+    None
+}
+
+#[test]
+fn fat32_lfn_short_name_dir_search_and_cluster_runs_match_reference() {
+    let mut raw_slots: Vec<[u8; 32]> = vec![
+        // Standard "." and ".." entries (must be skipped).
+        build_short_slot(*b".          ", 0x10, 2, 0),
+        build_short_slot(*b"..         ", 0x10, 0, 0),
+        // Volume label (must clear any preceding LFN fragments and be skipped).
+        build_short_slot(*b"CRANOS_ESP ", 0x08, 0, 0),
+        // Orphan LFN fragment (power loss before short entry) followed by a fresh 0x40 LFN start.
+        build_lfn_slots("ORPHAN_GARBAGE_FRAGMENT.TMP", 0x11)[0],
+    ];
+    for s in build_lfn_slots("CranOS-Kernel-Candidate-v2026.efi", 0x22) {
+        raw_slots.push(s);
+    }
+    raw_slots.push(build_short_slot(*b"CRANOS~1EFI", 0x20, 42, 18_432_000));
+    // Deleted LFN + deleted short entry.
+    let mut del_lfn = build_lfn_slots("DeletedConfig.cfg", 0x33)[0];
+    del_lfn[0] = 0xE5;
+    raw_slots.push(del_lfn);
+    let mut del_short = build_short_slot(*b"DELETE~1CFG", 0x20, 50, 123);
+    del_short[0] = 0xE5;
+    raw_slots.push(del_short);
+    // Pure 8.3 entries (with and without extension).
+    raw_slots.push(build_short_slot(*b"LINUX   CFG", 0x20, 77, 1024));
+    raw_slots.push(build_short_slot(*b"README     ", 0x20, 78, 512));
+    raw_slots.push(build_short_slot(*b"EFI        ", 0x10, 80, 0));
+    // Max-length 255-character LFN (20 chunks!).
+    let max_name = format!("{}.bin", "A".repeat(251));
+    for s in build_lfn_slots(&max_name, 0x44) {
+        raw_slots.push(s);
+    }
+    raw_slots.push(build_short_slot(*b"AAAAAA~1BIN", 0x20, 99, 65_536));
+    // Non-ASCII + surrogate pair LFN.
+    for s in build_lfn_slots("Café-日本語-🚀.dat", 0x55) {
+        raw_slots.push(s);
+    }
+    raw_slots.push(build_short_slot(*b"CAFE~1  DAT", 0x20, 105, 4096));
+
+    // Split across TWO 512-byte clusters so the next multi-chunk LFN straddles the cluster boundary!
+    while raw_slots.len() < 15 {
+        raw_slots.push([0xE5; 32]);
+    }
+    // Pad to slot 15 (last slot of cluster 0 = 16 slots), placing LFN chunk 2 at slot 15
+    // and LFN chunk 1 + short entry at slots 16..17 (cluster 1!).
+    let cross_slots = build_lfn_slots("CrossClusterBoundaryFile.cfg", 0x66);
+    assert!(cross_slots.len() >= 2);
+    // Make sure slot 15 holds the first LFN slot of `cross_slots`.
+    let need_pad = (16 - (raw_slots.len() % 16)) % 16;
+    if need_pad > 1 {
+        for _ in 0..(need_pad - 1) {
+            raw_slots.push([0xE5; 32]);
+        }
+    }
+    for s in cross_slots {
+        raw_slots.push(s);
+    }
+    raw_slots.push(build_short_slot(*b"CROSSC~1CFG", 0x20, 120, 8192));
+    // End-of-directory marker followed by a decoy entry that must NEVER be seen.
+    raw_slots.push([0x00; 32]);
+    raw_slots.push(build_short_slot(*b"DECOY   TXT", 0x20, 999, 999));
+
+    let raw_bytes: Vec<u8> = raw_slots.iter().flat_map(|s| s.iter().copied()).collect();
+    let cluster_bytes = 512usize;
+    let mut padded = raw_bytes.clone();
+    padded.resize(padded.len().next_multiple_of(cluster_bytes), 0);
+    let clusters: Vec<(u64, &[u8])> = padded
+        .chunks(cluster_bytes)
+        .enumerate()
+        .map(|(i, c)| (0x10_0000 + (i as u64) * 4096, c))
+        .collect();
+
+    let probes = [
+        ".",
+        "..",
+        "CRANOS_ESP",
+        "ORPHAN_GARBAGE_FRAGMENT.TMP",
+        "cranos-kernel-candidate-v2026.efi",
+        "CRANOS~1.EFI",
+        "DeletedConfig.cfg",
+        "linux.cfg",
+        "LINUX.CFG",
+        "readme",
+        "efi",
+        &max_name,
+        &max_name.to_ascii_lowercase(),
+        "CAFÉ-日本語-🚀.DAT",
+        "crossclusterboundaryfile.cfg",
+        "DECOY.TXT",
+        "nonexistent.bin",
+    ];
+    for p in probes {
+        assert_eq!(
+            optimized_fat32_find(&clusters, p),
+            baseline_fat32_decode_and_find(&clusters, p),
+            "FAT32 parity mismatch for probe={p}"
+        );
+    }
+    assert!(optimized_fat32_find(&clusters, "crossclusterboundaryfile.cfg").is_some());
+    assert!(optimized_fat32_find(&clusters, "DECOY.TXT").is_none());
+    assert!(optimized_fat32_find(&clusters, ".").is_none());
+    assert!(optimized_fat32_find(&clusters, "..").is_none());
+
+    // Verify 8.3 short-name matcher parity directly across edge cases (including UTF-8 targets).
+    for raw in [
+        *b"LINUX   CFG",
+        *b"README     ",
+        *b"A       B  ",
+        *b"12345678XYZ",
+    ] {
+        let formatted = fat32_format_short_name(&raw);
+        for probe in [
+            formatted.as_str(),
+            &formatted.to_ascii_lowercase(),
+            "linux.cfg",
+            "readme",
+            "readme.",
+            "éééééééé.xyz",
+            "",
+        ] {
+            assert_eq!(
+                fat32_short_name_eq_ignore_ascii_case(&raw, probe),
+                formatted.eq_ignore_ascii_case(probe),
+            );
+        }
+    }
+
+    // Verify contiguous cluster-run coalescing (unbounded, capped, and u32::MAX no-wrap).
+    let chain = [2u32, 3, 4, 5, 10, 11, 20, u32::MAX, 0, 1];
+    let runs: Vec<_> = Fat32ClusterRunIter::new(&chain).collect();
+    assert_eq!(
+        runs,
+        vec![
+            Fat32ClusterRun {
+                start_cluster: 2,
+                count: 4
+            },
+            Fat32ClusterRun {
+                start_cluster: 10,
+                count: 2
+            },
+            Fat32ClusterRun {
+                start_cluster: 20,
+                count: 1
+            },
+            Fat32ClusterRun {
+                start_cluster: u32::MAX,
+                count: 1
+            },
+            Fat32ClusterRun {
+                start_cluster: 0,
+                count: 2
+            },
+        ]
+    );
+    let capped: Vec<_> = Fat32ClusterRunIter::with_max_run(&[2, 3, 4, 5, 6], 2).collect();
+    assert_eq!(
+        capped,
+        vec![
+            Fat32ClusterRun {
+                start_cluster: 2,
+                count: 2
+            },
+            Fat32ClusterRun {
+                start_cluster: 4,
+                count: 2
+            },
+            Fat32ClusterRun {
+                start_cluster: 6,
+                count: 1
+            },
+        ]
+    );
+    assert!(Fat32ClusterRunIter::new(&[]).next().is_none());
+}
+
+#[test]
+fn gpt_header_entries_and_ahci_dma_transfer_plan_match_reference() {
+    // 1. GPT header parsing + clamping + invalid magic rejection.
+    let mut sec = [0u8; 512];
+    assert!(parse_gpt_header(&sec).is_none());
+    sec[0..8].copy_from_slice(b"EFI PART");
+    sec[72..80].copy_from_slice(&2u64.to_le_bytes());
+    sec[80..84].copy_from_slice(&128u32.to_le_bytes()); // clamped to 32
+    sec[84..88].copy_from_slice(&128u32.to_le_bytes());
+    let hdr = parse_gpt_header(&sec).unwrap();
+    assert_eq!(hdr.part_lba, 2);
+    assert_eq!(hdr.num_parts, 32);
+    assert_eq!(hdr.entry_size, 128);
+
+    // 2. All 7 GPT type GUID labels + partition entry fields + zero-alloc ASCII name push.
+    let cases: &[([u8; 16], &str)] = &[
+        (
+            [
+                0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E,
+                0xC9, 0x3B,
+            ],
+            "EFI System",
+        ),
+        (
+            [
+                0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+                0x7D, 0xE4,
+            ],
+            "Linux Data",
+        ),
+        (
+            [
+                0x6D, 0xFD, 0x57, 0x06, 0xAB, 0xA4, 0xC4, 0x43, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B,
+                0x4F, 0x4F,
+            ],
+            "Linux Swap",
+        ),
+        (
+            [
+                0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26,
+                0x99, 0xC7,
+            ],
+            "Windows/NTFS",
+        ),
+        (
+            [
+                0x16, 0xE3, 0xC9, 0xE3, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02,
+                0x15, 0xAE,
+            ],
+            "MS Reserved",
+        ),
+        (
+            [
+                0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0x40, 0x4D, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79,
+                0xD6, 0xAC,
+            ],
+            "Win Recovery",
+        ),
+        ([0x11; 16], "GPT Part"),
+    ];
+    assert!(parse_gpt_entry(&[0u8; 128]).is_none());
+    for &(type_guid, expected_kind) in cases {
+        let mut entry = [0u8; 128];
+        entry[0..16].copy_from_slice(&type_guid);
+        entry[16..32].copy_from_slice(&[0xAB; 16]);
+        entry[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        entry[40..48].copy_from_slice(&4095u64.to_le_bytes());
+        let name_utf16 = encode_utf16le("CranOS-ESP\u{00E9}!");
+        entry[56..56 + name_utf16.len()].copy_from_slice(&name_utf16);
+        let parsed = parse_gpt_entry(&entry).unwrap();
+        assert_eq!(parsed.kind, expected_kind);
+        assert_eq!(parsed.guid, [0xAB; 16]);
+        assert_eq!(parsed.start_lba, 2048);
+        assert_eq!(parsed.end_lba, 4095);
+        assert_eq!(decode_gpt_type_guid(&type_guid), expected_kind);
+        let mut name_out = String::new();
+        gpt_entry_name_ascii_push(&entry, &mut name_out);
+        assert_eq!(name_out, "CranOS-ESP!");
+    }
+
+    // 3. AHCI aligned-interior DMA transfer planner exact byte simulation over 500 random cases.
+    let disk: Vec<u8> = (0..65_536usize)
+        .map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8)
+        .collect();
+    let mut rng = SplitMix64(0x5A5A_1234_ABCD_9876);
+    for case in 0..500usize {
+        let ss = if case % 3 == 0 { 4096usize } else { 512usize };
+        let byte_off = (rng.next_u64() as usize % (disk.len() - 1)) as u64;
+        let max_len = disk.len() - byte_off as usize;
+        let len = (rng.next_u64() as usize) % (max_len + 1);
+        let dst_phys = 0x20_0000u64 + (rng.next_u64() & 0xF);
+        let dma_reachable = (case % 5) != 0;
+
+        let plan = plan_sector_dma_transfer(byte_off, len, ss, dst_phys, dma_reachable);
+        assert_eq!(
+            plan.head_bytes + plan.aligned_sectors * ss + plan.tail_bytes,
+            len
+        );
+        if plan.aligned_sectors > 0 {
+            assert!(dma_reachable);
+            assert_eq!((byte_off + plan.head_bytes as u64) % (ss as u64), 0);
+            assert_eq!(
+                plan.aligned_lba,
+                (byte_off + plan.head_bytes as u64) / (ss as u64)
+            );
+            assert_eq!(plan.aligned_dst_off, plan.head_bytes);
+            assert_eq!((dst_phys + plan.aligned_dst_off as u64) & 3, 0);
+            assert!(plan.head_bytes < ss);
+            assert!(plan.tail_bytes < ss);
+        }
+
+        // Execute the exact 3-part transfer and confirm 0 differing bytes vs direct slice copy.
+        let mut out = vec![0u8; len];
+        if plan.head_bytes > 0 {
+            out[..plan.head_bytes]
+                .copy_from_slice(&disk[byte_off as usize..byte_off as usize + plan.head_bytes]);
+        }
+        if plan.aligned_sectors > 0 {
+            let src_start = (plan.aligned_lba as usize) * ss;
+            let bytes = plan.aligned_sectors * ss;
+            out[plan.aligned_dst_off..plan.aligned_dst_off + bytes]
+                .copy_from_slice(&disk[src_start..src_start + bytes]);
+        }
+        if plan.tail_bytes > 0 {
+            let tail_rel = plan.head_bytes + plan.aligned_sectors * ss;
+            out[tail_rel..tail_rel + plan.tail_bytes].copy_from_slice(
+                &disk[byte_off as usize + tail_rel..byte_off as usize + tail_rel + plan.tail_bytes],
+            );
+        }
+        assert_eq!(out, &disk[byte_off as usize..byte_off as usize + len]);
+    }
+
+    // Explicit large unaligned read: 10 MiB + 17 B starting at 512 + 128 bounces ONLY 384 B + 145 B!
+    let plan = plan_sector_dma_transfer(512 + 128, 10 * 1024 * 1024 + 17, 512, 0x400_0000, true);
+    assert_eq!(plan.head_bytes, 384);
+    assert_eq!(plan.aligned_lba, 2);
+    assert_eq!(plan.aligned_sectors, 20_479);
+    assert_eq!(plan.tail_bytes, 145);
+
+    // Odd offset making interior dst_phys odd MUST fall back to bounce-all safely.
+    let odd = plan_sector_dma_transfer(513, 64 * 1024, 512, 0x400_0000, true);
+    assert_eq!(odd.aligned_sectors, 0);
+    assert_eq!(odd.head_bytes, 64 * 1024);
+}
+
+#[test]
+fn adversarial_1000_malformed_fat32_gpt_and_dma_probes_never_panic() {
+    let mut rng = SplitMix64(0xFACE_B00C_1234_5678);
+    let mut buf = vec![0u8; 512];
+    let mut lfn = Fat32LfnAccum::new();
+    let mut name_out = String::new();
+
+    for probe in 0..1_000usize {
+        let len = (rng.next_u64() as usize) % (buf.len() + 1);
+        for chunk in buf[..len].chunks_mut(8) {
+            let v = rng.next_u64().to_le_bytes();
+            chunk.copy_from_slice(&v[..chunk.len()]);
+        }
+        // Inject occasional LFN attribute bytes and GPT magics with random seq/lengths.
+        if probe % 3 == 0 && len >= 32 {
+            buf[11] = 0x0F;
+        }
+        if probe % 5 == 0 && len >= 8 {
+            buf[0..8].copy_from_slice(b"EFI PART");
+        }
+        let slice = &buf[..len];
+
+        lfn.clear();
+        let _ = fat32_find_entry_in_cluster(0, slice, &mut lfn, "LINUX.CFG");
+        if !lfn.is_empty() {
+            lfn.decode_into(&mut name_out);
+            let _ = lfn.eq_ignore_ascii_case("Café-Test");
+        }
+        let _ = fat32_short_name_eq_ignore_ascii_case(slice, "LINUX.CFG");
+        let _ = parse_gpt_header(slice);
+        let _ = parse_gpt_entry(slice);
+        name_out.clear();
+        gpt_entry_name_ascii_push(slice, &mut name_out);
+
+        let off = rng.next_u64();
+        let xfer_len = (rng.next_u64() as usize) & 0x00FF_FFFF;
+        let ss = match probe % 4 {
+            0 => 0,
+            1 => 512,
+            2 => 4096,
+            _ => 13,
+        };
+        let plan = plan_sector_dma_transfer(off, xfer_len, ss, rng.next_u64(), (probe & 1) == 0);
+        assert_eq!(
+            plan.head_bytes + plan.aligned_sectors * ss + plan.tail_bytes,
+            xfer_len
+        );
+    }
+}
+
+#[test]
+fn fat32_gpt_and_dma_hotpaths_perform_zero_heap_allocations_over_10000_ops() {
+    // Build a 128-entry FAT32 LFN directory (256+ 32-byte slots across 256*32 = 8 KiB).
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    for i in 0..128u32 {
+        let fname = format!("CranOS_BootAsset_Module_{i:04}.efi");
+        for s in build_lfn_slots(&fname, (i as u8).wrapping_mul(17)) {
+            slots.push(s);
+        }
+        let short = format!("ASSET{i:03}EFI");
+        let mut s11 = [b' '; 11];
+        s11.copy_from_slice(short.as_bytes());
+        slots.push(build_short_slot(s11, 0x20, 100 + i, 4096 * (i + 1)));
+    }
+    slots.push([0x00; 32]);
+    let dir_bytes: Vec<u8> = slots.iter().flat_map(|s| s.iter().copied()).collect();
+
+    // Build a 64-cluster chain + valid GPT header & entry.
+    let chain: Vec<u32> = (0..64u32)
+        .map(|i| if i < 32 { 10 + i } else { 200 + (i - 32) })
+        .collect();
+    let mut gpt_hdr = [0u8; 512];
+    gpt_hdr[0..8].copy_from_slice(b"EFI PART");
+    gpt_hdr[72..80].copy_from_slice(&2u64.to_le_bytes());
+    gpt_hdr[80..84].copy_from_slice(&32u32.to_le_bytes());
+    gpt_hdr[84..88].copy_from_slice(&128u32.to_le_bytes());
+    let mut gpt_ent = [0u8; 128];
+    gpt_ent[0..16].copy_from_slice(&[
+        0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9,
+        0x3B,
+    ]);
+    gpt_ent[32..40].copy_from_slice(&2048u64.to_le_bytes());
+    gpt_ent[40..48].copy_from_slice(&1_048_575u64.to_le_bytes());
+
+    let (checksum, allocs, bytes) = measure_allocs(|| {
+        let mut acc = 0u64;
+        let mut lfn = Fat32LfnAccum::new();
+        for i in 0..10_000u64 {
+            lfn.clear();
+            if let Fat32DirSearch::Found(e) = fat32_find_entry_in_cluster(
+                0x10_0000,
+                &dir_bytes,
+                &mut lfn,
+                "CRANOS_BOOTASSET_MODULE_0127.EFI",
+            ) {
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            for run in Fat32ClusterRunIter::new(&chain) {
+                acc = acc.wrapping_add(u64::from(run.start_cluster) + run.count as u64);
+            }
+            if let Some(h) = parse_gpt_header(&gpt_hdr) {
+                acc = acc.wrapping_add(h.part_lba);
+            }
+            if let Some(e) = parse_gpt_entry(&gpt_ent) {
+                acc = acc.wrapping_add(e.start_lba);
+            }
+            let p = plan_sector_dma_transfer(
+                512 + (i % 4) * 128,
+                1_048_576 + 17,
+                512,
+                0x400_0000,
+                true,
+            );
+            acc = acc.wrapping_add(p.aligned_sectors as u64);
+        }
+        black_box(acc)
+    });
+
+    assert_ne!(checksum, 0);
+    assert_eq!(
+        allocs, 0,
+        "10,000 FAT32/GPT/DMA hot-path ops must do 0 heap allocations, got {allocs} ({bytes} B)"
+    );
+    assert_eq!(bytes, 0);
+}
+
+#[test]
+#[ignore]
+fn bench_fat32_and_storage_hotpaths_abab() {
+    // 256-entry LFN+8.3 FAT32 directory across 4 KiB clusters; 500 lookups (baseline decode-all vs zero-alloc).
+    let mut slots: Vec<[u8; 32]> = Vec::new();
+    for i in 0..256u32 {
+        let fname = format!("CranOS_Update_Artifact_Slot_{i:04}.efi");
+        for s in build_lfn_slots(&fname, (i as u8).wrapping_mul(31)) {
+            slots.push(s);
+        }
+        let short = format!("UPDT{i:04}EFI");
+        let mut s11 = [b' '; 11];
+        s11.copy_from_slice(short.as_bytes());
+        slots.push(build_short_slot(s11, 0x20, 200 + i, 8192 * (i + 1)));
+    }
+    slots.push([0x00; 32]);
+    let mut dir_bytes: Vec<u8> = slots.iter().flat_map(|s| s.iter().copied()).collect();
+    dir_bytes.resize(dir_bytes.len().next_multiple_of(4096), 0);
+    let clusters: Vec<(u64, &[u8])> = dir_bytes
+        .chunks(4096)
+        .enumerate()
+        .map(|(i, c)| (0x20_0000 + (i as u64) * 4096, c))
+        .collect();
+    let targets: Vec<String> = (0..500)
+        .map(|i| {
+            format!(
+                "CRANOS_UPDATE_ARTIFACT_SLOT_{:04}.EFI",
+                (i * 23 + 128) % 256
+            )
+        })
+        .collect();
+
+    let run_fat32_base = || -> (u64, u128, usize) {
+        let ((acc, ns), allocs, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &targets {
+                let e = baseline_fat32_decode_and_find(&clusters, t).unwrap();
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        (acc, ns, allocs)
+    };
+    let run_fat32_opt = || -> (u64, u128, usize) {
+        let ((acc, ns), allocs, _) = measure_allocs(|| {
+            let t0 = Instant::now();
+            let mut acc = 0u64;
+            for t in &targets {
+                let e = optimized_fat32_find(&clusters, t).unwrap();
+                acc = acc.wrapping_add(u64::from(e.first_cluster));
+            }
+            (black_box(acc), t0.elapsed().as_nanos())
+        });
+        (acc, ns, allocs)
+    };
+
+    let mut fa = [0u128; 2];
+    let mut fb = [0u128; 2];
+    let mut fa_allocs = 0usize;
+    let mut fb_allocs = 0usize;
+    for p in 0..2 {
+        let (acc_a, ns_a, aa) = run_fat32_base();
+        let (acc_b, ns_b, ab) = run_fat32_opt();
+        assert_eq!(acc_a, acc_b);
+        fa[p] = ns_a;
+        fb[p] = ns_b;
+        fa_allocs = aa;
+        fb_allocs = ab;
+    }
+    let avg_a = (fa[0] + fa[1]) as f64 / 2.0;
+    let avg_b = (fb[0] + fb[1]) as f64 / 2.0;
+    println!(
+        "FAT32 500 lookups in 256-entry LFN dir ABAB: baseline=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | optimized=[{:.3}ms, {:.3}ms] avg={:.3}ms ({} allocs) | speedup={:.2}x",
+        fa[0] as f64 / 1e6,
+        fa[1] as f64 / 1e6,
+        avg_a / 1e6,
+        fa_allocs,
+        fb[0] as f64 / 1e6,
+        fb[1] as f64 / 1e6,
+        avg_b / 1e6,
+        fb_allocs,
+        avg_a / avg_b,
     );
 }

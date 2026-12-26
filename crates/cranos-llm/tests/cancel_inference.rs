@@ -1,5 +1,8 @@
 extern crate alloc;
 
+#[path = "cancel_inference/dense_token.rs"]
+mod dense_token;
+
 #[path = "cancel_inference/failed_upload.rs"]
 mod upload_cleanup;
 use upload_cleanup::{mem, nvgpu_exec};

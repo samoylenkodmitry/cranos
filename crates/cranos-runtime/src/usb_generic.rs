@@ -1,7 +1,11 @@
 //! Mediated generic USB interface binding policy, bounded DMA page pool, and transfer/recovery
 //! state machine shared between the kernel xHCI host and deterministic host tests (Track F Stage 4b).
 
+#![forbid(unsafe_code)]
+
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::driver_sdk::{USB_MAX_BULK_LEN, USB_MAX_IFACE_EPS, UsbEndpointDesc};
 use crate::worker::{EAGAIN, EINVAL, EIO};
@@ -26,11 +30,53 @@ pub struct ParsedGenericIface {
     pub endpoints: Vec<UsbEndpointDesc>,
 }
 
+/// Zero-allocation summary of one interface from [`validate_generic_usb_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GenericUsbIfaceSummary {
+    pub iface_num: u8,
+    pub class: u8,
+    pub subclass: u8,
+    pub protocol: u8,
+    pub bulk_eps: u8,
+}
+
+/// Zero-allocation stack summary produced by [`validate_generic_usb_config`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GenericUsbConfigSummary {
+    pub total_interfaces: u8,
+    pub total_bulk_eps: u8,
+    pub iface_count: usize,
+    pub ifaces: [GenericUsbIfaceSummary; 8],
+}
+
 /// Complete, validated nonessential USB device descriptor eligible for generic Ring-3 mediation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedGenericUsb {
     pub total_interfaces: u8,
     pub interfaces: Vec<ParsedGenericIface>,
+}
+
+impl ParsedGenericUsb {
+    /// Creates an empty reusable container for [`parse_generic_usb_config_into`].
+    pub const fn empty() -> Self {
+        Self {
+            total_interfaces: 0,
+            interfaces: Vec::new(),
+        }
+    }
+
+    /// Formats parsed descriptor metadata as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let bulk_eps: usize = self.interfaces.iter().map(|i| i.endpoints.len()).sum();
+        let _ = write!(
+            out,
+            "{{\"total_interfaces\":{},\"parsed_interfaces\":{},\"bulk_eps\":{}}}",
+            self.total_interfaces,
+            self.interfaces.len(),
+            bulk_eps
+        );
+    }
 }
 
 /// Returns `true` when `(cls, sub, proto)` belongs to a kernel-reserved USB class
@@ -43,18 +89,14 @@ pub fn is_reserved_usb_interface(cls: u8, sub: u8, proto: u8) -> bool {
         || (cls == 0xFF && sub == 0x42 && proto == 0x01)
 }
 
-/// Validates a complete USB configuration descriptor for generic Ring-3 mediation.
-///
-/// Rejects truncated or malformed descriptors, `wTotalLength` / `bNumInterfaces` mismatches,
-/// hubs, HID, all class-8 mass storage transports, CDC-NCM, and ADB independently of whether
-/// kernel driver slots are currently occupied.
-pub fn parse_generic_usb_config(
+fn parse_generic_usb_config_inner(
     cfg: &[u8],
     expected_total_len: usize,
     dev_class: u8,
     vendor_id: u16,
     product_id: u16,
-) -> Option<ParsedGenericUsb> {
+    mut out: Option<&mut ParsedGenericUsb>,
+) -> Option<GenericUsbConfigSummary> {
     if vendor_id == 0 || product_id == 0 || matches!(dev_class, 3 | 8 | 9) {
         return None;
     }
@@ -78,7 +120,12 @@ pub fn parse_generic_usb_config(
         return None;
     }
 
-    let mut interfaces: Vec<ParsedGenericIface> = Vec::new();
+    let mut summary = GenericUsbConfigSummary {
+        total_interfaces: b_num_interfaces,
+        total_bulk_eps: 0,
+        iface_count: 0,
+        ifaces: [GenericUsbIfaceSummary::default(); 8],
+    };
     let mut cur_iface: Option<usize> = None;
     let mut last_ep: Option<(usize, usize)> = None;
     let mut seen_dcis: u32 = 0;
@@ -110,18 +157,41 @@ pub fn parse_generic_usb_config(
                 cur_iface = None;
                 last_ep = None;
                 if alt_setting == 0 {
-                    if interfaces.iter().any(|i| i.iface_num == iface_num) || interfaces.len() >= 8
+                    if summary.ifaces[..summary.iface_count]
+                        .iter()
+                        .any(|i| i.iface_num == iface_num)
+                        || summary.iface_count >= 8
                     {
                         return None;
                     }
-                    interfaces.push(ParsedGenericIface {
+                    let ii = summary.iface_count;
+                    summary.ifaces[ii] = GenericUsbIfaceSummary {
                         iface_num,
                         class: cls,
                         subclass: sub,
                         protocol: proto,
-                        endpoints: Vec::new(),
-                    });
-                    cur_iface = Some(interfaces.len() - 1);
+                        bulk_eps: 0,
+                    };
+                    summary.iface_count = ii + 1;
+                    if let Some(target) = out.as_deref_mut() {
+                        if ii < target.interfaces.len() {
+                            let slot = &mut target.interfaces[ii];
+                            slot.iface_num = iface_num;
+                            slot.class = cls;
+                            slot.subclass = sub;
+                            slot.protocol = proto;
+                            slot.endpoints.clear();
+                        } else {
+                            target.interfaces.push(ParsedGenericIface {
+                                iface_num,
+                                class: cls,
+                                subclass: sub,
+                                protocol: proto,
+                                endpoints: Vec::new(),
+                            });
+                        }
+                    }
+                    cur_iface = Some(ii);
                 }
             }
             5 => {
@@ -150,23 +220,30 @@ pub fn parse_generic_usb_config(
                     }
                     seen_dcis |= 1u32 << dci;
                     total_bulk_eps += 1;
-                    let eps = &mut interfaces[ii].endpoints;
-                    eps.push(UsbEndpointDesc {
-                        ep_addr,
-                        attrs,
-                        mps: mps_raw.clamp(8, 1024),
-                        burst: 0,
-                        interval,
-                    });
-                    last_ep = Some((ii, eps.len() - 1));
+                    summary.ifaces[ii].bulk_eps += 1;
+                    if let Some(target) = out.as_deref_mut() {
+                        let eps = &mut target.interfaces[ii].endpoints;
+                        eps.push(UsbEndpointDesc {
+                            ep_addr,
+                            attrs,
+                            mps: mps_raw.clamp(8, 1024),
+                            burst: 0,
+                            interval,
+                        });
+                        last_ep = Some((ii, eps.len() - 1));
+                    } else {
+                        last_ep = Some((ii, usize::from(summary.ifaces[ii].bulk_eps - 1)));
+                    }
                 }
             }
             0x30 => {
                 if len < 6 {
                     return None;
                 }
-                if let Some((ii, ei)) = last_ep.take() {
-                    interfaces[ii].endpoints[ei].burst = cfg[pos + 2].min(15);
+                if let Some((ii, ei)) = last_ep.take()
+                    && let Some(target) = out.as_deref_mut()
+                {
+                    target.interfaces[ii].endpoints[ei].burst = cfg[pos + 2].min(15);
                 }
             }
             _ => {
@@ -176,13 +253,78 @@ pub fn parse_generic_usb_config(
         pos += len;
     }
 
-    if interfaces.len() != usize::from(b_num_interfaces) || total_bulk_eps == 0 {
+    if summary.iface_count != usize::from(b_num_interfaces) || total_bulk_eps == 0 {
         return None;
     }
-    Some(ParsedGenericUsb {
-        total_interfaces: b_num_interfaces,
-        interfaces,
-    })
+    summary.total_bulk_eps = total_bulk_eps as u8;
+    if let Some(target) = out {
+        target.total_interfaces = b_num_interfaces;
+        target.interfaces.truncate(summary.iface_count);
+    }
+    Some(summary)
+}
+
+/// Validates a complete USB configuration descriptor on the stack with zero heap allocations.
+pub fn validate_generic_usb_config(
+    cfg: &[u8],
+    expected_total_len: usize,
+    dev_class: u8,
+    vendor_id: u16,
+    product_id: u16,
+) -> Option<GenericUsbConfigSummary> {
+    parse_generic_usb_config_inner(
+        cfg,
+        expected_total_len,
+        dev_class,
+        vendor_id,
+        product_id,
+        None,
+    )
+}
+
+/// Validates and parses a USB configuration descriptor into `out`, reusing existing interface
+/// and endpoint `Vec` allocations for zero steady-state heap churn.
+pub fn parse_generic_usb_config_into(
+    cfg: &[u8],
+    expected_total_len: usize,
+    dev_class: u8,
+    vendor_id: u16,
+    product_id: u16,
+    out: &mut ParsedGenericUsb,
+) -> Option<()> {
+    parse_generic_usb_config_inner(
+        cfg,
+        expected_total_len,
+        dev_class,
+        vendor_id,
+        product_id,
+        Some(out),
+    )?;
+    Some(())
+}
+
+/// Validates a complete USB configuration descriptor for generic Ring-3 mediation.
+///
+/// Rejects truncated or malformed descriptors, `wTotalLength` / `bNumInterfaces` mismatches,
+/// hubs, HID, all class-8 mass storage transports, CDC-NCM, and ADB independently of whether
+/// kernel driver slots are currently occupied.
+pub fn parse_generic_usb_config(
+    cfg: &[u8],
+    expected_total_len: usize,
+    dev_class: u8,
+    vendor_id: u16,
+    product_id: u16,
+) -> Option<ParsedGenericUsb> {
+    let mut parsed = ParsedGenericUsb::empty();
+    parse_generic_usb_config_into(
+        cfg,
+        expected_total_len,
+        dev_class,
+        vendor_id,
+        product_id,
+        &mut parsed,
+    )?;
+    Some(parsed)
 }
 
 /// Resolves live matching USB device instance IDs for a manifest grant.
@@ -273,6 +415,28 @@ impl GenericDmaPool {
                 self.free_pages.push(pa);
             }
         }
+    }
+
+    /// Pre-reserves `self.capacity` slots in the internal free-page vector so release cycles avoid
+    /// heap growth.
+    pub fn reserve_pool(&mut self) {
+        let missing = self.capacity.saturating_sub(self.free_pages.capacity());
+        if missing > 0 {
+            self.free_pages.reserve(missing);
+        }
+    }
+
+    /// Formats DMA pool utilization as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"free\":{},\"capacity\":{},\"allocated\":{},\"quarantined\":{}}}",
+            self.free_pages.len(),
+            self.capacity,
+            self.total_allocated,
+            self.quarantined_pages
+        );
     }
 }
 
@@ -371,7 +535,11 @@ impl GenericUsbEpState {
                     && (self.rx_pos == self.rx_buf.len()
                         || self.rx_buf.len().saturating_add(got) > GENERIC_USB_MAX_RX_BUF)
                 {
-                    self.rx_buf.drain(..self.rx_pos);
+                    let rem = self.rx_buf.len().saturating_sub(self.rx_pos);
+                    if rem > 0 {
+                        self.rx_buf.copy_within(self.rx_pos.., 0);
+                    }
+                    self.rx_buf.truncate(rem);
                     self.rx_pos = 0;
                 }
                 let room = GENERIC_USB_MAX_RX_BUF.saturating_sub(self.rx_buf.len());
@@ -389,6 +557,23 @@ impl GenericUsbEpState {
             }
         }
         true
+    }
+
+    /// Formats live Bulk endpoint state as compact JSON directly into `out`.
+    pub fn write_status_json_into(&self, out: &mut String) {
+        out.clear();
+        let buffered = self.rx_buf.len().saturating_sub(self.rx_pos);
+        let _ = write!(
+            out,
+            "{{\"ep\":{},\"dci\":{},\"mps\":{},\"armed\":{},\"halted\":{},\"unusable\":{},\"buffered\":{}}}",
+            self.ep_addr,
+            self.dci,
+            self.mps,
+            self.active_in_trb.is_some(),
+            self.halted,
+            self.unusable,
+            buffered
+        );
     }
 }
 

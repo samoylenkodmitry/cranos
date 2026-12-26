@@ -119,6 +119,8 @@ const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop sta
 /// Each event for a sleeping guest comes with [`wake`], so this is only a limit for a mistake. The status counts
 /// the mistakes (`unseen_events`).
 const LONGEST_REST_NS: u64 = 100_000_000;
+/// The log shows so many mistakes of one guest.
+const MOST_UNSEEN_LINES: u64 = 8;
 /// The guest cannot take a waiting event yet, for example because its network card has no free buffer.
 const LOOK_AGAIN_NS: u64 = 1_000_000;
 /// A guest that stands still for memory looks for free memory so often.
@@ -154,8 +156,8 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
 /// The session of the guest that the cores of the pool run. Without one it is 0.
 static UEFI_IN_POOL: AtomicU64 = AtomicU64::new(0);
-/// All calls of [`wake`].
-static UEFI_WAKES: AtomicU64 = AtomicU64::new(0);
+/// All wakes of each processor: the calls of [`wake`] and the interrupts from the other processor.
+static UEFI_WAKES: [AtomicU64; processors::MOST_PROCESSORS] = [const { AtomicU64::new(0) }; processors::MOST_PROCESSORS];
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -661,7 +663,7 @@ static UEFI_STATUS: SpinMutex<UefiStatus> = SpinMutex::new(UefiStatus {
 /// call. Outside of the pool the guest looks at each turn of the desktop.
 pub fn wake() {
     if UEFI_IN_POOL.load(Ordering::Acquire) != 0 {
-        UEFI_WAKES.fetch_add(1, Ordering::AcqRel);
+        UEFI_WAKES[0].fetch_add(1, Ordering::AcqRel);
         svm_smp::wake_sleeper(UEFI_SLOT, 0);
     }
 }
@@ -1051,14 +1053,8 @@ struct Guest<'a> {
     nvme_trace: Vec<String>,
     /// The numbers of the calls to Hyper-V and how often the guest made each of them.
     hypercalls: Vec<(u16, u64)>,
-    /// The number of all calls of [`wake`] at the last look for events.
-    wakes: u64,
-    /// The last rest began without a waiting event.
+    /// The last rest of the first processor began without a waiting event.
     rests_empty: bool,
-    /// The last rest had no end of its own before [`LONGEST_REST_NS`].
-    rests_long: bool,
-    /// Such a rest ended without a [`wake`]. An interrupt in the next step is then an unseen event.
-    overslept: bool,
     /// The first processor rests until this time. Another one that rests then looks for the devices.
     rests_until_ns: Option<u64>,
     /// The guest found an event after a rest, but nobody called [`wake`] for it.
@@ -2916,10 +2912,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         trace_log: Vec::new(),
         nvme_trace: Vec::new(),
         hypercalls: Vec::new(),
-        wakes: 0,
         rests_empty: false,
-        rests_long: false,
-        overslept: false,
         rests_until_ns: None,
         unseen_events: 0,
         frames_presented: 0,
@@ -3028,9 +3021,7 @@ impl Guest<'_> {
             }
         }
         let exits = s.exits;
-        if me == 0 {
-            s.wakes = UEFI_WAKES.load(Ordering::Acquire);
-        }
+        p.wakes = UEFI_WAKES[me].load(Ordering::Acquire);
         // Each part has a name of its own, so the code can use several of them at a time.
         let Guest {
             ref mut agent_host,
@@ -3425,6 +3416,8 @@ impl Guest<'_> {
                 if s.rests_until_ns.is_some_and(|known_ns| work_ns < known_ns) {
                     until_ns = until_ns.min(work_ns);
                 }
+                p.rests_long = until_ns > now_ns + LONGEST_REST_NS;
+                p.overslept = false;
                 return Ok(Some(Slice::Rest { until_ns }));
             }
             VcpuEntryAction::StayHalted => {
@@ -3434,8 +3427,8 @@ impl Guest<'_> {
                 s.yielded_ns = Some(yield_t0);
                 s.rests_empty = !s.has_event();
                 let until_ns = s.next_work_ns(b, p, yield_t0);
-                s.rests_long = until_ns > yield_t0 + LONGEST_REST_NS;
-                s.overslept = false;
+                p.rests_long = until_ns > yield_t0 + LONGEST_REST_NS;
+                p.overslept = false;
                 s.rests_until_ns = Some(until_ns);
                 return Ok(Some(Slice::Rest { until_ns }));
             }
@@ -3443,8 +3436,13 @@ impl Guest<'_> {
                 inject_vector,
                 arm_vintr,
             } => {
-                if me == 0 {
-                    s.unseen_events += u64::from(core::mem::take(&mut s.overslept) && (inject_vector.is_some() || arm_vintr.is_some()));
+                if core::mem::take(&mut p.overslept)
+                    && let Some(vector) = inject_vector.or(arm_vintr.map(|(vector, _)| vector))
+                {
+                    s.unseen_events += 1;
+                    if s.unseen_events <= MOST_UNSEEN_LINES {
+                        kprintln!("[uefi] processor {me} slept over the interrupt {vector:#x}");
+                    }
                 }
                 if let Some(vec) = inject_vector {
                     unsafe {
@@ -5273,9 +5271,13 @@ impl Guest<'_> {
     fn go_on(&mut self, p: &mut Processor) {
         let now_ns = cpu::now_nanos();
         (p.slice_start_ns, p.slice_exits) = (now_ns, 0);
+        let woken = UEFI_WAKES[p.id].load(Ordering::Acquire) != p.wakes;
+        let has_event = p.id == 0 && self.has_event();
+        p.overslept = core::mem::take(&mut p.rests_long) && !woken && !has_event;
         if p.id != 0 {
             return;
         }
+        self.unseen_events += u64::from(core::mem::take(&mut self.rests_empty) && !woken && has_event);
         self.rests_until_ns = None;
         if let Some(since) = self.yielded_ns.take() {
             let gap_ns = now_ns.saturating_sub(since);
@@ -5285,12 +5287,6 @@ impl Guest<'_> {
         }
         if let Some(since) = self.stood_ns.take() {
             self.preparation.stood_still(now_ns.saturating_sub(since));
-        }
-        let (empty, long) = (core::mem::take(&mut self.rests_empty), core::mem::take(&mut self.rests_long));
-        let has_event = self.has_event();
-        if UEFI_WAKES.load(Ordering::Acquire) == self.wakes {
-            self.unseen_events += u64::from(empty && has_event);
-            self.overslept = long && !has_event;
         }
     }
 

@@ -76,6 +76,12 @@ pub(super) struct Processor {
     pub(super) slice_start_ns: u64,
     /// The guest waits for something that another processor must do first.
     pub(super) gives_way: bool,
+    /// All wakes before the last look at the events.
+    pub(super) wakes: u64,
+    /// The last rest had no end of its own before [`LONGEST_REST_NS`].
+    pub(super) rests_long: bool,
+    /// Such a rest ended without a wake. An interrupt in the next step is then an unseen event.
+    pub(super) overslept: bool,
 }
 
 impl Processor {
@@ -98,6 +104,9 @@ impl Processor {
             slice_exits: 0,
             slice_start_ns: cpu::now_nanos(),
             gives_way: false,
+            wakes: 0,
+            rests_long: false,
+            overslept: false,
         }
     }
 
@@ -392,12 +401,11 @@ impl<'a> PooledRun<'a> {
             let mut run = self.lock();
             let slice = run.go_on(&self.all, id, core, came);
             came = Came::FromGuest(run.starts);
-            let mut wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes()).into_iter().flatten().peekable();
-            if wakes.peek() == Some(&0) {
-                // An interrupt of another processor wakes the first one like an event of a device. The first one
-                // looks at this number under the lock.
-                UEFI_WAKES.fetch_add(1, Ordering::AcqRel);
-            }
+            let wakes = run.now.as_mut().map(|boot| boot.apics.take_wakes()).into_iter().flatten();
+            // The other processors look at this number under the lock.
+            wakes.clone().for_each(|other| {
+                UEFI_WAKES[other].fetch_add(1, Ordering::AcqRel);
+            });
             // This processor is outside the guest, so nobody waits for it during the read.
             let fetch = matches!(slice, Some(Slice::Preempted)).then(|| run.guest.disk.take_fetch()).flatten();
             drop(run);

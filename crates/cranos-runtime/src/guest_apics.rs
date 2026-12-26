@@ -97,7 +97,7 @@ impl Apics {
     }
 
     /// The other processors that have something new. The caller wakes them after it gave the lock back.
-    pub fn take_wakes(&mut self) -> impl Iterator<Item = usize> + use<> {
+    pub fn take_wakes(&mut self) -> impl Iterator<Item = usize> + Clone + use<> {
         let wakes = core::mem::take(&mut self.wakes) & !(1 << self.me);
         (0..u32::BITS as usize).filter(move |id| wakes & (1 << id) != 0)
     }

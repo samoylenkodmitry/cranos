@@ -43,9 +43,17 @@ pub struct SessionMenuView<'a> {
     pub headset_name: Option<&'a str>,
     pub link_kbps: Option<u32>,
     pub desktop_enabled: Option<bool>,
-    pub lifted_window_ids: Vec<u32>,
+    pub lifted_window_ids: [u32; 4],
+    pub lifted_window_count: usize,
     pub recording_running: bool,
     pub pending_approval: Option<(String, String)>,
+}
+
+impl SessionMenuView<'_> {
+    fn is_window_lifted(&self, window_id: u32) -> bool {
+        let n = self.lifted_window_count.min(self.lifted_window_ids.len());
+        self.lifted_window_ids[..n].contains(&window_id)
+    }
 }
 
 /// Loads `/esp/CRANVR.JSN` via `AppSettings::read()`, falling back to defaults hydrated from
@@ -178,60 +186,56 @@ pub fn build_app_model(
     let rt = vr_runtime::summary();
     let (disp_w, disp_h) = fb::screen_dims();
     let tracked_windows = desktop_bridge::local_windows();
-    let desktop_windows: Vec<DesktopWindowEntry> = tracked_windows
-        .iter()
-        .map(|w| DesktopWindowEntry {
+    let mut desktop_windows = Vec::with_capacity(tracked_windows.len());
+    for w in tracked_windows {
+        desktop_windows.push(DesktopWindowEntry {
             window_id: w.window_id,
-            title: w.title.clone(),
-            owner: w.owner.clone(),
+            title: w.title,
+            owner: w.owner,
             size_px: [w.bounds.width, w.bounds.height],
-            lifted: sess.lifted_window_ids.contains(&w.window_id),
+            lifted: sess.is_window_lifted(w.window_id),
             liftable: sess.connected,
-        })
-        .collect();
+        });
+    }
 
     let discovered = vr_games::list();
     let mut game_program: Option<String> = None;
-    let games: Vec<GameEntry> = discovered
-        .iter()
-        .map(|g| {
-            let is_running = rt.game_runs
-                && rt
-                    .game_name
-                    .as_deref()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&g.name));
-            if is_running {
-                game_program = Some(g.exe_rel.clone());
-            }
-            GameEntry {
-                app_id: g.app_id.clone(),
-                name: g.name.clone(),
-                program: Some(g.exe_rel.clone()),
-                playable: true,
-                engine: detect_game_engine(g),
-            }
-        })
-        .collect();
+    let mut games = Vec::with_capacity(discovered.len());
+    for g in discovered {
+        let engine = detect_game_engine(&g);
+        let is_running = rt.game_runs
+            && rt
+                .game_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&g.name));
+        if is_running {
+            game_program = Some(g.exe_rel.clone());
+        }
+        games.push(GameEntry {
+            app_id: g.app_id,
+            name: g.name,
+            program: Some(g.exe_rel),
+            playable: true,
+            engine,
+        });
+    }
     if rt.game_runs && game_program.is_none() {
         game_program = rt.game_name.clone();
     }
 
     let (steam_configured, steam_running) = vr_games::steam_container_status();
-    let paired: Vec<PairedHeadset> = paired_keys
-        .iter()
-        .enumerate()
-        .map(|(i, key)| {
-            let hex = to_hex(key);
-            let name = if i == 0
-                && let Some(live_name) = sess.headset_name
-            {
-                String::from(live_name)
-            } else {
-                format!("Quest Headset ({})", &hex[..hex.len().min(8)])
-            };
-            PairedHeadset { key: hex, name }
-        })
-        .collect();
+    let mut paired = Vec::with_capacity(paired_keys.len());
+    for (i, key) in paired_keys.iter().enumerate() {
+        let hex = to_hex(key);
+        let name = if i == 0
+            && let Some(live_name) = sess.headset_name
+        {
+            String::from(live_name)
+        } else {
+            format!("Quest Headset ({})", &hex[..hex.len().min(8)])
+        };
+        paired.push(PairedHeadset { key: hex, name });
+    }
 
     let recording_storage_detail = match vr_captures::active_storage_root() {
         Some(root) => format!("Saves to {root}/Pictures/Screenshots & Videos/Recordings"),

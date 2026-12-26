@@ -1,12 +1,15 @@
 //! In-kernel spatial VR workspace state and HTTP endpoints (`/vr/workspace`,
 //! `/vr/workspace/lift`, `/vr/workspace/dock`).
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::String};
 
 use cranos_runtime::host_desktop::WindowIdentity;
+use cranos_runtime::vr_host_hotpath::{
+    write_spatial_dock_ok_json, write_spatial_lift_ok_json, write_spatial_workspace_json,
+};
 use cranos_runtime::vr_spatial_workspace::{
-    DualControllerArbiter, EyeHeightProfile, HostTransport, PanelSource, SpatialHostId,
-    SpatialPanel, SpatialPanelId, VrSpatialWorkspace, WorkspaceError,
+    DualControllerArbiter, EyeHeightProfile, HostTransport, SpatialHostId, SpatialPanelId,
+    VrSpatialWorkspace, WorkspaceError,
 };
 
 use crate::desktop_bridge;
@@ -70,85 +73,18 @@ fn live_desktop_size_px() -> [u32; 2] {
     }
 }
 
-fn panel_json(panel: &SpatialPanel) -> serde_json::Value {
-    let (source_kind, window_id, container_key) = match &panel.source {
-        PanelSource::HostDesktop => ("host_desktop", None, None),
-        PanelSource::LiftedWindow {
-            window_id,
-            container_key,
-        } => ("lifted_window", Some(*window_id), container_key.as_deref()),
-    };
-    serde_json::json!({
-        "panel_id": panel.id.0,
-        "host_id": panel.host_id.0,
-        "panel_key": panel.panel_key,
-        "title": panel.title,
-        "source": source_kind,
-        "window_id": window_id,
-        "container_key": container_key,
-        "size_px": panel.size_px,
-        "physical_size_m": panel.physical_size_m,
-        "visible": panel.visible,
-        "focused": panel.focused,
-        "revision": panel.revision,
-        "pose": {
-            "position": [panel.pose.position.x, panel.pose.position.y, panel.pose.position.z],
-            "orientation": [
-                panel.pose.orientation.x,
-                panel.pose.orientation.y,
-                panel.pose.orientation.z,
-                panel.pose.orientation.w
-            ],
-            "scale": panel.pose.scale,
-            "curvature_rad": panel.pose.curvature_rad,
-        }
-    })
-}
-
-fn workspace_snapshot_json(st: &VrSpatialKernelState) -> serde_json::Value {
-    let hosts: Vec<serde_json::Value> = st
-        .workspace
-        .hosts()
-        .iter()
-        .map(|h| {
-            serde_json::json!({
-                "host_id": h.id.0,
-                "host_key": h.host_key,
-                "label": h.label,
-                "transport": h.transport.as_str(),
-                "connected": h.connected,
-                "desktop_size_px": h.desktop_size_px,
-            })
-        })
-        .collect();
-    let panels: Vec<serde_json::Value> = st.workspace.panels().iter().map(panel_json).collect();
-    let lifted_count = st
-        .workspace
-        .panels()
-        .iter()
-        .filter(|p| matches!(p.source, PanelSource::LiftedWindow { .. }))
-        .count();
-
-    serde_json::json!({
-        "ok": true,
-        "revision": st.workspace.revision(),
-        "eye_profile": st.workspace.eye_profile().kind_str(),
-        "eye_height_m": st.workspace.eye_height_m(),
-        "active_pointer_hand": st.arbiter.active_hand().as_str(),
-        "grabbed_panel_id": st.arbiter.grabbed_panel().map(|id| id.0),
-        "lifted_window_count": lifted_count,
-        "hosts": hosts,
-        "panels": panels,
-    })
-}
-
 /// Returns current multi-host spatial VR workspace state (`GET /vr/workspace`).
 pub fn status_json() -> String {
     let desktop_px = live_desktop_size_px();
     let mut guard = VR_SPATIAL_STATE.lock();
     let st = guard.get_or_insert_with(VrSpatialKernelState::new);
     st.ensure_local_host(desktop_px);
-    format!("{}\n", workspace_snapshot_json(st))
+    let est = 256
+        + st.workspace.hosts().len().saturating_mul(160)
+        + st.workspace.panels().len().saturating_mul(384);
+    let mut out = String::with_capacity(est);
+    write_spatial_workspace_json(&mut out, &st.workspace, &st.arbiter);
+    out
 }
 
 /// Lifts a desktop or containerized window into its own 3D VR panel (`POST /vr/workspace/lift`).
@@ -176,10 +112,6 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
     };
 
     let desktop_px = live_desktop_size_px();
-    let local_win = desktop_bridge::local_windows()
-        .into_iter()
-        .find(|w| w.window_id == window_id);
-
     let host_key_opt = parsed.get("host_key").and_then(|v| v.as_str());
     let req_title = parsed.get("title").and_then(|v| v.as_str());
     let req_container = parsed.get("container_key").and_then(|v| v.as_str());
@@ -195,6 +127,18 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
         .get("curvature_rad")
         .and_then(|v| v.as_f64())
         .map(|f| f as f32);
+
+    let local_win = if req_title.is_none()
+        || req_container.is_none()
+        || req_w.is_none()
+        || req_h.is_none()
+    {
+        desktop_bridge::local_windows()
+            .into_iter()
+            .find(|w| w.window_id == window_id)
+    } else {
+        None
+    };
 
     let title = req_title
         .map(String::from)
@@ -251,17 +195,9 @@ pub fn lift_json(body: &str) -> (&'static str, String) {
                     format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&msg)),
                 );
             }
-            let panel = st
-                .workspace
-                .panel(panel_id)
-                .map(panel_json)
-                .unwrap_or(serde_json::Value::Null);
-            let body = serde_json::json!({
-                "ok": true,
-                "panel": panel,
-                "revision": st.workspace.revision(),
-            });
-            ("200 OK", format!("{body}\n"))
+            let mut body = String::with_capacity(448);
+            write_spatial_lift_ok_json(&mut body, st.workspace.panel(panel_id), st.workspace.revision());
+            ("200 OK", body)
         }
         Err(err) => {
             let status = match err {
@@ -332,12 +268,9 @@ pub fn dock_json(body: &str) -> (&'static str, String) {
 
     match res {
         Ok(docked_id) => {
-            let json = serde_json::json!({
-                "ok": true,
-                "docked_panel_id": docked_id.0,
-                "revision": st.workspace.revision(),
-            });
-            ("200 OK", format!("{json}\n"))
+            let mut body = String::with_capacity(96);
+            write_spatial_dock_ok_json(&mut body, docked_id.0, st.workspace.revision());
+            ("200 OK", body)
         }
         Err(err) => {
             let status = match err {

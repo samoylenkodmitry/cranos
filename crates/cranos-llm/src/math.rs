@@ -45,35 +45,40 @@ pub fn f32_to_f16(val: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
     let mant = bits & 0x007F_FFFF;
-
-    if exp == 255 {
-        if mant != 0 {
-            return sign | 0x7E00;
-        }
-        return sign | 0x7C00;
-    }
     let half_exp = exp - 112;
-    if half_exp >= 31 {
-        return sign | 0x7C00;
-    }
-    if half_exp <= 0 {
-        if half_exp < -10 {
-            return sign;
+    // Hot normal path (`1 <= half_exp <= 30` and no mantissa carry into exp == 31).
+    if (1..31).contains(&half_exp) {
+        let rounded = mant + 0x1000;
+        if rounded < 0x0080_0000 {
+            return sign | ((half_exp as u16) << 10) | ((rounded >> 13) as u16);
         }
-        let m = (mant | 0x0080_0000) >> (1 - half_exp);
-        let round = (m + 0x1000) >> 13;
-        return sign | (round as u16);
-    }
-    let round_bit = 0x1000u32;
-    let rounded = mant + round_bit;
-    if rounded >= 0x0080_0000 {
         let new_exp = half_exp + 1;
         if new_exp >= 31 {
             return sign | 0x7C00;
         }
         return sign | ((new_exp as u16) << 10);
     }
-    sign | ((half_exp as u16) << 10) | ((rounded >> 13) as u16)
+    f32_to_f16_rare(sign, exp, half_exp, mant)
+}
+
+#[cold]
+#[inline(never)]
+fn f32_to_f16_rare(sign: u16, exp: i32, half_exp: i32, mant: u32) -> u16 {
+    if exp == 255 {
+        if mant != 0 {
+            return sign | 0x7E00;
+        }
+        return sign | 0x7C00;
+    }
+    if half_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if half_exp < -10 {
+        return sign;
+    }
+    let m = (mant | 0x0080_0000) >> (1 - half_exp);
+    let round = (m + 0x1000) >> 13;
+    sign | (round as u16)
 }
 
 #[inline]
@@ -86,8 +91,15 @@ pub fn f32_sqrt(x: f32) -> f32 {
         let v = core::arch::x86_64::_mm_set_ss(x);
         core::arch::x86_64::_mm_cvtss_f32(core::arch::x86_64::_mm_sqrt_ss(v))
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(not(target_arch = "x86_64"), feature = "std"))]
     {
+        x.sqrt()
+    }
+    #[cfg(all(not(target_arch = "x86_64"), not(feature = "std")))]
+    {
+        if !x.is_finite() {
+            return x;
+        }
         // Newton-Raphson fallback
         let mut g = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
         for _ in 0..4 {
@@ -195,9 +207,27 @@ fn f32_tanh_branchless(x: f32) -> f32 {
 }
 
 /// Natural logarithm ln(x) for x > 0 (used once at model init for RoPE frequency table).
+#[inline]
 pub fn f64_ln(x: f64) -> f64 {
+    const INV_ODD: [f64; 12] = [
+        1.0,
+        1.0 / 3.0,
+        1.0 / 5.0,
+        1.0 / 7.0,
+        1.0 / 9.0,
+        1.0 / 11.0,
+        1.0 / 13.0,
+        1.0 / 15.0,
+        1.0 / 17.0,
+        1.0 / 19.0,
+        1.0 / 21.0,
+        1.0 / 23.0,
+    ];
     if x <= 0.0 {
         return f64::NEG_INFINITY;
+    }
+    if !x.is_finite() {
+        return x;
     }
     let bits = x.to_bits();
     let exp = (((bits >> 52) & 0x7FF) as i64) - 1023;
@@ -212,22 +242,51 @@ pub fn f64_ln(x: f64) -> f64 {
     let t2 = t * t;
     let mut term = t;
     let mut sum = 0.0;
-    for k in 0..12 {
-        sum += term / (2 * k + 1) as f64;
+    for &inv in &INV_ODD {
+        sum += term * inv;
         term *= t2;
     }
     2.0 * sum + (e as f64) * core::f64::consts::LN_2
 }
 
 /// Double-precision exp(x) (used once at model init for RoPE frequency table).
+#[inline]
 pub fn f64_exp(x: f64) -> f64 {
     const LN2: f64 = core::f64::consts::LN_2;
+    const INV_I: [f64; 17] = [
+        1.0,
+        1.0 / 2.0,
+        1.0 / 3.0,
+        1.0 / 4.0,
+        1.0 / 5.0,
+        1.0 / 6.0,
+        1.0 / 7.0,
+        1.0 / 8.0,
+        1.0 / 9.0,
+        1.0 / 10.0,
+        1.0 / 11.0,
+        1.0 / 12.0,
+        1.0 / 13.0,
+        1.0 / 14.0,
+        1.0 / 15.0,
+        1.0 / 16.0,
+        1.0 / 17.0,
+    ];
+    if !x.is_finite() {
+        return if x == f64::NEG_INFINITY { 0.0 } else { x };
+    }
+    if x > 709.782_712_893_384 {
+        return f64::INFINITY;
+    }
+    if x < -708.396_418_532_264_1 {
+        return 0.0;
+    }
     let k = (x / LN2 + if x >= 0.0 { 0.5 } else { -0.5 }) as i64;
     let r = x - (k as f64) * LN2;
     let mut term = 1.0;
     let mut sum = 1.0;
-    for i in 1..18 {
-        term *= r / (i as f64);
+    for &inv in &INV_I {
+        term *= r * inv;
         sum += term;
     }
     let pow2 = f64::from_bits(((k + 1023) as u64) << 52);
@@ -235,17 +294,54 @@ pub fn f64_exp(x: f64) -> f64 {
 }
 
 /// Double-precision pow(base, exp) for base > 0 (RoPE frequency init).
+#[inline]
 pub fn f64_pow(base: f64, exp: f64) -> f64 {
     f64_exp(exp * f64_ln(base))
 }
 
+const fn inv_fact_f64(n: u32) -> f64 {
+    let mut acc = 1.0f64;
+    let mut i = 2u32;
+    while i <= n {
+        acc *= i as f64;
+        i += 1;
+    }
+    1.0 / acc
+}
+
 /// Accurate sin and cos for RoPE table precomputation.
+#[inline]
 pub fn f64_sin_cos(x: f64) -> (f64, f64) {
     const TWO_PI: f64 = 2.0 * core::f64::consts::PI;
+    const INV_TWO_PI: f64 = 1.0 / TWO_PI;
     const HALF_PI: f64 = core::f64::consts::FRAC_PI_2;
     const PI: f64 = core::f64::consts::PI;
 
-    let q = (x / TWO_PI) as i64;
+    const S3: f64 = -inv_fact_f64(3);
+    const S5: f64 = inv_fact_f64(5);
+    const S7: f64 = -inv_fact_f64(7);
+    const S9: f64 = inv_fact_f64(9);
+    const S11: f64 = -inv_fact_f64(11);
+    const S13: f64 = inv_fact_f64(13);
+    const S15: f64 = -inv_fact_f64(15);
+    const S17: f64 = inv_fact_f64(17);
+    const S19: f64 = -inv_fact_f64(19);
+    const S21: f64 = inv_fact_f64(21);
+
+    const C2: f64 = -inv_fact_f64(2);
+    const C4: f64 = inv_fact_f64(4);
+    const C6: f64 = -inv_fact_f64(6);
+    const C8: f64 = inv_fact_f64(8);
+    const C10: f64 = -inv_fact_f64(10);
+    const C12: f64 = inv_fact_f64(12);
+    const C14: f64 = -inv_fact_f64(14);
+    const C16: f64 = inv_fact_f64(16);
+    const C18: f64 = -inv_fact_f64(18);
+    const C20: f64 = inv_fact_f64(20);
+
+    // Non-finite inputs (`±Inf`, `NaN`) naturally yield `(NaN, NaN)` via the alternating-sign
+    // Estrin polynomial (`+Inf + (-Inf) = NaN`), keeping the hot path branchless for vectorization.
+    let q = (x * INV_TWO_PI) as i64;
     let mut r = x - (q as f64) * TWO_PI;
     if r > PI {
         r -= TWO_PI;
@@ -262,18 +358,15 @@ pub fn f64_sin_cos(x: f64) -> (f64, f64) {
         (r, 1.0)
     };
 
+    // 4-chain parallel Estrin/Horner evaluation of the degree-21/20 Taylor polynomials.
     let r2 = r_red * r_red;
-    // Taylor series converges to full f64 precision on [-pi/2, pi/2] in 10 terms
-    let mut s_term = r_red;
-    let mut sin_v = r_red;
-    let mut c_term = 1.0;
-    let mut cos_v = 1.0;
-    for k in 1..=10 {
-        s_term *= -r2 / ((2 * k) * (2 * k + 1)) as f64;
-        sin_v += s_term;
-        c_term *= -r2 / ((2 * k - 1) * (2 * k)) as f64;
-        cos_v += c_term;
-    }
+    let r4 = r2 * r2;
+    let s_even = 1.0 + r4 * (S5 + r4 * (S9 + r4 * (S13 + r4 * (S17 + r4 * S21))));
+    let s_odd = S3 + r4 * (S7 + r4 * (S11 + r4 * (S15 + r4 * S19)));
+    let c_even = 1.0 + r4 * (C4 + r4 * (C8 + r4 * (C12 + r4 * (C16 + r4 * C20))));
+    let c_odd = C2 + r4 * (C6 + r4 * (C10 + r4 * (C14 + r4 * C18)));
+    let sin_v = r_red * (s_even + r2 * s_odd);
+    let cos_v = c_even + r2 * c_odd;
     (sin_v, cos_v * cos_sign)
 }
 
@@ -291,11 +384,12 @@ pub fn build_rope_tables_recurrence(
     if half == 0 || max_seq_len == 0 {
         return;
     }
-    let need = match max_seq_len.checked_mul(half) {
-        Some(n) if cos_out.len() >= n && sin_out.len() >= n => n,
-        _ => return,
+    let Some(need) = max_seq_len.checked_mul(half) else {
+        return;
     };
-    let _ = need;
+    if cos_out.len() < need || sin_out.len() < need {
+        return;
+    }
     const ANCHOR_STEP: usize = 32;
     const MAX_STACK_HALF: usize = 128;
 
@@ -337,24 +431,32 @@ pub fn build_rope_tables_recurrence(
             }
 
             let row0 = pos * half + tile_start;
+            let cos_r0 = &mut cos_out[row0..row0 + tile_len];
+            let sin_r0 = &mut sin_out[row0..row0 + tile_len];
             for j in 0..tile_len {
-                cos_out[row0 + j] = cur_cos[j] as f32;
-                sin_out[row0 + j] = cur_sin[j] as f32;
+                cos_r0[j] = cur_cos[j] as f32;
+                sin_r0[j] = cur_sin[j] as f32;
             }
 
+            let step_c = &step_cos[..tile_len];
+            let step_s = &step_sin[..tile_len];
+            let cur_c = &mut cur_cos[..tile_len];
+            let cur_s = &mut cur_sin[..tile_len];
             for p in (pos + 1)..block_end {
                 let row = p * half + tile_start;
+                let cos_r = &mut cos_out[row..row + tile_len];
+                let sin_r = &mut sin_out[row..row + tile_len];
                 for j in 0..tile_len {
-                    let c = cur_cos[j];
-                    let s = cur_sin[j];
-                    let dc = step_cos[j];
-                    let ds = step_sin[j];
+                    let c = cur_c[j];
+                    let s = cur_s[j];
+                    let dc = step_c[j];
+                    let ds = step_s[j];
                     let nc = c * dc - s * ds;
                     let ns = s * dc + c * ds;
-                    cur_cos[j] = nc;
-                    cur_sin[j] = ns;
-                    cos_out[row + j] = nc as f32;
-                    sin_out[row + j] = ns as f32;
+                    cur_c[j] = nc;
+                    cur_s[j] = ns;
+                    cos_r[j] = nc as f32;
+                    sin_r[j] = ns as f32;
                 }
             }
             pos = block_end;
@@ -1008,19 +1110,28 @@ pub fn sum_sq_slice(x: &[f32], caps: SimdCaps) -> f32 {
 /// Computes weighted RMSNorm `out[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
 #[inline]
 pub fn rms_norm_slice(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32], caps: SimdCaps) {
-    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
-    if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_slice_avx2(x, weight, eps, out) };
-        return;
-    }
-    let _ = caps;
     let len = x.len().min(weight.len()).min(out.len());
     if len == 0 {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma {
+        unsafe { simd_x86::rms_norm_slice_avx2(&x[..len], &weight[..len], eps, &mut out[..len]) };
+        return;
+    }
+    let _ = caps;
     let ss = sum_sq_portable(&x[..len]);
     let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
-    for ((o, &xv), &wv) in out[..len].iter_mut().zip(&x[..len]).zip(&weight[..len]) {
+    let (oc, or) = out[..len].as_chunks_mut::<4>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    let (wc, wr) = weight[..len].as_chunks::<4>();
+    for ((o, x4), w4) in oc.iter_mut().zip(xc).zip(wc) {
+        o[0] = x4[0] * scale * w4[0];
+        o[1] = x4[1] * scale * w4[1];
+        o[2] = x4[2] * scale * w4[2];
+        o[3] = x4[3] * scale * w4[3];
+    }
+    for ((o, &xv), &wv) in or.iter_mut().zip(xr).zip(wr) {
         *o = xv * scale * wv;
     }
 }
@@ -1028,19 +1139,27 @@ pub fn rms_norm_slice(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32], caps
 /// Computes weighted RMSNorm in place: `x[i] = x[i] / sqrt(mean(x^2) + eps) * weight[i]`.
 #[inline]
 pub fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32, caps: SimdCaps) {
-    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
-    if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_in_place_avx2(x, weight, eps) };
-        return;
-    }
-    let _ = caps;
     let len = x.len().min(weight.len());
     if len == 0 {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma {
+        unsafe { simd_x86::rms_norm_in_place_avx2(&mut x[..len], &weight[..len], eps) };
+        return;
+    }
+    let _ = caps;
     let ss = sum_sq_portable(&x[..len]);
     let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
-    for (xv, &wv) in x[..len].iter_mut().zip(&weight[..len]) {
+    let (xc, xr) = x[..len].as_chunks_mut::<4>();
+    let (wc, wr) = weight[..len].as_chunks::<4>();
+    for (x4, w4) in xc.iter_mut().zip(wc) {
+        x4[0] = x4[0] * scale * w4[0];
+        x4[1] = x4[1] * scale * w4[1];
+        x4[2] = x4[2] * scale * w4[2];
+        x4[3] = x4[3] * scale * w4[3];
+    }
+    for (xv, &wv) in xr.iter_mut().zip(wr) {
         *xv = *xv * scale * wv;
     }
 }
@@ -1048,19 +1167,27 @@ pub fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32, caps: SimdCaps
 /// Computes unweighted RMSNorm `out[i] = x[i] / sqrt(mean(x^2) + eps)`.
 #[inline]
 pub fn rms_norm_unit_into(x: &[f32], eps: f32, out: &mut [f32], caps: SimdCaps) {
-    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
-    if caps.avx2 && caps.fma {
-        unsafe { simd_x86::rms_norm_unit_into_avx2(x, eps, out) };
-        return;
-    }
-    let _ = caps;
     let len = x.len().min(out.len());
     if len == 0 {
         return;
     }
+    #[cfg(all(target_arch = "x86_64", feature = "avx2"))]
+    if caps.avx2 && caps.fma {
+        unsafe { simd_x86::rms_norm_unit_into_avx2(&x[..len], eps, &mut out[..len]) };
+        return;
+    }
+    let _ = caps;
     let ss = sum_sq_portable(&x[..len]);
     let scale = 1.0 / f32_sqrt(ss / (len as f32) + eps);
-    for (o, &xv) in out[..len].iter_mut().zip(&x[..len]) {
+    let (oc, or) = out[..len].as_chunks_mut::<4>();
+    let (xc, xr) = x[..len].as_chunks::<4>();
+    for (o, x4) in oc.iter_mut().zip(xc) {
+        o[0] = x4[0] * scale;
+        o[1] = x4[1] * scale;
+        o[2] = x4[2] * scale;
+        o[3] = x4[3] * scale;
+    }
+    for (o, &xv) in or.iter_mut().zip(xr) {
         *o = xv * scale;
     }
 }
@@ -1086,7 +1213,14 @@ pub fn scale_in_place(x: &mut [f32], scale: f32, caps: SimdCaps) {
         return;
     }
     let _ = caps;
-    for v in x.iter_mut() {
+    let (chunks, rem) = x.as_chunks_mut::<4>();
+    for c in chunks {
+        c[0] *= scale;
+        c[1] *= scale;
+        c[2] *= scale;
+        c[3] *= scale;
+    }
+    for v in rem {
         *v *= scale;
     }
 }
@@ -1099,19 +1233,27 @@ pub fn exp_sub_sum_in_place(scores: &mut [f32], max_val: f32, caps: SimdCaps) ->
         return unsafe { simd_x86::exp_sub_sum_in_place_avx2(scores, max_val) };
     }
     let _ = caps;
-    let mut sum = 0.0f32;
-    if scores.iter().all(|&v| v <= max_val) {
-        for v in scores.iter_mut() {
-            let e = f32_exp_nonpos_fast(*v - max_val);
-            *v = e;
-            sum += e;
-        }
-    } else {
-        for v in scores.iter_mut() {
-            let e = f32_exp_branchless(*v - max_val);
-            *v = e;
-            sum += e;
-        }
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (chunks, rem) = scores.as_chunks_mut::<4>();
+    for c in chunks {
+        let e0 = f32_exp_branchless(c[0] - max_val);
+        let e1 = f32_exp_branchless(c[1] - max_val);
+        let e2 = f32_exp_branchless(c[2] - max_val);
+        let e3 = f32_exp_branchless(c[3] - max_val);
+        c[0] = e0;
+        c[1] = e1;
+        c[2] = e2;
+        c[3] = e3;
+        s0 += e0;
+        s1 += e1;
+        s2 += e2;
+        s3 += e3;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    for v in rem {
+        let e = f32_exp_branchless(*v - max_val);
+        *v = e;
+        sum += e;
     }
     sum
 }
@@ -1134,8 +1276,29 @@ pub fn softmax_with_sink_in_place(scores: &mut [f32], sink: Option<f32>, caps: S
     if scores.is_empty() {
         return;
     }
-    let mut max_s = sink.unwrap_or(f32::NEG_INFINITY);
-    for &v in scores.iter() {
+    let init_max = sink.unwrap_or(f32::NEG_INFINITY);
+    let (mut m0, mut m1, mut m2, mut m3) = (init_max, init_max, init_max, init_max);
+    let (m_chunks, m_rem) = scores.as_chunks::<4>();
+    for c in m_chunks {
+        if c[0] > m0 {
+            m0 = c[0];
+        }
+        if c[1] > m1 {
+            m1 = c[1];
+        }
+        if c[2] > m2 {
+            m2 = c[2];
+        }
+        if c[3] > m3 {
+            m3 = c[3];
+        }
+    }
+    let mut max_s = if m0 > m1 { m0 } else { m1 };
+    let m23 = if m2 > m3 { m2 } else { m3 };
+    if m23 > max_s {
+        max_s = m23;
+    }
+    for &v in m_rem {
         if v > max_s {
             max_s = v;
         }
@@ -1144,13 +1307,37 @@ pub fn softmax_with_sink_in_place(scores: &mut [f32], sink: Option<f32>, caps: S
         Some(sk) => f32_exp(sk - max_s),
         None => 0.0,
     };
-    for v in scores.iter_mut() {
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let (chunks, rem) = scores.as_chunks_mut::<4>();
+    for c in chunks {
+        let e0 = f32_exp_nonpos_fast(c[0] - max_s);
+        let e1 = f32_exp_nonpos_fast(c[1] - max_s);
+        let e2 = f32_exp_nonpos_fast(c[2] - max_s);
+        let e3 = f32_exp_nonpos_fast(c[3] - max_s);
+        c[0] = e0;
+        c[1] = e1;
+        c[2] = e2;
+        c[3] = e3;
+        s0 += e0;
+        s1 += e1;
+        s2 += e2;
+        s3 += e3;
+    }
+    sum += (s0 + s1) + (s2 + s3);
+    for v in rem {
         let e = f32_exp_nonpos_fast(*v - max_s);
         *v = e;
         sum += e;
     }
     let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
-    for v in scores.iter_mut() {
+    let (sc_chunks, sc_rem) = scores.as_chunks_mut::<4>();
+    for c in sc_chunks {
+        c[0] *= inv;
+        c[1] *= inv;
+        c[2] *= inv;
+        c[3] *= inv;
+    }
+    for v in sc_rem {
         *v *= inv;
     }
 }
@@ -1165,7 +1352,16 @@ pub fn silu_mul_in_place(gate: &mut [f32], up: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = gate.len().min(up.len());
-    for (g, &u) in gate[..len].iter_mut().zip(&up[..len]) {
+    let (gc, gr) = gate[..len].as_chunks_mut::<4>();
+    let (uc, ur) = up[..len].as_chunks::<4>();
+    for (g, u) in gc.iter_mut().zip(uc) {
+        let (g0, g1, g2, g3) = (g[0], g[1], g[2], g[3]);
+        g[0] = (g0 / (1.0 + f32_exp_branchless(-g0))) * u[0];
+        g[1] = (g1 / (1.0 + f32_exp_branchless(-g1))) * u[1];
+        g[2] = (g2 / (1.0 + f32_exp_branchless(-g2))) * u[2];
+        g[3] = (g3 / (1.0 + f32_exp_branchless(-g3))) * u[3];
+    }
+    for (g, &u) in gr.iter_mut().zip(ur) {
         let gv = *g;
         *g = (gv / (1.0 + f32_exp_branchless(-gv))) * u;
     }
@@ -1181,7 +1377,15 @@ pub fn sigmoid_mul_in_place(dst: &mut [f32], gate: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = dst.len().min(gate.len());
-    for (d, &g) in dst[..len].iter_mut().zip(&gate[..len]) {
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    let (gc, gr) = gate[..len].as_chunks::<4>();
+    for (d, g) in dc.iter_mut().zip(gc) {
+        d[0] *= 1.0 / (1.0 + f32_exp_branchless(-g[0]));
+        d[1] *= 1.0 / (1.0 + f32_exp_branchless(-g[1]));
+        d[2] *= 1.0 / (1.0 + f32_exp_branchless(-g[2]));
+        d[3] *= 1.0 / (1.0 + f32_exp_branchless(-g[3]));
+    }
+    for (d, &g) in dr.iter_mut().zip(gr) {
         *d *= 1.0 / (1.0 + f32_exp_branchless(-g));
     }
 }
@@ -1204,15 +1408,32 @@ pub fn situ_into(
     let _ = caps;
     let len = gate.len().min(up.len()).min(out.len());
     let inv_beta = 1.0 / beta;
+    let (oc, or) = out[..len].as_chunks_mut::<4>();
+    let (gc, gr) = gate[..len].as_chunks::<4>();
+    let (uc, ur) = up[..len].as_chunks::<4>();
     if linear_beta > 0.0 {
         let inv_lb = 1.0 / linear_beta;
-        for ((o, &g), &u) in out[..len].iter_mut().zip(&gate[..len]).zip(&up[..len]) {
+        for ((o, g), u) in oc.iter_mut().zip(gc).zip(uc) {
+            for j in 0..4 {
+                let sig = 1.0 / (1.0 + f32_exp_branchless(-g[j]));
+                let act = beta * f32_tanh_branchless(g[j] * inv_beta) * sig;
+                o[j] = act * (linear_beta * f32_tanh_branchless(u[j] * inv_lb));
+            }
+        }
+        for ((o, &g), &u) in or.iter_mut().zip(gr).zip(ur) {
             let sig = 1.0 / (1.0 + f32_exp_branchless(-g));
             let act = beta * f32_tanh_branchless(g * inv_beta) * sig;
             *o = act * (linear_beta * f32_tanh_branchless(u * inv_lb));
         }
     } else {
-        for ((o, &g), &u) in out[..len].iter_mut().zip(&gate[..len]).zip(&up[..len]) {
+        for ((o, g), u) in oc.iter_mut().zip(gc).zip(uc) {
+            for j in 0..4 {
+                let sig = 1.0 / (1.0 + f32_exp_branchless(-g[j]));
+                let act = beta * f32_tanh_branchless(g[j] * inv_beta) * sig;
+                o[j] = act * u[j];
+            }
+        }
+        for ((o, &g), &u) in or.iter_mut().zip(gr).zip(ur) {
             let sig = 1.0 / (1.0 + f32_exp_branchless(-g));
             let act = beta * f32_tanh_branchless(g * inv_beta) * sig;
             *o = act * u;
@@ -1230,7 +1451,14 @@ pub fn tanh_softcap_in_place(dst: &mut [f32], cap: f32, caps: SimdCaps) {
     }
     let _ = caps;
     let inv_cap = 1.0 / cap;
-    for v in dst.iter_mut() {
+    let (chunks, rem) = dst.as_chunks_mut::<4>();
+    for c in chunks {
+        c[0] = cap * f32_tanh_branchless(c[0] * inv_cap);
+        c[1] = cap * f32_tanh_branchless(c[1] * inv_cap);
+        c[2] = cap * f32_tanh_branchless(c[2] * inv_cap);
+        c[3] = cap * f32_tanh_branchless(c[3] * inv_cap);
+    }
+    for v in rem {
         *v = cap * f32_tanh_branchless(*v * inv_cap);
     }
 }
@@ -1250,25 +1478,37 @@ pub fn apply_rope_in_place(head: &mut [f32], cos: &[f32], sin: &[f32], neox: boo
         }
         let _ = caps;
         let (h0, h1) = head[..half * 2].split_at_mut(half);
-        for (((x0, x1), &c), &s) in h0
-            .iter_mut()
-            .zip(h1.iter_mut())
-            .zip(&cos[..half])
-            .zip(&sin[..half])
-        {
+        let (h0c, h0r) = h0.as_chunks_mut::<4>();
+        let (h1c, h1r) = h1.as_chunks_mut::<4>();
+        let (cc, cr) = cos[..half].as_chunks::<4>();
+        let (sc, sr) = sin[..half].as_chunks::<4>();
+        for (((a, b), c), s) in h0c.iter_mut().zip(h1c).zip(cc).zip(sc) {
+            for j in 0..4 {
+                let x0 = a[j];
+                let x1 = b[j];
+                a[j] = x0 * c[j] - x1 * s[j];
+                b[j] = x0 * s[j] + x1 * c[j];
+            }
+        }
+        for (((x0, x1), &c), &s) in h0r.iter_mut().zip(h1r).zip(cr).zip(sr) {
             let a = *x0;
             let b = *x1;
             *x0 = a * c - b * s;
             *x1 = a * s + b * c;
         }
     } else {
-        for ((pair, &c), &s) in head[..half * 2]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(&cos[..half])
-            .zip(&sin[..half])
-        {
+        let (hc, hr) = head[..half * 2].as_chunks_mut::<8>();
+        let (cc, cr) = cos[..half].as_chunks::<4>();
+        let (sc, sr) = sin[..half].as_chunks::<4>();
+        for ((p, c), s) in hc.iter_mut().zip(cc).zip(sc) {
+            for j in 0..4 {
+                let x0 = p[2 * j];
+                let x1 = p[2 * j + 1];
+                p[2 * j] = x0 * c[j] - x1 * s[j];
+                p[2 * j + 1] = x0 * s[j] + x1 * c[j];
+            }
+        }
+        for ((pair, &c), &s) in hr.as_chunks_mut::<2>().0.iter_mut().zip(cr).zip(sr) {
             let x0 = pair[0];
             let x1 = pair[1];
             pair[0] = x0 * c - x1 * s;
@@ -1287,7 +1527,15 @@ pub fn add_in_place(dst: &mut [f32], src: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = dst.len().min(src.len());
-    for (d, &s) in dst[..len].iter_mut().zip(&src[..len]) {
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    let (sc, sr) = src[..len].as_chunks::<4>();
+    for (d, s) in dc.iter_mut().zip(sc) {
+        d[0] += s[0];
+        d[1] += s[1];
+        d[2] += s[2];
+        d[3] += s[3];
+    }
+    for (d, &s) in dr.iter_mut().zip(sr) {
         *d += s;
     }
 }
@@ -1302,7 +1550,15 @@ pub fn axpy_f32_slice(dst: &mut [f32], src: &[f32], scale: f32, caps: SimdCaps) 
     }
     let _ = caps;
     let len = dst.len().min(src.len());
-    for (d, &s) in dst[..len].iter_mut().zip(&src[..len]) {
+    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
+    let (sc, sr) = src[..len].as_chunks::<4>();
+    for (d, s) in dc.iter_mut().zip(sc) {
+        d[0] += scale * s[0];
+        d[1] += scale * s[1];
+        d[2] += scale * s[2];
+        d[3] += scale * s[3];
+    }
+    for (d, &s) in dr.iter_mut().zip(sr) {
         *d += scale * s;
     }
 }
@@ -1323,12 +1579,19 @@ pub fn apply_loop_control_gate(
     }
     let _ = caps;
     let len = cur.len().min(msg.len()).min(gain.len()).min(forget.len());
-    for (((c, &m), &g_raw), &f_raw) in cur[..len]
-        .iter_mut()
-        .zip(&msg[..len])
-        .zip(&gain[..len])
-        .zip(&forget[..len])
-    {
+    let (cc, cr) = cur[..len].as_chunks_mut::<4>();
+    let (mc, mr) = msg[..len].as_chunks::<4>();
+    let (gc, gr) = gain[..len].as_chunks::<4>();
+    let (fc, fr) = forget[..len].as_chunks::<4>();
+    for (((c, m), g_raw), f_raw) in cc.iter_mut().zip(mc).zip(gc).zip(fc) {
+        for j in 0..4 {
+            let cv = c[j];
+            let g = f32_tanh_branchless(g_raw[j]);
+            let f = f32_tanh_branchless(f_raw[j]);
+            c[j] = (cv - f * cv) + g * m[j];
+        }
+    }
+    for (((c, &m), &g_raw), &f_raw) in cr.iter_mut().zip(mr).zip(gr).zip(fr) {
         let cv = *c;
         let g = f32_tanh_branchless(g_raw);
         let f = f32_tanh_branchless(f_raw);

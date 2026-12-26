@@ -13,7 +13,6 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -33,6 +32,7 @@ use cranos_runtime::gpu_service::{ClientGrant, RevocationId, ShmWindow};
 use cranos_runtime::host_nvenc::{
     HostNvencEvent, HostNvencPool, HostPageOp, write_scatter_gather_rows,
 };
+use cranos_runtime::kernel_gpu_vulkan_livewin_hotpath::format_display_err;
 use cranos_runtime::live_surface_batch::{
     Bar1ConsoleJsonFields, DisplayClientJsonRow, FenceClientJsonRow, GpuTelemetryJsonRow,
     MAX_RETAINED_SG_RANGES, ParkedCardJsonRow, ScatterGatherIndex, write_bar1_fields_json,
@@ -418,6 +418,7 @@ static GUEST_HINTS_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static FENCE_POLL_QUIET_UNTIL_NS: AtomicU64 = AtomicU64::new(0);
 static DIRECT_GPU_OWNER: SpinMutex<Option<Binding>> = SpinMutex::new(None);
 static PENDING_DIRECT_BAR1: SpinMutex<Option<Option<(Range<u64>, u64)>>> = SpinMutex::new(None);
+static PENDING_DIRECT_BAR1_HINT: AtomicBool = AtomicBool::new(false);
 static HOST_SLOT_ACTIVE_WRITERS: AtomicU32 = AtomicU32::new(0);
 
 /// Write guard over [`GPU_SERVICE`] that unconditionally refreshes all lock-free atomic hints
@@ -599,7 +600,9 @@ impl Drop for DirectGpuLease {
         if *owner == Some(self.binding) {
             *owner = None;
         }
-        *PENDING_DIRECT_BAR1.lock() = None;
+        let mut pending = PENDING_DIRECT_BAR1.lock();
+        *pending = None;
+        PENDING_DIRECT_BAR1_HINT.store(false, Ordering::Release);
     }
 }
 
@@ -786,7 +789,10 @@ pub fn update_direct_gpu_bar1(raw_bar1: Option<(Range<u64>, u64)>, on_bsp: bool)
         crate::fb::on_service_bar1_changed(raw_bar1.clone());
         crate::fb::try_verify_service_bar1_console(raw_bar1);
     } else {
-        *PENDING_DIRECT_BAR1.lock() = Some(raw_bar1);
+        let mut pending = PENDING_DIRECT_BAR1.lock();
+        *pending = Some(raw_bar1);
+        PENDING_DIRECT_BAR1_HINT.store(true, Ordering::Release);
+        drop(pending);
         crate::smp::wake_bsp();
     }
 }
@@ -935,9 +941,16 @@ pub fn drain_pending_fb_updates() {
     if let Some(raw_bar1) = verify {
         crate::fb::try_verify_service_bar1_console(raw_bar1);
     }
-    if let Some(raw_bar1) = PENDING_DIRECT_BAR1.lock().take() {
-        crate::fb::on_service_bar1_changed(raw_bar1.clone());
-        crate::fb::try_verify_service_bar1_console(raw_bar1);
+    if PENDING_DIRECT_BAR1_HINT.load(Ordering::Acquire) {
+        let taken = {
+            let mut pending = PENDING_DIRECT_BAR1.lock();
+            PENDING_DIRECT_BAR1_HINT.store(false, Ordering::Release);
+            pending.take()
+        };
+        if let Some(raw_bar1) = taken {
+            crate::fb::on_service_bar1_changed(raw_bar1.clone());
+            crate::fb::try_verify_service_bar1_console(raw_bar1);
+        }
     }
 }
 
@@ -990,16 +1003,18 @@ impl VenusClientLease {
         }
         self.detached = true;
         let (unmaps, stays) = parking::leave(self.grant);
+        let mut diff = NptDiff {
+            unmap_guest_ranges: Vec::with_capacity(1),
+            map_spans: Vec::new(),
+        };
         for action in unmaps {
             if let GuestNptAction::Unmap {
                 revocation_id,
                 guest_range,
             } = action
             {
-                let diff = NptDiff {
-                    unmap_guest_ranges: alloc::vec![guest_range],
-                    map_spans: Vec::new(),
-                };
+                diff.unmap_guest_ranges.clear();
+                diff.unmap_guest_ranges.push(guest_range);
                 if npt.apply_diff(&diff, &mut flush_tlb).is_ok() {
                     confirm_guest_npt_unmapped(revocation_id);
                 } else {
@@ -1173,7 +1188,7 @@ pub async fn acquire_venus_client(
                             svc.nvenc.close_client(grant);
                         }
                         let _ = bridge.close_client(grant);
-                        return Err(format!("VR bus registration failed: {err}"));
+                        return Err(format_display_err("VR bus registration failed: ", &err));
                     }
                     svc.vr_bus_peers.push(VrBusPeerState::new(grant));
                 }
@@ -2166,7 +2181,7 @@ pub unsafe fn push_service_rx_raw(segs: &[(usize, usize)]) -> Result<(), String>
                 let ActiveService {
                     bridge, card_link, ..
                 } = &mut **svc;
-                let res = card_link.handle(frame.to_owned(), |op| match op {
+                let res = card_link.handle_ref(frame, |op| match op {
                     CardPageOp::Reserve(id, ranges) => match bridge.as_mut() {
                         Some(b) => b.card_spans(id, Some(ranges)),
                         None => Err(String::from("GPU-service bridge missing for card pin")),
@@ -2433,7 +2448,7 @@ pub fn push_guest_vr_bus_rx(grant: ClientGrant, bytes: &[u8]) -> Result<(), Stri
                 Ok(()) => Ok(()),
                 Err(err) => {
                     let _ = svc.nvenc.set_vr_bus_enabled(grant, false);
-                    Err(format!("{err}"))
+                    Err(format_display_err("", &err))
                 }
             },
             ServiceState::Idle => Err(String::from("GPU-service micro-VM not active")),
@@ -3492,7 +3507,7 @@ pub fn status_json() -> String {
                     r#"],"active_spans":{spans},"pending_unmaps":{unmaps},"waiting_fences":{waiting_fences},"inflight":{inflight},"queued":{queued},"tx_bytes":{tx_bytes},"ready_completions":{ready_completions},"display_copies":{display_copies},"display_outputs":"#
                 );
                 if let Some(outputs) = svc.bridge.as_ref().and_then(|bridge| bridge.displays()) {
-                    out.push_str(&outputs.json());
+                    outputs.write_json_into(&mut out);
                 } else {
                     out.push_str("null");
                 }

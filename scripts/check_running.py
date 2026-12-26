@@ -45,6 +45,7 @@ ERRORS = re.compile(r"PANIC|CPU EXCEPTION|compute timeout|card lost|\[snap-abort
 # The unit, the direction of a better value, and by how much and by which part the middle value may get worse.
 LIMITS = {"ms": ("low", 50, 0.5), "s": ("low", 0.2, 0.25), "tokens/s": ("high", 2, 0.15), "MiB": ("low", 64, 0.1)}
 PARTS = ("linux", "windows", "model")
+START_STEPS = re.compile(r"\[start\] (first picture after .* processors worked \d+ ms)")
 HOT_CARD = re.compile(r"\[power\] graphics card \d+ C, work of the model")
 
 
@@ -168,7 +169,10 @@ class Live(Machine):
 
         host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
-        source = container_source(self.log_after(mark), entry["image"])
+        log = self.log_after(mark)
+        if steps := START_STEPS.search(log):
+            self.steps.note(steps[1])
+        source = container_source(log, entry["image"])
         if source == "kept program" and not copy:
             self.not_ours.add(surface)
         assert source == ("kept program" if copy else "stored container"), f"the start came from: {source}"

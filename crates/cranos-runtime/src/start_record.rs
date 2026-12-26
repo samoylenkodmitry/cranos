@@ -66,13 +66,19 @@ impl StartRecord {
         at.load(Relaxed) == 0 && at.compare_exchange(0, now().max(1), Relaxed, Relaxed).is_ok()
     }
 
+    /// Nobody waits for a guest without a request, for example the one with the driver of the card. It never counts.
+    #[inline]
+    fn is_over(&self) -> bool {
+        self.asked == 0 || self.at(Step::Picture).is_some()
+    }
+
     fn at(&self, step: Step) -> Option<u64> {
         Some(self.steps[step as usize].load(Relaxed)).filter(|at| *at != 0)
     }
 
     /// The guest got `bytes` from the image of the program after `ns`. The work after the first picture does not count.
     pub fn read(&self, bytes: u64, ns: u64) {
-        if self.at(Step::Picture).is_some() {
+        if self.is_over() {
             return;
         }
         self.reads.fetch_add(1, Relaxed);
@@ -83,7 +89,7 @@ impl StartRecord {
     /// A processor of the guest worked for `ns`. Two processors count twice.
     #[inline]
     pub fn ran(&self, ns: u64) {
-        if self.at(Step::Picture).is_some() {
+        if self.is_over() {
             return;
         }
         self.ran_ns.fetch_add(ns, Relaxed);
@@ -92,7 +98,7 @@ impl StartRecord {
     /// `ns` is the time since the begin of this part. After the first picture this costs one load.
     #[inline]
     pub fn part(&self, part: Part, ns: impl FnOnce() -> u64) {
-        if self.at(Step::Picture).is_some() {
+        if self.is_over() {
             return;
         }
         let (count, time) = &self.parts[part as usize];

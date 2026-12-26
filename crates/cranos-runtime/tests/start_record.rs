@@ -36,6 +36,7 @@ fn a_start_names_its_steps_and_its_waits() {
 #[test]
 fn a_guest_without_a_person_who_waits_has_no_record() {
     let start = StartRecord::new(0);
+    start.part(Part::Inside, || panic!("nobody reads the clock for this guest"));
     start.mark(Step::Picture, || 5 * MS);
     assert_eq!(start.line(), None);
 }

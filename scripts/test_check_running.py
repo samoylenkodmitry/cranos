@@ -230,7 +230,13 @@ def serve(fake):
             self.send_response(200)
             self.end_headers()
             try:
+                hot, stops = "hot card" in fake.faults, "stops" in fake.faults
                 for _ in range(min(body["max_tokens"], 40) if body["max_tokens"] < 1000 else 4000):
+                    if (hot or stops) and body["max_tokens"] >= 1000 and len(fake.programs) > 1:
+                        fake.log += "[power] graphics card 88 C, work of the model waits\n" * hot
+                        WAIT(1.5)
+                        fake.log += "[power] graphics card 85 C, work of the model goes on\n" * hot
+                        hot = stops = False
                     part = dict(choices=[dict(delta=dict(content="word "))], usage=None)
                     self.wfile.write(f"data: {json.dumps(part)}\n\n".encode())
                     self.wfile.flush()
@@ -337,6 +343,8 @@ def versions():
                              ("two processors", ["--processors", "2"]), ("new number", ["--processors", "1"])):
             code, out = run(folder, Fake(fault, version="e5"), *ALL, *words)
             assert states(folder)["a Windows program"][0] == "pass", (fault, words, out)
+        code, out = run(folder, Fake("hot card", version="c3"), *ALL)
+        assert code == 0 and "waited for a cooler graphics card" in out, out
         code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
         assert code == 0 and "prepared Linux program, later start" in out, out
     return "good runs, a slow version and a new crash"
@@ -360,6 +368,7 @@ FAULTS = (
     ("other number", ALL, "a Windows program", "fail", "than its copy: 2"),
     ("owner model", ALL, "the model", "not run", "a person uses the model"),
     ("no card", ALL, "the model", "fail", "runs on: cpu"),
+    ("stops", ALL, "a program starts beside the model", "fail", "the model stopped"),
     ("stands still", ALL, "a program starts beside the model", "fail", "stood still"),
     ("panic", ["--linux", LINUX], "everything ends", "fail", "PANIC"),
     ("dies", ALL, "a Linux program", "fail", ""),

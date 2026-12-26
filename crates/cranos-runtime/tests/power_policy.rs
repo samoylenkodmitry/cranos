@@ -5,8 +5,9 @@ use cranos_runtime::power_policy::{
     ACTIVE_HOLD_NS, CLEVO_ALL_CHANNELS_MASK, CLEVO_EC_CMD_SET_FAN, CLEVO_EC_FBUF, CLEVO_EC_FCMD,
     CLEVO_EC_FDAT, ClevoEcIo, CpuTempStep, FanCurve, PowerProfile, WorkloadState,
     advance_thermal_tier, clevo_restore_auto_fans_with, clevo_write_fan_duties_with,
-    evaluate_cpu_temp_sample, evaluate_workload, is_light_work, is_within_hold, select_fan_curves,
-    select_fan_duty_step, select_pstate, should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
+    evaluate_cpu_temp_sample, evaluate_workload, is_light_work, is_too_warm_for_extra_work,
+    is_within_hold, select_fan_curves, select_fan_duty_step, select_pstate,
+    should_poll_gpu_temp, should_reconcile_pstate, speed_tier,
 };
 
 #[path = "../../cranos-kernel/src/forensics/thermal.rs"]
@@ -194,6 +195,32 @@ fn a_program_starts_at_the_base_speed_on_a_warm_computer() {
 
     assert!(!is_light_work(true, None), "a computer without a power meter keeps the tiers");
     assert_eq!(speed_tier(0, 70, true), 0, "a cool computer keeps the boost");
+}
+
+/// Extra work must find its time on a computer that rests at 93 C with quiet fans.
+#[test]
+fn extra_work_waits_only_for_loud_fans() {
+    for temp in [0, 45, 80, 88, 93, 94] {
+        assert!(!is_too_warm_for_extra_work(false, temp), "{temp} C is a resting computer");
+    }
+    assert!(is_too_warm_for_extra_work(false, 95));
+    // It goes on after a real pause, so the fans do not follow each program.
+    assert!(is_too_warm_for_extra_work(true, 94));
+    // A resting computer can have 93 C, so the work must go on there.
+    assert!(!is_too_warm_for_extra_work(true, 93));
+}
+
+/// A start gets the base speed on a computer that rests at 93 C, and the fans stay quiet.
+#[test]
+fn a_start_has_the_base_speed_with_quiet_fans() {
+    let click = 5_000_000_000;
+    let start = evaluate_workload(click + 1_000_000, false, false, click, 0);
+    for profile in [PowerProfile::Auto, PowerProfile::Quiet] {
+        assert_eq!(select_fan_curves(profile, start), (FanCurve::Quiet, FanCurve::Quiet));
+    }
+    assert_eq!(select_pstate(PowerProfile::Auto, start, speed_tier(3, 93, true), 2), (0, false));
+    let rest = evaluate_workload(click + 1_000_000, false, false, 0, 0);
+    assert_eq!(select_pstate(PowerProfile::Auto, rest, speed_tier(3, 93, true), 2), (2, false));
 }
 
 #[test]

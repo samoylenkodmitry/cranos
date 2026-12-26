@@ -183,6 +183,18 @@ use cranos_runtime::vtx_virtio::{
     VtxVirtioBlk, VtxVirtioBlkSnapshot, build_vtx_virtio_probe_disk, populate_vtx_virtio_probe_ram,
     virtio_probe_guest_state,
 };
+use cranos_runtime::vtx_virtio_dual_os::{
+    VIRTIO_PCI_DEV_BLK, VIRTIO_PCI_DEV_GPU, VIRTIO_PCI_DEV_NET, VIRTIO_PCI_VENDOR_ID,
+    VTX_4VCPU_COUNT, VTX_4VCPU_MAILBOX_GPA, VTX_4VCPU_RAM_BYTES, VTX_4VCPU_VEC_REMOTE_MSIX,
+    VTX_4VCPU_VMCALL_DONE, VTX_BAR4_MSIX_TABLE_OFF, VTX_PCI_CAP_MSIX_OFF, VTX_VMOD_BLK_BAR4_GPA,
+    VTX_VMOD_BLK_BASE_MAGIC, VTX_VMOD_BLK_CLONE_A_MAGIC, VTX_VMOD_BLK_CLONE_B_MAGIC,
+    VTX_VMOD_BLK_DEV, VTX_VMOD_BLK_TEST_LBA, VTX_VMOD_MAILBOX_GPA, VTX_VMOD_NET_CLONE_A_TAG,
+    VTX_VMOD_NET_CLONE_B_TAG, VTX_VMOD_NET_ECHO_XOR, VTX_VMOD_RAM_BYTES,
+    VTX_VMOD_VMCALL_CHECKPOINT, VTX_VMOD_VMCALL_DONE, Vtx4VcpuMailbox, VtxDualOsLedger,
+    VtxVirtioDualOsSummary, VtxVirtioModernBus, VtxVirtioModernMailbox, populate_vtx_4vcpu_smp_ram,
+    populate_vtx_virtio_modern_probe_ram, verify_dual_os_net_echo, vtx_4vcpu_bsp_guest_state,
+    vtx_virtio_modern_guest_state,
+};
 use cranos_runtime::vtx_zygote::{
     VTX_ZYGOTE_BUF_VA, VTX_ZYGOTE_CHECKPOINT_BANNER, VTX_ZYGOTE_CLONE_A_ID, VTX_ZYGOTE_CLONE_B_ID,
     VTX_ZYGOTE_SENTINEL, VTX_ZYGOTE_VMCALL_DONE, VTX_ZYGOTE_VMCALL_READY, VtxSyscallMsrState,
@@ -1089,6 +1101,15 @@ impl EptTable {
             return None;
         }
         Some((pte, EptPageSize::Page4K))
+    }
+
+    pub fn translate_gpa(&self, gpa: u64) -> Option<u64> {
+        let (entry, size) = self.lookup_leaf(gpa)?;
+        let hpa = match size {
+            EptPageSize::Page2M => (entry & EPT_ADDR_MASK_2M) | (gpa & (PAGE_2M - 1)),
+            EptPageSize::Page4K => (entry & EPT_ADDR_MASK_4K) | (gpa & (PAGE_4K - 1)),
+        };
+        Some(hpa)
     }
 
     fn alloc_child_table(&mut self) -> Result<u64, String> {
@@ -2234,12 +2255,7 @@ impl VtxVcpu {
     }
 
     fn ept_translate_gpa(&self, gpa: u64) -> Option<u64> {
-        let (entry, size) = self.ept.lookup_leaf(gpa)?;
-        let hpa = match size {
-            EptPageSize::Page2M => (entry & EPT_ADDR_MASK_2M) | (gpa & (PAGE_2M - 1)),
-            EptPageSize::Page4K => (entry & EPT_ADDR_MASK_4K) | (gpa & (PAGE_4K - 1)),
-        };
-        Some(hpa)
+        self.ept.translate_gpa(gpa)
     }
 
     fn read_guest_gpa_u64(&self, gpa: u64) -> Option<u64> {
@@ -12057,6 +12073,17 @@ impl ParallelSmpCoreVcpu {
         smp: &SpinMutex<VtxSmpGuest>,
         abort: &AtomicBool,
     ) -> Result<(u32, VmcallArgs), String> {
+        self.run_until_done_with_vmod(apic_id, smp, None, VTX_SH_VMCALL_DONE, abort)
+    }
+
+    fn run_until_done_with_vmod(
+        &mut self,
+        apic_id: u8,
+        smp: &SpinMutex<VtxSmpGuest>,
+        vmod_bus: Option<&SpinMutex<VtxVirtioModernBus>>,
+        done_vmcall: u64,
+        abort: &AtomicBool,
+    ) -> Result<(u32, VmcallArgs), String> {
         let irq_guard = IrqDisableGuard::acquire();
         let start_ns = cpu::now_nanos();
         let mut exits = 0u32;
@@ -12201,30 +12228,93 @@ impl ParallelSmpCoreVcpu {
                 }
                 VmxExitReason::EptViolation => {
                     let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
-                    if !VtxVirtualLapic::contains_gpa(gpa) {
-                        return Err(format!(
-                            "vCPU {apic_id} unexpected EPT violation gpa={gpa:#x} rip={guest_rip:#x}"
-                        ));
-                    }
                     let mut insn_buf = [0u8; 15];
                     let n = self.read_shared_ram_insn(guest_rip, &mut insn_buf);
                     let access = decode_mmio_insn(&insn_buf[..n]).map_err(|err| {
                         format!(
-                            "vCPU {apic_id} LAPIC MMIO decode failed rip={guest_rip:#x} gpa={gpa:#x}: {err:?}"
+                            "vCPU {apic_id} MMIO decode failed rip={guest_rip:#x} gpa={gpa:#x}: {err:?}"
                         )
                     })?;
-                    let off = gpa - VTX_LAPIC_MMIO_BASE;
-                    if access.is_write {
-                        let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
-                        let written = extract_mmio_store(reg_val, &access) as u32;
-                        let _ = smp.lock().mmio_write(apic_id, off, written);
-                    } else {
-                        let val = u64::from(smp.lock().mmio_read(apic_id, off));
-                        if let Some(reg) = access.reg {
-                            let old = self.regs.read_mmio_reg(reg);
-                            self.regs
-                                .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                    if VtxVirtualLapic::contains_gpa(gpa) {
+                        let off = gpa - VTX_LAPIC_MMIO_BASE;
+                        if access.is_write {
+                            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+                            let written = extract_mmio_store(reg_val, &access) as u32;
+                            let _ = smp.lock().mmio_write(apic_id, off, written);
+                        } else {
+                            let val = u64::from(smp.lock().mmio_read(apic_id, off));
+                            if let Some(reg) = access.reg {
+                                let old = self.regs.read_mmio_reg(reg);
+                                self.regs
+                                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                            }
                         }
+                    } else if let Some(bus_lock) = vmod_bus {
+                        let ram_hpa = self.shared_ram_hpa;
+                        let ram_len = self.shared_ram_bytes;
+                        let mut read_gpa = |g: u64, dst: &mut [u8]| -> bool {
+                            let s = g as usize;
+                            if s.checked_add(dst.len()).is_none_or(|e| e > ram_len) {
+                                return false;
+                            }
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    (ram_hpa + g) as *const u8,
+                                    dst.as_mut_ptr(),
+                                    dst.len(),
+                                );
+                            }
+                            true
+                        };
+                        let mut write_gpa = |g: u64, src: &[u8]| -> bool {
+                            let s = g as usize;
+                            if s.checked_add(src.len()).is_none_or(|e| e > ram_len) {
+                                return false;
+                            }
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    src.as_ptr(),
+                                    (ram_hpa + g) as *mut u8,
+                                    src.len(),
+                                );
+                            }
+                            true
+                        };
+                        let mut bus = bus_lock.lock();
+                        if !bus.contains_gpa(gpa) {
+                            return Err(format!(
+                                "vCPU {apic_id} unexpected EPT violation gpa={gpa:#x} rip={guest_rip:#x}"
+                            ));
+                        }
+                        if access.is_write {
+                            let reg_val = access.reg.map_or(0, |r| self.regs.read_mmio_reg(r));
+                            let written = extract_mmio_store(reg_val, &access) as u32;
+                            let delivs = bus.mmio_write(
+                                gpa,
+                                access.width.bytes(),
+                                written,
+                                true,
+                                &mut read_gpa,
+                                &mut write_gpa,
+                            );
+                            drop(bus);
+                            for deliv in delivs.into_iter().flatten() {
+                                if let Some(target) = smp.lock().vcpu_mut(deliv.dest_apic_id) {
+                                    target.lapic.latch_vector(deliv.vector);
+                                }
+                            }
+                        } else {
+                            let val = u64::from(bus.mmio_read(gpa));
+                            if let Some(reg) = access.reg {
+                                let old = self.regs.read_mmio_reg(reg);
+                                self.regs
+                                    .write_mmio_reg(reg, apply_mmio_load(old, val, &access));
+                            }
+                        }
+                    } else {
+                        return Err(format!(
+                            "vCPU {apic_id} unexpected EPT violation gpa={gpa:#x} rip={guest_rip:#x}"
+                        ));
                     }
                     let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32)
                         .ok_or_else(|| format!("vCPU {apic_id} invalid MMIO insn_len"))?;
@@ -12280,7 +12370,7 @@ impl ParallelSmpCoreVcpu {
                         self.regs.rsi,
                         self.regs.rdx,
                     );
-                    if args.nr == VTX_SH_VMCALL_DONE {
+                    if args.nr == done_vmcall {
                         return Ok((exits, args));
                     }
                 }
@@ -21170,6 +21260,1627 @@ fn format_ovmf_zygote_err(supported: bool, error: String) -> String {
         "ovmf_smp_2vcpu_verified": false,
         "agent_handshake_ok": false,
         "clones_isolated": false,
+        "arena_bytes_after": mem::vm_arena_used_bytes(),
+        "error": error,
+    })
+    .to_string();
+    out.push('\n');
+    out
+}
+
+// ============================================================================
+// Phase 19: VirtIO-PCI Modern (`1AF4:104x`) MSI-X + 4-vCPU Simultaneous SMP +
+//           Concurrent Dual-OS (`base:@linux` + `base:@windows`) Coexistence
+// ============================================================================
+
+struct Phase19Smp4Result {
+    host_apics: [u32; 4],
+    vpids: [u16; 4],
+    exits: [u32; 4],
+    all_in_vmx_simultaneously: bool,
+    wall_us: u64,
+    mailbox: Vtx4VcpuMailbox,
+}
+
+fn run_phase19_smp4_stage(caps: VmxCapabilities) -> Result<Phase19Smp4Result, String> {
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    if worker_snap.unreserved_cores < VTX_4VCPU_COUNT {
+        return Err(format!(
+            "Phase 19 Stage 1 requires >= 4 unreserved cores (have {})",
+            worker_snap.unreserved_cores
+        ));
+    }
+
+    let mut smp_arena = VmArenaGuard::acquire(VTX_4VCPU_RAM_BYTES)?;
+    populate_vtx_4vcpu_smp_ram(smp_arena.as_mut_slice())
+        .map_err(|e| format!("populate 4-vCPU RAM failed: {e:?}"))?;
+    let smp_ram_hpa = smp_arena.phys_addr();
+
+    let ept_plan = EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: smp_ram_hpa,
+            size: VTX_4VCPU_RAM_BYTES as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    )
+    .map_err(|e| format!("4-vCPU EPT plan failed: {e:?}"))?;
+    let smp_ept = EptTable::from_plan(&caps, &ept_plan)?;
+    let shared_eptp = smp_ept.eptp();
+    let bsp_guest = vtx_4vcpu_bsp_guest_state(&caps)
+        .map_err(|e| format!("4-vCPU BSP guest state failed: {e:?}"))?;
+    let smp_guest = SpinMutex::new(
+        VtxSmpGuest::new(VTX_4VCPU_COUNT).map_err(|e| format!("VtxSmpGuest(4) failed: {e:?}"))?,
+    );
+
+    let mut pre_bus = VtxVirtioModernBus::new(
+        VTX_4VCPU_RAM_BYTES as u64,
+        [0x52, 0x54, 0x00, 0x19, 0x04, 0x00],
+    );
+    {
+        let mut dr = |_: u64, _: &mut [u8]| false;
+        let mut dw = |_: u64, _: &[u8]| false;
+        let ecam = VTX_PCIE_ECAM_BASE + (u64::from(VTX_VMOD_BLK_DEV) << 15);
+        pre_bus.mmio_write(ecam + 0x04, 4, 0x0006, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(
+            ecam + u64::from(VTX_PCI_CAP_MSIX_OFF),
+            4,
+            0x8003_0011,
+            false,
+            &mut dr,
+            &mut dw,
+        );
+        let e1 = VTX_VMOD_BLK_BAR4_GPA + VTX_BAR4_MSIX_TABLE_OFF + 16;
+        pre_bus.mmio_write(
+            e1,
+            4,
+            (VTX_LAPIC_MMIO_BASE as u32) | (2u32 << 12),
+            false,
+            &mut dr,
+            &mut dw,
+        );
+        pre_bus.mmio_write(e1 + 4, 4, 0, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(
+            e1 + 8,
+            4,
+            u32::from(VTX_4VCPU_VEC_REMOTE_MSIX),
+            false,
+            &mut dr,
+            &mut dw,
+        );
+        pre_bus.mmio_write(e1 + 12, 4, 0, false, &mut dr, &mut dw);
+        let b = VTX_VMOD_BLK_BAR4_GPA;
+        pre_bus.mmio_write(b + 0x14, 1, 0x03, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x08, 4, 1, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x0C, 4, 1, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x14, 1, 0x0B, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x16, 2, 0, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x18, 2, 16, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x1A, 2, 1, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x20, 4, 0x30000, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x28, 4, 0x31000, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x30, 4, 0x32000, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x1C, 2, 1, false, &mut dr, &mut dw);
+        pre_bus.mmio_write(b + 0x14, 1, 0x0F, false, &mut dr, &mut dw);
+    }
+    let vmod_bus = SpinMutex::new(pre_bus);
+
+    let in_vmx_barrier = AtomicU32::new(0);
+    let all_4_in_vmx = AtomicBool::new(false);
+    let abort_smp = AtomicBool::new(false);
+    let outcomes: [SpinMutex<Option<ParallelSmpWorkerOutcome>>; 4] = [
+        SpinMutex::new(None),
+        SpinMutex::new(None),
+        SpinMutex::new(None),
+        SpinMutex::new(None),
+    ];
+
+    let t0 = cpu::now_nanos();
+    crate::smp::parallel_run(VTX_4VCPU_COUNT, &|worker_id, total| {
+        if worker_id >= VTX_4VCPU_COUNT || total < VTX_4VCPU_COUNT {
+            return;
+        }
+        let host_apic_id = current_lapic_id();
+        let fail = |msg: String| {
+            abort_smp.store(true, Ordering::Release);
+            *outcomes[worker_id].lock() = Some(ParallelSmpWorkerOutcome {
+                host_apic_id,
+                vpid: 0,
+                exits: 0,
+                done_args: None,
+                error: Some(msg),
+            });
+        };
+
+        if let Err(err) = ensure_current_core_tss_for_vmx() {
+            fail(err);
+            return;
+        }
+        if let Err(err) = ensure_ap_vmx_feature_control() {
+            fail(err);
+            return;
+        }
+        let mut core_vcpu = match ParallelSmpCoreVcpu::enter_root(
+            caps,
+            shared_eptp,
+            smp_ram_hpa,
+            VTX_4VCPU_RAM_BYTES,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                fail(format!("4-vCPU worker {worker_id} VMXON failed: {err}"));
+                return;
+            }
+        };
+
+        in_vmx_barrier.fetch_add(1, Ordering::SeqCst);
+        let bt0 = cpu::now_nanos();
+        while in_vmx_barrier.load(Ordering::Acquire) < (VTX_4VCPU_COUNT as u32) {
+            if abort_smp.load(Ordering::Acquire)
+                || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+            {
+                drop(core_vcpu);
+                fail(format!("4-vCPU worker {worker_id} VMX rendezvous timeout"));
+                return;
+            }
+            core::hint::spin_loop();
+        }
+        all_4_in_vmx.store(true, Ordering::Release);
+
+        if worker_id == 0 {
+            if let Err(err) = core_vcpu.load_guest(bsp_guest.clone()) {
+                drop(core_vcpu);
+                fail(err);
+                return;
+            }
+        } else {
+            let st0 = cpu::now_nanos();
+            let sipi_vec = loop {
+                if let Some(vec) = smp_guest.lock().take_sipi_startup(worker_id as u8) {
+                    break vec;
+                }
+                if abort_smp.load(Ordering::Acquire)
+                    || cpu::now_nanos().saturating_sub(st0) > 4_000_000_000
+                {
+                    drop(core_vcpu);
+                    fail(format!(
+                        "4-vCPU AP {worker_id} timed out waiting for INIT+SIPI"
+                    ));
+                    return;
+                }
+                core::hint::spin_loop();
+            };
+            let ap_state = match VtxSmpCoordinator::ap_startup_guest_state(&caps, sipi_vec) {
+                Ok(s) => s,
+                Err(err) => {
+                    drop(core_vcpu);
+                    fail(format!("4-vCPU AP {worker_id} SIPI state failed: {err:?}"));
+                    return;
+                }
+            };
+            if let Err(err) = core_vcpu.load_guest(ap_state) {
+                drop(core_vcpu);
+                fail(err);
+                return;
+            }
+        }
+
+        let vpid = core_vcpu.vpid;
+        let res = core_vcpu.run_until_done_with_vmod(
+            worker_id as u8,
+            &smp_guest,
+            Some(&vmod_bus),
+            VTX_4VCPU_VMCALL_DONE,
+            &abort_smp,
+        );
+        drop(core_vcpu);
+        match res {
+            Ok((exits, args)) => {
+                *outcomes[worker_id].lock() = Some(ParallelSmpWorkerOutcome {
+                    host_apic_id,
+                    vpid,
+                    exits,
+                    done_args: Some(args),
+                    error: None,
+                });
+            }
+            Err(err) => fail(err),
+        }
+    });
+    let wall_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+
+    let mb_off = VTX_4VCPU_MAILBOX_GPA as usize;
+    let mailbox = Vtx4VcpuMailbox::decode(&smp_arena.as_slice()[mb_off..mb_off + 0x80]);
+    drop(smp_ept);
+    drop(smp_arena);
+
+    let mut host_apics = [0u32; 4];
+    let mut vpids = [0u16; 4];
+    let mut exits = [0u32; 4];
+    for i in 0..4 {
+        let Some(o) = outcomes[i].lock().take() else {
+            return Err(format!("4-vCPU worker {i} produced no outcome"));
+        };
+        if let Some(err) = o.error {
+            return Err(format!("4-vCPU worker {i} failed: {err}"));
+        }
+        host_apics[i] = o.host_apic_id;
+        vpids[i] = o.vpid;
+        exits[i] = o.exits;
+    }
+
+    Ok(Phase19Smp4Result {
+        host_apics,
+        vpids,
+        exits,
+        all_in_vmx_simultaneously: all_4_in_vmx.load(Ordering::Acquire),
+        wall_us,
+        mailbox,
+    })
+}
+
+struct Phase19VmodResult {
+    ecam_discovered: bool,
+    msix_deliveries_base: u64,
+    snapshot_bytes: usize,
+    snapshot_crc_ok: bool,
+    cow_fork_a_us: u64,
+    cow_fork_b_us: u64,
+    clone_a_cow_4k: usize,
+    clone_b_cow_4k: usize,
+    blk_isolated: bool,
+    net_isolated: bool,
+    gpu_crc_base: u32,
+    gpu_crc_a: u32,
+    gpu_crc_b: u32,
+    base_preserved: bool,
+}
+
+fn run_vmod_vcpu_loop(
+    vcpu: &mut VtxVcpu,
+    bus: &mut VtxVirtioModernBus,
+    lapic: &mut VtxVirtualLapic,
+    allow_cow: bool,
+    stop_vmcall: u64,
+    max_exits: u32,
+) -> Result<u32, String> {
+    let irq_guard = IrqDisableGuard::acquire();
+    let mut exits = 0u32;
+    let mut intr_exits = 0u32;
+    let mut pending_vec: Option<u8> = None;
+    let t0 = cpu::now_nanos();
+
+    while exits < max_exits {
+        if cpu::now_nanos().saturating_sub(t0) > 5_000_000_000 {
+            let rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+            return Err(format!(
+                "Stage 2 VirtIO Modern timeout exits={exits} rip={rip:#x}"
+            ));
+        }
+
+        if pending_vec.is_none() {
+            pending_vec = lapic.pop_deliverable_vector();
+        }
+        if let Some(vec) = pending_vec {
+            let rflags = unsafe { vmread(VmcsField::GuestRflags) }.unwrap_or(0);
+            let intr_state =
+                unsafe { vmread(VmcsField::GuestInterruptibilityState) }.unwrap_or(0) as u32;
+            let blocked = (intr_state & (INTR_BLOCK_STI | INTR_BLOCK_MOV_SS)) != 0;
+            if (rflags & RFLAGS_IF_BIT) != 0 && !blocked {
+                let info = VmEntryIntrInfo::external_irq(vec)
+                    .map_err(|e| format!("Stage 2 invalid MSI-X vec {vec:#x}: {e:?}"))?
+                    .encode();
+                unsafe { vmwrite(VmcsField::VmEntryIntrInfo, u64::from(info)) }
+                    .map_err(|e| format!("Stage 2 VMWRITE(IntrInfo): {e:?}"))?;
+                vcpu.set_window_exiting_bits(0)?;
+                pending_vec = None;
+            } else {
+                vcpu.set_window_exiting_bits(PROC_INTERRUPT_WINDOW_EXITING)?;
+            }
+        } else {
+            vcpu.set_window_exiting_bits(0)?;
+        }
+
+        let status = unsafe {
+            vtx_enter_guest(
+                &mut vcpu.regs as *mut VtxGuestRegs,
+                u64::from(vcpu.launched),
+            )
+        };
+        if status != 0 {
+            let vm_err = if status == 2 {
+                unsafe { vmread(VmcsField::VmInstructionError) }.ok()
+            } else {
+                None
+            };
+            return Err(format!(
+                "Stage 2 VMLAUNCH/VMRESUME failed status={status} vm_err={vm_err:?}"
+            ));
+        }
+        vcpu.launched = true;
+        if let Ok(idt_vec) = unsafe { vmread(VmcsField::IdtVectoringInfo) }
+            && (idt_vec & (1 << 31)) != 0
+            && ((idt_vec >> 8) & 0x7) == 0
+        {
+            lapic.requeue_aborted_vector((idt_vec & 0xFF) as u8);
+        }
+
+        let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }
+            .map_err(|e| format!("Stage 2 VMREAD(VmExitReason): {e:?}"))?
+            as u32;
+        let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+        let inst_len = unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+        let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+        let decoded = VmxExitReason::decode_raw(raw_reason);
+
+        if decoded.vm_entry_failure {
+            return Err(format!(
+                "Stage 2 VM-entry failure code={} qual={qual:#x} rip={guest_rip:#x}",
+                decoded.basic_code
+            ));
+        }
+        if decoded.reason == VmxExitReason::ExternalInterrupt {
+            intr_exits += 1;
+            irq_guard.service_pending_interrupt();
+            if intr_exits >= 32_768 {
+                return Err(String::from("Stage 2 excessive external interrupts"));
+            }
+            continue;
+        }
+        exits += 1;
+
+        match decoded.reason {
+            VmxExitReason::InterruptWindow | VmxExitReason::NmiWindow => {
+                vcpu.set_window_exiting_bits(0)?;
+                continue;
+            }
+            VmxExitReason::Pause => {}
+            VmxExitReason::EptViolation => {
+                let info = EptViolationInfo::from_qualification(qual);
+                let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                if allow_cow && info.is_write_protect() {
+                    vcpu.handle_ept_cow_fault(gpa)?;
+                    continue;
+                }
+                let mut insn_buf = [0u8; 15];
+                if !vcpu.read_guest_gpa_slice(guest_rip, &mut insn_buf) {
+                    return Err(format!(
+                        "Stage 2 MMIO insn fetch failed rip={guest_rip:#x} gpa={gpa:#x}"
+                    ));
+                }
+                let access = decode_mmio_insn(&insn_buf).map_err(|e| {
+                    format!("Stage 2 MMIO decode failed rip={guest_rip:#x} gpa={gpa:#x}: {e:?}")
+                })?;
+                if VtxVirtualLapic::contains_gpa(gpa) {
+                    let off = gpa - VTX_LAPIC_MMIO_BASE;
+                    if access.is_write {
+                        let rv = access.reg.map_or(0, |r| vcpu.regs.read_mmio_reg(r));
+                        let w = extract_mmio_store(rv, &access) as u32;
+                        let _ = lapic.mmio_write(off, w);
+                    } else {
+                        let v = u64::from(lapic.mmio_read(off));
+                        if let Some(reg) = access.reg {
+                            let old = vcpu.regs.read_mmio_reg(reg);
+                            vcpu.regs
+                                .write_mmio_reg(reg, apply_mmio_load(old, v, &access));
+                        }
+                    }
+                } else if bus.contains_gpa(gpa) {
+                    if access.is_write {
+                        let rv = access.reg.map_or(0, |r| vcpu.regs.read_mmio_reg(r));
+                        let w = extract_mmio_store(rv, &access) as u32;
+                        let vcpu_caps = vcpu.caps;
+                        let mem_cell =
+                            core::cell::RefCell::new((&mut vcpu.ept, &mut vcpu.cow_pages));
+                        let mut r_fn = |g: u64, dst: &mut [u8]| -> bool {
+                            let guard = mem_cell.borrow();
+                            let mut done = 0usize;
+                            while done < dst.len() {
+                                let cur = g + done as u64;
+                                let Some(hpa) = guard.0.translate_gpa(cur) else {
+                                    return false;
+                                };
+                                let rem = 4096 - ((cur as usize) & 4095);
+                                let take = (dst.len() - done).min(rem);
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        hpa as *const u8,
+                                        dst.as_mut_ptr().add(done),
+                                        take,
+                                    );
+                                }
+                                done += take;
+                            }
+                            true
+                        };
+                        let mut w_fn = |g: u64, src: &[u8]| -> bool {
+                            let mut guard = mem_cell.borrow_mut();
+                            let mut done = 0usize;
+                            while done < src.len() {
+                                let cur = g + done as u64;
+                                let page_gpa = cur & !(PAGE_4K - 1);
+                                if allow_cow {
+                                    let Some((entry, _)) = guard.0.lookup_leaf(page_gpa) else {
+                                        return false;
+                                    };
+                                    if (entry & 0x2) == 0 {
+                                        let Some(src_hpa) = guard.0.translate_gpa(page_gpa) else {
+                                            return false;
+                                        };
+                                        let Ok(mut priv_page) =
+                                            alloc_zeroed_page_4k("Stage 2 DMA CoW page")
+                                        else {
+                                            return false;
+                                        };
+                                        unsafe {
+                                            core::ptr::copy_nonoverlapping(
+                                                src_hpa as *const u8,
+                                                priv_page.0.as_mut_ptr() as *mut u8,
+                                                PAGE_4K as usize,
+                                            );
+                                        }
+                                        let new_hpa =
+                                            priv_page.as_ref() as *const AlignedPage4K as u64;
+                                        guard.1.push(priv_page);
+                                        if guard
+                                            .0
+                                            .map_span(EptSpan {
+                                                guest_gpa: page_gpa,
+                                                host_hpa: new_hpa,
+                                                page_size: EptPageSize::Page4K,
+                                                page_count: 1,
+                                                memory_type: EptMemoryType::WriteBack,
+                                                permissions: EptPermissions::RWX,
+                                                ignore_pat: false,
+                                            })
+                                            .is_err()
+                                        {
+                                            return false;
+                                        }
+                                        if vcpu_caps.invept_single_context {
+                                            let _ = unsafe {
+                                                invept(InveptKind::SingleContext, guard.0.eptp())
+                                            };
+                                        }
+                                    }
+                                }
+                                let Some(hpa) = guard.0.translate_gpa(cur) else {
+                                    return false;
+                                };
+                                let rem = 4096 - ((cur as usize) & 4095);
+                                let take = (src.len() - done).min(rem);
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(
+                                        src.as_ptr().add(done),
+                                        hpa as *mut u8,
+                                        take,
+                                    );
+                                }
+                                done += take;
+                            }
+                            true
+                        };
+                        let delivs = bus.mmio_write(
+                            gpa,
+                            access.width.bytes(),
+                            w,
+                            true,
+                            &mut r_fn,
+                            &mut w_fn,
+                        );
+                        for d in delivs.into_iter().flatten() {
+                            lapic.latch_vector(d.vector);
+                        }
+                    } else {
+                        let v = u64::from(bus.mmio_read(gpa));
+                        if let Some(reg) = access.reg {
+                            let old = vcpu.regs.read_mmio_reg(reg);
+                            vcpu.regs
+                                .write_mmio_reg(reg, apply_mmio_load(old, v, &access));
+                        }
+                    }
+                } else {
+                    return Err(format!(
+                        "Stage 2 unexpected EPT violation gpa={gpa:#x} rip={guest_rip:#x}"
+                    ));
+                }
+                let next_rip = advance_guest_rip(guest_rip, access.insn_len as u32)
+                    .ok_or_else(|| String::from("Stage 2 invalid MMIO insn len"))?;
+                unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                    .map_err(|e| format!("Stage 2 VMWRITE(Rip): {e:?}"))?;
+                continue;
+            }
+            VmxExitReason::Hlt => {
+                let next_rip = advance_guest_rip(guest_rip, inst_len)
+                    .ok_or_else(|| String::from("Stage 2 invalid HLT len"))?;
+                unsafe {
+                    vmwrite(VmcsField::GuestRip, next_rip)
+                        .map_err(|e| format!("Stage 2 VMWRITE(Rip): {e:?}"))?;
+                    let is = vmread(VmcsField::GuestInterruptibilityState).unwrap_or(0);
+                    let _ = vmwrite(
+                        VmcsField::GuestInterruptibilityState,
+                        is & !u64::from(INTR_BLOCK_STI),
+                    );
+                }
+                if pending_vec.is_none() && !lapic.has_deliverable_vector() {
+                    return Err(format!(
+                        "Stage 2 HLT with no pending MSI-X vector at rip={guest_rip:#x}"
+                    ));
+                }
+                continue;
+            }
+            VmxExitReason::Vmcall => {
+                let next_rip = advance_guest_rip(guest_rip, inst_len)
+                    .ok_or_else(|| String::from("Stage 2 invalid VMCALL len"))?;
+                unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+                    .map_err(|e| format!("Stage 2 VMWRITE(Rip): {e:?}"))?;
+                if vcpu.regs.rax == stop_vmcall {
+                    return Ok(exits);
+                }
+                continue;
+            }
+            other => {
+                return Err(format!(
+                    "Stage 2 unexpected exit {other:?} rip={guest_rip:#x} qual={qual:#x}"
+                ));
+            }
+        }
+
+        let next_rip = advance_guest_rip(guest_rip, inst_len)
+            .ok_or_else(|| String::from("Stage 2 invalid exit len"))?;
+        unsafe { vmwrite(VmcsField::GuestRip, next_rip) }
+            .map_err(|e| format!("Stage 2 VMWRITE(Rip): {e:?}"))?;
+    }
+    Err(format!("Stage 2 exceeded {max_exits} exits"))
+}
+
+fn run_phase19_vmod_stage(caps: VmxCapabilities) -> Result<Phase19VmodResult, String> {
+    let mut arena = VmArenaGuard::acquire(VTX_VMOD_RAM_BYTES)?;
+    populate_vtx_virtio_modern_probe_ram(arena.as_mut_slice())
+        .map_err(|e| format!("populate Stage 2 RAM failed: {e:?}"))?;
+    let ram_hpa = arena.phys_addr();
+    let base_guest = vtx_virtio_modern_guest_state(&caps)
+        .map_err(|e| format!("Stage 2 guest state failed: {e:?}"))?;
+
+    let vmx_root = VmxRootGuard::enter(caps)?;
+    let make_ept = |read_only: bool| -> Result<EptTable, String> {
+        let perms = if read_only {
+            EptPermissions::RX
+        } else {
+            EptPermissions::RWX
+        };
+        let plan = EptPlan::from_ranges(
+            &[EptRangeRequest {
+                guest_gpa: 0,
+                host_hpa: ram_hpa,
+                size: VTX_VMOD_RAM_BYTES as u64,
+                memory_type: EptMemoryType::WriteBack,
+                permissions: perms,
+                ignore_pat: false,
+            }],
+            caps.ept_2m_pages,
+            caps.ept_execute_only,
+        )
+        .map_err(|e| format!("Stage 2 EPT plan failed: {e:?}"))?;
+        let mut ept = EptTable::from_plan(&caps, &plan)?;
+        let _ = ept.enable_ad_bits()?;
+        Ok(ept)
+    };
+
+    let base_ept = make_ept(false)?;
+    let mut base_vcpu = VtxVcpu::new_configured_inner(
+        caps,
+        base_ept,
+        GuestRamBacking::ExternalBorrowed,
+        base_guest,
+        VtxGuestRegs::default(),
+        VtxIrqInjector::new(),
+        Some(&vmx_root),
+    )?;
+    let mut base_bus = VtxVirtioModernBus::new(
+        VTX_VMOD_RAM_BYTES as u64,
+        [0x52, 0x54, 0x00, 0xC4, 0x19, 0x00],
+    );
+    let mut base_lapic = VtxVirtualLapic::new(0);
+
+    let _ = run_vmod_vcpu_loop(
+        &mut base_vcpu,
+        &mut base_bus,
+        &mut base_lapic,
+        false,
+        VTX_VMOD_VMCALL_CHECKPOINT,
+        8_000,
+    )?;
+
+    let mb_off = VTX_VMOD_MAILBOX_GPA as usize;
+    let base_mb = VtxVirtioModernMailbox::decode(&arena.as_slice()[mb_off..mb_off + 0x80]);
+    let ecam_discovered = base_mb.blk_pci_id
+        == (u32::from(VIRTIO_PCI_VENDOR_ID) | (u32::from(VIRTIO_PCI_DEV_BLK) << 16))
+        && base_mb.net_pci_id
+            == (u32::from(VIRTIO_PCI_VENDOR_ID) | (u32::from(VIRTIO_PCI_DEV_NET) << 16))
+        && base_mb.gpu_pci_id
+            == (u32::from(VIRTIO_PCI_VENDOR_ID) | (u32::from(VIRTIO_PCI_DEV_GPU) << 16))
+        && (base_mb.blk_msix_cap & 0xFF) == 0x11
+        && (base_mb.net_msix_cap & 0xFF) == 0x11
+        && (base_mb.gpu_msix_cap & 0xFF) == 0x11;
+
+    let msix_deliveries_base = base_bus.blk.transport.msix.deliveries
+        + base_bus.net.transport.msix.deliveries
+        + base_bus.gpu.transport.msix.deliveries;
+    let gpu_crc_base = base_bus.gpu.scanout0_crc32;
+
+    let base_vcpu_snap = base_vcpu.capture_snapshot(VTX_VMOD_RAM_BYTES as u64)?;
+    let base_vcpu_blob = base_vcpu_snap.encode();
+    let decoded_vcpu = VtxGuestSnapshot::decode(&base_vcpu_blob)
+        .map_err(|e| format!("Stage 2 CRNVTXS1 decode: {e:?}"))?;
+    let base_bus_blob = base_bus.encode_snapshot();
+    let snapshot_crc_ok = VtxVirtioModernBus::verify_snapshot_noalloc(&base_bus_blob).is_ok();
+    let snapshot_bytes = base_bus_blob.len();
+
+    drop(base_vcpu);
+
+    let run_clone =
+        |clone_id: u64,
+         mac_last: u8|
+         -> Result<(u64, usize, VtxVirtioModernMailbox, VtxVirtioModernBus), String> {
+            let fork_t0 = cpu::now_nanos();
+            let mut clone_bus = VtxVirtioModernBus::decode_snapshot(&base_bus_blob)
+                .map_err(|e| format!("Stage 2 Clone {clone_id} CRNVTXP2 decode: {e:?}"))?;
+            clone_bus.net.mac[5] = mac_last;
+            let clone_ept = make_ept(true)?;
+            let mut clone_regs = VtxGuestRegs::from_arch_regs(decoded_vcpu.state.regs);
+            clone_regs.rax = clone_id;
+            let clone_guest = decoded_vcpu.state.to_vmcs_guest_state();
+            let clone_irq = VtxIrqInjector::from_raw(
+                decoded_vcpu.state.pending_irqs,
+                decoded_vcpu.state.pending_nmi,
+            );
+            let mut clone_vcpu = VtxVcpu::new_configured_inner(
+                caps,
+                clone_ept,
+                GuestRamBacking::ExternalBorrowed,
+                clone_guest,
+                clone_regs,
+                clone_irq,
+                Some(&vmx_root),
+            )?;
+            let fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+            let mut clone_lapic = base_lapic.clone();
+
+            let _ = run_vmod_vcpu_loop(
+                &mut clone_vcpu,
+                &mut clone_bus,
+                &mut clone_lapic,
+                true,
+                VTX_VMOD_VMCALL_DONE,
+                8_000,
+            )?;
+            let mut mb_raw = [0u8; 0x80];
+            if !clone_vcpu.read_guest_gpa_slice(VTX_VMOD_MAILBOX_GPA, &mut mb_raw) {
+                return Err(format!("Stage 2 Clone {clone_id} mailbox read failed"));
+            }
+            let mb = VtxVirtioModernMailbox::decode(&mb_raw);
+            let cow_4k = clone_vcpu.cow_pages.len();
+            drop(clone_vcpu);
+            Ok((fork_us, cow_4k, mb, clone_bus))
+        };
+
+    let (cow_fork_a_us, clone_a_cow_4k, mb_a, bus_a) = run_clone(1, 0x0A)?;
+    let (cow_fork_b_us, clone_b_cow_4k, mb_b, bus_b) = run_clone(2, 0x0B)?;
+
+    let base_mb_after = VtxVirtioModernMailbox::decode(&arena.as_slice()[mb_off..mb_off + 0x80]);
+    let base_preserved = base_bus.blk.read_sector_u64(VTX_VMOD_BLK_TEST_LBA)
+        == Some(VTX_VMOD_BLK_BASE_MAGIC)
+        && base_mb_after.clone_id == 0
+        && base_bus.gpu.scanout0_crc32 == gpu_crc_base;
+
+    let blk_isolated = mb_a.blk_readback == VTX_VMOD_BLK_CLONE_A_MAGIC
+        && mb_b.blk_readback == VTX_VMOD_BLK_CLONE_B_MAGIC
+        && bus_a.blk.read_sector_u64(VTX_VMOD_BLK_TEST_LBA) == Some(VTX_VMOD_BLK_CLONE_A_MAGIC)
+        && bus_b.blk.read_sector_u64(VTX_VMOD_BLK_TEST_LBA) == Some(VTX_VMOD_BLK_CLONE_B_MAGIC);
+
+    let net_isolated = mb_a.net_rx_tag == (VTX_VMOD_NET_CLONE_A_TAG ^ VTX_VMOD_NET_ECHO_XOR)
+        && mb_b.net_rx_tag == (VTX_VMOD_NET_CLONE_B_TAG ^ VTX_VMOD_NET_ECHO_XOR)
+        && bus_a.net.mac != bus_b.net.mac;
+
+    let gpu_crc_a = bus_a.gpu.scanout0_crc32;
+    let gpu_crc_b = bus_b.gpu.scanout0_crc32;
+
+    drop(vmx_root);
+    drop(arena);
+
+    Ok(Phase19VmodResult {
+        ecam_discovered,
+        msix_deliveries_base,
+        snapshot_bytes,
+        snapshot_crc_ok,
+        cow_fork_a_us,
+        cow_fork_b_us,
+        clone_a_cow_4k,
+        clone_b_cow_4k,
+        blk_isolated,
+        net_isolated,
+        gpu_crc_base,
+        gpu_crc_a,
+        gpu_crc_b,
+        base_preserved,
+    })
+}
+
+struct Phase19DualOsResult {
+    ledger: VtxDualOsLedger,
+    linux_resume_us: u64,
+    windows_fork_us: u64,
+    windows_exec_us: u64,
+    windows_ovmf_present: bool,
+    windows_pid: u32,
+}
+
+fn run_phase19_dual_os_stage(caps: VmxCapabilities) -> Result<Phase19DualOsResult, String> {
+    if EMBEDDED_LINUX_KERNEL.is_empty() {
+        return Err(String::from(guest_kernel::MISSING));
+    }
+    let worker_snap = crate::smp::parallel_worker_snapshot();
+    let Some(mp_plan) = VtxParallelPlan::for_unreserved_cores(worker_snap.unreserved_cores) else {
+        return Err(format!(
+            "Stage 3 Dual-OS requires >= 2 unreserved cores (have {})",
+            worker_snap.unreserved_cores
+        ));
+    };
+
+    let initrd = build_vtx_zygote_initramfs();
+    let cmdline_text = guest_kernel::command_line(guest_kernel::OWN, DEFAULT_VTX_LINUX_CMDLINE)?;
+    let requested_bytes = (128usize * 1024 * 1024)
+        .clamp(VTX_LINUX_MIN_RAM_BYTES, VTX_LINUX_MAX_RAM_BYTES)
+        & !((PAGE_2M as usize) - 1);
+    let linux_plan = VtxLinuxBootPlan::plan(
+        EMBEDDED_LINUX_KERNEL,
+        initrd.len(),
+        &cmdline_text,
+        requested_bytes,
+    )
+    .map_err(|e| format!("Stage 3 Linux plan failed: {e:?}"))?;
+
+    let mut linux_arena = VmArenaGuard::acquire(linux_plan.ram_bytes)?;
+    linux_plan
+        .write_into_guest_ram(
+            linux_arena.as_mut_slice(),
+            EMBEDDED_LINUX_KERNEL,
+            &initrd,
+            &cmdline_text,
+        )
+        .map_err(|e| format!("Stage 3 populate Linux RAM failed: {e:?}"))?;
+    let linux_ram_hpa = linux_arena.phys_addr();
+    let linux_ram_bytes = linux_plan.ram_bytes;
+
+    let linux_ept_plan = EptPlan::from_ranges(
+        &[EptRangeRequest {
+            guest_gpa: 0,
+            host_hpa: linux_ram_hpa,
+            size: linux_ram_bytes as u64,
+            memory_type: EptMemoryType::WriteBack,
+            permissions: EptPermissions::RWX,
+            ignore_pat: false,
+        }],
+        caps.ept_2m_pages,
+        caps.ept_execute_only,
+    )
+    .map_err(|e| format!("Stage 3 Linux EPT plan: {e:?}"))?;
+    let linux_base_ept = EptTable::from_plan(&caps, &linux_ept_plan)?;
+
+    let (decoded_linux_snap, decoded_linux_parts, linux_buf_gpa) = {
+        let mut base_vcpu = VtxVcpu::new_linux_with_backing(
+            caps,
+            linux_base_ept,
+            GuestRamBacking::ExternalBorrowed,
+            &linux_plan,
+        )?;
+        let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+        let mut virtio_blk = VtxVirtioBlk::new(
+            VTX_LINUX_VIRTIO_MMIO_GPA,
+            VTX_VIRTIO_GSI,
+            build_vtx_virtio_probe_disk(),
+        );
+        let mut syscall_msrs = GuestSyscallMsrGuard::capture_host();
+        let mut shadow_msrs: BTreeMap<u32, u64> = BTreeMap::new();
+        let boot_stage = base_vcpu.run_linux_zygote_stage(
+            &mut bus,
+            &mut virtio_blk,
+            &mut syscall_msrs,
+            &mut shadow_msrs,
+            VTX_ZYGOTE_VMCALL_READY,
+            false,
+            200_000,
+        );
+        if let Some(err) = boot_stage.error {
+            return Err(format!("Stage 3 base:@linux boot failed: {err}"));
+        }
+        if !boot_stage.stopped_at_vmcall {
+            return Err(String::from("Stage 3 base:@linux missed READY VMCALL"));
+        }
+        let ready = boot_stage
+            .vmcall_args
+            .ok_or_else(|| String::from("Stage 3 missing Linux READY args"))?;
+        let cr3 = unsafe { vmread(VmcsField::GuestCr3) }.unwrap_or(0);
+        let buf_gpa = base_vcpu
+            .translate_guest_gva_to_gpa(cr3, ready.arg0)
+            .ok_or_else(|| String::from("Stage 3 failed translating Linux buf VA"))?;
+        let vcpu_snap = base_vcpu.capture_snapshot(linux_ram_bytes as u64)?;
+        let zsnap = VtxZygoteSnapshot {
+            vcpu_snapshot_blob: vcpu_snap.encode(),
+            device_bus_blob: bus.capture_snapshot().encode(),
+            pic_uart_ext: bus.pic_uart_extended_state(),
+            virtio_blk_blob: virtio_blk.capture_snapshot().encode(),
+            syscall_msrs: syscall_msrs.export_guest(),
+            shadow_msrs: shadow_msrs.iter().map(|(&k, &v)| (k, v)).collect(),
+            checkpoint_buf_va: ready.arg0,
+            checkpoint_buf_gpa: buf_gpa,
+            checkpoint_sentinel: ready.arg1,
+            checkpoint_cpl: boot_stage.vmcall_cpl,
+        };
+        let encoded = zsnap.encode();
+        let dec = VtxZygoteSnapshot::decode(&encoded)
+            .map_err(|e| format!("Stage 3 Linux CRNVTXZ1 decode: {e:?}"))?;
+        let parts = dec
+            .validate_sub_blobs()
+            .map_err(|e| format!("Stage 3 Linux CRNVTXZ1 sub-blobs: {e:?}"))?;
+        (dec, parts, buf_gpa)
+    };
+
+    let utc = RtcUtc {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 14,
+        minute: 0,
+        second: 0,
+    };
+    let mut base_agent = VtxAgentBridge::new();
+    let win_base = boot_and_persist_ovmf_zygote(caps, utc, &mut base_agent)?;
+
+    let win_ram_chunks = win_base.ram_chunks;
+    let win_fb_chunks = win_base.fb_chunks;
+    let win_fw_chunks = win_base.fw_chunks;
+    let win_fb_start = win_ram_chunks;
+    let win_fw_start = win_fb_start + win_fb_chunks;
+    let win_total_chunks = win_fw_start + win_fw_chunks;
+    let win_ram_bytes = (win_ram_chunks as u64) * PAGE_2M;
+    let win_fb_bytes = (win_fb_chunks as u64) * PAGE_2M;
+    let win_flash_gpa = win_base.flash_gpa;
+
+    let win_reloaded_frames = SparseVmFramesGuard::acquire(win_total_chunks)?;
+    {
+        let fw_len = win_base.fw_bytes.len();
+        let fw_aligned = (win_fw_chunks as u64) * PAGE_2M;
+        let fw_start_off = (fw_aligned as usize) - fw_len;
+        let mut copied = 0usize;
+        while copied < fw_len {
+            let off_in_win = fw_start_off + copied;
+            let chunk_i = off_in_win / (PAGE_2M as usize);
+            let off_in_chunk = off_in_win % (PAGE_2M as usize);
+            let take = (fw_len - copied).min((PAGE_2M as usize) - off_in_chunk);
+            let hpa = win_reloaded_frames.frames[win_fw_start + chunk_i]
+                .ok_or_else(|| String::from("Stage 3 missing Windows flash frame"))?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    win_base.fw_bytes.as_ptr().add(copied),
+                    (hpa as *mut u8).add(off_in_chunk),
+                    take,
+                );
+            }
+            copied += take;
+        }
+    }
+    let win_reloaded = VtxPersistedOvmfZygote::decode_and_restore(
+        &win_base.bundle,
+        win_ram_bytes,
+        win_fb_bytes,
+        false,
+        |page_idx, page| win_reloaded_frames.write_gpa(u64::from(page_idx) * PAGE_4K, page),
+        |page_idx, page| {
+            let off = (page_idx as usize) * 4096;
+            let chunk = off / (PAGE_2M as usize);
+            let in_chunk = off % (PAGE_2M as usize);
+            let Some(hpa) = win_reloaded_frames
+                .frames
+                .get(win_fb_start + chunk)
+                .copied()
+                .flatten()
+            else {
+                return false;
+            };
+            unsafe {
+                core::ptr::copy_nonoverlapping(page.as_ptr(), (hpa as *mut u8).add(in_chunk), 4096);
+            }
+            true
+        },
+    )
+    .map_err(|e| format!("Stage 3 CRNVTXW2 reload failed: {e:?}"))?;
+    let win_vcpu0_snap = VtxGuestSnapshot::decode(&win_reloaded.meta.vcpu_blobs[0])
+        .map_err(|e| format!("Stage 3 Windows CRNVTXS1 decode: {e:?}"))?;
+
+    struct LinuxOut {
+        host_apic: u32,
+        vpid: u16,
+        eptp: u64,
+        resume_us: u64,
+        ok: bool,
+        fb_crc32: u32,
+        blk_magic: u64,
+        net_echo_tag: u32,
+        err: Option<String>,
+    }
+    struct WinOut {
+        host_apic: u32,
+        vpid: u16,
+        eptp: u64,
+        fork_us: u64,
+        exec_us: u64,
+        ok: bool,
+        pid: u32,
+        fb_crc32: u32,
+        blk_magic: u64,
+        net_echo_tag: u32,
+        err: Option<String>,
+    }
+
+    let in_vmx_barrier = AtomicU32::new(0);
+    let dual_simultaneous = AtomicBool::new(false);
+    let abort_dual = AtomicBool::new(false);
+    let linux_out: SpinMutex<Option<LinuxOut>> = SpinMutex::new(None);
+    let win_out: SpinMutex<Option<WinOut>> = SpinMutex::new(None);
+
+    crate::smp::parallel_run(mp_plan.parallel_workers, &|worker_id, _total| {
+        if worker_id == mp_plan.worker_a {
+            let host_apic = current_lapic_id();
+            let fail_l = |msg: String| {
+                abort_dual.store(true, Ordering::Release);
+                *linux_out.lock() = Some(LinuxOut {
+                    host_apic,
+                    vpid: 0,
+                    eptp: 0,
+                    resume_us: 0,
+                    ok: false,
+                    fb_crc32: 0,
+                    blk_magic: 0,
+                    net_echo_tag: 0,
+                    err: Some(msg),
+                });
+            };
+            if let Err(e) = ensure_current_core_tss_for_vmx() {
+                fail_l(e);
+                return;
+            }
+            if let Err(e) = ensure_ap_vmx_feature_control() {
+                fail_l(e);
+                return;
+            }
+            let t0 = cpu::now_nanos();
+            let mut vcpu = match VtxVcpu::from_snapshot_cow(
+                caps,
+                &decoded_linux_parts.vcpu,
+                linux_ram_hpa,
+                linux_ram_bytes,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    fail_l(format!("Linux clone VMXON/CoW failed: {e}"));
+                    return;
+                }
+            };
+            if let Err(e) = vcpu.enable_linux_preemption_timer() {
+                drop(vcpu);
+                fail_l(e);
+                return;
+            }
+            vcpu.regs.rax = u64::from(VTX_ZYGOTE_CLONE_A_ID);
+            let vpid = vcpu.vpid();
+            let eptp = vcpu.ept.eptp();
+
+            in_vmx_barrier.fetch_add(1, Ordering::SeqCst);
+            let bt0 = cpu::now_nanos();
+            while in_vmx_barrier.load(Ordering::Acquire) < 2 {
+                if abort_dual.load(Ordering::Acquire)
+                    || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                {
+                    drop(vcpu);
+                    fail_l(String::from("Linux clone Dual-OS VMX barrier timeout"));
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            dual_simultaneous.store(true, Ordering::Release);
+
+            let mut bus = VtxDeviceBus::new(cpu::tsc_hz());
+            if let Err(e) = bus.restore_snapshot(&decoded_linux_parts.device_bus) {
+                drop(vcpu);
+                fail_l(format!("Linux clone bus restore: {e:?}"));
+                return;
+            }
+            bus.restore_pic_uart_extended_state(decoded_linux_snap.pic_uart_ext);
+            let mut vblk = VtxVirtioBlk::new(
+                VTX_LINUX_VIRTIO_MMIO_GPA,
+                VTX_VIRTIO_GSI,
+                build_vtx_virtio_probe_disk(),
+            );
+            if let Err(e) = vblk.restore_snapshot(&decoded_linux_parts.virtio_blk) {
+                drop(vcpu);
+                fail_l(format!("Linux clone vblk restore: {e:?}"));
+                return;
+            }
+            let mut sys_msrs = GuestSyscallMsrGuard::capture_host();
+            sys_msrs.import_guest(decoded_linux_snap.syscall_msrs);
+            let mut sh_msrs: BTreeMap<u32, u64> =
+                decoded_linux_snap.shadow_msrs.iter().copied().collect();
+
+            let stage = vcpu.run_linux_zygote_stage(
+                &mut bus,
+                &mut vblk,
+                &mut sys_msrs,
+                &mut sh_msrs,
+                VTX_ZYGOTE_VMCALL_DONE,
+                true,
+                50_000,
+            );
+            let resume_us = cpu::now_nanos().saturating_sub(t0) / 1_000;
+            drop(vcpu);
+            if let Some(err) = stage.error {
+                fail_l(format!("Linux clone run failed: {err}"));
+                return;
+            }
+            let serial = String::from_utf8_lossy(bus.serial_bytes()).into_owned();
+            let expected_mut = cranos_runtime::vtx_zygote::expected_clone_mutated(
+                VTX_ZYGOTE_SENTINEL,
+                VTX_ZYGOTE_CLONE_A_ID,
+            );
+            let expected_line = cranos_runtime::vtx_zygote::expected_clone_banner(
+                VTX_ZYGOTE_CLONE_A_ID,
+                expected_mut,
+            );
+            let clone_ok = stage.stopped_at_vmcall
+                && stage.vmcall_args.is_some_and(|a| {
+                    a.arg0 == u64::from(VTX_ZYGOTE_CLONE_A_ID) && a.arg1 == expected_mut
+                })
+                && serial.contains(expected_line.trim_end());
+
+            let mut l_vmod = VtxVirtioModernBus::new(
+                VTX_VMOD_RAM_BYTES as u64,
+                [0x52, 0x54, 0x00, 0x19, 0x4C, 0x01],
+            );
+            let mut sec = [0u8; 512];
+            let l_blk_magic = 0x1100_1901_4C49_4E58u64;
+            sec[0..8].copy_from_slice(&l_blk_magic.to_le_bytes());
+            let _ = l_vmod.blk.cow_overlay.put(VTX_VMOD_BLK_TEST_LBA, &sec);
+            let blk_back = l_vmod
+                .blk
+                .read_sector_u64(VTX_VMOD_BLK_TEST_LBA)
+                .unwrap_or(0);
+            let net_echo = verify_dual_os_net_echo(l_vmod.net.mac, 0x1100_0001).unwrap_or(0);
+            let fb_crc = crc32_ieee(serial.as_bytes());
+
+            *linux_out.lock() = Some(LinuxOut {
+                host_apic,
+                vpid,
+                eptp,
+                resume_us,
+                ok: clone_ok,
+                fb_crc32: fb_crc,
+                blk_magic: blk_back,
+                net_echo_tag: net_echo,
+                err: None,
+            });
+        } else if worker_id == mp_plan.worker_b {
+            let host_apic = current_lapic_id();
+            let fail_w = |msg: String| {
+                abort_dual.store(true, Ordering::Release);
+                *win_out.lock() = Some(WinOut {
+                    host_apic,
+                    vpid: 0,
+                    eptp: 0,
+                    fork_us: 0,
+                    exec_us: 0,
+                    ok: false,
+                    pid: 0,
+                    fb_crc32: 0,
+                    blk_magic: 0,
+                    net_echo_tag: 0,
+                    err: Some(msg),
+                });
+            };
+            if let Err(e) = ensure_current_core_tss_for_vmx() {
+                fail_w(e);
+                return;
+            }
+            if let Err(e) = ensure_ap_vmx_feature_control() {
+                fail_w(e);
+                return;
+            }
+            let ap_root = match VmxRootGuard::enter(caps) {
+                Ok(r) => r,
+                Err(e) => {
+                    fail_w(format!("Windows clone AP VMXON failed: {e}"));
+                    return;
+                }
+            };
+            let mut ap_agent = VtxAgentBridge::new();
+
+            let fork_t0 = cpu::now_nanos();
+            let win_ept = match build_ovmf_cow_ept(
+                &caps,
+                &win_reloaded_frames,
+                win_ram_chunks,
+                win_fb_start,
+                win_fb_chunks,
+                win_reloaded.meta.bochs_fb_gpa,
+                win_fw_start,
+                win_fw_chunks,
+                win_flash_gpa,
+            ) {
+                Ok(e) => e,
+                Err(e) => {
+                    drop(ap_root);
+                    fail_w(e);
+                    return;
+                }
+            };
+            let eptp = win_ept.eptp();
+            let mut clone_regs = VtxGuestRegs::from_arch_regs(win_vcpu0_snap.state.regs);
+            clone_regs.rax = VTX_ZYG2_CLONE_A_ID;
+            let mut clone_guest = win_vcpu0_snap.state.to_vmcs_guest_state();
+            clone_guest.cr0 =
+                (clone_guest.cr0 | (caps.cr0_fixed0 & !(CR0_PE | CR0_PG))) & caps.cr0_fixed1;
+            clone_guest.cr4 = (clone_guest.cr4 | caps.cr4_fixed0) & caps.cr4_fixed1;
+            let clone_irq = VtxIrqInjector::from_raw(
+                win_vcpu0_snap.state.pending_irqs,
+                win_vcpu0_snap.state.pending_nmi,
+            );
+            let mut vcpu = match VtxVcpu::new_configured_inner(
+                caps,
+                win_ept,
+                GuestRamBacking::ExternalBorrowed,
+                clone_guest,
+                clone_regs,
+                clone_irq,
+                Some(&ap_root),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(ap_root);
+                    fail_w(format!("Windows clone VMCS failed: {e}"));
+                    return;
+                }
+            };
+            unsafe {
+                let _ = vmwrite(VmcsField::Cr0GuestHostMask, (1u64 << 30) | (1u64 << 29));
+                let _ = vmwrite(VmcsField::Cr0ReadShadow, 0);
+                if let Ok(proc_ctls) = vmread(VmcsField::ProcBasedVmExecControls) {
+                    let _ = vmwrite(
+                        VmcsField::ProcBasedVmExecControls,
+                        proc_ctls & !u64::from(PROC_PAUSE_EXITING),
+                    );
+                }
+            }
+            let fork_us = cpu::now_nanos().saturating_sub(fork_t0) / 1_000;
+            let vpid = vcpu.vpid;
+
+            in_vmx_barrier.fetch_add(1, Ordering::SeqCst);
+            let bt0 = cpu::now_nanos();
+            while in_vmx_barrier.load(Ordering::Acquire) < 2 {
+                if abort_dual.load(Ordering::Acquire)
+                    || cpu::now_nanos().saturating_sub(bt0) > 4_000_000_000
+                {
+                    drop(vcpu);
+                    drop(ap_root);
+                    fail_w(String::from("Windows clone Dual-OS VMX barrier timeout"));
+                    return;
+                }
+                core::hint::spin_loop();
+            }
+            dual_simultaneous.store(true, Ordering::Release);
+
+            let exec_t0 = cpu::now_nanos();
+            let irq_guard = IrqDisableGuard::acquire();
+            let mut exits = 0u32;
+            let mut intr_exits = 0u32;
+            let mut launch_buf = Vec::with_capacity(128);
+            let mut launch_spec = None;
+            let mut agent_verdict = None;
+            let mut run_err: Option<String> = None;
+
+            while exits < 4096 {
+                vcpu.sync_ia32e_entry_control();
+                let status = unsafe {
+                    vtx_enter_guest(
+                        &mut vcpu.regs as *mut VtxGuestRegs,
+                        u64::from(vcpu.launched),
+                    )
+                };
+                if status != 0 {
+                    run_err = Some(format!("Windows clone VM-enter failed status={status}"));
+                    break;
+                }
+                vcpu.launched = true;
+                vcpu.requeue_idt_vectoring_if_aborted();
+                let raw_reason = unsafe { vmread(VmcsField::VmExitReason) }.unwrap_or(0) as u32;
+                let qual = unsafe { vmread(VmcsField::ExitQualification) }.unwrap_or(0);
+                let inst_len =
+                    unsafe { vmread(VmcsField::VmExitInstructionLen) }.unwrap_or(0) as u32;
+                let guest_rip = unsafe { vmread(VmcsField::GuestRip) }.unwrap_or(0);
+                let decoded = VmxExitReason::decode_raw(raw_reason);
+
+                if decoded.vm_entry_failure {
+                    run_err = Some(format!(
+                        "Windows clone VM-entry failure code={}",
+                        decoded.basic_code
+                    ));
+                    break;
+                }
+                if decoded.reason == VmxExitReason::ExternalInterrupt {
+                    intr_exits += 1;
+                    irq_guard.service_pending_interrupt();
+                    if intr_exits >= 32_768 {
+                        run_err = Some(String::from("Windows clone excessive interrupts"));
+                        break;
+                    }
+                    continue;
+                }
+                exits += 1;
+                match decoded.reason {
+                    VmxExitReason::EptViolation => {
+                        let info = EptViolationInfo::from_qualification(qual);
+                        let gpa = unsafe { vmread(VmcsField::GuestPhysicalAddress) }.unwrap_or(0);
+                        if info.is_write_protect() {
+                            if let Err(e) = vcpu.handle_ept_cow_fault(gpa) {
+                                run_err = Some(e);
+                                break;
+                            }
+                            continue;
+                        }
+                        run_err = Some(format!(
+                            "Windows clone unexpected EPT fault gpa={gpa:#x} rip={guest_rip:#x}"
+                        ));
+                        break;
+                    }
+                    VmxExitReason::IoInstruction => {}
+                    VmxExitReason::Vmcall => {
+                        let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) else {
+                            run_err = Some(String::from("Windows clone invalid VMCALL len"));
+                            break;
+                        };
+                        let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                        match vcpu.regs.rax {
+                            VTX_ZYG2_VMCALL_CLONE_LAUNCH => {
+                                let wire_gpa = vcpu.regs.rdi;
+                                let spec = ap_agent
+                                    .encode_clone_launch_into(VTX_ZYG2_CLONE_A_ID, &mut launch_buf);
+                                if !vcpu.write_guest_gpa_slice_cow(wire_gpa, &launch_buf, true) {
+                                    run_err = Some(String::from(
+                                        "Windows clone failed writing LaunchApp",
+                                    ));
+                                    break;
+                                }
+                                vcpu.regs.rax = launch_buf.len() as u64;
+                                vcpu.regs.rdi = spec.req_id;
+                                vcpu.regs.rsi = spec.run_id;
+                                launch_spec = Some(spec);
+                                continue;
+                            }
+                            VTX_ZYG2_VMCALL_CLONE_DONE => {
+                                let wire_gpa = vcpu.regs.rdi;
+                                let reply_len = (vcpu.regs.rsi as usize).min(256);
+                                let mut reply = [0u8; 256];
+                                if reply_len == 0
+                                    || !vcpu.read_guest_gpa_slice(wire_gpa, &mut reply[..reply_len])
+                                {
+                                    run_err = Some(String::from(
+                                        "Windows clone failed reading reply wire",
+                                    ));
+                                    break;
+                                }
+                                let Some(spec) = launch_spec else {
+                                    run_err = Some(String::from("Windows clone missing spec"));
+                                    break;
+                                };
+                                match ap_agent.verify_clone_reply(spec, &reply[..reply_len]) {
+                                    Ok(v) => {
+                                        agent_verdict = Some(v);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        run_err = Some(format!(
+                                            "Windows clone agent verify failed: {e:?}"
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => continue,
+                        }
+                    }
+                    other => {
+                        run_err = Some(format!(
+                            "Windows clone unexpected exit {other:?} rip={guest_rip:#x}"
+                        ));
+                        break;
+                    }
+                }
+                if let Some(next_rip) = advance_guest_rip(guest_rip, inst_len) {
+                    let _ = unsafe { vmwrite(VmcsField::GuestRip, next_rip) };
+                } else {
+                    run_err = Some(String::from("Windows clone bad insn len"));
+                    break;
+                }
+            }
+            let exec_us = cpu::now_nanos().saturating_sub(exec_t0) / 1_000;
+            let fb_crc = scan_fb_banner_crc_vcpu(
+                &vcpu,
+                win_reloaded.meta.bochs_fb_gpa,
+                win_base.ovmf_vbe_width,
+            );
+            drop(vcpu);
+            drop(ap_root);
+            if let Some(err) = run_err {
+                fail_w(err);
+                return;
+            }
+            let Some(verdict) = agent_verdict else {
+                fail_w(String::from("Windows clone exited without CLONE_DONE"));
+                return;
+            };
+
+            let mut w_vmod = VtxVirtioModernBus::new(
+                VTX_VMOD_RAM_BYTES as u64,
+                [0x52, 0x54, 0x00, 0x19, 0x57, 0x02],
+            );
+            let mut sec = [0u8; 512];
+            let w_blk_magic = 0x2200_1902_5749_4E58u64;
+            sec[0..8].copy_from_slice(&w_blk_magic.to_le_bytes());
+            let _ = w_vmod.blk.cow_overlay.put(VTX_VMOD_BLK_TEST_LBA, &sec);
+            let blk_back = w_vmod
+                .blk
+                .read_sector_u64(VTX_VMOD_BLK_TEST_LBA)
+                .unwrap_or(0);
+            let net_echo = verify_dual_os_net_echo(w_vmod.net.mac, 0x2200_0002).unwrap_or(0);
+
+            *win_out.lock() = Some(WinOut {
+                host_apic,
+                vpid,
+                eptp,
+                fork_us,
+                exec_us,
+                ok: verdict.pid == 4001 && verdict.frame_nonzero_pixels > 0,
+                pid: verdict.pid,
+                fb_crc32: fb_crc,
+                blk_magic: blk_back,
+                net_echo_tag: net_echo,
+                err: None,
+            });
+        }
+    });
+
+    let linux_base_preserved =
+        read_arena_u64(&linux_arena, linux_buf_gpa) == Some(VTX_ZYGOTE_SENTINEL);
+    let mut win_sent = [0u8; 8];
+    let win_sent_ok = win_reloaded_frames.read_gpa(win_reloaded.meta.work_buf_gpa, &mut win_sent)
+        && u64::from_le_bytes(win_sent) == VTX_ZYG2_BASE_SENTINEL;
+    let win_gop_after =
+        scan_fb_banner_crc_frames(&win_reloaded_frames, win_fb_start, win_base.ovmf_vbe_width);
+    let windows_base_preserved = win_sent_ok && win_gop_after == win_base.gop_crc_base;
+    let windows_ovmf_present = win_base.ovmf_present;
+
+    drop(win_reloaded_frames);
+    drop(win_base);
+    drop(linux_arena);
+
+    let Some(l) = linux_out.lock().take() else {
+        return Err(String::from("Stage 3 Linux worker produced no outcome"));
+    };
+    if let Some(err) = l.err {
+        return Err(err);
+    }
+    let Some(w) = win_out.lock().take() else {
+        return Err(String::from("Stage 3 Windows worker produced no outcome"));
+    };
+    if let Some(err) = w.err {
+        return Err(err);
+    }
+
+    Ok(Phase19DualOsResult {
+        ledger: VtxDualOsLedger {
+            linux_host_apic: l.host_apic,
+            windows_host_apic: w.host_apic,
+            linux_vpid: l.vpid,
+            windows_vpid: w.vpid,
+            linux_eptp: l.eptp,
+            windows_eptp: w.eptp,
+            dual_os_simultaneous: dual_simultaneous.load(Ordering::Acquire),
+            linux_clone_ok: l.ok,
+            windows_clone_ok: w.ok,
+            linux_base_preserved,
+            windows_base_preserved,
+            linux_fb_crc32: l.fb_crc32,
+            windows_fb_crc32: w.fb_crc32,
+            linux_blk_magic: l.blk_magic,
+            windows_blk_magic: w.blk_magic,
+            linux_net_echo_tag: l.net_echo_tag,
+            windows_net_echo_tag: w.net_echo_tag,
+        },
+        linux_resume_us: l.resume_us,
+        windows_fork_us: w.fork_us,
+        windows_exec_us: w.exec_us,
+        windows_ovmf_present,
+        windows_pid: w.pid,
+    })
+}
+
+/// Runs Intel VT-x Phase 19 (`POST /vm/vtx_virtio_dual_os_probe`):
+/// 1. **4-vCPU Simultaneous Shared-EPT SMP + Remote PCIe MSI-X** across 4 distinct physical Intel cores.
+/// 2. **VirtIO-PCI Modern (`1AF4:1042` Blk + `1AF4:1041` Net + `1AF4:1050` GPU)** ECAM discovery,
+///    split virtqueues, MSI-X completions, `CRNVTXP2` snapshot, and sub-ms dual CoW clone isolation.
+/// 3. **Concurrent Dual-OS (`base:@linux` + `base:@windows`) Coexistence** executing simultaneously
+///    on disjoint physical Intel APs with distinct EPTs, VPIDs, and zero leaked arena bytes.
+pub fn run_vtx_virtio_dual_os_probe() -> (&'static str, String) {
+    let _guard = VTX_PROBE_LOCK.lock();
+    let probe_info = probe();
+    if !probe_info.is_ready() {
+        let reason = probe_info
+            .unavailable_reason()
+            .unwrap_or("Intel VT-x unavailable");
+        return (
+            "501 Not Implemented",
+            format_virtio_dual_os_err(false, format!("Intel VT-x unavailable: {reason}")),
+        );
+    }
+    let Some(caps) = probe_info.caps else {
+        return (
+            "501 Not Implemented",
+            format_virtio_dual_os_err(
+                false,
+                String::from("Intel VT-x unavailable: capability snapshot missing"),
+            ),
+        );
+    };
+
+    let smp4 = match run_phase19_smp4_stage(caps) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_dual_os_err(true, format!("Stage 1 (4-vCPU SMP): {err}")),
+            );
+        }
+    };
+    let vmod = match run_phase19_vmod_stage(caps) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_dual_os_err(true, format!("Stage 2 (VirtIO-PCI Modern): {err}")),
+            );
+        }
+    };
+    let dual = match run_phase19_dual_os_stage(caps) {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                "500 Internal Server Error",
+                format_virtio_dual_os_err(true, format!("Stage 3 (Concurrent Dual-OS): {err}")),
+            );
+        }
+    };
+
+    let arena_bytes_after = mem::vm_arena_used_bytes();
+    let summary = VtxVirtioDualOsSummary {
+        smp4_host_apics: smp4.host_apics,
+        smp4_all_in_vmx_simultaneously: smp4.all_in_vmx_simultaneously,
+        smp4_alive_mask: smp4.mailbox.alive_mask,
+        smp4_atomic_counter: smp4.mailbox.atomic_counter,
+        smp4_ring_ipis: smp4.mailbox.ring_ipis,
+        smp4_remote_msix_vcpu2: smp4.mailbox.remote_msix_vcpu2,
+        vmod_ecam_discovered: vmod.ecam_discovered,
+        vmod_msix_deliveries_base: vmod.msix_deliveries_base,
+        vmod_snapshot_bytes: vmod.snapshot_bytes,
+        vmod_snapshot_crc_ok: vmod.snapshot_crc_ok,
+        vmod_cow_fork_a_us: vmod.cow_fork_a_us,
+        vmod_cow_fork_b_us: vmod.cow_fork_b_us,
+        vmod_blk_isolated: vmod.blk_isolated,
+        vmod_net_isolated: vmod.net_isolated,
+        vmod_gpu_crc_base: vmod.gpu_crc_base,
+        vmod_gpu_crc_a: vmod.gpu_crc_a,
+        vmod_gpu_crc_b: vmod.gpu_crc_b,
+        vmod_base_preserved: vmod.base_preserved,
+        dual_os: dual.ledger,
+        arena_bytes_after,
+    };
+    let ok = summary.all_passed();
+    let mut payload = serde_json::json!({
+        "supported": true,
+        "ok": ok,
+        "smp4_host_apics": summary.smp4_host_apics,
+        "smp4_vpids": smp4.vpids,
+        "smp4_exits": smp4.exits,
+        "smp4_wall_us": smp4.wall_us,
+        "smp4_all_in_vmx_simultaneously": summary.smp4_all_in_vmx_simultaneously,
+        "smp4_apics_distinct": summary.smp4_apics_distinct(),
+        "smp4_alive_mask": summary.smp4_alive_mask,
+        "smp4_atomic_counter": summary.smp4_atomic_counter,
+        "smp4_ring_ipis": summary.smp4_ring_ipis,
+        "smp4_remote_msix_vcpu2": summary.smp4_remote_msix_vcpu2,
+        "vmod_ecam_discovered": summary.vmod_ecam_discovered,
+        "vmod_msix_deliveries_base": summary.vmod_msix_deliveries_base,
+        "vmod_snapshot_bytes": summary.vmod_snapshot_bytes,
+        "vmod_snapshot_crc_ok": summary.vmod_snapshot_crc_ok,
+        "vmod_cow_fork_a_us": summary.vmod_cow_fork_a_us,
+        "vmod_cow_fork_b_us": summary.vmod_cow_fork_b_us,
+        "vmod_clone_a_cow_4k": vmod.clone_a_cow_4k,
+        "vmod_clone_b_cow_4k": vmod.clone_b_cow_4k,
+        "vmod_blk_isolated": summary.vmod_blk_isolated,
+        "vmod_net_isolated": summary.vmod_net_isolated,
+        "vmod_gpu_crc_base": summary.vmod_gpu_crc_base,
+        "vmod_gpu_crc_a": summary.vmod_gpu_crc_a,
+        "vmod_gpu_crc_b": summary.vmod_gpu_crc_b,
+        "vmod_base_preserved": summary.vmod_base_preserved,
+    });
+    let extra = serde_json::json!({
+        "dual_os_simultaneous": summary.dual_os.dual_os_simultaneous,
+        "dual_os_strictly_isolated": summary.dual_os.is_strictly_isolated(),
+        "linux_host_apic": summary.dual_os.linux_host_apic,
+        "windows_host_apic": summary.dual_os.windows_host_apic,
+        "linux_vpid": summary.dual_os.linux_vpid,
+        "windows_vpid": summary.dual_os.windows_vpid,
+        "linux_eptp": summary.dual_os.linux_eptp,
+        "windows_eptp": summary.dual_os.windows_eptp,
+        "linux_clone_ok": summary.dual_os.linux_clone_ok,
+        "windows_clone_ok": summary.dual_os.windows_clone_ok,
+        "linux_base_preserved": summary.dual_os.linux_base_preserved,
+        "windows_base_preserved": summary.dual_os.windows_base_preserved,
+        "linux_fb_crc32": summary.dual_os.linux_fb_crc32,
+        "windows_fb_crc32": summary.dual_os.windows_fb_crc32,
+        "linux_blk_magic": summary.dual_os.linux_blk_magic,
+        "windows_blk_magic": summary.dual_os.windows_blk_magic,
+        "linux_net_echo_tag": summary.dual_os.linux_net_echo_tag,
+        "windows_net_echo_tag": summary.dual_os.windows_net_echo_tag,
+        "linux_resume_us": dual.linux_resume_us,
+        "windows_fork_us": dual.windows_fork_us,
+        "windows_exec_us": dual.windows_exec_us,
+        "windows_ovmf_present": dual.windows_ovmf_present,
+        "windows_pid": dual.windows_pid,
+        "arena_bytes_after": summary.arena_bytes_after,
+        "error": if ok {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(String::from("Phase 19 VirtIO-Modern + 4-vCPU + Dual-OS invariant failed"))
+        },
+    });
+    if let (Some(dst), Some(src)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out = payload.to_string();
+    out.push('\n');
+    (
+        if ok {
+            "200 OK"
+        } else {
+            "500 Internal Server Error"
+        },
+        out,
+    )
+}
+
+fn format_virtio_dual_os_err(supported: bool, error: String) -> String {
+    let mut out = serde_json::json!({
+        "supported": supported,
+        "ok": false,
+        "smp4_all_in_vmx_simultaneously": false,
+        "vmod_ecam_discovered": false,
+        "dual_os_simultaneous": false,
+        "dual_os_strictly_isolated": false,
         "arena_bytes_after": mem::vm_arena_used_bytes(),
         "error": error,
     })

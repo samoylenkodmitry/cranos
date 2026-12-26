@@ -129,6 +129,7 @@ pub mod vtx_smp_huge;
 pub mod vtx_snd_mp;
 pub mod vtx_uefi_ovmf;
 pub mod vtx_virtio;
+pub mod vtx_virtio_dual_os;
 pub mod vtx_zygote;
 #[forbid(unsafe_code)]
 pub mod warm_handoff;

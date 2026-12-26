@@ -4,6 +4,8 @@
 //! Works standalone (e.g. Meta Quest 3 `2833:5013` or any Android device) and
 //! alongside USB CDC-NCM on composite devices (e.g. Quest 3 `2833:5018`).
 
+#![forbid(unsafe_code)]
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -100,9 +102,7 @@ pub fn parse_adb_config(cfg: &[u8]) -> Option<AdbConfig> {
             let cls = cfg[pos + 5];
             let sub = cfg[pos + 6];
             let proto = cfg[pos + 7];
-            in_adb = cls == ADB_USB_CLASS
-                && sub == ADB_USB_SUBCLASS
-                && proto == ADB_USB_PROTOCOL;
+            in_adb = cls == ADB_USB_CLASS && sub == ADB_USB_SUBCLASS && proto == ADB_USB_PROTOCOL;
             cur_iface = iface;
             cur_alt = alt;
             in_ep = 0;
@@ -170,7 +170,34 @@ pub struct AdbHeader {
 
 /// Computes the ADB v1 payload checksum (wrapping sum of all payload bytes).
 pub fn adb_checksum(data: &[u8]) -> u32 {
-    data.iter().fold(0u32, |acc, &b| acc.wrapping_add(u32::from(b)))
+    let (chunks, tail) = data.as_chunks::<8>();
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    // Process up to 255 8-byte words per block so each 16-bit lane sums <= 65_025 (zero carry).
+    while i < chunks.len() {
+        let end = (i + 255).min(chunks.len());
+        let mut even = 0u64;
+        let mut odd = 0u64;
+        for c in &chunks[i..end] {
+            let w = u64::from_le_bytes(*c);
+            even += w & 0x00FF_00FF_00FF_00FF;
+            odd += (w >> 8) & 0x00FF_00FF_00FF_00FF;
+        }
+        let block_sum = (even & 0xFFFF)
+            + ((even >> 16) & 0xFFFF)
+            + ((even >> 32) & 0xFFFF)
+            + (even >> 48)
+            + (odd & 0xFFFF)
+            + ((odd >> 16) & 0xFFFF)
+            + ((odd >> 32) & 0xFFFF)
+            + (odd >> 48);
+        sum = sum.wrapping_add(block_sum as u32);
+        i = end;
+    }
+    for &b in tail {
+        sum = sum.wrapping_add(u32::from(b));
+    }
+    sum
 }
 
 impl AdbHeader {
@@ -185,15 +212,20 @@ impl AdbHeader {
         }
     }
 
-    /// Encodes the 24-byte little-endian ADB header (including `magic = !command`).
-    pub fn encode(&self) -> [u8; ADB_HEADER_BYTES] {
-        let mut out = [0u8; ADB_HEADER_BYTES];
+    /// Writes the 24-byte little-endian ADB header (including `magic = !command`) directly into `out`.
+    pub fn encode_into(&self, out: &mut [u8; ADB_HEADER_BYTES]) {
         out[0..4].copy_from_slice(&self.command.to_le_bytes());
         out[4..8].copy_from_slice(&self.arg0.to_le_bytes());
         out[8..12].copy_from_slice(&self.arg1.to_le_bytes());
         out[12..16].copy_from_slice(&self.data_length.to_le_bytes());
         out[16..20].copy_from_slice(&self.data_check.to_le_bytes());
         out[20..24].copy_from_slice(&(self.command ^ 0xFFFF_FFFF).to_le_bytes());
+    }
+
+    /// Encodes the 24-byte little-endian ADB header (including `magic = !command`).
+    pub fn encode(&self) -> [u8; ADB_HEADER_BYTES] {
+        let mut out = [0u8; ADB_HEADER_BYTES];
+        self.encode_into(&mut out);
         out
     }
 
@@ -227,7 +259,7 @@ impl AdbHeader {
 /// Returns `true` when sending `len` payload bytes over a USB Bulk OUT endpoint of `mps`
 /// requires a trailing zero-length packet (ZLP) per the Android ADB USB transport spec.
 pub const fn needs_usb_zlp(len: usize, mps: u16) -> bool {
-    len > 0 && mps > 0 && (len % (mps as usize)) == 0
+    len > 0 && mps > 0 && len.is_multiple_of(mps as usize)
 }
 
 /// Builds the 35-byte SHA-1 ASN.1 `DigestInfo` signed with PKCS#1 v1.5 for a 20-byte ADB `AUTH` token.
@@ -254,19 +286,17 @@ pub fn decode_pem_der(pem: &[u8]) -> Result<(String, Vec<u8>), &'static str> {
         }
         if let Some(rest) = line.strip_prefix("-----BEGIN ")
             && let Some(lbl) = rest.strip_suffix("-----")
+            && label.is_none()
         {
-            if label.is_none() {
-                label = Some(String::from(lbl));
-                continue;
-            }
+            label = Some(String::from(lbl));
+            continue;
         }
         if let Some(rest) = line.strip_prefix("-----END ")
             && let Some(lbl) = rest.strip_suffix("-----")
+            && label.as_deref() == Some(lbl)
         {
-            if label.as_deref() == Some(lbl) {
-                ended = true;
-                break;
-            }
+            ended = true;
+            break;
         }
         if label.is_some() {
             b64.extend_from_slice(line.as_bytes());
@@ -282,36 +312,82 @@ pub fn decode_pem_der(pem: &[u8]) -> Result<(String, Vec<u8>), &'static str> {
     Ok((lbl, der))
 }
 
-/// Standard RFC 4648 base64 decoder ignoring ASCII whitespace.
-pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
+const B64_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = b'A';
+    while i <= b'Z' {
+        t[i as usize] = i - b'A';
+        i += 1;
     }
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut i = b'a';
+    while i <= b'z' {
+        t[i as usize] = i - b'a' + 26;
+        i += 1;
+    }
+    let mut i = b'0';
+    while i <= b'9' {
+        t[i as usize] = i - b'0' + 52;
+        i += 1;
+    }
+    t[b'+' as usize] = 62;
+    t[b'/' as usize] = 63;
+    t[b'=' as usize] = 0xFE;
+    t[b' ' as usize] = 0xFD;
+    t[b'\t' as usize] = 0xFD;
+    t[b'\n' as usize] = 0xFD;
+    t[b'\r' as usize] = 0xFD;
+    t[0x0B] = 0xFD;
+    t[0x0C] = 0xFD;
+    t
+};
+
+/// Decodes RFC 4648 base64 ignoring ASCII whitespace directly into caller-owned `out`
+/// (`out.clear()` first), performing zero allocations when `out` has capacity.
+pub fn base64_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    out.clear();
+    out.reserve((input.len() * 3) / 4);
+    let mut pos = 0usize;
     let mut buf = [0u8; 4];
     let mut pad = 0usize;
     let mut count = 0usize;
-    for &b in input {
-        if b.is_ascii_whitespace() {
+
+    // Fast path for contiguous unpadded 4-byte base64 quanta (typical ADB pubkey/DER payloads).
+    while pos + 4 <= input.len() && count == 0 {
+        let a = B64_LUT[input[pos] as usize];
+        let b = B64_LUT[input[pos + 1] as usize];
+        let c = B64_LUT[input[pos + 2] as usize];
+        let d = B64_LUT[input[pos + 3] as usize];
+        if (a | b | c | d) < 64 {
+            let v =
+                (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6) | u32::from(d);
+            out.extend_from_slice(&[
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+            ]);
+            pos += 4;
+        } else {
+            break;
+        }
+    }
+
+    for &b in &input[pos..] {
+        let tag = B64_LUT[b as usize];
+        if tag == 0xFD {
             continue;
         }
-        if b == b'=' {
+        if tag == 0xFE {
             buf[count] = 0;
             count += 1;
             pad += 1;
-        } else {
+        } else if tag < 64 {
             if pad > 0 {
                 return Err("non-padding byte after '=' in base64");
             }
-            buf[count] = val(b).ok_or("invalid base64 character")?;
+            buf[count] = tag;
             count += 1;
+        } else {
+            return Err("invalid base64 character");
         }
         if count == 4 {
             let v = (u32::from(buf[0]) << 18)
@@ -332,44 +408,101 @@ pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
     if count != 0 {
         return Err("truncated base64 quantum");
     }
+    Ok(())
+}
+
+/// Standard RFC 4648 base64 decoder ignoring ASCII whitespace.
+pub fn base64_decode(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    base64_decode_into(input, &mut out)?;
     Ok(out)
+}
+
+fn push_base64_bytes(input: &[u8], out: &mut Vec<u8>) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    out.reserve(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let quad = [
+            TABLE[((v >> 18) & 0x3F) as usize],
+            TABLE[((v >> 12) & 0x3F) as usize],
+            TABLE[((v >> 6) & 0x3F) as usize],
+            TABLE[(v & 0x3F) as usize],
+        ];
+        out.extend_from_slice(&quad);
+    }
+    if !rem.is_empty() {
+        let b0 = rem[0];
+        let b1 = if rem.len() > 1 { rem[1] } else { 0 };
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+        let quad = [
+            TABLE[((v >> 18) & 0x3F) as usize],
+            TABLE[((v >> 12) & 0x3F) as usize],
+            if rem.len() > 1 {
+                TABLE[((v >> 6) & 0x3F) as usize]
+            } else {
+                b'='
+            },
+            b'=',
+        ];
+        out.extend_from_slice(&quad);
+    }
+}
+
+/// Encodes `input` as RFC 4648 base64 directly into caller-owned `out` (`out.clear()` first) with
+/// zero heap allocations when `out` has capacity.
+pub fn base64_encode_into(input: &[u8], out: &mut String) {
+    out.clear();
+    let cap = input.len().div_ceil(3) * 4;
+    out.reserve(cap);
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        let quad = [
+            TABLE[((v >> 18) & 0x3F) as usize],
+            TABLE[((v >> 12) & 0x3F) as usize],
+            TABLE[((v >> 6) & 0x3F) as usize],
+            TABLE[(v & 0x3F) as usize],
+        ];
+        out.push_str(core::str::from_utf8(&quad).unwrap_or(""));
+    }
+    if !rem.is_empty() {
+        let b0 = rem[0];
+        let b1 = if rem.len() > 1 { rem[1] } else { 0 };
+        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8);
+        let quad = [
+            TABLE[((v >> 18) & 0x3F) as usize],
+            TABLE[((v >> 12) & 0x3F) as usize],
+            if rem.len() > 1 {
+                TABLE[((v >> 6) & 0x3F) as usize]
+            } else {
+                b'='
+            },
+            b'=',
+        ];
+        out.push_str(core::str::from_utf8(&quad).unwrap_or(""));
+    }
 }
 
 /// Standard RFC 4648 base64 encoder.
 pub fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0usize;
-    while i < input.len() {
-        let b0 = input[i];
-        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
-        let v = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(TABLE[((v >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((v >> 12) & 0x3F) as usize] as char);
-        out.push(if i + 1 < input.len() {
-            TABLE[((v >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if i + 2 < input.len() {
-            TABLE[(v & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        i += 3;
-    }
+    base64_encode_into(input, &mut out);
     out
 }
 
-/// Encodes an RSA-2048 public key `(modulus_be, exponent)` into the Android `adbkey.pub`
-/// wire payload (`<base64(RSAPublicKey)> <comment>\0`) accepted by `A_AUTH(ADB_AUTH_RSAPUBLICKEY)`.
-pub fn encode_android_rsa_pubkey(
+/// Encodes an RSA-2048 public key directly into caller-owned `out` (`out.clear()` first) with zero
+/// intermediate allocations when `out` has capacity.
+pub fn encode_android_rsa_pubkey_into(
     modulus_be: &[u8],
     exponent: u32,
     comment: &str,
-) -> Result<Vec<u8>, &'static str> {
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
     const WORDS: usize = 64; // 2048 bits / 32
+    const RAW_BYTES: usize = 4 + 4 + WORDS * 4 + WORDS * 4 + 4;
     let trimmed = match modulus_be.iter().position(|&b| b != 0) {
         Some(idx) => &modulus_be[idx..],
         None => return Err("zero RSA modulus"),
@@ -380,9 +513,9 @@ pub fn encode_android_rsa_pubkey(
 
     // Little-endian 32-bit limbs (n[0] is least significant).
     let mut n = [0u32; WORDS];
-    for i in 0..WORDS {
+    for (i, limb) in n.iter_mut().enumerate() {
         let off = (WORDS - 1 - i) * 4;
-        n[i] = u32::from_be_bytes([
+        *limb = u32::from_be_bytes([
             trimmed[off],
             trimmed[off + 1],
             trimmed[off + 2],
@@ -404,14 +537,12 @@ pub fn encode_android_rsa_pubkey(
     let mut rr = [0u32; WORDS];
     rr[0] = 1;
     for _ in 0..(WORDS * 32 * 2) {
-        // Shift left by 1 bit.
         let mut carry = 0u32;
         for word in &mut rr {
             let next_carry = *word >> 31;
             *word = (*word << 1) | carry;
             carry = next_carry;
         }
-        // Subtract n if carry != 0 or rr >= n.
         let ge = carry != 0 || cmp_limbs(&rr, &n) >= 0;
         if ge {
             let mut borrow = 0u64;
@@ -425,21 +556,38 @@ pub fn encode_android_rsa_pubkey(
         }
     }
 
-    let mut raw = Vec::with_capacity(4 + 4 + WORDS * 4 + WORDS * 4 + 4);
-    raw.extend_from_slice(&(WORDS as u32).to_le_bytes());
-    raw.extend_from_slice(&n0inv.to_le_bytes());
-    for w in n {
-        raw.extend_from_slice(&w.to_le_bytes());
+    let mut raw = [0u8; RAW_BYTES];
+    raw[0..4].copy_from_slice(&(WORDS as u32).to_le_bytes());
+    raw[4..8].copy_from_slice(&n0inv.to_le_bytes());
+    for (i, w) in n.into_iter().enumerate() {
+        let off = 8 + i * 4;
+        raw[off..off + 4].copy_from_slice(&w.to_le_bytes());
     }
-    for w in rr {
-        raw.extend_from_slice(&w.to_le_bytes());
+    for (i, w) in rr.into_iter().enumerate() {
+        let off = 8 + WORDS * 4 + i * 4;
+        raw[off..off + 4].copy_from_slice(&w.to_le_bytes());
     }
-    raw.extend_from_slice(&exponent.to_le_bytes());
+    raw[RAW_BYTES - 4..RAW_BYTES].copy_from_slice(&exponent.to_le_bytes());
 
-    let mut out = base64_encode(&raw).into_bytes();
+    let b64_len = RAW_BYTES.div_ceil(3) * 4;
+    out.clear();
+    out.reserve(b64_len + 1 + comment.len() + 1);
+    push_base64_bytes(&raw, out);
     out.push(b' ');
     out.extend_from_slice(comment.as_bytes());
     out.push(0);
+    Ok(())
+}
+
+/// Encodes an RSA-2048 public key `(modulus_be, exponent)` into the Android `adbkey.pub`
+/// wire payload (`<base64(RSAPublicKey)> <comment>\0`) accepted by `A_AUTH(ADB_AUTH_RSAPUBLICKEY)`.
+pub fn encode_android_rsa_pubkey(
+    modulus_be: &[u8],
+    exponent: u32,
+    comment: &str,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    encode_android_rsa_pubkey_into(modulus_be, exponent, comment, &mut out)?;
     Ok(out)
 }
 
@@ -454,25 +602,57 @@ fn cmp_limbs(a: &[u32; 64], b: &[u32; 64]) -> i8 {
     0
 }
 
+/// Encodes an ADB `sync:` `SEND` request directly into caller-owned `out` (`out.clear()` first)
+/// without temporary heap allocations.
+pub fn encode_sync_send_into(remote_path: &str, mode: u32, out: &mut Vec<u8>) {
+    let mut dec_buf = [0u8; 10];
+    let mut dec_pos = dec_buf.len();
+    let mut v = mode;
+    if v == 0 {
+        dec_pos -= 1;
+        dec_buf[dec_pos] = b'0';
+    } else {
+        while v > 0 {
+            dec_pos -= 1;
+            dec_buf[dec_pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let mode_bytes = &dec_buf[dec_pos..];
+    let spec_len = remote_path.len() + 1 + mode_bytes.len();
+    out.clear();
+    out.reserve(8 + spec_len);
+    out.extend_from_slice(&SYNC_SEND);
+    out.extend_from_slice(&(spec_len as u32).to_le_bytes());
+    out.extend_from_slice(remote_path.as_bytes());
+    out.push(b',');
+    out.extend_from_slice(mode_bytes);
+}
+
 /// Encodes an ADB `sync:` `SEND` request (`"SEND"`, le32 len, `"<path>,<mode>"`).
 pub fn encode_sync_send(remote_path: &str, mode: u32) -> Vec<u8> {
-    let spec = alloc::format!("{remote_path},{mode}");
-    let mut out = Vec::with_capacity(8 + spec.len());
-    out.extend_from_slice(&SYNC_SEND);
-    out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-    out.extend_from_slice(spec.as_bytes());
+    let mut out = Vec::with_capacity(8 + remote_path.len() + 11);
+    encode_sync_send_into(remote_path, mode, &mut out);
     out
+}
+
+/// Encodes one ADB `sync:` `DATA` chunk directly into caller-owned `out` (`out.clear()` first).
+pub fn encode_sync_data_into(chunk: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+    if chunk.len() > SYNC_DATA_MAX {
+        return Err("sync DATA chunk exceeds 64 KiB");
+    }
+    out.clear();
+    out.reserve(8 + chunk.len());
+    out.extend_from_slice(&SYNC_DATA);
+    out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+    out.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Encodes one ADB `sync:` `DATA` chunk (`"DATA"`, le32 len, bytes).
 pub fn encode_sync_data(chunk: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if chunk.len() > SYNC_DATA_MAX {
-        return Err("sync DATA chunk exceeds 64 KiB");
-    }
-    let mut out = Vec::with_capacity(8 + chunk.len());
-    out.extend_from_slice(&SYNC_DATA);
-    out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-    out.extend_from_slice(chunk);
+    let mut out = Vec::new();
+    encode_sync_data_into(chunk, &mut out)?;
     Ok(out)
 }
 
@@ -502,33 +682,53 @@ pub fn parse_sync_status(raw: &[u8]) -> Result<(), String> {
         return Ok(());
     }
     if tag == SYNC_FAIL {
-        let msg = core::str::from_utf8(&raw[8..raw.len().min(8 + len)])
-            .unwrap_or("sync failure");
-        return Err(alloc::format!("ADB sync FAIL: {msg}"));
+        let msg = core::str::from_utf8(&raw[8..raw.len().min(8 + len)]).unwrap_or("sync failure");
+        let mut err = String::with_capacity(14 + msg.len());
+        err.push_str("ADB sync FAIL: ");
+        err.push_str(msg);
+        return Err(err);
     }
     Err(String::from("unexpected ADB sync reply"))
 }
 
-/// Decodes a UTF-16LE USB String Descriptor into an ASCII/UTF-8 string.
-pub fn parse_usb_string_utf16le(desc: &[u8]) -> Option<String> {
+/// Decodes a UTF-16LE USB String Descriptor directly into caller-owned `out` (`out.clear()` first),
+/// returning `false` when empty or malformed. Performs zero heap allocations when `out` has capacity.
+pub fn parse_usb_string_utf16le_into(desc: &[u8], out: &mut String) -> bool {
+    out.clear();
     if desc.len() < 2 || desc[1] != 3 {
-        return None;
+        return false;
     }
     let total = (desc[0] as usize).min(desc.len());
     if total < 2 {
-        return None;
+        return false;
     }
-    let mut units = Vec::with_capacity((total - 2) / 2);
-    let mut pos = 2usize;
-    while pos + 1 < total {
-        units.push(u16::from_le_bytes([desc[pos], desc[pos + 1]]));
-        pos += 2;
+    let payload = &desc[2..total];
+    out.reserve(payload.len() / 2);
+    for r in core::char::decode_utf16(
+        payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi])),
+    ) {
+        out.push(r.unwrap_or('\u{FFFD}'));
     }
-    let s = String::from_utf16_lossy(&units);
-    let trimmed = s.trim_matches('\0').trim();
+    let trimmed = out.trim_matches('\0').trim();
     if trimmed.is_empty() {
-        None
-    } else {
-        Some(String::from(trimmed))
+        out.clear();
+        return false;
     }
+    let trim_len = trimmed.len();
+    let lead = trimmed.as_ptr() as usize - out.as_ptr() as usize;
+    if lead > 0 {
+        out.drain(..lead);
+    }
+    out.truncate(trim_len);
+    true
+}
+
+/// Decodes a UTF-16LE USB String Descriptor into an ASCII/UTF-8 string.
+pub fn parse_usb_string_utf16le(desc: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    parse_usb_string_utf16le_into(desc, &mut out).then_some(out)
 }

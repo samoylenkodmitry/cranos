@@ -89,6 +89,7 @@ pub mod hda_xhci_hotpath;
 pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;
+pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_services_hotpath;
 pub mod nvenc_bridge;
 pub mod openai_sse;

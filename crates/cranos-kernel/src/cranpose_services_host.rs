@@ -15,6 +15,11 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use cranos_runtime::host_desktop::DesktopPixelFormat;
+use cranos_runtime::kernel_apps_bridge_hotpath::{
+    set_rgbx_alpha_opaque_in_place, swizzle_bgrx_to_rgba_in_place, write_capture_filename_into,
+    write_lowercase_ext_into, write_string_map_json_into,
+};
+use cranos_runtime::ui_frame_hotpath::write_prefixed_u64_into;
 use cranpose_services::{
     ContentError, ContentFolderRef, ContentFuture, ContentHandle, ContentSink, ContentSinkRef,
     FilePicker, FilePickerError, FilePickerOptions, PickerFuture, PreferencesError,
@@ -87,17 +92,8 @@ fn capture_framebuffer_rgba_bitmap() -> Result<ImageBitmap, String> {
         fb::snapshot_shadow_bytes().ok_or_else(|| String::from("framebuffer unavailable"))?;
     // Convert BGRX8/RGBX8 shadow pixels into opaque RGBA8 in place.
     match fmt {
-        DesktopPixelFormat::Bgrx8 => {
-            for px in pixels.chunks_exact_mut(4) {
-                px.swap(0, 2);
-                px[3] = 0xFF;
-            }
-        }
-        DesktopPixelFormat::Rgbx8 => {
-            for px in pixels.chunks_exact_mut(4) {
-                px[3] = 0xFF;
-            }
-        }
+        DesktopPixelFormat::Bgrx8 => swizzle_bgrx_to_rgba_in_place(&mut pixels),
+        DesktopPixelFormat::Rgbx8 => set_rgbx_alpha_opaque_in_place(&mut pixels),
     }
     ImageBitmap::from_rgba8(w, h, pixels).map_err(|e| format!("bitmap build failed: {e}"))
 }
@@ -112,7 +108,8 @@ impl ScreenCapture for CranosScreenCapture {
     fn take_screenshot(&self, _config: ScreenCaptureConfig) -> Result<(), ScreenCaptureError> {
         let bitmap = capture_framebuffer_rgba_bitmap().map_err(ScreenCaptureError::Failed)?;
         let seq = NEXT_CAPTURE_SEQ.fetch_add(1, Ordering::AcqRel);
-        let uri = format!("{CAPTURE_URI_PREFIX}{seq}");
+        let mut uri = String::with_capacity(CAPTURE_URI_PREFIX.len() + 20);
+        write_prefixed_u64_into(&mut uri, CAPTURE_URI_PREFIX, seq);
         *CAPTURE_CACHE.lock() = Some((uri.clone(), bitmap));
         publish_screen_capture_event(ScreenCaptureEvent::ScreenshotReady { path: uri });
         Ok(())
@@ -143,9 +140,10 @@ impl CranosPreferences {
     }
 
     fn persist_locked(map: &BTreeMap<String, String>) -> Result<(), PreferencesError> {
-        let bytes = serde_json::to_vec(map)
-            .map_err(|e| PreferencesError::Io(format!("json encode: {e}")))?;
-        fat32::save(PREFS_ESP_PATH, &bytes)
+        let est: usize = 2 + map.iter().map(|(k, v)| k.len() + v.len() + 8).sum::<usize>();
+        let mut out = String::with_capacity(est);
+        write_string_map_json_into(&mut out, map);
+        fat32::save(PREFS_ESP_PATH, out.as_bytes())
             .map_err(|e| PreferencesError::Io(e.to_string()))
     }
 }
@@ -206,7 +204,12 @@ struct CranosCaptureSink {
 
 impl ContentSink for CranosCaptureSink {
     fn write_chunk(&self, bytes: Vec<u8>) -> ContentFuture<'_, Result<(), ContentError>> {
-        self.buf.borrow_mut().extend_from_slice(&bytes);
+        let mut buf = self.buf.borrow_mut();
+        if buf.is_empty() {
+            *buf = bytes;
+        } else {
+            buf.extend_from_slice(&bytes);
+        }
         Box::pin(async { Ok(()) })
     }
 
@@ -270,11 +273,8 @@ impl FilePicker for CranosFilePicker {
         &self,
         request: SaveDocumentRequest,
     ) -> PickerFuture<Result<Option<ContentSinkRef>, FilePickerError>> {
-        let ext = request
-            .file_name
-            .rsplit_once('.')
-            .map(|(_, e)| e.to_ascii_lowercase())
-            .unwrap_or_else(|| String::from("png"));
+        let mut ext = String::with_capacity(8);
+        write_lowercase_ext_into(&mut ext, &request.file_name, "png");
         let sink: ContentSinkRef = Rc::new(CranosCaptureSink {
             prefix: String::from("cranshot"),
             ext,
@@ -312,14 +312,11 @@ pub fn copy_image_to_clipboard(source: &str, image: &ImageBitmap) -> Result<(), 
 
 /// Name of a capture with the local date and time.
 pub fn default_capture_filename(prefix: &str, ext: &str) -> String {
-    if let Some(dt) = crate::local_time::now() {
-        format!(
-            "{prefix} {:04}-{:02}-{:02} at {:02}.{:02}.{:02}.{ext}",
-            dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
-        )
-    } else {
-        format!("{prefix}.{ext}")
-    }
+    let dt = crate::local_time::now()
+        .map(|d| (d.year, d.month, d.day, d.hour, d.minute, d.second));
+    let mut out = String::with_capacity(prefix.len() + ext.len() + 26);
+    write_capture_filename_into(&mut out, prefix, ext, dt);
+    out
 }
 
 /// Captures the live desktop framebuffer directly to persistent storage (fallback when no

@@ -1,4 +1,5 @@
 //! Cooperative disk work for Kiwix, file search indexing, and built-in terminal commands.
+use alloc::borrow::Cow;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::rc::Rc;
@@ -7,10 +8,15 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use cranos_runtime::kernel_apps_bridge_hotpath::{
+    select_default_kiwix_archive, write_json_error_strict_into, write_kiwix_open_status_into,
+    write_kiwix_search_status_into, write_search_indexed_status_into,
+};
+
 use crate::read_later::Look;
 use crate::sync::SpinMutex;
 use crate::ui::{UiAction, UiShared};
-use crate::{desktop, net, openai, search_index, ui_kit, zim};
+use crate::{desktop, net, search_index, ui_kit, zim};
 
 enum KiwixUiOutcome {
     Discover {
@@ -56,7 +62,7 @@ enum HttpJob {
 struct HttpReply {
     conn_idx: usize,
     status: &'static str,
-    content_type: String,
+    content_type: Cow<'static, str>,
     body: Vec<u8>,
 }
 
@@ -221,6 +227,12 @@ pub fn http_zim_read(
     });
 }
 
+fn json_error_body(err: &str) -> String {
+    let mut out = String::with_capacity(28 + err.len());
+    write_json_error_strict_into(&mut out, err);
+    out
+}
+
 async fn run_http_job(job: HttpJob) -> HttpReply {
     match job {
         HttpJob::SearchIndex {
@@ -232,15 +244,12 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             let (status, body) = match search_index::build_index_later(path, max_files, max_mb).await
             {
                 Ok(st) => ("200 OK", search_index::format_stats_json(&st)),
-                Err(e) => (
-                    "400 Bad Request",
-                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
-                ),
+                Err(e) => ("400 Bad Request", json_error_body(&e)),
             };
             HttpReply {
                 conn_idx,
                 status,
-                content_type: String::from("application/json"),
+                content_type: Cow::Borrowed("application/json"),
                 body: body.into_bytes(),
             }
         }
@@ -250,7 +259,7 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             HttpReply {
                 conn_idx,
                 status: "200 OK",
-                content_type: String::from("application/json"),
+                content_type: Cow::Borrowed("application/json"),
                 body: body.into_bytes(),
             }
         }
@@ -261,22 +270,22 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             mode,
             limit,
         } => {
-            let mode_s = mode.as_deref().unwrap_or("auto").to_string();
+            let mode_s: Cow<'static, str> = match &mode {
+                Some(m) => Cow::Owned(m.clone()),
+                None => Cow::Borrowed("auto"),
+            };
             let (status, body) = match zim::search_later(query.clone(), archive, mode, limit).await
             {
                 Ok((hits, arch_used, us)) => (
                     "200 OK",
                     zim::format_hits_json(&query, &arch_used, &mode_s, us, &hits),
                 ),
-                Err(e) => (
-                    "400 Bad Request",
-                    format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e)),
-                ),
+                Err(e) => ("400 Bad Request", json_error_body(&e)),
             };
             HttpReply {
                 conn_idx,
                 status,
-                content_type: String::from("application/json"),
+                content_type: Cow::Borrowed("application/json"),
                 body: body.into_bytes(),
             }
         }
@@ -291,21 +300,20 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
             Ok((art, _)) if raw => HttpReply {
                 conn_idx,
                 status: "200 OK",
-                content_type: art.mime,
+                content_type: Cow::Owned(art.mime),
                 body: art.raw_bytes,
             },
             Ok((art, us)) => HttpReply {
                 conn_idx,
                 status: "200 OK",
-                content_type: String::from("application/json"),
+                content_type: Cow::Borrowed("application/json"),
                 body: zim::format_article_json(&art, us).into_bytes(),
             },
             Err(e) => HttpReply {
                 conn_idx,
                 status: "404 Not Found",
-                content_type: String::from("application/json"),
-                body: format!("{{\"ok\":false,\"error\":\"{}\"}}\n", openai::json_escape_strict(&e))
-                    .into_bytes(),
+                content_type: Cow::Borrowed("application/json"),
+                body: json_error_body(&e).into_bytes(),
             },
         },
     }
@@ -313,7 +321,10 @@ async fn run_http_job(job: HttpJob) -> HttpReply {
 
 /// Polls in-flight Kiwix, search-index, terminal, and HTTP disk tasks. Returns true while busy.
 pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
-    let kiwix_done = KIWIX_UI.lock().poll();
+    let (kiwix_done, kiwix_busy) = {
+        let mut look = KIWIX_UI.lock();
+        (look.poll(), look.is_running())
+    };
     if let Some(outcome) = kiwix_done {
         let mut s = shared.borrow_mut();
         match outcome {
@@ -322,8 +333,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 update_status,
             } => {
                 if s.kiwix.catalog.is_empty() {
-                    let fresh = desktop::KiwixUiState::new(list.clone());
-                    s.kiwix.selected_archive = fresh.selected_archive;
+                    s.kiwix.selected_archive = String::from(select_default_kiwix_archive(
+                        list.iter().map(|z| z.filename.as_str()),
+                    ));
                 }
                 if update_status {
                     s.kiwix.status =
@@ -332,13 +344,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 s.kiwix.catalog = list;
             }
             KiwixUiOutcome::Search(Ok((hits, used, us))) => {
-                s.kiwix.status = format!(
-                    "{} in {}.{} ms ({})",
-                    ui_kit::counted(hits.len(), "match", "matches"),
-                    us / 1000,
-                    (us % 1000) / 100,
-                    used
-                );
+                let mut status = String::with_capacity(48 + used.len());
+                write_kiwix_search_status_into(&mut status, hits.len(), us, &used);
+                s.kiwix.status = status;
                 s.kiwix.hits = hits;
                 s.kiwix.article_text.clear();
                 s.scroll_app_to_top(desktop::AppId::Kiwix);
@@ -356,9 +364,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                     && !s.kiwix.article_path.is_empty()
                     && (s.kiwix.article_path != art.path || s.kiwix.article_archive != art.archive)
                 {
-                    let pa = s.kiwix.article_archive.clone();
-                    let pp = s.kiwix.article_path.clone();
-                    let pt = s.kiwix.article_title.clone();
+                    let pa = core::mem::take(&mut s.kiwix.article_archive);
+                    let pp = core::mem::take(&mut s.kiwix.article_path);
+                    let pt = core::mem::take(&mut s.kiwix.article_title);
                     if s.kiwix.history.len() >= 24 {
                         s.kiwix.history.remove(0);
                     }
@@ -371,13 +379,9 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
                 s.kiwix.article_text = art.content;
                 s.kiwix.article_offset = art.offset;
                 s.kiwix.article_total = art.total_chars;
-                s.kiwix.status = format!(
-                    "{} in {}.{} ms ({} chars)",
-                    if is_back { "Back" } else { "Loaded" },
-                    us / 1000,
-                    (us % 1000) / 100,
-                    art.total_chars
-                );
+                let mut status = String::with_capacity(48);
+                write_kiwix_open_status_into(&mut status, is_back, us, art.total_chars);
+                s.kiwix.status = status;
                 s.scroll_app_to_top(desktop::AppId::Kiwix);
             }
             KiwixUiOutcome::Open {
@@ -393,15 +397,19 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         s.notify();
     }
 
-    let search_done = SEARCH_UI.lock().poll();
+    let (search_done, search_busy) = {
+        let mut look = SEARCH_UI.lock();
+        (look.poll(), look.is_running())
+    };
     if let Some(result) = search_done {
         let rerun = SEARCH_QUERY_AFTER.swap(false, Ordering::Relaxed);
         let mut s = shared.borrow_mut();
         s.files.reading = false;
         match result {
             Ok(st) => {
-                s.files.status =
-                    format!("Indexed {} files of {} in {} ms", st.docs, st.root, st.elapsed_ms);
+                let mut status = String::with_capacity(40 + st.root.len());
+                write_search_indexed_status_into(&mut status, st.docs, &st.root, st.elapsed_ms);
+                s.files.status = status;
                 if rerun && !s.files.search_query.trim().is_empty() {
                     s.actions.push(UiAction::FilesQuery);
                 }
@@ -413,10 +421,14 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         s.notify();
     }
 
-    let term_done = TERM_LOOK.lock().poll();
+    let (term_done, mut term_busy) = {
+        let mut look = TERM_LOOK.lock();
+        (look.poll(), look.is_running())
+    };
     if let Some((kind, out)) = term_done {
         if let Some(next_cmd) = TERM_QUEUE.lock().pop_front() {
             TERM_LOOK.lock().start(desktop::exec_terminal_later(next_cmd));
+            term_busy = true;
         }
         let mut s = shared.borrow_mut();
         if !out.is_empty() {
@@ -426,10 +438,14 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         s.notify();
     }
 
-    let http_done = HTTP_LOOK.lock().poll();
+    let (http_done, mut http_busy) = {
+        let mut look = HTTP_LOOK.lock();
+        (look.poll(), look.is_running())
+    };
     if let Some(reply) = http_done {
         if let Some(next_job) = HTTP_QUEUE.lock().pop_front() {
             HTTP_LOOK.lock().start(run_http_job(next_job));
+            http_busy = true;
         }
         net::finish_http_response(
             reply.conn_idx,
@@ -439,8 +455,5 @@ pub fn poll(shared: &Rc<RefCell<UiShared>>) -> bool {
         );
     }
 
-    KIWIX_UI.lock().is_running()
-        || SEARCH_UI.lock().is_running()
-        || TERM_LOOK.lock().is_running()
-        || HTTP_LOOK.lock().is_running()
+    kiwix_busy || search_busy || term_busy || http_busy
 }

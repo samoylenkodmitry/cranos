@@ -274,6 +274,7 @@ pub mod worker;
 pub mod write_queue;
 pub mod xhci_init;
 pub mod xhci_quirks;
+pub mod zim_core;
 pub mod zone_search;
 pub mod zygote;
 

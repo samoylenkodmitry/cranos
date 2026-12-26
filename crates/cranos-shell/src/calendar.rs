@@ -40,6 +40,17 @@ pub fn month_grid(page: Month) -> [Option<u8>; 42] {
     })
 }
 
+/// Formats `now.long_date()` and `page.title()` into caller-reused buffers with zero allocations.
+pub fn format_calendar_header_into(
+    now: DateTime,
+    page: Month,
+    date_out: &mut String,
+    title_out: &mut String,
+) {
+    now.write_long_date(date_out);
+    page.write_title(title_out);
+}
+
 #[composable]
 fn Cell(value: &'static str, ink: Color, fill: Color, bold: bool, tag: &'static str) {
     let place = Modifier::empty().size_points(CELL_W, CELL_H);
@@ -64,17 +75,18 @@ pub fn Calendar(
 ) {
     let on_page: Rc<dyn Fn(Month)> = Rc::new(on_page);
     let on_settings = Rc::new(on_settings);
+    let zone: Rc<str> = Rc::from(zone);
     let grid = month_grid(page);
     Column(
         Modifier::empty().fill_max_size().padding(space::M),
         ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(space::S)),
         move || {
             let p = palette();
-            let zone = zone.clone();
+            let zone = Rc::clone(&zone);
             Column(Modifier::empty().fill_max_width(), ColumnSpec::default(), move || {
                 let line = Modifier::empty().fill_max_width().height(LINE_H);
                 Label(now.long_date(), strong(p.label, size::BODY), line.clone());
-                Label(zone.clone(), text(p.label_secondary, size::CAPTION), line);
+                Label(String::from(&*zone), text(p.label_secondary, size::CAPTION), line);
             });
             let on_page = Rc::clone(&on_page);
             Row(

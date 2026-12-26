@@ -19,11 +19,8 @@ pub struct Picture {
 impl Picture {
     /// Reads the file. A damaged file or an empty picture gives `None`.
     pub fn from_file(file: &[u8]) -> Option<Self> {
-        let side = (SIDE as u32).to_le_bytes();
-        if file.len() != FILE_BYTES || &file[..8] != MAGIC || file[8..12] != side || file[12..16] != side {
-            return None;
-        }
-        let (mut pixels, mut side) = without_border(&file[16..])?;
+        let mut pixels = Vec::new();
+        let mut side = crop_border_into(file, &mut pixels)?;
         let mut sizes = Vec::with_capacity(3);
         let mut next_buf = Vec::new();
         loop {
@@ -44,6 +41,16 @@ impl Picture {
         self.sizes.iter().map(ImageBitmap::width).collect()
     }
 
+    /// Stack-allocated widths (largest first) and count, avoiding heap allocation.
+    pub fn sides_array(&self) -> ([u32; 3], usize) {
+        let mut out = [0u32; 3];
+        let n = self.sizes.len().min(3);
+        for (dst, bmp) in out[..n].iter_mut().zip(&self.sizes[..n]) {
+            *dst = bmp.width();
+        }
+        (out, n)
+    }
+
     pub fn is_same(&self, other: &Self) -> bool {
         self.sizes[0].pixels() == other.sizes[0].pixels()
     }
@@ -62,78 +69,93 @@ impl Picture {
     }
 }
 
-// Cuts the clear border. The middle of the picture stays in the middle.
-fn without_border(pixels: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let clear = |x: usize, y: usize| pixels[(y * SIDE + x) * 4 + 3] == 0;
+/// Validates a `CRANICO1` icon file and copies its clear-trimmed square RGBA buffer into `out`,
+/// returning the cropped side length and reusing `out`'s allocation.
+pub fn crop_border_into(file: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let side_hdr = (SIDE as u32).to_le_bytes();
+    if file.len() != FILE_BYTES || &file[..8] != MAGIC || file[8..12] != side_hdr || file[12..16] != side_hdr {
+        return None;
+    }
+    let pixels = &file[16..];
+    let (all_px, _) = pixels.as_chunks::<4>();
     let edge = (0..SIDE / 2).find(|&edge| {
         let last = SIDE - 1 - edge;
-        let row_top = &pixels[edge * SIDE * 4 + edge * 4..edge * SIDE * 4 + (last + 1) * 4];
-        let row_bot = &pixels[last * SIDE * 4 + edge * 4..last * SIDE * 4 + (last + 1) * 4];
-        if row_top.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
-            || row_bot.as_chunks::<4>().0.iter().any(|px| px[3] != 0)
-        {
+        let top_row = &all_px[edge * SIDE + edge..edge * SIDE + last + 1];
+        let bot_row = &all_px[last * SIDE + edge..last * SIDE + last + 1];
+        if top_row.iter().any(|px| px[3] != 0) || bot_row.iter().any(|px| px[3] != 0) {
             return true;
         }
-        (edge..=last).any(|i| !clear(edge, i) || !clear(last, i))
+        (edge + 1..last).any(|y| {
+            let row = y * SIDE;
+            all_px[row + edge][3] != 0 || all_px[row + last][3] != 0
+        })
     })?;
     // The next sizes need a side that is a multiple of four.
     let edge = edge / 2 * 2;
     let side = SIDE - 2 * edge;
     let row_bytes = side * 4;
-    let mut out = Vec::with_capacity(side * row_bytes);
+    out.clear();
+    if out.capacity() < side * row_bytes {
+        out.reserve(side * row_bytes - out.capacity());
+    }
     for y in edge..edge + side {
         let start = (y * SIDE + edge) * 4;
         out.extend_from_slice(&pixels[start..start + row_bytes]);
     }
-    Some((out, side))
+    Some(side)
 }
 
 /// Downsamples a square RGBA buffer by 2x into `out`, weighting colors by pixel alpha.
 pub fn downsample_half_into(pixels: &[u8], side: usize, out: &mut Vec<u8>) {
-    out.clear();
     let half_side = side / 2;
     let needed = half_side * half_side * 4;
     if needed == 0 || pixels.len() < half_side * 2 * side * 4 {
+        out.clear();
         return;
     }
-    out.resize(needed, 0);
+    if out.len() < needed {
+        out.resize(needed, 0);
+    } else {
+        out.truncate(needed);
+    }
     let row_bytes = side * 4;
     let (out_pixels, _) = out.as_chunks_mut::<4>();
-    let mut dst_idx = 0usize;
-    for y in (0..half_side * 2).step_by(2) {
+    for (row_idx, out_row) in out_pixels.chunks_exact_mut(half_side).enumerate() {
+        let y = row_idx * 2;
         let row0 = &pixels[y * row_bytes..(y + 1) * row_bytes];
         let row1 = &pixels[(y + 1) * row_bytes..(y + 2) * row_bytes];
         let (p0, _) = row0.as_chunks::<8>();
         let (p1, _) = row1.as_chunks::<8>();
-        for (pair0, pair1) in p0.iter().zip(p1.iter()) {
+        for (dst, (pair0, pair1)) in out_row.iter_mut().zip(p0.iter().zip(p1.iter())) {
+            let [r00, g00, b00, a00b, r01, g01, b01, a01b] = *pair0;
+            let [r10, g10, b10, a10b, r11, g11, b11, a11b] = *pair1;
+            if a00b == a01b && a00b == a10b && a00b == a11b {
+                if a00b == 0 {
+                    *dst = [0; 4];
+                } else {
+                    *dst = [
+                        ((u32::from(r00) + u32::from(r01) + u32::from(r10) + u32::from(r11) + 2) >> 2) as u8,
+                        ((u32::from(g00) + u32::from(g01) + u32::from(g10) + u32::from(g11) + 2) >> 2) as u8,
+                        ((u32::from(b00) + u32::from(b01) + u32::from(b10) + u32::from(b11) + 2) >> 2) as u8,
+                        a00b,
+                    ];
+                }
+                continue;
+            }
             let (a00, a01, a10, a11) = (
-                u32::from(pair0[3]),
-                u32::from(pair0[7]),
-                u32::from(pair1[3]),
-                u32::from(pair1[7]),
+                u32::from(a00b),
+                u32::from(a01b),
+                u32::from(a10b),
+                u32::from(a11b),
             );
             let alpha = a00 + a01 + a10 + a11;
-            let dst = &mut out_pixels[dst_idx];
-            dst_idx += 1;
-            if alpha == 0 {
-                continue;
-            }
-            if alpha == 1020 {
-                dst[0] = ((u32::from(pair0[0]) + u32::from(pair0[4]) + u32::from(pair1[0]) + u32::from(pair1[4]) + 2) >> 2) as u8;
-                dst[1] = ((u32::from(pair0[1]) + u32::from(pair0[5]) + u32::from(pair1[1]) + u32::from(pair1[5]) + 2) >> 2) as u8;
-                dst[2] = ((u32::from(pair0[2]) + u32::from(pair0[6]) + u32::from(pair1[2]) + u32::from(pair1[6]) + 2) >> 2) as u8;
-                dst[3] = 255;
-                continue;
-            }
             let half_a = alpha >> 1;
-            for ch in 0..3 {
-                let sum = u32::from(pair0[ch]) * a00
-                    + u32::from(pair0[ch + 4]) * a01
-                    + u32::from(pair1[ch]) * a10
-                    + u32::from(pair1[ch + 4]) * a11;
-                dst[ch] = ((sum + half_a) / alpha) as u8;
-            }
-            dst[3] = ((alpha + 2) >> 2) as u8;
+            *dst = [
+                ((u32::from(r00) * a00 + u32::from(r01) * a01 + u32::from(r10) * a10 + u32::from(r11) * a11 + half_a) / alpha) as u8,
+                ((u32::from(g00) * a00 + u32::from(g01) * a01 + u32::from(g10) * a10 + u32::from(g11) * a11 + half_a) / alpha) as u8,
+                ((u32::from(b00) * a00 + u32::from(b01) * a01 + u32::from(b10) * a10 + u32::from(b11) * a11 + half_a) / alpha) as u8,
+                ((alpha + 2) >> 2) as u8,
+            ];
         }
     }
 }

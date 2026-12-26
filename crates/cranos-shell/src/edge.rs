@@ -3,6 +3,8 @@
 //! The host paints a shadow only outside the window body. The middle rows of a window stay
 //! opaque, so the host copies them and blends the corner rows only.
 
+use std::cell::RefCell;
+
 use cranpose::WindowLevel;
 use cranpose::prelude::Color;
 
@@ -80,22 +82,43 @@ impl Corners {
     /// Limits the alpha of the corner pixels. A second call changes nothing.
     pub fn cut(&self, rgba: &mut [u8], width: u32, height: u32) {
         let r = self.radius;
-        if r == 0 || width < 2 * r || height < 2 * r {
+        let w = width as usize;
+        let h = height as usize;
+        let r_usize = r as usize;
+        if r == 0 || w < 2 * r_usize || h < 2 * r_usize {
             return;
         }
-        for (i, &cover) in self.cover.iter().enumerate() {
-            if cover == 255 {
-                continue;
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
+        if pixels.len() < w * h {
+            for y in 0..r_usize {
+                let top_row = y * w;
+                let bot_row = (h - 1 - y) * w;
+                let row_cov = &self.cover[y * r_usize..(y + 1) * r_usize];
+                for (x, &cover) in row_cov.iter().enumerate() {
+                    if cover == 255 {
+                        continue;
+                    }
+                    let rx = w - 1 - x;
+                    for at in [top_row + x, top_row + rx, bot_row + x, bot_row + rx] {
+                        if let Some(a) = rgba.get_mut(at * 4 + 3) {
+                            *a = (*a).min(cover);
+                        }
+                    }
+                }
             }
-            let (x, y) = (i as u32 % r, i as u32 / r);
-            for (px, py) in [
-                (x, y),
-                (width - 1 - x, y),
-                (x, height - 1 - y),
-                (width - 1 - x, height - 1 - y),
-            ] {
-                let a = (py as usize * width as usize + px as usize) * 4 + 3;
-                if let Some(a) = rgba.get_mut(a) {
+            return;
+        }
+        for y in 0..r_usize {
+            let top_row = y * w;
+            let bot_row = (h - 1 - y) * w;
+            let row_cov = &self.cover[y * r_usize..(y + 1) * r_usize];
+            for (x, &cover) in row_cov.iter().enumerate() {
+                if cover == 255 {
+                    continue;
+                }
+                let rx = w - 1 - x;
+                for at in [top_row + x, top_row + rx, bot_row + x, bot_row + rx] {
+                    let a = &mut pixels[at][3];
                     *a = (*a).min(cover);
                 }
             }
@@ -111,30 +134,37 @@ impl Corners {
         }
         let ink = [line.r(), line.g(), line.b()].map(|c| c * 255.0);
         let alpha_line = line.a();
+        let w_usize = width as usize;
         let r_usize = r as usize;
+        let (pixels, _) = rgba.as_chunks_mut::<4>();
         for y in rows {
             let from_edge = y.min(height - 1 - y);
+            let row_off = y as usize * w_usize;
+            let side = if from_edge == 0 { width / 2 } else if from_edge < r { r } else { 1 };
+            let corner_row = if from_edge < r {
+                &self.line_cover[from_edge as usize * r_usize..(from_edge as usize + 1) * r_usize]
+            } else {
+                &[]
+            };
             let mut draw = |x: u32| {
                 let mx = x.min(width - 1 - x);
                 let base_cover = if mx < r && from_edge < r {
-                    self.line_cover[from_edge as usize * r_usize + mx as usize]
+                    corner_row[mx as usize]
                 } else if mx == 0 || from_edge == 0 {
                     1.0
                 } else {
                     0.0
                 };
                 let cover = base_cover * alpha_line;
-                let at = (y as usize * width as usize + x as usize) * 4;
-                if let Some([red, green, blue, alpha]) = rgba.get_mut(at..at + 4) {
+                if let Some(px) = pixels.get_mut(row_off + x as usize) {
                     if cover > 0.0 {
-                        for (old, ink) in [red, green, blue].into_iter().zip(ink) {
+                        for (old, ink) in px[..3].iter_mut().zip(ink) {
                             *old = libm::roundf(f32::from(*old) + (ink - f32::from(*old)) * cover) as u8;
                         }
                     }
-                    *alpha = 255;
+                    px[3] = 255;
                 }
             };
-            let side = if from_edge == 0 { width / 2 } else if from_edge < r { r } else { 1 };
             (0..side).for_each(&mut draw);
             (width - side..width).for_each(&mut draw);
         }
@@ -148,9 +178,20 @@ pub fn density(start: i32, end: i32, range: core::ops::Range<i32>, scale: f32, o
     out.clear();
     let soft = SOFTNESS * scale * core::f32::consts::SQRT_2;
     let half = |distance: f32| 0.5 * (1.0 + libm::erff(distance / soft));
+    let fast_cutoff = if soft > 0.0 && soft.is_finite() { 5.0 * soft } else { f32::INFINITY };
+    let start_f = start as f32;
+    let end_f = end as f32;
     out.extend(range.map(|at| {
-        let at = at as f32 + 0.5;
-        let cover = half(at - start as f32) + half(end as f32 - at) - 1.0;
+        let at_f = at as f32 + 0.5;
+        let d_left = at_f - start_f;
+        let d_right = end_f - at_f;
+        if d_left >= fast_cutoff && d_right >= fast_cutoff {
+            return 255;
+        }
+        if d_left <= -fast_cutoff || d_right <= -fast_cutoff {
+            return 0;
+        }
+        let cover = half(d_left) + half(d_right) - 1.0;
         libm::roundf(cover.clamp(0.0, 1.0) * 255.0) as u8
     }));
 }
@@ -193,6 +234,7 @@ pub fn visible_part(rgba: &[u8], width: u32, height: u32) -> (i32, i32, i32, i32
 }
 
 /// Part of a shadow as a picture. `x` and `y` count from the top left corner of the window.
+#[derive(Default)]
 pub struct ShadowBand {
     pub x: i32,
     pub y: i32,
@@ -202,29 +244,70 @@ pub struct ShadowBand {
     pub rgba: Vec<u8>,
 }
 
-fn fill_band_alpha(columns: core::ops::Range<i32>, rows: core::ops::Range<i32>, across: &[u8], down: &[u8]) -> ShadowBand {
-    let mut rgba = vec![0u8; across.len() * down.len() * 4];
-    let (pixels, _) = rgba.as_chunks_mut::<4>();
-    let row_len = across.len().max(1);
-    for (&y, out_row) in down.iter().zip(pixels.chunks_exact_mut(row_len)) {
-        let y32 = u32::from(y);
-        for (&x, px) in across.iter().zip(out_row) {
-            px[3] = ((u32::from(x) * y32 + 127) / 255) as u8;
-        }
-    }
-    ShadowBand {
-        x: columns.start,
-        y: rows.start,
-        width: columns.len() as u32,
-        height: rows.len() as u32,
-        rgba,
-    }
+/// Reusable 1D density buffers for [`shadow_bands_into`].
+#[derive(Default)]
+pub struct ShadowScratch {
+    across: Vec<u8>,
+    down: Vec<u8>,
 }
 
-/// Shadow of a window of `width` x `height` pixels in four parts around it, for a compositor
-/// that blends pictures. The upper and the lower part reach below the window as far as its
-/// round corners show them.
-pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [ShadowBand; 4] {
+#[inline]
+fn mul_255(a: u32, b: u32) -> u8 {
+    let prod = a * b + 128;
+    ((prod + (prod >> 8)) >> 8) as u8
+}
+
+fn fill_band_alpha_into(
+    columns: core::ops::Range<i32>,
+    rows: core::ops::Range<i32>,
+    across: &[u8],
+    down: &[u8],
+    band: &mut ShadowBand,
+) {
+    let needed = across.len() * down.len() * 4;
+    if band.rgba.len() < needed {
+        band.rgba.resize(needed, 0);
+    } else {
+        band.rgba.truncate(needed);
+    }
+    let (pixels, _) = band.rgba.as_chunks_mut::<4>();
+    let row_len = across.len().max(1);
+    for (&y, out_row) in down.iter().zip(pixels.chunks_exact_mut(row_len)) {
+        match y {
+            0 => out_row.fill([0, 0, 0, 0]),
+            255 => {
+                for (&x, px) in across.iter().zip(out_row) {
+                    *px = [0, 0, 0, x];
+                }
+            }
+            _ => {
+                let y32 = u32::from(y);
+                for (&x, px) in across.iter().zip(out_row) {
+                    *px = [0, 0, 0, mul_255(u32::from(x), y32)];
+                }
+            }
+        }
+    }
+    band.x = columns.start;
+    band.y = rows.start;
+    band.width = columns.len() as u32;
+    band.height = rows.len() as u32;
+}
+
+std::thread_local! {
+    static SHADOW_SCRATCH: RefCell<ShadowScratch> = const { RefCell::new(ShadowScratch { across: Vec::new(), down: Vec::new() }) };
+}
+
+/// Fills all four [`ShadowBand`] buffers around a window reusing `scratch` and `out[*].rgba`
+/// capacities, performing zero heap allocations once capacities are warmed up.
+pub fn shadow_bands_into(
+    width: u32,
+    height: u32,
+    corner: u32,
+    scale: f32,
+    scratch: &mut ShadowScratch,
+    out: &mut [ShadowBand; 4],
+) {
     let px = |points: f32| libm::ceilf(points * scale) as i32;
     let (w, h) = (width as i32, height as i32);
     // Each part keeps at least one row beside the window. A compositor has no empty pictures.
@@ -233,32 +316,48 @@ pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [Shadow
     let drop = drop_px(scale);
 
     let full_x_range = left..right;
-    let side_y_range = inside..h - inside;
     let top_y_range = -px(TOP)..inside;
+    let side_y_range = inside..h - inside;
     let bottom_y_range = h - inside..h + px(BOTTOM);
+    let full_y_range = top_y_range.start..bottom_y_range.end;
     let left_x_range = left..0;
     let right_x_range = w..right;
 
-    let mut full_across = Vec::with_capacity(full_x_range.len());
-    density(0, w, full_x_range.clone(), scale, &mut full_across);
+    density(0, w, full_x_range.clone(), scale, &mut scratch.across);
+    density(drop, h + drop, full_y_range, scale, &mut scratch.down);
+
+    let full_across = scratch.across.as_slice();
     let left_len = (-left).max(0) as usize;
     let right_start = (w - left).max(0) as usize;
     let left_across = &full_across[..left_len.min(full_across.len())];
     let right_across = &full_across[right_start.min(full_across.len())..];
 
-    let mut side_down = Vec::with_capacity(side_y_range.len());
-    density(drop, h + drop, side_y_range.clone(), scale, &mut side_down);
-    let mut top_down = Vec::with_capacity(top_y_range.len());
-    density(drop, h + drop, top_y_range.clone(), scale, &mut top_down);
-    let mut bottom_down = Vec::with_capacity(bottom_y_range.len());
-    density(drop, h + drop, bottom_y_range.clone(), scale, &mut bottom_down);
+    let top_len = top_y_range.len();
+    let side_end = top_len + side_y_range.len();
+    let top_down = &scratch.down[..top_len];
+    let side_down = &scratch.down[top_len..side_end];
+    let bottom_down = &scratch.down[side_end..];
 
-    [
-        fill_band_alpha(full_x_range.clone(), top_y_range, &full_across, &top_down),
-        fill_band_alpha(left_x_range, side_y_range.clone(), left_across, &side_down),
-        fill_band_alpha(right_x_range, side_y_range, right_across, &side_down),
-        fill_band_alpha(full_x_range, bottom_y_range, &full_across, &bottom_down),
-    ]
+    fill_band_alpha_into(full_x_range.clone(), top_y_range, full_across, top_down, &mut out[0]);
+    fill_band_alpha_into(left_x_range, side_y_range.clone(), left_across, side_down, &mut out[1]);
+    fill_band_alpha_into(right_x_range, side_y_range, right_across, side_down, &mut out[2]);
+    fill_band_alpha_into(full_x_range, bottom_y_range, full_across, bottom_down, &mut out[3]);
+}
+
+/// Shadow of a window of `width` x `height` pixels in four parts around it, for a compositor
+/// that blends pictures. The upper and the lower part reach below the window as far as its
+/// round corners show them.
+pub fn shadow_bands(width: u32, height: u32, corner: u32, scale: f32) -> [ShadowBand; 4] {
+    let mut bands = core::array::from_fn(|_| ShadowBand::default());
+    SHADOW_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            shadow_bands_into(width, height, corner, scale, &mut scratch, &mut bands);
+            return;
+        }
+        let mut scratch = ShadowScratch::default();
+        shadow_bands_into(width, height, corner, scale, &mut scratch, &mut bands);
+    });
+    bands
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use cranpose_ui::text::{AnnotatedString, TextLayoutOptions, prepare_text_layout}
 
 use crate::controls::CursorText;
 use crate::files::push_u64;
-use crate::text_mouse::{OnEdit, Shown, Spot, TextMouse, reveal};
+use crate::text_mouse::{OnEdit, Spot, TextMouse, reveal};
 use crate::theme::{code, palette, size, space};
 
 const NUMBER_W: f32 = 34.0;
@@ -18,8 +18,27 @@ const LINE_PAD: f32 = 2.0;
 // Height of a line that no layout measured yet.
 const LINE_H: f32 = 20.0;
 
+const SMALL_LINE_NUMBERS: [&str; 128] = [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110", "111", "112",
+    "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128",
+];
+
 // Sizes of the lines after the last layout.
 type Sizes = Rc<RefCell<Vec<Rc<Cell<Size>>>>>;
+type SpotFn = Rc<dyn Fn(Point) -> Spot>;
+
+struct LineCache {
+    source: Rc<str>,
+    lines: Rc<Vec<Range<usize>>>,
+    room: Rc<Cell<f32>>,
+    spot: SpotFn,
+}
 
 // Number, top and height of the first line that `wanted` takes, or of the last line.
 fn find_line(sizes: &Sizes, wanted: impl Fn(usize, f32) -> bool) -> (usize, f32, f32) {
@@ -41,7 +60,8 @@ fn find_line(sizes: &Sizes, wanted: impl Fn(usize, f32) -> bool) -> (usize, f32,
 pub fn line_ranges_into(source: &str, out: &mut Vec<Range<usize>>) {
     out.clear();
     if out.capacity() == 0 {
-        out.reserve((source.len() / 32).max(8));
+        let line_count = source.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        out.reserve(line_count.max(8));
     }
     let mut start = 0;
     for line in source.split('\n') {
@@ -49,6 +69,28 @@ pub fn line_ranges_into(source: &str, out: &mut Vec<Range<usize>>) {
         out.push(start..end);
         start = end + 1;
     }
+}
+
+/// Formats `<tag>:<one_based_line>` into `out` reusing `out`'s buffer.
+pub fn line_tag_into(tag: &str, one_based_line: usize, out: &mut String) {
+    out.clear();
+    let need = tag.len() + 1 + 20;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    out.push_str(tag);
+    out.push(':');
+    push_u64(out, one_based_line as u64);
+}
+
+/// Formats a 1-based line number string into `out` reusing `out`'s buffer.
+pub fn line_number_into(one_based_line: usize, out: &mut String) {
+    out.clear();
+    if let Some(&s) = one_based_line.checked_sub(1).and_then(|i| SMALL_LINE_NUMBERS.get(i)) {
+        out.push_str(s);
+        return;
+    }
+    push_u64(out, one_based_line as u64);
 }
 
 // Bytes of each line without its line end.
@@ -76,18 +118,53 @@ pub fn TextPage(
     let mouse = remember(|| Rc::new(TextMouse::default())).with(Rc::clone);
     let sizes = remember(Sizes::default).with(Rc::clone);
     let seen = remember(|| Rc::new(Cell::new(Seen::default()))).with(Rc::clone);
-    let line_cache = remember(|| RefCell::new((Rc::<str>::from(""), Rc::new(Vec::<Range<usize>>::new()))));
+    let line_cache = remember(|| RefCell::new(Option::<LineCache>::None));
+    let tag_rc: Rc<str> = Rc::from(tag);
     BoxWithConstraints(modifier.background(palette().content), move |place| {
         let edit = edit.map(|edit| edit.within(&source));
-        let (source_rc, lines) = line_cache.with(|cell| {
-            let mut cached = cell.borrow_mut();
-            if &*cached.0 != source.as_str() || cached.1.is_empty() {
-                cached.0 = Rc::from(source.as_str());
+        let room = place.max_width().0 - 2.0 * space::M - NUMBER_W;
+        let (source_rc, lines, spot) = line_cache.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let rebuild = slot
+                .as_ref()
+                .is_none_or(|c| &*c.source != source.as_str() || c.lines.is_empty());
+            if rebuild {
+                let source_rc: Rc<str> = Rc::from(source.as_str());
                 let mut ranges = Vec::new();
                 line_ranges_into(&source, &mut ranges);
-                cached.1 = Rc::new(ranges);
+                let lines = Rc::new(ranges);
+                let room_cell = Rc::new(Cell::new(room));
+                let spot: SpotFn = {
+                    let (text_rc, found, measured, room_ref) = (
+                        Rc::clone(&source_rc),
+                        Rc::clone(&lines),
+                        Rc::clone(&sizes),
+                        Rc::clone(&room_cell),
+                    );
+                    Rc::new(move |at| {
+                        let (index, top, _) = find_line(&measured, |_, bottom| at.y < bottom);
+                        let line = &text_rc[found[index].clone()];
+                        let at = Point { x: at.x - space::M - NUMBER_W, y: at.y - top - LINE_PAD };
+                        let style = code(Color::WHITE, size::BODY);
+                        let layout = prepare_text_layout(
+                            &AnnotatedString::from(line),
+                            &style,
+                            TextLayoutOptions::default(),
+                            Some(room_ref.get()),
+                        );
+                        Spot::in_layout(line, &layout, at).after(found[index].start)
+                    })
+                };
+                *slot = Some(LineCache {
+                    source: source_rc,
+                    lines,
+                    room: room_cell,
+                    spot,
+                });
             }
-            (Rc::clone(&cached.0), Rc::clone(&cached.1))
+            let cached = slot.as_ref().expect("line_cache populated");
+            cached.room.set(room);
+            (Rc::clone(&cached.source), Rc::clone(&cached.lines), Rc::clone(&cached.spot))
         });
         sizes.borrow_mut().resize_with(lines.len(), Rc::default);
         if mouse.has_put(edit, seen.get().edit) {
@@ -95,40 +172,24 @@ pub fn TextPage(
         } else {
             follow(&lines, &sizes, scroll, place.max_height().0, &seen, edit);
         }
-        let room = place.max_width().0 - 2.0 * space::M - NUMBER_W;
-        let (text_rc, found, measured) = (Rc::clone(&source_rc), Rc::clone(&lines), Rc::clone(&sizes));
-        mouse.show(Shown {
-            text: String::from(&*source_rc),
-            edit,
-            spot: Box::new(move |at| {
-                let (index, top, _) = find_line(&measured, |_, bottom| at.y < bottom);
-                let line = &text_rc[found[index].clone()];
-                let at = Point { x: at.x - space::M - NUMBER_W, y: at.y - top - LINE_PAD };
-                let style = code(Color::WHITE, size::BODY);
-                let layout = prepare_text_layout(&AnnotatedString::from(line), &style, TextLayoutOptions::default(), Some(room));
-                Spot::in_layout(line, &layout, at).after(found[index].start)
-            }),
-            on_edit: on_edit.clone(),
-        });
+        mouse.show_shared(Rc::clone(&source_rc), edit, spot, on_edit.clone());
         let (source_rc, mouse, sizes) = (Rc::clone(&source_rc), Rc::clone(&mouse), Rc::clone(&sizes));
-        let (tag, ink, on_edit) = (tag.clone(), Rc::clone(&ink), on_edit.clone());
+        let (tag_rc, ink, on_edit) = (Rc::clone(&tag_rc), Rc::clone(&ink), on_edit.clone());
         Column(
             Modifier::empty().fill_max_size().vertical_scroll(scroll, false).padding_symmetric(0.0, space::S),
             ColumnSpec::default(),
             move || {
                 let (source_rc, lines, sizes) = (Rc::clone(&source_rc), Rc::clone(&lines), Rc::clone(&sizes));
-                let (tag, ink, on_edit, taken) = (tag.clone(), Rc::clone(&ink), on_edit.clone(), Rc::clone(&mouse));
+                let (tag_rc, ink, on_edit, taken) = (Rc::clone(&tag_rc), Rc::clone(&ink), on_edit.clone(), Rc::clone(&mouse));
                 Column(Modifier::empty().fill_max_width().then(mouse.modifier()), ColumnSpec::default(), move || {
                     let measured_sizes = sizes.borrow();
                     for (index, range) in lines.iter().enumerate() {
                         let line = &source_rc[range.clone()];
                         let (mouse, on_edit, size) = (Rc::clone(&taken), on_edit.clone(), Rc::clone(&measured_sizes[index]));
                         let end = TextEdit::at(&source_rc, range.end);
-                        let mut line_tag = String::with_capacity(tag.len() + 8);
-                        line_tag.push_str(&tag);
-                        line_tag.push(':');
-                        push_u64(&mut line_tag, (index + 1) as u64);
-                        CodeLine(line_tag, index, range.start, line.into(), edit, caret, ink(line), size, move || {
+                        let mut line_tag = String::new();
+                        line_tag_into(&tag_rc, index + 1, &mut line_tag);
+                        CodeLine(line_tag, index, range.start, range.end, Rc::clone(&source_rc), edit, caret, ink(line), size, move || {
                             // The keyboard pressed this line. The mouse put the cursor already.
                             if !mouse.end_press() {
                                 on_edit.run(Some(end));
@@ -183,7 +244,8 @@ fn CodeLine(
     tag: String,
     index: usize,
     start: usize,
-    line: String,
+    end: usize,
+    source: Rc<str>,
     edit: Option<TextEdit>,
     caret: bool,
     ink: Color,
@@ -191,13 +253,12 @@ fn CodeLine(
     on_key: impl Fn() + 'static,
 ) {
     let p = palette();
-    let end = start + line.len();
     let cursor = edit.map(|edit| edit.cursor()).filter(|at| (start..=end).contains(at));
     let here = cursor.is_some();
     let selected = edit.map_or(0..0, |edit| edit.selection());
-    let selected = selected.start.clamp(start, end) - start..selected.end.clamp(start, end) - start;
+    let sel_start = selected.start.clamp(start, end) - start;
+    let sel_end = selected.end.clamp(start, end) - start;
     let cursor = cursor.filter(|_| caret).map(|at| at - start);
-    let shown = if line.is_empty() { String::from(" ") } else { line };
     Button(
         Modifier::empty()
             .fill_max_width()
@@ -208,13 +269,22 @@ fn CodeLine(
         ButtonSpec::default(),
         on_key,
         move || {
-            let (shown, selected) = (shown.clone(), selected.clone());
+            let source = Rc::clone(&source);
             Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
                 let number = if here { p.label } else { p.label_tertiary };
-                let mut line_num = String::with_capacity(6);
-                push_u64(&mut line_num, (index + 1) as u64);
-                Text(line_num, Modifier::empty().width(NUMBER_W), code(number, size::CAPTION));
-                CursorText(shown.clone(), selected.clone(), cursor, false, Modifier::empty(), code(ink, size::BODY));
+                if let Some(&static_num) = SMALL_LINE_NUMBERS.get(index) {
+                    Text(static_num, Modifier::empty().width(NUMBER_W), code(number, size::CAPTION));
+                } else {
+                    let mut line_num = String::new();
+                    line_number_into(index + 1, &mut line_num);
+                    Text(line_num, Modifier::empty().width(NUMBER_W), code(number, size::CAPTION));
+                }
+                let line = &source[start..end];
+                if line.is_empty() {
+                    CursorText(" ".into(), sel_start..sel_end, cursor, false, Modifier::empty(), code(ink, size::BODY));
+                } else {
+                    CursorText(String::from(line), sel_start..sel_end, cursor, false, Modifier::empty(), code(ink, size::BODY));
+                }
             });
         },
     );

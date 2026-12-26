@@ -5,6 +5,7 @@ use std::rc::Rc;
 use cranpose::prelude::*;
 
 use crate::controls::{Action, ButtonKind, EmptyState, IconButton, Label, PushButton, Separator};
+use crate::files::push_u64;
 use crate::icons::{AppIcon, AppIconView, Symbol};
 use crate::shell::{RoundSymbol, text_width};
 use crate::theme::{metric, palette, radius, size, space, strong, text};
@@ -14,6 +15,23 @@ const ICON: f32 = 32.0;
 const PICTURE: f32 = 44.0;
 const BANNER_LINES: usize = 3;
 const LIST_LINES: usize = 8;
+
+/// Formats `<prefix><id>` into `out` reusing `out`'s buffer without `std::fmt`.
+pub fn notice_tag_into(prefix: &str, id: u64, out: &mut String) {
+    out.clear();
+    let need = prefix.len() + 20;
+    if out.capacity() < need {
+        out.reserve(need - out.capacity());
+    }
+    out.push_str(prefix);
+    push_u64(out, id);
+}
+
+fn notice_tag(prefix: &str, id: u64) -> String {
+    let mut out = String::new();
+    notice_tag_into(prefix, id, &mut out);
+    out
+}
 
 // A banner of the desktop shows its whole text. A program cannot cover the screen with a long one.
 fn banner_lines(notice: &NoticeText) -> usize {
@@ -38,26 +56,53 @@ pub struct NoticeText {
     pub show_files: Option<Action>,
 }
 
+#[derive(Clone)]
+enum NoticeRef {
+    Single(Rc<NoticeText>),
+    Panel(Rc<[NoticeText]>, usize),
+}
+
+impl PartialEq for NoticeRef {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) if Rc::ptr_eq(a, b) => true,
+            (Self::Panel(a, i), Self::Panel(b, j)) if i == j && Rc::ptr_eq(a, b) => true,
+            _ => self.get() == other.get(),
+        }
+    }
+}
+
+impl NoticeRef {
+    fn get(&self) -> &NoticeText {
+        match self {
+            Self::Single(n) => n,
+            Self::Panel(list, i) => &list[*i],
+        }
+    }
+}
+
 #[composable]
-fn NoticeBody(notice: Rc<NoticeText>, lines: usize) {
+fn NoticeBody(notice_ref: NoticeRef, lines: usize) {
     Row(
         Modifier::empty().fill_max_width().padding_symmetric(space::M, 10.0),
         RowSpec::default().horizontal_arrangement(LinearArrangement::spaced_by(space::M)),
         move || {
-            let notice = Rc::clone(&notice);
+            let notice = notice_ref.get();
             if notice.own {
                 RoundSymbol(Symbol::Info, true, ICON);
             } else {
                 AppIconView(AppIcon::Letter(notice.name.clone()), ICON, String::new());
             }
-            let col_notice = Rc::clone(&notice);
+            let col_ref = notice_ref.clone();
             Column(
                 Modifier::empty().weight(1.0),
                 ColumnSpec::default().vertical_arrangement(LinearArrangement::spaced_by(2.0)),
                 move || {
                     let p = palette();
-                    let row_notice = Rc::clone(&col_notice);
+                    let col_notice = col_ref.get();
+                    let row_ref = col_ref.clone();
                     Row(Modifier::empty().fill_max_width(), RowSpec::default(), move || {
+                        let row_notice = row_ref.get();
                         Label(row_notice.name.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty().weight(1.0));
                         Label(row_notice.time.clone(), text(p.label_secondary, size::CAPTION), Modifier::empty());
                     });
@@ -76,9 +121,9 @@ fn NoticeBody(notice: Rc<NoticeText>, lines: usize) {
                         );
                     }
                     if let Some(show) = col_notice.show_files.clone() {
-                        let id = col_notice.id;
+                        let tag = notice_tag("notice:files:", col_notice.id);
                         Spacer(Modifier::empty().height(space::XS));
-                        PushButton(format!("notice:files:{id}"), "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
+                        PushButton(tag, "Show in Files".into(), ButtonKind::Normal, true, move || show.run());
                     }
                 },
             );
@@ -99,14 +144,14 @@ fn NoticeBody(notice: Rc<NoticeText>, lines: usize) {
 
 // A message that a click can open.
 #[composable]
-fn NoticeButton(tag: String, notice: Rc<NoticeText>, lines: usize, modifier: Modifier) {
+fn NoticeButton(tag: String, notice_ref: NoticeRef, lines: usize, modifier: Modifier) {
     let modifier = modifier.fill_max_width().test_tag(tag);
-    match notice.open.clone() {
+    match notice_ref.get().open.clone() {
         Some(open) => {
-            Button(modifier, ButtonSpec::default(), move || open.run(), move || NoticeBody(Rc::clone(&notice), lines));
+            Button(modifier, ButtonSpec::default(), move || open.run(), move || NoticeBody(notice_ref.clone(), lines));
         }
         None => {
-            Box(modifier, BoxSpec::default(), move || NoticeBody(Rc::clone(&notice), lines));
+            Box(modifier, BoxSpec::default(), move || NoticeBody(notice_ref.clone(), lines));
         }
     }
 }
@@ -115,12 +160,16 @@ fn NoticeButton(tag: String, notice: Rc<NoticeText>, lines: usize, modifier: Mod
 pub fn banner_height(notice: &NoticeText) -> f32 {
     let picture = if notice.picture.is_some() { PICTURE + space::M } else { 0.0 };
     let width = WIDTH - 2.0 * space::M - ICON - space::M - picture - metric::CONTROL_H;
-    let wrapped: usize = notice
-        .text
-        .lines()
-        .map(|line| (text_width(line, size::BODY) / width) as usize + 1)
-        .sum();
-    let lines = wrapped.min(banner_lines(notice)) + usize::from(!notice.title.is_empty());
+    let cap = banner_lines(notice);
+    let mut wrapped = 0usize;
+    for line in notice.text.lines() {
+        wrapped += (text_width(line, size::BODY) / width) as usize + 1;
+        if wrapped >= cap {
+            wrapped = cap;
+            break;
+        }
+    }
+    let lines = wrapped + usize::from(!notice.title.is_empty());
     let button = if notice.show_files.is_some() { metric::CONTROL_H + space::XS + 4.0 } else { 0.0 };
     let text = 38.0 + 18.0 * lines as f32 + button;
     text.max(20.0 + picture)
@@ -133,8 +182,13 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
     Row(Modifier::empty().fill_max_size(), RowSpec::default(), move || {
         let id = notice.id;
         let hide = hide.clone();
-        NoticeButton(format!("notice:banner:{id}"), Rc::clone(&notice), banner_lines(&notice), Modifier::empty().weight(1.0));
-        IconButton(format!("notice:hide:{id}"), "Hide".into(), Symbol::Close, false, true, move || hide.run());
+        NoticeButton(
+            notice_tag("notice:banner:", id),
+            NoticeRef::Single(Rc::clone(&notice)),
+            banner_lines(&notice),
+            Modifier::empty().weight(1.0),
+        );
+        IconButton(notice_tag("notice:hide:", id), "Hide".into(), Symbol::Close, false, true, move || hide.run());
     });
 }
 
@@ -142,7 +196,7 @@ pub fn NoticeBanner(notice: NoticeText, hide: Action) {
 #[composable]
 pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
     let scroll = remember(|| ScrollState::new(0.0)).with(|s| *s);
-    let notices: Rc<[Rc<NoticeText>]> = notices.into_iter().map(Rc::new).collect();
+    let notices: Rc<[NoticeText]> = Rc::from(notices);
     Column(Modifier::empty().fill_max_size(), ColumnSpec::default(), move || {
         let clear = clear.clone();
         let any = !notices.is_empty();
@@ -168,8 +222,8 @@ pub fn NoticePanel(notices: Vec<NoticeText>, clear: Action) {
                         if at > 0 {
                             Separator(space::M);
                         }
-                        let tag = format!("notice:{}", notice.id);
-                        NoticeButton(tag, Rc::clone(notice), LIST_LINES, Modifier::empty());
+                        let tag = notice_tag("notice:", notice.id);
+                        NoticeButton(tag, NoticeRef::Panel(Rc::clone(&notices), at), LIST_LINES, Modifier::empty());
                     }
                 },
             );

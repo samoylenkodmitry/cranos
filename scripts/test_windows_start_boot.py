@@ -527,7 +527,7 @@ def beside_linux(guest: Guest, port: int, disk: int, seconds: int) -> None:
         assert time.monotonic() - begin < seconds, "Windows was not ready"
         state = guest.call("/vm/uefi/status")
         if len(times) < 8 and prepares(state):
-            assert state["own_core"], "Windows takes the time of the desktop"
+            assert state["in_pool"], "Windows takes the time of the desktop"
             times.append(open_linux())
             say(f"{time.monotonic() - begin:6.1f} s first picture after {times[-1][0]:.2f} s, Windows had {times[-1][1]} exits and {times[-1][2]} reads")
         time.sleep(8)
@@ -674,7 +674,7 @@ def main() -> None:
     args.add_argument("--password", action="store_true", help="with --power-off: set a password, so the next start is locked")
     args.add_argument("--store", type=int, default=4096, help="with --power-off: the size of the store on the disk in MiB")
     args.add_argument("--memory", type=int, default=20480, help="the memory of the emulator in MiB")
-    args.add_argument("--cpus", type=int, help="the cores of the emulator. Windows gets a core of its own from the fifth core on")
+    args.add_argument("--cpus", type=int, help="the cores of the emulator. With one core the desktop core runs Windows")
     args.add_argument("--seconds", type=int, default=1500)
     args.add_argument("--quiet", type=int, default=60, help="how many seconds a started Windows gets to finish its work")
     args = args.parse_args()

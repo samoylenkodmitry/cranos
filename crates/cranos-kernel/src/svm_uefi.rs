@@ -17,6 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid_count, _rdtsc};
+use core::cell::UnsafeCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,6 +40,7 @@ use cranos_runtime::page_copies::StartPages;
 use cranos_runtime::pci_passthrough::AccessWidth;
 use cranos_runtime::surface::{BUTTON, Binding, FOCUS, KEY, MOTION, WHEEL};
 use cranos_runtime::time_zone::Zone;
+use cranos_runtime::vcpu_sched::{InitialVcpuState, UEFI_SLOT, YieldOutcome};
 use cranos_runtime::uefi_mmio::{UefiMmioBus, UefiMmioContext, UefiMmioOp, emulate_uefi_mmio};
 use cranos_runtime::virtual_e1000::{
     VIRTUAL_E1000_BAR0_SIZE, VIRTUAL_E1000_GSI, VIRTUAL_E1000_IO_SIZE, VirtualE1000,
@@ -86,10 +88,11 @@ use crate::svm::{
     VMEXIT_XSETBV, XsaveState, handle_guest_xsetbv, probe_host_xsave_avx, rd_u16, rd_u32, rd_u64,
     rdmsr, require_svm_caps, run_vmrun_with_state, wr_u8, wr_u32, wr_u64, write_seg, wrmsr,
 };
+use crate::svm_smp::{PooledGuest, Turn};
 use crate::sync::SpinMutex;
 use crate::vm_snapshot_store::system::Missing;
 use crate::win_agent_host::{WinAgentHost, WinAgentTelemetry};
-use crate::{cpu, kprintln, live_window, mem, own_core};
+use crate::{cpu, kprintln, live_window, mem, own_core, svm_smp};
 use device_events::*;
 
 mod device_events;
@@ -111,6 +114,8 @@ const INTERCEPT_VINTR: u32 = 1 << 4;
 const BASE_MISC1_INTERCEPTS: u32 =
     (1 << 0) | (1 << 1) | (1 << 18) | (1 << 24) | (1 << 27) | (1 << 28) | (1 << 31);
 const SLICE_BUDGET_NS: u64 = 4_000_000; // 4 ms cooperative slice so desktop stays 60+ fps
+/// A key or a packet for the guest wakes no core, so the guest looks for them after this time.
+const LONGEST_REST_NS: u64 = 1_000_000;
 const SLICE_MAX_EXITS: u32 = 2048; // Hard exit cap per cooperative slice (never starve Core 0)
 const FB_PRESENT_INTERVAL_NS: u64 = 16_666_667; // 60 Hz desktop window refresh
 const NET_RX_POLL_INTERVAL_NS: u64 = 250_000; // 4 kHz active-loop RX poll; HLT/refill polls immediately
@@ -132,8 +137,8 @@ pub fn resolve_default_firmware_path() -> Option<&'static str> {
 }
 
 static UEFI_RUNNING: AtomicBool = AtomicBool::new(false);
-/// The guest runs on a core of its own.
-static UEFI_OWN_CORE: AtomicBool = AtomicBool::new(false);
+/// The cores of the pool run the guest, not the desktop core.
+static UEFI_IN_POOL: AtomicBool = AtomicBool::new(false);
 static UEFI_AGENT_MODE: AtomicBool = AtomicBool::new(false);
 static UEFI_STOP_REQ: AtomicBool = AtomicBool::new(false);
 static UEFI_GRACEFUL_SHUTDOWN_REQ: AtomicBool = AtomicBool::new(false);
@@ -226,7 +231,7 @@ pub fn is_running() -> bool {
 
 /// The desktop core runs the guest, so it must not sleep.
 pub fn is_on_desktop_core() -> bool {
-    is_running() && !UEFI_OWN_CORE.load(Ordering::Acquire)
+    is_running() && !UEFI_IN_POOL.load(Ordering::Acquire)
 }
 
 /// CranOS starts a Windows for its copy. It shows nothing and takes no program.
@@ -415,7 +420,7 @@ pub fn spawn_background(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     ))
 }
 
-/// Advances the guest by one step of 4 ms, or serves the guest on its own core.
+/// Does the work of the desktop core for the guest. Without a pool it also runs the guest for a step of 4 ms.
 pub fn poll() {
     own_core::serve_calls();
     let mut task = UEFI_BG_TASK.lock().take();
@@ -696,7 +701,8 @@ pub fn status_json() -> String {
     });
     let mut out = serde_json::json!({
         "running": running || st.running,
-        "own_core": UEFI_OWN_CORE.load(Ordering::Acquire),
+        "in_pool": UEFI_IN_POOL.load(Ordering::Acquire),
+        "core_waits": svm_smp::core_waits_json(UEFI_SLOT),
         "firmware": st.firmware,
         "disk": st.disk,
         "mem_mib": st.mem_mib,
@@ -911,6 +917,8 @@ impl Drop for SvmEferGuard {
 /// `XSAVEOPT64` and `XSAVE64` need an address on a line of 64 bytes.
 #[repr(C, align(64))]
 struct Processor {
+    /// The last core and the number of the address space there.
+    place: Option<(u32, u32)>,
     host_xs: XsaveState,
     guest_xs: XsaveState,
     regs: GuestRegs,
@@ -926,6 +934,20 @@ struct Processor {
     hlt: VcpuHltController,
     /// The moves of guest memory after which this processor forgot its old addresses.
     flushed_moves: u64,
+}
+
+impl Processor {
+    /// Before a slice. The core can still have addresses from an earlier turn, and they can be old.
+    unsafe fn come_to(&mut self, core: &mut Turn) {
+        let place = Some((core.apic_id, core.asid));
+        if core::mem::take(&mut core.flush) || self.place != place {
+            unsafe {
+                wr_u32(self.vmcb, VMCB_GUEST_ASID, core.asid);
+                wr_u8(self.vmcb, VMCB_TLB_CONTROL, 1);
+            }
+            self.place = place;
+        }
+    }
 }
 
 /// One start of a guest, from the firmware or from the copy until a reset or the end.
@@ -2616,7 +2638,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
     };
     // A new copy comes from a start of its own, also when an early one is there.
     let found = if cfg.role == Role::Preparation { Ok(None) } else { stored::find(&fw_bytes, &disk, ram_bytes, &cfg) };
-    let (mut copy, copy_refused) = match found {
+    let (copy, copy_refused) = match found {
         Ok(copy) => (copy, String::new()),
         Err(why) => {
             kprintln!("[uefi] starts the firmware, the stored guest does not fit: {why}");
@@ -2686,7 +2708,7 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         .flatten();
     let mut net_recovery = GuestNetRecovery::new(DEFAULT_NET_RECOVERY_INTERVAL_NS);
     net_recovery.note_initial(start_ns, net_lease.is_some());
-    let mut guest = Guest {
+    let guest = Guest {
         fw_path,
         fw_bytes,
         disk,
@@ -2753,45 +2775,153 @@ async fn boot_uefi_vm_http(cfg: UefiVmLaunchConfig) -> Result<String, String> {
         cfg: &cfg,
     };
 
-    let rest = own_core::Rest::new();
-    let work = async {
-        let _efer_guard = unsafe { SvmEferGuard::enable(pages.hsave_pa) };
-        UEFI_OWN_CORE.store(!crate::core_tls::is_bsp(), Ordering::Release);
-        loop {
+    let guest = PooledRun {
+        run: UnsafeCell::new(Run { guest, copy, now: None, result: None }),
+        stop: AtomicBool::new(false),
+        ended: AtomicBool::new(false),
+    };
+    match svm_smp::Attached::new(UEFI_SLOT, &[InitialVcpuState::Runnable], &guest) {
+        Ok(place) => {
+            let _in_pool = InPool::new();
+            while !guest.ended.load(Ordering::Acquire) {
+                let _ = svm_smp::reap_drained_workers();
+                // Nobody sees the work of a preparation, so the programs go first.
+                place.set_background(cfg.role == Role::Preparation && !crate::win_agent_host::is_waited_for());
+                cranos_runtime::checkpoint().await;
+            }
+        }
+        Err(why) => {
+            kprintln!("[uefi] the desktop core runs the guest: {why}");
+            let _efer_guard = unsafe { SvmEferGuard::enable(pages.hsave_pa) };
+            let mut core = Turn {
+                worker: None,
+                apic_id: crate::smp::bsp_apic_id(),
+                hsave_pa: pages.hsave_pa,
+                host_vmcb_pa: pages.host_vmcb_pa,
+                asid: 1,
+                flush: true,
+            };
+            // SAFETY: no core of the pool has this guest.
+            while !matches!(unsafe { &mut *guest.run.get() }.step(&mut core), Slice::Ended) {
+                cranos_runtime::checkpoint().await;
+            }
+        }
+    }
+    guest.run.into_inner().result.expect("the guest ends with a result")
+}
+
+/// The pool has the guest. `/vm/uefi/status` shows it.
+struct InPool;
+
+impl InPool {
+    fn new() -> Self {
+        UEFI_IN_POOL.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for InPool {
+    fn drop(&mut self) {
+        UEFI_IN_POOL.store(false, Ordering::Release);
+    }
+}
+
+/// The whole life of a guest, from the first start to the end after its last reset.
+struct Run<'a> {
+    guest: Guest<'a>,
+    copy: Option<Arc<stored::StoredGuest>>,
+    now: Option<(Boot, Box<Processor>)>,
+    result: Option<Result<String, String>>,
+}
+
+impl Run<'_> {
+    /// Goes on with the guest. The core of the guest also starts and closes it, because this takes long.
+    /// [`Slice::Ended`] comes with the result.
+    fn step(&mut self, core: &mut Turn) -> Slice {
+        let result = match self.go_on(core) {
+            Ok(Slice::Ended) => {
+                let (boot, processor) = self.now.as_mut().expect("the end follows a start");
+                Ok(self.guest.end(boot, processor))
+            }
+            Ok(slice) => return slice,
+            Err(why) => Err(why),
+        };
+        self.now = None;
+        self.result = Some(result);
+        Slice::Ended
+    }
+
+    fn go_on(&mut self, core: &mut Turn) -> Result<Slice, String> {
+        if self.now.is_none() {
             // A container of a stored guest goes on from the copy. A reset inside it starts the firmware.
-            let (mut boot, mut processor) = guest.start(copy.take())?;
-            loop {
-                match run_slice(&mut guest, &mut boot, &mut processor)? {
-                    Slice::Preempted => cranos_runtime::checkpoint().await,
-                    Slice::Rest { until_ns } => rest.until(until_ns).await,
-                    Slice::Ended => break,
+            self.now = Some(self.guest.start(self.copy.take())?);
+        }
+        let (boot, processor) = self.now.as_mut().expect("the guest has a start");
+        let slice = run_slice(&mut self.guest, boot, processor, core)?;
+        if let (Slice::Ended, Some(source)) = (&slice, boot.reset_req) {
+            self.guest.reset(boot, processor, source);
+            // The next start takes the same amount of memory, so this one gives it back before.
+            self.now = None;
+            self.guest.yielded_ns = Some(cpu::now_nanos());
+            return Ok(Slice::Preempted);
+        }
+        Ok(slice)
+    }
+}
+
+/// A guest for the pool. The pool runs its one processor on one core at a time, so nobody else uses `run`
+/// before `ended`.
+struct PooledRun<'a> {
+    run: UnsafeCell<Run<'a>>,
+    stop: AtomicBool,
+    ended: AtomicBool,
+}
+
+// SAFETY: see the comment of the type.
+unsafe impl Sync for PooledRun<'_> {}
+
+impl PooledGuest for PooledRun<'_> {
+    fn run(&self, _vcpu_id: usize, turn: &mut Turn) -> YieldOutcome {
+        // SAFETY: see the comment of the type.
+        let run = unsafe { &mut *self.run.get() };
+        while !self.stop.load(Ordering::Acquire) {
+            match run.step(turn) {
+                Slice::Preempted if turn.must_leave(u64::MAX) => {
+                    // A preparation has a time limit. The time without a core does not count.
+                    run.guest.stood_ns = Some(cpu::now_nanos());
+                    return YieldOutcome::Preempted;
+                }
+                Slice::Preempted => {}
+                Slice::Rest { until_ns } => {
+                    let rest_ns = until_ns.saturating_sub(cpu::now_nanos()).min(LONGEST_REST_NS);
+                    let ticks = (u128::from(rest_ns) * u128::from(cpu::tsc_hz()) / 1_000_000_000) as u64;
+                    return YieldOutcome::Halted { deadline_tsc: Some(unsafe { _rdtsc() }.saturating_add(ticks)) };
+                }
+                Slice::Ended => {
+                    self.ended.store(true, Ordering::Release);
+                    crate::smp::wake_bsp();
+                    break;
                 }
             }
-            let Some(source) = boot.reset_req else {
-                return Ok(guest.end(&mut boot, &processor));
-            };
-            guest.reset(&boot, &processor, source);
-            // The next start takes the same amount of memory, so this one gives it back before.
-            drop((processor, boot));
-            guest.yielded_ns = Some(cpu::now_nanos());
-            cranos_runtime::checkpoint().await;
-            guest.go_on();
         }
-    };
-    let result = own_core::run(&rest, work).await;
-    UEFI_OWN_CORE.store(false, Ordering::Release);
-    result
+        YieldOutcome::Exited
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 /// Runs the processor until it rests, until other work must have a turn or until the end of this start.
-fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor) -> Result<Slice, String> {
+fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor, core: &mut Turn) -> Result<Slice, String> {
     let cfg = s.cfg;
     let (vmcb, vm_id, boot_start_ns) = (p.vmcb, b.vm_id, b.boot_start_ns);
-    let (host_vmcb, hsave, base_int_ctl) = (s.pages.host_vmcb_pa, s.pages.hsave_pa, s.base_int_ctl);
+    let base_int_ctl = s.base_int_ctl;
     let (host_xsave, host_ucode_rev, tsc_hz) = (s.host_xsave, s.host_ucode_rev, s.tsc_hz);
     let (flash_gpa, fw_start_off, fw_varstore_len) = (s.flash_gpa, s.fw_start_off, s.fw_varstore_len);
     let (net_binding, win_binding, agent_mode) = (s.net_binding, s.win_binding, cfg.agent_mode);
     let (overlay_id, ram_bytes, deadline_ns) = (s.overlay_id, s.ram_bytes, s.deadline_ns);
+    unsafe { p.come_to(core) };
     s.go_on();
     loop {
         let exits = s.exits;
@@ -3202,11 +3332,14 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor) -> Result<Slice
 
         // Run one VMRUN hardware step (cooperative BSP VMs MUST keep VMCB_CLEAN=0 and SVME=1).
         unsafe {
-            let cur_efer = rdmsr(MSR_EFER);
-            if (cur_efer & EFER_SVME) == 0 {
-                wrmsr(MSR_EFER, cur_efer | EFER_SVME);
+            if core.worker.is_none() {
+                // Another guest of the desktop core can have used its own page before this step.
+                let cur_efer = rdmsr(MSR_EFER);
+                if (cur_efer & EFER_SVME) == 0 {
+                    wrmsr(MSR_EFER, cur_efer | EFER_SVME);
+                }
+                wrmsr(MSR_VM_HSAVE_PA, core.hsave_pa);
             }
-            wrmsr(MSR_VM_HSAVE_PA, hsave);
             wr_u32(vmcb, VMCB_CLEAN, 0);
             // A piece of memory moved from the copy to this container. The old place must not stay in use.
             if npt.cow_fault_count() != p.flushed_moves {
@@ -3218,7 +3351,7 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor) -> Result<Slice
             }
             run_vmrun_with_state(
                 vmcb,
-                host_vmcb,
+                core.host_vmcb_pa,
                 &mut p.regs,
                 &mut p.host_xs,
                 &mut p.guest_xs,
@@ -4691,9 +4824,8 @@ fn run_slice(s: &mut Guest<'_>, b: &mut Boot, p: &mut Processor) -> Result<Slice
         // Cooperative yield every 4 ms OR 2,048 exits so CranOS UI, networking, audio, and CranVR
         // stay responsive even under tight guest spin/MMIO loops.
         let post_ns = cpu::now_nanos();
-        if s.slice_exits >= SLICE_MAX_EXITS
-            || post_ns.saturating_sub(s.slice_start_ns) >= SLICE_BUDGET_NS
-        {
+        let ran_ns = post_ns.saturating_sub(s.slice_start_ns);
+        if s.slice_exits >= SLICE_MAX_EXITS || ran_ns >= SLICE_BUDGET_NS || core.must_leave(ran_ns) {
             s.report(b, p, post_ns, false);
             if s.slice_exits > 0 {
                 crate::power::note_guest_activity(false);
@@ -4811,6 +4943,7 @@ impl Guest<'_> {
         // Tell OVMF to reserve a 64-bit PCI MMIO window without colliding with our RAM.
         fw_cfg_init.add_file("opt/ovmf/X-PciMmio64Mb", b"2048\0".to_vec());
         let mut p = Box::new(Processor {
+            place: None,
             host_xs: XsaveState::reset_default(),
             guest_xs: XsaveState::reset_default(),
             regs: GuestRegs {

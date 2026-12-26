@@ -1,5 +1,6 @@
 use cranos_runtime::vcpu_sched::{
-    InitialVcpuState, PickDecision, PoolScheduler, VcpuKey, YieldOutcome,
+    CoreWaits, InitialVcpuState, MAX_APP_SLOTS, MAX_POOL_SLOTS, PickDecision, PoolScheduler, UEFI_SLOT, VcpuKey,
+    YieldOutcome,
 };
 
 #[test]
@@ -795,4 +796,53 @@ fn background_guest_waking_from_halt_never_preempts_foreground_guest() {
         panic!("expected foreground vCPU");
     };
     assert_eq!(key.slot, 1);
+}
+
+#[test]
+fn the_way_to_a_core_counts_from_the_event_or_the_timer() {
+    let mut sched = PoolScheduler::new(32_768);
+    let ap = sched.add_worker(10).unwrap();
+    let (sleeper, other) = (VcpuKey::new(UEFI_SLOT, 0), VcpuKey::new(1, 0));
+    sched.register_vm(UEFI_SLOT, 1).unwrap();
+    sched.register_vm(1, 1).unwrap();
+    let runs = |sched: &mut PoolScheduler, key, now| {
+        assert!(matches!(sched.pick_next(ap, now), PickDecision::Run { key: k, .. } if k == key));
+    };
+    runs(&mut sched, sleeper, 100);
+    sched.yield_vcpu(ap, sleeper, YieldOutcome::Halted { deadline_tsc: Some(1_000) });
+    runs(&mut sched, other, 200);
+    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits::default(), "the first run follows no event");
+
+    // The only worker is busy until 1300. The timer was due at 1000.
+    sched.yield_vcpu(ap, other, YieldOutcome::Halted { deadline_tsc: None });
+    runs(&mut sched, sleeper, 1_300);
+    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits { count: 1, sum_tsc: 300, longest_tsc: 300 });
+
+    // An event for a processor that runs is no wait. An event for a sleeping one is.
+    sched.wake_vcpu_at(UEFI_SLOT, 0, 1_400);
+    sched.yield_vcpu(ap, sleeper, YieldOutcome::Preempted);
+    runs(&mut sched, sleeper, 1_500);
+    sched.yield_vcpu(ap, sleeper, YieldOutcome::Halted { deadline_tsc: None });
+    assert_eq!(sched.wake_vcpu_at(UEFI_SLOT, 0, 2_000), None, "no worker sleeps");
+    sched.wake_vcpu_at(UEFI_SLOT, 0, 2_050);
+    runs(&mut sched, sleeper, 2_100);
+    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits { count: 2, sum_tsc: 400, longest_tsc: 300 });
+    assert_eq!(sched.core_waits(1), CoreWaits::default());
+
+    // The next guest in the same place begins a new count.
+    sched.yield_vcpu(ap, sleeper, YieldOutcome::Exited);
+    assert!(sched.unregister_vm(UEFI_SLOT));
+    sched.register_vm(UEFI_SLOT, 1).unwrap();
+    assert_eq!(sched.core_waits(UEFI_SLOT), CoreWaits::default());
+}
+
+#[test]
+fn the_uefi_guest_has_a_place_beside_all_linux_guests() {
+    let mut sched = PoolScheduler::new(32_768);
+    for slot in 0..MAX_APP_SLOTS {
+        assert!(sched.register_vm(slot, 1).is_some());
+    }
+    assert!(sched.register_vm(UEFI_SLOT, 1).is_some());
+    assert_eq!(sched.active_vm_count(), MAX_POOL_SLOTS);
+    assert!(sched.register_vm(MAX_POOL_SLOTS, 1).is_none());
 }

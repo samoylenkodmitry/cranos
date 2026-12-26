@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A UEFI guest with a core of its own reads its disk, and the disk needs four seconds for one answer.
+"""A UEFI guest on a core of the pool reads its disk, and the disk needs four seconds for one answer.
 
 The desktop must go on in this time, and the guest must get its data. The host needs KVM with nested AMD SVM.
 """
@@ -34,7 +34,7 @@ def exercise(port, disk):
         "window": True, "background": True, "title": "UEFI"}, timeout=30)
     assert started.get("started"), started
     before = wait("the guest runs", 30, lambda st: st["exits"] > 0 and st)
-    assert before["own_core"], "the guest has no core of its own"
+    assert before["in_pool"], "the desktop core runs the guest"
     assert before["nvme_reads"] == 0, "the guest read its disk before the test was ready"
     disk.hold["read"] = ANSWER_S
     http_json(port, "/desktop/pause", timeout=30)

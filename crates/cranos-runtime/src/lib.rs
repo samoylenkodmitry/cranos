@@ -157,6 +157,7 @@ pub mod interactive;
 pub mod io_qos_scheduler;
 pub mod ioapic;
 pub mod iommu_domain;
+pub mod kernel_aux_hotpath;
 pub mod kernel_guest;
 pub mod kept_memory;
 pub mod keyboard;

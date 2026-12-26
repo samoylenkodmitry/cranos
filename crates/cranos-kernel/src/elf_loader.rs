@@ -8,10 +8,13 @@
 //!   `[SANDBOX_DATA_VA .. +64 KiB)` (`NX` in page tables), zero-filling `p_memsz - p_filesz`.
 //! - Validates `e_entry` falls inside a loaded executable segment before entering Ring 3.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use cranos_runtime::kernel_mmio_snap_tls_hotpath::{
+    Ring3ElfBounds, plan_ring3_elf_segment, write_elf_entry_err_into,
+    write_invalid_hex_byte_err_into, write_ring3_elf_bounds_err_into,
+};
 use cranos_runtime::kernel_policy_tail_hotpath::{DecodeHexError, decode_hex_into};
 
 use crate::sandbox::{
@@ -36,52 +39,37 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
     let mut data_segs = Vec::with_capacity(seg_cap);
     let mut total_code_bytes = 0usize;
     let mut entry_va: Option<u64> = None;
-    let pie_code_base = SANDBOX_CODE_ENTRY_VA;
-    let code_limit = SANDBOX_EXIT_STUB_VA + (SANDBOX_CODE_SIZE as u64);
-    let data_limit = SANDBOX_DATA_VA + (SANDBOX_DATA_SIZE as u64);
+    let bounds = Ring3ElfBounds {
+        exit_stub_va: SANDBOX_EXIT_STUB_VA,
+        code_entry_va: SANDBOX_CODE_ENTRY_VA,
+        code_size: SANDBOX_CODE_SIZE,
+        data_va: SANDBOX_DATA_VA,
+        data_size: SANDBOX_DATA_SIZE,
+    };
 
     for segment in image.segments {
-        let i = segment.index;
-        let p_offset = segment.file;
-        let p_filesz = segment.file_len;
-        let p_vaddr = segment.start;
-        let p_memsz = segment.len;
+        let mapped = plan_ring3_elf_segment(
+            segment.index,
+            segment.executable,
+            image.dynamic,
+            segment.start,
+            segment.len,
+            raw_entry,
+            &bounds,
+        )
+        .map_err(|err| {
+            let mut msg = String::new();
+            write_ring3_elf_bounds_err_into(&mut msg, &err);
+            msg
+        })?;
         if segment.executable {
-            let mapped_va = if image.dynamic && p_vaddr < (SANDBOX_CODE_SIZE as u64) {
-                pie_code_base.saturating_add(p_vaddr)
-            } else {
-                p_vaddr
-            };
-            if mapped_va < SANDBOX_CODE_ENTRY_VA
-                || mapped_va.saturating_add(p_memsz as u64) > code_limit
-            {
-                return Err(format!(
-                    "PT_LOAD[{}] exec {:#x}+{} outside Ring-3 code region [{:#x}..{:#x})",
-                    i, mapped_va, p_memsz, SANDBOX_CODE_ENTRY_VA, code_limit
-                ));
-            }
-            let dst_off = (mapped_va - SANDBOX_EXIT_STUB_VA) as usize;
-            code_segs.push((p_offset, p_filesz, dst_off, p_memsz));
-            total_code_bytes = total_code_bytes.saturating_add(p_memsz);
-            if raw_entry >= p_vaddr && raw_entry < p_vaddr.saturating_add(p_memsz as u64) {
-                entry_va = Some(mapped_va + (raw_entry - p_vaddr));
+            code_segs.push((segment.file, segment.file_len, mapped.dst_off, segment.len));
+            total_code_bytes = total_code_bytes.saturating_add(segment.len);
+            if let Some(resolved) = mapped.resolved_entry_va {
+                entry_va = Some(resolved);
             }
         } else {
-            let mapped_va = if image.dynamic && p_vaddr < (SANDBOX_DATA_SIZE as u64) {
-                SANDBOX_DATA_VA.saturating_add(p_vaddr)
-            } else {
-                p_vaddr
-            };
-            if mapped_va < SANDBOX_DATA_VA
-                || mapped_va.saturating_add(p_memsz as u64) > data_limit
-            {
-                return Err(format!(
-                    "PT_LOAD[{}] data {:#x}+{} outside Ring-3 NX data region [{:#x}..{:#x})",
-                    i, mapped_va, p_memsz, SANDBOX_DATA_VA, data_limit
-                ));
-            }
-            let dst_off = (mapped_va - SANDBOX_DATA_VA) as usize;
-            data_segs.push((p_offset, p_filesz, dst_off, p_memsz));
+            data_segs.push((segment.file, segment.file_len, mapped.dst_off, segment.len));
         }
     }
 
@@ -89,7 +77,9 @@ pub fn parse_and_validate(elf: &[u8]) -> Result<LoadedElfPlan, String> {
         return Err(String::from("ELF64 has no executable PT_LOAD segment"));
     }
     let entry_va = entry_va.ok_or_else(|| {
-        format!("ELF64 e_entry {:#x} is outside executable PT_LOAD segments", raw_entry)
+        let mut msg = String::new();
+        write_elf_entry_err_into(&mut msg, raw_entry);
+        msg
     })?;
     Ok(LoadedElfPlan {
         entry_va,
@@ -117,7 +107,11 @@ pub fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     decode_hex_into(hex, &mut out).map_err(|err| match err {
         DecodeHexError::OddLength => String::from("odd hex length"),
-        DecodeHexError::InvalidByte(c) => format!("invalid hex byte '{:#x}'", c),
+        DecodeHexError::InvalidByte(c) => {
+            let mut msg = String::new();
+            write_invalid_hex_byte_err_into(&mut msg, c);
+            msg
+        }
     })?;
     Ok(out)
 }

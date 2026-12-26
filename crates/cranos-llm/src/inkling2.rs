@@ -8,10 +8,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::gguf::{GgmlType, GgufFile};
-use crate::math::{f32_exp, f32_ln, f32_sqrt, f32_tanh, sigmoid, situ};
+use crate::math::{
+    apply_loop_control_gate, axpy_f32_slice, f32_exp, f32_ln, f32_sqrt, rms_norm_in_place,
+    rms_norm_unit_in_place, rms_norm_unit_into, scale_in_place, sigmoid, sigmoid_mul_in_place,
+    situ_into, softmax_in_place, softmax_with_sink_in_place, sum_sq_slice, tanh_softcap_in_place,
+};
 use crate::model::ParallelRunner;
 use crate::quant::{
-    QuantInput, SimdCaps, axpy_f16_vec, dequantize_row, dot_f16_vec, dot_f32_vec,
+    QuantInput, SimdCaps, axpy_f16_vec_group4, dequantize_row, dot_f16_vec_group4, dot_f32_vec,
     f32_to_f16_slice, matmul_batch_row_range_ptr, matvec_row_range, needs_q8_0, needs_q8_k,
 };
 
@@ -620,10 +624,28 @@ impl<'a> Inkling2Model<'a> {
             let attn_q_clip = load_f32_flat(gguf, &format!("blk.{i}.attn_q_clip.weight"))?;
             let attn_rel_clip = load_f32_flat(gguf, &format!("blk.{i}.attn_rel_clip.weight"))?;
             let attn_rel_bias = load_f32_flat(gguf, &format!("blk.{i}.attn_rel_bias.weight"))?;
-            let attn_k_conv = load_f32_flat(gguf, &format!("blk.{i}.attn_k_conv.weight"))?;
-            let attn_v_conv = load_f32_flat(gguf, &format!("blk.{i}.attn_v_conv.weight"))?;
-            let attn_post_conv = load_f32_flat(gguf, &format!("blk.{i}.attn_post_conv.weight"))?;
-            let ffn_post_conv = load_f32_flat(gguf, &format!("blk.{i}.ffn_post_conv.weight"))?;
+            let attn_k_conv_raw = load_f32_flat(gguf, &format!("blk.{i}.attn_k_conv.weight"))?;
+            let attn_v_conv_raw = load_f32_flat(gguf, &format!("blk.{i}.attn_v_conv.weight"))?;
+            let attn_post_conv_raw =
+                load_f32_flat(gguf, &format!("blk.{i}.attn_post_conv.weight"))?;
+            let ffn_post_conv_raw = load_f32_flat(gguf, &format!("blk.{i}.ffn_post_conv.weight"))?;
+            let kv_dim_i = n_kv_heads[i] * head_dim;
+            let (attn_k_conv, attn_v_conv, attn_post_conv, ffn_post_conv) =
+                if shortconv_l_cache == 4 {
+                    (
+                        transpose_conv4_weights(&attn_k_conv_raw, kv_dim_i),
+                        transpose_conv4_weights(&attn_v_conv_raw, kv_dim_i),
+                        transpose_conv4_weights(&attn_post_conv_raw, embed_dim),
+                        transpose_conv4_weights(&ffn_post_conv_raw, embed_dim),
+                    )
+                } else {
+                    (
+                        attn_k_conv_raw,
+                        attn_v_conv_raw,
+                        attn_post_conv_raw,
+                        ffn_post_conv_raw,
+                    )
+                };
             let attn_res_query = if i > 0 {
                 Some(load_f32_flat(gguf, &format!("blk.{i}.attn_res_query.weight"))?)
             } else {
@@ -791,6 +813,7 @@ impl<'a> Inkling2Model<'a> {
         b: usize,
         q_in: &mut [QuantInput],
         types: &[GgmlType],
+        caps: SimdCaps,
     ) {
         let mut want_q8_0 = false;
         let mut want_q8_k = false;
@@ -808,7 +831,7 @@ impl<'a> Inkling2Model<'a> {
                 q_in[t].prepare_q8_0(x);
             }
             if want_q8_k {
-                q_in[t].prepare_q8_k(x);
+                q_in[t].prepare_q8_k_fast(x, caps);
             }
         }
     }
@@ -914,7 +937,7 @@ impl<'a> Inkling2Model<'a> {
             let emb_row = &self.token_embd.data[tok * emb_stride..(tok + 1) * emb_stride];
             let dst = &mut state.cur[t * embed_dim..(t + 1) * embed_dim];
             dequantize_row(self.token_embd.ty, emb_row, dst);
-            rms_norm_in_place(dst, &self.token_embd_norm, eps);
+            rms_norm_in_place(dst, &self.token_embd_norm, eps, self.caps);
 
             let ratio = ((base_pos + t + 1) as f32) / (self.config.log_scale_floor as f32);
             if ratio > 1.0 {
@@ -1301,6 +1324,7 @@ impl<'a> Inkling2Model<'a> {
                         &mut state.inputs[j][t * embed_dim..(t + 1) * embed_dim],
                         norm_w,
                         eps,
+                        self.caps,
                     );
                 }
             }
@@ -1316,6 +1340,7 @@ impl<'a> Inkling2Model<'a> {
                         &mut state.inputs[j][t * embed_dim..(t + 1) * embed_dim],
                         norms[j],
                         eps,
+                        self.caps,
                     );
                 }
             }
@@ -1335,6 +1360,7 @@ impl<'a> Inkling2Model<'a> {
                 layer.wk.ty,
                 layer.wv.ty,
             ],
+            self.caps,
         );
         if !shared_inp {
             let k_ty = [
@@ -1345,8 +1371,22 @@ impl<'a> Inkling2Model<'a> {
                 layer.wv.ty,
                 layer.attn_v_conv_proj.map(|m| m.ty).unwrap_or(GgmlType::F32),
             ];
-            Self::prepare_batch_quant(&state.inputs[1], embed_dim, b, &mut state.quant_in[1], &k_ty);
-            Self::prepare_batch_quant(&state.inputs[2], embed_dim, b, &mut state.quant_in[2], &v_ty);
+            Self::prepare_batch_quant(
+                &state.inputs[1],
+                embed_dim,
+                b,
+                &mut state.quant_in[1],
+                &k_ty,
+                self.caps,
+            );
+            Self::prepare_batch_quant(
+                &state.inputs[2],
+                embed_dim,
+                b,
+                &mut state.quant_in[2],
+                &v_ty,
+                self.caps,
+            );
         }
 
         // Fused single-barrier projection for Q, K, V, R, gate, sink, (dyn_k, dyn_v)
@@ -1409,17 +1449,18 @@ impl<'a> Inkling2Model<'a> {
                     Some(&layer.attn_q_clip[s..s + head_dim]),
                     qk_clip,
                     tau_t,
+                    self.caps,
                 );
             }
             let k_tok = &mut state.k[t * kv_dim..(t + 1) * kv_dim];
             for h in 0..n_head_kv {
                 let s = h * head_dim;
-                clip_head_in_place(&mut k_tok[s..s + head_dim], None, qk_clip, 1.0);
+                clip_head_in_place(&mut k_tok[s..s + head_dim], None, qk_clip, 1.0, self.caps);
             }
             let v_tok = &mut state.v[t * kv_dim..(t + 1) * kv_dim];
             for h in 0..n_head_kv {
                 let s = h * head_dim;
-                rms_norm_unit_in_place(&mut v_tok[s..s + head_dim], eps);
+                rms_norm_unit_in_place(&mut v_tok[s..s + head_dim], eps, self.caps);
             }
             let r_tok = &mut state.r[t * n_head * n_rel..(t + 1) * n_head * n_rel];
             for h in 0..n_head {
@@ -1429,6 +1470,7 @@ impl<'a> Inkling2Model<'a> {
                     Some(&layer.attn_rel_clip[s..s + n_rel]),
                     rel_clip,
                     tau_t,
+                    self.caps,
                 );
             }
 
@@ -1439,8 +1481,9 @@ impl<'a> Inkling2Model<'a> {
             f32_to_f16_slice(v_tok, &mut state.v_cache[kv_off..kv_off + kv_dim], self.caps);
         }
 
-        // Grouped-Query Attention with Relative Bias + Per-Query Sinks + Output Gate
-        let kv_group = n_head / n_head_kv;
+        // Grouped-Query Attention with Relative Bias + Per-Query Sinks + Output Gate.
+        // Group up to 4 query heads sharing each KV head to cut K/V cache bandwidth up to 4x.
+        let kv_group = (n_head / n_head_kv).max(1);
         let attn_scale = 1.0 / f32_sqrt(head_dim as f32);
         let n_swa = self.config.n_swa;
         let n_extent = layer.n_extent;
@@ -1455,15 +1498,23 @@ impl<'a> Inkling2Model<'a> {
         let scores_addr = state.scores.as_mut_ptr() as usize;
         let max_seq = state.max_seq_len;
         let caps = self.caps;
-        let total_jobs = b * n_head;
+        let workers = runner.worker_count().max(1);
+        let group_max = ((b * n_head) / workers).clamp(1, 4).min(kv_group);
+        let sub_per_kv = kv_group.div_ceil(group_max);
+        let groups_per_tok = n_head_kv * sub_per_kv;
+        let total_jobs = b * groups_per_tok;
 
         let attn_work = |wid: usize, total: usize| {
-            let jobs_per = (total_jobs + total - 1) / total;
-            let j_start = (wid * jobs_per).min(total_jobs);
-            let j_end = (j_start + jobs_per).min(total_jobs);
-            for job in j_start..j_end {
-                let t = job / n_head;
-                let h = job % n_head;
+            let mut job = wid;
+            while job < total_jobs {
+                let t = job / groups_per_tok;
+                let g_idx = job % groups_per_tok;
+                let kv_h = g_idx / sub_per_kv;
+                let sub = g_idx % sub_per_kv;
+                let h_start = kv_h * kv_group + sub * group_max;
+                let h_end = (h_start + group_max).min((kv_h + 1) * kv_group);
+                let g_cnt = h_end - h_start;
+
                 let pos_q = base_pos + t;
                 let start_k = if is_swa {
                     (pos_q + 1).saturating_sub(n_swa)
@@ -1471,75 +1522,110 @@ impl<'a> Inkling2Model<'a> {
                     0
                 };
                 let span = pos_q - start_k + 1;
+                let kv_h_off = kv_h * head_dim;
 
-                let qh = &q_all[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                let rh = &r_all[t * n_head * n_rel + h * n_rel..t * n_head * n_rel + (h + 1) * n_rel];
-                let sink_h = sinks_all[t * n_head + h];
-                let kv_h_off = (h / kv_group) * head_dim;
+                let mut q_arr: [&[f32]; 4] = [&[]; 4];
+                let mut r_arr: [&[f32]; 4] = [&[]; 4];
+                let mut sink_arr = [0.0f32; 4];
+                let mut sc_ptrs = [core::ptr::null_mut::<f32>(); 4];
+                for g in 0..g_cnt {
+                    let h = h_start + g;
+                    q_arr[g] = &q_all[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+                    r_arr[g] =
+                        &r_all[t * n_head * n_rel + h * n_rel..t * n_head * n_rel + (h + 1) * n_rel];
+                    sink_arr[g] = sinks_all[t * n_head + h];
+                    sc_ptrs[g] = unsafe { (scores_addr as *mut f32).add((t * n_head + h) * max_seq) };
+                }
+                let q_group = &q_arr[..g_cnt];
 
-                let scores = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        (scores_addr as *mut f32).add(job * max_seq),
-                        span,
-                    )
-                };
-
-                let mut max_s = sink_h;
                 for i in 0..span {
                     let pos_k = start_k + i;
                     let dist = pos_q - pos_k;
                     let kv_idx = if is_swa { pos_k % slot_cap } else { pos_k };
-                    let kh = &k_slot[kv_idx * kv_dim + kv_h_off..kv_idx * kv_dim + kv_h_off + head_dim];
-                    let rel = if dist < n_extent {
-                        dot_f32_vec(&rel_bias[dist * n_rel..(dist + 1) * n_rel], rh, caps)
+                    let kh =
+                        &k_slot[kv_idx * kv_dim + kv_h_off..kv_idx * kv_dim + kv_h_off + head_dim];
+                    let mut dots = [0.0f32; 4];
+                    dot_f16_vec_group4(kh, q_group, &mut dots, caps);
+                    let rel_row = if dist < n_extent {
+                        Some(&rel_bias[dist * n_rel..(dist + 1) * n_rel])
                     } else {
-                        0.0
+                        None
                     };
-                    let s = dot_f16_vec(kh, qh, caps) * attn_scale + rel;
-                    scores[i] = s;
-                    if s > max_s {
-                        max_s = s;
+                    for g in 0..g_cnt {
+                        let rel = match rel_row {
+                            Some(rb) => dot_f32_vec(rb, r_arr[g], caps),
+                            None => 0.0,
+                        };
+                        unsafe {
+                            *sc_ptrs[g].add(i) = dots[g] * attn_scale + rel;
+                        }
                     }
                 }
 
-                let mut sum_exp = f32_exp(sink_h - max_s);
-                for i in 0..span {
-                    let e = f32_exp(scores[i] - max_s);
-                    scores[i] = e;
-                    sum_exp += e;
+                for g in 0..g_cnt {
+                    let scores = unsafe { core::slice::from_raw_parts_mut(sc_ptrs[g], span) };
+                    softmax_with_sink_in_place(scores, Some(sink_arr[g]), caps);
                 }
-                let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
 
-                let out_h = unsafe {
+                let out_span = unsafe {
                     core::slice::from_raw_parts_mut(
-                        (attn_out_addr as *mut f32).add(t * q_dim + h * head_dim),
-                        head_dim,
+                        (attn_out_addr as *mut f32).add(t * q_dim + h_start * head_dim),
+                        g_cnt * head_dim,
                     )
                 };
-                out_h.fill(0.0);
+                out_span.fill(0.0);
+                let mut out_storage: [&mut [f32]; 4] = [&mut [], &mut [], &mut [], &mut []];
+                let mut rest = out_span;
+                for slot in out_storage.iter_mut().take(g_cnt) {
+                    let (head, tail) = rest.split_at_mut(head_dim);
+                    *slot = head;
+                    rest = tail;
+                }
+                let out_group = &mut out_storage[..g_cnt];
+
                 for i in 0..span {
-                    let w = scores[i] * inv_sum;
-                    let pos_k = start_k + i;
-                    let kv_idx = if is_swa { pos_k % slot_cap } else { pos_k };
-                    let vh = &v_slot[kv_idx * kv_dim + kv_h_off..kv_idx * kv_dim + kv_h_off + head_dim];
-                    axpy_f16_vec(out_h, vh, w, caps);
+                    let mut w = [0.0f32; 4];
+                    let mut any_nz = false;
+                    for g in 0..g_cnt {
+                        let wg = unsafe { *sc_ptrs[g].add(i) };
+                        w[g] = wg;
+                        if wg != 0.0 {
+                            any_nz = true;
+                        }
+                    }
+                    if any_nz {
+                        let pos_k = start_k + i;
+                        let kv_idx = if is_swa { pos_k % slot_cap } else { pos_k };
+                        let vh = &v_slot
+                            [kv_idx * kv_dim + kv_h_off..kv_idx * kv_dim + kv_h_off + head_dim];
+                        axpy_f16_vec_group4(out_group, vh, &w, caps);
+                    }
                 }
 
-                let gh = &gate_all[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
-                for d in 0..head_dim {
-                    out_h[d] *= sigmoid(gh[d]);
+                for g in 0..g_cnt {
+                    let h = h_start + g;
+                    let gh = &gate_all[t * q_dim + h * head_dim..t * q_dim + (h + 1) * head_dim];
+                    sigmoid_mul_in_place(out_group[g], gh, caps);
                 }
+                job += total;
             }
         };
 
-        if (base_pos + b >= 8 || b > 1) && runner.worker_count() > 1 {
+        if (base_pos + b >= 8 || b > 1) && workers > 1 {
             runner.run_parallel(&attn_work);
         } else {
             attn_work(0, 1);
         }
 
         // Attention output projection `wo @ attn_out` + post-conv
-        Self::prepare_batch_quant(&state.attn_out, q_dim, b, &mut state.quant_in[0], &[layer.wo.ty]);
+        Self::prepare_batch_quant(
+            &state.attn_out,
+            q_dim,
+            b,
+            &mut state.quant_in[0],
+            &[layer.wo.ty],
+            self.caps,
+        );
         self.matmul_batch_parallel(
             layer.wo,
             &state.attn_out,
@@ -1612,6 +1698,7 @@ impl<'a> Inkling2Model<'a> {
                 &mut state.inputs[0][t * embed_dim..(t + 1) * embed_dim],
                 &layer.ffn_norm,
                 eps,
+                self.caps,
             );
         }
 
@@ -1779,6 +1866,7 @@ impl<'a> Inkling2Model<'a> {
             b,
             &mut state.quant_in[0],
             &[router_w.ty],
+            caps,
         );
 
         if workers > 1 && n_expert >= 64 {
@@ -1874,6 +1962,7 @@ impl<'a> Inkling2Model<'a> {
             b,
             &mut state.quant_in[0],
             &[layer.ffn_gate_up_exps.ty],
+            caps,
         );
 
         // 2a. Fast single-token path: 2 barriers total across all k_used experts!
@@ -1934,9 +2023,7 @@ impl<'a> Inkling2Model<'a> {
                                 step,
                             )
                         };
-                        for i in 0..step {
-                            dst[i] = situ(gate_tmp[i], up_tmp[i], beta, lb);
-                        }
+                        situ_into(&gate_tmp[..step], &up_tmp[..step], dst, beta, lb, caps);
                         r += step;
                     }
                     pos = k * n_ff + r_end;
@@ -1953,7 +2040,7 @@ impl<'a> Inkling2Model<'a> {
                     state.exp_quant_in[k].prepare_q8_0(h);
                 }
                 if want_q8_k {
-                    state.exp_quant_in[k].prepare_q8_k(h);
+                    state.exp_quant_in[k].prepare_q8_k_fast(h, caps);
                 }
             }
 
@@ -1994,9 +2081,7 @@ impl<'a> Inkling2Model<'a> {
                             &mut tmp[..step],
                             caps,
                         );
-                        for i in 0..step {
-                            dst[(r - s) + i] += wk * tmp[i];
-                        }
+                        axpy_f32_slice(&mut dst[r - s..r - s + step], &tmp[..step], wk, caps);
                         r += step;
                     }
                 }
@@ -2118,9 +2203,7 @@ impl<'a> Inkling2Model<'a> {
                         };
                         let gs = &gate_tmp[i * step..i * step + step];
                         let us = &up_tmp[i * step..i * step + step];
-                        for j in 0..step {
-                            dst[j] = situ(gs[j], us[j], beta, lb);
-                        }
+                        situ_into(gs, us, dst, beta, lb, caps);
                     }
                     r += step;
                 }
@@ -2140,7 +2223,7 @@ impl<'a> Inkling2Model<'a> {
                     state.exp_quant_in[slot].prepare_q8_0(h);
                 }
                 if want_q8_k {
-                    state.exp_quant_in[slot].prepare_q8_k(h);
+                    state.exp_quant_in[slot].prepare_q8_k_fast(h, caps);
                 }
             }
         }
@@ -2212,9 +2295,7 @@ impl<'a> Inkling2Model<'a> {
                             )
                         };
                         let src = &dn_tmp[i * step..i * step + step];
-                        for j in 0..step {
-                            dst[j] += wt * src[j];
-                        }
+                        axpy_f32_slice(dst, src, wt, caps);
                     }
                     r += step;
                 }
@@ -2261,6 +2342,7 @@ impl<'a> Inkling2Model<'a> {
                 &mut state.inputs[0][t * embed_dim..(t + 1) * embed_dim],
                 &self.output_norm,
                 eps,
+                self.caps,
             );
         }
 
@@ -2277,6 +2359,7 @@ impl<'a> Inkling2Model<'a> {
             count,
             &mut state.quant_in[0],
             &[self.output.ty],
+            self.caps,
         );
 
         let dst_all = if into_ref {
@@ -2297,64 +2380,39 @@ impl<'a> Inkling2Model<'a> {
 
         let cap = self.config.final_logit_softcapping;
         if cap != 0.0 {
-            let inv_cap = 1.0 / cap;
-            for v in dst_slice.iter_mut() {
-                *v = cap * f32_tanh(*v * inv_cap);
-            }
+            tanh_softcap_in_place(dst_slice, cap, self.caps);
         }
     }
 }
 
-#[inline]
-fn rms_norm_in_place(x: &mut [f32], weight: &[f32], eps: f32) {
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
+fn transpose_conv4_weights(raw: &[f32], n_channels: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; 4 * n_channels];
+    for c in 0..n_channels {
+        let base = c * 4;
+        out[c] = raw[base];
+        out[n_channels + c] = raw[base + 1];
+        out[2 * n_channels + c] = raw[base + 2];
+        out[3 * n_channels + c] = raw[base + 3];
     }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        x[i] = x[i] * scale * weight[i];
-    }
+    out
 }
 
 #[inline]
-fn rms_norm_unit_in_place(x: &mut [f32], eps: f32) {
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
-    }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for v in x.iter_mut() {
-        *v *= scale;
-    }
-}
-
-#[inline]
-fn rms_norm_unit_into(x: &[f32], eps: f32, out: &mut [f32]) {
-    let mut ss = 0.0f32;
-    for &v in x {
-        ss += v * v;
-    }
-    let scale = 1.0 / f32_sqrt(ss / (x.len() as f32) + eps);
-    for i in 0..x.len() {
-        out[i] = x[i] * scale;
-    }
-}
-
-#[inline]
-fn clip_head_in_place(x: &mut [f32], scale_opt: Option<&[f32]>, threshold: f32, mul_after: f32) {
-    let mut ss = 0.0f32;
-    if let Some(sc) = scale_opt {
-        for i in 0..x.len() {
-            let v = x[i] * sc[i];
-            x[i] = v;
-            ss += v * v;
+fn clip_head_in_place(
+    x: &mut [f32],
+    scale_opt: Option<&[f32]>,
+    threshold: f32,
+    mul_after: f32,
+    caps: SimdCaps,
+) {
+    let ss = if let Some(sc) = scale_opt {
+        for (v, &s) in x.iter_mut().zip(sc.iter()) {
+            *v *= s;
         }
+        sum_sq_slice(x, caps)
     } else {
-        for &v in x.iter() {
-            ss += v * v;
-        }
-    }
+        sum_sq_slice(x, caps)
+    };
     let norm = f32_sqrt(ss);
     let factor = if norm > threshold {
         (threshold / norm) * mul_after
@@ -2362,13 +2420,11 @@ fn clip_head_in_place(x: &mut [f32], scale_opt: Option<&[f32]>, threshold: f32, 
         mul_after
     };
     if factor != 1.0 {
-        for v in x.iter_mut() {
-            *v *= factor;
-        }
+        scale_in_place(x, factor, caps);
     }
 }
 
-/// Depth attention `mix(blocks, cur, query)` writing 1 query output into `out`.
+// Depth attention `mix(blocks, cur, query)` writing 1 query output into `out`.
 fn mix_single_into(
     blocks: &[Vec<f32>],
     cur: &[f32],
@@ -2389,43 +2445,31 @@ fn mix_single_into(
                 &blk[t * embed_dim..(t + 1) * embed_dim],
                 1e-6,
                 &mut norm_buf[bi * embed_dim..(bi + 1) * embed_dim],
+                caps,
             );
         }
         rms_norm_unit_into(
             &cur[t * embed_dim..(t + 1) * embed_dim],
             1e-6,
             &mut norm_buf[blocks.len() * embed_dim..(blocks.len() + 1) * embed_dim],
+            caps,
         );
 
-        let mut max_s = f32::NEG_INFINITY;
         for s in 0..n_states {
             let st = &norm_buf[s * embed_dim..(s + 1) * embed_dim];
-            let sc = dot_f32_vec(st, &query[..embed_dim], caps) * inv_sqrt_d;
-            scores[s] = sc;
-            if sc > max_s {
-                max_s = sc;
-            }
+            scores[s] = dot_f32_vec(st, &query[..embed_dim], caps) * inv_sqrt_d;
         }
-        let mut sum_e = 0.0f32;
-        for s in 0..n_states {
-            let e = f32_exp(scores[s] - max_s);
-            scores[s] = e;
-            sum_e += e;
-        }
-        let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+        softmax_in_place(&mut scores[..n_states], caps);
         let dst = &mut out[t * embed_dim..(t + 1) * embed_dim];
         dst.fill(0.0);
         for s in 0..n_states {
-            let w = scores[s] * inv;
             let st = &norm_buf[s * embed_dim..(s + 1) * embed_dim];
-            for d in 0..embed_dim {
-                dst[d] += w * st[d];
-            }
+            axpy_f32_slice(dst, st, scores[s], caps);
         }
     }
 }
 
-/// Depth attention `mix(blocks, cur, query)` writing `n_queries` outputs into `out[0..n_queries]`.
+// Depth attention `mix(blocks, cur, query)` writing `n_queries` outputs into `out[0..n_queries]`.
 fn mix_into_array<const N: usize>(
     blocks: &[Vec<f32>],
     cur: &[f32],
@@ -2447,46 +2491,34 @@ fn mix_into_array<const N: usize>(
                 &blk[t * embed_dim..(t + 1) * embed_dim],
                 1e-6,
                 &mut norm_buf[bi * embed_dim..(bi + 1) * embed_dim],
+                caps,
             );
         }
         rms_norm_unit_into(
             &cur[t * embed_dim..(t + 1) * embed_dim],
             1e-6,
             &mut norm_buf[blocks.len() * embed_dim..(blocks.len() + 1) * embed_dim],
+            caps,
         );
 
         for q in 0..n_queries {
             let qv = &query[q * embed_dim..(q + 1) * embed_dim];
-            let mut max_s = f32::NEG_INFINITY;
             for s in 0..n_states {
                 let st = &norm_buf[s * embed_dim..(s + 1) * embed_dim];
-                let sc = dot_f32_vec(st, qv, caps) * inv_sqrt_d;
-                scores[s] = sc;
-                if sc > max_s {
-                    max_s = sc;
-                }
+                scores[s] = dot_f32_vec(st, qv, caps) * inv_sqrt_d;
             }
-            let mut sum_e = 0.0f32;
-            for s in 0..n_states {
-                let e = f32_exp(scores[s] - max_s);
-                scores[s] = e;
-                sum_e += e;
-            }
-            let inv = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
+            softmax_in_place(&mut scores[..n_states], caps);
             let dst = &mut out[q][t * embed_dim..(t + 1) * embed_dim];
             dst.fill(0.0);
             for s in 0..n_states {
-                let w = scores[s] * inv;
                 let st = &norm_buf[s * embed_dim..(s + 1) * embed_dim];
-                for d in 0..embed_dim {
-                    dst[d] += w * st[d];
-                }
+                axpy_f32_slice(dst, st, scores[s], caps);
             }
         }
     }
 }
 
-/// Cross-pass loop controller: `(1 - forget) * cur + gain * message`.
+// Cross-pass loop controller: `(1 - forget) * cur + gain * message`.
 #[allow(clippy::too_many_arguments)]
 fn apply_control(
     cur: &mut [f32],
@@ -2511,8 +2543,8 @@ fn apply_control(
     for t in 0..b {
         let c_t = &mut cur[t * embed_dim..(t + 1) * embed_dim];
         let m_t = &message[t * embed_dim..(t + 1) * embed_dim];
-        rms_norm_unit_into(c_t, 1e-6, &mut cat[..embed_dim]);
-        rms_norm_unit_into(m_t, 1e-6, &mut cat[embed_dim..2 * embed_dim]);
+        rms_norm_unit_into(c_t, 1e-6, &mut cat[..embed_dim], caps);
+        rms_norm_unit_into(m_t, 1e-6, &mut cat[embed_dim..2 * embed_dim], caps);
 
         let workers = runner.worker_count().max(1);
         if workers > 1 && rank >= 32 {
@@ -2607,16 +2639,13 @@ fn apply_control(
             );
         }
 
-        for d in 0..embed_dim {
-            let g = f32_tanh(gain[d]);
-            let f = f32_tanh(forget[d]);
-            c_t[d] = (c_t[d] - f * c_t[d]) + g * m_t[d];
-        }
+        apply_loop_control_gate(c_t, m_t, &gain[..embed_dim], &forget[..embed_dim], caps);
     }
 }
 
-/// Causal depthwise short convolution with residual + optional per-head dynamic taps.
-/// Updates `conv_state` in place and writes per-token snapshots when `save_snaps` is true.
+// Causal depthwise short convolution with residual + optional per-head dynamic taps.
+// For `n_conv == 4`, uses contiguous SoA layout `[tap][channel]` for weights and `[lag][channel]`
+// for history so every channel loop auto-vectorizes cleanly with zero gather/scatter.
 #[allow(clippy::too_many_arguments)]
 fn convolve_batch(
     buf: &mut [f32],
@@ -2644,28 +2673,24 @@ fn convolve_batch(
         let tok_buf = &mut buf[t * n_channels..(t + 1) * n_channels];
         let snap_base = t * conv_total_len + base_off;
         if n_conv == 4 {
+            let w0 = &weight[0..n_channels];
+            let w1 = &weight[n_channels..2 * n_channels];
+            let w2 = &weight[2 * n_channels..3 * n_channels];
+            let w3 = &weight[3 * n_channels..4 * n_channels];
+            let state_slice = &mut conv_state[base_off..base_off + 3 * n_channels];
+            let (h0, rest) = state_slice.split_at_mut(n_channels);
+            let (h1, h2) = rest.split_at_mut(n_channels);
             match dynamic {
                 None => {
                     for c in 0..n_channels {
                         let cur_v = tok_buf[c];
-                        let ho = base_off + c * 3;
-                        let h0 = conv_state[ho];
-                        let h1 = conv_state[ho + 1];
-                        let h2 = conv_state[ho + 2];
-                        let wo = c * 4;
-                        let out = h0 * weight[wo]
-                            + h1 * weight[wo + 1]
-                            + h2 * weight[wo + 2]
-                            + cur_v * weight[wo + 3];
-                        conv_state[ho] = h1;
-                        conv_state[ho + 1] = h2;
-                        conv_state[ho + 2] = cur_v;
-                        if save_snaps {
-                            let so = snap_base + c * 3;
-                            conv_snaps[so] = h1;
-                            conv_snaps[so + 1] = h2;
-                            conv_snaps[so + 2] = cur_v;
-                        }
+                        let s0 = h0[c];
+                        let s1 = h1[c];
+                        let s2 = h2[c];
+                        let out = s0 * w0[c] + s1 * w1[c] + s2 * w2[c] + cur_v * w3[c];
+                        h0[c] = s1;
+                        h1[c] = s2;
+                        h2[c] = cur_v;
                         tok_buf[c] = (cur_v + out) * inv_sqrt;
                     }
                 }
@@ -2679,29 +2704,22 @@ fn convolve_batch(
                         let c0 = h * head_dim;
                         for c in c0..c0 + head_dim {
                             let cur_v = tok_buf[c];
-                            let ho = base_off + c * 3;
-                            let h0 = conv_state[ho];
-                            let h1 = conv_state[ho + 1];
-                            let h2 = conv_state[ho + 2];
-                            let wo = c * 4;
-                            let mut out = h0 * weight[wo]
-                                + h1 * weight[wo + 1]
-                                + h2 * weight[wo + 2]
-                                + cur_v * weight[wo + 3];
-                            out += cur_v * d0 + h2 * d1 + h1 * d2 + h0 * d3;
-                            conv_state[ho] = h1;
-                            conv_state[ho + 1] = h2;
-                            conv_state[ho + 2] = cur_v;
-                            if save_snaps {
-                                let so = snap_base + c * 3;
-                                conv_snaps[so] = h1;
-                                conv_snaps[so + 1] = h2;
-                                conv_snaps[so + 2] = cur_v;
-                            }
+                            let s0 = h0[c];
+                            let s1 = h1[c];
+                            let s2 = h2[c];
+                            let mut out = s0 * w0[c] + s1 * w1[c] + s2 * w2[c] + cur_v * w3[c];
+                            out += cur_v * d0 + s2 * d1 + s1 * d2 + s0 * d3;
+                            h0[c] = s1;
+                            h1[c] = s2;
+                            h2[c] = cur_v;
                             tok_buf[c] = (cur_v + out) * inv_sqrt;
                         }
                     }
                 }
+            }
+            if save_snaps {
+                conv_snaps[snap_base..snap_base + 3 * n_channels]
+                    .copy_from_slice(&conv_state[base_off..base_off + 3 * n_channels]);
             }
         } else {
             let dyn_t = dynamic.map(|d| &d[t * n_heads * n_conv..(t + 1) * n_heads * n_conv]);

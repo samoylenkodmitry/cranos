@@ -19,8 +19,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-// The writer copies into its page before the server gets the request, so the server holds the only window.
-static struct { char text[64]; size_t size; volatile int held; } *disk;
+// The writer copies into its page before the server gets the request. The server holds the request until `seen`:
+// the reader then has the old text. `reads` counts its requests.
+static struct { char text[64]; size_t size; volatile int writes, reads, seen; } *disk;
 
 static void stop(const char *step) {
     printf("LATE-FAIL %s (%s)\n", step, strerror(errno));
@@ -51,7 +52,7 @@ static void finish(int device, unsigned long long *writer, const struct fuse_wri
     if (!unique) return;
     memcpy(disk->text + held->offset, text, held->size);
     if (disk->size < held->offset + held->size) disk->size = held->offset + held->size;
-    disk->held = *writer = 0;
+    *writer = 0;
     answer(device, unique, 0, &out, sizeof(out));
 }
 
@@ -60,12 +61,12 @@ static void serve(int device) {
     static struct fuse_write_in held;
     unsigned long long writer = 0;
     char text[sizeof(disk->text)];
+    int waits = 0;
     for (;;) {
-        // Linux can hold the page for the writer. The reader then waits for this answer.
-        if (!poll(&(struct pollfd){.fd = device, .events = POLLIN}, 1, 2000)) {
-            finish(device, &writer, &held, text);
-            continue;
-        }
+        int asked = poll(&(struct pollfd){.fd = device, .events = POLLIN}, 1, writer ? 10 : -1);
+        // When Linux holds the page for the writer, the reader waits for this answer. The test then fails after 2 s.
+        if (disk->seen || (!asked && ++waits >= 200)) finish(device, &writer, &held, text);
+        if (!asked) continue;
         ssize_t len = read(device, ask, sizeof(ask));
         if (len < 0 && errno == ENODEV) exit(0);
         check(len < (ssize_t)sizeof(struct fuse_in_header), "a request");
@@ -88,12 +89,13 @@ static void serve(int device) {
             check(held.offset + held.size > sizeof(text), "the size of a write");
             memcpy(text, (char *)body + sizeof(held), held.size);
             writer = in->unique;
-            disk->held = 1;
+            waits = 0;
+            disk->writes++;
         } else if (in->opcode == FUSE_READ) {
             struct fuse_read_in *read_in = body;
             size_t from = read_in->offset < disk->size ? read_in->offset : disk->size;
             answer(device, in->unique, 0, disk->text + from, disk->size - from);
-            finish(device, &writer, &held, text);
+            if (writer && !from) disk->reads++;
         } else if (in->opcode != FUSE_FORGET && in->opcode != FUSE_BATCH_FORGET) {
             answer(device, in->unique, in->opcode == FUSE_RELEASE ? 0 : -ENOSYS, NULL, 0);
         }
@@ -101,14 +103,20 @@ static void serve(int device) {
 }
 
 // A second program opens and reads the file while the write is on its way. The first one keeps its open file.
-static void write_beside_a_reader(int log, int file, off_t at, const char *text, const char *want, const char *step) {
+static void write_beside_a_reader(int log, int file, off_t at, const char *text, const char *old, const char *want,
+                                  const char *step) {
     char seen[64] = "";
+    int writes = disk->writes;
+    disk->reads = disk->seen = 0;
     pid_t writer = fork();
     if (writer == 0) _exit(pwrite(file, text, strlen(text), at) != (ssize_t)strlen(text));
-    while (!disk->held) usleep(1000);
+    while (disk->writes == writes) usleep(1000);
     int other = open("/files/log", O_RDONLY), status = 0;
-    check(other < 0 || pread(other, seen, sizeof(seen), 0) <= 0 || close(other), "the other reader");
+    check(other < 0 || pread(other, seen, sizeof(seen), 0) != (ssize_t)strlen(old) || strcmp(seen, old) || close(other),
+          "the other reader must see the old text");
+    disk->seen = 1;
     check(waitpid(writer, &status, 0) != writer || status, "the writer");
+    check(disk->reads != 1, "one read must come to the server during the write");
     struct stat now;
     memset(seen, 0, sizeof(seen));
     check(fstat(log, &now) || now.st_size != (off_t)strlen(want), "the new size");
@@ -142,8 +150,8 @@ int main(void) {
     // An open drops the pages, so the writer opens the file before the first read.
     int file = open("/files/log", O_WRONLY), log = open("/files/log", O_RDONLY);
     check(file < 0 || log < 0 || pread(log, seen, sizeof(seen), 0) != 6, "the first read");
-    write_beside_a_reader(log, file, 6, "second", "first second", "an append, then the old page");
-    write_beside_a_reader(log, file, 0, "third", "third second", "a change, then the old page");
+    write_beside_a_reader(log, file, 6, "second", "first ", "first second", "an append, then the old page");
+    write_beside_a_reader(log, file, 0, "third", "first second", "third second", "a change, then the old page");
     printf("OLD-PAGE-DONE\n");
     if (getpid() != 1) return 0;
     for (;;) pause();

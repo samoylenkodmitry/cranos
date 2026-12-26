@@ -12,6 +12,9 @@ use cranos_runtime::gpu_hal_arch::{
     ConstantBufferDesc, GSP_RM_VERSION, NVIDIA_VENDOR_ID, QmdV03_00, QmdV03_00Spec,
     VIRTIO_GPU_DEVICE_ID, VIRTIO_VENDOR_ID, all_arch_dispatch_plans, self_check as hal_self_check,
 };
+use cranos_runtime::kernel_core_loop_hotpath::{
+    GpuHalDeviceRow, GpuHalStatusSnapshot, write_gpu_hal_status_json_into,
+};
 
 use crate::nvgpu;
 use crate::nvgpu_exec;
@@ -139,6 +142,16 @@ pub fn pci_probe_virtio_gpu() -> Vec<(u8, u8, u8, u16)> {
     out
 }
 
+fn pci_count_virtio_gpu() -> usize {
+    let mut count = 0usize;
+    scan_pci(|_, _, _, vendor, device| {
+        if vendor == VIRTIO_VENDOR_ID && device == VIRTIO_GPU_DEVICE_ID {
+            count += 1;
+        }
+    });
+    count
+}
+
 /// Scans PCIe buses for NVIDIA display/3D accelerators and reports GSP-RM `570.144` class tables.
 pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
     let mut found = Vec::new();
@@ -168,7 +181,18 @@ pub fn pci_probe_nvidia() -> Vec<GpuDeviceProbe> {
 /// Returns the SM architecture number (e.g. `75`, `86`, `89`) of the first supported PCIe NVIDIA GPU.
 #[cfg_attr(not(feature = "wgpu-custom"), allow(dead_code))]
 pub fn active_nvidia_sm() -> Option<u32> {
-    pci_probe_nvidia().into_iter().find_map(|dev| dev.arch.sm_number())
+    let mut found = None;
+    scan_pci(|bus, dev, func, vendor_id, device_id| {
+        if found.is_some() || vendor_id != NVIDIA_VENDOR_ID {
+            return;
+        }
+        let class_code = (ring0::pci_read32(bus, dev, func, 0x08) >> 24) & 0xFF;
+        if class_code != 0x03 {
+            return;
+        }
+        found = GpuArch::from_pci_device(device_id).sm_number();
+    });
+    found
 }
 
 /// Turing `sm_75` (`TU106M`) HAL backed by `nvgpu` + `nvgpu_exec`.
@@ -264,72 +288,64 @@ pub fn status_json() -> String {
     let hal = TuringGpuHal;
     let devices = hal.probe();
     let telem = hal.telemetry();
-    let mut devs_json = String::from("[");
-    for (i, d) in devices.iter().enumerate() {
-        if i > 0 {
-            devs_json.push(',');
-        }
-        let cls = match d.classes {
-            Some(c) => format!(
-                "{{\"gpfifo\":\"{:#06x}\",\"dma\":\"{:#06x}\",\"compute\":\"{:#06x}\",\"gfx3d\":\"{:#06x}\",\"qmd\":\"v{:02}_{:02}\",\"sass\":\"{:#04x}\"}}",
-                c.gpfifo, c.dma_copy, c.compute, c.graphics_3d, c.qmd_major, c.qmd_minor, c.sass_version
-            ),
-            None => String::from("null"),
-        };
-        devs_json.push_str(&format!(
-            "{{\"pci\":\"{:02x}:{:02x}.{}\",\"vendor\":\"{:#06x}\",\"device\":\"{:#06x}\",\"arch\":\"{}\",\"driver_ready\":{},\"classes\":{}}}",
-            d.bus, d.dev, d.func, d.vendor_id, d.device_id, d.arch.name(), d.compute_driver_ready, cls
-        ));
-    }
-    devs_json.push(']');
-
-    let mut matrix_json = String::from("[");
-    for (i, plan) in all_arch_dispatch_plans().iter().enumerate() {
-        if i > 0 {
-            matrix_json.push(',');
-        }
-        let c = plan.classes;
-        matrix_json.push_str(&format!(
-            "{{\"arch\":\"{}\",\"sm\":{},\"gpfifo\":\"{:#06x}\",\"dma\":\"{:#06x}\",\"compute\":\"{:#06x}\",\"gfx3d\":\"{:#06x}\",\"qmd\":\"v{:02}_{:02}\",\"sass\":\"{:#04x}\",\"pcas_sig\":\"{:#06x}\",\"max_shmem\":{},\"live_silicon\":{}}}",
-            plan.arch.name(),
-            plan.arch.sm_number().unwrap_or(0),
-            c.gpfifo,
-            c.dma_copy,
-            c.compute,
-            c.graphics_3d,
-            c.qmd_major,
-            c.qmd_minor,
-            c.sass_version,
-            plan.pcas_signaling_method,
-            plan.limits.max_shared_mem_bytes,
-            plan.live_silicon_enabled,
-        ));
-    }
-    matrix_json.push(']');
-
-    let check_json = match hal_self_check() {
-        Ok(r) => format!(
-            "{{\"ok\":true,\"sm86_sass\":\"{:#04x}\",\"sm89_sass\":\"{:#04x}\",\"compute_dwords\":{},\"dma_dwords\":{}}}",
-            r.sm86_sass_version,
-            r.sm89_sass_version,
-            r.compute_pushbuf_dwords,
-            r.dma_pushbuf_dwords
-        ),
-        Err(e) => format!("{{\"ok\":false,\"error\":\"{}\"}}", e),
+    let plans = all_arch_dispatch_plans();
+    let check_res = hal_self_check();
+    let check_err = check_res.as_ref().err().map(|e| format!("{e}"));
+    let check_ref = match (&check_res, check_err.as_deref()) {
+        (Ok(report), _) => Ok(report),
+        (Err(_), Some(err)) => Err(err),
+        (Err(_), None) => Err("hal self-check failed"),
     };
-
-    let vgpus = pci_probe_virtio_gpu();
-    format!(
-        "{{\"gsp_rm\":\"{}\",\"ready\":{},\"vram_used_mib\":{},\"vram_free_mib\":{},\"temp_c\":{},\"copy_idle\":{},\"supported_arches\":[\"sm_75\",\"sm_86\",\"sm_89\"],\"virtio_gpu_count\":{},\"arch_matrix\":{},\"hal_self_check\":{},\"devices\":{}}}\n",
-        GSP_RM_VERSION,
-        telem.ready,
-        telem.vram_used_mib,
-        telem.vram_free_mib,
-        telem.temp_c,
-        telem.copy_idle,
-        vgpus.len(),
-        matrix_json,
-        check_json,
-        devs_json
-    )
+    let snap = GpuHalStatusSnapshot {
+        ready: telem.ready,
+        vram_used_mib: telem.vram_used_mib,
+        vram_free_mib: telem.vram_free_mib,
+        temp_c: telem.temp_c,
+        copy_idle: telem.copy_idle,
+        virtio_gpu_count: pci_count_virtio_gpu(),
+    };
+    let mut stack_rows = [GpuHalDeviceRow {
+        bus: 0,
+        dev: 0,
+        func: 0,
+        vendor_id: 0,
+        device_id: 0,
+        arch: GpuArch::Other,
+        classes: None,
+        compute_driver_ready: false,
+    }; 8];
+    let mut overflow_rows = Vec::new();
+    let rows_slice: &[GpuHalDeviceRow] = if devices.len() <= stack_rows.len() {
+        for (dst, d) in stack_rows.iter_mut().zip(devices.iter()) {
+            *dst = GpuHalDeviceRow {
+                bus: d.bus,
+                dev: d.dev,
+                func: d.func,
+                vendor_id: d.vendor_id,
+                device_id: d.device_id,
+                arch: d.arch,
+                classes: d.classes,
+                compute_driver_ready: d.compute_driver_ready,
+            };
+        }
+        &stack_rows[..devices.len()]
+    } else {
+        overflow_rows.reserve(devices.len());
+        for d in &devices {
+            overflow_rows.push(GpuHalDeviceRow {
+                bus: d.bus,
+                dev: d.dev,
+                func: d.func,
+                vendor_id: d.vendor_id,
+                device_id: d.device_id,
+                arch: d.arch,
+                classes: d.classes,
+                compute_driver_ready: d.compute_driver_ready,
+            });
+        }
+        &overflow_rows
+    };
+    let mut out = String::with_capacity(1280 + rows_slice.len() * 224);
+    write_gpu_hal_status_json_into(&mut out, GSP_RM_VERSION, &snap, rows_slice, &plans, check_ref);
+    out
 }

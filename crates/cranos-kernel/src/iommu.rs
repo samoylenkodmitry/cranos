@@ -1614,14 +1614,20 @@ fn claimed_host_pci_bdfs() -> Vec<(u8, u8, u8)> {
         bdfs.push(loc);
     }
     // Protect all NVIDIA GPU slot functions managed by the kernel GPU arbiter / nvgpu.
-    let mut nv_slots = Vec::new();
+    let mut nv_slots = [(0u8, 0u8); 16];
+    let mut nv_count = 0usize;
     for d in pci::devices() {
-        if d.vendor == NVIDIA_VENDOR_ID && !nv_slots.contains(&(d.bus, d.dev)) {
-            nv_slots.push((d.bus, d.dev));
+        if d.vendor == NVIDIA_VENDOR_ID
+            && !nv_slots[..nv_count].contains(&(d.bus, d.dev))
+            && nv_count < nv_slots.len()
+        {
+            nv_slots[nv_count] = (d.bus, d.dev);
+            nv_count += 1;
         }
     }
     for d in pci::devices() {
-        if nv_slots.contains(&(d.bus, d.dev)) && !bdfs.contains(&(d.bus, d.dev, d.func)) {
+        if nv_slots[..nv_count].contains(&(d.bus, d.dev)) && !bdfs.contains(&(d.bus, d.dev, d.func))
+        {
             bdfs.push((d.bus, d.dev, d.func));
         }
     }
@@ -2711,54 +2717,27 @@ pub fn pcie_flr(bus: u8, dev: u8, func: u8) -> Result<FlrResult, String> {
     Ok(res)
 }
 
-fn vtd_info_json(vtd: &VtdInfo) -> String {
-    let units: Vec<String> = vtd
-        .units
-        .iter()
-        .map(|u| {
-            let scopes: Vec<String> = u
-                .drhd
-                .scopes
-                .iter()
-                .map(|s| {
-                    let path: Vec<String> = s
-                        .path
-                        .iter()
-                        .map(|&(d, f)| format!("\"{d:02x}.{f}\""))
-                        .collect();
-                    format!(
-                        "{{\"type\":{},\"enum_id\":{},\"start_bus\":{},\"path\":[{}]}}",
-                        s.scope_type,
-                        s.enum_id,
-                        s.start_bus,
-                        path.join(",")
-                    )
-                })
-                .collect();
-            format!(
-                "{{\"segment\":{},\"register_base\":\"{:#x}\",\"size_bytes\":{},\"include_pci_all\":{},\"ver\":\"{}.{}\",\"cap\":\"{:#x}\",\"ecap\":\"{:#x}\",\"gsts\":\"{:#x}\",\"ndoms\":{},\"sagaw\":\"{:#x}\",\"mgaw\":{},\"qi_sup\":{},\"ir_sup\":{},\"pt_sup\":{},\"translation_enabled\":{},\"scopes\":[{}]}}",
-                u.drhd.segment,
-                u.drhd.register_base,
-                u.drhd.size_bytes,
-                u.drhd.include_pci_all,
-                u.regs.ver_major(),
-                u.regs.ver_minor(),
-                u.regs.cap,
-                u.regs.ecap,
-                u.regs.gsts,
-                u.regs.ndoms(),
-                u.regs.sagaw(),
-                u.regs.mgaw(),
-                u.regs.qi_supported(),
-                u.regs.ir_supported(),
-                u.regs.pt_supported(),
-                u.regs.translation_enabled(),
-                scopes.join(",")
-            )
-        })
-        .collect();
-    format!(
-        "{{\"dmar_len\":{},\"host_addr_width\":{},\"flags\":\"{:#x}\",\"intr_remap\":{},\"x2apic_opt_out\":{},\"rmrr_count\":{},\"other_structures\":{},\"units\":[{}]}}",
+fn write_json_sanitized(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        out.push(if ch == '"' { '\'' } else { ch });
+    }
+}
+
+fn write_active_driver_bdf_json(out: &mut String, active: Option<(u8, u8, u8)>) {
+    use core::fmt::Write;
+    match active {
+        Some((b, d, f)) => {
+            let _ = write!(out, "\"{b:02x}:{d:02x}.{f}\"");
+        }
+        None => out.push_str("null"),
+    }
+}
+
+fn write_vtd_info_json(vtd: &VtdInfo, out: &mut String) {
+    use core::fmt::Write;
+    let _ = write!(
+        out,
+        "{{\"dmar_len\":{},\"host_addr_width\":{},\"flags\":\"{:#x}\",\"intr_remap\":{},\"x2apic_opt_out\":{},\"rmrr_count\":{},\"other_structures\":{},\"units\":[",
         vtd.table.len,
         vtd.table.host_addr_width,
         vtd.table.flags,
@@ -2766,41 +2745,75 @@ fn vtd_info_json(vtd: &VtdInfo) -> String {
         vtd.table.x2apic_opt_out,
         vtd.table.rmrrs.len(),
         vtd.table.other_structures,
-        units.join(",")
-    )
+    );
+    for (ui, u) in vtd.units.iter().enumerate() {
+        if ui > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"segment\":{},\"register_base\":\"{:#x}\",\"size_bytes\":{},\"include_pci_all\":{},\"ver\":\"{}.{}\",\"cap\":\"{:#x}\",\"ecap\":\"{:#x}\",\"gsts\":\"{:#x}\",\"ndoms\":{},\"sagaw\":\"{:#x}\",\"mgaw\":{},\"qi_sup\":{},\"ir_sup\":{},\"pt_sup\":{},\"translation_enabled\":{},\"scopes\":[",
+            u.drhd.segment,
+            u.drhd.register_base,
+            u.drhd.size_bytes,
+            u.drhd.include_pci_all,
+            u.regs.ver_major(),
+            u.regs.ver_minor(),
+            u.regs.cap,
+            u.regs.ecap,
+            u.regs.gsts,
+            u.regs.ndoms(),
+            u.regs.sagaw(),
+            u.regs.mgaw(),
+            u.regs.qi_supported(),
+            u.regs.ir_supported(),
+            u.regs.pt_supported(),
+            u.regs.translation_enabled(),
+        );
+        for (si, s) in u.drhd.scopes.iter().enumerate() {
+            if si > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"type\":{},\"enum_id\":{},\"start_bus\":{},\"path\":[",
+                s.scope_type, s.enum_id, s.start_bus,
+            );
+            for (pi, &(d, f)) in s.path.iter().enumerate() {
+                if pi > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "\"{d:02x}.{f}\"");
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
 }
 
 /// Formats firmware AMD-Vi (`IVRS`) and Intel VT-d (`DMAR`) IOMMU capability state as JSON.
 pub fn status_json() -> String {
+    use core::fmt::Write;
     let quarantined = is_quarantined();
     let busy = is_busy();
     let (msi_active, msi_quarantined) = driver_msi_slot_counts();
-    let active_driver = active_driver_domain_bdf().map_or_else(
-        || String::from("null"),
-        |(b, d, f)| format!("\"{b:02x}:{d:02x}.{f}\""),
-    );
+    let active_driver = active_driver_domain_bdf();
     let amd = probe_ivrs();
     let intel = probe_dmar();
-    let intel_json = intel
-        .as_ref()
-        .map_or_else(|_| String::from("null"), vtd_info_json);
+    let mut out = String::with_capacity(1024);
     match amd {
         Ok(info) => {
-            let funcs: Vec<String> = info
-                .gpu_funcs
-                .iter()
-                .map(|f| {
-                    format!(
-                        "{{\"bdf\":\"{:02x}:{:02x}.{}\",\"devid\":\"{:#06x}\",\"id\":\"{:04x}:{:04x}\",\"flr\":{}}}",
-                        f.bus, f.dev, f.func, f.devid(), f.vendor, f.device, f.flr_supported
-                    )
-                })
-                .collect();
-            format!(
-                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[{}],\"intel_vtd\":{}}}\n",
+            let _ = write!(
+                out,
+                "{{\"ok\":true,\"backend\":\"amd-vi\",\"amd_vi_present\":true,\"intel_vtd_present\":{},\"busy\":{},\"active_driver_bdf\":",
                 intel.is_ok(),
                 busy,
-                active_driver,
+            );
+            write_active_driver_bdf_json(&mut out, active_driver);
+            let _ = write!(
+                out,
+                ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"ivrs_len\":{},\"ivhd_type\":\"{:#04x}\",\"devid\":\"{:#06x}\",\"cap_off\":\"{:#04x}\",\"mmio_base\":\"{:#x}\",\"va_bits\":{},\"pa_bits\":{},\"efr_sup\":{},\"ctrl\":\"{:#x}\",\"status\":\"{:#x}\",\"efr\":\"{:#x}\",\"gpu_funcs\":[",
                 quarantined,
                 msi_active,
                 msi_quarantined,
@@ -2815,33 +2828,62 @@ pub fn status_json() -> String {
                 info.ctrl,
                 info.status,
                 info.efr,
-                funcs.join(","),
-                intel_json
-            )
+            );
+            for (fi, f) in info.gpu_funcs.iter().enumerate() {
+                if fi > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"bdf\":\"{:02x}:{:02x}.{}\",\"devid\":\"{:#06x}\",\"id\":\"{:04x}:{:04x}\",\"flr\":{}}}",
+                    f.bus, f.dev, f.func, f.devid(), f.vendor, f.device, f.flr_supported
+                );
+            }
+            out.push_str("],\"intel_vtd\":");
+            match intel.as_ref() {
+                Ok(vtd) => write_vtd_info_json(vtd, &mut out),
+                Err(_) => out.push_str("null"),
+            }
+            out.push_str("}\n");
         }
         Err(amd_err) => match intel {
-            Ok(_) => format!(
-                "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":{},\"amd_error\":\"{}\"}}\n",
-                busy,
-                active_driver,
-                quarantined,
-                msi_active,
-                msi_quarantined,
-                intel_json,
-                amd_err.replace('"', "'")
-            ),
-            Err(vtd_err) => format!(
-                "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":{},\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":null,\"error\":\"{}; {}\"}}\n",
-                busy,
-                active_driver,
-                quarantined,
-                msi_active,
-                msi_quarantined,
-                amd_err.replace('"', "'"),
-                vtd_err.replace('"', "'")
-            ),
+            Ok(vtd) => {
+                let _ = write!(
+                    out,
+                    "{{\"ok\":true,\"backend\":\"intel-vtd\",\"amd_vi_present\":false,\"intel_vtd_present\":true,\"busy\":{},\"active_driver_bdf\":",
+                    busy,
+                );
+                write_active_driver_bdf_json(&mut out, active_driver);
+                let _ = write!(
+                    out,
+                    ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":",
+                    quarantined, msi_active, msi_quarantined,
+                );
+                write_vtd_info_json(&vtd, &mut out);
+                out.push_str(",\"amd_error\":\"");
+                write_json_sanitized(&mut out, &amd_err);
+                out.push_str("\"}\n");
+            }
+            Err(vtd_err) => {
+                let _ = write!(
+                    out,
+                    "{{\"ok\":false,\"backend\":\"none\",\"amd_vi_present\":false,\"intel_vtd_present\":false,\"busy\":{},\"active_driver_bdf\":",
+                    busy,
+                );
+                write_active_driver_bdf_json(&mut out, active_driver);
+                let _ = write!(
+                    out,
+                    ",\"quarantined\":{},\"driver_msi_active_slots\":{},\"driver_msi_quarantined_slots\":{},\"intel_vtd\":null,\"error\":\"",
+                    quarantined, msi_active, msi_quarantined,
+                );
+                write_json_sanitized(&mut out, &amd_err);
+                out.push_str("; ");
+                write_json_sanitized(&mut out, &vtd_err);
+                out.push_str("\"}\n");
+            }
         },
     }
+    out
 }
 
 fn read_pci_target(bus: u8, dev: u8, func: u8) -> Option<PciDeviceTarget> {
@@ -3292,22 +3334,24 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         && summary.evt_count == 0
         && arena_bytes_after == 0
         && (!reinit_gsp || reinit_ok);
+    use core::fmt::Write;
     let flr_ms = flr.map_or(0, |f| f.elapsed_ms);
     let flr_tp = flr.is_some_and(|f| f.trans_pending_cleared);
-    let flr_id = flr.map_or_else(String::new, |f| format!("{:04x}:{:04x}", f.vendor, f.device));
-    let devids_s: Vec<String> = summary.devids.iter().map(|d| format!("\"{d:#06x}\"")).collect();
-    let evt_s = match summary.first_evt {
-        Some(e) => format!("[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]),
-        None => String::from("null"),
-    };
-    Ok(format!(
-        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[{}],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{},\"evt_count\":{},\"first_evt\":{},\"unload_ms\":{},\"unload\":\"{}\",\"flr_done\":{},\"flr_id\":\"{}\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"{}\",\"arena_bytes_after\":{}}}\n",
-        ok,
-        was_ready,
-        info.mmio_base,
-        summary.domid,
-        summary.mapped_mib,
-        devids_s.join(","),
+    let mut out = String::with_capacity(512);
+    let _ = write!(
+        out,
+        "{{\"ok\":{},\"was_ready\":{},\"mmio_base\":\"{:#x}\",\"domid\":{},\"mapped_mib\":{},\"devids\":[",
+        ok, was_ready, info.mmio_base, summary.domid, summary.mapped_mib,
+    );
+    for (i, d) in summary.devids.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{d:#06x}\"");
+    }
+    let _ = write!(
+        out,
+        "],\"attach_wait_ok\":{},\"detach_wait_ok\":{},\"quiesce_ok\":{},\"flr_attempted\":{},\"flr_ok\":{},\"cmd_restored\":{},\"ram_reusable\":{},\"quarantined\":{},\"evt_count\":{},\"first_evt\":",
         summary.attach_wait_ok,
         summary.detach_wait_ok,
         summary.quiesce_ok,
@@ -3317,19 +3361,25 @@ pub fn handoff_gpu_roundtrip(mem_mib: usize, do_flr: bool, reinit_gsp: bool) -> 
         ram_reusable,
         is_quarantined(),
         summary.evt_count,
-        evt_s,
-        unload_ms,
-        unload_note.replace('"', "'"),
-        flr.is_some(),
-        flr_id,
-        flr_ms,
-        flr_tp,
-        boot0_after_flr,
-        gfw_ok,
-        gfw_ms,
-        reinit_ok,
-        reinit_ms,
-        reinit_note.replace('"', "'"),
-        arena_bytes_after,
-    ))
+    );
+    match summary.first_evt {
+        Some(e) => {
+            let _ = write!(out, "[\"{:#x}\",\"{:#x}\",\"{:#x}\",\"{:#x}\"]", e[0], e[1], e[2], e[3]);
+        }
+        None => out.push_str("null"),
+    }
+    let _ = write!(out, ",\"unload_ms\":{},\"unload\":\"", unload_ms);
+    write_json_sanitized(&mut out, &unload_note);
+    let _ = write!(out, "\",\"flr_done\":{},\"flr_id\":\"", flr.is_some());
+    if let Some(f) = flr {
+        let _ = write!(out, "{:04x}:{:04x}", f.vendor, f.device);
+    }
+    let _ = write!(
+        out,
+        "\",\"flr_ms\":{},\"flr_tp_cleared\":{},\"boot0_after_flr\":\"{:#010x}\",\"gfw_ok\":{},\"gfw_ms\":{},\"reinit_ok\":{},\"reinit_ms\":{},\"reinit\":\"",
+        flr_ms, flr_tp, boot0_after_flr, gfw_ok, gfw_ms, reinit_ok, reinit_ms,
+    );
+    write_json_sanitized(&mut out, &reinit_note);
+    let _ = write!(out, "\",\"arena_bytes_after\":{}}}\n", arena_bytes_after);
+    Ok(out)
 }

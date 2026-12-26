@@ -146,6 +146,189 @@ fn dec_rep_count(rcx: &mut u64, addr_width: u8) {
     step_addr_reg(rcx, 1, true, addr_width);
 }
 
+const UNSET_PAGE: u64 = 1;
+
+#[inline]
+fn rep_mmio_gpa<B: UefiMmioBus>(
+    bus: &B,
+    iter: u64,
+    linear: u64,
+    initial_gpa: u64,
+    cached_va_page: &mut u64,
+    cached_pa_page: &mut u64,
+) -> Option<u64> {
+    if iter == 0 {
+        if (linear & 0xFFF) == (initial_gpa & 0xFFF) {
+            *cached_va_page = linear & !0xFFF;
+            *cached_pa_page = initial_gpa & !0xFFF;
+        }
+        return Some(initial_gpa);
+    }
+    let va_page = linear & !0xFFF;
+    if va_page == *cached_va_page {
+        return Some(*cached_pa_page | (linear & 0xFFF));
+    }
+    let pa = bus.translate_gva(linear)?;
+    if (linear & 0xFFF) == (pa & 0xFFF) {
+        *cached_va_page = va_page;
+        *cached_pa_page = pa & !0xFFF;
+    } else {
+        *cached_va_page = UNSET_PAGE;
+    }
+    Some(pa)
+}
+
+#[inline]
+fn step_rep_addr<const LONG_ADDR: bool>(
+    slot: &mut u64,
+    step: u64,
+    signed_step: u64,
+    dir_neg: bool,
+    addr_width: u8,
+) {
+    if LONG_ADDR {
+        *slot = slot.wrapping_add(signed_step);
+    } else {
+        step_addr_reg(slot, step, dir_neg, addr_width);
+    }
+}
+
+#[inline]
+fn dec_rep<const LONG_ADDR: bool>(rcx: &mut u64, addr_width: u8) {
+    if LONG_ADDR {
+        *rcx = rcx.wrapping_sub(1);
+    } else {
+        dec_rep_count(rcx, addr_width);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_rep_movs<B: UefiMmioBus, const IS_WRITE: bool, const LONG_ADDR: bool>(
+    bus: &mut B,
+    ctx: &UefiMmioContext,
+    regs: &mut [u64; 16],
+    rep: bool,
+    addr_width: u8,
+    step: u8,
+    seg_override: Option<u8>,
+    op_len: usize,
+) -> Option<u64> {
+    let total = if rep {
+        if LONG_ADDR {
+            regs[1]
+        } else {
+            read_addr_reg(regs[1], addr_width)
+        }
+    } else {
+        1
+    };
+    if total == 0 {
+        return Some(op_len as u64);
+    }
+    let chunk = total.min(MAX_REP_MMIO_CHUNK);
+    let dir_neg = (ctx.rflags & (1 << 10)) != 0;
+    let step_u64 = u64::from(step);
+    let signed_step = if dir_neg {
+        step_u64.wrapping_neg()
+    } else {
+        step_u64
+    };
+    let step_len = usize::from(step);
+    let src_base = resolve_src_seg_base(ctx, seg_override);
+    let dst_base = resolve_es_base(ctx);
+    let mut rcx = regs[1];
+    let mut rsi = regs[6];
+    let mut rdi = regs[7];
+    let mut cached_va_page = UNSET_PAGE;
+    let mut cached_pa_page = 0u64;
+    let mut done = 0u64;
+    let mut completed = true;
+
+    for i in 0..chunk {
+        let src_off = if LONG_ADDR {
+            rsi
+        } else {
+            read_addr_reg(rsi, addr_width)
+        };
+        let dst_off = if LONG_ADDR {
+            rdi
+        } else {
+            read_addr_reg(rdi, addr_width)
+        };
+        let src_linear = src_base.wrapping_add(src_off);
+        let dst_linear = dst_base.wrapping_add(dst_off);
+        if !IS_WRITE {
+            let Some(mmio_gpa) = rep_mmio_gpa(
+                bus,
+                i,
+                src_linear,
+                ctx.gpa,
+                &mut cached_va_page,
+                &mut cached_pa_page,
+            ) else {
+                completed = false;
+                break;
+            };
+            if !bus.can_write_ram_linear(dst_linear, step_len) {
+                completed = false;
+                break;
+            }
+            let Some(val) = read_mmio_step(bus, mmio_gpa, step) else {
+                completed = false;
+                break;
+            };
+            let raw = val.to_le_bytes();
+            if !bus.write_ram_linear(dst_linear, &raw[..step_len]) {
+                completed = false;
+                break;
+            }
+        } else {
+            let Some(mmio_gpa) = rep_mmio_gpa(
+                bus,
+                i,
+                dst_linear,
+                ctx.gpa,
+                &mut cached_va_page,
+                &mut cached_pa_page,
+            ) else {
+                completed = false;
+                break;
+            };
+            let mut raw = [0u8; 8];
+            if !bus.read_ram_linear(src_linear, &mut raw[..step_len]) {
+                completed = false;
+                break;
+            }
+            let val = u64::from_le_bytes(raw);
+            if write_mmio_step(bus, mmio_gpa, step, val).is_none() {
+                completed = false;
+                break;
+            }
+        }
+        step_rep_addr::<LONG_ADDR>(&mut rsi, step_u64, signed_step, dir_neg, addr_width);
+        step_rep_addr::<LONG_ADDR>(&mut rdi, step_u64, signed_step, dir_neg, addr_width);
+        if rep {
+            dec_rep::<LONG_ADDR>(&mut rcx, addr_width);
+        }
+        done += 1;
+    }
+    regs[1] = rcx;
+    regs[6] = rsi;
+    regs[7] = rdi;
+    if !completed {
+        return (done > 0).then_some(0);
+    }
+    let rem = if LONG_ADDR {
+        rcx
+    } else {
+        read_addr_reg(rcx, addr_width)
+    };
+    if rep && rem != 0 {
+        return Some(0);
+    }
+    Some(op_len as u64)
+}
+
 #[inline]
 fn read_mmio_step<B: UefiMmioBus>(bus: &mut B, gpa: u64, step: u8) -> Option<u64> {
     match step {
@@ -159,7 +342,11 @@ fn read_mmio_step<B: UefiMmioBus>(bus: &mut B, gpa: u64, step: u8) -> Option<u64
 #[inline]
 fn write_mmio_step<B: UefiMmioBus>(bus: &mut B, gpa: u64, step: u8, val: u64) -> Option<u64> {
     match step {
-        1 => bus.mmio(UefiMmioOp::Write(gpa, AccessWidth::Byte, (val & 0xFF) as u32)),
+        1 => bus.mmio(UefiMmioOp::Write(
+            gpa,
+            AccessWidth::Byte,
+            (val & 0xFF) as u32,
+        )),
         2 => bus.mmio(UefiMmioOp::Write(
             gpa,
             AccessWidth::Word,
@@ -317,75 +504,48 @@ pub fn emulate_uefi_mmio<B: UefiMmioBus>(
             // MOVSB / MOVSW / MOVSD / MOVSQ (used by Windows WDK READ_REGISTER_BUFFER_* and
             // WRITE_REGISTER_BUFFER_*, e.g. `USBXHCI.SYS` `F3 A5` `REP MOVSD` on xHCI BAR0).
             let step = if op == 0xA4 { 1u8 } else { op_bytes };
-            let total = if rep {
-                read_addr_reg(regs[1], addr_width)
-            } else {
-                1
+            return match (ctx.is_write, addr_width == 8) {
+                (false, true) => run_rep_movs::<B, false, true>(
+                    bus,
+                    ctx,
+                    regs,
+                    rep,
+                    addr_width,
+                    step,
+                    seg_override,
+                    pos,
+                ),
+                (false, false) => run_rep_movs::<B, false, false>(
+                    bus,
+                    ctx,
+                    regs,
+                    rep,
+                    addr_width,
+                    step,
+                    seg_override,
+                    pos,
+                ),
+                (true, true) => run_rep_movs::<B, true, true>(
+                    bus,
+                    ctx,
+                    regs,
+                    rep,
+                    addr_width,
+                    step,
+                    seg_override,
+                    pos,
+                ),
+                (true, false) => run_rep_movs::<B, true, false>(
+                    bus,
+                    ctx,
+                    regs,
+                    rep,
+                    addr_width,
+                    step,
+                    seg_override,
+                    pos,
+                ),
             };
-            if total == 0 {
-                return Some(pos as u64);
-            }
-            let chunk = total.min(MAX_REP_MMIO_CHUNK);
-            let dir_neg = (ctx.rflags & (1 << 10)) != 0;
-            let src_base = resolve_src_seg_base(ctx, seg_override);
-            let dst_base = resolve_es_base(ctx);
-            let mut done = 0u64;
-
-            for i in 0..chunk {
-                let src_linear = src_base.wrapping_add(read_addr_reg(regs[6], addr_width));
-                let dst_linear = dst_base.wrapping_add(read_addr_reg(regs[7], addr_width));
-                if !ctx.is_write {
-                    // MMIO read ([seg:RSI]) -> guest RAM write ([ES:RDI])
-                    let mmio_gpa = if i == 0 {
-                        ctx.gpa
-                    } else {
-                        match bus.translate_gva(src_linear) {
-                            Some(pa) => pa,
-                            None => return (done > 0).then_some(0),
-                        }
-                    };
-                    // Validate the complete destination element before issuing a side-effecting
-                    // MMIO read or writing either half of a page-straddling RAM destination.
-                    if !bus.can_write_ram_linear(dst_linear, usize::from(step)) {
-                        return (done > 0).then_some(0);
-                    }
-                    let Some(val) = read_mmio_step(bus, mmio_gpa, step) else {
-                        return (done > 0).then_some(0);
-                    };
-                    let raw = val.to_le_bytes();
-                    if !bus.write_ram_linear(dst_linear, &raw[..usize::from(step)]) {
-                        return (done > 0).then_some(0);
-                    }
-                } else {
-                    // guest RAM read ([seg:RSI]) -> MMIO write ([ES:RDI])
-                    let mmio_gpa = if i == 0 {
-                        ctx.gpa
-                    } else {
-                        match bus.translate_gva(dst_linear) {
-                            Some(pa) => pa,
-                            None => return (done > 0).then_some(0),
-                        }
-                    };
-                    let mut raw = [0u8; 8];
-                    if !bus.read_ram_linear(src_linear, &mut raw[..usize::from(step)]) {
-                        return (done > 0).then_some(0);
-                    }
-                    let val = u64::from_le_bytes(raw);
-                    if write_mmio_step(bus, mmio_gpa, step, val).is_none() {
-                        return (done > 0).then_some(0);
-                    }
-                }
-                step_addr_reg(&mut regs[6], u64::from(step), dir_neg, addr_width);
-                step_addr_reg(&mut regs[7], u64::from(step), dir_neg, addr_width);
-                if rep {
-                    dec_rep_count(&mut regs[1], addr_width);
-                }
-                done += 1;
-            }
-            if rep && read_addr_reg(regs[1], addr_width) != 0 {
-                return Some(0);
-            }
-            pos
         }
         0xAA | 0xAB => {
             // STOSB / STOSW / STOSD / STOSQ (used by OVMF SetMem on MMIO/VGA regions)
@@ -401,28 +561,42 @@ pub fn emulate_uefi_mmio<B: UefiMmioBus>(
             let chunk = total.min(MAX_REP_MMIO_CHUNK);
             let dir_neg = (ctx.rflags & (1 << 10)) != 0;
             let dst_base = resolve_es_base(ctx);
+            let mut rcx = regs[1];
+            let mut rdi = regs[7];
+            let mut cached_va_page = UNSET_PAGE;
+            let mut cached_pa_page = 0u64;
             let mut done = 0u64;
+            let mut completed = true;
 
             for i in 0..chunk {
-                let dst_linear = dst_base.wrapping_add(read_addr_reg(regs[7], addr_width));
-                let mmio_gpa = if i == 0 {
-                    ctx.gpa
-                } else {
-                    match bus.translate_gva(dst_linear) {
-                        Some(pa) => pa,
-                        None => return (done > 0).then_some(0),
-                    }
+                let dst_linear = dst_base.wrapping_add(read_addr_reg(rdi, addr_width));
+                let Some(mmio_gpa) = rep_mmio_gpa(
+                    bus,
+                    i,
+                    dst_linear,
+                    ctx.gpa,
+                    &mut cached_va_page,
+                    &mut cached_pa_page,
+                ) else {
+                    completed = false;
+                    break;
                 };
                 if write_mmio_step(bus, mmio_gpa, step, regs[0]).is_none() {
-                    return (done > 0).then_some(0);
+                    completed = false;
+                    break;
                 }
-                step_addr_reg(&mut regs[7], u64::from(step), dir_neg, addr_width);
+                step_addr_reg(&mut rdi, u64::from(step), dir_neg, addr_width);
                 if rep {
-                    dec_rep_count(&mut regs[1], addr_width);
+                    dec_rep_count(&mut rcx, addr_width);
                 }
                 done += 1;
             }
-            if rep && read_addr_reg(regs[1], addr_width) != 0 {
+            regs[1] = rcx;
+            regs[7] = rdi;
+            if !completed {
+                return (done > 0).then_some(0);
+            }
+            if rep && read_addr_reg(rcx, addr_width) != 0 {
                 return Some(0);
             }
             pos
@@ -441,29 +615,43 @@ pub fn emulate_uefi_mmio<B: UefiMmioBus>(
             let chunk = total.min(MAX_REP_MMIO_CHUNK);
             let dir_neg = (ctx.rflags & (1 << 10)) != 0;
             let src_base = resolve_src_seg_base(ctx, seg_override);
+            let mut rcx = regs[1];
+            let mut rsi = regs[6];
+            let mut cached_va_page = UNSET_PAGE;
+            let mut cached_pa_page = 0u64;
             let mut done = 0u64;
+            let mut completed = true;
 
             for i in 0..chunk {
-                let src_linear = src_base.wrapping_add(read_addr_reg(regs[6], addr_width));
-                let mmio_gpa = if i == 0 {
-                    ctx.gpa
-                } else {
-                    match bus.translate_gva(src_linear) {
-                        Some(pa) => pa,
-                        None => return (done > 0).then_some(0),
-                    }
+                let src_linear = src_base.wrapping_add(read_addr_reg(rsi, addr_width));
+                let Some(mmio_gpa) = rep_mmio_gpa(
+                    bus,
+                    i,
+                    src_linear,
+                    ctx.gpa,
+                    &mut cached_va_page,
+                    &mut cached_pa_page,
+                ) else {
+                    completed = false;
+                    break;
                 };
                 let Some(val) = read_mmio_step(bus, mmio_gpa, step) else {
-                    return (done > 0).then_some(0);
+                    completed = false;
+                    break;
                 };
                 write_gpr(regs, 0, step, val);
-                step_addr_reg(&mut regs[6], u64::from(step), dir_neg, addr_width);
+                step_addr_reg(&mut rsi, u64::from(step), dir_neg, addr_width);
                 if rep {
-                    dec_rep_count(&mut regs[1], addr_width);
+                    dec_rep_count(&mut rcx, addr_width);
                 }
                 done += 1;
             }
-            if rep && read_addr_reg(regs[1], addr_width) != 0 {
+            regs[1] = rcx;
+            regs[6] = rsi;
+            if !completed {
+                return (done > 0).then_some(0);
+            }
+            if rep && read_addr_reg(rcx, addr_width) != 0 {
                 return Some(0);
             }
             pos

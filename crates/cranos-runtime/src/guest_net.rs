@@ -200,6 +200,7 @@ pub struct Router {
     vr_flows: Vec<VrFlow>,
     min_vr_expiry: u64,
     pending: VecDeque<Vec<u8>>,
+    pkt_pool: Vec<Vec<u8>>,
     pub sent: u64,
     pub received: u64,
     pub denied: u64,
@@ -398,6 +399,7 @@ impl Router {
             vr_flows: Vec::new(),
             min_vr_expiry: u64::MAX,
             pending: VecDeque::new(),
+            pkt_pool: Vec::new(),
             sent: 0,
             received: 0,
             denied: 0,
@@ -587,7 +589,7 @@ impl Router {
                 self.dropped += 1;
                 return true;
             }
-            let mut forwarded = p.to_vec();
+            let mut forwarded = self.alloc_pkt_from_slice(p);
             let src = [forwarded[12], forwarded[13], forwarded[14], forwarded[15]];
             apply_nat_rewrite(&mut forwarded, src, CLIENT, None, None);
             self.pending.push_back(forwarded);
@@ -598,21 +600,25 @@ impl Router {
         if is_bcast {
             return false;
         }
-        if !(self.first..self.first + PER_SLOT).contains(&word(p, 22)) {
+        let dport = word(p, 22);
+        if !(self.first..self.first + PER_SLOT).contains(&dport) {
             return false;
         }
+        let sport = word(p, 20);
+        let proto = p[9];
+        let src_ip = &p[12..16];
         let Some(f) = self.flows.iter_mut().find(|f| {
-            f.expires > now
-                && f.mapped == word(p, 22)
-                && f.key.remote == p[12..16]
-                && f.key.proto == p[9]
-                && f.key.port == word(p, 20)
+            f.mapped == dport
+                && f.expires > now
+                && f.key.remote == src_ip
+                && f.key.proto == proto
+                && f.key.port == sport
         }) else {
             return false;
         };
         let local_port = f.key.local;
-        let is_dns = p[9] == UDP && f.key.port == 53;
-        if p[9] == TCP {
+        let is_dns = proto == UDP && f.key.port == 53;
+        if proto == TCP {
             if p[33] & TCP_FIN_RST_MASK != 0 {
                 f.closing = true;
             }
@@ -624,7 +630,7 @@ impl Router {
             self.dropped += 1;
             return true;
         }
-        let mut reply = p.to_vec();
+        let mut reply = self.alloc_pkt_from_slice(p);
         let new_src = if is_dns {
             RESOLVER
         } else {
@@ -645,6 +651,33 @@ impl Router {
         self.pending.pop_front()
     }
 
+    /// Pops the next translated inbound packet directly into `out` and recycles the internal buffer
+    /// so steady-state NAT delivery performs zero heap allocations.
+    pub fn pop_into(&mut self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Some(pkt) = self.pending.pop_front() else {
+            return false;
+        };
+        out.extend_from_slice(&pkt);
+        self.recycle_packet(pkt);
+        true
+    }
+
+    /// Returns a popped inbound packet buffer back to the router's internal free list.
+    pub fn recycle_packet(&mut self, mut pkt: Vec<u8>) {
+        if self.pkt_pool.len() < 128 {
+            pkt.clear();
+            self.pkt_pool.push(pkt);
+        }
+    }
+
+    fn alloc_pkt_from_slice(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut buf = self.pkt_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
     /// Clears active NAT flows and queued inbound packets while keeping the lease slot and port
     /// slice reserved (used across in-place guest warm resets so pre-reset replies never leak).
     pub fn reset_session(&mut self) {
@@ -652,7 +685,9 @@ impl Router {
         self.min_flow_expiry = u64::MAX;
         self.vr_flows.clear();
         self.min_vr_expiry = u64::MAX;
-        self.pending.clear();
+        while let Some(pkt) = self.pending.pop_front() {
+            self.recycle_packet(pkt);
+        }
     }
 }
 

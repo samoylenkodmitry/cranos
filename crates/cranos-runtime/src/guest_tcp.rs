@@ -10,12 +10,11 @@
 //!   responsive even under large inbound paints.
 
 use alloc::collections::VecDeque;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::guest_eth::{GATEWAY_IP_ADDR, ipv4_checksum, ipv4_transport_checksum};
 use crate::tcp::append_record;
-use crate::win_snapshot::{BinReader, BinWriter};
+use crate::win_snapshot::BinReader;
 
 /// Default VM-private TCP port on gateway `10.77.0.1` for the Windows multi-window agent.
 pub const WIN_AGENT_TCP_PORT: u16 = 47701;
@@ -81,21 +80,23 @@ pub struct LocalTcpServer {
     snd_nxt: u32,
     rcv_nxt: u32,
     ip_ident: u16,
-    /// Ordered in-flight + current frame TX bytes (compacted via `tcp::append_record`).
+    // Ordered in-flight + current frame TX bytes (compacted via `tcp::append_record`).
     tx_buf: Vec<u8>,
     tx_acked: usize,
     tx_sent: usize,
-    /// Urgent control/input/close frames committed at exact frame boundaries ahead of normal frames.
+    // Urgent control/input/close frames committed at exact frame boundaries ahead of normal frames.
     urgent_queue: VecDeque<Vec<u8>>,
-    /// Normal outbound frames waiting for their frame-boundary commit into `tx_buf`.
+    // Normal outbound frames waiting for their frame-boundary commit into `tx_buf`.
     normal_queue: VecDeque<Vec<u8>>,
     normal_queued_bytes: usize,
-    /// Last TCP receive window advertised to the peer (for zero/low-window reopen ACKs).
+    // Last TCP receive window advertised to the peer (for zero/low-window reopen ACKs).
     last_advertised_win: u16,
-    /// Delivered in-order inbound application stream bytes.
+    // Delivered in-order inbound application stream bytes.
     rx_stream: VecDeque<u8>,
-    /// Outbound raw IPv4 packets waiting to be wrapped in Ethernet frames by `GuestEthBridge`.
+    // Outbound raw IPv4 packets waiting to be wrapped in Ethernet frames by `GuestEthBridge`.
     out_ipv4: VecDeque<Vec<u8>>,
+    pkt_pool: Vec<Vec<u8>>,
+    frame_pool: Vec<Vec<u8>>,
     rto_deadline_ns: u64,
     rto_retries: u8,
     stats: LocalTcpStats,
@@ -127,6 +128,8 @@ impl LocalTcpServer {
             last_advertised_win: 65535,
             rx_stream: VecDeque::new(),
             out_ipv4: VecDeque::new(),
+            pkt_pool: Vec::new(),
+            frame_pool: Vec::new(),
             rto_deadline_ns: 0,
             rto_retries: 0,
             stats: LocalTcpStats::default(),
@@ -157,44 +160,80 @@ impl LocalTcpServer {
         self.rx_stream.len()
     }
 
+    /// Reads up to `max_bytes` from the reassembled inbound TCP stream directly into `out`
+    /// without allocating once `out` has sufficient capacity.
+    ///
+    /// If the receive window was previously low/zero and has now reopened significantly,
+    /// emits a window-update ACK so the guest does not stall waiting on a window probe.
+    pub fn take_rx_bytes_into(&mut self, max_bytes: usize, out: &mut Vec<u8>) {
+        out.clear();
+        let n = self.rx_stream.len().min(max_bytes);
+        if n > 0 {
+            out.reserve(n);
+            let (front, back) = self.rx_stream.as_slices();
+            let take_front = n.min(front.len());
+            out.extend_from_slice(&front[..take_front]);
+            let rem = n - take_front;
+            if rem > 0 {
+                out.extend_from_slice(&back[..rem]);
+            }
+            self.rx_stream.drain(..n);
+            if self.state == LocalTcpState::Established {
+                let new_win = self.advertised_window();
+                let low_threshold = if self.use_wscale {
+                    ((DEFAULT_MSS * 4) >> LOCAL_WSCALE).max(1) as u16
+                } else {
+                    (DEFAULT_MSS * 4) as u16
+                };
+                if self.last_advertised_win < low_threshold
+                    && new_win >= low_threshold.saturating_mul(2)
+                {
+                    let ack_pkt = self.build_segment(
+                        self.peer_ip,
+                        self.peer_port,
+                        self.snd_nxt,
+                        self.rcv_nxt,
+                        TCP_ACK,
+                        &[],
+                        false,
+                    );
+                    self.enqueue_out(ack_pkt);
+                }
+            }
+        }
+    }
+
     /// Reads up to `max_bytes` from the reassembled inbound TCP stream.
     /// If the receive window was previously low/zero and has now reopened significantly,
     /// emits a window-update ACK so the guest does not stall waiting on a window probe.
     pub fn take_rx_bytes(&mut self, max_bytes: usize) -> Vec<u8> {
-        let n = self.rx_stream.len().min(max_bytes);
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            if let Some(b) = self.rx_stream.pop_front() {
-                out.push(b);
-            }
-        }
-        if n > 0 && self.state == LocalTcpState::Established {
-            let new_win = self.advertised_window();
-            let low_threshold = if self.use_wscale {
-                ((DEFAULT_MSS * 4) >> LOCAL_WSCALE).max(1) as u16
-            } else {
-                (DEFAULT_MSS * 4) as u16
-            };
-            if self.last_advertised_win < low_threshold
-                && new_win >= low_threshold.saturating_mul(2)
-            {
-                let ack_pkt = self.build_segment(
-                    self.peer_ip,
-                    self.peer_port,
-                    self.snd_nxt,
-                    self.rcv_nxt,
-                    TCP_ACK,
-                    &[],
-                    false,
-                );
-                self.enqueue_out(ack_pkt);
-            }
-        }
+        let mut out = Vec::with_capacity(self.rx_stream.len().min(max_bytes));
+        self.take_rx_bytes_into(max_bytes, &mut out);
         out
     }
 
     pub fn pop_out_ipv4(&mut self) -> Option<Vec<u8>> {
         self.out_ipv4.pop_front()
+    }
+
+    /// Pops the next pending outbound IPv4 segment into caller-owned `out`, recycling the internal
+    /// packet buffer for zero-allocation steady-state packet emission.
+    pub fn pop_out_ipv4_into(&mut self, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Some(pkt) = self.out_ipv4.pop_front() else {
+            return false;
+        };
+        out.extend_from_slice(&pkt);
+        self.recycle_out_ipv4(pkt);
+        true
+    }
+
+    /// Returns a previously popped outbound IPv4 packet buffer to the internal pool.
+    pub fn recycle_out_ipv4(&mut self, mut pkt: Vec<u8>) {
+        if self.pkt_pool.len() < MAX_PENDING_SEGMENTS {
+            pkt.clear();
+            self.pkt_pool.push(pkt);
+        }
     }
 
     pub fn has_out_ipv4(&self) -> bool {
@@ -204,12 +243,28 @@ impl LocalTcpServer {
     /// Resets the listener completely (e.g. on VM warm reset).
     pub fn reset(&mut self) {
         self.clear_conn_state();
-        self.out_ipv4.clear();
+        while let Some(pkt) = self.out_ipv4.pop_front() {
+            self.recycle_out_ipv4(pkt);
+        }
     }
 
     /// Returns `true` when the urgent outbound queue can accept another control/input frame.
     pub fn can_send_urgent(&self) -> bool {
         self.is_connected() && self.urgent_queue.len() < 256
+    }
+
+    fn alloc_frame_buf(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut buf = self.frame_pool.pop().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    fn recycle_frame_buf(&mut self, mut buf: Vec<u8>) {
+        if self.frame_pool.len() < 64 {
+            buf.clear();
+            self.frame_pool.push(buf);
+        }
     }
 
     /// Enqueues an urgent control/input/close frame ahead of any unsent bulk data and flushes
@@ -221,7 +276,21 @@ impl LocalTcpServer {
         if self.urgent_queue.len() >= 256 {
             return false;
         }
-        self.urgent_queue.push_back(data.to_vec());
+        if self.urgent_queue.is_empty()
+            && self.tx_sent == self.tx_buf.len()
+            && append_record(
+                &mut self.tx_buf,
+                &mut self.tx_acked,
+                &mut self.tx_sent,
+                MAX_TX_BUFFER,
+                data,
+            )
+        {
+            self.flush_tx(now_ns);
+            return true;
+        }
+        let buf = self.alloc_frame_buf(data);
+        self.urgent_queue.push_back(buf);
         self.flush_tx(now_ns);
         true
     }
@@ -235,8 +304,23 @@ impl LocalTcpServer {
         if self.normal_queued_bytes.saturating_add(data.len()) > MAX_TX_BUFFER {
             return false;
         }
+        if self.urgent_queue.is_empty()
+            && self.normal_queue.is_empty()
+            && self.tx_sent == self.tx_buf.len()
+            && append_record(
+                &mut self.tx_buf,
+                &mut self.tx_acked,
+                &mut self.tx_sent,
+                MAX_TX_BUFFER,
+                data,
+            )
+        {
+            self.flush_tx(now_ns);
+            return true;
+        }
         self.normal_queued_bytes = self.normal_queued_bytes.saturating_add(data.len());
-        self.normal_queue.push_back(data.to_vec());
+        let buf = self.alloc_frame_buf(data);
+        self.normal_queue.push_back(buf);
         self.flush_tx(now_ns);
         true
     }
@@ -260,17 +344,24 @@ impl LocalTcpServer {
         self.clear_conn_state();
     }
 
+    /// Streams the numbers needed by [`Self::force_reset`] directly into `out` without allocating.
+    pub fn encode_end_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(17);
+        out.push(u8::from(self.state != LocalTcpState::Listen));
+        out.extend_from_slice(&self.local_port.to_le_bytes());
+        out.extend_from_slice(&self.peer_ip);
+        out.extend_from_slice(&self.peer_port.to_le_bytes());
+        out.extend_from_slice(&self.snd_nxt.to_le_bytes());
+        out.extend_from_slice(&self.rcv_nxt.to_le_bytes());
+    }
+
     /// Writes the numbers that the end of this connection needs. The data on its way does not go along: the
     /// side of CranOS ends a connection from an earlier start with [`Self::force_reset`].
     pub fn encode_end(&self) -> Vec<u8> {
-        let mut out = BinWriter::new();
-        out.put_bool(self.state != LocalTcpState::Listen);
-        out.put_u16(self.local_port);
-        out.put_raw(&self.peer_ip);
-        out.put_u16(self.peer_port);
-        out.put_u32(self.snd_nxt);
-        out.put_u32(self.rcv_nxt);
-        out.into_vec()
+        let mut out = Vec::with_capacity(17);
+        self.encode_end_into(&mut out);
+        out
     }
 
     /// Reads a connection for [`Self::force_reset`].
@@ -334,7 +425,8 @@ impl LocalTcpServer {
                 let end = (self.tx_acked + self.peer_mss).min(self.tx_sent);
                 let win = self.advertised_window();
                 self.last_advertised_win = win;
-                let pkt = build_segment_slice(
+                let mut pkt = self.pkt_pool.pop().unwrap_or_default();
+                build_segment_into(
                     self.local_ip,
                     self.local_port,
                     &mut self.ip_ident,
@@ -347,6 +439,7 @@ impl LocalTcpServer {
                     TCP_ACK | TCP_PSH,
                     &self.tx_buf[self.tx_acked..end],
                     false,
+                    &mut pkt,
                 );
                 self.enqueue_out(pkt);
                 self.rto_deadline_ns = now_ns.saturating_add(RTO_NS << self.rto_retries.min(4));
@@ -563,13 +656,7 @@ impl LocalTcpServer {
             self.snd_nxt = self.snd_nxt.wrapping_add(1);
             self.enqueue_out(fin_ack);
             self.state = LocalTcpState::FinWait;
-            self.tx_buf.clear();
-            self.tx_acked = 0;
-            self.tx_sent = 0;
-            self.urgent_queue.clear();
-            self.normal_queue.clear();
-            self.normal_queued_bytes = 0;
-            self.rx_stream.clear();
+            self.clear_tx_and_rx_buffers();
             self.rto_deadline_ns = now_ns.saturating_add(RTO_NS);
             self.rto_retries = 0;
             return TcpEvent::Disconnected;
@@ -610,7 +697,9 @@ impl LocalTcpServer {
                         MAX_TX_BUFFER,
                         urg,
                     ) {
-                        self.urgent_queue.pop_front();
+                        if let Some(popped) = self.urgent_queue.pop_front() {
+                            self.recycle_frame_buf(popped);
+                        }
                     } else {
                         break;
                     }
@@ -625,6 +714,7 @@ impl LocalTcpServer {
                         if let Some(popped) = self.normal_queue.pop_front() {
                             self.normal_queued_bytes =
                                 self.normal_queued_bytes.saturating_sub(popped.len());
+                            self.recycle_frame_buf(popped);
                         }
                     } else {
                         break;
@@ -659,7 +749,8 @@ impl LocalTcpServer {
             let flags = TCP_ACK | if is_last { TCP_PSH } else { 0 };
             let win = self.advertised_window();
             self.last_advertised_win = win;
-            let pkt = build_segment_slice(
+            let mut pkt = self.pkt_pool.pop().unwrap_or_default();
+            build_segment_into(
                 self.local_ip,
                 self.local_port,
                 &mut self.ip_ident,
@@ -672,6 +763,7 @@ impl LocalTcpServer {
                 flags,
                 &self.tx_buf[start..end],
                 false,
+                &mut pkt,
             );
             self.enqueue_out(pkt);
             if self.rto_deadline_ns == 0 {
@@ -680,25 +772,35 @@ impl LocalTcpServer {
         }
     }
 
+    fn clear_tx_and_rx_buffers(&mut self) {
+        self.tx_buf.clear();
+        self.tx_acked = 0;
+        self.tx_sent = 0;
+        while let Some(buf) = self.urgent_queue.pop_front() {
+            self.recycle_frame_buf(buf);
+        }
+        while let Some(buf) = self.normal_queue.pop_front() {
+            self.recycle_frame_buf(buf);
+        }
+        self.normal_queued_bytes = 0;
+        self.rx_stream.clear();
+    }
+
     fn clear_conn_state(&mut self) {
         self.state = LocalTcpState::Listen;
         self.peer_ip = [0; 4];
         self.peer_port = 0;
-        self.tx_buf.clear();
-        self.tx_acked = 0;
-        self.tx_sent = 0;
-        self.urgent_queue.clear();
-        self.normal_queue.clear();
-        self.normal_queued_bytes = 0;
+        self.clear_tx_and_rx_buffers();
         self.last_advertised_win = 65535;
-        self.rx_stream.clear();
         self.rto_deadline_ns = 0;
         self.rto_retries = 0;
     }
 
     fn enqueue_out(&mut self, pkt: Vec<u8>) {
-        if self.out_ipv4.len() >= MAX_PENDING_SEGMENTS {
-            self.out_ipv4.pop_front();
+        if self.out_ipv4.len() >= MAX_PENDING_SEGMENTS
+            && let Some(dropped) = self.out_ipv4.pop_front()
+        {
+            self.recycle_out_ipv4(dropped);
         }
         self.out_ipv4.push_back(pkt);
     }
@@ -729,7 +831,8 @@ impl LocalTcpServer {
             self.advertised_window()
         };
         self.last_advertised_win = win;
-        build_segment_slice(
+        let mut pkt = self.pkt_pool.pop().unwrap_or_default();
+        build_segment_into(
             self.local_ip,
             self.local_port,
             &mut self.ip_ident,
@@ -742,12 +845,14 @@ impl LocalTcpServer {
             flags,
             payload,
             syn_options,
-        )
+            &mut pkt,
+        );
+        pkt
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_segment_slice(
+fn build_segment_into(
     local_ip: [u8; 4],
     local_port: u16,
     ip_ident: &mut u16,
@@ -760,7 +865,8 @@ fn build_segment_slice(
     flags: u8,
     payload: &[u8],
     syn_options: bool,
-) -> Vec<u8> {
+    pkt: &mut Vec<u8>,
+) {
     let opts_len = if syn_options {
         if use_wscale { 8 } else { 4 }
     } else {
@@ -768,7 +874,8 @@ fn build_segment_slice(
     };
     let tcp_hdr_len = 20 + opts_len;
     let total_len = 20 + tcp_hdr_len + payload.len();
-    let mut pkt = vec![0u8; total_len];
+    pkt.clear();
+    pkt.resize(total_len, 0);
 
     // IPv4 header
     pkt[0] = 0x45;
@@ -809,7 +916,6 @@ fn build_segment_slice(
     tcp[tcp_hdr_len..].copy_from_slice(payload);
     let tcp_csum = ipv4_transport_checksum(local_ip, dst_ip, IP_PROTO_TCP, tcp);
     tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
-    pkt
 }
 
 fn parse_tcp_options(opts: &[u8]) -> (usize, Option<u8>) {

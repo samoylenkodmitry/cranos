@@ -128,7 +128,11 @@ pub fn power_ports(fadt: &[u8]) -> Option<PowerPorts> {
         return None;
     }
     let status_len = fadt.get(88).copied().unwrap_or(0);
-    let status = |block, extended| (status_len >= 4).then(|| port(fadt, block, extended)).flatten();
+    let status = |block, extended| {
+        (status_len >= 4)
+            .then(|| port(fadt, block, extended))
+            .flatten()
+    };
     let enable = match (port_u32(fadt, 48), fadt.get(52).copied()) {
         (Some(command), Some(value)) if value != 0 => Some((command, value)),
         _ => None,
@@ -217,7 +221,7 @@ pub fn acpi_checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |acc, &b| acc.wrapping_add(b))
 }
 
-/// The extended address wins when it names an I/O port. Older tables have only the short one.
+// The extended address wins when it names an I/O port. Older tables have only the short one.
 fn port(fadt: &[u8], block: usize, extended: usize) -> Option<u16> {
     const SYSTEM_IO: u8 = 1;
     let wide = (fadt.get(extended) == Some(&SYSTEM_IO))
@@ -252,6 +256,27 @@ pub fn find_s3<'a>(tables: impl IntoIterator<Item = &'a [u8]>) -> Result<SleepTy
     find_sleep_package(tables, b"_S3_")
 }
 
+#[inline]
+fn next_name_op(code: &[u8], from: usize) -> Option<usize> {
+    const NAME_OP: u8 = 0x08;
+    const LO_08: u64 = 0x0808_0808_0808_0808;
+    const ONE_BITS: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+    let slice = code.get(from..)?;
+    let (chunks, rem) = slice.as_chunks::<8>();
+    let mut base = from;
+    for c in chunks {
+        let x = u64::from_le_bytes(*c) ^ LO_08;
+        let hit = x.wrapping_sub(ONE_BITS) & !x & HIGH_BITS;
+        if hit != 0 {
+            return Some(base + (hit.trailing_zeros() as usize >> 3));
+        }
+        base += 8;
+    }
+    rem.iter().position(|&b| b == NAME_OP).map(|rel| base + rel)
+}
+
 fn find_sleep_package<'a>(
     tables: impl IntoIterator<Item = &'a [u8]>,
     name: &[u8; 4],
@@ -259,12 +284,15 @@ fn find_sleep_package<'a>(
     let mut found = None;
     for table in tables {
         let code = table.get(HEADER..).unwrap_or(&[]);
-        for at in 0..code.len() {
-            let Some(next) = sleep_package_at(&code[at..], name) else { continue };
-            if found.is_some_and(|earlier| earlier != next) {
-                return Err(SleepError::Ambiguous);
+        let mut pos = 0usize;
+        while let Some(at) = next_name_op(code, pos) {
+            if let Some(next) = sleep_package_at(&code[at..], name) {
+                if found.is_some_and(|earlier| earlier != next) {
+                    return Err(SleepError::Ambiguous);
+                }
+                found = Some(next);
             }
-            found = Some(next);
+            pos = at + 1;
         }
     }
     found.ok_or(SleepError::Missing)
@@ -295,10 +323,13 @@ fn sleep_package_at(code: &[u8], name: &[u8; 4]) -> Option<SleepType> {
         _ => (next()?, next()?),
     };
     let sleep_type = |value: u64| u8::try_from(value).ok().filter(|value| *value < 8);
-    Some(SleepType { a: sleep_type(a)?, b: sleep_type(b)? })
+    Some(SleepType {
+        a: sleep_type(a)?,
+        b: sleep_type(b)?,
+    })
 }
 
-/// The length counts its own bytes. The first byte holds the number of the bytes that follow.
+// The length counts its own bytes. The first byte holds the number of the bytes that follow.
 pub(crate) fn package_length(code: &[u8]) -> Option<(usize, usize)> {
     let first = *code.first()?;
     let more = usize::from(first >> 6);
@@ -323,7 +354,12 @@ pub(crate) fn integer(code: &[u8]) -> Option<(u64, usize)> {
         _ => return None,
     };
     let raw = code.get(1..=bytes)?;
-    Some((raw.iter().rev().fold(0, |value, byte| value << 8 | u64::from(*byte)), 1 + bytes))
+    Some((
+        raw.iter()
+            .rev()
+            .fold(0, |value, byte| value << 8 | u64::from(*byte)),
+        1 + bytes,
+    ))
 }
 
 /// The two values for one control register: first the sleep type, then the same with the start bit.
@@ -344,7 +380,11 @@ pub fn build_s3_writes(
     let [prep_a, trig_a] = sleep_writes(cur_pm1a, sleep.a);
     let pm1b = ports.control_b.map(|port| {
         let [prepare, trigger] = sleep_writes(cur_pm1b, sleep.b);
-        SleepRegisterWrites { port, prepare, trigger }
+        SleepRegisterWrites {
+            port,
+            prepare,
+            trigger,
+        }
     });
     S3SleepWrites {
         clear_status_a: ports.status_a,
@@ -355,6 +395,25 @@ pub fn build_s3_writes(
             trigger: trig_a,
         },
         pm1b,
+    }
+}
+
+#[inline]
+fn set_trampoline_bit_range(words: &mut [u64; 3], start_bit: usize, end_bit: usize) {
+    for (word_idx, word) in words.iter_mut().enumerate() {
+        let w_lo = word_idx * 64;
+        let w_hi = w_lo + 64;
+        let s = start_bit.max(w_lo);
+        let e = end_bit.min(w_hi);
+        if s < e {
+            let count = e - s;
+            let mask = if count == 64 {
+                u64::MAX
+            } else {
+                ((1u64 << count) - 1) << (s - w_lo)
+            };
+            *word |= mask;
+        }
     }
 }
 
@@ -370,31 +429,52 @@ pub fn select_trampoline_page(
 ) -> Option<u32> {
     const PAGE: u64 = 0x1000;
     const PREFERRED: u64 = 0x9000;
+    const PREFERRED_BIT: usize = ((PREFERRED - PAGE) >> 12) as usize;
     const MAX_END: u64 = (TRAMPOLINE_MAX_PAGE as u64) + PAGE;
 
-    let is_forbidden = |page: u64| {
-        forbidden_pages
-            .iter()
-            .any(|&f| (f & !0xFFF) == page)
-    };
-    let covered = |page: u64, want_preferred: bool| {
-        regions.iter().any(|&(start, len, preferred)| {
-            preferred == want_preferred
-                && start <= page
-                && page + PAGE <= start.saturating_add(len)
-        })
-    };
+    let mut forbidden = [0u64; 3];
+    for &f in forbidden_pages {
+        let page = f & !0xFFF;
+        if (PAGE..MAX_END).contains(&page) {
+            let bit = ((page - PAGE) >> 12) as usize;
+            forbidden[bit >> 6] |= 1u64 << (bit & 63);
+        }
+    }
 
-    for want_preferred in [true, false] {
-        if !is_forbidden(PREFERRED) && covered(PREFERRED, want_preferred) {
+    let mut usable = [0u64; 3];
+    let mut reclaim = [0u64; 3];
+    for &(start, len, preferred) in regions {
+        if start > u64::from(TRAMPOLINE_MAX_PAGE) {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        let lo = start.max(PAGE);
+        let hi = end.min(MAX_END);
+        let first_page = (lo + (PAGE - 1)) & !(PAGE - 1);
+        let end_page = hi & !(PAGE - 1);
+        if first_page >= end_page {
+            continue;
+        }
+        let b0 = ((first_page - PAGE) >> 12) as usize;
+        let b1 = ((end_page - PAGE) >> 12) as usize;
+        let target = if preferred { &mut usable } else { &mut reclaim };
+        set_trampoline_bit_range(target, b0, b1);
+    }
+
+    for tier in [usable, reclaim] {
+        let avail = [
+            tier[0] & !forbidden[0],
+            tier[1] & !forbidden[1],
+            tier[2] & !forbidden[2],
+        ];
+        if (avail[0] & (1u64 << PREFERRED_BIT)) != 0 {
             return Some(PREFERRED as u32);
         }
-        let mut page = PAGE;
-        while page < MAX_END {
-            if !is_forbidden(page) && covered(page, want_preferred) {
-                return Some(page as u32);
+        for (word_idx, &w) in avail.iter().enumerate() {
+            if w != 0 {
+                let bit = word_idx * 64 + w.trailing_zeros() as usize;
+                return Some((((bit as u64) + 1) * PAGE) as u32);
             }
-            page += PAGE;
         }
     }
     None
@@ -423,11 +503,8 @@ const S3_TRAMPOLINE_TEMPLATE: [u8; S3_TRAMPOLINE_LEN] = [
     // 0x50: mov eax, dword ptr [STATE + 0x00]; mov cr3, eax  (PML4)
     0xA1, 0x00, 0x91, 0x00, 0x00, 0x0F, 0x22, 0xD8,
     // 0x58: rdmsr(IA32_EFER); merge saved (SCE|LME|NXE) | LME; wrmsr
-    0xB9, 0x80, 0x00, 0x00, 0xC0, 0x0F, 0x32,
-    0x8B, 0x1D, 0x18, 0x91, 0x00, 0x00,
-    0x81, 0xE3, 0x01, 0x09, 0x00, 0x00,
-    0x81, 0xCB, 0x00, 0x01, 0x00, 0x00,
-    0x09, 0xD8, 0x0F, 0x30,
+    0xB9, 0x80, 0x00, 0x00, 0xC0, 0x0F, 0x32, 0x8B, 0x1D, 0x18, 0x91, 0x00, 0x00, 0x81, 0xE3, 0x01,
+    0x09, 0x00, 0x00, 0x81, 0xCB, 0x00, 0x01, 0x00, 0x00, 0x09, 0xD8, 0x0F, 0x30,
     // 0x75: mov eax, cr0; or eax, 0x80000000; mov cr0, eax  (CR0.PG)
     0x0F, 0x20, 0xC0, 0x0D, 0x00, 0x00, 0x00, 0x80, 0x0F, 0x22, 0xC0,
     // 0x80: ljmp 0x0018:(BASE + 0x87)
@@ -439,10 +516,8 @@ const S3_TRAMPOLINE_TEMPLATE: [u8; S3_TRAMPOLINE_LEN] = [
     // 0x9D (.balign 8 padding)
     0x00, 0x00, 0x00,
     // 0xA0 (__s3_gdt): null, 32-bit code (0x08), data (0x10), 64-bit code (0x18)
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xCF, 0x00,
-    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x92, 0xCF, 0x00,
-    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xAF, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xCF, 0x00,
+    0xFF, 0xFF, 0x00, 0x00, 0x00, 0x92, 0xCF, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x9A, 0xAF, 0x00,
     // 0xC0 (__s3_gdt_desc): limit=31, base=(BASE + 0xA0)
     0x1F, 0x00, 0xA0, 0x90, 0x00, 0x00,
 ];

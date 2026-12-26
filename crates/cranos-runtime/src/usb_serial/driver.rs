@@ -124,14 +124,17 @@ impl SerialDriver {
         desired_port_index: u8,
     ) -> Result<UsbSerialPortDesc, SerialError> {
         let ctrl_desc = host.usb_desc(self.ctrl_handle).map_err(map_usb_errno)?;
-        let data_desc = if self.data_handle == self.ctrl_handle {
-            ctrl_desc.clone()
+        let (data_vid, data_pid, data_interface) = if self.data_handle == self.ctrl_handle {
+            (
+                ctrl_desc.vendor_id,
+                ctrl_desc.product_id,
+                ctrl_desc.interface,
+            )
         } else {
-            host.usb_desc(self.data_handle).map_err(map_usb_errno)?
+            let d = host.usb_desc(self.data_handle).map_err(map_usb_errno)?;
+            (d.vendor_id, d.product_id, d.interface)
         };
-        if ctrl_desc.vendor_id != data_desc.vendor_id
-            || ctrl_desc.product_id != data_desc.product_id
-        {
+        if ctrl_desc.vendor_id != data_vid || ctrl_desc.product_id != data_pid {
             return Err(SerialError::ChannelMismatch);
         }
 
@@ -147,17 +150,20 @@ impl SerialDriver {
             ));
         }
         let total_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
-        let cfg_cap = SERIAL_MAX_CONFIG_BYTES.min(USB_MAX_CONTROL_LEN);
+        let cfg_cap = SERIAL_MAX_CONFIG_BYTES
+            .min(USB_MAX_CONTROL_LEN)
+            .min(self.rx_scratch.len());
         if !(9..=cfg_cap).contains(&total_len) {
             return Err(SerialError::MalformedDescriptor(
                 "config descriptor exceeds mediated EP0 cap",
             ));
         }
-        let mut cfg_buf = vec![0u8; total_len];
+        let cfg_buf = &mut self.rx_scratch[..total_len];
+        cfg_buf.fill(0);
         let len_le = (total_len as u16).to_le_bytes();
         let full_setup = [0x80, 6, 0, SERIAL_DESC_CONFIG, 0, 0, len_le[0], len_le[1]];
         let got_full = host
-            .usb_control(self.ctrl_handle, full_setup, &[], &mut cfg_buf)
+            .usb_control(self.ctrl_handle, full_setup, &[], cfg_buf)
             .map_err(map_usb_errno)?;
         if got_full != total_len {
             return Err(SerialError::MalformedDescriptor(
@@ -165,15 +171,13 @@ impl SerialDriver {
             ));
         }
 
-        let parsed = parse_usb_serial_config(ctrl_desc.vendor_id, ctrl_desc.product_id, &cfg_buf)?;
+        let parsed = parse_usb_serial_config(ctrl_desc.vendor_id, ctrl_desc.product_id, cfg_buf)?;
         let port = parsed
             .ports
             .into_iter()
             .find(|p| p.port_index == desired_port_index)
             .ok_or(SerialError::UnsupportedDevice)?;
-        if port.control_interface != ctrl_desc.interface
-            || port.data_interface != data_desc.interface
-        {
+        if port.control_interface != ctrl_desc.interface || port.data_interface != data_interface {
             return Err(SerialError::ChannelMismatch);
         }
 

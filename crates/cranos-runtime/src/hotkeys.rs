@@ -7,7 +7,6 @@
 //! `HotkeyAction::LaunchApp(id)` launches any registered Native, Linux/AUR,
 //! or Windows app.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -46,10 +45,10 @@ pub struct HotkeyChord {
 
 impl HotkeyChord {
     pub fn new(mods: HotkeyModifiers, key: impl Into<String>) -> Result<Self, &'static str> {
-        let normalized = normalize_key(&key.into())?;
+        let normalized = normalize_key_static(&key.into())?;
         Ok(Self {
             mods,
-            key: normalized,
+            key: String::from(normalized),
         })
     }
 
@@ -57,78 +56,161 @@ impl HotkeyChord {
         self.mods == mods && self.key.eq_ignore_ascii_case(key)
     }
 
+    /// Streams canonical lowercase chord representation directly into `out` with zero intermediate
+    /// allocations.
+    pub fn write_encoded_into(&self, out: &mut String) -> Result<(), &'static str> {
+        let key = normalize_key_static(&self.key)?;
+        out.reserve(32);
+        let mut need_plus = false;
+        for (active, name) in [
+            (self.mods.ctrl, "ctrl"),
+            (self.mods.alt, "alt"),
+            (self.mods.shift, "shift"),
+            (self.mods.meta, "meta"),
+        ] {
+            if active {
+                if need_plus {
+                    out.push('+');
+                }
+                out.push_str(name);
+                need_plus = true;
+            }
+        }
+        if need_plus {
+            out.push('+');
+        }
+        out.push_str(key);
+        Ok(())
+    }
+
     pub fn encode(&self) -> Result<String, &'static str> {
-        let key = normalize_key(&self.key)?;
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
-        if self.mods.ctrl {
-            parts.push("ctrl");
+        let mut out = String::new();
+        self.write_encoded_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Streams the user-visible display label directly into `out` with zero intermediate allocations.
+    pub fn write_display_label_into(&self, out: &mut String) {
+        out.reserve(32);
+        let mut need_plus = false;
+        for (active, name) in [
+            (self.mods.ctrl, "Ctrl"),
+            (self.mods.alt, "Alt"),
+            (self.mods.shift, "Shift"),
+            (self.mods.meta, "Super"),
+        ] {
+            if active {
+                if need_plus {
+                    out.push('+');
+                }
+                out.push_str(name);
+                need_plus = true;
+            }
         }
-        if self.mods.alt {
-            parts.push("alt");
+        if need_plus {
+            out.push('+');
         }
-        if self.mods.shift {
-            parts.push("shift");
-        }
-        if self.mods.meta {
-            parts.push("meta");
-        }
-        parts.push(&key);
-        Ok(parts.join("+"))
+        push_display_key(out, &self.key);
     }
 
     pub fn display_label(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(5);
-        if self.mods.ctrl {
-            parts.push(String::from("Ctrl"));
-        }
-        if self.mods.alt {
-            parts.push(String::from("Alt"));
-        }
-        if self.mods.shift {
-            parts.push(String::from("Shift"));
-        }
-        if self.mods.meta {
-            parts.push(String::from("Super"));
-        }
-        parts.push(display_key(&self.key));
-        parts.join("+")
+        let mut out = String::new();
+        self.write_display_label_into(&mut out);
+        out
+    }
+
+    /// Parses a hotkey chord directly into `self`, reusing `self.key` capacity (`0` heap allocs
+    /// once sized). Leaves `self` unmodified on error.
+    pub fn parse_into(&mut self, s: &str) -> Result<(), &'static str> {
+        let (mods, canon_key) = parse_chord_parts(s)?;
+        self.mods = mods;
+        self.key.clear();
+        self.key.push_str(canon_key);
+        Ok(())
     }
 
     pub fn parse(s: &str) -> Result<Self, &'static str> {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err("empty hotkey chord");
-        }
-        let mut mods = HotkeyModifiers::none();
-        let mut key: Option<String> = None;
-        for part in trimmed.split('+') {
-            let p = part.trim().to_ascii_lowercase();
-            match p.as_str() {
-                "ctrl" | "control" => mods.ctrl = true,
-                "alt" | "opt" | "option" => mods.alt = true,
-                "shift" => mods.shift = true,
-                "meta" | "super" | "win" | "cmd" => mods.meta = true,
-                "" => return Err("empty hotkey token"),
-                other => {
-                    if key.is_some() {
-                        return Err("multiple primary keys in hotkey chord");
-                    }
-                    key = Some(normalize_key(other)?);
-                }
-            }
-        }
-        let Some(key) = key else {
-            return Err("hotkey chord missing key");
-        };
-        Ok(Self { mods, key })
+        let (mods, canon_key) = parse_chord_parts(s)?;
+        Ok(Self {
+            mods,
+            key: String::from(canon_key),
+        })
     }
 }
 
-pub fn normalize_key(raw: &str) -> Result<String, &'static str> {
-    let lower = raw.trim().to_ascii_lowercase();
-    let canonical = match lower.as_str() {
+fn parse_chord_parts(s: &str) -> Result<(HotkeyModifiers, &'static str), &'static str> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("empty hotkey chord");
+    }
+    let mut mods = HotkeyModifiers::none();
+    let mut key: Option<&'static str> = None;
+    for part in trimmed.split('+') {
+        let p = part.trim();
+        if p.eq_ignore_ascii_case("ctrl") || p.eq_ignore_ascii_case("control") {
+            mods.ctrl = true;
+        } else if p.eq_ignore_ascii_case("alt")
+            || p.eq_ignore_ascii_case("opt")
+            || p.eq_ignore_ascii_case("option")
+        {
+            mods.alt = true;
+        } else if p.eq_ignore_ascii_case("shift") {
+            mods.shift = true;
+        } else if p.eq_ignore_ascii_case("meta")
+            || p.eq_ignore_ascii_case("super")
+            || p.eq_ignore_ascii_case("win")
+            || p.eq_ignore_ascii_case("cmd")
+        {
+            mods.meta = true;
+        } else if p.is_empty() {
+            return Err("empty hotkey token");
+        } else {
+            if key.is_some() {
+                return Err("multiple primary keys in hotkey chord");
+            }
+            key = Some(normalize_key_static(p)?);
+        }
+    }
+    let Some(key) = key else {
+        return Err("hotkey chord missing key");
+    };
+    Ok((mods, key))
+}
+
+/// Normalizes a hotkey primary token case-insensitively into a canonical `&'static str` with zero
+/// heap allocations.
+pub fn normalize_key_static(raw: &str) -> Result<&'static str, &'static str> {
+    const ASCII_SINGLE_LOWER: [&str; 36] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g", "h",
+        "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    let t = raw.trim();
+    if t.len() == 1 {
+        let b = t.as_bytes()[0];
+        if b.is_ascii_digit() {
+            return Ok(ASCII_SINGLE_LOWER[usize::from(b - b'0')]);
+        }
+        if b.is_ascii_alphabetic() {
+            let lower = b | 0x20;
+            return Ok(ASCII_SINGLE_LOWER[10 + usize::from(lower - b'a')]);
+        }
+        return Err("unsupported hotkey key");
+    }
+    let mut lower_buf = [0u8; 16];
+    if t.len() > lower_buf.len() {
+        return Err("unsupported hotkey key");
+    }
+    for (dst, &src) in lower_buf[..t.len()].iter_mut().zip(t.as_bytes()) {
+        if !src.is_ascii() {
+            return Err("unsupported hotkey key");
+        }
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower =
+        core::str::from_utf8(&lower_buf[..t.len()]).map_err(|_| "unsupported hotkey key")?;
+    let canonical = match lower {
         "printscreen" | "prtscr" | "prtsc" | "sysrq" => "printscreen",
-        "space" | " " => "space",
+        "space" => "space",
         "tab" => "tab",
         "enter" | "return" => "enter",
         "escape" | "esc" => "escape",
@@ -138,33 +220,54 @@ pub fn normalize_key(raw: &str) -> Result<String, &'static str> {
         "end" => "end",
         "pageup" | "pgup" => "pageup",
         "pagedown" | "pgdn" => "pagedown",
-        "up" | "down" | "left" | "right" => return Ok(lower),
-        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12"
-        | "f13" => return Ok(lower),
-        s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => return Ok(lower),
+        "up" => "up",
+        "down" => "down",
+        "left" => "left",
+        "right" => "right",
+        "f1" => "f1",
+        "f2" => "f2",
+        "f3" => "f3",
+        "f4" => "f4",
+        "f5" => "f5",
+        "f6" => "f6",
+        "f7" => "f7",
+        "f8" => "f8",
+        "f9" => "f9",
+        "f10" => "f10",
+        "f11" => "f11",
+        "f12" => "f12",
+        "f13" => "f13",
         _ => return Err("unsupported hotkey key"),
     };
-    Ok(String::from(canonical))
+    Ok(canonical)
 }
 
-fn display_key(key: &str) -> String {
+pub fn normalize_key(raw: &str) -> Result<String, &'static str> {
+    normalize_key_static(raw).map(String::from)
+}
+
+fn push_display_key(out: &mut String, key: &str) {
     match key {
-        "printscreen" => String::from("PrintScreen"),
-        "space" => String::from("Space"),
-        "tab" => String::from("Tab"),
-        "enter" => String::from("Enter"),
-        "escape" => String::from("Esc"),
-        "backspace" => String::from("Backspace"),
-        "delete" => String::from("Delete"),
-        "home" => String::from("Home"),
-        "end" => String::from("End"),
-        "pageup" => String::from("PgUp"),
-        "pagedown" => String::from("PgDn"),
-        "up" => String::from("Up"),
-        "down" => String::from("Down"),
-        "left" => String::from("Left"),
-        "right" => String::from("Right"),
-        other => other.to_ascii_uppercase(),
+        "printscreen" => out.push_str("PrintScreen"),
+        "space" => out.push_str("Space"),
+        "tab" => out.push_str("Tab"),
+        "enter" => out.push_str("Enter"),
+        "escape" => out.push_str("Esc"),
+        "backspace" => out.push_str("Backspace"),
+        "delete" => out.push_str("Delete"),
+        "home" => out.push_str("Home"),
+        "end" => out.push_str("End"),
+        "pageup" => out.push_str("PgUp"),
+        "pagedown" => out.push_str("PgDn"),
+        "up" => out.push_str("Up"),
+        "down" => out.push_str("Down"),
+        "left" => out.push_str("Left"),
+        "right" => out.push_str("Right"),
+        other => {
+            for ch in other.chars() {
+                out.push(ch.to_ascii_uppercase());
+            }
+        }
     }
 }
 
@@ -184,22 +287,34 @@ pub enum HotkeyAction {
 }
 
 impl HotkeyAction {
-    pub fn encode(&self) -> Result<String, &'static str> {
+    /// Streams canonical action wire tag directly into `out` with zero intermediate allocations.
+    pub fn write_encoded_into(&self, out: &mut String) -> Result<(), &'static str> {
         match self {
-            Self::Screenshot => Ok(String::from("system:screenshot")),
-            Self::OpenLauncher => Ok(String::from("system:launcher")),
-            Self::ToggleLayout => Ok(String::from("system:layout")),
-            Self::ToggleClipboard => Ok(String::from("system:clipboard")),
-            Self::SwitchKeyboard => Ok(String::from("system:keyboard")),
-            Self::LockScreen => Ok(String::from("system:lock")),
-            Self::OpenBuiltin(app) => Ok(format!("builtin:{}", app.id())),
+            Self::Screenshot => out.push_str("system:screenshot"),
+            Self::OpenLauncher => out.push_str("system:launcher"),
+            Self::ToggleLayout => out.push_str("system:layout"),
+            Self::ToggleClipboard => out.push_str("system:clipboard"),
+            Self::SwitchKeyboard => out.push_str("system:keyboard"),
+            Self::LockScreen => out.push_str("system:lock"),
+            Self::OpenBuiltin(app) => {
+                out.push_str("builtin:");
+                out.push_str(app.id());
+            }
             Self::LaunchApp(id) => {
                 if !valid_hotkey_ident(id) {
                     return Err("invalid hotkey app id");
                 }
-                Ok(format!("app:{id}"))
+                out.push_str("app:");
+                out.push_str(id);
             }
         }
+        Ok(())
+    }
+
+    pub fn encode(&self) -> Result<String, &'static str> {
+        let mut out = String::new();
+        self.write_encoded_into(&mut out)?;
+        Ok(out)
     }
 
     pub fn parse(s: &str) -> Result<Self, &'static str> {
@@ -227,17 +342,31 @@ impl HotkeyAction {
         }
     }
 
-    pub fn label(&self) -> String {
+    /// Streams display label directly into `out` without formatting allocations.
+    pub fn write_label_into(&self, out: &mut String) {
         match self {
-            Self::Screenshot => String::from("Screenshot"),
-            Self::OpenLauncher => String::from("Applications"),
-            Self::ToggleLayout => String::from("Tile Windows"),
-            Self::ToggleClipboard => String::from("Clipboard"),
-            Self::SwitchKeyboard => String::from("Next Keyboard Layout"),
-            Self::LockScreen => String::from("Lock Screen"),
-            Self::OpenBuiltin(app) => format!("Open {}", app.name()),
-            Self::LaunchApp(id) => format!("Launch app '{id}'"),
+            Self::Screenshot => out.push_str("Screenshot"),
+            Self::OpenLauncher => out.push_str("Applications"),
+            Self::ToggleLayout => out.push_str("Tile Windows"),
+            Self::ToggleClipboard => out.push_str("Clipboard"),
+            Self::SwitchKeyboard => out.push_str("Next Keyboard Layout"),
+            Self::LockScreen => out.push_str("Lock Screen"),
+            Self::OpenBuiltin(app) => {
+                out.push_str("Open ");
+                out.push_str(app.name());
+            }
+            Self::LaunchApp(id) => {
+                out.push_str("Launch app '");
+                out.push_str(id);
+                out.push('\'');
+            }
         }
+    }
+
+    pub fn label(&self) -> String {
+        let mut out = String::new();
+        self.write_label_into(&mut out);
+        out
     }
 }
 
@@ -250,17 +379,35 @@ pub struct HotkeyBinding {
 }
 
 impl HotkeyBinding {
-    pub fn encode_value(&self) -> Result<String, &'static str> {
+    /// Streams `chord|action|on|off` directly into `out` without intermediate heap allocations.
+    pub fn write_encoded_value_into(&self, out: &mut String) -> Result<(), &'static str> {
         if !valid_hotkey_ident(&self.id) {
             return Err("invalid hotkey binding id");
         }
-        let chord = self.chord.encode()?;
-        let action = self.action.encode()?;
-        let guest = if self.intercept_in_guest { "on" } else { "off" };
-        Ok(format!("{chord}|{action}|{guest}"))
+        let start_len = out.len();
+        if let Err(e) = self.chord.write_encoded_into(out) {
+            out.truncate(start_len);
+            return Err(e);
+        }
+        out.push('|');
+        if let Err(e) = self.action.write_encoded_into(out) {
+            out.truncate(start_len);
+            return Err(e);
+        }
+        out.push('|');
+        out.push_str(if self.intercept_in_guest { "on" } else { "off" });
+        Ok(())
     }
 
-    pub fn decode_entry(id: &str, value: &str) -> Result<Self, &'static str> {
+    pub fn encode_value(&self) -> Result<String, &'static str> {
+        let mut out = String::with_capacity(48);
+        self.write_encoded_value_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Decodes a binding entry in-place into `self`, reusing string capacities (`0` heap allocs for
+    /// non-`LaunchApp` or already-capacitized `LaunchApp` entries). Leaves `self` untouched on error.
+    pub fn decode_entry_into(&mut self, id: &str, value: &str) -> Result<(), &'static str> {
         if !valid_hotkey_ident(id) {
             return Err("invalid hotkey binding id");
         }
@@ -276,21 +423,77 @@ impl HotkeyBinding {
             "off" | "0" | "false" => false,
             _ => return Err("invalid hotkey guest intercept flag"),
         };
-        Ok(Self {
-            id: String::from(id),
-            chord: HotkeyChord::parse(chord_s)?,
-            action: HotkeyAction::parse(action_s)?,
-            intercept_in_guest,
-        })
+        let (mods, canon_key) = parse_chord_parts(chord_s)?;
+        enum ParsedAction<'a> {
+            Fixed(HotkeyAction),
+            App(&'a str),
+        }
+        let parsed_action = match action_s.trim() {
+            "system:screenshot" => ParsedAction::Fixed(HotkeyAction::Screenshot),
+            "system:launcher" => ParsedAction::Fixed(HotkeyAction::OpenLauncher),
+            "system:layout" => ParsedAction::Fixed(HotkeyAction::ToggleLayout),
+            "system:clipboard" => ParsedAction::Fixed(HotkeyAction::ToggleClipboard),
+            "system:keyboard" => ParsedAction::Fixed(HotkeyAction::SwitchKeyboard),
+            "system:lock" => ParsedAction::Fixed(HotkeyAction::LockScreen),
+            other => {
+                if let Some(bid) = other.strip_prefix("builtin:") {
+                    ParsedAction::Fixed(
+                        BuiltinBootApp::parse(bid)
+                            .map(HotkeyAction::OpenBuiltin)
+                            .ok_or("unknown builtin hotkey target")?,
+                    )
+                } else if let Some(aid) = other.strip_prefix("app:") {
+                    if !valid_hotkey_ident(aid) {
+                        return Err("invalid hotkey app id");
+                    }
+                    ParsedAction::App(aid)
+                } else {
+                    return Err("unknown hotkey action");
+                }
+            }
+        };
+
+        self.id.clear();
+        self.id.push_str(id);
+        self.chord.mods = mods;
+        self.chord.key.clear();
+        self.chord.key.push_str(canon_key);
+        match parsed_action {
+            ParsedAction::Fixed(act) => self.action = act,
+            ParsedAction::App(aid) => {
+                if let HotkeyAction::LaunchApp(existing) = &mut self.action {
+                    existing.clear();
+                    existing.push_str(aid);
+                } else {
+                    self.action = HotkeyAction::LaunchApp(String::from(aid));
+                }
+            }
+        }
+        self.intercept_in_guest = intercept_in_guest;
+        Ok(())
+    }
+
+    pub fn decode_entry(id: &str, value: &str) -> Result<Self, &'static str> {
+        let mut binding = Self {
+            id: String::new(),
+            chord: HotkeyChord {
+                mods: HotkeyModifiers::none(),
+                key: String::new(),
+            },
+            action: HotkeyAction::Screenshot,
+            intercept_in_guest: false,
+        };
+        binding.decode_entry_into(id, value)?;
+        Ok(binding)
     }
 }
 
 pub fn valid_hotkey_ident(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/')
-        })
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
 }
 
 /// Id of the shortcut for the next keyboard layout.
@@ -313,7 +516,10 @@ impl KeyboardSwitch {
             Self::Standard => Some(HotkeyBinding {
                 id: String::from(KEYBOARD_SWITCH),
                 chord: HotkeyChord {
-                    mods: HotkeyModifiers { meta: true, ..HotkeyModifiers::none() },
+                    mods: HotkeyModifiers {
+                        meta: true,
+                        ..HotkeyModifiers::none()
+                    },
                     key: String::from("space"),
                 },
                 action: HotkeyAction::SwitchKeyboard,
@@ -327,8 +533,9 @@ impl KeyboardSwitch {
 
 /// The binding that gets the keys of `id`, when an earlier one in the list has the same keys.
 pub fn earlier_binding<'a>(all: &'a [HotkeyBinding], id: &str) -> Option<&'a HotkeyBinding> {
-    let own = all.iter().find(|binding| binding.id == id)?;
-    all.iter().find(|binding| binding.chord == own.chord).filter(|first| first.id != id)
+    let idx = all.iter().position(|binding| binding.id == id)?;
+    let own = &all[idx];
+    all[..idx].iter().find(|first| first.chord == own.chord)
 }
 
 /// Default global system shortcuts used until the user customizes bindings in Settings -> Shortcuts.

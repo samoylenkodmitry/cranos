@@ -14,6 +14,7 @@ use cranos_runtime::kernel_aux_hotpath::{
     write_worker_completed_status_json_into, write_worker_error_status_json_into,
     write_worker_stats_json_into,
 };
+use cranos_runtime::kernel_tools_devloop_zim_hotpath::fill_worker_input_pattern;
 use cranos_runtime::stbridge_vfs_iommu_hotpath::{
     write_storage_text_parts_into, write_worker_cancelled_json_into,
     write_worker_cancelled_status_json_into, write_worker_mem_limit_err_into,
@@ -33,7 +34,7 @@ use cranos_runtime::worker::{
     SYS_SERVICE_IPC, SYS_SET_TLS, SYS_SPAWN_WAIT, SYS_STAT, SYS_WRITE, WORKER_ABI_VERSION,
     WORKER_IMAGE_LIMIT, WORKER_MMAP_BASE, WORKER_MMAP_END, WORKER_PAGE, WORKER_STACK_LEN,
     WORKER_STACK_MAX_LEN, WORKER_STACK_TOP, Workspace, append_bounded_stdio, decode_spawn_request,
-    encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path, worker_image,
+    encode_spawn_reply, is_valid_rel_path, is_valid_tls_base, resolve_scoped_path_into, worker_image,
     worker_image_min_bytes_with_stack,
 };
 
@@ -152,6 +153,8 @@ pub struct HeadlessProcess {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     io_scratch: Vec<u8>,
+    path_scratch: String,
+    rename_scratch: String,
     next_mmap_va: u64,
     memory_limit: usize,
     budget: ExecutionBudget,
@@ -258,6 +261,8 @@ impl HeadlessProcess {
             stdout: Vec::new(),
             stderr: Vec::new(),
             io_scratch: Vec::new(),
+            path_scratch: String::new(),
+            rename_scratch: String::new(),
             next_mmap_va: WORKER_MMAP_BASE,
             memory_limit: cfg.memory_limit,
             budget: ExecutionBudget::BoundedNs(cfg.time_budget_ns),
@@ -455,13 +460,12 @@ impl HeadlessProcess {
         }
     }
 
-    fn read_path(&self, ptr: u64, len: u64) -> Result<String, i64> {
+    fn read_path_bytes(&self, ptr: u64, len: u64) -> Result<Vec<u8>, i64> {
         let len = usize::try_from(len).map_err(|_| ENAMETOOLONG)?;
         if len > 240 {
             return Err(ENAMETOOLONG);
         }
-        let raw = self.space.read_user(ptr, len).ok_or(EFAULT)?;
-        String::from_utf8(raw).map_err(|_| EINVAL)
+        self.space.read_user(ptr, len).ok_or(EFAULT)
     }
 
     #[inline]
@@ -473,9 +477,15 @@ impl HeadlessProcess {
         }
     }
 
-    fn read_scoped_path(&self, ptr: u64, len: u64) -> Result<String, i64> {
-        let raw = self.read_path(ptr, len)?;
-        resolve_scoped_path(&self.cwd, &raw)
+    fn read_scoped_path_into_scratch(&mut self, ptr: u64, len: u64, secondary: bool) -> Result<(), i64> {
+        let raw = self.read_path_bytes(ptr, len)?;
+        let raw_str = core::str::from_utf8(&raw).map_err(|_| EINVAL)?;
+        let dst = if secondary {
+            &mut self.rename_scratch
+        } else {
+            &mut self.path_scratch
+        };
+        resolve_scoped_path_into(&self.cwd, raw_str, dst)
     }
 
     /// Runs one bounded slice of the worker (or its active child). Fast syscalls batch inside the
@@ -679,8 +689,8 @@ impl HeadlessProcess {
                 {
                     EACCES
                 } else {
-                    match self.read_scoped_path(a0, a1) {
-                        Ok(path) => match self.fds.open(workspace, &path, a2) {
+                    match self.read_scoped_path_into_scratch(a0, a1, false) {
+                        Ok(()) => match self.fds.open(workspace, &self.path_scratch, a2) {
                             Ok(fd) => fd as i64,
                             Err(e) => e,
                         },
@@ -696,20 +706,22 @@ impl HeadlessProcess {
                 Ok(pos) => pos as i64,
                 Err(e) => e,
             },
-            SYS_STAT => match self.read_scoped_path(a0, a1) {
-                Ok(path) if is_valid_rel_path(&path) => match workspace.get(&path) {
-                    Some(data) => data.len() as i64,
-                    None => ENOENT,
-                },
-                Ok(_) => EINVAL,
+            SYS_STAT => match self.read_scoped_path_into_scratch(a0, a1, false) {
+                Ok(()) if is_valid_rel_path(&self.path_scratch) => {
+                    match workspace.get(&self.path_scratch) {
+                        Some(data) => data.len() as i64,
+                        None => ENOENT,
+                    }
+                }
+                Ok(()) => EINVAL,
                 Err(e) => e,
             },
             SYS_REMOVE => {
                 if self.readonly {
                     EACCES
                 } else {
-                    match self.read_scoped_path(a0, a1) {
-                        Ok(path) => match workspace.remove(&path) {
+                    match self.read_scoped_path_into_scratch(a0, a1, false) {
+                        Ok(()) => match workspace.remove(&self.path_scratch) {
                             Ok(()) => 0,
                             Err(e) => e,
                         },
@@ -717,11 +729,16 @@ impl HeadlessProcess {
                     }
                 }
             }
-            SYS_LIST => match self.read_scoped_path(a0, a1) {
-                Ok(prefix) => match workspace.list_matching(&prefix) {
-                    Ok(list) => write_sized_reply(&mut self.space, &list, a2, a3),
-                    Err(e) => e,
-                },
+            SYS_LIST => match self.read_scoped_path_into_scratch(a0, a1, false) {
+                Ok(()) => {
+                    self.io_scratch.clear();
+                    let res = match workspace.list_matching_into(&self.path_scratch, &mut self.io_scratch) {
+                        Ok(()) => write_sized_reply(&mut self.space, &self.io_scratch, a2, a3),
+                        Err(e) => e,
+                    };
+                    self.trim_io_scratch();
+                    res
+                }
                 Err(e) => e,
             },
             SYS_ARGC => self.args.len() as i64,
@@ -729,10 +746,13 @@ impl HeadlessProcess {
                 Some(arg) => write_sized_reply(&mut self.space, arg.as_bytes(), a1, a2),
                 None => ENOENT,
             },
-            SYS_GETENV => match self.read_path(a0, a1) {
-                Ok(key) => match self.env.iter().find(|(k, _)| k == &key) {
-                    Some((_, val)) => write_sized_reply(&mut self.space, val.as_bytes(), a2, a3),
-                    None => ENOENT,
+            SYS_GETENV => match self.read_path_bytes(a0, a1) {
+                Ok(raw) => match core::str::from_utf8(&raw) {
+                    Ok(key) => match self.env.iter().find(|(k, _)| k == key) {
+                        Some((_, val)) => write_sized_reply(&mut self.space, val.as_bytes(), a2, a3),
+                        None => ENOENT,
+                    },
+                    Err(_) => EINVAL,
                 },
                 Err(e) => e,
             },
@@ -795,8 +815,8 @@ impl HeadlessProcess {
                 }
                 Err(e) => e,
             },
-            SYS_METADATA => match self.read_scoped_path(a0, a1) {
-                Ok(path) => match workspace.metadata(&path) {
+            SYS_METADATA => match self.read_scoped_path_into_scratch(a0, a1, false) {
+                Ok(()) => match workspace.metadata(&self.path_scratch) {
                     Ok(info) => {
                         if self.space.write_user(a2, &info.encode()) {
                             0
@@ -812,8 +832,8 @@ impl HeadlessProcess {
                 if self.readonly {
                     EACCES
                 } else {
-                    match self.read_scoped_path(a0, a1) {
-                        Ok(path) => match workspace.mkdir(&path) {
+                    match self.read_scoped_path_into_scratch(a0, a1, false) {
+                        Ok(()) => match workspace.mkdir(&self.path_scratch) {
                             Ok(()) => 0,
                             Err(e) => e,
                         },
@@ -825,8 +845,8 @@ impl HeadlessProcess {
                 if self.readonly {
                     EACCES
                 } else {
-                    match self.read_scoped_path(a0, a1) {
-                        Ok(path) => match workspace.rmdir(&path) {
+                    match self.read_scoped_path_into_scratch(a0, a1, false) {
+                        Ok(()) => match workspace.rmdir(&self.path_scratch) {
                             Ok(()) => 0,
                             Err(e) => e,
                         },
@@ -838,8 +858,11 @@ impl HeadlessProcess {
                 if self.readonly {
                     EACCES
                 } else {
-                    match (self.read_scoped_path(a0, a1), self.read_scoped_path(a2, a3)) {
-                        (Ok(from), Ok(to)) => match workspace.rename(&from, &to) {
+                    match (
+                        self.read_scoped_path_into_scratch(a0, a1, false),
+                        self.read_scoped_path_into_scratch(a2, a3, true),
+                    ) {
+                        (Ok(()), Ok(())) => match workspace.rename(&self.path_scratch, &self.rename_scratch) {
                             Ok(()) => 0,
                             Err(e) => e,
                         },
@@ -861,12 +884,13 @@ impl HeadlessProcess {
                     res
                 }
             }
-            SYS_CHDIR => match self.read_scoped_path(a0, a1) {
-                Ok(path) => {
-                    if workspace.is_dir(&path) {
-                        self.cwd = path;
+            SYS_CHDIR => match self.read_scoped_path_into_scratch(a0, a1, false) {
+                Ok(()) => {
+                    if workspace.is_dir(&self.path_scratch) {
+                        self.cwd.clear();
+                        self.cwd.push_str(&self.path_scratch);
                         0
-                    } else if workspace.get(&path).is_some() {
+                    } else if workspace.get(&self.path_scratch).is_some() {
                         cranos_runtime::worker::ENOTDIR
                     } else {
                         ENOENT
@@ -876,6 +900,7 @@ impl HeadlessProcess {
             },
             SYS_ENVIRON => {
                 let total: usize = self.env.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+                self.io_scratch.clear();
                 self.io_scratch.reserve(total);
                 encode_environ_into(
                     self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
@@ -911,11 +936,16 @@ impl HeadlessProcess {
                     res
                 }
             }
-            SYS_READDIR => match self.read_scoped_path(a0, a1) {
-                Ok(dir) => match workspace.readdir(&dir) {
-                    Ok(entries) => write_sized_reply(&mut self.space, &entries, a2, a3),
-                    Err(e) => e,
-                },
+            SYS_READDIR => match self.read_scoped_path_into_scratch(a0, a1, false) {
+                Ok(()) => {
+                    self.io_scratch.clear();
+                    let res = match workspace.readdir_into(&self.path_scratch, &mut self.io_scratch) {
+                        Ok(()) => write_sized_reply(&mut self.space, &self.io_scratch, a2, a3),
+                        Err(e) => e,
+                    };
+                    self.trim_io_scratch();
+                    res
+                }
                 Err(e) => e,
             },
             _ => ENOSYS,
@@ -1203,25 +1233,31 @@ pub fn start_json(body: &str) -> Result<String, String> {
         .get("args")
         .and_then(serde_json::Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(String::from)
-                .collect()
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    out.push(String::from(s));
+                }
+            }
+            out
         })
         .unwrap_or_default();
     let env: Vec<(String, String)> = parsed
         .get("env")
         .and_then(serde_json::Value::as_array)
         .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let pair = item.as_array()?;
-                    Some((
-                        String::from(pair.first()?.as_str()?),
-                        String::from(pair.get(1)?.as_str()?),
-                    ))
-                })
-                .collect()
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(pair) = item.as_array()
+                    && let (Some(k), Some(v)) = (
+                        pair.first().and_then(serde_json::Value::as_str),
+                        pair.get(1).and_then(serde_json::Value::as_str),
+                    )
+                {
+                    out.push((String::from(k), String::from(v)));
+                }
+            }
+            out
         })
         .unwrap_or_default();
     let input_bytes = parsed
@@ -1250,6 +1286,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
         .get("inline_files")
         .and_then(serde_json::Value::as_array)
     {
+        inline_files.reserve(arr.len());
         for item in arr {
             let pair = item
                 .as_array()
@@ -1296,13 +1333,6 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         WorkerSource::Esp(name) => read_worker_elf(&name).await?,
                         WorkerSource::Artifact(bytes) => bytes,
                     };
-                    if seed_self {
-                        workspace.insert("bin/worker.elf", elf.clone()).map_err(|e| {
-                            let mut msg = String::new();
-                            write_worker_seed_err_into("bin/worker.elf", e, &mut msg);
-                            msg
-                        })?;
-                    }
                     for (ws_path, data) in inline_files {
                         workspace.insert(&ws_path, data).map_err(|e| {
                             let mut msg = String::new();
@@ -1312,9 +1342,7 @@ pub fn start_json(body: &str) -> Result<String, String> {
                     }
                     if input_bytes > 0 {
                         let mut buf = vec![0u8; input_bytes];
-                        for (i, b) in buf.iter_mut().enumerate() {
-                            *b = (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8;
-                        }
+                        fill_worker_input_pattern(&mut buf);
                         workspace.insert("input.bin", buf).map_err(|e| {
                             let mut msg = String::new();
                             write_worker_seed_err_into("input.bin", e, &mut msg);
@@ -1330,8 +1358,19 @@ pub fn start_json(body: &str) -> Result<String, String> {
                         time_budget_ns,
                         depth: 0,
                     };
-                    let proc = HeadlessProcess::load(&elf, cfg)?;
-                    drop(elf);
+                    let proc = if seed_self {
+                        workspace.insert("bin/worker.elf", elf).map_err(|e| {
+                            let mut msg = String::new();
+                            write_worker_seed_err_into("bin/worker.elf", e, &mut msg);
+                            msg
+                        })?;
+                        let seeded = workspace
+                            .get("bin/worker.elf")
+                            .ok_or_else(|| String::from("seeded worker ELF missing"))?;
+                        HeadlessProcess::load(seeded, cfg)?
+                    } else {
+                        HeadlessProcess::load(&elf, cfg)?
+                    };
                     run_loaded_worker(proc, workspace).await
                 }
                 .await;
@@ -1341,10 +1380,10 @@ pub fn start_json(body: &str) -> Result<String, String> {
                             .get("out/child.txt")
                             .and_then(|b| core::str::from_utf8(b).ok())
                             .map(String::from);
-                        let workspace_files = ws
-                            .iter()
-                            .map(|(p, b)| (String::from(p), b.len()))
-                            .collect();
+                        let mut workspace_files = Vec::with_capacity(ws.file_count());
+                        for (p, b) in ws.iter() {
+                            workspace_files.push((String::from(p), b.len()));
+                        }
                         WorkerJobReport {
                             cancelled: false,
                             error: None,

@@ -9,12 +9,18 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 
+use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
+    ZimArticleJsonView, ZimCatalogJsonView, ZimHitJsonView, decode_trimmed_utf8_lossy_into,
+    write_zim_article_json_into, write_zim_article_not_found_into, write_zim_catalog_json_into,
+    write_zim_catalog_text_into, write_zim_hits_json_into, write_zim_hits_text_into,
+    write_zim_no_match_into, write_zim_unsupported_version_into,
+};
 use cranos_runtime::kernel_zim_config_hotpath::{
     ZimCatalogEntry, ZimQueryScratch, ZimSearchMode, is_zim_filename, resolve_zim_archive_index_by,
     select_top_zim_archives_by,
 };
+use cranos_runtime::openai_sse::push_u64_dec;
 use cranos_runtime::zim_core::{
     self, DirEntryKind, HtmlMarkdownScratch, MAX_DIR_ENTRY_READ, ZimHeader, ZimHeaderError, le32,
     le64,
@@ -181,7 +187,9 @@ fn parse_header(b: &[u8; 80]) -> Result<ZimHeader, String> {
     zim_core::parse_header(b).map_err(|e| match e {
         ZimHeaderError::BadMagic => String::from("bad ZIM magic"),
         ZimHeaderError::UnsupportedVersion { major, minor } => {
-            format!("unsupported ZIM version {}.{}", major, minor)
+            let mut msg = String::with_capacity(32);
+            write_zim_unsupported_version_into(&mut msg, major, minor);
+            msg
         }
     })
 }
@@ -281,7 +289,7 @@ impl OpenZim {
         if mime_cap > 0 {
             file.read_exact_at(hdr.mime_list_pos, mime_buf)?;
         }
-        let mut mimes = Vec::new();
+        let mut mimes = Vec::with_capacity(16);
         let mut p = 0usize;
         while p < mime_buf.len() {
             let rel = mime_buf[p..]
@@ -539,8 +547,7 @@ impl OpenZim {
             .position(|c| c.cluster_idx == cluster_idx)
         {
             if pos + 1 < self.cluster_cache.len() {
-                let entry = self.cluster_cache.remove(pos);
-                self.cluster_cache.push(entry);
+                self.cluster_cache[pos..].rotate_left(1);
             }
             let c = &self.cluster_cache[self.cluster_cache.len() - 1];
             let sl = slice_cluster_blob(&c.data, c.extended, blob_idx)?;
@@ -603,17 +610,10 @@ impl OpenZim {
         };
         let mut buf = core::mem::take(&mut self.blob_scratch);
         let ok = self.read_blob_into(cluster, blob, 512, &mut buf).is_ok();
-        let out = if ok {
-            let s = String::from_utf8_lossy(&buf);
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                String::new()
-            } else {
-                String::from(trimmed)
-            }
-        } else {
-            String::new()
-        };
+        let mut out = String::new();
+        if ok {
+            decode_trimmed_utf8_lossy_into(&buf, &mut out);
+        }
         self.blob_scratch = buf;
         out
     }
@@ -701,10 +701,11 @@ impl OpenZim {
                     .iter()
                     .any(|h| zim_core::path_matches_ns_url(&h.path, e.ns, e.url))
             {
-                let mut fp = String::new();
+                let mut fp = String::with_capacity(2 + e.url.len());
                 zim_core::format_ns_path_into(&mut fp, e.ns, e.url);
-                let mut title = String::new();
-                zim_core::push_utf8_lossy(&mut title, e.display_title());
+                let dt = e.display_title();
+                let mut title = String::with_capacity(dt.len());
+                zim_core::push_utf8_lossy(&mut title, dt);
                 hits.push(ZimSearchHit {
                     archive: self.filename.clone(),
                     path: fp,
@@ -784,9 +785,9 @@ impl OpenZim {
                 } else {
                     150.0
                 };
-                let mut fp = String::new();
+                let mut fp = String::with_capacity(2 + e.url.len());
                 zim_core::format_ns_path_into(&mut fp, e.ns, e.url);
-                let mut title = String::new();
+                let mut title = String::with_capacity(dt.len());
                 zim_core::push_utf8_lossy(&mut title, dt);
                 hits.push(ZimSearchHit {
                     archive: self.filename.clone(),
@@ -840,12 +841,14 @@ impl OpenZim {
         let mut raw_buf = [0u8; MAX_DIR_ENTRY_READ];
         for (path, score) in raw_hits {
             let (ns, url) = zim_core::split_ns_path(&path, self.content_ns);
-            let mut title = String::new();
+            let mut title = String::with_capacity(url.len());
             if let Some(u) = self.find_url_exact_with_buf(ns, url, &mut raw_buf)
                 && let Ok(len) = self.read_entry_raw(u, &mut raw_buf)
                 && let Ok(e) = zim_core::parse_dir_entry(&raw_buf[..len])
             {
-                zim_core::push_utf8_lossy(&mut title, e.display_title());
+                let dt = e.display_title();
+                title.reserve(dt.len().saturating_sub(title.capacity()));
+                zim_core::push_utf8_lossy(&mut title, dt);
             } else {
                 title.push_str(url);
             }
@@ -934,7 +937,11 @@ impl OpenZim {
                 let alt = if ns == 'A' { 'C' } else { 'A' };
                 self.find_url_exact_with_buf(alt, url, &mut raw_buf)
             })
-            .ok_or_else(|| format!("article '{}' not found in {}", raw_path, self.filename))?;
+            .ok_or_else(|| {
+                let mut msg = String::new();
+                write_zim_article_not_found_into(&mut msg, raw_path, &self.filename);
+                msg
+            })?;
         let (entry_path, entry_title, mime, cluster, blob) = {
             let entry = self.resolve_entry_raw(idx, &mut raw_buf)?;
             let DirEntryKind::Content {
@@ -945,10 +952,11 @@ impl OpenZim {
             else {
                 return Err(String::from("unresolved redirect"));
             };
-            let mut fp = String::new();
+            let mut fp = String::with_capacity(2 + entry.url.len());
             zim_core::format_ns_path_into(&mut fp, entry.ns, entry.url);
-            let mut title = String::new();
-            zim_core::push_utf8_lossy(&mut title, entry.display_title());
+            let dt = entry.display_title();
+            let mut title = String::with_capacity(dt.len());
+            zim_core::push_utf8_lossy(&mut title, dt);
             (fp, title, mime, cluster, blob)
         };
         let mime_str = self
@@ -1019,7 +1027,10 @@ fn scan_ext4_dir_for_zim(
     out: &mut Vec<ZimArchiveInfo>,
 ) {
     dir_buf.clear();
-    let _ = write!(dir_buf, "vol{vol_idx}:{rel_dir}");
+    dir_buf.push_str("vol");
+    push_u64_dec(dir_buf, vol_idx as u64);
+    dir_buf.push(':');
+    dir_buf.push_str(rel_dir);
     let Ok(entries) = ext4::list_dir(dir_buf) else {
         return;
     };
@@ -1028,11 +1039,16 @@ fn scan_ext4_dir_for_zim(
             continue;
         }
         path_buf.clear();
+        path_buf.push_str("vol");
+        push_u64_dec(path_buf, vol_idx as u64);
         if rel_dir == "/" {
-            let _ = write!(path_buf, "vol{vol_idx}:/{}", e.name);
+            path_buf.push_str(":/");
         } else {
-            let _ = write!(path_buf, "vol{vol_idx}:{rel_dir}/{}", e.name);
+            path_buf.push(':');
+            path_buf.push_str(rel_dir);
+            path_buf.push('/');
         }
+        path_buf.push_str(&e.name);
         if out.iter().any(|z| z.path == *path_buf) {
             continue;
         }
@@ -1075,13 +1091,17 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
             scan_ext4_dir_for_zim(vi, base, &mut dir_buf, &mut path_buf, &mut found);
         }
         dir_buf.clear();
-        let _ = write!(dir_buf, "vol{vi}:/home");
+        dir_buf.push_str("vol");
+        push_u64_dec(&mut dir_buf, vi as u64);
+        dir_buf.push_str(":/home");
         if let Ok(users) = ext4::list_dir(&dir_buf) {
             for u in users {
                 if u.is_dir && !u.name.starts_with('.') {
                     for sub in ["/kiwix", "/zim", "/Downloads"] {
                         sub_buf.clear();
-                        let _ = write!(sub_buf, "/home/{}{}", u.name, sub);
+                        sub_buf.push_str("/home/");
+                        sub_buf.push_str(&u.name);
+                        sub_buf.push_str(sub);
                         scan_ext4_dir_for_zim(vi, &sub_buf, &mut dir_buf, &mut path_buf, &mut found);
                     }
                 }
@@ -1092,7 +1112,9 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
     for ni in 0..n_ntfs {
         for sub in ["/kiwix", "/zim"] {
             dir_buf.clear();
-            let _ = write!(dir_buf, "/ntfs{ni}{sub}");
+            dir_buf.push_str("/ntfs");
+            push_u64_dec(&mut dir_buf, ni as u64);
+            dir_buf.push_str(sub);
             scan_ntfs_dir_for_zim(&dir_buf, &mut path_buf, &mut found);
         }
     }
@@ -1116,7 +1138,7 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
     found
 }
 
-fn commit_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) -> Vec<ZimArchiveInfo> {
+fn store_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) {
     let ms = cpu::now_nanos().saturating_sub(t0) / 1_000_000;
     if !found.is_empty() || force {
         let total_gib: u64 = found.iter().map(|z| z.size_bytes).sum::<u64>() / (1024 * 1024 * 1024);
@@ -1128,13 +1150,23 @@ fn commit_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) -> Vec<ZimAr
         );
     }
     unsafe {
-        *(&raw mut ZIM_CATALOG) = found.clone();
+        *(&raw mut ZIM_CATALOG) = found;
         *(&raw mut ZIM_SCANNED) = true;
         if force {
             (*(&raw mut ZIM_ACTIVE)).clear();
         }
     }
-    found
+}
+
+fn ensure_catalog_ready() {
+    unsafe {
+        if *(&raw const ZIM_SCANNED) {
+            return;
+        }
+    }
+    let t0 = cpu::now_nanos();
+    let found = scan_catalog();
+    store_catalog(found, false, t0);
 }
 
 /// Discovers all `.zim` Kiwix archives across mounted `ext4` (NVMe + SATA AHCI) and `ntfs` volumes.
@@ -1146,7 +1178,8 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
     }
     let t0 = cpu::now_nanos();
     let found = scan_catalog();
-    commit_catalog(found, force, t0)
+    store_catalog(found, force, t0);
+    unsafe { (*(&raw const ZIM_CATALOG)).clone() }
 }
 
 /// Cooperative variant of [`discover`] that keeps the desktop responsive on slow NVMe disks.
@@ -1158,7 +1191,8 @@ pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
     }
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
-    commit_catalog(found, force, t0)
+    store_catalog(found, force, t0);
+    unsafe { (*(&raw const ZIM_CATALOG)).clone() }
 }
 
 pub fn archive_count() -> usize {
@@ -1177,14 +1211,21 @@ fn catalog_entry_view(z: &ZimArchiveInfo) -> ZimCatalogEntry<'_> {
     }
 }
 
-fn resolve_in_catalog(cat: &[ZimArchiveInfo], selector: &str) -> Result<ZimArchiveInfo, String> {
+fn resolve_in_catalog_ref<'a>(
+    cat: &'a [ZimArchiveInfo],
+    selector: &str,
+) -> Result<&'a ZimArchiveInfo, String> {
     if cat.is_empty() {
         return Err(String::from("no .zim Kiwix archives discovered"));
     }
     let sel = selector.trim();
     resolve_zim_archive_index_by(cat, sel, catalog_entry_view)
-        .map(|idx| cat[idx].clone())
-        .ok_or_else(|| format!("no Kiwix archive matches '{}'", sel))
+        .map(|idx| &cat[idx])
+        .ok_or_else(|| {
+            let mut msg = String::new();
+            write_zim_no_match_into(&mut msg, sel);
+            msg
+        })
 }
 
 fn with_open_zim<T>(
@@ -1200,8 +1241,7 @@ fn with_open_zim<T>(
         let pool = &mut *(&raw mut ZIM_ACTIVE);
         if let Some(pos) = pool.iter().position(|z| z.path == info.path) {
             if pos + 1 < pool.len() {
-                let item = pool.remove(pos);
-                pool.push(item);
+                pool[pos..].rotate_left(1);
             }
             let last = pool.len() - 1;
             return f(&mut pool[last]);
@@ -1256,10 +1296,10 @@ fn search_in_catalog(
         return Ok((all_hits, String::from("all"), us));
     }
 
-    let target = resolve_in_catalog(cat, sel)?;
-    let hits = with_open_zim(&target, |oz| Ok(oz.search(q, m, lim)))?;
+    let target = resolve_in_catalog_ref(cat, sel)?;
+    let hits = with_open_zim(target, |oz| Ok(oz.search(q, m, lim)))?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
-    Ok((hits, target.filename, us))
+    Ok((hits, target.filename.clone(), us))
 }
 
 pub fn search(
@@ -1269,8 +1309,9 @@ pub fn search(
     limit: usize,
 ) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
     let t0 = cpu::now_nanos();
-    let cat = discover(false);
-    search_in_catalog(&cat, query, archive, mode, limit, t0)
+    ensure_catalog_ready();
+    let cat = unsafe { &*(&raw const ZIM_CATALOG) };
+    search_in_catalog(cat, query, archive, mode, limit, t0)
 }
 
 /// Cooperative variant of [`search`] that keeps the desktop responsive while reading ZIM indices.
@@ -1297,8 +1338,8 @@ fn read_article_in_catalog(
     raw: bool,
     t0: u64,
 ) -> Result<(ZimArticle, u64), String> {
-    let target = resolve_in_catalog(cat, archive)?;
-    let art = with_open_zim(&target, |oz| oz.read_article(path, max_chars, offset, raw))?;
+    let target = resolve_in_catalog_ref(cat, archive)?;
+    let art = with_open_zim(target, |oz| oz.read_article(path, max_chars, offset, raw))?;
     let us = cpu::now_nanos().saturating_sub(t0) / 1000;
     Ok((art, us))
 }
@@ -1311,8 +1352,9 @@ pub fn read_article(
     raw: bool,
 ) -> Result<(ZimArticle, u64), String> {
     let t0 = cpu::now_nanos();
-    let cat = discover(false);
-    read_article_in_catalog(&cat, archive, path, max_chars, offset, raw, t0)
+    ensure_catalog_ready();
+    let cat = unsafe { &*(&raw const ZIM_CATALOG) };
+    read_article_in_catalog(cat, archive, path, max_chars, offset, raw, t0)
 }
 
 /// Cooperative variant of [`read_article`] that keeps the desktop responsive while reading ZIM clusters.
@@ -1331,88 +1373,34 @@ pub async fn read_article_later(
     .await
 }
 
-pub fn format_catalog_json(list: &[ZimArchiveInfo]) -> String {
-    let mut out = String::with_capacity(32 + list.len() * 256);
-    let _ = write!(out, "{{\"ok\":true,\"count\":{},\"archives\":[", list.len());
-    for (i, z) in list.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"filename\":\"");
-        zim_core::write_json_escaped(&mut out, &z.filename);
-        out.push_str("\",\"path\":\"");
-        zim_core::write_json_escaped(&mut out, &z.path);
-        let _ = write!(
-            out,
-            "\",\"size_bytes\":{},\"version\":\"{}.{}\",\"articles\":{},\"clusters\":{},\"title\":\"",
-            z.size_bytes, z.major, z.minor, z.article_count, z.cluster_count
-        );
-        zim_core::write_json_escaped(&mut out, &z.title);
-        out.push_str("\",\"date\":\"");
-        zim_core::write_json_escaped(&mut out, &z.date);
-        out.push_str("\",\"lang\":\"");
-        zim_core::write_json_escaped(&mut out, &z.language);
-        out.push_str("\",\"description\":\"");
-        zim_core::write_json_escaped(&mut out, &z.description);
-        let _ = write!(
-            out,
-            "\",\"xapian_title\":{},\"xapian_full\":{},\"title_v1\":{}}}",
-            z.has_title_xapian, z.has_fulltext_xapian, z.has_title_listing_v1
-        );
+fn catalog_json_view(z: &ZimArchiveInfo) -> ZimCatalogJsonView<'_> {
+    ZimCatalogJsonView {
+        filename: &z.filename,
+        path: &z.path,
+        size_bytes: z.size_bytes,
+        major: z.major,
+        minor: z.minor,
+        article_count: z.article_count,
+        cluster_count: z.cluster_count,
+        title: &z.title,
+        date: &z.date,
+        language: &z.language,
+        description: &z.description,
+        has_title_xapian: z.has_title_xapian,
+        has_fulltext_xapian: z.has_fulltext_xapian,
+        has_title_listing_v1: z.has_title_listing_v1,
     }
-    out.push_str("]}\n");
+}
+
+pub fn format_catalog_json(list: &[ZimArchiveInfo]) -> String {
+    let mut out = String::new();
+    write_zim_catalog_json_into(&mut out, list.iter().map(catalog_json_view));
     out
 }
 
 pub fn format_catalog_text(list: &[ZimArchiveInfo]) -> String {
-    if list.is_empty() {
-        return String::from("No offline Kiwix .zim archives found on mounted ext4/NTFS disks.");
-    }
-    let total_gib: u64 = list.iter().map(|z| z.size_bytes).sum::<u64>() / (1024 * 1024 * 1024);
-    let mut out = String::with_capacity(64 + list.len().min(48) * 96);
-    let _ = writeln!(
-        out,
-        "Offline Kiwix archives ({} files, {} GiB total):",
-        list.len(),
-        total_gib
-    );
-    for (i, z) in list.iter().take(48).enumerate() {
-        let xtag = match (z.has_title_xapian, z.has_fulltext_xapian) {
-            (true, true) => "xapian:title+full",
-            (true, false) => "xapian:title",
-            (false, true) => "xapian:full",
-            (false, false) => "prefix-only",
-        };
-        let date = if z.date.is_empty() { "-" } else { &z.date };
-        if z.size_bytes >= 1024 * 1024 * 1024 {
-            let _ = writeln!(
-                out,
-                "{}. {} ({}.{} GiB, v{}.{}, {} entries, {}, {})",
-                i + 1,
-                z.filename,
-                z.size_bytes / (1024 * 1024 * 1024),
-                (z.size_bytes / (102 * 1024 * 1024)) % 10,
-                z.major,
-                z.minor,
-                z.article_count,
-                date,
-                xtag
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{}. {} ({} MiB, v{}.{}, {} entries, {}, {})",
-                i + 1,
-                z.filename,
-                z.size_bytes / (1024 * 1024),
-                z.major,
-                z.minor,
-                z.article_count,
-                date,
-                xtag
-            );
-        }
-    }
+    let mut out = String::new();
+    write_zim_catalog_text_into(&mut out, list.iter().map(catalog_json_view));
     out
 }
 
@@ -1423,89 +1411,57 @@ pub fn format_hits_json(
     us: u64,
     hits: &[ZimSearchHit],
 ) -> String {
-    let mut out = String::with_capacity(96 + query.len() + archive.len() + hits.len() * 144);
-    out.push_str("{\"ok\":true,\"query\":\"");
-    zim_core::write_json_escaped(&mut out, query);
-    out.push_str("\",\"archive\":\"");
-    zim_core::write_json_escaped(&mut out, archive);
-    out.push_str("\",\"mode\":\"");
-    zim_core::write_json_escaped(&mut out, mode);
-    let _ = write!(
-        out,
-        "\",\"query_us\":{},\"count\":{},\"hits\":[",
+    let mut out = String::new();
+    write_zim_hits_json_into(
+        &mut out,
+        query,
+        archive,
+        mode,
         us,
-        hits.len()
+        hits.iter().map(|h| ZimHitJsonView {
+            archive: &h.archive,
+            path: &h.path,
+            title: &h.title,
+            score: h.score,
+            source: h.source,
+        }),
     );
-    for (i, h) in hits.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"archive\":\"");
-        zim_core::write_json_escaped(&mut out, &h.archive);
-        out.push_str("\",\"path\":\"");
-        zim_core::write_json_escaped(&mut out, &h.path);
-        out.push_str("\",\"title\":\"");
-        zim_core::write_json_escaped(&mut out, &h.title);
-        let _ = write!(
-            out,
-            "\",\"score\":{:.2},\"source\":\"{}\"}}",
-            h.score, h.source
-        );
-    }
-    out.push_str("]}\n");
     out
 }
 
 pub fn format_hits_text(query: &str, archive: &str, us: u64, hits: &[ZimSearchHit]) -> String {
-    if hits.is_empty() {
-        return format!("zim_search('{}' in {}, {}us): 0 hits", query, archive, us);
-    }
-    let mut out = String::with_capacity(64 + query.len() + archive.len() + hits.len() * 80);
-    let _ = writeln!(
-        out,
-        "zim_search('{}' in {}, {} hits in {}us):",
+    let mut out = String::new();
+    write_zim_hits_text_into(
+        &mut out,
         query,
         archive,
-        hits.len(),
-        us
+        us,
+        hits.iter().map(|h| ZimHitJsonView {
+            archive: &h.archive,
+            path: &h.path,
+            title: &h.title,
+            score: h.score,
+            source: h.source,
+        }),
     );
-    for (i, h) in hits.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "{}. [{}] {} -> {} ({})",
-            i + 1,
-            h.archive,
-            h.title,
-            h.path,
-            h.source
-        );
-    }
     out
 }
 
 pub fn format_article_json(art: &ZimArticle, us: u64) -> String {
-    let mut out = String::with_capacity(
-        160 + art.archive.len()
-            + art.path.len()
-            + art.title.len()
-            + art.mime.len()
-            + art.content.len(),
+    let mut out = String::new();
+    write_zim_article_json_into(
+        &mut out,
+        &ZimArticleJsonView {
+            archive: &art.archive,
+            path: &art.path,
+            title: &art.title,
+            mime: &art.mime,
+            total_chars: art.total_chars,
+            offset: art.offset,
+            content: &art.content,
+        },
+        us,
     );
-    out.push_str("{\"ok\":true,\"archive\":\"");
-    zim_core::write_json_escaped(&mut out, &art.archive);
-    out.push_str("\",\"path\":\"");
-    zim_core::write_json_escaped(&mut out, &art.path);
-    out.push_str("\",\"title\":\"");
-    zim_core::write_json_escaped(&mut out, &art.title);
-    out.push_str("\",\"mime\":\"");
-    zim_core::write_json_escaped(&mut out, &art.mime);
-    let _ = write!(
-        out,
-        "\",\"total_chars\":{},\"offset\":{},\"read_us\":{},\"content\":\"",
-        art.total_chars, art.offset, us
-    );
-    zim_core::write_json_escaped(&mut out, &art.content);
-    out.push_str("\"}\n");
     out
 }
 

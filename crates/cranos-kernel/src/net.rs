@@ -2844,6 +2844,19 @@ impl NetStack {
                     self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
                 }
             }
+        } else if method == "POST"
+            && matches!(
+                path_base,
+                "/build/cargo_pipeline/probe" | "/api/build/cargo_pipeline_probe"
+            )
+        {
+            match crate::build_service::run_native_cargo_pipeline_probe_json() {
+                Ok(body) => self.send_api_http_response(conn_idx, "200 OK", "application/json", &body),
+                Err(err) => {
+                    let body = format!("{{\"ok\":false,\"error\":\"{}\"}}\n", json_escape(&err));
+                    self.send_api_http_response(conn_idx, "422 Unprocessable Entity", "application/json", &body);
+                }
+            }
         } else if method == "GET" && path_base == "/build/bootstrap/status" {
             let body = crate::toolchain_bootstrap::status_json();
             self.send_api_http_response(conn_idx, "200 OK", "application/json", &body);

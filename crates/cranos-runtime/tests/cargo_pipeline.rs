@@ -6,17 +6,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use cranos_runtime::block_volume::crc32_ieee;
 use cranos_runtime::cargo_graph::{
     BuildGraph, BuildPlanConfig, Lockfile, Manifest, PackageSourceInput, UnitKind,
     parse_workspace_defaults,
 };
 use cranos_runtime::cargo_pipeline::{
-    ArtifactKind, ArtifactStore, AtomicCancelFlag, BuildScriptDirectiveRef, CargoPipeline,
-    CompiledUnitOutput, DirectiveRejectReason, MAX_BUILD_SCRIPT_DIRECTIVE_LINE_BYTES,
-    MAX_BUILD_SCRIPT_DIRECTIVES, MAX_BUILD_SCRIPT_STDOUT_BYTES, MemoryArtifactStore, NeverCancel,
-    PipelineConfig, PipelineError, StoredArtifact, UnitCompileRequest, UnitCompilerBackend,
-    inspect_elf64_for_loader, parse_build_script_directive, parse_build_script_stdout,
-    probe_graph_cache_hits_into, probe_keys_cache_hits_into,
+    ArtifactCodecError, ArtifactKind, ArtifactStore, AtomicCancelFlag, BuildScriptDirectiveRef,
+    CRNART01_HEADER_BYTES, CRNART01_MAGIC, CRNART01_VERSION, CargoPipeline, CompiledUnitOutput,
+    DirectiveRejectReason, MAX_BUILD_SCRIPT_DIRECTIVE_LINE_BYTES, MAX_BUILD_SCRIPT_DIRECTIVES,
+    MAX_BUILD_SCRIPT_STDOUT_BYTES, MemoryArtifactStore, NeverCancel, PipelineConfig, PipelineError,
+    StoredArtifact, UnitCompileRequest, UnitCompilerBackend, inspect_elf64_for_loader,
+    parse_build_script_directive, parse_build_script_stdout, probe_graph_cache_hits_into,
+    probe_keys_cache_hits_into,
 };
 use cranos_runtime::elf_archive::{ArchiveWriteMember, write_gnu_archive};
 use cranos_runtime::elf_link::{LinkConfig, LinkInput, LinkLayout};
@@ -1389,5 +1391,690 @@ fn zero_allocation_hotpath_proofs_and_64_crate_cache_benchmark() {
         times[RUNS / 2],
         allocs_elf,
         bytes_elf
+    );
+}
+
+#[test]
+fn crnart01_persistence_roundtrip_budget_eviction_and_every_byte_tamper_rejection() {
+    let bs_out = parse_build_script_stdout(
+        "cargo::rustc-cfg=cranos_pipe_ring3\n\
+         cargo::rustc-env=BUILD_TAG=v1\n\
+         cargo::rustc-link-lib=static=cranos_math\n\
+         cargo::rustc-link-search=native=libs/x86_64\n\
+         cargo::rerun-if-changed=build.rs\n\
+         cargo::rerun-if-env-changed=CRANOS_OPT\n\
+         cargo::warning=persist test\n",
+        None,
+    )
+    .unwrap();
+
+    let entries = [
+        (
+            sha256(b"key-obj"),
+            StoredArtifact::new(ArtifactKind::Object, b"ELF_OBJ_PAYLOAD".to_vec(), None),
+        ),
+        (
+            sha256(b"key-rlib"),
+            StoredArtifact::new(
+                ArtifactKind::RlibArchive,
+                b"!<arch>\nRLIB_DATA".to_vec(),
+                None,
+            ),
+        ),
+        (
+            sha256(b"key-pm"),
+            StoredArtifact::new(
+                ArtifactKind::ProcMacroSharedLib,
+                b"PROC_MACRO_SO".to_vec(),
+                None,
+            ),
+        ),
+        (
+            sha256(b"key-bs"),
+            StoredArtifact::new(
+                ArtifactKind::BuildScriptOutput,
+                bs_out.output_sha256.to_vec(),
+                Some(bs_out.clone()),
+            ),
+        ),
+        (
+            sha256(b"key-elf"),
+            StoredArtifact::new(
+                ArtifactKind::LinkedElf64,
+                b"\x7fELF_LINKED_BIN".to_vec(),
+                None,
+            ),
+        ),
+    ];
+
+    // 1. Insertion-order-independent deterministic CRNART01 encoding & exact round-trip.
+    let mut store_fwd = MemoryArtifactStore::new();
+    for (k, v) in &entries {
+        store_fwd.put(*k, v.clone());
+    }
+    let mut store_rev = MemoryArtifactStore::new();
+    for (k, v) in entries.iter().rev() {
+        store_rev.put(*k, v.clone());
+    }
+    let blob_fwd = store_fwd.encode_crnart01().expect("encode fwd");
+    let blob_rev = store_rev.encode_crnart01().expect("encode rev");
+    assert_eq!(
+        blob_fwd, blob_rev,
+        "CRNART01 encoding must be order-independent"
+    );
+    assert_eq!(&blob_fwd[0..8], &CRNART01_MAGIC);
+
+    let (count, payload_len, env_sha) =
+        MemoryArtifactStore::verify_crnart01_envelope(&blob_fwd).expect("verify envelope");
+    assert_eq!(count, entries.len());
+    assert_eq!(payload_len as usize, blob_fwd.len() - CRNART01_HEADER_BYTES);
+    assert_ne!(env_sha, [0u8; 32]);
+
+    let decoded = MemoryArtifactStore::decode_crnart01(&blob_fwd).expect("decode CRNART01");
+    assert_eq!(decoded.entry_count(), entries.len());
+    assert_eq!(
+        decoded.total_payload_bytes(),
+        store_fwd.total_payload_bytes()
+    );
+    for (k, expected) in &entries {
+        let got = decoded
+            .get_verified(k)
+            .expect("verified read")
+            .expect("entry present");
+        assert_eq!(got, expected);
+    }
+
+    // 2. Every-byte single-bit tamper rejection across 100% of blob_fwd bytes!
+    for off in 0..blob_fwd.len() {
+        let mut flipped = blob_fwd.clone();
+        flipped[off] ^= 0x01;
+        assert!(
+            MemoryArtifactStore::decode_crnart01(&flipped).is_err(),
+            "single-bit flip at offset {off} of {} must fail closed",
+            blob_fwd.len()
+        );
+    }
+
+    // 3. Duplicate key rejection even with freshly signed header/body CRC32 + SHA-256.
+    let mut dup_body = Vec::new();
+    let dup_key = sha256(b"dup-key");
+    let dup_payload = b"same";
+    let dup_sha = sha256(dup_payload);
+    for _ in 0..2 {
+        dup_body.extend_from_slice(&dup_key);
+        dup_body.push(1); // Object
+        dup_body.push(0); // no build_script_output
+        dup_body.extend_from_slice(&0u16.to_le_bytes());
+        dup_body.extend_from_slice(&dup_sha);
+        dup_body.extend_from_slice(&(dup_payload.len() as u32).to_le_bytes());
+        dup_body.extend_from_slice(dup_payload);
+    }
+    let mut dup_blob = vec![0u8; CRNART01_HEADER_BYTES];
+    dup_blob[0..8].copy_from_slice(&CRNART01_MAGIC);
+    dup_blob[8..10].copy_from_slice(&CRNART01_VERSION.to_le_bytes());
+    dup_blob[12..16].copy_from_slice(&2u32.to_le_bytes());
+    dup_blob[16..24].copy_from_slice(&(dup_body.len() as u64).to_le_bytes());
+    dup_blob[24..28].copy_from_slice(&crc32_ieee(&dup_body).to_le_bytes());
+    let mut eh = Sha256::new();
+    eh.update(b"CRANOS-CRNART01-ENVELOPE-V1\0");
+    eh.update(&dup_blob[0..28]);
+    eh.update(&dup_body);
+    dup_blob[32..64].copy_from_slice(&eh.finalize());
+    let mut hbuf = [0u8; 60];
+    hbuf[0..28].copy_from_slice(&dup_blob[0..28]);
+    hbuf[28..60].copy_from_slice(&dup_blob[32..64]);
+    dup_blob[28..32].copy_from_slice(&crc32_ieee(&hbuf).to_le_bytes());
+    dup_blob.extend_from_slice(&dup_body);
+    assert_eq!(
+        MemoryArtifactStore::decode_crnart01(&dup_blob).unwrap_err(),
+        ArtifactCodecError::DuplicateKey
+    );
+
+    // 4. 500+ adversarial truncated/trailing/corrupted blobs -> 0 panics, 100% fail-closed.
+    assert_eq!(
+        MemoryArtifactStore::decode_crnart01(&[]).unwrap_err(),
+        ArtifactCodecError::Truncated
+    );
+    let mut with_trailing = blob_fwd.clone();
+    with_trailing.push(0);
+    assert_eq!(
+        MemoryArtifactStore::decode_crnart01(&with_trailing).unwrap_err(),
+        ArtifactCodecError::TrailingBytes
+    );
+    let mut rng = 0xD00D_F00D_1234_5678u64;
+    for i in 0..500usize {
+        rng = rng
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let probe: Vec<u8> = match i % 5 {
+            0 => blob_fwd[..(rng as usize % blob_fwd.len())].to_vec(),
+            1 => {
+                let mut v = blob_fwd.clone();
+                let idx = (rng as usize) % v.len();
+                v[idx] ^= ((rng >> 8) as u8) | 1;
+                v
+            }
+            2 => {
+                let mut v = vec![0u8; 64 + (i % 96)];
+                v[0..8].copy_from_slice(&CRNART01_MAGIC);
+                v[8..10].copy_from_slice(&((i % 7) as u16).to_le_bytes());
+                v
+            }
+            3 => {
+                let mut v = blob_fwd.clone();
+                v.extend_from_slice(&(rng.to_le_bytes()));
+                v
+            }
+            _ => (0..(i % 128)).map(|k| (rng >> (k & 7)) as u8).collect(),
+        };
+        assert!(
+            MemoryArtifactStore::decode_crnart01(&probe).is_err(),
+            "adversarial CRNART01 blob {i} must fail closed"
+        );
+    }
+
+    // 5. Deterministic FIFO size-budget eviction (`enforce_budget_bytes`).
+    let mut bounded = MemoryArtifactStore::new();
+    let mut keys = Vec::new();
+    for i in 0..16u8 {
+        let k = sha256(&[b'b', i]);
+        keys.push(k);
+        bounded.put(
+            k,
+            StoredArtifact::new(ArtifactKind::Object, vec![i; 100], None),
+        );
+    }
+    assert_eq!(bounded.total_payload_bytes(), 1600);
+    let evicted = bounded.enforce_budget_bytes(550);
+    assert_eq!(evicted, 11);
+    assert_eq!(bounded.entry_count(), 5);
+    assert_eq!(bounded.total_payload_bytes(), 500);
+    for (i, k) in keys.iter().enumerate() {
+        if i < 11 {
+            assert!(!bounded.contains_key(k), "oldest entry {i} must be evicted");
+        } else {
+            let art = bounded.get_verified(k).unwrap().expect("newest retained");
+            assert_eq!(art.bytes.len(), 100);
+            assert_eq!(art.bytes[0], i as u8);
+        }
+    }
+    let post_evict_blob = bounded.encode_crnart01().unwrap();
+    let post_evict_dec = MemoryArtifactStore::decode_crnart01(&post_evict_blob).unwrap();
+    assert_eq!(post_evict_dec.entry_count(), 5);
+    assert_eq!(post_evict_dec.total_payload_bytes(), 500);
+}
+
+fn build_kernel_probe_elf64_rel(
+    text: &[u8],
+    rodata: &[u8],
+    sym_defs: &[(&str, u8, u16, u64, u64)],
+    relas: &[(u64, u32, u32, i64)],
+) -> Vec<u8> {
+    let mut shstrtab = vec![0u8];
+    let add_str = |tab: &mut Vec<u8>, s: &str| -> u32 {
+        let off = tab.len() as u32;
+        tab.extend_from_slice(s.as_bytes());
+        tab.push(0);
+        off
+    };
+    let n_shstr = add_str(&mut shstrtab, ".shstrtab");
+    let n_str = add_str(&mut shstrtab, ".strtab");
+    let n_text = add_str(&mut shstrtab, ".text");
+    let n_rodata = add_str(&mut shstrtab, ".rodata");
+    let n_sym = add_str(&mut shstrtab, ".symtab");
+    let n_rela = add_str(&mut shstrtab, ".rela.text");
+
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![0u8; 24];
+    for &(name, info, shndx, value, size) in sym_defs {
+        let name_off = add_str(&mut strtab, name);
+        let mut ent = [0u8; 24];
+        ent[0..4].copy_from_slice(&name_off.to_le_bytes());
+        ent[4] = info;
+        ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+        ent[8..16].copy_from_slice(&value.to_le_bytes());
+        ent[16..24].copy_from_slice(&size.to_le_bytes());
+        symtab.extend_from_slice(&ent);
+    }
+
+    let mut rela_bytes = Vec::with_capacity(relas.len() * 24);
+    for &(r_offset, sym_idx, r_type, r_addend) in relas {
+        let r_info = ((sym_idx as u64) << 32) | (r_type as u64);
+        rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
+        rela_bytes.extend_from_slice(&r_info.to_le_bytes());
+        rela_bytes.extend_from_slice(&r_addend.to_le_bytes());
+    }
+
+    let mut out = vec![0u8; 64];
+    let append_sec = |buf: &mut Vec<u8>, data: &[u8], align: usize| -> u64 {
+        while !buf.len().is_multiple_of(align) {
+            buf.push(0);
+        }
+        let off = buf.len() as u64;
+        buf.extend_from_slice(data);
+        off
+    };
+    let off_shstr = append_sec(&mut out, &shstrtab, 1);
+    let off_str = append_sec(&mut out, &strtab, 1);
+    let off_text = append_sec(&mut out, text, 16);
+    let off_rodata = append_sec(&mut out, rodata, 8);
+    let off_sym = append_sec(&mut out, &symtab, 8);
+    let off_rela = append_sec(&mut out, &rela_bytes, 8);
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+    let shoff = out.len() as u64;
+
+    let push_shdr = |buf: &mut Vec<u8>,
+                     sh_name: u32,
+                     sh_type: u32,
+                     sh_flags: u64,
+                     sh_offset: u64,
+                     sh_size: u64,
+                     sh_link: u32,
+                     sh_info: u32,
+                     sh_addralign: u64,
+                     sh_entsize: u64| {
+        let mut sh = [0u8; 64];
+        sh[0..4].copy_from_slice(&sh_name.to_le_bytes());
+        sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+        sh[8..16].copy_from_slice(&sh_flags.to_le_bytes());
+        sh[24..32].copy_from_slice(&sh_offset.to_le_bytes());
+        sh[32..40].copy_from_slice(&sh_size.to_le_bytes());
+        sh[40..44].copy_from_slice(&sh_link.to_le_bytes());
+        sh[44..48].copy_from_slice(&sh_info.to_le_bytes());
+        sh[48..56].copy_from_slice(&sh_addralign.to_le_bytes());
+        sh[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
+        buf.extend_from_slice(&sh);
+    };
+
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(
+        &mut out,
+        n_shstr,
+        3,
+        0,
+        off_shstr,
+        shstrtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        n_str,
+        3,
+        0,
+        off_str,
+        strtab.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        n_text,
+        1,
+        0x6,
+        off_text,
+        text.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        n_rodata,
+        1,
+        0x2,
+        off_rodata,
+        rodata.len() as u64,
+        0,
+        0,
+        8,
+        0,
+    );
+    push_shdr(
+        &mut out,
+        n_sym,
+        2,
+        0,
+        off_sym,
+        symtab.len() as u64,
+        2,
+        1,
+        8,
+        24,
+    );
+    push_shdr(
+        &mut out,
+        n_rela,
+        4,
+        0,
+        off_rela,
+        rela_bytes.len() as u64,
+        5,
+        3,
+        8,
+        24,
+    );
+
+    out[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[16..18].copy_from_slice(&1u16.to_le_bytes());
+    out[18..20].copy_from_slice(&62u16.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&7u16.to_le_bytes());
+    out[62..64].copy_from_slice(&1u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn kernel_probe_elf64_relocation_and_ring3_machine_code_verification() {
+    struct MirrorKernelProbeBackend;
+    impl UnitCompilerBackend for MirrorKernelProbeBackend {
+        fn compile_unit(
+            &mut self,
+            req: &UnitCompileRequest<'_>,
+        ) -> Result<CompiledUnitOutput, String> {
+            match req.unit.kind {
+                UnitKind::BuildScript => {
+                    let stdout = "cargo::rustc-cfg=cranos_pipe_ring3\n\
+                                  cargo::rustc-env=BUILD_TAG=v1\n\
+                                  cargo::rerun-if-changed=build.rs\n";
+                    Ok(CompiledUnitOutput {
+                        kind: ArtifactKind::BuildScriptOutput,
+                        bytes: stdout.as_bytes().to_vec(),
+                        build_script_stdout: Some(String::from(stdout)),
+                        sandbox_usage: Some(ResourceUsageSample {
+                            elapsed_wall_ms: 4,
+                            peak_memory_mib: 16,
+                            output_bytes: stdout.len() as u64,
+                        }),
+                    })
+                }
+                UnitKind::Lib => {
+                    let msg = b"CRANOS_CARGO_PIPE_RING3_OK";
+                    let len_le = (msg.len() as u32).to_le_bytes();
+                    let mut text = Vec::with_capacity(25);
+                    text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]);
+                    text.push(0xBA);
+                    text.extend_from_slice(&len_le);
+                    text.extend_from_slice(&[0xCD, 0x81, 0xC3]);
+                    let obj = build_kernel_probe_elf64_rel(
+                        &text,
+                        msg,
+                        &[
+                            ("cranos_pipe_emit", 0x12, 3, 0, text.len() as u64),
+                            ("CRANOS_PIPE_MSG", 0x11, 4, 0, msg.len() as u64),
+                        ],
+                        &[(13, 2, 2, -4)],
+                    );
+                    let rlib = write_gnu_archive(&[
+                        ArchiveWriteMember {
+                            name: "lib.rmeta",
+                            data: b"cranos-rmeta:banner_lib",
+                            defined_symbols: &[],
+                        },
+                        ArchiveWriteMember {
+                            name: "banner_lib.0.rcgu.o",
+                            data: &obj,
+                            defined_symbols: &["cranos_pipe_emit", "CRANOS_PIPE_MSG"],
+                        },
+                    ])
+                    .map_err(|e| format!("{e}"))?;
+                    Ok(CompiledUnitOutput {
+                        kind: ArtifactKind::RlibArchive,
+                        bytes: rlib,
+                        build_script_stdout: None,
+                        sandbox_usage: None,
+                    })
+                }
+                UnitKind::Bin => {
+                    let tag = req
+                        .extra_env
+                        .iter()
+                        .find(|(k, _)| k == "BUILD_TAG")
+                        .map(|(_, v)| v.as_str())
+                        .unwrap();
+                    let suffix = format!(" tag={tag}\n");
+                    let slen_le = (suffix.len() as u32).to_le_bytes();
+                    let mut text = Vec::with_capacity(48);
+                    text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]);
+                    text.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]);
+                    text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]);
+                    text.push(0xBA);
+                    text.extend_from_slice(&slen_le);
+                    text.extend_from_slice(&[0xCD, 0x81]);
+                    text.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]);
+                    text.extend_from_slice(&[0x31, 0xFF]);
+                    text.extend_from_slice(&[0xCD, 0x81, 0x0F, 0x0B]);
+                    let obj = build_kernel_probe_elf64_rel(
+                        &text,
+                        suffix.as_bytes(),
+                        &[
+                            ("_start", 0x12, 3, 0, text.len() as u64),
+                            ("CRANOS_TAG_SUFFIX", 0x11, 4, 0, suffix.len() as u64),
+                            ("cranos_pipe_emit", 0x10, 0, 0, 0),
+                        ],
+                        &[(5, 3, 4, -4), (26, 2, 2, -4)],
+                    );
+                    Ok(CompiledUnitOutput {
+                        kind: ArtifactKind::Object,
+                        bytes: obj,
+                        build_script_stdout: None,
+                        sandbox_usage: None,
+                    })
+                }
+                UnitKind::ProcMacro => unreachable!(),
+            }
+        }
+    }
+
+    let defaults =
+        parse_workspace_defaults("[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n")
+            .unwrap();
+    let lock = Lockfile::parse(
+        "version = 4\n\n[[package]]\nname = \"banner-lib\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"pipe-app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"banner-lib 0.1.0\",\n]\n",
+    )
+    .unwrap();
+    let banner_man = Manifest::parse(
+        "[package]\nname = \"banner-lib\"\nversion.workspace = true\nedition.workspace = true\n",
+        Some(&defaults),
+    )
+    .unwrap();
+    let app_man = Manifest::parse(
+        "[package]\nname = \"pipe-app\"\nversion.workspace = true\nedition.workspace = true\n\
+         build = \"build.rs\"\n[[bin]]\nname = \"pipe-app\"\npath = \"src/main.rs\"\n\
+         [dependencies]\nbanner-lib = \"0.1.0\"\n",
+        Some(&defaults),
+    )
+    .unwrap();
+    let packages = vec![
+        PackageSourceInput {
+            manifest: banner_man,
+            source_tree_sha256: sha256(b"banner-lib-v1"),
+            has_default_build_rs: false,
+        },
+        PackageSourceInput {
+            manifest: app_man,
+            source_tree_sha256: sha256(b"pipe-app-v1"),
+            has_default_build_rs: true,
+        },
+    ];
+    let mut plan_cfg = BuildPlanConfig::cranos_default("pipe-app", sha256(b"probe"));
+    plan_cfg.root_bin = Some(String::from("pipe-app"));
+    let graph = BuildGraph::plan(&lock, &packages, &plan_cfg).unwrap();
+    let pipe_cfg = PipelineConfig::default();
+
+    let mut store = MemoryArtifactStore::new();
+    let mut backend = MirrorKernelProbeBackend;
+    let r1 = CargoPipeline::execute(
+        &graph,
+        &pipe_cfg,
+        &mut store,
+        &mut backend,
+        &[],
+        &NeverCancel,
+    )
+    .expect("probe links cleanly");
+    let bin = &r1.linked_bins[0];
+    let elf = &store.get_verified(&bin.cache_key).unwrap().unwrap().bytes;
+
+    // Verify worker_image parses cleanly AND verify every patched RIP-relative displacement!
+    let img = worker_image(elf).expect("worker_image accepts probe ELF64");
+    assert_eq!(img.entry, bin.loader_plan.entry_point);
+
+    let read_va = |va: u64, len: usize| -> &[u8] {
+        let mut segs = [ElfSegmentSpec {
+            vaddr: 0,
+            offset: 0,
+            filesz: 0,
+            memsz: 0,
+            align: 4096,
+            flags: SegmentFlags::NONE,
+        }; MAX_LOAD_SEGMENTS];
+        let spec = inspect_elf64_for_loader(elf, &mut segs).unwrap();
+        for seg in spec.segments {
+            if va >= seg.vaddr && va + (len as u64) <= seg.vaddr + seg.filesz {
+                let off = (seg.offset + (va - seg.vaddr)) as usize;
+                return &elf[off..off + len];
+            }
+        }
+        panic!("VA {va:#x} not found in file-backed PT_LOAD segments");
+    };
+
+    // 1. Check `_start` call target -> `cranos_pipe_emit`
+    let start_code = read_va(img.entry, 48);
+    assert_eq!(start_code[4], 0xE8, "expected CALL opcode");
+    let call_rel = i32::from_le_bytes(start_code[5..9].try_into().unwrap());
+    let emit_va = (img.entry + 9).wrapping_add_signed(i64::from(call_rel));
+    let emit_code = read_va(emit_va, 25);
+    assert_eq!(&emit_code[0..5], &[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, 2
+    assert_eq!(&emit_code[22..25], &[0xCD, 0x81, 0xC3]); // int 0x81; ret
+
+    // 2. Check `cranos_pipe_emit` RIP-relative LEA -> "CRANOS_CARGO_PIPE_RING3_OK"
+    let emit_disp = i32::from_le_bytes(emit_code[13..17].try_into().unwrap());
+    let msg_va = (emit_va + 17).wrapping_add_signed(i64::from(emit_disp));
+    assert_eq!(read_va(msg_va, 26), b"CRANOS_CARGO_PIPE_RING3_OK");
+
+    // 3. Check `_start` RIP-relative LEA -> " tag=v1\n"
+    let suf_disp = i32::from_le_bytes(start_code[26..30].try_into().unwrap());
+    let suf_va = (img.entry + 30).wrapping_add_signed(i64::from(suf_disp));
+    assert_eq!(read_va(suf_va, 8), b" tag=v1\n");
+
+    // 4. Persist to CRNART01 -> reload -> prove 100% cache hit!
+    let blob = store.encode_crnart01().unwrap();
+    let mut reloaded = MemoryArtifactStore::decode_crnart01(&blob).unwrap();
+    let r2 = CargoPipeline::execute(
+        &graph,
+        &pipe_cfg,
+        &mut reloaded,
+        &mut backend,
+        &[],
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(r2.cached_units, 3);
+    assert_eq!(r2.compiled_units, 0);
+    assert_eq!(r2.linked_bins[0].elf_sha256, bin.elf_sha256);
+}
+
+#[test]
+fn crnart01_zero_alloc_encode_verify_and_release_benchmark() {
+    #[cfg(debug_assertions)]
+    const RUNS: usize = 1;
+    #[cfg(not(debug_assertions))]
+    const RUNS: usize = 5;
+
+    #[cfg(debug_assertions)]
+    const ITERS: usize = 50;
+    #[cfg(not(debug_assertions))]
+    const ITERS: usize = 2_000;
+
+    let mut store = MemoryArtifactStore::new();
+    for i in 0..16u32 {
+        store.put(
+            sha256(&i.to_le_bytes()),
+            StoredArtifact::new(ArtifactKind::RlibArchive, vec![(i as u8) ^ 0x5A; 512], None),
+        );
+    }
+
+    let mut scratch = Vec::with_capacity(16 * 1024);
+    store.encode_crnart01_into(&mut scratch).unwrap();
+
+    let mut times = Vec::with_capacity(RUNS);
+    let mut allocs_enc = 0;
+    let mut bytes_enc = 0;
+    for run in 0..RUNS {
+        let t0 = Instant::now();
+        let (acc, allocs, bytes) = measure_allocs(|| {
+            let mut sum = 0usize;
+            for _ in 0..ITERS {
+                store.encode_crnart01_into(&mut scratch).unwrap();
+                sum += scratch.len();
+            }
+            sum
+        });
+        times.push(t0.elapsed().as_micros());
+        assert_ne!(acc, 0);
+        if run == 0 {
+            allocs_enc = allocs;
+            bytes_enc = bytes;
+        }
+    }
+    times.sort();
+    assert_eq!((allocs_enc, bytes_enc), (0, 0));
+    println!(
+        "BENCH crnart01_encode_into_{ITERS} median={}us allocs={} bytes={} blob_bytes={}",
+        times[RUNS / 2],
+        allocs_enc,
+        bytes_enc,
+        scratch.len()
+    );
+
+    times.clear();
+    let mut allocs_ver = 0;
+    let mut bytes_ver = 0;
+    for run in 0..RUNS {
+        let t0 = Instant::now();
+        let (acc, allocs, bytes) = measure_allocs(|| {
+            let mut sum = 0usize;
+            for _ in 0..ITERS {
+                let (cnt, pay, _) =
+                    MemoryArtifactStore::verify_crnart01_envelope(&scratch).unwrap();
+                sum += cnt + (pay as usize);
+            }
+            sum
+        });
+        times.push(t0.elapsed().as_micros());
+        assert_ne!(acc, 0);
+        if run == 0 {
+            allocs_ver = allocs;
+            bytes_ver = bytes;
+        }
+    }
+    times.sort();
+    assert_eq!((allocs_ver, bytes_ver), (0, 0));
+    println!(
+        "BENCH crnart01_verify_envelope_{ITERS} median={}us allocs={} bytes={}",
+        times[RUNS / 2],
+        allocs_ver,
+        bytes_ver
     );
 }

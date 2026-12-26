@@ -21,6 +21,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 
+use crate::block_volume::crc32_ieee;
 use crate::cargo_graph::{
     BuildGraph, BuildUnit, CargoGraphError, CompileTarget, RustcInvocation, UnitId, UnitKind,
 };
@@ -45,10 +46,21 @@ pub const MAX_BUILD_SCRIPT_DIRECTIVE_LINE_BYTES: usize = 4 * 1024;
 pub const MAX_BUILD_SCRIPT_DIRECTIVES: usize = 512;
 /// Maximum accepted byte length of a single cached or linked artifact (`64 MiB`).
 pub const MAX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+/// Binary magic header for persistent crash-safe [`MemoryArtifactStore`] blobs.
+pub const CRNART01_MAGIC: [u8; 8] = *b"CRNART01";
+/// Binary schema version for `CRNART01` artifact store snapshots.
+pub const CRNART01_VERSION: u16 = 1;
+/// Exact fixed byte length of the `CRNART01` binary envelope header.
+pub const CRNART01_HEADER_BYTES: usize = 64;
+/// Maximum entries permitted in one persisted `CRNART01` artifact cache blob.
+pub const MAX_CRNART01_ENTRIES: usize = 8_192;
+/// Maximum total payload byte length permitted in one persisted `CRNART01` blob (`128 MiB`).
+pub const MAX_CRNART01_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 
 const BUILD_SCRIPT_OUT_DOMAIN: &[u8] = b"CRANOS-BUILD-SCRIPT-OUT-V1\0";
 const PIPELINE_UNIT_KEY_DOMAIN: &[u8] = b"CRANOS-PIPELINE-UNIT-V1\0";
 const PIPELINE_RECEIPT_DOMAIN: &[u8] = b"CRANOS-PIPELINE-RECEIPT-V1\0";
+const CRNART01_ENVELOPE_DOMAIN: &[u8] = b"CRANOS-CRNART01-ENVELOPE-V1\0";
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
@@ -468,13 +480,78 @@ pub trait ArtifactStore {
     fn entry_count(&self) -> usize;
 }
 
-/// Power-of-two open-addressed in-memory [`ArtifactStore`] with O(1) zero-allocation lookups.
+/// Fail-closed error returned when encoding, verifying, or decoding a `CRNART01` cache blob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactCodecError {
+    /// Input blob was shorter than the 64-byte header or declared entry length.
+    Truncated,
+    /// Header magic did not equal [`CRNART01_MAGIC`].
+    BadMagic,
+    /// Header version was not [`CRNART01_VERSION`].
+    UnsupportedVersion(u16),
+    /// Reserved header or entry field was non-zero.
+    NonZeroReserved,
+    /// Entry count exceeded [`MAX_CRNART01_ENTRIES`].
+    TooManyEntries,
+    /// Single artifact or total blob size exceeded configured safety ceilings.
+    PayloadTooLarge,
+    /// Blob contained trailing unparsed bytes after the declared entry table.
+    TrailingBytes,
+    /// Header IEEE CRC32 checksum failed verification.
+    HeaderCrcMismatch,
+    /// Body IEEE CRC32 checksum failed verification.
+    BodyCrcMismatch,
+    /// Whole-blob SHA-256 integrity envelope failed verification.
+    EnvelopeSha256Mismatch,
+    /// Encoded [`ArtifactKind`] tag was unrecognized.
+    InvalidArtifactKind(u8),
+    /// Encoded cache contained duplicate 32-byte unit cache keys.
+    DuplicateKey,
+    /// Entry payload bytes failed per-entry SHA-256 verification.
+    EntrySha256Mismatch,
+    /// Encoded string field in build-script output was not valid UTF-8.
+    InvalidUtf8,
+    /// Decoded `ValidatedBuildScriptOutput` did not match its embedded canonical digest.
+    BuildScriptDigestMismatch,
+}
+
+impl fmt::Display for ArtifactCodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("CRNART01 blob is truncated"),
+            Self::BadMagic => f.write_str("CRNART01 magic mismatch"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported CRNART01 version {v}"),
+            Self::NonZeroReserved => f.write_str("non-zero reserved field in CRNART01 blob"),
+            Self::TooManyEntries => f.write_str("CRNART01 entry count exceeds cap"),
+            Self::PayloadTooLarge => f.write_str("CRNART01 payload size exceeds cap"),
+            Self::TrailingBytes => f.write_str("CRNART01 blob contains trailing bytes"),
+            Self::HeaderCrcMismatch => f.write_str("CRNART01 header CRC32 mismatch"),
+            Self::BodyCrcMismatch => f.write_str("CRNART01 body CRC32 mismatch"),
+            Self::EnvelopeSha256Mismatch => f.write_str("CRNART01 whole-blob SHA-256 mismatch"),
+            Self::InvalidArtifactKind(tag) => write!(f, "invalid CRNART01 artifact kind tag {tag}"),
+            Self::DuplicateKey => f.write_str("CRNART01 blob contains duplicate cache key"),
+            Self::EntrySha256Mismatch => f.write_str("CRNART01 entry payload SHA-256 mismatch"),
+            Self::InvalidUtf8 => f.write_str("CRNART01 build-script field contains invalid UTF-8"),
+            Self::BuildScriptDigestMismatch => {
+                f.write_str("CRNART01 build-script output digest mismatch")
+            }
+        }
+    }
+}
+
+impl core::error::Error for ArtifactCodecError {}
+
+/// Power-of-two open-addressed in-memory [`ArtifactStore`] with O(1) zero-allocation lookups,
+/// deterministic size-budget eviction, and crash-safe `CRNART01` binary persistence.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryArtifactStore {
     occupied: Vec<bool>,
     keys: Vec<[u8; 32]>,
     vals: Vec<Option<StoredArtifact>>,
+    seqs: Vec<u64>,
     len: usize,
+    total_payload_bytes: usize,
+    next_seq: u64,
 }
 
 impl MemoryArtifactStore {
@@ -484,8 +561,17 @@ impl MemoryArtifactStore {
             occupied: Vec::new(),
             keys: Vec::new(),
             vals: Vec::new(),
+            seqs: Vec::new(),
             len: 0,
+            total_payload_bytes: 0,
+            next_seq: 1,
         }
+    }
+
+    /// Total raw artifact payload bytes currently retained in this store.
+    #[inline]
+    pub const fn total_payload_bytes(&self) -> usize {
+        self.total_payload_bytes
     }
 
     /// Inserts an externally supplied (for example deserialized from disk) [`StoredArtifact`]
@@ -493,6 +579,319 @@ impl MemoryArtifactStore {
     /// verify the digest fail-closed.
     pub fn insert_unverified(&mut self, cache_key: [u8; 32], artifact: StoredArtifact) {
         self.insert_raw(cache_key, artifact);
+    }
+
+    /// Evicts oldest entries deterministically by insertion order (breaking ties by cache key)
+    /// until [`Self::total_payload_bytes`] is at most `max_payload_bytes`, returning the number
+    /// of evicted entries.
+    pub fn enforce_budget_bytes(&mut self, max_payload_bytes: usize) -> usize {
+        if self.total_payload_bytes <= max_payload_bytes || self.len == 0 {
+            return 0;
+        }
+        let mut live: Vec<(u64, [u8; 32], usize)> = Vec::with_capacity(self.len);
+        for i in 0..self.occupied.len() {
+            if self.occupied[i] {
+                live.push((self.seqs[i], self.keys[i], i));
+            }
+        }
+        live.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut remaining_bytes = self.total_payload_bytes;
+        let mut evicted = 0usize;
+        let mut drop_flags = vec![false; self.occupied.len()];
+        for &(_, _, slot) in &live {
+            if remaining_bytes <= max_payload_bytes {
+                break;
+            }
+            if let Some(ref art) = self.vals[slot] {
+                remaining_bytes = remaining_bytes.saturating_sub(art.bytes.len());
+            }
+            drop_flags[slot] = true;
+            evicted += 1;
+        }
+        if evicted == 0 {
+            return 0;
+        }
+
+        // Rebuild cleanly without tombstones to preserve O(1) probe performance.
+        let keep_count = self.len - evicted;
+        let new_cap = if keep_count == 0 {
+            0
+        } else {
+            let mut cap = 16usize;
+            while keep_count * 4 > cap * 3 {
+                cap *= 2;
+            }
+            cap
+        };
+        let old_occ = core::mem::take(&mut self.occupied);
+        let old_keys = core::mem::take(&mut self.keys);
+        let mut old_vals = core::mem::take(&mut self.vals);
+        let old_seqs = core::mem::take(&mut self.seqs);
+
+        self.len = 0;
+        self.total_payload_bytes = 0;
+        if new_cap > 0 {
+            let mask = new_cap - 1;
+            self.occupied = vec![false; new_cap];
+            self.keys = vec![[0u8; 32]; new_cap];
+            self.vals = (0..new_cap).map(|_| None).collect();
+            self.seqs = vec![0u64; new_cap];
+            for i in 0..old_occ.len() {
+                if !old_occ[i] || drop_flags[i] {
+                    continue;
+                }
+                let Some(art) = old_vals[i].take() else {
+                    continue;
+                };
+                let key = old_keys[i];
+                let mut idx = Self::key_hash(&key) & mask;
+                while self.occupied[idx] {
+                    idx = (idx + 1) & mask;
+                }
+                self.occupied[idx] = true;
+                self.keys[idx] = key;
+                self.total_payload_bytes += art.bytes.len();
+                self.vals[idx] = Some(art);
+                self.seqs[idx] = old_seqs[i];
+                self.len += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Serializes this store into a deterministic, crash-safe `CRNART01` binary snapshot
+    /// protected by header CRC32, body CRC32, and whole-blob SHA-256.
+    pub fn encode_crnart01(&self) -> Result<Vec<u8>, ArtifactCodecError> {
+        let mut out = Vec::new();
+        self.encode_crnart01_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Serializes this store into `out` as a deterministic `CRNART01` binary snapshot, reusing
+    /// `out`'s capacity with zero heap allocations in steady state when `entry_count() <= 128`.
+    pub fn encode_crnart01_into(&self, out: &mut Vec<u8>) -> Result<(), ArtifactCodecError> {
+        if self.len > MAX_CRNART01_ENTRIES {
+            return Err(ArtifactCodecError::TooManyEntries);
+        }
+        out.clear();
+
+        // Collect live slots in canonical sorted 32-byte key order (stack buffer for <= 128).
+        let mut stack_slots = [0usize; 128];
+        let mut heap_slots: Vec<usize> = Vec::new();
+        let ordered_slots: &[usize] = if self.len <= stack_slots.len() {
+            let mut n = 0usize;
+            for (i, &occ) in self.occupied.iter().enumerate() {
+                if occ {
+                    stack_slots[n] = i;
+                    n += 1;
+                }
+            }
+            stack_slots[..n].sort_unstable_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
+            &stack_slots[..n]
+        } else {
+            heap_slots.reserve(self.len);
+            for (i, &occ) in self.occupied.iter().enumerate() {
+                if occ {
+                    heap_slots.push(i);
+                }
+            }
+            heap_slots.sort_unstable_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
+            heap_slots.as_slice()
+        };
+
+        // Pre-size header + estimated body capacity cleanly on fresh buffers.
+        let mut est_body = 0usize;
+        for &slot in ordered_slots {
+            if let Some(ref art) = self.vals[slot] {
+                if art.bytes.len() > MAX_ARTIFACT_BYTES {
+                    return Err(ArtifactCodecError::PayloadTooLarge);
+                }
+                est_body = est_body
+                    .checked_add(72)
+                    .and_then(|v| v.checked_add(art.bytes.len()))
+                    .ok_or(ArtifactCodecError::PayloadTooLarge)?;
+            }
+        }
+        if est_body > MAX_CRNART01_TOTAL_BYTES {
+            return Err(ArtifactCodecError::PayloadTooLarge);
+        }
+        let needed = CRNART01_HEADER_BYTES
+            .checked_add(est_body)
+            .ok_or(ArtifactCodecError::PayloadTooLarge)?;
+        if out.capacity() < needed {
+            out.reserve(needed);
+        }
+
+        // Reserve 64-byte header placeholder, then encode sorted entries.
+        out.resize(CRNART01_HEADER_BYTES, 0);
+        for &slot in ordered_slots {
+            let Some(ref art) = self.vals[slot] else {
+                continue;
+            };
+            let key = &self.keys[slot];
+            let kind_tag = artifact_kind_to_u8(art.kind);
+            let has_bs = u8::from(art.build_script_output.is_some());
+            out.extend_from_slice(key);
+            out.push(kind_tag);
+            out.push(has_bs);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&art.content_sha256);
+            out.extend_from_slice(&(art.bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&art.bytes);
+            if let Some(ref bs) = art.build_script_output {
+                encode_build_script_output(bs, out)?;
+            }
+            if out.len() - CRNART01_HEADER_BYTES > MAX_CRNART01_TOTAL_BYTES {
+                out.clear();
+                return Err(ArtifactCodecError::PayloadTooLarge);
+            }
+        }
+
+        let payload_bytes = (out.len() - CRNART01_HEADER_BYTES) as u64;
+        let body_crc32 = crc32_ieee(&out[CRNART01_HEADER_BYTES..]);
+
+        out[0..8].copy_from_slice(&CRNART01_MAGIC);
+        out[8..10].copy_from_slice(&CRNART01_VERSION.to_le_bytes());
+        out[10..12].copy_from_slice(&0u16.to_le_bytes());
+        out[12..16].copy_from_slice(&(ordered_slots.len() as u32).to_le_bytes());
+        out[16..24].copy_from_slice(&payload_bytes.to_le_bytes());
+        out[24..28].copy_from_slice(&body_crc32.to_le_bytes());
+
+        let envelope_sha =
+            compute_crnart01_envelope_sha256(&out[0..28], &out[CRNART01_HEADER_BYTES..]);
+        out[32..64].copy_from_slice(&envelope_sha);
+        let header_crc32 = compute_crnart01_header_crc32(&out[0..28], &out[32..64]);
+        out[28..32].copy_from_slice(&header_crc32.to_le_bytes());
+        Ok(())
+    }
+
+    /// Verifies a `CRNART01` envelope (magic, version, reserved bits, length, header CRC32,
+    /// body CRC32, and whole-blob SHA-256) with strictly zero heap allocations, returning
+    /// `(entry_count, payload_bytes, envelope_sha256)`.
+    pub fn verify_crnart01_envelope(
+        bytes: &[u8],
+    ) -> Result<(usize, u64, [u8; 32]), ArtifactCodecError> {
+        if bytes.len() < CRNART01_HEADER_BYTES {
+            return Err(ArtifactCodecError::Truncated);
+        }
+        if bytes[0..8] != CRNART01_MAGIC {
+            return Err(ArtifactCodecError::BadMagic);
+        }
+        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+        if version != CRNART01_VERSION {
+            return Err(ArtifactCodecError::UnsupportedVersion(version));
+        }
+        let flags = u16::from_le_bytes([bytes[10], bytes[11]]);
+        if flags != 0 {
+            return Err(ArtifactCodecError::NonZeroReserved);
+        }
+        let entry_count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        if entry_count > MAX_CRNART01_ENTRIES {
+            return Err(ArtifactCodecError::TooManyEntries);
+        }
+        let payload_bytes = u64::from_le_bytes([
+            bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        ]);
+        if payload_bytes > MAX_CRNART01_TOTAL_BYTES as u64 {
+            return Err(ArtifactCodecError::PayloadTooLarge);
+        }
+        let expected_total = CRNART01_HEADER_BYTES
+            .checked_add(payload_bytes as usize)
+            .ok_or(ArtifactCodecError::PayloadTooLarge)?;
+        if bytes.len() < expected_total {
+            return Err(ArtifactCodecError::Truncated);
+        }
+        if bytes.len() > expected_total {
+            return Err(ArtifactCodecError::TrailingBytes);
+        }
+
+        let stored_body_crc = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let stored_hdr_crc = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        let mut stored_sha = [0u8; 32];
+        stored_sha.copy_from_slice(&bytes[32..64]);
+
+        let calc_hdr_crc = compute_crnart01_header_crc32(&bytes[0..28], &bytes[32..64]);
+        if calc_hdr_crc != stored_hdr_crc {
+            return Err(ArtifactCodecError::HeaderCrcMismatch);
+        }
+        let body = &bytes[CRNART01_HEADER_BYTES..];
+        if crc32_ieee(body) != stored_body_crc {
+            return Err(ArtifactCodecError::BodyCrcMismatch);
+        }
+        let calc_sha = compute_crnart01_envelope_sha256(&bytes[0..28], body);
+        if !ct_eq_32(&calc_sha, &stored_sha) {
+            return Err(ArtifactCodecError::EnvelopeSha256Mismatch);
+        }
+        Ok((entry_count, payload_bytes, stored_sha))
+    }
+
+    /// Decodes and cryptographically verifies a `CRNART01` binary snapshot fail-closed.
+    pub fn decode_crnart01(bytes: &[u8]) -> Result<Self, ArtifactCodecError> {
+        let (entry_count, _, _) = Self::verify_crnart01_envelope(bytes)?;
+        let mut store = Self::new();
+        let mut cur = CRNART01_HEADER_BYTES;
+
+        for _ in 0..entry_count {
+            if bytes.len().saturating_sub(cur) < 72 {
+                return Err(ArtifactCodecError::Truncated);
+            }
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&bytes[cur..cur + 32]);
+            let kind = artifact_kind_from_u8(bytes[cur + 32])?;
+            let has_bs = bytes[cur + 33];
+            if has_bs > 1 {
+                return Err(ArtifactCodecError::NonZeroReserved);
+            }
+            let reserved = u16::from_le_bytes([bytes[cur + 34], bytes[cur + 35]]);
+            if reserved != 0 {
+                return Err(ArtifactCodecError::NonZeroReserved);
+            }
+            let mut content_sha256 = [0u8; 32];
+            content_sha256.copy_from_slice(&bytes[cur + 36..cur + 68]);
+            let payload_len = u32::from_le_bytes([
+                bytes[cur + 68],
+                bytes[cur + 69],
+                bytes[cur + 70],
+                bytes[cur + 71],
+            ]) as usize;
+            if payload_len > MAX_ARTIFACT_BYTES {
+                return Err(ArtifactCodecError::PayloadTooLarge);
+            }
+            cur += 72;
+            if bytes.len().saturating_sub(cur) < payload_len {
+                return Err(ArtifactCodecError::Truncated);
+            }
+            let payload_slice = &bytes[cur..cur + payload_len];
+            cur += payload_len;
+
+            if store.contains_key(&key) {
+                return Err(ArtifactCodecError::DuplicateKey);
+            }
+            let actual_sha = sha256_bytes(payload_slice);
+            if !ct_eq_32(&actual_sha, &content_sha256) {
+                return Err(ArtifactCodecError::EntrySha256Mismatch);
+            }
+            let build_script_output = if has_bs == 1 {
+                Some(decode_build_script_output(bytes, &mut cur)?)
+            } else {
+                None
+            };
+            store.insert_raw(
+                key,
+                StoredArtifact {
+                    kind,
+                    bytes: payload_slice.to_vec(),
+                    content_sha256,
+                    build_script_output,
+                },
+            );
+        }
+
+        if cur != bytes.len() {
+            return Err(ArtifactCodecError::TrailingBytes);
+        }
+        Ok(store)
     }
 
     #[inline]
@@ -531,10 +930,12 @@ impl MemoryArtifactStore {
         let mut new_occ = vec![false; new_cap];
         let mut new_keys = vec![[0u8; 32]; new_cap];
         let mut new_vals: Vec<Option<StoredArtifact>> = (0..new_cap).map(|_| None).collect();
+        let mut new_seqs = vec![0u64; new_cap];
 
         let old_occ = core::mem::take(&mut self.occupied);
         let old_keys = core::mem::take(&mut self.keys);
         let mut old_vals = core::mem::take(&mut self.vals);
+        let old_seqs = core::mem::take(&mut self.seqs);
 
         for i in 0..old_occ.len() {
             if !old_occ[i] {
@@ -548,18 +949,29 @@ impl MemoryArtifactStore {
             new_occ[idx] = true;
             new_keys[idx] = key;
             new_vals[idx] = old_vals[i].take();
+            new_seqs[idx] = old_seqs[i];
         }
         self.occupied = new_occ;
         self.keys = new_keys;
         self.vals = new_vals;
+        self.seqs = new_seqs;
     }
 
     fn insert_raw(&mut self, key: [u8; 32], artifact: StoredArtifact) {
+        let new_bytes = artifact.bytes.len();
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+
         if self.occupied.is_empty() {
             self.grow();
         } else if (self.len + 1) * 4 > self.occupied.len() * 3 {
             if let Some(slot) = self.find_slot(&key) {
-                self.vals[slot] = Some(artifact);
+                if let Some(old) = self.vals[slot].replace(artifact) {
+                    self.total_payload_bytes =
+                        self.total_payload_bytes.saturating_sub(old.bytes.len());
+                }
+                self.total_payload_bytes += new_bytes;
+                self.seqs[slot] = seq;
                 return;
             }
             self.grow();
@@ -571,16 +983,214 @@ impl MemoryArtifactStore {
                 self.occupied[idx] = true;
                 self.keys[idx] = key;
                 self.vals[idx] = Some(artifact);
+                self.seqs[idx] = seq;
                 self.len += 1;
+                self.total_payload_bytes += new_bytes;
                 return;
             }
             if self.keys[idx] == key {
-                self.vals[idx] = Some(artifact);
+                if let Some(old) = self.vals[idx].replace(artifact) {
+                    self.total_payload_bytes =
+                        self.total_payload_bytes.saturating_sub(old.bytes.len());
+                }
+                self.total_payload_bytes += new_bytes;
+                self.seqs[idx] = seq;
                 return;
             }
             idx = (idx + 1) & mask;
         }
     }
+}
+
+const fn artifact_kind_to_u8(kind: ArtifactKind) -> u8 {
+    match kind {
+        ArtifactKind::Object => 1,
+        ArtifactKind::RlibArchive => 2,
+        ArtifactKind::ProcMacroSharedLib => 3,
+        ArtifactKind::BuildScriptOutput => 4,
+        ArtifactKind::LinkedElf64 => 5,
+    }
+}
+
+const fn artifact_kind_from_u8(tag: u8) -> Result<ArtifactKind, ArtifactCodecError> {
+    match tag {
+        1 => Ok(ArtifactKind::Object),
+        2 => Ok(ArtifactKind::RlibArchive),
+        3 => Ok(ArtifactKind::ProcMacroSharedLib),
+        4 => Ok(ArtifactKind::BuildScriptOutput),
+        5 => Ok(ArtifactKind::LinkedElf64),
+        other => Err(ArtifactCodecError::InvalidArtifactKind(other)),
+    }
+}
+
+fn compute_crnart01_header_crc32(head_prefix: &[u8], envelope_sha: &[u8]) -> u32 {
+    let mut buf = [0u8; 60];
+    buf[0..28].copy_from_slice(head_prefix);
+    buf[28..60].copy_from_slice(envelope_sha);
+    crc32_ieee(&buf)
+}
+
+fn compute_crnart01_envelope_sha256(head_prefix: &[u8], body: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(CRNART01_ENVELOPE_DOMAIN);
+    h.update(head_prefix);
+    h.update(body);
+    let out = h.finalize();
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&out);
+    digest
+}
+
+fn encode_len_str(s: &str, out: &mut Vec<u8>) -> Result<(), ArtifactCodecError> {
+    if s.len() > MAX_BUILD_SCRIPT_DIRECTIVE_LINE_BYTES {
+        return Err(ArtifactCodecError::PayloadTooLarge);
+    }
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn decode_len_str(bytes: &[u8], cur: &mut usize) -> Result<String, ArtifactCodecError> {
+    if bytes.len().saturating_sub(*cur) < 4 {
+        return Err(ArtifactCodecError::Truncated);
+    }
+    let len = u32::from_le_bytes([
+        bytes[*cur],
+        bytes[*cur + 1],
+        bytes[*cur + 2],
+        bytes[*cur + 3],
+    ]) as usize;
+    *cur += 4;
+    if len > MAX_BUILD_SCRIPT_DIRECTIVE_LINE_BYTES {
+        return Err(ArtifactCodecError::PayloadTooLarge);
+    }
+    if bytes.len().saturating_sub(*cur) < len {
+        return Err(ArtifactCodecError::Truncated);
+    }
+    let text = core::str::from_utf8(&bytes[*cur..*cur + len])
+        .map_err(|_| ArtifactCodecError::InvalidUtf8)?;
+    *cur += len;
+    Ok(String::from(text))
+}
+
+fn encode_build_script_output(
+    bs: &ValidatedBuildScriptOutput,
+    out: &mut Vec<u8>,
+) -> Result<(), ArtifactCodecError> {
+    out.extend_from_slice(&(bs.cfgs.len() as u32).to_le_bytes());
+    for c in &bs.cfgs {
+        encode_len_str(c, out)?;
+    }
+    out.extend_from_slice(&(bs.envs.len() as u32).to_le_bytes());
+    for (k, v) in &bs.envs {
+        encode_len_str(k, out)?;
+        encode_len_str(v, out)?;
+    }
+    out.extend_from_slice(&(bs.link_libs.len() as u32).to_le_bytes());
+    for lib in &bs.link_libs {
+        encode_len_str(lib.kind.as_deref().unwrap_or(""), out)?;
+        encode_len_str(&lib.name, out)?;
+    }
+    out.extend_from_slice(&(bs.link_search_paths.len() as u32).to_le_bytes());
+    for s in &bs.link_search_paths {
+        encode_len_str(s.kind.as_deref().unwrap_or(""), out)?;
+        encode_len_str(&s.path, out)?;
+    }
+    out.extend_from_slice(&(bs.rerun_if_changed.len() as u32).to_le_bytes());
+    for p in &bs.rerun_if_changed {
+        encode_len_str(p, out)?;
+    }
+    out.extend_from_slice(&(bs.rerun_if_env_changed.len() as u32).to_le_bytes());
+    for k in &bs.rerun_if_env_changed {
+        encode_len_str(k, out)?;
+    }
+    out.extend_from_slice(&(bs.warnings.len() as u32).to_le_bytes());
+    for w in &bs.warnings {
+        encode_len_str(w, out)?;
+    }
+    out.extend_from_slice(&bs.output_sha256);
+    Ok(())
+}
+
+fn read_bounded_count(bytes: &[u8], cur: &mut usize) -> Result<usize, ArtifactCodecError> {
+    if bytes.len().saturating_sub(*cur) < 4 {
+        return Err(ArtifactCodecError::Truncated);
+    }
+    let n = u32::from_le_bytes([
+        bytes[*cur],
+        bytes[*cur + 1],
+        bytes[*cur + 2],
+        bytes[*cur + 3],
+    ]) as usize;
+    *cur += 4;
+    if n > MAX_BUILD_SCRIPT_DIRECTIVES {
+        return Err(ArtifactCodecError::TooManyEntries);
+    }
+    Ok(n)
+}
+
+fn decode_build_script_output(
+    bytes: &[u8],
+    cur: &mut usize,
+) -> Result<ValidatedBuildScriptOutput, ArtifactCodecError> {
+    let mut out = ValidatedBuildScriptOutput::default();
+    let n_cfgs = read_bounded_count(bytes, cur)?;
+    out.cfgs.reserve(n_cfgs);
+    for _ in 0..n_cfgs {
+        out.cfgs.push(decode_len_str(bytes, cur)?);
+    }
+    let n_envs = read_bounded_count(bytes, cur)?;
+    out.envs.reserve(n_envs);
+    for _ in 0..n_envs {
+        let k = decode_len_str(bytes, cur)?;
+        let v = decode_len_str(bytes, cur)?;
+        out.envs.push((k, v));
+    }
+    let n_libs = read_bounded_count(bytes, cur)?;
+    out.link_libs.reserve(n_libs);
+    for _ in 0..n_libs {
+        let k = decode_len_str(bytes, cur)?;
+        let name = decode_len_str(bytes, cur)?;
+        out.link_libs.push(LinkLibSpec {
+            kind: if k.is_empty() { None } else { Some(k) },
+            name,
+        });
+    }
+    let n_search = read_bounded_count(bytes, cur)?;
+    out.link_search_paths.reserve(n_search);
+    for _ in 0..n_search {
+        let k = decode_len_str(bytes, cur)?;
+        let path = decode_len_str(bytes, cur)?;
+        out.link_search_paths.push(LinkSearchSpec {
+            kind: if k.is_empty() { None } else { Some(k) },
+            path,
+        });
+    }
+    let n_rerun_p = read_bounded_count(bytes, cur)?;
+    out.rerun_if_changed.reserve(n_rerun_p);
+    for _ in 0..n_rerun_p {
+        out.rerun_if_changed.push(decode_len_str(bytes, cur)?);
+    }
+    let n_rerun_e = read_bounded_count(bytes, cur)?;
+    out.rerun_if_env_changed.reserve(n_rerun_e);
+    for _ in 0..n_rerun_e {
+        out.rerun_if_env_changed.push(decode_len_str(bytes, cur)?);
+    }
+    let n_warn = read_bounded_count(bytes, cur)?;
+    out.warnings.reserve(n_warn);
+    for _ in 0..n_warn {
+        out.warnings.push(decode_len_str(bytes, cur)?);
+    }
+    if bytes.len().saturating_sub(*cur) < 32 {
+        return Err(ArtifactCodecError::Truncated);
+    }
+    out.output_sha256.copy_from_slice(&bytes[*cur..*cur + 32]);
+    *cur += 32;
+    let calc = compute_build_script_output_sha256(&out);
+    if !ct_eq_32(&calc, &out.output_sha256) {
+        return Err(ArtifactCodecError::BuildScriptDigestMismatch);
+    }
+    Ok(out)
 }
 
 impl ArtifactStore for MemoryArtifactStore {

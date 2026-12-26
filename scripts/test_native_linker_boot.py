@@ -221,6 +221,27 @@ def run(tmp: Path, args):
         assert sb["allocated_bytes"] == 0, sb
         print(f"PASS native sandbox link from CRANBLD1: {sb['stdout'].strip()}", flush=True)
 
+        pipe = post_json(client, "/api/build/cargo_pipeline_probe", {})
+        assert pipe.get("ok") is True, pipe
+        assert pipe["linux_guest_launches"] == 0, pipe
+        assert pipe["ring3_exit_code"] == 0, pipe
+        assert pipe["ring3_fault_vector"] is None, pipe
+        assert pipe["ring3_stdout"] == "CRANOS_CARGO_PIPE_RING3_OK tag=v1\n", pipe
+        assert pipe["first_run_compiled_units"] == pipe["total_units"], pipe
+        assert pipe["second_run_compiled_units"] == 0, pipe
+        assert pipe["second_run_cached_units"] == pipe["total_units"], pipe
+        assert pipe["archive_members_loaded"] >= 1, pipe
+        assert pipe["crnart01_tamper_rejected"] is True, pipe
+        assert pipe["elf_sha256_deterministic"] is True, pipe
+        assert pipe["allocated_bytes"] == 0, pipe
+        print(
+            f"PASS live Ring-3 cargo_pipeline+elf_link+CRNART01: "
+            f"elf={pipe['elf_bytes']}B sha256={pipe['elf_sha256'][:16]}.. "
+            f"crnart01={pipe['crnart01_bytes']}B syscalls={pipe['ring3_syscalls']} "
+            f"cached={pipe['second_run_cached_units']}/{pipe['total_units']}",
+            flush=True,
+        )
+
     probe(tmp, esp, volumes=(vol,), virtual_clock=True, exercise=exercise)
 
 

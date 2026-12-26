@@ -799,3 +799,394 @@ pub fn run_workspace_sync(req: WorkspaceRequest<'_>) -> Result<BuildExecution, S
         BuildBackend::NativeProcess => Err(native_unavailable_error()),
     }
 }
+
+fn build_probe_elf64_rel(
+    text: &[u8],
+    rodata: &[u8],
+    sym_defs: &[(&str, u8, u16, u64, u64)],
+    relas: &[(u64, u32, u32, i64)],
+) -> Vec<u8> {
+    let mut shstrtab = alloc::vec![0u8];
+    let add_str = |tab: &mut Vec<u8>, s: &str| -> u32 {
+        let off = tab.len() as u32;
+        tab.extend_from_slice(s.as_bytes());
+        tab.push(0);
+        off
+    };
+    let n_shstr = add_str(&mut shstrtab, ".shstrtab");
+    let n_str = add_str(&mut shstrtab, ".strtab");
+    let n_text = add_str(&mut shstrtab, ".text");
+    let n_rodata = add_str(&mut shstrtab, ".rodata");
+    let n_sym = add_str(&mut shstrtab, ".symtab");
+    let n_rela = add_str(&mut shstrtab, ".rela.text");
+
+    let mut strtab = alloc::vec![0u8];
+    let mut symtab = alloc::vec![0u8; 24]; // STN_UNDEF
+    for &(name, info, shndx, value, size) in sym_defs {
+        let name_off = add_str(&mut strtab, name);
+        let mut ent = [0u8; 24];
+        ent[0..4].copy_from_slice(&name_off.to_le_bytes());
+        ent[4] = info;
+        ent[6..8].copy_from_slice(&shndx.to_le_bytes());
+        ent[8..16].copy_from_slice(&value.to_le_bytes());
+        ent[16..24].copy_from_slice(&size.to_le_bytes());
+        symtab.extend_from_slice(&ent);
+    }
+
+    let mut rela_bytes = Vec::with_capacity(relas.len() * 24);
+    for &(r_offset, sym_idx, r_type, r_addend) in relas {
+        let r_info = ((sym_idx as u64) << 32) | (r_type as u64);
+        rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
+        rela_bytes.extend_from_slice(&r_info.to_le_bytes());
+        rela_bytes.extend_from_slice(&r_addend.to_le_bytes());
+    }
+
+    let mut out = alloc::vec![0u8; 64];
+    let append_sec = |buf: &mut Vec<u8>, data: &[u8], align: usize| -> u64 {
+        while !buf.len().is_multiple_of(align) {
+            buf.push(0);
+        }
+        let off = buf.len() as u64;
+        buf.extend_from_slice(data);
+        off
+    };
+    let off_shstr = append_sec(&mut out, &shstrtab, 1);
+    let off_str = append_sec(&mut out, &strtab, 1);
+    let off_text = append_sec(&mut out, text, 16);
+    let off_rodata = append_sec(&mut out, rodata, 8);
+    let off_sym = append_sec(&mut out, &symtab, 8);
+    let off_rela = append_sec(&mut out, &rela_bytes, 8);
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+    let shoff = out.len() as u64;
+
+    let push_shdr = |buf: &mut Vec<u8>,
+                     sh_name: u32,
+                     sh_type: u32,
+                     sh_flags: u64,
+                     sh_offset: u64,
+                     sh_size: u64,
+                     sh_link: u32,
+                     sh_info: u32,
+                     sh_addralign: u64,
+                     sh_entsize: u64| {
+        let mut sh = [0u8; 64];
+        sh[0..4].copy_from_slice(&sh_name.to_le_bytes());
+        sh[4..8].copy_from_slice(&sh_type.to_le_bytes());
+        sh[8..16].copy_from_slice(&sh_flags.to_le_bytes());
+        sh[24..32].copy_from_slice(&sh_offset.to_le_bytes());
+        sh[32..40].copy_from_slice(&sh_size.to_le_bytes());
+        sh[40..44].copy_from_slice(&sh_link.to_le_bytes());
+        sh[44..48].copy_from_slice(&sh_info.to_le_bytes());
+        sh[48..56].copy_from_slice(&sh_addralign.to_le_bytes());
+        sh[56..64].copy_from_slice(&sh_entsize.to_le_bytes());
+        buf.extend_from_slice(&sh);
+    };
+
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0); // [0] NULL
+    push_shdr(&mut out, n_shstr, 3, 0, off_shstr, shstrtab.len() as u64, 0, 0, 1, 0); // [1] .shstrtab
+    push_shdr(&mut out, n_str, 3, 0, off_str, strtab.len() as u64, 0, 0, 1, 0); // [2] .strtab
+    push_shdr(&mut out, n_text, 1, 0x6, off_text, text.len() as u64, 0, 0, 16, 0); // [3] .text
+    push_shdr(&mut out, n_rodata, 1, 0x2, off_rodata, rodata.len() as u64, 0, 0, 8, 0); // [4] .rodata
+    push_shdr(&mut out, n_sym, 2, 0, off_sym, symtab.len() as u64, 2, 1, 8, 24); // [5] .symtab
+    push_shdr(&mut out, n_rela, 4, 0, off_rela, rela_bytes.len() as u64, 5, 3, 8, 24); // [6] .rela.text
+
+    out[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    out[4] = 2; // ELFCLASS64
+    out[5] = 1; // ELFDATA2LSB
+    out[6] = 1; // EV_CURRENT
+    out[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+    out[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    out[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    out[60..62].copy_from_slice(&7u16.to_le_bytes()); // e_shnum
+    out[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+    out
+}
+
+struct KernelNativeProbeBackend;
+
+impl cranos_runtime::cargo_pipeline::UnitCompilerBackend for KernelNativeProbeBackend {
+    fn compile_unit(
+        &mut self,
+        req: &cranos_runtime::cargo_pipeline::UnitCompileRequest<'_>,
+    ) -> Result<cranos_runtime::cargo_pipeline::CompiledUnitOutput, String> {
+        use cranos_runtime::cargo_graph::UnitKind;
+        use cranos_runtime::cargo_pipeline::{ArtifactKind, CompiledUnitOutput};
+        use cranos_runtime::elf_archive::{ArchiveWriteMember, write_gnu_archive};
+        use cranos_runtime::proc_macro_sandbox::ResourceUsageSample;
+
+        match req.unit.kind {
+            UnitKind::BuildScript => {
+                let stdout = "cargo::rustc-cfg=cranos_pipe_ring3\n\
+                              cargo::rustc-env=BUILD_TAG=v1\n\
+                              cargo::rerun-if-changed=build.rs\n";
+                Ok(CompiledUnitOutput {
+                    kind: ArtifactKind::BuildScriptOutput,
+                    bytes: stdout.as_bytes().to_vec(),
+                    build_script_stdout: Some(String::from(stdout)),
+                    sandbox_usage: Some(ResourceUsageSample {
+                        elapsed_wall_ms: 4,
+                        peak_memory_mib: 16,
+                        output_bytes: stdout.len() as u64,
+                    }),
+                })
+            }
+            UnitKind::Lib => {
+                let msg = b"CRANOS_CARGO_PIPE_RING3_OK";
+                let len_le = (msg.len() as u32).to_le_bytes();
+                let mut text = Vec::with_capacity(25);
+                text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, SYS_WRITE (2)
+                text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, FD_STDOUT (1)
+                text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]); // lea rsi, [rip + disp32]
+                text.push(0xBA);
+                text.extend_from_slice(&len_le); // mov edx, msg.len()
+                text.extend_from_slice(&[0xCD, 0x81, 0xC3]); // int 0x81; ret
+
+                let obj = build_probe_elf64_rel(
+                    &text,
+                    msg,
+                    &[
+                        ("cranos_pipe_emit", 0x12, 3, 0, text.len() as u64),
+                        ("CRANOS_PIPE_MSG", 0x11, 4, 0, msg.len() as u64),
+                    ],
+                    &[(13, 2, 2, -4)], // R_X86_64_PC32 -> CRANOS_PIPE_MSG
+                );
+                let rlib = write_gnu_archive(&[
+                    ArchiveWriteMember {
+                        name: "lib.rmeta",
+                        data: b"cranos-rmeta:banner_lib",
+                        defined_symbols: &[],
+                    },
+                    ArchiveWriteMember {
+                        name: "banner_lib.0.rcgu.o",
+                        data: &obj,
+                        defined_symbols: &["cranos_pipe_emit", "CRANOS_PIPE_MSG"],
+                    },
+                ])
+                .map_err(|e| format!("write_gnu_archive: {e}"))?;
+                Ok(CompiledUnitOutput {
+                    kind: ArtifactKind::RlibArchive,
+                    bytes: rlib,
+                    build_script_stdout: None,
+                    sandbox_usage: None,
+                })
+            }
+            UnitKind::Bin => {
+                let has_cfg = req
+                    .invocation
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "--cfg" && w[1] == "cranos_pipe_ring3");
+                if !has_cfg {
+                    return Err(String::from("missing validated build.rs --cfg cranos_pipe_ring3"));
+                }
+                let tag = req
+                    .extra_env
+                    .iter()
+                    .find(|(k, _)| k == "BUILD_TAG")
+                    .map(|(_, v)| v.as_str())
+                    .ok_or_else(|| String::from("missing validated build.rs BUILD_TAG env"))?;
+                let suffix = format!(" tag={tag}\n");
+                let slen_le = (suffix.len() as u32).to_le_bytes();
+
+                let mut text = Vec::with_capacity(48);
+                text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+                text.extend_from_slice(&[0xE8, 0x00, 0x00, 0x00, 0x00]); // call cranos_pipe_emit
+                text.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+                text.extend_from_slice(&[0xB8, 0x02, 0x00, 0x00, 0x00]); // mov eax, SYS_WRITE (2)
+                text.extend_from_slice(&[0xBF, 0x01, 0x00, 0x00, 0x00]); // mov edi, FD_STDOUT (1)
+                text.extend_from_slice(&[0x48, 0x8D, 0x35, 0x00, 0x00, 0x00, 0x00]); // lea rsi, [rip + disp32]
+                text.push(0xBA);
+                text.extend_from_slice(&slen_le); // mov edx, suffix.len()
+                text.extend_from_slice(&[0xCD, 0x81]); // int 0x81
+                text.extend_from_slice(&[0xB8, 0x01, 0x00, 0x00, 0x00]); // mov eax, SYS_EXIT (1)
+                text.extend_from_slice(&[0x31, 0xFF]); // xor edi, edi
+                text.extend_from_slice(&[0xCD, 0x81, 0x0F, 0x0B]); // int 0x81; ud2
+
+                let obj = build_probe_elf64_rel(
+                    &text,
+                    suffix.as_bytes(),
+                    &[
+                        ("_start", 0x12, 3, 0, text.len() as u64),
+                        ("CRANOS_TAG_SUFFIX", 0x11, 4, 0, suffix.len() as u64),
+                        ("cranos_pipe_emit", 0x10, 0, 0, 0),
+                    ],
+                    &[
+                        (5, 3, 4, -4),  // R_X86_64_PLT32 -> cranos_pipe_emit (from libbanner_lib.rlib)
+                        (26, 2, 2, -4), // R_X86_64_PC32  -> CRANOS_TAG_SUFFIX
+                    ],
+                );
+                Ok(CompiledUnitOutput {
+                    kind: ArtifactKind::Object,
+                    bytes: obj,
+                    build_script_stdout: None,
+                    sandbox_usage: None,
+                })
+            }
+            UnitKind::ProcMacro => Err(String::from("unexpected proc-macro unit in probe")),
+        }
+    }
+}
+
+pub fn run_native_cargo_pipeline_probe_json() -> Result<String, String> {
+    use cranos_runtime::cargo_graph::{
+        BuildGraph, BuildPlanConfig, Lockfile, Manifest, PackageSourceInput,
+        parse_workspace_defaults,
+    };
+    use cranos_runtime::cargo_pipeline::{
+        ArtifactStore, CargoPipeline, MemoryArtifactStore, NeverCancel, PipelineConfig,
+    };
+    use cranos_runtime::elf_link::{LinkConfig, LinkLayout};
+    use cranos_runtime::wgsl_pipeline::json_escape;
+
+    let linux_guest_launches = 0u64;
+    let defaults = parse_workspace_defaults(
+        "[workspace.package]\nedition = \"2024\"\nversion = \"0.1.0\"\n",
+    )
+    .map_err(|e| format!("workspace defaults: {e}"))?;
+    let lock = Lockfile::parse(
+        "version = 4\n\n\
+         [[package]]\nname = \"banner-lib\"\nversion = \"0.1.0\"\n\n\
+         [[package]]\nname = \"pipe-app\"\nversion = \"0.1.0\"\n\
+         dependencies = [\n \"banner-lib 0.1.0\",\n]\n",
+    )
+    .map_err(|e| format!("lockfile: {e}"))?;
+
+    let banner_man = Manifest::parse(
+        "[package]\nname = \"banner-lib\"\nversion.workspace = true\nedition.workspace = true\n",
+        Some(&defaults),
+    )
+    .map_err(|e| format!("banner manifest: {e}"))?;
+    let app_man = Manifest::parse(
+        "[package]\nname = \"pipe-app\"\nversion.workspace = true\nedition.workspace = true\n\
+         build = \"build.rs\"\n\n\
+         [[bin]]\nname = \"pipe-app\"\npath = \"src/main.rs\"\n\n\
+         [dependencies]\nbanner-lib = \"0.1.0\"\n",
+        Some(&defaults),
+    )
+    .map_err(|e| format!("app manifest: {e}"))?;
+
+    let packages = alloc::vec![
+        PackageSourceInput {
+            manifest: banner_man,
+            source_tree_sha256: cranos_boot_info::digest::sha256(b"banner-lib-v1"),
+            has_default_build_rs: false,
+        },
+        PackageSourceInput {
+            manifest: app_man,
+            source_tree_sha256: cranos_boot_info::digest::sha256(b"pipe-app-v1"),
+            has_default_build_rs: true,
+        },
+    ];
+    let mut plan_cfg = BuildPlanConfig::cranos_default(
+        "pipe-app",
+        cranos_boot_info::digest::sha256(b"cranos-native-kernel-probe"),
+    );
+    plan_cfg.root_bin = Some(String::from("pipe-app"));
+    let graph = BuildGraph::plan(&lock, &packages, &plan_cfg)
+        .map_err(|e| format!("graph plan: {e}"))?;
+
+    let pipe_cfg = PipelineConfig {
+        link_config: LinkConfig {
+            layout: LinkLayout::Standalone,
+            entry: String::from("_start"),
+            gc_sections: true,
+        },
+        ..PipelineConfig::default()
+    };
+
+    // Run 1: cold compile + native elf_link + elf_loader_policy validation.
+    let mut store = MemoryArtifactStore::new();
+    let mut backend = KernelNativeProbeBackend;
+    let run1 = CargoPipeline::execute(&graph, &pipe_cfg, &mut store, &mut backend, &[], &NeverCancel)
+        .map_err(|e| format!("pipeline run 1: {e}"))?;
+    let bin1 = run1
+        .linked_bins
+        .first()
+        .ok_or_else(|| String::from("pipeline produced no linked binary"))?;
+    let elf_bytes = store
+        .get_verified(&bin1.cache_key)
+        .map_err(|_| String::from("linked ELF integrity check failed"))?
+        .ok_or_else(|| String::from("linked ELF missing from artifact store"))?
+        .bytes
+        .clone();
+
+    // Execute the freshly linked static ELF64 binary directly inside a real Ring-3 HeadlessProcess.
+    let worker_cfg = WorkerConfig {
+        args: alloc::vec![String::from("pipe-app")],
+        env: Vec::new(),
+        stdin: Vec::new(),
+        memory_limit: 16 << 20,
+        stack_len: cranos_runtime::worker::WORKER_STACK_LEN,
+        time_budget_ns: 5_000_000_000,
+        depth: 0,
+    };
+    let proc = HeadlessProcess::load(&elf_bytes, worker_cfg)
+        .map_err(|e| format!("Ring-3 load failed: {e}"))?;
+    let (outcome, _ws) = cranos_runtime::drive(
+        worker::run_loaded_worker(proc, Workspace::default()),
+        || {
+            core::hint::spin_loop();
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("Ring-3 execution failed: {e}"))?;
+    let ring3_stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    let allocated_after = process::allocated();
+
+    // Persist cache to CRNART01, prove 1-bit tamper rejection, reload, and prove 100% cache hit.
+    let crnart01_blob = store
+        .encode_crnart01()
+        .map_err(|e| format!("CRNART01 encode failed: {e}"))?;
+    let mut tampered = crnart01_blob.clone();
+    if let Some(last) = tampered.last_mut() {
+        *last ^= 0x01;
+    }
+    let crnart01_tamper_rejected = MemoryArtifactStore::decode_crnart01(&tampered).is_err();
+
+    let mut reloaded = MemoryArtifactStore::decode_crnart01(&crnart01_blob)
+        .map_err(|e| format!("CRNART01 decode failed: {e}"))?;
+    let run2 =
+        CargoPipeline::execute(&graph, &pipe_cfg, &mut reloaded, &mut backend, &[], &NeverCancel)
+            .map_err(|e| format!("pipeline run 2: {e}"))?;
+    let bin2 = run2
+        .linked_bins
+        .first()
+        .ok_or_else(|| String::from("cached run produced no linked binary"))?;
+    let elf_sha256_deterministic = bin1.elf_sha256 == bin2.elf_sha256
+        && run1.reproducible_sha256 == run2.reproducible_sha256;
+
+    let mut elf_sha_hex = String::with_capacity(64);
+    for b in bin1.elf_sha256 {
+        elf_sha_hex.push_str(&format!("{b:02x}"));
+    }
+    let fault_json = match outcome.fault_vector {
+        Some(v) => format!("{v}"),
+        None => String::from("null"),
+    };
+    let archive_members_loaded = bin1
+        .link_stats
+        .as_ref()
+        .map_or(0, |s| s.archive_members_loaded);
+
+    Ok(format!(
+        "{{\"ok\":true,\"linux_guest_launches\":{linux_guest_launches},\"total_units\":{},\"total_waves\":{},\"first_run_compiled_units\":{},\"first_run_cached_units\":{},\"second_run_compiled_units\":{},\"second_run_cached_units\":{},\"archive_members_loaded\":{archive_members_loaded},\"elf_bytes\":{},\"elf_sha256\":\"{elf_sha_hex}\",\"elf_sha256_deterministic\":{elf_sha256_deterministic},\"loader_regions\":{},\"crnart01_bytes\":{},\"crnart01_entries\":{},\"crnart01_tamper_rejected\":{crnart01_tamper_rejected},\"ring3_exit_code\":{},\"ring3_fault_vector\":{fault_json},\"ring3_syscalls\":{},\"allocated_bytes\":{allocated_after},\"ring3_stdout\":\"{}\"}}\n",
+        run1.total_units,
+        run1.total_waves,
+        run1.compiled_units,
+        run1.cached_units,
+        run2.compiled_units,
+        run2.cached_units,
+        bin1.elf_bytes,
+        bin1.loader_plan.region_count,
+        crnart01_blob.len(),
+        reloaded.entry_count(),
+        outcome.exit_code,
+        outcome.syscalls,
+        json_escape(&ring3_stdout),
+    ))
+}

@@ -15,11 +15,10 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use crate::block_volume::crc32_ieee;
 
@@ -826,12 +825,128 @@ struct ActiveFlow {
     last_seen_us: u64,
 }
 
+#[inline]
+fn hash_flow_key(key: FlowKey) -> usize {
+    let x = (u64::from(key.remote_ip.to_u32()) << 32)
+        | (u64::from(key.local_port) << 16)
+        | u64::from(key.remote_port) ^ (u64::from(key.proto as u8) << 48);
+    let mut h = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h ^ (h >> 31)) as usize
+}
+
 #[derive(Clone, Debug)]
 struct ContainerSlot {
     profile: ContainerNetProfile,
     limiter: EgressRateLimiter,
-    flows: Vec<Option<ActiveFlow>>,
+    flow_cap: u16,
+    flows: Vec<ActiveFlow>,
+    buckets: Vec<u16>,
+    min_last_seen_us: u64,
     counters: ContainerNetCounters,
+}
+
+impl ContainerSlot {
+    fn new(
+        profile: ContainerNetProfile,
+        limiter: EgressRateLimiter,
+        flow_cap: usize,
+        counters: ContainerNetCounters,
+    ) -> Self {
+        let bucket_len = (flow_cap * 2).next_power_of_two().max(8);
+        Self {
+            profile,
+            limiter,
+            flow_cap: flow_cap as u16,
+            flows: Vec::with_capacity(flow_cap),
+            buckets: vec![0; bucket_len],
+            min_last_seen_us: u64::MAX,
+            counters,
+        }
+    }
+
+    fn reset(&mut self, profile: ContainerNetProfile, limiter: EgressRateLimiter, flow_cap: usize) {
+        let bucket_len = (flow_cap * 2).next_power_of_two().max(8);
+        self.profile = profile;
+        self.limiter = limiter;
+        self.flow_cap = flow_cap as u16;
+        self.flows.clear();
+        if self.flows.capacity() < flow_cap {
+            self.flows.reserve(flow_cap - self.flows.len());
+        }
+        self.buckets.clear();
+        self.buckets.resize(bucket_len, 0);
+        self.min_last_seen_us = u64::MAX;
+    }
+
+    #[inline]
+    fn find_flow_bucket(&self, key: FlowKey) -> (usize, Option<usize>) {
+        let mask = self.buckets.len() - 1;
+        let mut pos = hash_flow_key(key) & mask;
+        loop {
+            let slot = self.buckets[pos];
+            if slot == 0 {
+                return (pos, None);
+            }
+            let idx = (slot - 1) as usize;
+            if self.flows[idx].key == key {
+                return (pos, Some(idx));
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn erase_flow_at(&mut self, flow_idx: usize, bucket_pos: usize) {
+        let mask = self.buckets.len() - 1;
+        let mut hole = bucket_pos;
+        let mut scan = (hole + 1) & mask;
+        while self.buckets[scan] != 0 {
+            let entry_idx = (self.buckets[scan] - 1) as usize;
+            let home = hash_flow_key(self.flows[entry_idx].key) & mask;
+            if (hole.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
+                self.buckets[hole] = self.buckets[scan];
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        self.buckets[hole] = 0;
+
+        let last_idx = self.flows.len() - 1;
+        self.flows.swap_remove(flow_idx);
+        if flow_idx < last_idx {
+            let moved_key = self.flows[flow_idx].key;
+            let old_tag = (last_idx + 1) as u16;
+            let new_tag = (flow_idx + 1) as u16;
+            let mut p = hash_flow_key(moved_key) & mask;
+            while self.buckets[p] != old_tag {
+                p = (p + 1) & mask;
+            }
+            self.buckets[p] = new_tag;
+        }
+        if self.flows.is_empty() {
+            self.min_last_seen_us = u64::MAX;
+        }
+    }
+
+    #[cold]
+    fn sweep_expired(&mut self, now_us: u64) {
+        let idle = self.profile.rate_limit.flow_idle_timeout_us;
+        let mut i = 0usize;
+        let mut new_min = u64::MAX;
+        while i < self.flows.len() {
+            let last_seen = self.flows[i].last_seen_us;
+            if now_us.saturating_sub(last_seen) >= idle {
+                let (bpos, _) = self.find_flow_bucket(self.flows[i].key);
+                self.erase_flow_at(i, bpos);
+            } else {
+                new_min = new_min.min(last_seen);
+                i += 1;
+            }
+        }
+        self.min_last_seen_us = new_min;
+    }
 }
 
 /// Fail-closed per-container network firewall with host control-plane isolation,
@@ -842,6 +957,7 @@ pub struct ContainerNetFirewall {
     host_ips: Vec<Ipv4Addr>,
     protected_host_ports: Vec<u16>,
     containers: Vec<ContainerSlot>,
+    container_index: Vec<(ContainerId, u16)>,
     unknown_container_drops: u64,
     global_airgap_drops: u64,
 }
@@ -861,9 +977,18 @@ impl ContainerNetFirewall {
             host_ips: Vec::new(),
             protected_host_ports: vec![HOST_HTTP_API_PORT, HOST_VNC_PORT],
             containers: Vec::new(),
+            container_index: Vec::new(),
             unknown_container_drops: 0,
             global_airgap_drops: 0,
         }
+    }
+
+    #[inline]
+    fn slot_index(&self, container_id: ContainerId) -> Option<usize> {
+        self.container_index
+            .binary_search_by_key(&container_id, |&(id, _)| id)
+            .ok()
+            .map(|pos| usize::from(self.container_index[pos].1))
     }
 
     /// Returns whether the global airgap kill-switch is currently active.
@@ -943,14 +1068,8 @@ impl ContainerNetFirewall {
         let limiter = EgressRateLimiter::new(profile.rate_limit.token_bucket)?;
         let flow_cap = usize::from(profile.rate_limit.max_active_flows);
 
-        if let Some(slot) = self
-            .containers
-            .iter_mut()
-            .find(|s| s.profile.container_id == profile.container_id)
-        {
-            slot.profile = profile;
-            slot.limiter = limiter;
-            slot.flows = vec![None; flow_cap];
+        if let Some(slot_idx) = self.slot_index(profile.container_id) {
+            self.containers[slot_idx].reset(profile, limiter, flow_cap);
             return Ok(());
         }
 
@@ -958,28 +1077,44 @@ impl ContainerNetFirewall {
             return Err(FirewallError::TooManyContainers);
         }
 
-        self.containers.push(ContainerSlot {
+        let cid = profile.container_id;
+        let slot_idx = self.containers.len() as u16;
+        self.containers.push(ContainerSlot::new(
             profile,
             limiter,
-            flows: vec![None; flow_cap],
-            counters: ContainerNetCounters::default(),
-        });
+            flow_cap,
+            ContainerNetCounters::default(),
+        ));
+        let idx_pos = self
+            .container_index
+            .binary_search_by_key(&cid, |&(id, _)| id)
+            .expect_err("new container id must not exist in index");
+        self.container_index.insert(idx_pos, (cid, slot_idx));
         Ok(())
     }
 
     /// Removes a container from the firewall, reverting any future packets for that ID to
     /// fail-closed [`DropReason::UnknownContainer`].
     pub fn remove_container(&mut self, container_id: ContainerId) -> bool {
-        if let Some(pos) = self
-            .containers
-            .iter()
-            .position(|s| s.profile.container_id == container_id)
-        {
-            self.containers.swap_remove(pos);
-            true
-        } else {
-            false
+        let Ok(idx_pos) = self
+            .container_index
+            .binary_search_by_key(&container_id, |&(id, _)| id)
+        else {
+            return false;
+        };
+        let slot_idx = usize::from(self.container_index.remove(idx_pos).1);
+        let last_slot = self.containers.len() - 1;
+        self.containers.swap_remove(slot_idx);
+        if slot_idx < last_slot {
+            let moved_id = self.containers[slot_idx].profile.container_id;
+            if let Ok(moved_pos) = self
+                .container_index
+                .binary_search_by_key(&moved_id, |&(id, _)| id)
+            {
+                self.container_index[moved_pos].1 = slot_idx as u16;
+            }
         }
+        true
     }
 
     /// Returns the number of registered containers.
@@ -989,18 +1124,14 @@ impl ContainerNetFirewall {
 
     /// Returns the active profile for `container_id`, if registered.
     pub fn profile(&self, container_id: ContainerId) -> Option<&ContainerNetProfile> {
-        self.containers
-            .iter()
-            .find(|s| s.profile.container_id == container_id)
-            .map(|s| &s.profile)
+        self.slot_index(container_id)
+            .map(|idx| &self.containers[idx].profile)
     }
 
     /// Returns traffic and drop counters for `container_id`, if registered.
     pub fn counters(&self, container_id: ContainerId) -> Option<ContainerNetCounters> {
-        self.containers
-            .iter()
-            .find(|s| s.profile.container_id == container_id)
-            .map(|s| s.counters)
+        self.slot_index(container_id)
+            .map(|idx| self.containers[idx].counters)
     }
 
     /// Returns the total count of packets dropped because the container ID was unregistered.
@@ -1015,30 +1146,23 @@ impl ContainerNetFirewall {
 
     /// Returns the number of currently occupied active flow slots for `container_id`.
     pub fn active_flow_count(&self, container_id: ContainerId) -> Option<usize> {
-        self.containers
-            .iter()
-            .find(|s| s.profile.container_id == container_id)
-            .map(|s| s.flows.iter().filter(|f| f.is_some()).count())
+        self.slot_index(container_id)
+            .map(|idx| self.containers[idx].flows.len())
     }
 
     /// Explicitly removes a tracked flow from `container_id`'s flow table.
     pub fn close_flow(&mut self, container_id: ContainerId, key: FlowKey) -> bool {
-        let Some(slot) = self
-            .containers
-            .iter_mut()
-            .find(|s| s.profile.container_id == container_id)
-        else {
+        let Some(slot_idx) = self.slot_index(container_id) else {
             return false;
         };
-        for entry in &mut slot.flows {
-            if let Some(active) = entry
-                && active.key == key
-            {
-                *entry = None;
-                return true;
-            }
+        let slot = &mut self.containers[slot_idx];
+        let (bpos, found) = slot.find_flow_bucket(key);
+        if let Some(flow_idx) = found {
+            slot.erase_flow_at(flow_idx, bpos);
+            true
+        } else {
+            false
         }
-        false
     }
 
     /// Evaluates an egress packet leaving `container_id` at timestamp `now_us` with zero heap
@@ -1082,11 +1206,7 @@ impl ContainerNetFirewall {
             return self.record_drop(container_id, pkt, DropReason::GlobalAirgapActive);
         }
 
-        let Some(slot_idx) = self
-            .containers
-            .iter()
-            .position(|s| s.profile.container_id == container_id)
-        else {
+        let Some(slot_idx) = self.slot_index(container_id) else {
             self.unknown_container_drops = self.unknown_container_drops.saturating_add(1);
             return PacketVerdict::Drop(DropReason::UnknownContainer);
         };
@@ -1140,30 +1260,15 @@ impl ContainerNetFirewall {
         let flow_key = FlowKey::from_packet(pkt);
         let slot = &mut self.containers[slot_idx];
         let idle_timeout_us = slot.profile.rate_limit.flow_idle_timeout_us;
-
-        let mut existing_idx: Option<usize> = None;
-        let mut free_idx: Option<usize> = None;
-        for (idx, entry) in slot.flows.iter_mut().enumerate() {
-            if let Some(active) = *entry {
-                if now_us.saturating_sub(active.last_seen_us) >= idle_timeout_us {
-                    *entry = None;
-                    if free_idx.is_none() {
-                        free_idx = Some(idx);
-                    }
-                } else if active.key == flow_key {
-                    existing_idx = Some(idx);
-                }
-            } else if free_idx.is_none() {
-                free_idx = Some(idx);
-            }
+        if !slot.flows.is_empty() && now_us.saturating_sub(slot.min_last_seen_us) >= idle_timeout_us
+        {
+            slot.sweep_expired(now_us);
         }
 
-        let target_flow_idx = match existing_idx.or(free_idx) {
-            Some(idx) => idx,
-            None => {
-                return self.record_slot_drop(slot_idx, pkt, DropReason::FlowLimitExceeded);
-            }
-        };
+        let (bucket_pos, existing) = slot.find_flow_bucket(flow_key);
+        if existing.is_none() && slot.flows.len() >= usize::from(slot.flow_cap) {
+            return self.record_slot_drop(slot_idx, pkt, DropReason::FlowLimitExceeded);
+        }
 
         if pkt.direction == PacketDirection::Egress {
             let cost_bytes = u64::from(pkt.payload_bytes).max(1);
@@ -1173,10 +1278,17 @@ impl ContainerNetFirewall {
             slot.limiter.commit_consume(cost_bytes);
         }
 
-        slot.flows[target_flow_idx] = Some(ActiveFlow {
-            key: flow_key,
-            last_seen_us: now_us,
-        });
+        if let Some(idx) = existing {
+            slot.flows[idx].last_seen_us = now_us;
+        } else {
+            let idx = slot.flows.len();
+            slot.flows.push(ActiveFlow {
+                key: flow_key,
+                last_seen_us: now_us,
+            });
+            slot.buckets[bucket_pos] = (idx + 1) as u16;
+        }
+        slot.min_last_seen_us = slot.min_last_seen_us.min(now_us);
         slot.counters.allowed_packets = slot.counters.allowed_packets.saturating_add(1);
         slot.counters.allowed_bytes = slot
             .counters
@@ -1185,14 +1297,18 @@ impl ContainerNetFirewall {
         PacketVerdict::Allow
     }
 
+    #[inline]
     fn is_host_control_plane_target(&self, ip: Ipv4Addr, port: u16) -> bool {
-        let is_host_target = ip.is_loopback() || ip.is_unspecified() || self.host_ips.contains(&ip);
-        if !is_host_target {
+        let is_protected_port = port == HOST_HTTP_API_PORT
+            || port == HOST_VNC_PORT
+            || self
+                .protected_host_ports
+                .get(2..)
+                .is_some_and(|extra| extra.contains(&port));
+        if !is_protected_port {
             return false;
         }
-        port == HOST_HTTP_API_PORT
-            || port == HOST_VNC_PORT
-            || self.protected_host_ports.contains(&port)
+        ip.is_loopback() || ip.is_unspecified() || self.host_ips.contains(&ip)
     }
 
     fn record_drop(
@@ -1201,11 +1317,7 @@ impl ContainerNetFirewall {
         pkt: PacketMeta,
         reason: DropReason,
     ) -> PacketVerdict {
-        if let Some(slot_idx) = self
-            .containers
-            .iter()
-            .position(|s| s.profile.container_id == container_id)
-        {
+        if let Some(slot_idx) = self.slot_index(container_id) {
             self.record_slot_drop(slot_idx, pkt, reason)
         } else {
             if reason == DropReason::UnknownContainer {
@@ -1230,10 +1342,19 @@ impl ContainerNetFirewall {
         PacketVerdict::Drop(reason)
     }
 
-    /// Encodes the full firewall policy configuration into a deterministic CRC32-authenticated
-    /// `CRNFWL01` binary payload.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    /// Returns the exact encoded `CRNFWL01` payload size in bytes.
+    pub fn encoded_len(&self) -> usize {
+        let mut len = 18 + self.host_ips.len() * 4 + self.protected_host_ports.len() * 2 + 4;
+        for slot in &self.containers {
+            len += 34 + slot.profile.allow_rules.len() * 10;
+        }
+        len
+    }
+
+    /// Appends the deterministic CRC32-authenticated `CRNFWL01` policy payload into `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.encoded_len());
         out.extend_from_slice(&POLICY_CODEC_MAGIC);
         out.extend_from_slice(&POLICY_CODEC_VERSION.to_le_bytes());
         let flags: u16 = if self.global_airgap {
@@ -1280,8 +1401,15 @@ impl ContainerNetFirewall {
             }
         }
 
-        let crc = crc32_ieee(&out);
+        let crc = crc32_ieee(out);
         out.extend_from_slice(&crc.to_le_bytes());
+    }
+
+    /// Encodes the full firewall policy configuration into a deterministic CRC32-authenticated
+    /// `CRNFWL01` binary payload.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out);
         out
     }
 
@@ -1332,6 +1460,10 @@ impl ContainerNetFirewall {
 
         let mut fw = Self::new();
         fw.set_global_airgap((flags & FLAG_GLOBAL_AIRGAP) != 0);
+        fw.host_ips.reserve(host_ip_count);
+        fw.protected_host_ports.reserve(protected_port_count);
+        fw.containers.reserve(container_count);
+        fw.container_index.reserve(container_count);
 
         for _ in 0..host_ip_count {
             let octets = reader.read_bytes::<4>()?;
@@ -1415,12 +1547,13 @@ impl ContainerNetFirewall {
         }
     }
 
-    /// Formats read-only JSON status for kernel diagnostics endpoints.
-    pub fn status_json(
+    /// Formats read-only JSON status directly into `out`.
+    pub fn status_json_into(
         &self,
         selftest_runs: u64,
         last_selftest: Option<&FirewallSelftestReport>,
-    ) -> String {
+        out: &mut String,
+    ) {
         let mut total_allowed: u64 = 0;
         let mut total_dropped: u64 = 0;
         let mut total_host_shield_drops: u64 = 0;
@@ -1430,15 +1563,12 @@ impl ContainerNetFirewall {
             total_dropped = total_dropped.saturating_add(slot.counters.dropped_packets);
             total_host_shield_drops = total_host_shield_drops
                 .saturating_add(slot.counters.drop_reasons.host_control_plane);
-            total_active_flows = total_active_flows
-                .saturating_add(slot.flows.iter().filter(|f| f.is_some()).count());
+            total_active_flows = total_active_flows.saturating_add(slot.flows.len());
         }
-        let selftest_json = match last_selftest {
-            Some(rep) => rep.to_json_object(),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"ok\":true,\"codec_magic\":\"CRNFWL01\",\"codec_version\":{},\"global_airgap\":{},\"host_ip_count\":{},\"protected_host_port_count\":{},\"container_count\":{},\"active_flows\":{},\"allowed_packets\":{},\"dropped_packets\":{},\"host_control_plane_drops\":{},\"unknown_container_drops\":{},\"global_airgap_drops\":{},\"selftest_runs\":{},\"last_selftest\":{}}}\n",
+        out.clear();
+        let _ = write!(
+            out,
+            "{{\"ok\":true,\"codec_magic\":\"CRNFWL01\",\"codec_version\":{},\"global_airgap\":{},\"host_ip_count\":{},\"protected_host_port_count\":{},\"container_count\":{},\"active_flows\":{},\"allowed_packets\":{},\"dropped_packets\":{},\"host_control_plane_drops\":{},\"unknown_container_drops\":{},\"global_airgap_drops\":{},\"selftest_runs\":{},\"last_selftest\":",
             POLICY_CODEC_VERSION,
             self.global_airgap,
             self.host_ips.len(),
@@ -1451,8 +1581,25 @@ impl ContainerNetFirewall {
             self.unknown_container_drops,
             self.global_airgap_drops,
             selftest_runs,
-            selftest_json,
-        )
+        );
+        match last_selftest {
+            Some(rep) => rep.write_json_object_into(out),
+            None => {
+                let _ = out.write_str("null");
+            }
+        }
+        let _ = out.write_str("}\n");
+    }
+
+    /// Formats read-only JSON status for kernel diagnostics endpoints.
+    pub fn status_json(
+        &self,
+        selftest_runs: u64,
+        last_selftest: Option<&FirewallSelftestReport>,
+    ) -> String {
+        let mut out = String::with_capacity(384);
+        self.status_json_into(selftest_runs, last_selftest, &mut out);
+        out
     }
 }
 
@@ -1533,16 +1680,31 @@ pub struct FirewallSelftestReport {
 }
 
 impl FirewallSelftestReport {
+    /// Writes the self-test report as a JSON object string directly into `out`.
+    pub fn write_json_object_into(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":",
+            self.passed, self.checks_passed, self.checks_total
+        );
+        match self.failed_check {
+            Some(name) => {
+                let _ = out.write_char('"');
+                let _ = out.write_str(name);
+                let _ = out.write_char('"');
+            }
+            None => {
+                let _ = out.write_str("null");
+            }
+        }
+        let _ = out.write_char('}');
+    }
+
     /// Renders the self-test report as a JSON object string without trailing newline.
     pub fn to_json_object(&self) -> String {
-        let failed = match self.failed_check {
-            Some(name) => format!("\"{name}\""),
-            None => String::from("null"),
-        };
-        format!(
-            "{{\"passed\":{},\"checks_passed\":{},\"checks_total\":{},\"failed_check\":{}}}",
-            self.passed, self.checks_passed, self.checks_total, failed
-        )
+        let mut out = String::with_capacity(96);
+        self.write_json_object_into(&mut out);
+        out
     }
 }
 

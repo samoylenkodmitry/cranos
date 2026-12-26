@@ -4,7 +4,8 @@
 //! Pure `#![no_std]` + `alloc` implementation with zero memory-unsafety escape hatches so it
 //! is shared directly between `cranos-kernel` (`x86_64-cranos`) and host integration tests.
 
-use alloc::collections::BTreeMap;
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -43,31 +44,67 @@ pub const fn is_supported_sm(sm: u32) -> bool {
     matches!(sm, 75 | 80 | 86 | 89 | 90 | 100 | 120)
 }
 
+#[inline]
+fn hash_override_slice(sorted: &[(&str, f64)]) -> u64 {
+    let mut hash: u64 = FNV1A_OFFSET_BASIS;
+    for &(name, value) in sorted {
+        for &byte in name.as_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+        for byte in value.to_bits().to_le_bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+    }
+    hash
+}
+
 /// Computes the canonical sorted FNV-1a-64 override hash matching
 /// `cranpose_ui_graphics::canonical_shader_overrides_hash` (`0` when empty).
 pub fn canonical_overrides_hash(constants: &[(&str, f64)]) -> u64 {
     if constants.is_empty() {
         return 0;
     }
-    let mut sorted: Vec<(&str, f64)> = Vec::with_capacity(constants.len());
+    if constants.len() == 1 {
+        return hash_override_slice(constants);
+    }
+    const STACK_CAP: usize = 16;
+    let mut stack: [(&str, f64); STACK_CAP] = [("", 0.0); STACK_CAP];
+    let mut stack_len = 0usize;
+    let mut heap: Option<Vec<(&str, f64)>> = None;
+
     for &(name, value) in constants {
-        match sorted.binary_search_by_key(&name, |&(existing, _)| existing) {
-            Ok(idx) => sorted[idx].1 = value,
-            Err(idx) => sorted.insert(idx, (name, value)),
+        if let Some(vec) = &mut heap {
+            match vec.binary_search_by_key(&name, |&(existing, _)| existing) {
+                Ok(idx) => vec[idx].1 = value,
+                Err(idx) => vec.insert(idx, (name, value)),
+            }
+        } else {
+            let active = &mut stack[..stack_len];
+            match active.binary_search_by_key(&name, |&(existing, _)| existing) {
+                Ok(idx) => active[idx].1 = value,
+                Err(idx) if stack_len < STACK_CAP => {
+                    stack.copy_within(idx..stack_len, idx + 1);
+                    stack[idx] = (name, value);
+                    stack_len += 1;
+                }
+                Err(idx) => {
+                    let mut vec = Vec::with_capacity(constants.len());
+                    vec.extend_from_slice(&stack[..idx]);
+                    vec.push((name, value));
+                    vec.extend_from_slice(&stack[idx..stack_len]);
+                    heap = Some(vec);
+                }
+            }
         }
     }
-    let mut hash: u64 = FNV1A_OFFSET_BASIS;
-    for (name, value) in sorted {
-        for byte in name
-            .bytes()
-            .chain(core::iter::once(0u8))
-            .chain(value.to_bits().to_le_bytes())
-        {
-            hash ^= byte as u64;
-            hash = hash.wrapping_mul(FNV1A_PRIME);
-        }
+
+    match &heap {
+        Some(vec) => hash_override_slice(vec),
+        None => hash_override_slice(&stack[..stack_len]),
     }
-    hash
 }
 
 /// Domain-separated, length-framed streaming canonical hasher for structured shader IR
@@ -158,7 +195,11 @@ impl CanonicalHasher {
     /// while preserving signed-zero bit representation for `bitcast` fidelity).
     #[inline]
     pub fn write_f32(&mut self, val: f32) {
-        let bits = if val.is_nan() { 0x7FC0_0000u32 } else { val.to_bits() };
+        let bits = if val.is_nan() {
+            0x7FC0_0000u32
+        } else {
+            val.to_bits()
+        };
         self.write_u32(bits);
     }
 
@@ -404,18 +445,22 @@ pub fn crnp_entry_count(pack: &[u8]) -> Option<usize> {
 /// Looks up one raw `CRNV` v1 blob inside a `CRNP` v1 or v2 archive by stage key.
 pub fn lookup_crnp_key(pack: &[u8], key: CrnpStageKey) -> Option<&[u8]> {
     let hdr = crnp_header(pack)?;
+    lookup_crnp_key_parsed(pack, hdr, key)
+}
+
+fn lookup_crnp_key_parsed(pack: &[u8], hdr: CrnpHeader, key: CrnpStageKey) -> Option<&[u8]> {
     if hdr.version == 1 {
         if key.overrides_hash != 0 {
             return None;
         }
         let table_end = 16usize.checked_add(hdr.entry_count.checked_mul(24)?)?;
-        for i in 0..hdr.entry_count {
-            let base = 16 + i * 24;
-            let wh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
-            let eh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
+        let table = pack.get(16..table_end)?;
+        for entry in table.as_chunks::<24>().0 {
+            let wh = u64::from_le_bytes(entry[0..8].try_into().ok()?);
+            let eh = u64::from_le_bytes(entry[8..16].try_into().ok()?);
             if wh == key.source_hash && eh == key.entry_hash {
-                let off = u32::from_le_bytes(pack[base + 16..base + 20].try_into().ok()?) as usize;
-                let len = u32::from_le_bytes(pack[base + 20..base + 24].try_into().ok()?) as usize;
+                let off = u32::from_le_bytes(entry[16..20].try_into().ok()?) as usize;
+                let len = u32::from_le_bytes(entry[20..24].try_into().ok()?) as usize;
                 if off < table_end {
                     return None;
                 }
@@ -426,14 +471,14 @@ pub fn lookup_crnp_key(pack: &[u8], key: CrnpStageKey) -> Option<&[u8]> {
         return None;
     }
     let table_end = 24usize.checked_add(hdr.entry_count.checked_mul(32)?)?;
-    for i in 0..hdr.entry_count {
-        let base = 24 + i * 32;
-        let sh = u64::from_le_bytes(pack[base..base + 8].try_into().ok()?);
-        let oh = u64::from_le_bytes(pack[base + 8..base + 16].try_into().ok()?);
-        let eh = u64::from_le_bytes(pack[base + 16..base + 24].try_into().ok()?);
+    let table = pack.get(24..table_end)?;
+    for entry in table.as_chunks::<32>().0 {
+        let sh = u64::from_le_bytes(entry[0..8].try_into().ok()?);
+        let oh = u64::from_le_bytes(entry[8..16].try_into().ok()?);
+        let eh = u64::from_le_bytes(entry[16..24].try_into().ok()?);
         if sh == key.source_hash && oh == key.overrides_hash && eh == key.entry_hash {
-            let off = u32::from_le_bytes(pack[base + 24..base + 28].try_into().ok()?) as usize;
-            let len = u32::from_le_bytes(pack[base + 28..base + 32].try_into().ok()?) as usize;
+            let off = u32::from_le_bytes(entry[24..28].try_into().ok()?) as usize;
+            let len = u32::from_le_bytes(entry[28..32].try_into().ok()?) as usize;
             if off < table_end {
                 return None;
             }
@@ -445,50 +490,70 @@ pub fn lookup_crnp_key(pack: &[u8], key: CrnpStageKey) -> Option<&[u8]> {
 }
 
 /// Encodes `(CrnpStageKey, crnv_bytes)` entries into a `CRNP` v2 archive bound to `sm` and `compiler_id`.
-pub fn encode_crnp_v2_pack(sm: u32, compiler_id: u64, entries: &[(CrnpStageKey, &[u8])]) -> Vec<u8> {
+pub fn encode_crnp_v2_pack(
+    sm: u32,
+    compiler_id: u64,
+    entries: &[(CrnpStageKey, &[u8])],
+) -> Vec<u8> {
     let header_size = 24 + entries.len() * 32;
-    let mut out = Vec::with_capacity(header_size);
+    let mut payload_len = 0usize;
+    for &(_, blob) in entries {
+        payload_len = (payload_len + 3) & !3;
+        payload_len += blob.len();
+    }
+    let mut out = Vec::with_capacity(header_size + payload_len);
     for w in [CRNP_MAGIC, 2u32, sm, entries.len() as u32] {
         out.extend_from_slice(&w.to_le_bytes());
     }
     out.extend_from_slice(&compiler_id.to_le_bytes());
-    let mut payload = Vec::new();
+    let mut cursor = header_size;
     for &(key, blob) in entries {
-        while payload.len() % 4 != 0 {
-            payload.push(0);
-        }
-        let off = (header_size + payload.len()) as u32;
+        cursor = (cursor + 3) & !3;
         out.extend_from_slice(&key.source_hash.to_le_bytes());
         out.extend_from_slice(&key.overrides_hash.to_le_bytes());
         out.extend_from_slice(&key.entry_hash.to_le_bytes());
-        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&(cursor as u32).to_le_bytes());
         out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        payload.extend_from_slice(blob);
+        cursor += blob.len();
     }
-    out.extend_from_slice(&payload);
+    for &(_, blob) in entries {
+        let pad = (4 - (out.len() & 3)) & 3;
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 3][..pad]);
+        }
+        out.extend_from_slice(blob);
+    }
     out
 }
 
 /// Encodes legacy `(source_hash, entry_hash, crnv_bytes)` entries into a `CRNP` v1 archive.
 pub fn encode_crnp_v1_pack(sm: u32, entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
     let header_size = 16 + entries.len() * 24;
-    let mut out = Vec::with_capacity(header_size);
+    let mut payload_len = 0usize;
+    for &(_, _, blob) in entries {
+        payload_len = (payload_len + 3) & !3;
+        payload_len += blob.len();
+    }
+    let mut out = Vec::with_capacity(header_size + payload_len);
     for w in [CRNP_MAGIC, 1u32, sm, entries.len() as u32] {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    let mut payload = Vec::new();
+    let mut cursor = header_size;
     for &(source_hash, entry_hash, blob) in entries {
-        while payload.len() % 4 != 0 {
-            payload.push(0);
-        }
-        let off = (header_size + payload.len()) as u32;
+        cursor = (cursor + 3) & !3;
         out.extend_from_slice(&source_hash.to_le_bytes());
         out.extend_from_slice(&entry_hash.to_le_bytes());
-        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&(cursor as u32).to_le_bytes());
         out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-        payload.extend_from_slice(blob);
+        cursor += blob.len();
     }
-    out.extend_from_slice(&payload);
+    for &(_, _, blob) in entries {
+        let pad = (4 - (out.len() & 3)) & 3;
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 3][..pad]);
+        }
+        out.extend_from_slice(blob);
+    }
     out
 }
 
@@ -522,7 +587,7 @@ pub fn parse_crnv(bytes: &[u8]) -> Option<CrnvBlob<'_>> {
     let hdr_bytes = rd(24) as usize;
     let code_bytes = rd(28) as usize;
     let const_bytes = rd(32) as usize;
-    if hdr_bytes != 128 || code_bytes == 0 || (code_bytes % 16) != 0 {
+    if hdr_bytes != 128 || code_bytes == 0 || !code_bytes.is_multiple_of(16) {
         return None;
     }
     let code_off = 40 + hdr_bytes;
@@ -642,12 +707,23 @@ pub struct ShaderHandleAttribution {
 pub enum ShaderRegistryError {
     InvalidCrnpHeader,
     UnsupportedSm(u32),
-    SmMismatch { expected: u32, got: u32 },
-    CompilerIdMismatch { expected: u64, got: u64 },
-    V1PackRejectedWhenCompilerPinned { expected: u64 },
+    SmMismatch {
+        expected: u32,
+        got: u32,
+    },
+    CompilerIdMismatch {
+        expected: u64,
+        got: u64,
+    },
+    V1PackRejectedWhenCompilerPinned {
+        expected: u64,
+    },
     SessionRequiresSurfaceOwner,
     InvalidCrnvBlob,
-    CrnvSmMismatch { expected: u32, got: u32 },
+    CrnvSmMismatch {
+        expected: u32,
+        got: u32,
+    },
     StageNotFound,
     InvalidOrRevokedHandle,
     CrossSurfaceAccessDenied {
@@ -662,7 +738,10 @@ impl fmt::Display for ShaderRegistryError {
             Self::InvalidCrnpHeader => f.write_str("invalid CRNP header or unsupported SM"),
             Self::UnsupportedSm(sm) => write!(f, "unsupported NVIDIA SM target sm_{sm}"),
             Self::SmMismatch { expected, got } => {
-                write!(f, "CRNP SM target sm_{got} does not match active GPU sm_{expected}")
+                write!(
+                    f,
+                    "CRNP SM target sm_{got} does not match active GPU sm_{expected}"
+                )
             }
             Self::CompilerIdMismatch { expected, got } => write!(
                 f,
@@ -677,7 +756,10 @@ impl fmt::Display for ShaderRegistryError {
             }
             Self::InvalidCrnvBlob => f.write_str("corrupt or invalid CRNV shader binary"),
             Self::CrnvSmMismatch { expected, got } => {
-                write!(f, "CRNV SM target sm_{got} does not match expected sm_{expected}")
+                write!(
+                    f,
+                    "CRNV SM target sm_{got} does not match expected sm_{expected}"
+                )
             }
             Self::StageNotFound => f.write_str("shader stage not found in verified CRNP packs"),
             Self::InvalidOrRevokedHandle => {
@@ -730,12 +812,190 @@ struct StoredHandle<P> {
     payload: P,
 }
 
+const NO_FREE_SLOT: u32 = u32::MAX;
+const SLOT_INDEX_MASK: u64 = 0x00FF_FFFF;
+
+enum HandleSlot<P> {
+    Free(u32),
+    Occupied(StoredHandle<P>),
+}
+
+#[derive(Clone, Copy)]
+struct StageCacheSlot {
+    hash: u64,
+    key: UnifiedShaderKey,
+    owner: SurfaceScope,
+    handle: OpaqueShaderHandle,
+}
+
+impl StageCacheSlot {
+    const fn empty() -> Self {
+        Self {
+            hash: 0,
+            key: UnifiedShaderKey {
+                source_kind: ShaderSourceKind::Wgsl,
+                source_hash: 0,
+                overrides_hash: 0,
+                entry_hash: 0,
+                compiler_id: 0,
+                target_sm: 0,
+            },
+            owner: SurfaceScope::Global,
+            handle: OpaqueShaderHandle { id: 0, nonce: 0 },
+        }
+    }
+}
+
+#[inline]
+fn hash_stage_key(key: &UnifiedShaderKey, owner: SurfaceScope) -> u64 {
+    let owner_bits = match owner {
+        SurfaceScope::Global => 0,
+        SurfaceScope::Surface(s) => s.get(),
+    };
+    let mut h = mix64(
+        key.source_hash ^ key.overrides_hash.rotate_left(17) ^ key.entry_hash.rotate_left(33),
+    );
+    h ^= mix64(
+        key.compiler_id
+            ^ (u64::from(key.target_sm) << 8)
+            ^ (key.source_kind as u64)
+            ^ owner_bits.rotate_left(7),
+    );
+    h
+}
+
+struct StageCache {
+    slots: Vec<StageCacheSlot>,
+    len: usize,
+}
+
+impl StageCache {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: &UnifiedShaderKey, owner: SurfaceScope) -> Option<OpaqueShaderHandle> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let hash = hash_stage_key(key, owner);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = &self.slots[pos];
+            if slot.handle.id == 0 {
+                return None;
+            }
+            if slot.hash == hash && slot.owner == owner && slot.key == *key {
+                return Some(slot.handle);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: UnifiedShaderKey, owner: SurfaceScope, handle: OpaqueShaderHandle) {
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+            let new_cap = (self.slots.len() * 2).max(16);
+            self.rehash(new_cap);
+        }
+        let hash = hash_stage_key(&key, owner);
+        let mask = self.slots.len() - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = &mut self.slots[pos];
+            if slot.handle.id == 0 {
+                *slot = StageCacheSlot {
+                    hash,
+                    key,
+                    owner,
+                    handle,
+                };
+                self.len += 1;
+                return;
+            }
+            if slot.hash == hash && slot.owner == owner && slot.key == key {
+                slot.handle = handle;
+                return;
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let mut next = alloc::vec![StageCacheSlot::empty(); new_cap];
+        let mask = new_cap - 1;
+        for slot in &self.slots {
+            if slot.handle.id == 0 {
+                continue;
+            }
+            let mut pos = (slot.hash as usize) & mask;
+            while next[pos].handle.id != 0 {
+                pos = (pos + 1) & mask;
+            }
+            next[pos] = *slot;
+        }
+        self.slots = next;
+    }
+
+    fn erase_at(&mut self, bucket: usize) {
+        let mask = self.slots.len() - 1;
+        let mut hole = bucket;
+        let mut scan = (hole + 1) & mask;
+        while self.slots[scan].handle.id != 0 {
+            let home = (self.slots[scan].hash as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (scan.wrapping_sub(home) & mask) {
+                self.slots[hole] = self.slots[scan];
+                hole = scan;
+            }
+            scan = (scan + 1) & mask;
+        }
+        self.slots[hole] = StageCacheSlot::empty();
+        self.len = self.len.saturating_sub(1);
+    }
+
+    fn retain(
+        &mut self,
+        mut keep: impl FnMut(&UnifiedShaderKey, SurfaceScope, OpaqueShaderHandle) -> bool,
+    ) {
+        let n = self.slots.len();
+        let mut i = 0usize;
+        while i < n {
+            let s = self.slots[i];
+            if s.handle.id != 0 && !keep(&s.key, s.owner, s.handle) {
+                self.erase_at(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
 fn mix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
 }
+
+struct LocatedPackStage<'a> {
+    key: UnifiedShaderKey,
+    pack_id: ShaderPackId,
+    pack_scope: ShaderPackScope,
+    pack_owner: SurfaceScope,
+    pack_compiler_id: u64,
+    raw: &'a [u8],
+    blob: CrnvBlob<'a>,
+}
+
+/// Reclaimed `(attribution, payload)` pairs returned when cached shader handles are revoked.
+pub type ReclaimedHandles<P> = Vec<(ShaderHandleAttribution, P)>;
+
+/// Result of calling [`ShaderHandleRegistry::register_pack`].
+pub type RegisterPackResult<P> = (ShaderPackId, usize, ReclaimedHandles<P>);
 
 /// Trusted registry managing verified `CRNP` packs, compiler-ID pinning, canonical stage lookup,
 /// surface-scoped opaque handle minting, cross-surface authorization, and surface close teardown.
@@ -745,10 +1005,23 @@ pub struct ShaderHandleRegistry<P> {
     compiler_id_pinned: bool,
     nonce_epoch: u64,
     next_pack_id: u64,
-    next_handle_id: u64,
+    next_handle_seq: u64,
     packs: Vec<StoredShaderPack>,
-    handles: BTreeMap<u64, StoredHandle<P>>,
-    stage_cache: BTreeMap<(UnifiedShaderKey, SurfaceScope), OpaqueShaderHandle>,
+    handles: Vec<HandleSlot<P>>,
+    free_head: u32,
+    live_handles: usize,
+    stage_cache: StageCache,
+}
+
+fn slot_get_handle<P>(
+    handles: &[HandleSlot<P>],
+    handle: OpaqueShaderHandle,
+) -> Option<&StoredHandle<P>> {
+    let slot_idx = (handle.id & SLOT_INDEX_MASK) as usize;
+    match handles.get(slot_idx) {
+        Some(HandleSlot::Occupied(entry)) if entry.handle == handle => Some(entry),
+        _ => None,
+    }
 }
 
 impl<P> ShaderHandleRegistry<P> {
@@ -761,11 +1034,40 @@ impl<P> ShaderHandleRegistry<P> {
             compiler_id_pinned: pinned_compiler_id != 0,
             nonce_epoch: mix64(HANDLE_MIX_SEED ^ pinned_compiler_id),
             next_pack_id: 1,
-            next_handle_id: 1,
+            next_handle_seq: 1,
             packs: Vec::new(),
-            handles: BTreeMap::new(),
-            stage_cache: BTreeMap::new(),
+            handles: Vec::new(),
+            free_head: NO_FREE_SLOT,
+            live_handles: 0,
+            stage_cache: StageCache::new(),
         }
+    }
+
+    #[inline]
+    fn get_handle(&self, handle: OpaqueShaderHandle) -> Option<&StoredHandle<P>> {
+        slot_get_handle(&self.handles, handle)
+    }
+
+    fn take_handle_if(
+        &mut self,
+        mut pred: impl FnMut(&StoredHandle<P>) -> bool,
+        out: &mut Vec<(ShaderHandleAttribution, P)>,
+    ) -> usize {
+        let mut count = 0usize;
+        for idx in 0..self.handles.len() {
+            let matches = matches!(&self.handles[idx], HandleSlot::Occupied(entry) if pred(entry));
+            if matches {
+                let prev =
+                    core::mem::replace(&mut self.handles[idx], HandleSlot::Free(self.free_head));
+                self.free_head = idx as u32;
+                self.live_handles = self.live_handles.saturating_sub(1);
+                if let HandleSlot::Occupied(entry) = prev {
+                    out.push((entry.attr, entry.payload));
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Returns the currently enforced active NVIDIA SM target, if known.
@@ -778,17 +1080,8 @@ impl<P> ShaderHandleRegistry<P> {
         self.active_sm = active_sm;
         let mut reclaimed = Vec::new();
         if let Some(sm) = active_sm {
-            self.stage_cache.retain(|(k, _), _| k.target_sm == sm);
-            let drop_ids: Vec<u64> = self
-                .handles
-                .iter()
-                .filter_map(|(&id, entry)| (entry.attr.target_sm != sm).then_some(id))
-                .collect();
-            for id in drop_ids {
-                if let Some(entry) = self.handles.remove(&id) {
-                    reclaimed.push((entry.attr, entry.payload));
-                }
-            }
+            self.stage_cache.retain(|k, _, _| k.target_sm == sm);
+            self.take_handle_if(|entry| entry.attr.target_sm != sm, &mut reclaimed);
         }
         reclaimed
     }
@@ -812,25 +1105,27 @@ impl<P> ShaderHandleRegistry<P> {
     }
 
     /// Returns the number of live minted opaque shader handles across all scopes.
-    pub fn handle_count(&self) -> usize {
-        self.handles.len()
+    pub const fn handle_count(&self) -> usize {
+        self.live_handles
     }
 
     /// Returns the number of live handles currently attributed to `surface_id`.
     pub fn surface_handle_count(&self, surface_id: SurfaceId) -> usize {
         let owner = SurfaceScope::Surface(surface_id);
-        self.handles
-            .values()
-            .filter(|entry| entry.attr.owner_surface == owner)
-            .count()
+        let mut count = 0usize;
+        for slot in &self.handles {
+            if let HandleSlot::Occupied(entry) = slot
+                && entry.attr.owner_surface == owner
+            {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Returns immutable attribution metadata for a valid handle without exposing its payload.
     pub fn attribution(&self, handle: OpaqueShaderHandle) -> Option<&ShaderHandleAttribution> {
-        self.handles
-            .get(&handle.id)
-            .filter(|entry| entry.handle == handle)
-            .map(|entry| &entry.attr)
+        self.get_handle(handle).map(|entry| &entry.attr)
     }
 
     fn validate_header_for_scope(
@@ -887,8 +1182,26 @@ impl<P> ShaderHandleRegistry<P> {
         attr: ShaderHandleAttribution,
         payload: P,
     ) -> OpaqueShaderHandle {
-        let id = self.next_handle_id;
-        self.next_handle_id = self.next_handle_id.wrapping_add(1).max(1);
+        let slot_idx = if self.free_head != NO_FREE_SLOT {
+            let idx = self.free_head as usize;
+            if let HandleSlot::Free(next) = self.handles[idx] {
+                self.free_head = next;
+            }
+            idx
+        } else {
+            let idx = self.handles.len();
+            assert!(
+                (idx as u64) <= SLOT_INDEX_MASK,
+                "shader handle table overflow"
+            );
+            idx
+        };
+
+        let seq = self.next_handle_seq;
+        self.next_handle_seq = self.next_handle_seq.wrapping_add(1).max(1);
+        let masked_seq = (seq & ((1u64 << 40) - 1)).max(1);
+        let id = (masked_seq << 24) | ((slot_idx as u64) & SLOT_INDEX_MASK);
+
         self.nonce_epoch = mix64(
             self.nonce_epoch ^ id ^ attr.compiler_id ^ attr.source_hash ^ (attr.target_sm as u64),
         );
@@ -897,21 +1210,21 @@ impl<P> ShaderHandleRegistry<P> {
             SurfaceScope::Surface(s) => s.get(),
         };
         let nonce = mix64(
-            self.nonce_epoch
-                ^ owner_bits.rotate_left(17)
-                ^ attr.overrides_hash
-                ^ attr.entry_hash,
+            self.nonce_epoch ^ owner_bits.rotate_left(17) ^ attr.overrides_hash ^ attr.entry_hash,
         )
         .max(1);
         let handle = OpaqueShaderHandle { id, nonce };
-        self.handles.insert(
-            id,
-            StoredHandle {
-                handle,
-                attr,
-                payload,
-            },
-        );
+        let stored = HandleSlot::Occupied(StoredHandle {
+            handle,
+            attr,
+            payload,
+        });
+        if slot_idx < self.handles.len() {
+            self.handles[slot_idx] = stored;
+        } else {
+            self.handles.push(stored);
+        }
+        self.live_handles += 1;
         handle
     }
 
@@ -924,22 +1237,15 @@ impl<P> ShaderHandleRegistry<P> {
         scope: ShaderPackScope,
         owner: SurfaceScope,
     ) -> Vec<(ShaderHandleAttribution, P)> {
-        let drop_ids: Vec<u64> = self
-            .handles
-            .iter()
-            .filter_map(|(&id, entry)| {
-                (entry.attr.scope == scope && entry.attr.owner_surface == owner).then_some(id)
-            })
-            .collect();
-        self.stage_cache.retain(|&(_, cache_owner), h| {
-            cache_owner != owner && !drop_ids.contains(&h.id)
+        let mut reclaimed = Vec::new();
+        self.take_handle_if(
+            |entry| entry.attr.scope == scope && entry.attr.owner_surface == owner,
+            &mut reclaimed,
+        );
+        let handles = &self.handles;
+        self.stage_cache.retain(|_, cache_owner, h| {
+            cache_owner != owner && slot_get_handle(handles, h).is_some()
         });
-        let mut reclaimed = Vec::with_capacity(drop_ids.len());
-        for id in drop_ids {
-            if let Some(entry) = self.handles.remove(&id) {
-                reclaimed.push((entry.attr, entry.payload));
-            }
-        }
         reclaimed
     }
 
@@ -949,14 +1255,16 @@ impl<P> ShaderHandleRegistry<P> {
         &mut self,
         bytes: &[u8],
     ) -> Result<(usize, Vec<(ShaderHandleAttribution, P)>), ShaderRegistryError> {
-        let header = self.validate_header_for_scope(ShaderPackScope::Base, SurfaceScope::Global, bytes)?;
+        let header =
+            self.validate_header_for_scope(ShaderPackScope::Base, SurfaceScope::Global, bytes)?;
         if self.expected_compiler_id == 0 && header.version == 2 && header.compiler_id != 0 {
             self.expected_compiler_id = header.compiler_id;
             self.compiler_id_pinned = true;
         }
         let id = ShaderPackId(self.next_pack_id);
         self.next_pack_id += 1;
-        self.packs.retain(|pack| pack.scope != ShaderPackScope::Base);
+        self.packs
+            .retain(|pack| pack.scope != ShaderPackScope::Base);
         self.packs.push(StoredShaderPack {
             id,
             scope: ShaderPackScope::Base,
@@ -972,27 +1280,13 @@ impl<P> ShaderHandleRegistry<P> {
         // unpinned packs/handles that no longer satisfy the active pin.
         if self.compiler_id_pinned {
             let expected = self.expected_compiler_id;
-            let stale_pack_ids: Vec<ShaderPackId> = self
-                .packs
-                .iter()
-                .filter(|p| p.version != 2 || p.compiler_id != expected)
-                .map(|p| p.id)
-                .collect();
-            for pid in stale_pack_ids {
-                self.packs.retain(|p| p.id != pid);
-            }
-            let stale_handles: Vec<u64> = self
-                .handles
-                .iter()
-                .filter_map(|(&hid, entry)| (entry.attr.compiler_id != expected).then_some(hid))
-                .collect();
-            self.stage_cache
-                .retain(|(k, _), h| k.compiler_id == expected && !stale_handles.contains(&h.id));
-            for hid in stale_handles {
-                if let Some(entry) = self.handles.remove(&hid) {
-                    reclaimed.push((entry.attr, entry.payload));
-                }
-            }
+            self.packs
+                .retain(|p| p.version == 2 && p.compiler_id == expected);
+            self.take_handle_if(|entry| entry.attr.compiler_id != expected, &mut reclaimed);
+            let handles = &self.handles;
+            self.stage_cache.retain(|k, _, h| {
+                k.compiler_id == expected && slot_get_handle(handles, h).is_some()
+            });
         }
         Ok((header.entry_count, reclaimed))
     }
@@ -1003,7 +1297,7 @@ impl<P> ShaderHandleRegistry<P> {
         scope: ShaderPackScope,
         owner: SurfaceScope,
         bytes: &[u8],
-    ) -> Result<(ShaderPackId, usize, Vec<(ShaderHandleAttribution, P)>), ShaderRegistryError> {
+    ) -> Result<RegisterPackResult<P>, ShaderRegistryError> {
         let header = self.validate_header_for_scope(scope, owner, bytes)?;
         if scope == ShaderPackScope::Base
             && self.expected_compiler_id == 0
@@ -1030,37 +1324,49 @@ impl<P> ShaderHandleRegistry<P> {
     }
 
     /// Removes one previously registered `CRNP` archive and revokes handles minted from it.
-    pub fn unregister_pack(&mut self, id: ShaderPackId) -> (bool, Vec<(ShaderHandleAttribution, P)>) {
+    pub fn unregister_pack(
+        &mut self,
+        id: ShaderPackId,
+    ) -> (bool, Vec<(ShaderHandleAttribution, P)>) {
         let before = self.packs.len();
         self.packs.retain(|pack| pack.id != id);
         if self.packs.len() == before {
             return (false, Vec::new());
         }
-        let drop_ids: Vec<u64> = self
-            .handles
-            .iter()
-            .filter_map(|(&hid, entry)| (entry.attr.pack_id == Some(id)).then_some(hid))
-            .collect();
-        self.stage_cache.retain(|_, h| !drop_ids.contains(&h.id));
-        let mut reclaimed = Vec::with_capacity(drop_ids.len());
-        for hid in drop_ids {
-            if let Some(entry) = self.handles.remove(&hid) {
-                reclaimed.push((entry.attr, entry.payload));
-            }
+        let mut reclaimed = Vec::new();
+        self.take_handle_if(|entry| entry.attr.pack_id == Some(id), &mut reclaimed);
+        if !reclaimed.is_empty() {
+            let handles = &self.handles;
+            self.stage_cache
+                .retain(|_, _, h| slot_get_handle(handles, h).is_some());
         }
         (true, reclaimed)
     }
 
     /// Clears cached compiled handle mappings without dropping registered `CRNP` packs.
     pub fn clear_stage_cache(&mut self) -> Vec<(ShaderHandleAttribution, P)> {
-        let drop_ids: Vec<u64> = self.stage_cache.values().map(|h| h.id).collect();
-        self.stage_cache.clear();
-        let mut reclaimed = Vec::with_capacity(drop_ids.len());
-        for hid in drop_ids {
-            if let Some(entry) = self.handles.remove(&hid) {
-                reclaimed.push((entry.attr, entry.payload));
+        let mut reclaimed = Vec::with_capacity(self.stage_cache.len);
+        for slot in &mut self.stage_cache.slots {
+            let h = slot.handle;
+            if h.id == 0 {
+                continue;
+            }
+            slot.handle.id = 0;
+            let slot_idx = (h.id & SLOT_INDEX_MASK) as usize;
+            if matches!(self.handles.get(slot_idx), Some(HandleSlot::Occupied(e)) if e.handle == h)
+            {
+                let prev = core::mem::replace(
+                    &mut self.handles[slot_idx],
+                    HandleSlot::Free(self.free_head),
+                );
+                self.free_head = slot_idx as u32;
+                self.live_handles = self.live_handles.saturating_sub(1);
+                if let HandleSlot::Occupied(entry) = prev {
+                    reclaimed.push((entry.attr, entry.payload));
+                }
             }
         }
+        self.stage_cache.len = 0;
         reclaimed
     }
 
@@ -1074,7 +1380,7 @@ impl<P> ShaderHandleRegistry<P> {
         entry: &str,
         semantic_v1_entry: &str,
         target_sm: u32,
-    ) -> Result<(UnifiedShaderKey, ShaderPackId, ShaderPackScope, SurfaceScope, u64, &[u8]), ShaderRegistryError> {
+    ) -> Result<LocatedPackStage<'_>, ShaderRegistryError> {
         if !is_supported_sm(target_sm) {
             return Err(ShaderRegistryError::UnsupportedSm(target_sm));
         }
@@ -1119,13 +1425,18 @@ impl<P> ShaderHandleRegistry<P> {
         };
 
         let expected_compiler = self.expected_compiler_id;
-        let scope_len = if matches!(requester, SurfaceScope::Surface(_)) { 4 } else { 2 };
+        let scope_len = if matches!(requester, SurfaceScope::Surface(_)) {
+            4
+        } else {
+            2
+        };
         for &(scope, owner) in search_order.iter().take(scope_len) {
             for pack in self.packs.iter().rev() {
                 if pack.scope != scope
                     || pack.owner != owner
                     || pack.sm != target_sm
-                    || (expected_compiler != 0 && (pack.version != 2 || pack.compiler_id != expected_compiler))
+                    || (expected_compiler != 0
+                        && (pack.version != 2 || pack.compiler_id != expected_compiler))
                     || (expected_compiler == 0 && pack.version == 2 && pack.compiler_id != 0)
                 {
                     continue;
@@ -1137,7 +1448,13 @@ impl<P> ShaderHandleRegistry<P> {
                 } else {
                     continue;
                 };
-                if let Some(raw) = lookup_crnp_key(&pack.bytes, lookup_key) {
+                let hdr = CrnpHeader {
+                    version: pack.version,
+                    sm: pack.sm,
+                    compiler_id: pack.compiler_id,
+                    entry_count: pack.entry_count,
+                };
+                if let Some(raw) = lookup_crnp_key_parsed(&pack.bytes, hdr, lookup_key) {
                     let blob = parse_crnv(raw).ok_or(ShaderRegistryError::InvalidCrnvBlob)?;
                     if blob.sm != target_sm {
                         return Err(ShaderRegistryError::CrnvSmMismatch {
@@ -1145,7 +1462,15 @@ impl<P> ShaderHandleRegistry<P> {
                             got: blob.sm,
                         });
                     }
-                    return Ok((key, pack.id, pack.scope, pack.owner, pack.compiler_id, raw));
+                    return Ok(LocatedPackStage {
+                        key,
+                        pack_id: pack.id,
+                        pack_scope: pack.scope,
+                        pack_owner: pack.owner,
+                        pack_compiler_id: pack.compiler_id,
+                        raw,
+                        blob,
+                    });
                 }
             }
         }
@@ -1165,7 +1490,7 @@ impl<P> ShaderHandleRegistry<P> {
         semantic_v1_entry: &str,
         target_sm: u32,
     ) -> Result<StageLookupResult, ShaderRegistryError> {
-        let (key, pack_id, _, pack_owner, _, raw) = self.locate_pack_stage(
+        let located = self.locate_pack_stage(
             requester,
             source_kind,
             source_hash,
@@ -1174,16 +1499,15 @@ impl<P> ShaderHandleRegistry<P> {
             semantic_v1_entry,
             target_sm,
         )?;
-        if let Some(&cached) = self.stage_cache.get(&(key, pack_owner))
-            && let Some(entry) = self.handles.get(&cached.id)
-            && entry.handle == cached
-            && entry.attr.pack_id == Some(pack_id)
-            && self.authorize(cached, requester).is_ok()
+        if let Some(cached) = self.stage_cache.get(&located.key, located.pack_owner)
+            && let Some(stored) = self.get_handle(cached)
+            && stored.attr.pack_id == Some(located.pack_id)
+            && self.authorize_entry(stored, requester).is_ok()
         {
             return Ok(StageLookupResult::Cached { handle: cached });
         }
         Ok(StageLookupResult::Uncached {
-            crnv_bytes: raw.to_vec(),
+            crnv_bytes: located.raw.to_vec(),
         })
     }
 
@@ -1205,7 +1529,7 @@ impl<P> ShaderHandleRegistry<P> {
     where
         F: FnMut(&CrnvBlob<'_>) -> Result<P, E>,
     {
-        let (key, pack_id, pack_scope, pack_owner, pack_compiler_id, raw) = self
+        let located = self
             .locate_pack_stage(
                 requester,
                 source_kind,
@@ -1217,32 +1541,31 @@ impl<P> ShaderHandleRegistry<P> {
             )
             .map_err(ResolveStageError::Registry)?;
 
-        if let Some(&cached) = self.stage_cache.get(&(key, pack_owner))
-            && let Some(entry) = self.handles.get(&cached.id)
-            && entry.handle == cached
-            && entry.attr.pack_id == Some(pack_id)
-            && self.authorize(cached, requester).is_ok()
+        if let Some(cached) = self.stage_cache.get(&located.key, located.pack_owner)
+            && let Some(stored) = self.get_handle(cached)
+            && stored.attr.pack_id == Some(located.pack_id)
+            && self.authorize_entry(stored, requester).is_ok()
         {
             return Ok((cached, true));
         }
 
-        let blob = parse_crnv(raw)
-            .ok_or(ResolveStageError::Registry(ShaderRegistryError::InvalidCrnvBlob))?;
-        let payload = build_payload(&blob).map_err(ResolveStageError::Backend)?;
+        let payload = build_payload(&located.blob).map_err(ResolveStageError::Backend)?;
+        let key = located.key;
+        let pack_owner = located.pack_owner;
         let attr = ShaderHandleAttribution {
-            scope: pack_scope,
+            scope: located.pack_scope,
             owner_surface: pack_owner,
-            compiler_id: pack_compiler_id,
+            compiler_id: located.pack_compiler_id,
             source_kind,
             source_hash,
             overrides_hash: key.overrides_hash,
             entry_hash: key.entry_hash,
             target_sm,
-            pack_id: Some(pack_id),
+            pack_id: Some(located.pack_id),
             origin: TrustedShaderOrigin::VerifiedCrnpPack,
         };
         let handle = self.mint_handle_inner(attr, payload);
-        self.stage_cache.insert((key, pack_owner), handle);
+        self.stage_cache.insert(key, pack_owner, handle);
         Ok((handle, false))
     }
 
@@ -1306,18 +1629,12 @@ impl<P> ShaderHandleRegistry<P> {
         Ok(self.mint_handle_inner(attr, payload))
     }
 
-    /// Verifies that `handle` is authentic, active, matches active SM and compiler pin,
-    /// and is authorized for `requester`.
-    pub fn authorize(
+    #[inline]
+    fn authorize_entry<'a>(
         &self,
-        handle: OpaqueShaderHandle,
+        entry: &'a StoredHandle<P>,
         requester: SurfaceScope,
-    ) -> Result<(&ShaderHandleAttribution, &P), ShaderRegistryError> {
-        let entry = self
-            .handles
-            .get(&handle.id)
-            .filter(|e| e.handle == handle)
-            .ok_or(ShaderRegistryError::InvalidOrRevokedHandle)?;
+    ) -> Result<(&'a ShaderHandleAttribution, &'a P), ShaderRegistryError> {
         if let Some(active_sm) = self.active_sm
             && entry.attr.target_sm != active_sm
         {
@@ -1353,32 +1670,51 @@ impl<P> ShaderHandleRegistry<P> {
         Ok((&entry.attr, &entry.payload))
     }
 
+    /// Verifies that `handle` is authentic, active, matches active SM and compiler pin,
+    /// and is authorized for `requester`.
+    #[inline]
+    pub fn authorize(
+        &self,
+        handle: OpaqueShaderHandle,
+        requester: SurfaceScope,
+    ) -> Result<(&ShaderHandleAttribution, &P), ShaderRegistryError> {
+        let entry = self
+            .get_handle(handle)
+            .ok_or(ShaderRegistryError::InvalidOrRevokedHandle)?;
+        self.authorize_entry(entry, requester)
+    }
+
     /// Revokes every session pack, cache mapping, and minted shader handle belonging to
-    /// `surface_id`, returning reclaimed payloads cleanly on surface close.
-    pub fn revoke_surface(&mut self, surface_id: SurfaceId) -> RevokeReport<P> {
+    /// `surface_id`, appending reclaimed payloads into `reclaimed_out` without clearing it
+    /// and returning `(packs_removed, handles_revoked)`.
+    pub fn revoke_surface_into(
+        &mut self,
+        surface_id: SurfaceId,
+        reclaimed_out: &mut Vec<(ShaderHandleAttribution, P)>,
+    ) -> (usize, usize) {
         let target_owner = SurfaceScope::Surface(surface_id);
         let before_packs = self.packs.len();
         self.packs.retain(|pack| pack.owner != target_owner);
         let packs_removed = before_packs.saturating_sub(self.packs.len());
 
-        let revoke_ids: Vec<u64> = self
-            .handles
-            .iter()
-            .filter_map(|(&id, entry)| (entry.attr.owner_surface == target_owner).then_some(id))
-            .collect();
-
+        let handles_revoked = self.take_handle_if(
+            |entry| entry.attr.owner_surface == target_owner,
+            reclaimed_out,
+        );
+        let handles = &self.handles;
         self.stage_cache
-            .retain(|&(_, owner), h| owner != target_owner && !revoke_ids.contains(&h.id));
+            .retain(|_, owner, h| owner != target_owner && slot_get_handle(handles, h).is_some());
+        (packs_removed, handles_revoked)
+    }
 
-        let mut reclaimed = Vec::with_capacity(revoke_ids.len());
-        for id in revoke_ids {
-            if let Some(entry) = self.handles.remove(&id) {
-                reclaimed.push((entry.attr, entry.payload));
-            }
-        }
+    /// Revokes every session pack, cache mapping, and minted shader handle belonging to
+    /// `surface_id`, returning reclaimed payloads cleanly on surface close.
+    pub fn revoke_surface(&mut self, surface_id: SurfaceId) -> RevokeReport<P> {
+        let mut reclaimed = Vec::new();
+        let (packs_removed, handles_revoked) = self.revoke_surface_into(surface_id, &mut reclaimed);
         RevokeReport {
             packs_removed,
-            handles_revoked: reclaimed.len(),
+            handles_revoked,
             reclaimed,
         }
     }

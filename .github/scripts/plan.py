@@ -29,7 +29,7 @@ def job_scripts():
     workflow = (ROOT / ".github/workflows/cranos.yml").read_text()
     suites = (ROOT / ".github/scripts/kvm-boot-tests.sh").read_text()
     names = {f"test_{name}_boot" for name in re.findall(r"^\s*(?:boot|timed) (\w+)", suites, re.M)}
-    # The host job runs for every change.
+    # Every script change still runs the host job.
     before, rest = workflow.split("\n  host:\n")
     jobs = before + rest[rest.index("\n  boot:\n"):]
     todo = names | set(re.findall(r"\w+", jobs + suites))
@@ -68,6 +68,11 @@ def guest_tools():
 
 
 def plan(files, draft=False):
+    # Check the actual paths before mapping the manual workflow to a document.
+    # An empty list also represents a main push or an incomplete GitHub response.
+    if files and all(name in ("README.md", "AGENTS.md") or
+                     (name.startswith("docs/") and name.endswith(".md")) for name in files):
+        return dict.fromkeys(("host", "efi", "boot", "gpu", "builder"), False)
     files = ["README.md" if name == MANUAL else name for name in files]
     used, tools = job_scripts(), guest_tools()
 
@@ -88,6 +93,7 @@ def plan(files, draft=False):
 
     efi = not files or not all(map(guest_only, files))
     return {
+        "host": True,
         "efi": efi,
         "boot": efi and not draft,
         "gpu": not files or any(f.startswith(GPU) for f in files),
@@ -96,9 +102,10 @@ def plan(files, draft=False):
 
 
 def self_test():
-    every = {"efi": True, "boot": True, "gpu": True, "builder": True}
-    kernel = {"efi": True, "boot": True, "gpu": False, "builder": False}
-    host = {"efi": False, "boot": False, "gpu": False, "builder": False}
+    guides = {"host": False, "efi": False, "boot": False, "gpu": False, "builder": False}
+    host = {**guides, "host": True}
+    kernel = {**host, "efi": True, "boot": True}
+    every = {**kernel, "gpu": True, "builder": True}
     cases = [
         ([], every), (["crates/cranos-kernel/src/ui.rs"], kernel), (["scripts/new_folder/x.c"], kernel),
         (["scripts/test_network_boot.py"], kernel), (["scripts/test_task_boot.py"], kernel),
@@ -123,7 +130,12 @@ def self_test():
         (["scripts/linux_app/launch.sh", "crates/cranos-kernel/src/net.rs"], {**kernel, "builder": True}),
         (["scripts/guest_kernel/linux.config"], kernel), (["scripts/guest_kernel/build.py"], kernel),
         (["scripts/guest_kernel/test_builder.py"], host),
-        (["docs/audio.md", "README.md"], host), ([MANUAL], host), ([MANUAL, "docs/audio.md"], host),
+        (["docs/audio.md", "README.md", "AGENTS.md"], guides),
+        (["docs/architecture.md", "docs/windows.md"], guides),
+        (["docs/example.py"], host), (["crates/cranos-runtime/README.md"], host),
+        (["README.md", "scripts/test_venus_evidence.py"], host),
+        (["docs/new.md", "crates/cranos-kernel/src/old.rs"], kernel),
+        ([MANUAL], host), ([MANUAL, "docs/audio.md"], host),
         ([MANUAL, "crates/cranos-kernel/src/ui.rs"], kernel), ([".github/workflows/cranos.yml"], every),
         (["scripts/gpu_service/build.py"], {**host, "gpu": True}),
     ]

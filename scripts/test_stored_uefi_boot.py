@@ -99,16 +99,20 @@ def lines(state: dict) -> list[dict]:
 
 
 class Run:
-    """One start of the guest with all lines that it printed."""
+    """One start of the guest with all lines that it printed. `after`: the stored guest of this container. CranOS can
+    store it in the middle of a line, and the container prints the rest."""
 
-    def __init__(self, cranos: Cranos, **options):
+    def __init__(self, cranos: Cranos, after: "Run | None" = None, **options):
         self.cranos, self.seen, self.text = cranos, [], ""
+        self.half = after.text.rsplit("\n", 1)[-1] if after else ""
         self.begin = cranos.start(**options)
         self.first_line_after = None
 
     def take(self, state: dict) -> dict:
         assert "failed" not in state["serial_tail"] and "panic" not in state["serial_tail"], state["serial_tail"]
         assert not state["last_error"], state["last_error"]
+        if not self.seen:
+            state = state | {"serial_tail": self.half + state["serial_tail"]}
         for line in lines(state):
             if line not in self.seen:
                 self.seen.append(line)
@@ -199,7 +203,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
           f"it ended with {state['shutdown_reason']!r}", flush=True)
     time.sleep(5)
 
-    one = Run(cranos)
+    one = Run(cranos, base)
     one.until(lambda seen: len(seen) >= 1)
     check_goes_on(last, one, "first container")
     check_steps(base.seen, "stored guest")
@@ -221,7 +225,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     cranos.stop()
     memory = cranos.guest_memory()
 
-    two = Run(cranos)
+    two = Run(cranos, base)
     two.until(lambda seen: len(seen) >= 1)
     check_goes_on(last, two, "second container")
     assert two.seen[0]["n"] == one.seen[0]["n"], "the two containers started at different places"
@@ -266,7 +270,7 @@ def exercise(cranos: Cranos, disk: Path) -> None:
     hash_before, copies = cranos.call("/vm/uefi/stored?hash=1")["hash"], []
     for what, seconds in (("first container of the working guest", 33), ("container with known pages", 5)):
         known = cranos.call("/vm/uefi/stored")["start_pages"]
-        container = Run(cranos, image=WORKING_IMAGE)
+        container = Run(cranos, working, image=WORKING_IMAGE)
         state = container.until(lambda seen: time.monotonic() > container.begin + seconds)
         assert state["started_from"] == "copy", state["copy_refused"]
         first = container.seen[0]

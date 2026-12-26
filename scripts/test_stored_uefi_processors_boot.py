@@ -96,7 +96,7 @@ def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
     last, stored = base.seen[-1], cranos.call("/vm/uefi/stored?hash=1")
     print(f"{what}: stored copy {stored}", flush=True)
 
-    one = Run(cranos, image=image)
+    one = Run(cranos, base, image=image)
     state = one.until(lambda seen: True)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_goes_on(last, one, f"first container of the {what}", 2 if in_time else 5)
@@ -107,7 +107,7 @@ def exercise(cranos: Cranos, image: str, works: bool, in_time: bool) -> None:
     cranos.stop()
 
     # CranOS copies the pages that the first container changed before this one runs. Its later steps meet new ones.
-    two = Run(cranos, image=image)
+    two = Run(cranos, base, image=image)
     two.until(lambda seen: seen[-1]["n"] >= last["n"] + 50, patience)
     check_steps(two.seen, f"second container of the {what}", in_time)
     check_both(two.text, f"second container of the {what}", 49)
@@ -143,7 +143,7 @@ def without_the_second(cranos: Cranos, image: str, what: str, in_time: bool) -> 
     state = base.take(cranos.store())
     quick(begin, "the store")
     assert state["shutdown_reason"] == "stored", state["store_error"]
-    one = Run(cranos, image=image)
+    one = Run(cranos, base, image=image)
     state = one.until(lambda seen: True)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_goes_on(base.seen[-1], one, what, 2 if in_time else 5)
@@ -202,7 +202,7 @@ def beside_a_slow_disk(cranos: Cranos, image: str, disk: FaultDisk, in_time: boo
     state = base.take(cranos.ended(30))
     print(f"the store during a read took {time.monotonic() - begin:.2f} s", flush=True)
     assert state["shutdown_reason"] == "stored", state["store_error"]
-    one = Run(cranos, image=image)
+    one = Run(cranos, base, image=image)
     state = one.until(lambda seen: seen[-1]["n"] >= base.seen[-1]["n"] + 5, 60)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_steps([base.seen[-1], *one.seen], "container of the slow guest", False)
@@ -228,7 +228,7 @@ def with_long_rests(cranos: Cranos, image: str, in_time: bool) -> None:
     state = base.take(cranos.store())
     assert state["shutdown_reason"] == "stored", state["store_error"]
     check(base, state, "guest with long rests")
-    one = Run(cranos, image=image)
+    one = Run(cranos, base, image=image)
     state = one.until(lambda seen: seen[-1]["n"] >= base.seen[-1]["n"] + 20, 60)
     assert state["started_from"] == "copy", state["copy_refused"]
     check_steps(one.seen, "container with long rests", False)

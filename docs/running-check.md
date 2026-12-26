@@ -1,6 +1,6 @@
 # Check of a running CranOS
 
-`scripts/check_running.py` checks the CranOS that runs on a computer and compares its times with an earlier version. Run it after each installation. It needs no preparation and no root. It never restarts the computer.
+`scripts/check_running.py` checks the CranOS that runs on a computer and compares its times with an earlier version. Run it after each installation, while nobody uses the computer. It needs no preparation and no root. It never restarts the computer.
 
 ```sh
 export CRANOS_TOKEN=...  # Only for a CranOS with a token.
@@ -29,13 +29,15 @@ The first start of a program can read the disk, so it has its own number. The sc
 
 ## Result
 
-The script compares with the last run of another version. `--against` names a version. The name of a version is the time of its build, or the text of `--version`. A time is worse when each new value lies outside of the old ones and the middle value moved by more than the limit in `LIMITS`.
+The script compares with the last run of another version. `--against` names a version. The name of a version is the start of its hash, or the text of `--version`. A CranOS that was not started by its update program does not know its hash. It needs `--version`, for example with the commit.
+
+A time is worse when each new value lies outside of the old ones and the middle value moved by more than the limit in `LIMITS`. This needs three values on both sides. The table marks a number with fewer values, but it changes no exit code.
 
 The exit code is 0 without a finding, 1 after a failed step and 2 when only a time got worse.
 
 ## Limits for the computer of a person
 
-- The script ends only what it started. It opens no Windows program and no model beside one of a person. The step then counts as "not run".
+- The script ends only what it started. It opens no Windows program and no model beside one of a person, and no Windows from another disk than the stored one. The step then counts as "not run".
 - The Linux program opens in a temporary session. It changes no home and keeps no memory.
 - CranOS can keep the memory of a program without a home after a close. A start would continue this program and the end would delete its memory. The step then counts as "not run". Quit the program first or name another one.
 - The script types only into its own window in front.
@@ -45,4 +47,4 @@ The exit code is 0 without a finding, 1 after a failed step and 2 when only a ti
 
 ## Tests
 
-`scripts/test_check_running.py` runs the script against a small imitation of CranOS with fifteen faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.
+`scripts/test_check_running.py` runs the script against a small imitation of CranOS with seventeen faults. `scripts/test_linux_base_boot.py` runs the Linux part in an emulator, also without the stored Linux. The emulator has no stored Windows and no graphics card. These parts need the hardware.

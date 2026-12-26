@@ -10,8 +10,8 @@ make this a failure. The Linux program opens in a temporary session, so it chang
 text. The Windows program must draw after an arrow key.
 
 A start from anything but the stored system is a failure. A time is worse when each new value lies outside of the
-old ones and the middle value moved by more than the limit of LIMITS. The exit code is 1 after a failure and 2 when
-only a time got worse.
+old ones and the middle value moved by more than the limit of LIMITS. This needs three values on both sides. The
+exit code is 1 after a failure and 2 when only a time got worse.
 
 The folder gets the numbers of each run and must be outside of the repository. A failed step also keeps the names of
 the open windows and the end of the log there. The script stores a picture of the screen only with --pictures.
@@ -106,7 +106,7 @@ class Live(Machine):
         self.d.client = LiveClient(args.host, args.port, args.token)
         self.steps = LiveSteps(self.d, folder, args.pictures)
         self.windows_runs = self.model_runs = False
-        self.before = None
+        self.before, self.not_ours, self.other_windows = None, set(), set()
 
     def answers(self):
         try:
@@ -144,7 +144,7 @@ class Live(Machine):
         # A temporary session has no home, so a program without a home has the same name for its memory.
         copy = self.memory(f"{entry['image']}/{entry['program']}")
         if copy == "a person":
-            raise NotRun(f"CranOS keeps the memory of {label} for a person. This check would delete it")
+            raise NotRun("CranOS keeps the memory of this program for a person. This check would delete it")
         if self.d.get("/vr/desktop/status")["granted"]:
             raise NotRun("a headset uses the desktop")
         mark, known, began = self.steps.log_text()[-300:], set(self.windows()), time.monotonic()
@@ -153,11 +153,11 @@ class Live(Machine):
             surface = start_entry(self.d, found[0])
         except AssertionError:
             # A slow start can still open its session. The programs of a person are seldom temporary.
-            late = wait_for(f"session of {label}", lambda: [
+            late = wait_for("session of the program", lambda: [
                 s["surface_id"] for s in self.d.get("/vm/window")["sessions"]
                 if s["surface_id"] not in sessions and not s["saved"]], 60)
             self.mine.update(late)
-            raise
+            raise AssertionError("the program had no session after 10 s") from None
         self.mine.add(surface)
 
         def drawn():
@@ -165,9 +165,11 @@ class Live(Machine):
             state = self.d.get("/vm/window")
             return fresh or (state["surface_id"] == surface and state["presented"] and [None])
 
-        host = wait_for(f"picture of {label}", drawn, 60, 0.02)[0]
+        host = wait_for("picture of the program", drawn, 60, 0.02)[0]
         seconds = time.monotonic() - began
         source = container_source(self.log_after(mark), entry["image"])
+        if source == "kept program" and not copy:
+            self.not_ours.add(surface)
         assert source == ("kept program" if copy else "stored container"), f"the start came from: {source}"
         self.kind = "prepared Linux program" if copy else "Linux program"
         return surface, host, seconds
@@ -184,16 +186,18 @@ class Live(Machine):
 
     def shows_text(self, surface, host):
         """Type into the own window. A blinking cursor alone must not count."""
-        state = self.d.get("/vm/window")
-        if not (self.windows()[host]["focused"] if host else state["surface_id"] == surface and state["focused"]):
+        def in_front():
+            state = self.d.get("/vm/window")
+            return self.windows()[host]["focused"] if host else state["surface_id"] == surface and state["focused"]
+        if not in_front():
             self.d.post("/desktop", dict(action="focus", app="guest", surface_id=surface))
-            wait_for("own window in front", lambda: self.windows()[host]["focused"] if host else
-                     self.d.get("/vm/window")["focused"], 10)
+            wait_for("own window in front", in_front, 10)
         rest = [self.content(host)]
         for _ in range(3):
             time.sleep(0.4)
             rest.append(self.content(host))
         blinks = max(changed(rest[0], other) for other in rest[1:])
+        assert in_front(), "another window came to the front"
         self.text(TEXT)
 
         def typed():
@@ -211,8 +215,9 @@ class Live(Machine):
         def ended():
             if surface not in self.sessions():
                 return True
-            if force and self.d.controls(tag=tag, clickable=True, reachable=True):
-                self.d.press(tag=tag)
+            # The button comes after 8 s.
+            if force and (found := self.d.controls(tag=tag, clickable=True, reachable=True, enabled=True)):
+                self.d.click(self.d.center(found[0]))
             return False
         wait_for("end of the own program", ended, 30)
         self.mine.discard(surface)
@@ -226,9 +231,10 @@ class Live(Machine):
     def start_windows(self, exe, disk):
         if self.uefi()["running"]:
             raise NotRun("a Windows program runs")
-        known, began = set(self.windows()), time.monotonic()
+        self.other_windows, began = set(self.windows()), time.monotonic()
         self.windows_runs = True
-        self.d.post("/vm/uefi/launch_app", dict(exe=exe, label="Check", disk=disk))
+        reply = self.d.post("/vm/uefi/launch_app", dict(exe=exe, label="Check", disk=disk))
+        assert reply["ok"], reply
 
         def drawn():
             state = self.uefi()
@@ -243,10 +249,11 @@ class Live(Machine):
         assert state["started_from"] == "copy", f"the start came from: {state['started_from']}"
         self.steps.note({key: state.get(key) for key in ("in_pool", "nvme_reads", "nvme_read_us", "unseen_events")})
         assert not state.get("unseen_events"), "an interrupt woke no processor"
-        # The keys of the check must not reach another window.
-        wait_for("Windows program in front", lambda: any(
-            w["focused"] for host, w in self.windows().items() if host not in known), 10)
+        wait_for("Windows program in front", self.windows_in_front, 10)
         return seconds
+
+    def windows_in_front(self):
+        return any(w["focused"] for host, w in self.windows().items() if host not in self.other_windows)
 
     def windows_draws(self):
         """An arrow key must bring more pictures than the same time without a key."""
@@ -254,6 +261,7 @@ class Live(Machine):
             before = self.uefi()["win_agent"]["frames_decoded"]
             for _ in range(4):
                 if key:
+                    assert self.windows_in_front(), "another window came to the front"
                     self.key("ArrowRight")
                 time.sleep(0.5)
             return self.uefi()["win_agent"]["frames_decoded"] - before
@@ -316,7 +324,10 @@ class Live(Machine):
                 print(f"    something of this script stays open: {error}", flush=True)
 
     def finish(self, surface):
-        if surface in self.sessions():
+        if surface in self.not_ours:
+            # The memory of a person came back. Only a close keeps it.
+            super().finish(surface)
+        elif surface in self.sessions():
             self.end(surface, force=True)
         self.mine.discard(surface)
 
@@ -384,8 +395,12 @@ def linux_program(m, args):
 
 def windows_program(m, args):
     steps = m.steps
-    if not m.d.get("/vm/uefi/stored")["present"]:
+    stored = m.d.get("/vm/uefi/stored")
+    if not stored["present"]:
         raise NotRun("there is no stored Windows")
+    # CranOS replaces its copy after a start with another disk.
+    if f"{args.disk} " not in stored["about"]:
+        raise NotRun("the stored Windows belongs to another disk than --disk")
     for number in range(args.starts + 1):
         m.cool()
         seconds = m.start_windows(args.windows, args.disk)
@@ -474,7 +489,8 @@ def end_of_the_check(m, args):
         left = {key: card.get(key) for key in ("active_spans", "pending_unmaps") if card.get(key)}
         assert not left, f"the graphics service still holds memory of a program: {left}"
     bad = [line for line in m.log_after(m.log_mark).splitlines() if ERRORS.search(line)]
-    assert not bad, bad[:5]
+    # A line can have a private name. The folder keeps the log.
+    assert not bad, f"{len(bad)} errors in the log, the first one: {ERRORS.search(bad[0])[0]}"
     m.steps.note(f"{m.d.get('/health')['cpu_c']} C at the end")
 
 
@@ -500,6 +516,11 @@ def worse(old, new):
     return min(now) > max(before) and statistics.median(now) - statistics.median(before) > limit
 
 
+def is_sure(old, new):
+    """One value alone can be a chance. It changes no exit code."""
+    return min(len(old["values"]), len(new["values"])) >= 3
+
+
 def compare(old, new):
     """Return the lines of the table and the names of the numbers that got worse."""
     lines, bad = [], []
@@ -507,12 +528,14 @@ def compare(old, new):
         before = old.get(name)
         if before and before["unit"] != number["unit"]:
             before = None
+        verdict = ""
         if before and worse(before, number):
-            bad.append(name)
+            verdict = "WORSE" if is_sure(before, number) else "worse, too few values"
+            bad += [name] * is_sure(before, number)
         shown = [f"{statistics.median(n['values']):.4g}" if n else "-" for n in (before, number)]
         spread = f"{min(number['values']):.4g} to {max(number['values']):.4g}" if len(number["values"]) > 1 else ""
         lines.append(f"{name:<34} {shown[0]:>8} {shown[1]:>8} {number['unit']:<9} {spread:<18}"
-                     f"{'WORSE' if name in bad else ''}".rstrip())
+                     f"{verdict}".rstrip())
     return lines, bad
 
 
@@ -573,11 +596,13 @@ def main(words=None):
                         "beside the model. The default is the program of --linux")
     parser.add_argument("--starts", type=int, default=3, help="later starts of each program, for the middle value")
     parser.add_argument("--need", default="", help=f"parts that must run, with commas: {','.join(PARTS)}")
-    parser.add_argument("--version", help="name of this version. The default is the time of its build")
+    parser.add_argument("--version", help="name of this version, for example its commit. The default is its hash")
     parser.add_argument("--against", metavar="VERSION", help="compare with this version")
     parser.add_argument("--pictures", action="store_true", help="keep a picture of the screen of a failed step")
     args = parser.parse_args(words)
     args.need = [part for part in args.need.split(",") if part]
+    if args.windows and not args.disk:
+        parser.error("--windows needs --disk")
     if unknown := set(args.need) - set(PARTS):
         parser.error(f"--need does not know {', '.join(sorted(unknown))}")
     if missing := [part for part in args.need if not getattr(args, part)]:
@@ -590,9 +615,12 @@ def main(words=None):
     m = Live(args, folder)
     began = time.monotonic()
     try:
-        version = args.version or time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(m.d.get("/time")["built"]))
+        # The time of a build names only its day.
+        version = args.version or m.d.get("/boot/slots")["active_kernel_sha256"][:12]
     except NO_ANSWER as error:
         sys.exit(f"CranOS does not answer: {error}")
+    if not version.strip("0"):
+        sys.exit("CranOS does not know its own hash. Name this version with --version, for example with its commit")
     against = earlier(old, version, args.against)
     m.known_crash = next((run["crash"] for run in old), None) if old else crash_record(m)
     m.steps.crash = m.known_crash

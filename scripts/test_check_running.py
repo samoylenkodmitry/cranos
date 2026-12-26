@@ -20,14 +20,14 @@ import check_running as c
 
 WIDTH, HEIGHT, OWNER = 160, 100, 1
 LINUX, EXE, MODEL = "Calculator", "C:\\calc.exe", "small.gguf"
-ALL = ["--linux", LINUX, "--windows", EXE, "--disk", "vol0:/w.img", "--model", MODEL, "--starts", "2"]
+ALL = ["--linux", LINUX, "--windows", EXE, "--disk", "vol0:/w.img", "--model", MODEL]
 
 
 class Fake:
     """The state of the computer. Each fault is a name in `faults`."""
 
-    def __init__(self, *faults, built=0, delay=0.0):
-        self.faults, self.built, self.delay = faults, built, delay
+    def __init__(self, *faults, version="a1", delay=0.0):
+        self.faults, self.version, self.delay = faults, version, delay
         self.log, self.sent, self.wrong = "boot\n", [], []
         self.programs = {OWNER: dict(host=100, text="", focused=True, asks=False, began=0)}
         self.next, self.model, self.windows = 2, None, None
@@ -43,7 +43,7 @@ class Fake:
             program["focused"] = False
         self.programs[surface] = dict(host=100 + surface, text="", focused=True, asks=False, began=time.monotonic())
         cold = "cold" in self.faults
-        copy = "app:tools/calc" if "prepared" in self.faults else "base:@linux"
+        copy = "app:tools/calc" if {"prepared", "comes back"} & set(self.faults) else "base:@linux"
         self.log += "[guest-boot-ms] role=app\n" if cold else f"[vm-snapshot] forked '{copy}'\n"
         if "panic" in self.faults:
             self.log += "KERNEL PANIC\n"
@@ -88,14 +88,14 @@ class Fake:
         return {
             "/health": lambda: dict(os="CranOS", uptime_s=60, cpu_c=70, model=self.model, loading=False,
                                     inference=dict(backend="cpu" if "no card" in self.faults else "gpu")),
-            "/time": lambda: dict(built=self.built),
+            "/boot/slots": lambda: dict(active_kernel_sha256=self.version and f"{self.version:0<64}"),
             "/boot/trace": lambda: dict(milestones=dict(first_desktop_frame_us=200000, ready_us=900000)),
             "/vm/snapshots": lambda: dict(
                 store=dict(slots=self.stored()), prepare=dict(now=None),
                 snapshots=[dict(name="app:tools/calc")] if "kept in memory" in self.faults else [],
                 vm_arena_used_bytes=len(self.programs) << 27, snapshot_bytes=0,
                 sparse_guest_ram_bytes=0),
-            "/vm/uefi/stored": lambda: dict(present=True),
+            "/vm/uefi/stored": lambda: dict(present=True, about="9 MiB changed on the disk vol0:/w.img 1-2"),
             "/vm/uefi/status": lambda: dict(
                 running=running, started_from="firmware" if "refused" in self.faults else "copy",
                 copy_refused="other processor" if "refused" in self.faults else "", last_error="",
@@ -130,6 +130,7 @@ class Fake:
         if path == "/input":
             return self.input(body)
         if path == "/vm/uefi/launch_app":
+            assert body["disk"] == "vol0:/w.img", "a start with another disk"
             assert not self.windows, "a second Windows program"
             self.windows = dict(began=time.monotonic(), own=True, host=900 + self.next)
             self.next += 1
@@ -159,7 +160,9 @@ class Fake:
         if body["action"] == "focus":
             for other in self.programs.values():
                 other["focused"] = other is program
-        elif program["text"]:
+        elif body["action"] == "quit" and "comes back" in self.faults:
+            raise AssertionError("the script deleted the memory of the person")
+        elif body["action"] == "quit" and program["text"]:
             program["asks"] = True
         elif "stays open" not in self.faults:
             del self.programs[surface]
@@ -295,7 +298,7 @@ def refuses():
         except AssertionError:
             continue
         raise AssertionError("the client sent a request that it must refuse")
-    for words in (["--need", "linux"], ["--need", "sound"]):
+    for words in (["--need", "linux"], ["--need", "sound"], ["--windows", EXE]):
         try:
             c.main(["--host", "x", "--folder", tempfile.gettempdir(), *words])
         except SystemExit as end:
@@ -306,20 +309,27 @@ def refuses():
 def versions():
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
-        code, out = run(folder, Fake(built=1000), *ALL, "--need", "linux,windows,model")
+        code, out = run(folder, Fake(version="a1"), *ALL, "--need", "linux,windows,model")
         assert code == 0 and "PASS" in out, out
         assert all(state == "pass" for state, _ in states(folder).values()), out
         assert not list(folder.glob("*/*.png")), "a picture without --pictures"
-        code, out = run(folder, Fake(built=2000), *ALL)
-        assert code == 0 and "1970-01-01 00:16 UTC" in out, out
+        code, out = run(folder, Fake(version="b2"), *ALL)
+        assert code == 0 and "before: a10000000000, now: b20000000000" in out, out
         # A slow version is a warning, also against a version that a person names.
-        code, out = run(folder, Fake(built=3000, delay=0.8), *ALL, "--against", "1970-01-01 00:16 UTC")
-        assert code == 2 and "WORSE Linux program, first start" in out, out
-        code, out = run(folder, Fake("crash", built=3000), "--linux", LINUX)
+        code, out = run(folder, Fake(version="c3", delay=0.8), *ALL, "--against", "a10000000000")
+        worse = next(line for line in out.splitlines() if line.startswith("WORSE"))
+        assert code == 2 and "Linux program, later start" in worse and "first start" not in worse, out
+        assert "worse, too few values" in out, out
+        # A version without a hash needs a name.
+        code, out = run(folder, Fake(version=""), *ALL)
+        assert "--version" in str(code), code
+        code, out = run(folder, Fake(version=""), "--version", "d4", "--linux", LINUX)
+        assert code == 0 and "now: d4" in out, out
+        code, out = run(folder, Fake("crash", version="c3"), "--linux", LINUX)
         assert code == 1 and states(folder)["start of the computer"][0] == "fail", out
-        code, out = run(folder, Fake("crash", built=3000), "--linux", LINUX)
+        code, out = run(folder, Fake("crash", version="c3"), "--linux", LINUX)
         assert states(folder)["start of the computer"][0] == "pass", ("an old crash counts twice", out)
-        code, out = run(folder, Fake("prepared", built=3000), "--linux", LINUX)
+        code, out = run(folder, Fake("prepared", version="c3"), "--linux", LINUX)
         assert code == 0 and "prepared Linux program, later start" in out, out
     return "good runs, a slow version and a new crash"
 
@@ -328,7 +338,9 @@ FAULTS = (
     ("cold", ALL, "a Linux program", "fail", "came from: cold"),
     ("kept", ["--linux", LINUX], "a Linux program", "not run", "for a person"),
     ("kept in memory", ["--linux", LINUX], "a Linux program", "not run", "for a person"),
-    ("late", ["--linux", LINUX], "a Linux program", "fail", "no new session"),
+    ("comes back", ["--linux", LINUX], "a Linux program", "fail", "came from: kept program"),
+    ("other disk", [*ALL, "--disk", "vol0:/x.img"], "a Windows program", "not run", "another disk"),
+    ("late", ["--linux", LINUX], "a Linux program", "fail", "no session after 10 s"),
     ("deaf", ALL, "a Linux program", "fail", "typed text"),
     ("stays open", ALL, "a Linux program", "fail", "end of the own program"),
     ("nothing stored", ALL, "stored systems", "fail", "no stored Linux"),
@@ -356,7 +368,7 @@ def finds(fault, words, step, state, reason):
         if fault == "nothing stored":
             assert "/vm/uefi/launch_app" not in fake.sent, "a start of Windows without a stored system"
         if state == "not run":
-            need = "linux" if fault.startswith("kept") else fault.split()[1]
+            need = "linux" if fault.startswith("kept") else "model" if "model" in fault else "windows"
             code, out = run(folder, Fake(fault), *words, "--need", need)
             assert code == 1, ("a needed part did not run", out)
     return f"{fault}: {step}, {state}"

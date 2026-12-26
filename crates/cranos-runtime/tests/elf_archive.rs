@@ -269,34 +269,32 @@ fn bsd_extended_filenames_and_bsd_symdef_32_and_64() {
 
 #[test]
 fn real_host_rustc_libcore_rlib_compatibility() {
-    let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output() else {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let Ok(output) = Command::new(&rustc)
+        .args(["--print", "target-libdir"])
+        .output()
+    else {
         return;
     };
-    assert!(output.status.success(), "rustc --print sysroot failed");
-    let sysroot = String::from_utf8(output.stdout).unwrap();
-    let rustlib = PathBuf::from(sysroot.trim()).join("lib/rustlib");
+    assert!(
+        output.status.success(),
+        "rustc --print target-libdir failed"
+    );
+    let lib_dir = PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
 
     let mut found_rlib: Option<PathBuf> = None;
-    if let Ok(targets) = std::fs::read_dir(&rustlib) {
-        for entry in targets.flatten() {
-            let lib_dir = entry.path().join("lib");
-            if let Ok(files) = std::fs::read_dir(&lib_dir) {
-                for f in files.flatten() {
-                    let fname = f.file_name();
-                    let name = fname.to_string_lossy();
-                    if name.starts_with("libcore-") && name.ends_with(".rlib") {
-                        found_rlib = Some(f.path());
-                        break;
-                    }
-                }
-            }
-            if found_rlib.is_some() {
+    if let Ok(files) = std::fs::read_dir(&lib_dir) {
+        for f in files.flatten() {
+            let fname = f.file_name();
+            let name = fname.to_string_lossy();
+            if name.starts_with("libcore-") && name.ends_with(".rlib") {
+                found_rlib = Some(f.path());
                 break;
             }
         }
     }
 
-    let rlib_path = found_rlib.expect("expected real libcore-*.rlib in host rustc sysroot");
+    let rlib_path = found_rlib.expect("expected real libcore-*.rlib in host rustc target-libdir");
     let bytes = std::fs::read(&rlib_path).expect("read libcore.rlib");
 
     let archive = Archive::parse(&bytes).expect("must parse real rustc libcore.rlib");

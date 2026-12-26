@@ -91,6 +91,7 @@ pub mod hda_xhci_hotpath;
 pub mod host_desktop;
 pub mod host_nvenc;
 pub mod kept_close;
+pub mod kernel_policy_endpoints_hotpath;
 pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_io_drivers_hotpath;

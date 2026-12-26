@@ -14,6 +14,9 @@ use super::disk::{OpenDisk, locate};
 use super::job::Job;
 use super::queue::{NvmeCmd, NvmeQueue};
 use super::{cpu, kprintln, mem};
+use cranos_runtime::kernel_policy_endpoints_hotpath::{
+    nvme_bulk_piece_bytes, nvme_bulk_share, nvme_bulk_transfer_valid,
+};
 use std::sync::{Arc, OnceLock};
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -61,7 +64,10 @@ impl Blank {
                 unsafe { core::ptr::copy_nonoverlapping(from.as_ptr(), buffer.data as *mut u8, from.len()) };
                 *len = from.len();
             }
-            Data::Own(data) => *data = from.to_vec(),
+            Data::Own(data) => {
+                data.clear();
+                data.extend_from_slice(from);
+            }
         }
         Piece(self.0)
     }
@@ -107,7 +113,14 @@ pub(super) struct Bulk {
 
 impl Bulk {
     pub(super) fn new(queue: NvmeQueue) -> Self {
-        Self { queue, works: true, buffers: Vec::new(), commands: Vec::new(), oldest_since: 0, breaks: 0 }
+        Self {
+            queue,
+            works: true,
+            buffers: Vec::new(),
+            commands: Vec::with_capacity(PLACES),
+            oldest_since: 0,
+            breaks: 0,
+        }
     }
 
     pub(super) fn is_busy(&self) -> bool {
@@ -134,6 +147,7 @@ impl Bulk {
 
     fn free_buffer(&mut self, piece: usize) -> Option<Arc<Buffer>> {
         if self.buffers.is_empty() {
+            self.buffers.reserve(PLACES);
             let buffer = || mem::alloc_dma_zeroed(piece + PAGE, PAGE).map(|data| Buffer::new(data, piece));
             self.buffers.extend((0..PLACES).map_while(|_| buffer()).map(Arc::new));
             if self.buffers.is_empty() {
@@ -160,7 +174,7 @@ impl Buffer {
 impl NvmeController {
     /// The largest request of a [`Stream`].
     fn piece(&self) -> usize {
-        self.max_xfer_bytes.min(PIECE) / PAGE * PAGE
+        nvme_bulk_piece_bytes(self.max_xfer_bytes, PIECE, PAGE)
     }
 
     fn send(&mut self, nsid: u32, sector: usize, at: u64, len: usize, buffer: Arc<Buffer>, writes: bool) -> Reply {
@@ -238,11 +252,7 @@ impl NvmeController {
 
     /// So many commands may be on their way.
     fn share(&self, urgent: bool) -> usize {
-        match urgent {
-            true => PLACES,
-            false if self.others_work(OTHERS_NS) => 1,
-            false => PLACES_LATER,
-        }
+        nvme_bulk_share(urgent, self.others_work(OTHERS_NS), PLACES, PLACES_LATER)
     }
 }
 
@@ -331,7 +341,7 @@ impl Stream {
 
     fn start(&mut self, at: u64, len: usize, urgent: bool, data: Option<&Piece>) -> Result<Option<Ticket>> {
         let (controller, nsid, sector) = locate(self.disk.index, at, len as u64)?;
-        if len == 0 || len > controller.piece() || at % sector as u64 != 0 || len % sector != 0 {
+        if !nvme_bulk_transfer_valid(at, len, sector, controller.piece()) {
             return Err("invalid NVMe transfer");
         }
         if data.is_some() && controller.has_lost_write()? {

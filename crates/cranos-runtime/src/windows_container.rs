@@ -41,12 +41,13 @@ pub fn too_few_cores(wanted: usize, cores: usize) -> Option<String> {
 pub const PROCESSORS: &str = "The number counts for all Windows programs. In the emulator two busy threads of a program did \
     about twice the work with two processors. Windows at rest also used more of the computer there.";
 
-/// The name of the partition with the agent. Windows keeps a drive letter for it.
+// The name of the partition with the agent. Windows keeps a drive letter for it.
 const PARTITION: [u8; 16] = *b"CranOS WinAgent1";
 const DISK: [u8; 16] = *b"CranOS WinAgent0";
-/// A partition with data, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7.
-const DATA_PARTITION: [u8; 16] =
-    [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
+// A partition with data, EBD0A0A2-B9E5-4433-87C0-68B6B72699C7.
+const DATA_PARTITION: [u8; 16] = [
+    0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7,
+];
 const SECTOR: usize = 512;
 const START: usize = 64;
 const ENTRIES: usize = 128;
@@ -63,9 +64,9 @@ fn put(to: &mut [u8], at: usize, bytes: &[u8]) {
 pub struct Preparation {
     begin_ns: u64,
     ready_ns: Option<u64>,
-    /// The time and the counts at the last look.
+    // The time and the counts at the last look.
     last: (u64, Work),
-    /// The last look at which Windows had done something.
+    // The last look at which Windows had done something.
     worked_ns: u64,
     quiet_looks: u32,
 }
@@ -86,7 +87,9 @@ pub enum Next {
     Wait,
     /// `quiet`: Windows ended the work after its start. An early copy for a waiting person repeats the rest of
     /// this work in each container, so CranOS makes another one later.
-    Store { quiet: bool },
+    Store {
+        quiet: bool,
+    },
     /// The agent does not come. The sign-in can wait for a password.
     GiveUp,
     /// Windows does nothing more, and its agent does not answer.
@@ -96,9 +99,9 @@ pub enum Next {
 impl Preparation {
     const LOOK_NS: u64 = 1_000_000_000;
     const QUIET_LOOKS: u32 = 5;
-    /// In one second.
+    // In one second.
     const FEW_REQUESTS: u64 = 50;
-    /// Windows wakes for each tick of its clock, so a processor without work halts often.
+    // Windows wakes for each tick of its clock, so a processor without work halts often.
     const MANY_HALTS: u64 = 20;
     /// Some computers always work. Then CranOS stores Windows this long after the sign-in.
     pub const LONGEST_WORK_NS: u64 = 900_000_000_000;
@@ -106,8 +109,8 @@ impl Preparation {
     /// A Windows without work halts at each tick of its clock, and a Windows with work reads its disk. One that
     /// does neither for this time does not go on.
     pub const LONGEST_STILL_NS: u64 = 60_000_000_000;
-    /// The clock service asks for the time once in a second. Windows can restart itself before the sign-in, so
-    /// an older question says nothing about the service.
+    // The clock service asks for the time once in a second. Windows can restart itself before the sign-in, so
+    // an older question says nothing about the service.
     const CLOCK_NS: u64 = 5_000_000_000;
     /// Windows can refuse the clock service. Programs still open then.
     pub const LONGEST_CLOCK_NS: u64 = 120_000_000_000;
@@ -118,7 +121,13 @@ impl Preparation {
     }
 
     pub fn new(now_ns: u64) -> Self {
-        Self { begin_ns: now_ns, ready_ns: None, last: (now_ns, Work::default()), worked_ns: now_ns, quiet_looks: 0 }
+        Self {
+            begin_ns: now_ns,
+            ready_ns: None,
+            last: (now_ns, Work::default()),
+            worked_ns: now_ns,
+            quiet_looks: 0,
+        }
     }
 
     /// Windows stood still for this time, so it could not work.
@@ -136,8 +145,18 @@ impl Preparation {
 
     /// `ready`: a program could open now. `asked_ns`: the last time at which the clock service asked for the
     /// time, 0 before the first question. `wanted`: a program waits for the copy.
-    pub fn look(&mut self, now_ns: u64, ready: bool, asked_ns: u64, wanted: bool, work: Work) -> Next {
-        let clock = self.clock_works(now_ns, asked_ns) || self.ready_ns.is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
+    pub fn look(
+        &mut self,
+        now_ns: u64,
+        ready: bool,
+        asked_ns: u64,
+        wanted: bool,
+        work: Work,
+    ) -> Next {
+        let clock = self.clock_works(now_ns, asked_ns)
+            || self
+                .ready_ns
+                .is_some_and(|since| now_ns - since > Self::LONGEST_CLOCK_NS);
         if ready && clock && wanted {
             return Next::Store { quiet: false };
         }
@@ -191,8 +210,37 @@ impl GiveWay {
     }
 }
 
-/// A disk with one FAT16 partition and the agent in it.
-pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
+fn push_ascii_char(buf: &mut [u8], pos: usize, ch: char) -> usize {
+    let mut enc = [0u8; 4];
+    let s = ch.encode_utf8(&mut enc).as_bytes();
+    buf[pos..pos + s.len()].copy_from_slice(s);
+    pos + s.len()
+}
+
+fn push_u32_min3(buf: &mut [u8], pos: usize, n: u32) -> usize {
+    if n < 1000 {
+        buf[pos] = b'0' + ((n / 100) % 10) as u8;
+        buf[pos + 1] = b'0' + ((n / 10) % 10) as u8;
+        buf[pos + 2] = b'0' + (n % 10) as u8;
+        return pos + 3;
+    }
+    let mut digits = [0u8; 10];
+    let mut len = 0usize;
+    let mut rem = n;
+    while rem > 0 {
+        digits[len] = b'0' + (rem % 10) as u8;
+        rem /= 10;
+        len += 1;
+    }
+    for i in 0..len {
+        buf[pos + i] = digits[len - 1 - i];
+    }
+    pos + len
+}
+
+/// Writes the FAT16 agent disk image directly into `out`, reusing existing vector capacity
+/// with zero heap allocations once sized.
+pub fn agent_disk_into(agent: &[u8], out: &mut Vec<u8>) {
     let file_sectors = agent.len().div_ceil(SECTOR);
     // A file system with fewer blocks is no FAT16.
     let blocks = (file_sectors + 1024).max(4200);
@@ -201,22 +249,41 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
     let size = data + blocks;
     let last = START + size - 1;
     let sectors = (last + 1 + ENTRIES * 128 / SECTOR + 1).next_multiple_of(8);
-    let mut disk = vec![0; sectors * SECTOR];
+    let total_bytes = sectors * SECTOR;
+    if out.capacity() < total_bytes {
+        *out = vec![0u8; total_bytes];
+    } else {
+        out.clear();
+        out.resize(total_bytes, 0);
+    }
 
     // The table of the partitions, once at each end of the disk.
-    disk[446 + 4] = 0xEE;
-    put(&mut disk, 446 + 8, &1u32.to_le_bytes());
-    put(&mut disk, 446 + 12, &(sectors as u32 - 1).to_le_bytes());
-    put(&mut disk, 510, &[0x55, 0xAA]);
-    let mut entries = vec![0; ENTRIES * 128];
-    put(&mut entries, 0, &DATA_PARTITION);
-    put(&mut entries, 16, &PARTITION);
-    put(&mut entries, 32, &(START as u64).to_le_bytes());
-    put(&mut entries, 40, &(last as u64).to_le_bytes());
-    // Read only: the service of the system starts from here, so no program of the person may change it.
-    put(&mut entries, 48, &(1u64 << 60).to_le_bytes());
+    out[446 + 4] = 0xEE;
+    put(out, 446 + 8, &1u32.to_le_bytes());
+    put(out, 446 + 12, &(sectors as u32 - 1).to_le_bytes());
+    put(out, 510, &[0x55, 0xAA]);
+
+    let entries_bytes = ENTRIES * 128;
+    let primary_table_off = 2 * SECTOR;
+    {
+        let entries = &mut out[primary_table_off..primary_table_off + entries_bytes];
+        put(entries, 0, &DATA_PARTITION);
+        put(entries, 16, &PARTITION);
+        put(entries, 32, &(START as u64).to_le_bytes());
+        put(entries, 40, &(last as u64).to_le_bytes());
+        // Read only: the service of the system starts from here, so no program of the person may change it.
+        put(entries, 48, &(1u64 << 60).to_le_bytes());
+    }
+    let entries_crc = crc32_ieee(&out[primary_table_off..primary_table_off + entries_bytes]);
+
     let back = sectors - 1;
-    for (here, other, table) in [(1, back, 2), (back, 1, back - ENTRIES * 128 / SECTOR)] {
+    let backup_table = back - entries_bytes / SECTOR;
+    out.copy_within(
+        primary_table_off..primary_table_off + entries_bytes,
+        backup_table * SECTOR,
+    );
+
+    for (here, other, table) in [(1, back, 2), (back, 1, backup_table)] {
         let mut head = [0; 92];
         put(&mut head, 0, b"EFI PART\0\0\x01\0");
         put(&mut head, 12, &92u32.to_le_bytes());
@@ -228,14 +295,13 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
         put(&mut head, 72, &(table as u64).to_le_bytes());
         put(&mut head, 80, &(ENTRIES as u32).to_le_bytes());
         put(&mut head, 84, &128u32.to_le_bytes());
-        put(&mut head, 88, &crc32_ieee(&entries).to_le_bytes());
+        put(&mut head, 88, &entries_crc.to_le_bytes());
         let sum = crc32_ieee(&head);
         put(&mut head, 16, &sum.to_le_bytes());
-        put(&mut disk, here * SECTOR, &head);
-        put(&mut disk, table * SECTOR, &entries);
+        put(out, here * SECTOR, &head);
     }
 
-    let volume = &mut disk[START * SECTOR..];
+    let volume = &mut out[START * SECTOR..];
     put(volume, 0, b"\xEB\x3C\x90MSDOS5.0");
     put(volume, 11, &(SECTOR as u16).to_le_bytes());
     // Blocks of one sector, one sector before the first of two tables, 512 names in the folder.
@@ -253,7 +319,11 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
         let table = &mut volume[table * SECTOR..];
         put(table, 0, &[0xF8, 0xFF, 0xFF, 0xFF]);
         for block in 0..file_sectors {
-            let next = if block + 1 == file_sectors { 0xFFFF } else { block as u16 + 3 };
+            let next = if block + 1 == file_sectors {
+                0xFFFF
+            } else {
+                block as u16 + 3
+            };
             put(table, (block + 2) * 2, &next.to_le_bytes());
         }
     }
@@ -268,6 +338,12 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
     }
     put(folder, 32 + 28, &(agent.len() as u32).to_le_bytes());
     put(volume, data * SECTOR, agent);
+}
+
+/// A disk with one FAT16 partition and the agent in it.
+pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
+    let mut disk = Vec::new();
+    agent_disk_into(agent, &mut disk);
     disk
 }
 
@@ -275,14 +351,21 @@ pub fn agent_disk(agent: &[u8]) -> Vec<u8> {
 pub fn give_letter<F: File>(system: &mut Registry<F>) -> Result<char, &'static str> {
     let key = system.find_or_create("MountedDevices")?;
     let used = system.names(key)?;
-    let name = |letter: char| format!(r"\DosDevices\{letter}:");
+    let mut dos_buf = *b"\\DosDevices\\D:";
     let letter = ('D'..='Z')
         .rev()
-        .find(|&letter| !used.iter().any(|one| one.eq_ignore_ascii_case(&name(letter))))
+        .find(|&letter| {
+            dos_buf[12] = letter as u8;
+            let name = core::str::from_utf8(&dos_buf).unwrap_or("");
+            !used.iter().any(|one| one.eq_ignore_ascii_case(name))
+        })
         .ok_or("this Windows uses all drive letters")?;
-    let mut place = b"DMIO:ID:".to_vec();
-    place.extend_from_slice(&PARTITION);
-    system.set(key, &name(letter), &Value::Bytes(&place))?;
+    dos_buf[12] = letter as u8;
+    let name = core::str::from_utf8(&dos_buf).map_err(|_| "invalid drive letter")?;
+    let mut place = [0u8; 24];
+    place[..8].copy_from_slice(b"DMIO:ID:");
+    place[8..24].copy_from_slice(&PARTITION);
+    system.set(key, name, &Value::Bytes(&place))?;
     Ok(letter)
 }
 
@@ -292,25 +375,59 @@ pub fn give_letter<F: File>(system: &mut Registry<F>) -> Result<char, &'static s
 pub fn set_clock<F: File>(system: &mut Registry<F>, letter: char) -> Result<(), &'static str> {
     const NO_SETS: &str = "this Windows has no settings for its services";
     let select = system.find("Select")?.ok_or(NO_SETS)?;
-    let (4, current) = system.get(select, "Current")?.ok_or(NO_SETS)? else { return Err(NO_SETS) };
+    let (4, current) = system.get(select, "Current")?.ok_or(NO_SETS)? else {
+        return Err(NO_SETS);
+    };
     let current = u32::from_le_bytes(current.try_into().map_err(|_| NO_SETS)?);
-    let current = format!("ControlSet{current:03}");
-    system.find(&format!(r"{current}\Services"))?.ok_or(NO_SETS)?;
-    let key = system.find_or_create(&format!(r"{current}\Control\TimeZoneInformation"))?;
+
+    let mut path_buf = [0u8; 64];
+    let prefix = b"ControlSet";
+    path_buf[..prefix.len()].copy_from_slice(prefix);
+    let prefix_len = push_u32_min3(&mut path_buf, prefix.len(), current);
+
+    const SERVICES_SUFFIX: &[u8] = b"\\Services";
+    path_buf[prefix_len..prefix_len + SERVICES_SUFFIX.len()].copy_from_slice(SERVICES_SUFFIX);
+    let services_path = core::str::from_utf8(&path_buf[..prefix_len + SERVICES_SUFFIX.len()])
+        .map_err(|_| NO_SETS)?;
+    system.find(services_path)?.ok_or(NO_SETS)?;
+
+    const TZ_SUFFIX: &[u8] = b"\\Control\\TimeZoneInformation";
+    path_buf[prefix_len..prefix_len + TZ_SUFFIX.len()].copy_from_slice(TZ_SUFFIX);
+    let tz_path =
+        core::str::from_utf8(&path_buf[..prefix_len + TZ_SUFFIX.len()]).map_err(|_| NO_SETS)?;
+    let key = system.find_or_create(tz_path)?;
     system.set(key, "RealTimeIsUniversal", &Value::Number(1))?;
-    let key = system.find_or_create(&format!(r"{current}\Services\CranOS"))?;
+
+    const CRANOS_SUFFIX: &[u8] = b"\\Services\\CranOS";
+    path_buf[prefix_len..prefix_len + CRANOS_SUFFIX.len()].copy_from_slice(CRANOS_SUFFIX);
+    let cranos_path =
+        core::str::from_utf8(&path_buf[..prefix_len + CRANOS_SUFFIX.len()]).map_err(|_| NO_SETS)?;
+    let key = system.find_or_create(cranos_path)?;
     // A process of its own that starts with Windows. Windows goes on when it does not start.
     for (name, number) in [("Type", 0x10), ("Start", 2), ("ErrorControl", 0)] {
         system.set(key, name, &Value::Number(number))?;
     }
-    system.set(key, "ImagePath", &Value::Command(&format!(r"{letter}:\CRANOS.EXE --service")))?;
+    let mut cmd_buf = [0u8; 28];
+    let pos = push_ascii_char(&mut cmd_buf, 0, letter);
+    const CMD_TAIL: &[u8] = b":\\CRANOS.EXE --service";
+    cmd_buf[pos..pos + CMD_TAIL.len()].copy_from_slice(CMD_TAIL);
+    let cmd = core::str::from_utf8(&cmd_buf[..pos + CMD_TAIL.len()]).map_err(|_| NO_SETS)?;
+    system.set(key, "ImagePath", &Value::Command(cmd))?;
     system.set(key, "ObjectName", &Value::Text("LocalSystem"))
 }
 
 /// Opens the agent after the sign-in instead of the desktop, and changes no installed program.
 pub fn set_programs<F: File>(software: &mut Registry<F>, letter: char) -> Result<(), &'static str> {
-    let key = software.find(r"Microsoft\Windows NT\CurrentVersion\Winlogon")?.ok_or("this Windows has no sign-in")?;
-    software.set(key, "Shell", &Value::Text(&format!(r"{letter}:\CRANOS.EXE")))?;
+    let key = software
+        .find(r"Microsoft\Windows NT\CurrentVersion\Winlogon")?
+        .ok_or("this Windows has no sign-in")?;
+    let mut shell_buf = [0u8; 16];
+    let pos = push_ascii_char(&mut shell_buf, 0, letter);
+    const SHELL_TAIL: &[u8] = b":\\CRANOS.EXE";
+    shell_buf[pos..pos + SHELL_TAIL.len()].copy_from_slice(SHELL_TAIL);
+    let shell = core::str::from_utf8(&shell_buf[..pos + SHELL_TAIL.len()])
+        .map_err(|_| "invalid drive letter")?;
+    software.set(key, "Shell", &Value::Text(shell))?;
     // Windows cannot keep an update in a container. See "The stored Windows" in docs/windows.md.
     let key = software.find_or_create(r"Policies\Microsoft\Windows\WindowsUpdate\AU")?;
     software.set(key, "NoAutoUpdate", &Value::Number(1))
@@ -320,27 +437,47 @@ pub fn set_programs<F: File>(software: &mut Registry<F>, letter: char) -> Result
 pub const SOFTWARE: &str = "Windows/System32/config/SOFTWARE";
 pub const SYSTEM: &str = "Windows/System32/config/SYSTEM";
 
-/// The starts of the partitions on a disk, in bytes. `read` gives one sector.
-pub fn partitions(mut read: impl FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Result<Vec<u64>, String> {
+/// Appends the partition start offsets (in bytes) into `out` while reusing its vector capacity.
+pub fn partitions_into(
+    mut read: impl FnMut(u64, &mut [u8; SECTOR]) -> bool,
+    out: &mut Vec<u64>,
+) -> Result<(), String> {
+    out.clear();
     let mut sector = [0; SECTOR];
-    let word = |sector: &[u8; SECTOR], at: usize| u32::from_le_bytes(core::array::from_fn(|i| sector[at + i]));
+    let word = |sector: &[u8; SECTOR], at: usize| {
+        u32::from_le_bytes(core::array::from_fn(|i| sector[at + i]))
+    };
     if !read(1, &mut sector) || &sector[..8] != b"EFI PART" {
         return Err(String::from("the disk has no table of partitions"));
     }
     let table = u64::from(word(&sector, 72));
-    let (count, size) = (word(&sector, 80).min(256) as usize, word(&sector, 84) as usize);
+    let (count, size) = (
+        word(&sector, 80).min(256) as usize,
+        word(&sector, 84) as usize,
+    );
     if size != 128 {
         return Err(String::from("the table of partitions has an unknown form"));
     }
-    let mut found = Vec::new();
     for at in 0..count.div_ceil(4) {
         if !read(table + at as u64, &mut sector) {
             return Err(String::from("the table of partitions is damaged"));
         }
-        for entry in sector.chunks_exact(128).filter(|entry| entry[..16] != [0; 16]) {
-            found.push(u64::from_le_bytes(core::array::from_fn(|i| entry[32 + i])) * SECTOR as u64);
+        for entry in sector
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .filter(|entry| entry[..16] != [0; 16])
+        {
+            out.push(u64::from_le_bytes(core::array::from_fn(|i| entry[32 + i])) * SECTOR as u64);
         }
     }
+    Ok(())
+}
+
+/// The starts of the partitions on a disk, in bytes. `read` gives one sector.
+pub fn partitions(read: impl FnMut(u64, &mut [u8; SECTOR]) -> bool) -> Result<Vec<u64>, String> {
+    let mut found = Vec::new();
+    partitions_into(read, &mut found)?;
     Ok(found)
 }
 

@@ -178,6 +178,27 @@ impl CardLink {
         }
     }
 
+    /// Pre-allocates internal handle and shared-region tables so steady-state `take`/`give`
+    /// cycles perform zero heap allocations.
+    pub fn reserve_capacity(&mut self, max_memories: usize, max_shared: usize) {
+        self.memory_ids
+            .reserve(max_memories.saturating_sub(self.memory_ids.len()));
+        self.shared
+            .reserve(max_shared.saturating_sub(self.shared.len()));
+    }
+
+    /// Returns `true` when `id` currently tracks an active mapped memory handle on this link.
+    #[inline]
+    pub fn has_live_memory(&self, id: u32) -> bool {
+        self.memory_index.contains_key(&u64::from(id))
+    }
+
+    /// Number of active mapped memory handles held on this link.
+    #[inline]
+    pub fn live_memory_count(&self) -> usize {
+        self.memory_ids.len()
+    }
+
     /// The memory of the running service.
     pub fn attach(&mut self, regions: ServiceBackingRegions) {
         self.regions = Some(regions);

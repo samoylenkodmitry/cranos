@@ -7,6 +7,11 @@ use super::{
 };
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    API_CONN_RETAIN_CAP, clear_with_bounded_retention,
+    http_request_wants_keep_alive as parse_http_keep_alive, parse_complete_http_request_len,
+    parse_tcp_syn_options, slice_tcp_rx_fresh,
+};
 use cranos_runtime::net_iface::IfaceId;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,8 +122,8 @@ impl ApiConn {
         self.build = None;
         self.state = ApiConnState::Free;
         self.tuple = TcpTuple::default();
-        self.rx_buf.clear();
-        self.tx_buf.clear();
+        clear_with_bounded_retention(&mut self.rx_buf, API_CONN_RETAIN_CAP);
+        clear_with_bounded_retention(&mut self.tx_buf, API_CONN_RETAIN_CAP);
         self.tx_acked = 0;
         self.tx_sent = 0;
         self.recovery = Recovery::Counting(0);
@@ -131,20 +136,48 @@ impl ApiConn {
         self.vr_conn_id = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_for_syn(
+        &mut self,
+        kind: ConnKind,
+        tuple: TcpTuple,
+        isn: u32,
+        peer_seq: u32,
+        peer_wnd: u32,
+        peer_wscale: Option<u8>,
+        peer_mss: usize,
+        now: u64,
+    ) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.build = None;
+        self.kind = kind;
+        self.state = ApiConnState::SynRecvd;
+        self.tuple = tuple;
+        self.our_una = isn.wrapping_add(1);
+        self.tx_acked = 0;
+        self.tx_sent = 0;
+        self.recovery = Recovery::Counting(0);
+        self.peer_seq = peer_seq;
+        self.peer_wnd = peer_wnd.max(1460);
+        self.peer_wscale = peer_wscale;
+        self.peer_mss = peer_mss;
+        clear_with_bounded_retention(&mut self.rx_buf, API_CONN_RETAIN_CAP);
+        clear_with_bounded_retention(&mut self.tx_buf, API_CONN_RETAIN_CAP);
+        self.keep_alive = false;
+        self.peer_fin_recvd = false;
+        self.close_after_tx = false;
+        self.changes_before = 0;
+        self.waits_for_change = None;
+        self.without_disk = None;
+        self.last_ns = now;
+        self.last_tx_ns = now;
+        self.vnc = (kind == ConnKind::Vnc).then(crate::kvm::VncSession::new);
+        self.vr_conn_id = 0;
+    }
+
     /// Returns the exact byte length of the first complete HTTP request in `rx_buf`, if present.
     pub(super) fn complete_http_request_len(&self) -> Option<usize> {
-        let end = self.rx_buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-        let headers = core::str::from_utf8(&self.rx_buf[..end]).unwrap_or("");
-        let mut len = 0usize;
-        for line in headers.lines().skip(1) {
-            if let Some((key, value)) = line.split_once(':')
-                && key.trim().eq_ignore_ascii_case("content-length")
-            {
-                len = value.trim().parse::<usize>().unwrap_or(0);
-            }
-        }
-        let total = end.checked_add(4)?.checked_add(len)?;
-        (self.rx_buf.len() >= total).then_some(total)
+        parse_complete_http_request_len(&self.rx_buf)
     }
 
     #[inline]
@@ -197,40 +230,7 @@ impl ApiConn {
 /// HTTP/1.1 defaults to keep-alive unless `Connection` contains `close`; HTTP/1.0 defaults to close
 /// unless `Connection` contains `keep-alive`. Any `Transfer-Encoding` forces close.
 pub(super) fn http_request_wants_keep_alive(headers: &str) -> bool {
-    let first_line = headers.lines().next().unwrap_or("");
-    let version = first_line.split_whitespace().nth(2).unwrap_or("");
-    let is_http11 = version.eq_ignore_ascii_case("HTTP/1.1");
-    let is_http10 = version.eq_ignore_ascii_case("HTTP/1.0");
-    if !is_http11 && !is_http10 {
-        return false;
-    }
-    let mut saw_close = false;
-    let mut saw_keep_alive = false;
-    for line in headers.lines().skip(1) {
-        if let Some((key, value)) = line.split_once(':') {
-            let k = key.trim();
-            if k.eq_ignore_ascii_case("transfer-encoding") {
-                return false;
-            }
-            if k.eq_ignore_ascii_case("connection") {
-                for tok in value.split(',') {
-                    let t = tok.trim();
-                    if t.eq_ignore_ascii_case("close") {
-                        saw_close = true;
-                    } else if t.eq_ignore_ascii_case("keep-alive") {
-                        saw_keep_alive = true;
-                    }
-                }
-            }
-        }
-    }
-    if saw_close {
-        false
-    } else if is_http11 {
-        true
-    } else {
-        saw_keep_alive
-    }
+    parse_http_keep_alive(headers)
 }
 
 #[derive(Default)]
@@ -407,34 +407,11 @@ impl NetStack {
                 },
             };
             // Parse TCP SYN options (MSS kind=2, RFC 7323 Window Scale kind=3)
-            let mut peer_mss = TCP_MSS;
-            let mut peer_wscale = None;
-            if data_off > 20 {
-                let opts = &tcp[20..data_off];
-                let mut o = 0usize;
-                while o < opts.len() {
-                    match opts[o] {
-                        0 => break,
-                        1 => o += 1,
-                        kind => {
-                            if o + 1 >= opts.len() {
-                                break;
-                            }
-                            let olen = opts[o + 1] as usize;
-                            if olen < 2 || o + olen > opts.len() {
-                                break;
-                            }
-                            if kind == 2 && olen == 4 {
-                                let m = u16::from_be_bytes([opts[o + 2], opts[o + 3]]) as usize;
-                                peer_mss = m.clamp(536, TCP_MSS);
-                            } else if kind == 3 && olen == 3 {
-                                peer_wscale = Some(opts[o + 2].min(14));
-                            }
-                            o += olen;
-                        }
-                    }
-                }
-            }
+            let syn_opts = if data_off > 20 {
+                parse_tcp_syn_options(&tcp[20..data_off], TCP_MSS)
+            } else {
+                parse_tcp_syn_options(&[], TCP_MSS)
+            };
             let isn = 0x5100_0000u32.wrapping_add((now as u32) & 0x00FF_FFFF);
             let peer_seq = seq.wrapping_add(1);
             let kind = if dst_port == VNC_PORT {
@@ -444,38 +421,16 @@ impl NetStack {
             } else {
                 ConnKind::Http
             };
-            let next_generation = self.api_conns[idx].generation.wrapping_add(1).max(1);
-            self.api_conns[idx] = ApiConn {
-                generation: next_generation,
-                build: None,
+            self.api_conns[idx].reuse_for_syn(
                 kind,
-                state: ApiConnState::SynRecvd,
                 tuple,
-                our_una: isn.wrapping_add(1),
-                tx_acked: 0,
-                tx_sent: 0,
-                recovery: Recovery::Counting(0),
+                isn,
                 peer_seq,
-                peer_wnd: peer_wnd.max(1460),
-                peer_wscale,
-                peer_mss,
-                rx_buf: Vec::new(),
-                tx_buf: Vec::new(),
-                keep_alive: false,
-                peer_fin_recvd: false,
-                close_after_tx: false,
-                changes_before: 0,
-                waits_for_change: None,
-                without_disk: None,
-                last_ns: now,
-                last_tx_ns: now,
-                vnc: if kind == ConnKind::Vnc {
-                    Some(crate::kvm::VncSession::new())
-                } else {
-                    None
-                },
-                vr_conn_id: 0,
-            };
+                peer_wnd,
+                syn_opts.peer_wscale,
+                syn_opts.peer_mss,
+                now,
+            );
             self.reply_syn(idx);
             return;
         }
@@ -600,13 +555,13 @@ impl NetStack {
             let c = &mut self.api_conns[idx];
             // A retransmission may start in an earlier segment. Only the suffix
             // at RCV.NXT is new. A gap wraps to a large offset, even at rollover.
-            let skip = c.peer_seq.wrapping_sub(seq);
-            let fresh = payload.get(skip as usize..).unwrap_or_default();
-            if skip > 0 && !fresh.is_empty() {
+            let rx = slice_tcp_rx_fresh(c.peer_seq, seq, payload);
+            if rx.is_overlap {
                 self.receive.overlaps += 1;
-            } else if (skip as i32) < 0 {
+            } else if rx.is_gap {
                 self.receive.gaps += 1;
             }
+            let fresh = rx.fresh;
             let max_rx = match c.kind {
                 ConnKind::Vnc => 131_072,
                 ConnKind::CranVr => 2 * 1024 * 1024,

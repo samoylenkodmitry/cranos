@@ -96,6 +96,7 @@ pub mod kernel_policy_endpoints_hotpath;
 pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_io_drivers_hotpath;
+pub mod kernel_naga_net_input_pal_hotpath;
 pub mod kernel_services_hotpath;
 pub mod ld_userdrv_zygote_hotpath;
 pub mod nvenc_bridge;

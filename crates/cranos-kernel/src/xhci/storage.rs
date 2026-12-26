@@ -13,6 +13,11 @@ use core::future::{Future, poll_fn};
 use core::pin::Pin;
 use core::sync::atomic::AtomicUsize;
 use core::task::{Context, Poll, Waker};
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    StickOpenRetry, XhciTransferMatch, build_xhci_bulk_ep_context, build_xhci_bulk_input_flags,
+    build_xhci_bulk_trb_control, build_xhci_ep_cmd_control, decide_stick_open_retry,
+    decode_xhci_command_event, decode_xhci_transfer_event, update_xhci_slot_ctx_entries,
+};
 use cranos_runtime::usb_storage::{self, Endpoint, Fault, Host, Link, Order, PIECE, Shape, Trouble};
 
 const MS: u64 = 1_000_000;
@@ -242,9 +247,13 @@ impl Stick {
                     break None;
                 };
                 if answer.has_reader() {
-                    let shape = shape.clone();
+                    let read_shape = Shape {
+                        name: String::new(),
+                        sector: shape.sector,
+                        sectors: shape.sectors,
+                    };
                     break Some(Box::pin(async move {
-                        let outcome = usb_storage::read(&mut link, &shape, offset, len).await;
+                        let outcome = usb_storage::read(&mut link, &read_shape, offset, len).await;
                         Done::Read(answer, outcome)
                     }));
                 }
@@ -286,44 +295,57 @@ impl Stick {
                 );
                 State::Open(shape)
             }
-            Err(Fault::Changed) => State::Opens { tries: 0, next: now + NEXT_CARD },
-            Err(_) if tries + 1 < TRIES => State::Opens { tries: tries + 1, next: now + NEXT_TRY },
-            Err(fault) => {
-                kprintln!("[xhci] The USB disk on port {} does not open: {}", format_port(self.port, self.route), fault.text());
-                State::Failed
-            }
+            Err(fault) => match decide_stick_open_retry(tries, TRIES, now, NEXT_CARD, NEXT_TRY, fault) {
+                StickOpenRetry::Retry { tries, next_ns } => State::Opens { tries, next: next_ns },
+                StickOpenRetry::GiveUp => {
+                    kprintln!("[xhci] The USB disk on port {} does not open: {}", format_port(self.port, self.route), fault.text());
+                    State::Failed
+                }
+            },
         };
     }
 
     /// Takes the event when it belongs to this stick.
     fn take_transfer(&mut self, event: &Trb) -> bool {
-        let slot = (event.control >> 24) as u8;
-        let from = (event.control >> 16) as u8 & 0x1F;
-        if slot != self.place.slot {
-            return false;
+        let expected = match self.waits {
+            Waits::Transfer { dci, first, last, len } => Some((dci, first, last, len)),
+            _ => None,
+        };
+        match decode_xhci_transfer_event(
+            event.control,
+            event.status,
+            event.param,
+            self.place.slot,
+            expected,
+        ) {
+            XhciTransferMatch::OtherSlot => false,
+            XhciTransferMatch::ConsumedNoAnswer => true,
+            XhciTransferMatch::Completed(moved) => {
+                self.line.answer.set(Some(Ok(moved)));
+                self.waits = Waits::Nothing;
+                true
+            }
+            XhciTransferMatch::Stalled(moved) => {
+                self.line.answer.set(Some(Err(Trouble::Stall(moved))));
+                self.waits = Waits::Nothing;
+                true
+            }
+            XhciTransferMatch::ErrorCode(code) => {
+                self.line.answer.set(Some(Err(Trouble::Code(code))));
+                self.waits = Waits::Nothing;
+                true
+            }
         }
-        if let Waits::Transfer { dci, first, last, len } = self.waits
-            && dci == from
-            && (event.param == first || event.param == last)
-        {
-            let moved = len.saturating_sub((event.status & 0xFF_FFFF) as usize);
-            self.line.answer.set(Some(match event.status >> 24 {
-                1 | 13 if event.param != last => return true,
-                1 | 13 => Ok(moved),
-                6 => Err(Trouble::Stall(moved)),
-                code => Err(Trouble::Code(code)),
-            }));
-            self.waits = Waits::Nothing;
-        }
-        true
     }
 
     fn take_command(&mut self, event: &Trb) -> bool {
-        if !matches!(self.waits, Waits::Command(place) if place == event.param) {
+        let Waits::Command(place) = self.waits else {
             return false;
-        }
-        let code = event.status >> 24;
-        self.line.answer.set(Some(if code == 1 { Ok(0) } else { Err(Trouble::Code(code)) }));
+        };
+        let Some(result) = decode_xhci_command_event(event.status, event.param, place) else {
+            return false;
+        };
+        self.line.answer.set(Some(result.map_err(Trouble::Code)));
         self.waits = Waits::Nothing;
         true
     }
@@ -408,12 +430,16 @@ impl XhciController {
         match order {
             Order::Bulk { input, len } => {
                 // The buffer lies in one block of 64 KiB, so one entry of the ring covers it.
-                let (ring, end, flags) = if input {
-                    (&mut stick.input, stick.ends[0].0, 1 << 5 | 1 << 2)
+                let (ring, end) = if input {
+                    (&mut stick.input, stick.ends[0].0)
                 } else {
-                    (&mut stick.output, stick.ends[1].0, 1 << 5)
+                    (&mut stick.output, stick.ends[1].0)
                 };
-                let part = ring.push(stick.line.buffer, len as u32, TRB_TYPE_NORMAL << 10 | flags);
+                let part = ring.push(
+                    stick.line.buffer,
+                    len as u32,
+                    build_xhci_bulk_trb_control(TRB_TYPE_NORMAL, input),
+                );
                 self.ring_doorbell(slot, u32::from(end.place));
                 Waits::Transfer { dci: end.place, first: part, last: part, len }
             }
@@ -423,8 +449,8 @@ impl XhciController {
                 self.ring_doorbell(slot, 1);
                 Waits::Transfer { dci: 1, first, last, len: 0 }
             }
-            Order::Stop(place) => self.start_command(0, TRB_TYPE_STOP_EP << 10 | u32::from(place) << 16 | owner),
-            Order::Unhalt(place) => self.start_command(0, TRB_TYPE_RESET_EP << 10 | u32::from(place) << 16 | owner),
+            Order::Stop(place) => self.start_command(0, build_xhci_ep_cmd_control(TRB_TYPE_STOP_EP, slot, place)),
+            Order::Unhalt(place) => self.start_command(0, build_xhci_ep_cmd_control(TRB_TYPE_RESET_EP, slot, place)),
             Order::Rewind(place) => {
                 let ring = if place == 1 {
                     &stick.control
@@ -433,7 +459,7 @@ impl XhciController {
                 } else {
                     &stick.output
                 };
-                self.start_command(ring.here(), TRB_TYPE_SET_TR_DEQ << 10 | u32::from(place) << 16 | owner)
+                self.start_command(ring.here(), build_xhci_ep_cmd_control(TRB_TYPE_SET_TR_DEQ, slot, place))
             }
             Order::Renew => {
                 self.describe_bulk(stick.place, stick.ends, [&stick.input, &stick.output], true);
@@ -451,8 +477,8 @@ impl XhciController {
     /// Writes the input context for both bulk endpoints. `again`: the controller first drops the
     /// present state of the endpoints.
     fn describe_bulk(&self, place: Place, ends: [(Endpoint, Limits); 2], rings: [&TrbRing; 2], again: bool) {
-        let flags = ends.iter().fold(0, |flags, (end, _)| flags | 1 << end.place);
-        let entries = u32::from(ends[0].0.place.max(ends[1].0.place));
+        let (drop_flags, add_flags, entries) =
+            build_xhci_bulk_input_flags(ends[0].0.place, ends[1].0.place, again);
         // SAFETY: Both contexts belong to the slot of the stick. The controller reads the input
         // context only during a command, and no command runs now.
         unsafe {
@@ -463,19 +489,19 @@ impl XhciController {
                 self.ctx_size,
             );
             let head = self.ctx_ptr(place.in_ctx, 0);
-            head.write_volatile(if again { flags } else { 0 });
-            head.add(1).write_volatile(flags | 1);
+            head.write_volatile(drop_flags);
+            head.add(1).write_volatile(add_flags);
             let slot = self.ctx_ptr(place.in_ctx, 1);
             let word = slot.read_volatile();
-            slot.write_volatile(word & !(0x1F << 27) | (word >> 27).max(entries) << 27);
+            slot.write_volatile(update_xhci_slot_ctx_entries(word, entries));
             for (((end, limits), ring), kind) in ends.into_iter().zip(rings).zip([6, 2]) {
                 let context = self.ctx_ptr(place.in_ctx, usize::from(end.place) + 1);
-                let (packet, burst) = (u32::from(limits.packet), u32::from(limits.burst));
-                let here = ring.here();
-                context.add(1).write_volatile(3 << 1 | kind << 3 | burst << 8 | packet << 16);
-                context.add(2).write_volatile(here as u32);
-                context.add(3).write_volatile((here >> 32) as u32);
-                context.add(4).write_volatile(3072);
+                let [dw1, dw2, dw3, dw4] =
+                    build_xhci_bulk_ep_context(kind, limits.packet, limits.burst, ring.here());
+                context.add(1).write_volatile(dw1);
+                context.add(2).write_volatile(dw2);
+                context.add(3).write_volatile(dw3);
+                context.add(4).write_volatile(dw4);
             }
         }
         fence(Ordering::SeqCst);
@@ -567,7 +593,14 @@ pub fn disk_count() -> usize {
 
 /// The numbers of the USB disks that are there now.
 pub fn numbers() -> Vec<usize> {
-    sticks().filter(|stick| stick.shape().is_some()).map(|stick| stick.number).collect()
+    let cap: usize = controllers().iter().map(|c| c.sticks.len()).sum();
+    let mut out = Vec::with_capacity(cap);
+    for stick in sticks() {
+        if stick.shape().is_some() {
+            out.push(stick.number);
+        }
+    }
+    out
 }
 
 /// The USB disks that are there now.

@@ -1,6 +1,11 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use alloc::vec::Vec;
 use cranos_runtime::guest_keyboard::{GuestKey, Layouts, linux_code};
+use cranos_runtime::kernel_naga_net_input_pal_hotpath::{
+    NamedKeyTag, SerialKeyTarget, char_implies_us_shift, decode_com1_serial_byte,
+    hotkey_token_for_char, hotkey_token_for_named, named_key_from_usb_usage,
+    pack_live_abs_pointer, unpack_live_abs_pointer, usb_usage_from_named_key,
+};
 use cranos_runtime::keyboard::{Keyboard, LEFT_DEAD_KEY, Layout, Modifiers, Repeat, us_key};
 use cranos_runtime::surface::MAX_TEXT_CHARS;
 
@@ -39,43 +44,82 @@ pub enum KeyCode {
 }
 
 impl KeyCode {
+    const fn named_tag(self) -> Option<NamedKeyTag> {
+        match self {
+            Self::Enter => Some(NamedKeyTag::Enter),
+            Self::Backspace => Some(NamedKeyTag::Backspace),
+            Self::Delete => Some(NamedKeyTag::Delete),
+            Self::Tab => Some(NamedKeyTag::Tab),
+            Self::Escape => Some(NamedKeyTag::Escape),
+            Self::Left => Some(NamedKeyTag::Left),
+            Self::Right => Some(NamedKeyTag::Right),
+            Self::Up => Some(NamedKeyTag::Up),
+            Self::Down => Some(NamedKeyTag::Down),
+            Self::Home => Some(NamedKeyTag::Home),
+            Self::End => Some(NamedKeyTag::End),
+            Self::PageUp => Some(NamedKeyTag::PageUp),
+            Self::PageDown => Some(NamedKeyTag::PageDown),
+            Self::F1 => Some(NamedKeyTag::F1),
+            Self::F2 => Some(NamedKeyTag::F2),
+            Self::F3 => Some(NamedKeyTag::F3),
+            Self::F4 => Some(NamedKeyTag::F4),
+            Self::F5 => Some(NamedKeyTag::F5),
+            Self::F6 => Some(NamedKeyTag::F6),
+            Self::F7 => Some(NamedKeyTag::F7),
+            Self::F8 => Some(NamedKeyTag::F8),
+            Self::F9 => Some(NamedKeyTag::F9),
+            Self::F10 => Some(NamedKeyTag::F10),
+            Self::F11 => Some(NamedKeyTag::F11),
+            Self::F12 => Some(NamedKeyTag::F12),
+            Self::F13 => Some(NamedKeyTag::F13),
+            Self::PrintScreen => Some(NamedKeyTag::PrintScreen),
+            Self::Char(_) | Self::Other => None,
+        }
+    }
+
+    const fn from_named_tag(tag: NamedKeyTag) -> Self {
+        match tag {
+            NamedKeyTag::Enter => Self::Enter,
+            NamedKeyTag::Backspace => Self::Backspace,
+            NamedKeyTag::Delete => Self::Delete,
+            NamedKeyTag::Tab => Self::Tab,
+            NamedKeyTag::Escape => Self::Escape,
+            NamedKeyTag::Left => Self::Left,
+            NamedKeyTag::Right => Self::Right,
+            NamedKeyTag::Up => Self::Up,
+            NamedKeyTag::Down => Self::Down,
+            NamedKeyTag::Home => Self::Home,
+            NamedKeyTag::End => Self::End,
+            NamedKeyTag::PageUp => Self::PageUp,
+            NamedKeyTag::PageDown => Self::PageDown,
+            NamedKeyTag::F1 => Self::F1,
+            NamedKeyTag::F2 => Self::F2,
+            NamedKeyTag::F3 => Self::F3,
+            NamedKeyTag::F4 => Self::F4,
+            NamedKeyTag::F5 => Self::F5,
+            NamedKeyTag::F6 => Self::F6,
+            NamedKeyTag::F7 => Self::F7,
+            NamedKeyTag::F8 => Self::F8,
+            NamedKeyTag::F9 => Self::F9,
+            NamedKeyTag::F10 => Self::F10,
+            NamedKeyTag::F11 => Self::F11,
+            NamedKeyTag::F12 => Self::F12,
+            NamedKeyTag::F13 => Self::F13,
+            NamedKeyTag::PrintScreen => Self::PrintScreen,
+        }
+    }
+
+    /// Returns the static normalized hotkey token without allocating.
+    pub fn hotkey_name_str(self) -> Option<&'static str> {
+        match self {
+            Self::Char(c) => hotkey_token_for_char(c),
+            other => other.named_tag().map(hotkey_token_for_named),
+        }
+    }
+
     /// Returns the normalized hotkey token used by `cranos_runtime::hotkeys::HotkeyChord`.
     pub fn hotkey_name(self) -> Option<alloc::string::String> {
-        let s = match self {
-            Self::Char(' ') => "space",
-            Self::Char(c) if c.is_ascii_alphanumeric() => {
-                return Some(alloc::string::String::from(c.to_ascii_lowercase()));
-            }
-            Self::Enter => "enter",
-            Self::Backspace => "backspace",
-            Self::Delete => "delete",
-            Self::Tab => "tab",
-            Self::Escape => "escape",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Up => "up",
-            Self::Down => "down",
-            Self::Home => "home",
-            Self::End => "end",
-            Self::PageUp => "pageup",
-            Self::PageDown => "pagedown",
-            Self::F1 => "f1",
-            Self::F2 => "f2",
-            Self::F3 => "f3",
-            Self::F4 => "f4",
-            Self::F5 => "f5",
-            Self::F6 => "f6",
-            Self::F7 => "f7",
-            Self::F8 => "f8",
-            Self::F9 => "f9",
-            Self::F10 => "f10",
-            Self::F11 => "f11",
-            Self::F12 => "f12",
-            Self::F13 => "f13",
-            Self::PrintScreen => "printscreen",
-            _ => return None,
-        };
-        Some(alloc::string::String::from(s))
+        self.hotkey_name_str().map(alloc::string::String::from)
     }
 }
 
@@ -391,8 +435,7 @@ pub fn push(ev: InputEvent) {
             LIVE_DY.fetch_add(dy, Ordering::Relaxed);
         }
         InputEvent::MouseAbs { x, y } => {
-            let packed = (1u32 << 31) | (((x & 0x7FFF) as u32) << 15) | ((y & 0x7FFF) as u32);
-            LIVE_ABS.store(packed, Ordering::Relaxed);
+            LIVE_ABS.store(pack_live_abs_pointer(x, y), Ordering::Relaxed);
         }
         InputEvent::MouseButton { button, pressed } => {
             let mask = 1u32 << (button.min(7) as u32);
@@ -520,18 +563,27 @@ pub fn guest_key(&KeyedEvent { event, usage, repeat, .. }: &KeyedEvent) -> Optio
     let us = match text {
         Some(c) if usage != 0 => us_key(usage, c, shift),
         // Text gives the character without its Shift.
-        Some(c) => Some((c, shift || "!@#$%^&*()_+{}:\"~|<>?".contains(c) || c.is_ascii_uppercase())),
+        Some(c) => Some((c, shift || char_implies_us_shift(c))),
         None => None,
     };
     let (key, shift) = us.map_or((key, shift), |(c, shift)| (KeyCode::Char(c), shift));
+    let (modifiers, layouts) = with_queue(|queue| {
+        let mods = if usage == 0 { Modifiers(0) } else { queue.modifiers };
+        let l = Layouts::new(
+            queue.keyboard.layouts(),
+            queue.keyboard.layout(),
+            queue.keyboard.caps_lock(),
+        );
+        (mods, l)
+    });
     Some(GuestKey {
         usage,
         repeat,
-        modifiers: if usage == 0 { Modifiers(0) } else { with_queue(|queue| queue.modifiers) },
+        modifiers,
         text,
         us_code: us_linux_code(key),
         us_modifiers: [shift, ctrl, alt],
-        layouts: layouts(),
+        layouts,
     })
 }
 
@@ -539,7 +591,7 @@ pub fn guest_key(&KeyedEvent { event, usage, repeat, .. }: &KeyedEvent) -> Optio
 fn us_linux_code(key: KeyCode) -> Option<u32> {
     let usage = match key {
         KeyCode::Char(c) => Layout::us().find_char(c).map(|(usage, ..)| usage),
-        key => (0x28..=0x68).find(|&usage| named_key(usage) == Some(key)),
+        key => key.named_tag().map(usb_usage_from_named_key),
     };
     usage.and_then(linux_code)
 }
@@ -550,22 +602,24 @@ pub fn push_text(
     text: &str,
     to_key: fn(char) -> Option<(KeyCode, bool)>,
 ) -> Result<(), &'static str> {
-    let mut keys = alloc::vec::Vec::new();
+    let mut keys = [(KeyCode::Other, false); MAX_TEXT_CHARS];
+    let mut count = 0usize;
     for (i, ch) in text.chars().enumerate() {
         if i >= MAX_TEXT_CHARS {
             return Err("text too long");
         }
         if let Some(tap) = to_key(ch) {
-            keys.push(tap);
+            keys[count] = tap;
+            count += 1;
         }
     }
     lock();
     let queue = unsafe { &mut *(&raw mut QUEUE) };
-    if queue.len() + 2 * keys.len() >= QUEUE_CAP {
+    if queue.len() + 2 * count >= QUEUE_CAP {
         unlock();
         return Err("input queue full");
     }
-    for &(key, shift) in &keys {
+    for &(key, shift) in &keys[..count] {
         queue.push(InputEvent::KeyDown { key, shift, ctrl: false, alt: false });
         queue.push(InputEvent::KeyUp { key });
         if key == KeyCode::Escape {
@@ -582,12 +636,7 @@ pub fn push_text(
 pub fn take_live_pointer_delta() -> (i32, i32, Option<(u16, u16)>) {
     let dx = LIVE_DX.swap(0, Ordering::Relaxed);
     let dy = LIVE_DY.swap(0, Ordering::Relaxed);
-    let abs_raw = LIVE_ABS.swap(0, Ordering::Relaxed);
-    let abs = if (abs_raw & (1u32 << 31)) != 0 {
-        Some((((abs_raw >> 15) & 0x7FFF) as u16, (abs_raw & 0x7FFF) as u16))
-    } else {
-        None
-    };
+    let abs = unpack_live_abs_pointer(LIVE_ABS.swap(0, Ordering::Relaxed));
     (dx, dy, abs)
 }
 
@@ -657,36 +706,7 @@ pub fn clear_live_cancel() {
 
 /// Key without a character, by its USB usage number.
 fn named_key(usage: u8) -> Option<KeyCode> {
-    match usage {
-        0x28 | 0x58 => Some(KeyCode::Enter),
-        0x29 => Some(KeyCode::Escape),
-        0x2A => Some(KeyCode::Backspace),
-        0x2B => Some(KeyCode::Tab),
-        0x3A => Some(KeyCode::F1),
-        0x3B => Some(KeyCode::F2),
-        0x3C => Some(KeyCode::F3),
-        0x3D => Some(KeyCode::F4),
-        0x3E => Some(KeyCode::F5),
-        0x3F => Some(KeyCode::F6),
-        0x40 => Some(KeyCode::F7),
-        0x41 => Some(KeyCode::F8),
-        0x42 => Some(KeyCode::F9),
-        0x43 => Some(KeyCode::F10),
-        0x44 => Some(KeyCode::F11),
-        0x45 => Some(KeyCode::F12),
-        0x46 => Some(KeyCode::PrintScreen),
-        0x68 => Some(KeyCode::F13),
-        0x4A => Some(KeyCode::Home),
-        0x4B => Some(KeyCode::PageUp),
-        0x4C => Some(KeyCode::Delete),
-        0x4D => Some(KeyCode::End),
-        0x4E => Some(KeyCode::PageDown),
-        0x4F => Some(KeyCode::Right),
-        0x50 => Some(KeyCode::Left),
-        0x51 => Some(KeyCode::Down),
-        0x52 => Some(KeyCode::Up),
-        _ => None,
-    }
+    named_key_from_usb_usage(usage).map(KeyCode::from_named_tag)
 }
 
 /// Key that only a guest can use.
@@ -700,21 +720,16 @@ pub fn poll_serial() {
         let Some(b) = crate::serial::try_read_byte() else {
             break;
         };
-        let key = match b {
-            b'\r' | b'\n' => Some(KeyCode::Enter),
-            0x08 | 0x7F => Some(KeyCode::Backspace),
-            b'\t' => Some(KeyCode::Tab),
-            0x14 => Some(KeyCode::Char('t')), // COM1 Ctrl+T opens Terminal.
-            0x1B => Some(KeyCode::Escape),
-            0x20..=0x7E => Some(KeyCode::Char(b as char)),
-            _ => None,
-        };
-        if let Some(key) = key {
+        if let Some(action) = decode_com1_serial_byte(b) {
+            let key = match action.key {
+                SerialKeyTarget::Char(c) => KeyCode::Char(c),
+                SerialKeyTarget::Named(tag) => KeyCode::from_named_tag(tag),
+            };
             push(InputEvent::KeyDown {
                 key,
                 shift: false,
-                ctrl: b == 0x14,
-                alt: b == 0x14,
+                ctrl: action.ctrl_alt,
+                alt: action.ctrl_alt,
             });
             push(InputEvent::KeyUp { key });
         }

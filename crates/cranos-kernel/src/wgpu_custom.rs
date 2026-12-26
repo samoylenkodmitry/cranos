@@ -66,6 +66,10 @@ use cranos_runtime::shader_handles::{
     SurfaceScope, TrustedShaderOrigin, UnifiedShaderKey, wgsl_source_hash,
 };
 pub use cranos_runtime::shader_handles::{ShaderPackId, ShaderPackScope};
+use cranos_runtime::wgpu_batch::{
+    CbufBindingCache, DynOffsets, PassBatchScratch, RenderPassStateTracker, SSBO_SNAP_BYTES,
+    TEX_POOL_BYTES, encode_spirv_words_le, resolve_buffer_binding, semantic_entry_key,
+};
 use cranos_runtime::wgsl_pipeline::{
     ShaderCompilePolicy, ShaderStage, WgslCompileRequest, WgslPipelineError, bind_session_shader,
     json_escape, parse_compile_wgsl_http_input, resolve_target_sm, validate_entry_identifier,
@@ -896,17 +900,31 @@ fn read_texture_bgra(tex: &wgpu::Texture) -> Vec<u8> {
                 )
             });
         }
-        let pitch_total = inner.pitch_bytes as usize * inner.height as usize;
-        let mut raw = vec![0u8; pitch_total];
-        if nvgpu_exec::with_compute(|st| st.download_bytes_from_vram(pitch_slice.gpu_va, &mut raw))
+        let pitch_bytes = inner.pitch_bytes as usize;
+        let height = inner.height as usize;
+        if pitch_bytes == row_bytes {
+            if nvgpu_exec::with_compute(|st| {
+                st.download_bytes_from_vram(pitch_slice.gpu_va, &mut out)
+            })
             .is_ok()
-        {
-            for y in 0..inner.height as usize {
-                let s = y * inner.pitch_bytes as usize;
-                let d = y * row_bytes;
-                out[d..d + row_bytes].copy_from_slice(&raw[s..s + row_bytes]);
+            {
+                return out;
             }
-            return out;
+        } else {
+            let pitch_total = pitch_bytes * height;
+            let mut raw = vec![0u8; pitch_total];
+            if nvgpu_exec::with_compute(|st| {
+                st.download_bytes_from_vram(pitch_slice.gpu_va, &mut raw)
+            })
+            .is_ok()
+            {
+                for y in 0..height {
+                    let s = y * pitch_bytes;
+                    let d = y * row_bytes;
+                    out[d..d + row_bytes].copy_from_slice(&raw[s..s + row_bytes]);
+                }
+                return out;
+            }
         }
     }
     if let Ok(sh) = inner.shadow.lock() {
@@ -1160,52 +1178,6 @@ fn upload_crnv_blob(raw: &[u8]) -> Option<UploadedStage> {
     upload_crnv_blob_parsed(&blob)
 }
 
-fn semantic_override_default(name: &str) -> Option<i64> {
-    match name {
-        "SHAPE_TIER" => Some(0),
-        "SHAPE_TURNS" => Some(0),
-        "SHAPE_ROUNDED_CLIP" => Some(0),
-        "SHAPE_DITHER" => Some(0),
-        "SHAPE_BANDS" => Some(1),
-        "BLUR_BLOCK" => Some(2),
-        "BLUR_TILE_MODE" => Some(0),
-        "BLIT_UNMASKED_NEAREST" => Some(0),
-        "PROJECTIVE_TEXELS" => Some(0),
-        "VIBRANCY_MASK" => Some(0),
-        "CONTROL_FOREGROUND" => Some(0),
-        _ => None,
-    }
-}
-
-fn semantic_entry_key(entry: &str, constants: &[(&str, f64)]) -> String {
-    if constants.is_empty() || entry == "fullscreen_vs" {
-        return String::from(entry);
-    }
-    let dither_on = constants.iter().any(|&(k, v)| k == "SHAPE_DITHER" && (v as i64) != 0);
-    let mut pairs: Vec<(&str, i64)> = Vec::new();
-    for &(k, v) in constants {
-        let iv = v as i64;
-        let keep = if k == "SHAPE_SOLID" {
-            dither_on && iv != 0
-        } else {
-            semantic_override_default(k).is_some_and(|def| iv != def)
-        };
-        if keep {
-            pairs.push((k, iv));
-        }
-    }
-    if pairs.is_empty() {
-        return String::from(entry);
-    }
-    pairs.sort_unstable_by_key(|&(k, _)| k);
-    let mut out = String::from(entry);
-    for (i, (k, v)) in pairs.into_iter().enumerate() {
-        out.push(if i == 0 { '?' } else { '&' });
-        let _ = core::fmt::write(&mut out, format_args!("{k}={v}"));
-    }
-    out
-}
-
 fn record_pack_miss(label: &str, wgsl_hash: u64, entry: &str) {
     GLOBAL_STATS.pack_misses.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut log) = PACK_MISS_LOG.lock()
@@ -1234,6 +1206,49 @@ fn authorize_stage_handle(
         }
         Err(_) => None,
     }
+}
+
+fn authorize_stage_pair(
+    vs_handle: Option<OpaqueShaderHandle>,
+    fs_handle: Option<OpaqueShaderHandle>,
+    requester: SurfaceScope,
+) -> (Option<UploadedStage>, Option<UploadedStage>) {
+    if vs_handle.is_none() && fs_handle.is_none() {
+        return (None, None);
+    }
+    let Ok((vs_res, fs_res)) = with_shader_registry(|reg| {
+        let v = vs_handle.map(|h| reg.authorize(h, requester).map(|(_, &st)| st));
+        let f = fs_handle.map(|h| reg.authorize(h, requester).map(|(_, &st)| st));
+        (v, f)
+    }) else {
+        return (None, None);
+    };
+    let mut first_err = None;
+    let live_vs = match vs_res {
+        Some(Ok(st)) => st,
+        Some(Err(err)) => {
+            first_err = Some(err);
+            None
+        }
+        None => None,
+    };
+    let live_fs = match fs_res {
+        Some(Ok(st)) => st,
+        Some(Err(err)) => {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            None
+        }
+        None => None,
+    };
+    if let Some(err) = first_err
+        && let Ok(mut slot) = LAST_RENDER_ERR.lock()
+        && slot.is_none()
+    {
+        *slot = Some(String::from(registry_err_msg(err)));
+    }
+    (live_vs, live_fs)
 }
 
 fn resolve_packed_stage_for_surface(
@@ -1484,60 +1499,53 @@ enum BoundResource {
     Sampler { binding: u32, tsc: TscDesc },
 }
 
-#[derive(Clone, Debug)]
-enum DynOffsets {
-    Inline { len: u8, data: [u32; 8] },
-    Heap(Vec<u32>),
-}
-
-impl DynOffsets {
-    fn from_slice(offsets: &[u32]) -> Self {
-        if offsets.len() <= 8 {
-            let mut data = [0u32; 8];
-            data[..offsets.len()].copy_from_slice(offsets);
-            Self::Inline {
-                len: offsets.len() as u8,
-                data,
-            }
-        } else {
-            Self::Heap(offsets.to_vec())
-        }
-    }
-
-    #[inline]
-    fn as_slice(&self) -> &[u32] {
-        match self {
-            Self::Inline { len, data } => &data[..*len as usize],
-            Self::Heap(v) => v.as_slice(),
-        }
-    }
-}
-
-#[inline]
-fn resolve_buffer_binding(
-    va: u64,
-    buf_end: u64,
-    size: u32,
-    explicit_size: bool,
-    dynamic_offset: bool,
-    offsets: &[u32],
-    cursor: &mut usize,
-) -> (u64, u32) {
-    if dynamic_offset && let Some(&dyn_off) = offsets.get(*cursor) {
-        *cursor += 1;
-        let shifted = va.wrapping_add(dyn_off as u64);
-        let avail = buf_end.saturating_sub(shifted).min(u32::MAX as u64) as u32;
-        let resolved_size = if explicit_size { size.min(avail) } else { avail };
-        (shifted, resolved_size)
-    } else {
-        (va, size)
-    }
-}
-
 const MAX_POOLED_CMD_VECS: usize = 8;
 const MAX_POOLED_CMD_CAP: usize = 4096;
+const MAX_POOLED_OPS_CAP: usize = 256;
 static CMD_VEC_POOL: Mutex<Vec<Vec<PassCmd>>> = Mutex::new(Vec::new());
+static OPS_VEC_POOL: Mutex<Vec<Vec<RecordedOp>>> = Mutex::new(Vec::new());
 static PB_VEC_POOL: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
+static BATCH_SCRATCH_POOL: Mutex<Vec<PassBatchScratch>> = Mutex::new(Vec::new());
+
+fn take_ops_vec() -> Vec<RecordedOp> {
+    OPS_VEC_POOL
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_else(|| Vec::with_capacity(8))
+}
+
+fn recycle_ops_vec(mut ops: Vec<RecordedOp>) {
+    if ops.capacity() > MAX_POOLED_OPS_CAP {
+        return;
+    }
+    ops.clear();
+    if let Ok(mut pool) = OPS_VEC_POOL.lock()
+        && pool.len() < MAX_POOLED_CMD_VECS
+    {
+        pool.push(ops);
+    }
+}
+
+fn take_batch_scratch() -> PassBatchScratch {
+    BATCH_SCRATCH_POOL
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_else(PassBatchScratch::new)
+}
+
+fn recycle_batch_scratch(mut scratch: PassBatchScratch) {
+    if !scratch.should_retain() {
+        return;
+    }
+    scratch.clear_for_recycle();
+    if let Ok(mut pool) = BATCH_SCRATCH_POOL.lock()
+        && pool.len() < MAX_POOLED_CMD_VECS
+    {
+        pool.push(scratch);
+    }
+}
 
 fn take_cmd_vec() -> Vec<PassCmd> {
     CMD_VEC_POOL
@@ -1948,10 +1956,7 @@ struct CranosRenderPass {
     clear_stencil: Option<u32>,
     cmds: Vec<PassCmd>,
     draws: u64,
-    last_pipeline: Option<usize>,
-    last_groups: [Option<(usize, DynOffsets)>; 4],
-    last_scissor: Option<(u32, u32, u32, u32)>,
-    last_viewport: Option<[u32; 6]>,
+    state: RenderPassStateTracker,
 }
 impl Drop for CranosRenderPass {
     fn drop(&mut self) {
@@ -1973,37 +1978,21 @@ impl RenderPassInterface for CranosRenderPass {
     fn set_pipeline(&mut self, pipeline: &DispatchRenderPipeline) {
         if let Some(p) = pipeline.as_custom::<CranosRenderPipeline>() {
             let ptr = Arc::as_ptr(&p.0) as usize;
-            if self.last_pipeline == Some(ptr) {
-                return;
+            if self.state.update_pipeline(ptr) {
+                self.cmds.push(PassCmd::SetPipeline(CranosRenderPipeline(Arc::clone(&p.0))));
             }
-            self.last_pipeline = Some(ptr);
-            self.cmds.push(PassCmd::SetPipeline(CranosRenderPipeline(Arc::clone(&p.0))));
         }
     }
     fn set_bind_group(&mut self, index: u32, bind_group: Option<&DispatchBindGroup>, offsets: &[u32]) {
         if let Some(bg) = bind_group.and_then(|g| g.as_custom::<CranosBindGroup>()) {
             let ptr = Arc::as_ptr(&bg.0).cast::<()>() as usize;
-            if let Some(slot) = self.last_groups.get_mut(index as usize) {
-                if slot
-                    .as_ref()
-                    .is_some_and(|(p, prev)| *p == ptr && prev.as_slice() == offsets)
-                {
-                    return;
-                }
-                let dyn_offsets = DynOffsets::from_slice(offsets);
-                *slot = Some((ptr, dyn_offsets.clone()));
+            if let Some(dyn_offsets) = self.state.update_bind_group(index, ptr, offsets) {
                 self.cmds.push(PassCmd::SetBindGroup {
                     group: index,
                     entries: Arc::clone(&bg.0),
                     dyn_offsets,
                 });
-                return;
             }
-            self.cmds.push(PassCmd::SetBindGroup {
-                group: index,
-                entries: Arc::clone(&bg.0),
-                dyn_offsets: DynOffsets::from_slice(offsets),
-            });
         }
     }
     fn set_index_buffer(
@@ -2017,11 +2006,15 @@ impl RenderPassInterface for CranosRenderPass {
             && let Some((va, _)) = buffer_gpu_span(b.0.vram, b.0.size)
         {
             let bytes = size.unwrap_or_else(|| b.0.size.saturating_sub(offset)) as u32;
-            self.cmds.push(PassCmd::SetIndexBuffer {
-                va: va + offset,
-                size: bytes,
-                is_u32: format == wgpu::IndexFormat::Uint32,
-            });
+            let resolved_va = va + offset;
+            let is_u32 = format == wgpu::IndexFormat::Uint32;
+            if self.state.update_index_buffer(resolved_va, bytes, is_u32) {
+                self.cmds.push(PassCmd::SetIndexBuffer {
+                    va: resolved_va,
+                    size: bytes,
+                    is_u32,
+                });
+            }
         }
     }
     fn set_vertex_buffer(
@@ -2035,11 +2028,14 @@ impl RenderPassInterface for CranosRenderPass {
             && let Some((va, _)) = buffer_gpu_span(b.0.vram, b.0.size)
         {
             let bytes = size.unwrap_or_else(|| b.0.size.saturating_sub(offset)) as u32;
-            self.cmds.push(PassCmd::SetVertexBuffer {
-                slot,
-                va: va + offset,
-                size: bytes,
-            });
+            let resolved_va = va + offset;
+            if self.state.update_vertex_buffer(slot, resolved_va, bytes) {
+                self.cmds.push(PassCmd::SetVertexBuffer {
+                    slot,
+                    va: resolved_va,
+                    size: bytes,
+                });
+            }
         }
     }
     fn set_immediates(&mut self, _: u32, _: &[u8]) {}
@@ -2048,27 +2044,14 @@ impl RenderPassInterface for CranosRenderPass {
     fn pop_debug_group(&mut self) {}
     fn set_blend_constant(&mut self, _: wgpu::Color) {}
     fn set_scissor_rect(&mut self, x: u32, y: u32, w: u32, h: u32) {
-        let next = (x, y, w, h);
-        if self.last_scissor == Some(next) {
-            return;
+        if self.state.update_scissor(x, y, w, h) {
+            self.cmds.push(PassCmd::SetScissor { x, y, w, h });
         }
-        self.last_scissor = Some(next);
-        self.cmds.push(PassCmd::SetScissor { x, y, w, h });
     }
     fn set_viewport(&mut self, x: f32, y: f32, w: f32, h: f32, min_d: f32, max_d: f32) {
-        let key = [
-            x.to_bits(),
-            y.to_bits(),
-            w.to_bits(),
-            h.to_bits(),
-            min_d.to_bits(),
-            max_d.to_bits(),
-        ];
-        if self.last_viewport == Some(key) {
-            return;
+        if self.state.update_viewport(x, y, w, h, min_d, max_d) {
+            self.cmds.push(PassCmd::SetViewport { x, y, w, h, min_d, max_d });
         }
-        self.last_viewport = Some(key);
-        self.cmds.push(PassCmd::SetViewport { x, y, w, h, min_d, max_d });
     }
     fn set_stencil_reference(&mut self, _: u32) {}
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
@@ -2285,10 +2268,7 @@ impl CommandEncoderInterface for CranosCommandEncoder {
             clear_stencil,
             cmds: take_cmd_vec(),
             draws: 0,
-            last_pipeline: None,
-            last_groups: [None, None, None, None],
-            last_scissor: None,
-            last_viewport: None,
+            state: RenderPassStateTracker::new(),
         })
     }
     fn begin_ray_tracing_pass(&self, _: &wgpu::RayTracingPassDescriptor<'_>) -> DispatchRayTracingPass {
@@ -2438,8 +2418,8 @@ impl QueueInterface for CranosQueue {
             let Some(ccb) = cb.as_custom::<CranosCommandBuffer>() else {
                 continue;
             };
-            let ops = ccb.0.lock().map(|mut g| core::mem::take(&mut *g)).unwrap_or_default();
-            for op in ops {
+            let mut ops = ccb.0.lock().map(|mut g| core::mem::take(&mut *g)).unwrap_or_default();
+            for op in ops.drain(..) {
                 match op {
                     RecordedOp::CopyBuf { src, src_off, dst, dst_off, len } => {
                         let mut used_dma = false;
@@ -2626,6 +2606,7 @@ impl QueueInterface for CranosQueue {
                     }
                 }
             }
+            recycle_ops_vec(ops);
         }
         Some(seq)
     }
@@ -2698,10 +2679,7 @@ impl DeviceInterface for CranosDevice {
             && TRUSTED_PASSTHROUGH_NONCE.load(Ordering::Acquire) == probe_nonce
             && matches!(self.owner_surface, SurfaceScope::Surface(_))
         {
-            let mut raw = Vec::with_capacity(spirv.len() * 4);
-            for w in spirv {
-                raw.extend_from_slice(&w.to_le_bytes());
-            }
+            let raw = encode_spirv_words_le(spirv);
             if let Some(blob) = nvgpu_3d::parse_crnv(&raw) {
                 let target_sm = blob.sm;
                 let uploaded = if nvgpu_exec::is_compute_ready() {
@@ -2788,10 +2766,22 @@ impl DeviceInterface for CranosDevice {
             .as_custom::<CranosBindGroupLayout>()
             .map(|l| l.0.as_slice())
             .unwrap_or(&[]);
-        let mut entries = Vec::with_capacity(desc.entries.len());
-        let mut sorted_idx: Vec<usize> = (0..desc.entries.len()).collect();
-        sorted_idx.sort_by_key(|&i| desc.entries[i].binding);
-        for idx in sorted_idx {
+        const MAX_INLINE_BG_ENTRIES: usize = 16;
+        let entry_count = desc.entries.len();
+        let mut entries = Vec::with_capacity(entry_count);
+        let mut inline_idx = [0usize; MAX_INLINE_BG_ENTRIES];
+        let mut heap_idx = Vec::new();
+        let sorted_idx: &mut [usize] = if entry_count <= MAX_INLINE_BG_ENTRIES {
+            for (i, slot) in inline_idx.iter_mut().enumerate().take(entry_count) {
+                *slot = i;
+            }
+            &mut inline_idx[..entry_count]
+        } else {
+            heap_idx.extend(0..entry_count);
+            heap_idx.as_mut_slice()
+        };
+        sorted_idx.sort_unstable_by_key(|&i| desc.entries[i].binding);
+        for &idx in sorted_idx.iter() {
             let e = &desc.entries[idx];
             match &e.resource {
                 wgpu::BindingResource::Buffer(bb) => {
@@ -3076,7 +3066,9 @@ impl DeviceInterface for CranosDevice {
         })
     }
     fn create_command_encoder(&self, _: &wgpu::CommandEncoderDescriptor<'_>) -> DispatchCommandEncoder {
-        DispatchCommandEncoder::custom(CranosCommandEncoder::default())
+        DispatchCommandEncoder::custom(CranosCommandEncoder {
+            ops: Arc::new(Mutex::new(take_ops_vec())),
+        })
     }
     fn create_render_bundle_encoder(&self, _: &wgpu::RenderBundleEncoderDescriptor<'_>) -> DispatchRenderBundleEncoder {
         DispatchRenderBundleEncoder::custom(CranosBundleEncoder)
@@ -3624,8 +3616,6 @@ fn execute_render_pass_0xc597(
         return;
     }
 
-    const SSBO_SNAP_BYTES: usize = 32 * 16; // groups 0..3 * bindings 0..7
-    const MAX_SSBO_SNAPS: usize = 24;
     let scratch = acquire_pass_scratch();
     let bl_target = if has_depth_vram { rt_opt.and_then(|rt| rt.ensure_bl_vram()) } else { None };
     let max_slm = cmds
@@ -3651,11 +3641,6 @@ fn execute_render_pass_0xc597(
     } else {
         None
     };
-    let mut tic_bytes = [0u8; 64 * 32];
-    let mut tsc_bytes = [0u8; 64 * 32];
-    let mut cur_ssbo = [0u8; SSBO_SNAP_BYTES];
-    let mut ssbo_snaps: Vec<[u8; SSBO_SNAP_BYTES]> = Vec::new();
-    let mut cmd_ssbo_snap: Vec<Option<usize>> = vec![None; cmds.len()];
 
     if GR_FAULTED.load(Ordering::Acquire) {
         return;
@@ -3682,6 +3667,9 @@ fn execute_render_pass_0xc597(
             })
         }
     };
+    let mut batch = take_batch_scratch();
+    batch.begin_pass(cmds.len());
+    let mut pb = take_pb_vec();
     let res = nvgpu_exec::with_compute(|st| {
         st.ensure_turing_3d()?;
         if let (Some(rt), Some(rv)) = (rt_opt, rt_vram)
@@ -3713,7 +3701,6 @@ fn execute_render_pass_0xc597(
                 )?;
             }
         }
-        let mut pb = take_pb_vec();
         nvgpu_3d::emit_init_3d_context(&mut pb);
         if let Some(pool) = scratch {
             nvgpu_3d::emit_vertex_stream_substitute(&mut pb, pool.gpu_va + 16 * 1024);
@@ -3763,42 +3750,40 @@ fn execute_render_pass_0xc597(
         let mut topology = BEGIN_OP_TRIANGLES;
         let mut pipeline_ready = false;
         let mut bound_vbs: [Option<(u64, u32)>; 16] = [None; 16];
+        let mut cbuf_cache = CbufBindingCache::new();
         let mut cur_viewport: Option<(f32, f32, f32, f32, f32, f32)> = None;
         let mut cur_scissor: Option<(u32, u32, u32, u32)> = None;
         let mut cur_pipe: Option<&CranosRenderPipeline> = None;
-        let mut last_t0: Option<(usize, u64, u64, bool)> = None;
         let mut last_u0: Option<(u64, u32)> = None;
         let mut last_vb0: Option<(u64, u32)> = None;
         let mut start = 0usize;
         let mut total_words = 0usize;
         loop {
-            ssbo_snaps.clear();
-            let mut tic_occ = 0u64;
-            let mut tsc_occ = 0u64;
-            let mut tex_dirty = false;
+            batch.begin_batch();
             let mut end = start;
             while end < cmds.len() {
                 if let PassCmd::SetBindGroup { group, entries, dyn_offsets } = &cmds[end] {
                     let mut conflict = false;
                     let mut needs_ssbo = false;
-                    for e in entries.iter() {
+                    let mut cached_tics: [Option<[u8; 32]>; 16] = [None; 16];
+                    for (ei, e) in entries.iter().enumerate() {
                         match e {
                             BoundResource::Texture { binding, tex } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
                                 if slot < 64
                                     && let Some(desc) = encode_tex_desc(tex)
-                                    && (tic_occ & (1u64 << slot)) != 0
-                                    && tic_bytes[slot * 32..slot * 32 + 32] != desc
                                 {
-                                    conflict = true;
+                                    if ei < cached_tics.len() {
+                                        cached_tics[ei] = Some(desc);
+                                    }
+                                    if batch.has_tic_conflict(slot, &desc) {
+                                        conflict = true;
+                                    }
                                 }
                             }
                             BoundResource::Sampler { binding, tsc } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
-                                if slot < 64
-                                    && (tsc_occ & (1u64 << slot)) != 0
-                                    && tsc_bytes[slot * 32..slot * 32 + 32] != tsc.to_bytes()
-                                {
+                                if slot < 64 && batch.has_tsc_conflict(slot, &tsc.to_bytes()) {
                                     conflict = true;
                                 }
                             }
@@ -3806,38 +3791,37 @@ fn execute_render_pass_0xc597(
                             BoundResource::Buffer { .. } => {}
                         }
                     }
-                    if end > start && (conflict || (needs_ssbo && ssbo_snaps.len() >= MAX_SSBO_SNAPS)) {
+                    if end > start && (conflict || (needs_ssbo && !batch.can_fit_ssbo_snap())) {
                         break;
                     }
                     let mut touched_ssbo = false;
                     let mut dyn_cur = 0usize;
                     let offs = dyn_offsets.as_slice();
-                    for e in entries.iter() {
+                    for (ei, e) in entries.iter().enumerate() {
                         match e {
                             BoundResource::Texture { binding, tex } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
-                                if slot < 64 && let Some(desc) = encode_tex_desc(tex) {
-                                    tic_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&desc);
-                                    tic_occ |= 1u64 << slot;
-                                    tex_dirty = true;
+                                if slot < 64 {
+                                    let desc = if ei < cached_tics.len() {
+                                        cached_tics[ei]
+                                    } else {
+                                        encode_tex_desc(tex)
+                                    };
+                                    if let Some(desc) = desc {
+                                        batch.write_tic(slot, &desc);
+                                    }
                                 }
                             }
                             BoundResource::Sampler { binding, tsc } => {
                                 let slot = (*group as usize) * 16 + (*binding as usize);
                                 if slot < 64 {
-                                    tsc_bytes[slot * 32..slot * 32 + 32].copy_from_slice(&tsc.to_bytes());
-                                    tsc_occ |= 1u64 << slot;
-                                    tex_dirty = true;
+                                    batch.write_tsc(slot, &tsc.to_bytes());
                                 }
                             }
                             BoundResource::Buffer { binding, va, buf_end, size, explicit_size, storage: true, dynamic_offset, .. } => {
                                 let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut dyn_cur);
                                 let slot = (*group as usize) * 8 + (*binding as usize);
-                                if slot < 32 {
-                                    let off = slot * 16;
-                                    cur_ssbo[off..off + 8].copy_from_slice(&rva.to_le_bytes());
-                                    cur_ssbo[off + 8..off + 12].copy_from_slice(&rsz.to_le_bytes());
-                                    cur_ssbo[off + 12..off + 16].fill(0);
+                                if batch.write_ssbo_entry(slot, rva, rsz) {
                                     touched_ssbo = true;
                                 }
                             }
@@ -3847,23 +3831,27 @@ fn execute_render_pass_0xc597(
                             BoundResource::Buffer { .. } => {}
                         }
                     }
-                    cmd_ssbo_snap[end] = if touched_ssbo && ssbo_snaps.len() < MAX_SSBO_SNAPS {
-                        let idx = ssbo_snaps.len();
-                        ssbo_snaps.push(cur_ssbo);
-                        Some(idx)
-                    } else {
-                        None
-                    };
+                    let _ = batch.record_cmd_ssbo(end, touched_ssbo);
                 }
                 end += 1;
             }
             if let Some(pool) = scratch {
-                if tex_dirty {
-                    st.upload_bytes_to_vram(pool.gpu_va, &tic_bytes)?;
-                    st.upload_bytes_to_vram(pool.gpu_va + 2048, &tsc_bytes)?;
-                    nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + 2048, 63);
+                if let Some(tic_range) = batch.dirty_tic_range() {
+                    st.upload_bytes_to_vram(
+                        pool.gpu_va + tic_range.start as u64,
+                        &batch.tic_bytes()[tic_range],
+                    )?;
                 }
-                for (si, snap) in ssbo_snaps.iter().enumerate() {
+                if let Some(tsc_range) = batch.dirty_tsc_range() {
+                    st.upload_bytes_to_vram(
+                        pool.gpu_va + TEX_POOL_BYTES as u64 + tsc_range.start as u64,
+                        &batch.tsc_bytes()[tsc_range],
+                    )?;
+                }
+                if batch.has_dirty_tex_pools() {
+                    nvgpu_3d::emit_bind_tex_pools(&mut pb, pool.gpu_va, 63, pool.gpu_va + TEX_POOL_BYTES as u64, 63);
+                }
+                for (si, snap) in batch.ssbo_snaps().iter().enumerate() {
                     st.upload_bytes_to_vram(pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64, snap)?;
                 }
             }
@@ -3874,19 +3862,11 @@ fn execute_render_pass_0xc597(
                             continue;
                         }
                         cur_pipe = Some(p);
-                        let owner_matches = p.owner_surface == device_surface;
-                        let auth_vs = if owner_matches {
-                            p.vs_handle.and_then(|h| authorize_stage_handle(h, device_surface))
+                        let (live_vs, live_fs) = if p.owner_surface == device_surface {
+                            authorize_stage_pair(p.vs_handle, p.fs_handle, device_surface)
                         } else {
-                            None
+                            (None, None)
                         };
-                        let auth_fs = if owner_matches {
-                            p.fs_handle.and_then(|h| authorize_stage_handle(h, device_surface))
-                        } else {
-                            None
-                        };
-                        let live_vs = auth_vs.and_then(|opt| opt);
-                        let live_fs = auth_fs.and_then(|opt| opt);
                         pipeline_ready = live_vs.is_some()
                             && (rt_opt.is_none() || live_fs.is_some());
                         topology = p.topology;
@@ -3923,16 +3903,24 @@ fn execute_render_pass_0xc597(
                         let zero_cb = scratch.map(|s| s.gpu_va + 16 * 1024);
                         if let Some(vs) = live_vs {
                             if vs.const_size > 0 {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
-                            } else if let Some(zva) = zero_cb {
+                                if cbuf_cache.bind_vs(0, vs.const_va, vs.const_size) {
+                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, vs.const_va, vs.const_size);
+                                }
+                            } else if let Some(zva) = zero_cb
+                                && cbuf_cache.bind_vs(0, zva, 256)
+                            {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, zva, 256);
                             }
                             nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
                         }
                         if let Some(fs) = live_fs {
                             if fs.const_size > 0 {
-                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
-                            } else if let Some(zva) = zero_cb {
+                                if cbuf_cache.bind_fs(0, fs.const_va, fs.const_size) {
+                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, fs.const_va, fs.const_size);
+                                }
+                            } else if let Some(zva) = zero_cb
+                                && cbuf_cache.bind_fs(0, zva, 256)
+                            {
                                 nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, zva, 256);
                             }
                             nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
@@ -3960,26 +3948,27 @@ fn execute_render_pass_0xc597(
                                         last_u0 = Some((rva, rsz));
                                     }
                                     let cbuf_slot = (2 + group * 3 + binding) % 14;
-                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
-                                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                                    if cbuf_cache.bind_vs(cbuf_slot, rva, rsz) {
+                                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
+                                    }
+                                    if cbuf_cache.bind_fs(cbuf_slot, rva, rsz) {
+                                        nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                                    }
                                 }
                                 BoundResource::Buffer { dynamic_offset: true, .. } => {
                                     dyn_cur += 1;
                                 }
-                                BoundResource::Texture { binding, tex } => {
-                                    let bl = tex.active_bl.load(Ordering::Acquire);
-                                    let sl = if bl { tex.bl_vram.lock().ok().and_then(|g| *g).or(tex.vram) } else { tex.vram };
-                                    if let Some(v) = sl {
-                                        last_t0 = Some(((*group as usize) * 16 + (*binding as usize), v.gpu_va, v.size, bl));
-                                    }
-                                }
                                 _ => {}
                             }
                         }
-                        if let (Some(pool), Some(si)) = (scratch, cmd_ssbo_snap[ci]) {
+                        if let (Some(pool), Some(si)) = (scratch, batch.cmd_ssbo_index(ci)) {
                             let table_va = pool.gpu_va + 4096 + (si * SSBO_SNAP_BYTES) as u64;
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                            if cbuf_cache.bind_vs(15, table_va, SSBO_SNAP_BYTES as u32) {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 15, table_va, SSBO_SNAP_BYTES as u32);
+                            }
+                            if cbuf_cache.bind_fs(15, table_va, SSBO_SNAP_BYTES as u32) {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 15, table_va, SSBO_SNAP_BYTES as u32);
+                            }
                         }
                     }
                     PassCmd::SetVertexBuffer { slot, va, size } => {
@@ -4019,6 +4008,25 @@ fn execute_render_pass_0xc597(
             nvgpu_3d::emit_flush_wfi(&mut pb);
             total_words += pb.len();
             if let Err(e) = st.submit_gr_sync(&pb, 3000, "wgpu_render_pass_0xc597") {
+                let last_t0 = cmds[..end].iter().rev().find_map(|c| match c {
+                    PassCmd::SetBindGroup { group, entries, .. } => {
+                        entries.iter().rev().find_map(|e| match e {
+                            BoundResource::Texture { binding, tex } => {
+                                let bl = tex.active_bl.load(Ordering::Acquire);
+                                let sl = if bl {
+                                    tex.bl_vram.lock().ok().and_then(|g| *g).or(tex.vram)
+                                } else {
+                                    tex.vram
+                                };
+                                sl.map(|v| {
+                                    ((*group as usize) * 16 + (*binding as usize), v.gpu_va, v.size, bl)
+                                })
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                });
                 return Err(format_pass_fault(
                     st,
                     &e,
@@ -4032,8 +4040,8 @@ fn execute_render_pass_0xc597(
                     last_u0,
                     last_vb0,
                     scratch.map(|s| s.gpu_va),
-                    &tic_bytes,
-                    &tsc_bytes,
+                    batch.tic_bytes(),
+                    batch.tsc_bytes(),
                     cmds,
                 ));
             }
@@ -4043,9 +4051,10 @@ fn execute_render_pass_0xc597(
             }
             start = end;
         }
-        recycle_pb_vec(pb);
         Ok(())
     });
+    recycle_pb_vec(pb);
+    recycle_batch_scratch(batch);
     if let Err(err) = res {
         GR_FAULTED.store(true, Ordering::Release);
         if let Ok(mut slot) = LAST_RENDER_ERR.lock()
@@ -4203,20 +4212,13 @@ pub fn run_ext_3d_probe() -> Result<String, String> {
     const WGSL_KEY: &str = "cranos://probe/ssbo_inst_depth.wgsl";
     let hw = nvgpu_exec::is_compute_ready() && vram_arbiter::can_submit_ui_gpu();
 
-    let to_bytes = |words: &[u32]| {
-        let mut b = Vec::with_capacity(words.len() * 4);
-        for w in words {
-            b.extend_from_slice(&w.to_le_bytes());
-        }
-        b
-    };
-    let vs_crnv = to_bytes(&nvgpu_3d::encode_crnv_words(
+    let vs_crnv = encode_spirv_words_le(&nvgpu_3d::encode_crnv_words(
         0,
         nvgpu_3d_shaders::CP_SSBO_INST_VS_NUM_GPRS,
         &nvgpu_3d_shaders::CP_SSBO_INST_VS_HDR,
         nvgpu_3d_shaders::CP_SSBO_INST_VS_CODE,
     ));
-    let fs_crnv = to_bytes(&nvgpu_3d::encode_crnv_words(
+    let fs_crnv = encode_spirv_words_le(&nvgpu_3d::encode_crnv_words(
         4,
         nvgpu_3d_shaders::CP_SSBO_INST_FS_NUM_GPRS,
         &nvgpu_3d_shaders::CP_SSBO_INST_FS_HDR,
@@ -4573,6 +4575,7 @@ fn emit_pass_dry_run_0xc597(
     let mut streams: &[(u32, bool)] = &[];
     let mut topology = BEGIN_OP_TRIANGLES;
     let mut bound_vbs: [Option<(u64, u32)>; 16] = [None; 16];
+    let mut cbuf_cache = CbufBindingCache::new();
     let mut cur_viewport: Option<(f32, f32, f32, f32, f32, f32)> = None;
     let mut cur_scissor: Option<(u32, u32, u32, u32)> = None;
     let mut cur_pipe: Option<&CranosRenderPipeline> = None;
@@ -4626,9 +4629,13 @@ fn emit_pass_dry_run_0xc597(
                 }
                 let vs = p.vs.unwrap_or(stub);
                 let fs = p.fs.unwrap_or(stub);
-                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, 0x2001_0000, 256);
+                if cbuf_cache.bind_vs(0, 0x2001_0000, 256) {
+                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, 0, 0x2001_0000, 256);
+                }
                 nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_VERTEX, BIND_GROUP_VERTEX, vs.hdr_va, vs.num_gprs);
-                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, 0x2001_0000, 256);
+                if cbuf_cache.bind_fs(0, 0x2001_0000, 256) {
+                    nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, 0, 0x2001_0000, 256);
+                }
                 nvgpu_3d::emit_bind_shader_stage(&mut pb, SHADER_TYPE_PIXEL, BIND_GROUP_PIXEL, fs.hdr_va, fs.num_gprs);
                 for (slot, vb) in bound_vbs.iter().enumerate() {
                     if let (Some(&(stride, per_inst)), Some((va, size))) = (streams.get(slot), *vb) {
@@ -4646,8 +4653,12 @@ fn emit_pass_dry_run_0xc597(
                         BoundResource::Buffer { binding, va, buf_end, size, explicit_size, uniform: true, dynamic_offset, .. } => {
                             let (rva, rsz) = resolve_buffer_binding(*va, *buf_end, *size, *explicit_size, *dynamic_offset, offs, &mut dyn_cur);
                             let cbuf_slot = (2 + group * 3 + binding) % 14;
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
-                            nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                            if cbuf_cache.bind_vs(cbuf_slot, rva, rsz) {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_VERTEX, cbuf_slot, rva, rsz);
+                            }
+                            if cbuf_cache.bind_fs(cbuf_slot, rva, rsz) {
+                                nvgpu_3d::emit_bind_cbuf(&mut pb, BIND_GROUP_PIXEL, cbuf_slot, rva, rsz);
+                            }
                         }
                         BoundResource::Buffer { dynamic_offset: true, .. } => {
                             dyn_cur += 1;

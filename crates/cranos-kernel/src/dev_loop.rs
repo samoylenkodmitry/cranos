@@ -6,7 +6,6 @@
 //! receipts (`CRNDEV01`) and a user-authorized [`AutonomyPolicy`] that the LLM can never mutate.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -15,10 +14,16 @@ use std::sync::Mutex;
 use cranos_boot_info::digest::sha256;
 use cranos_runtime::builder::{BuildBackend, NativeBuildSpec, NativeLayout};
 use cranos_runtime::dev_loop::{
-    AutonomyPolicyPatch, DevCaller, DevLedger, DevOp, DevPersistError, DevStoreIo,
-    MAX_DEV_STORE_BYTES, NewReceipt, SourceSnapshotStore, commit_ledger_to, hex_decode_32,
-    restore_ledger_from,
+    DevCaller, DevLedger, DevOp, DevPersistError, DevStoreIo, MAX_DEV_STORE_BYTES, NewReceipt,
+    SourceSnapshotStore, commit_ledger_to, hex_decode_32, restore_ledger_from,
 };
+use cranos_runtime::kernel_driver_build_intents_hotpath::{
+    format_dev_id_mismatch_err, format_no_passing_driver_trial_receipt_err,
+    format_unknown_build_id_err, format_worker_exited_err, inject_receipt_id_in_place,
+    is_async_kernel_op_json, parse_autonomy_policy_patch_json, parse_dev_cancel_json,
+    push_hex32_lower_bytes,
+};
+use cranos_runtime::kernel_sysui_fs_intents_hotpath::{join2, join3};
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     KernelGuestStderrView, write_dev_build_detail_into, write_dev_cancel_ok_json_into,
     write_dev_err_receipt_unpersisted_into, write_dev_field_err_into,
@@ -375,14 +380,26 @@ pub fn restore() {
 /// than silently dropping the job's receipt linkage, while avoiding per-frame I/O hammering in
 /// background `poll()` when `force_retry` is `false`.
 fn flush_pending_driver_trial(force_retry: bool) -> Result<(), (u16, String)> {
-    let pending_trial = DEV_STATE.lock().pending_driver_trial.clone();
-    let Some(link) = pending_trial else {
+    let job_id = {
+        let st = DEV_STATE.lock();
+        st.pending_driver_trial
+            .as_ref()
+            .filter(|p| force_retry || !p.commit_failed_once)
+            .map(|p| p.job_id)
+    };
+    let Some(job_id) = job_id else {
         return Ok(());
     };
-    if link.commit_failed_once && !force_retry {
+    let Some((passed, elf_sha256, detail)) = driver_host::completed_trial_summary(job_id) else {
         return Ok(());
-    }
-    let Some((passed, elf_sha256, detail)) = driver_host::completed_trial_summary(link.job_id) else {
+    };
+    let Some(link) = DEV_STATE
+        .lock()
+        .pending_driver_trial
+        .as_ref()
+        .filter(|p| p.job_id == job_id && (force_retry || !p.commit_failed_once))
+        .cloned()
+    else {
         return Ok(());
     };
     let mut rev_detail = String::new();
@@ -669,27 +686,7 @@ pub fn receipts_json() -> String {
 
 /// Updates the user-authorized autonomy policy (`POST /dev/policy`, strictly `DevCaller::User`).
 pub fn set_policy_user_json(body: &str) -> Result<String, (u16, String)> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| (400, String::from("invalid policy JSON")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err((400, String::from("policy payload must be a JSON object")));
-    };
-    let mut patch = AutonomyPolicyPatch::default();
-    for (k, v) in obj {
-        let b = v
-            .as_bool()
-            .ok_or_else(|| (400, format!("policy field '{k}' must be a boolean")))?;
-        match k.as_str() {
-            "allow_llm_build_and_test" => patch.allow_llm_build_and_test = Some(b),
-            "allow_llm_driver_trial" => patch.allow_llm_driver_trial = Some(b),
-            "allow_llm_driver_install" => patch.allow_llm_driver_install = Some(b),
-            "allow_llm_pci_driver_install" => patch.allow_llm_pci_driver_install = Some(b),
-            "allow_llm_kernel_trial" => patch.allow_llm_kernel_trial = Some(b),
-            "allow_llm_kernel_promote" => patch.allow_llm_kernel_promote = Some(b),
-            "allow_llm_rollback" => patch.allow_llm_rollback = Some(b),
-            _ => return Err((400, format!("unknown autonomy policy field '{k}'"))),
-        }
-    }
+    let patch = parse_autonomy_policy_patch_json(body)?;
     // Stage policy update strictly off-lock on a cloned DevLedger so an unverified policy is
     // never visible in RAM before commit + reconciliation succeeds.
     let _persist = persist_lock();
@@ -715,14 +712,15 @@ pub fn set_policy_user_json(body: &str) -> Result<String, (u16, String)> {
             Ok(out)
         }
         Err(DevPersistError::AbortedClean(err)) => {
-            Err((500, format!("failed to persist autonomy policy: {err}")))
+            Err((500, join2("failed to persist autonomy policy: ", &err)))
         }
         Err(DevPersistError::Ambiguous(err)) => {
-            DEV_STATE.lock().store_unavailable = Some(err.clone());
-            Err((
-                503,
-                format!("autonomy policy commit ambiguous; dev store unavailable: {err}"),
-            ))
+            let ret = join2(
+                "autonomy policy commit ambiguous; dev store unavailable: ",
+                &err,
+            );
+            DEV_STATE.lock().store_unavailable = Some(err);
+            Err((503, ret))
         }
     }
 }
@@ -730,14 +728,10 @@ pub fn set_policy_user_json(body: &str) -> Result<String, (u16, String)> {
 /// Cancels an in-flight `build.submit` or `test.run` job (`POST /dev/cancel`), releasing 100% of
 /// worker pages before returning and recording a chained receipt.
 pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(body).map_err(|_| (400, String::from("invalid cancel JSON")))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err((400, String::from("cancel payload must be a JSON object")));
-    };
-    let kind = opt_str(obj, "kind")?
-        .ok_or_else(|| (400, String::from("cancel requires 'kind' ('build' or 'test')")))?;
-    let req_id = opt_u64_id(obj, "id")?;
+    let mut scratch = String::new();
+    let req = parse_dev_cancel_json(body, &mut scratch)?;
+    let kind = req.kind;
+    let req_id = req.id;
     match kind {
         "build" => {
             let (id, snap_id, src_sha, backend) = {
@@ -748,7 +742,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     return Ok(out);
                 };
                 if req_id.is_some_and(|want| want != running_id) {
-                    return Err((404, format!("build {running_id} does not match requested id")));
+                    return Err((404, format_dev_id_mismatch_err("build", running_id)));
                 }
                 let info = DEV_STATE.lock().pending_build;
                 let (sid, sha, bk) =
@@ -851,7 +845,7 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
                     return Ok(out);
                 };
                 if req_id.is_some_and(|want| want != running_id) {
-                    return Err((404, format!("test {running_id} does not match requested id")));
+                    return Err((404, format_dev_id_mismatch_err("test", running_id)));
                 }
                 let sha = DEV_STATE.lock().pending_test.map_or([0; 32], |(_, h)| h);
                 let cancelled = slot.cancel(running_id, || DevTestReport {
@@ -941,7 +935,11 @@ pub fn cancel_json(body: &str) -> Result<String, (u16, String)> {
         }
         other => Err((
             400,
-            format!("unsupported cancel kind '{other}' (expected 'build' or 'test')"),
+            join3(
+                "unsupported cancel kind '",
+                other,
+                "' (expected 'build' or 'test')",
+            ),
         )),
     }
 }
@@ -1128,17 +1126,7 @@ fn check_policy_or_record_denial(
 /// Returns true when a `/dev/op` or `/dev/llm_op` payload requests a kernel slot operation
 /// that performs large ESP I/O and should run asynchronously via [`start_kernel_op_http`].
 pub fn is_async_kernel_op(body: &str) -> bool {
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) else {
-        return false;
-    };
-    let Some(obj) = parsed.as_object() else {
-        return false;
-    };
-    match obj.get("op").and_then(|v| v.as_str()).and_then(DevOp::from_name) {
-        Some(DevOp::KernelTrial | DevOp::KernelPromote) => true,
-        Some(DevOp::Rollback) => obj.get("target").and_then(|v| v.as_str()) == Some("kernel"),
-        _ => false,
-    }
+    is_async_kernel_op_json(body)
 }
 
 /// Runs `kernel.trial`, `kernel.promote`, or `rollback(target="kernel")` asynchronously on the
@@ -1190,7 +1178,11 @@ pub fn exec_op_json(caller: DevCaller, body: &str) -> Result<String, (u16, Strin
     let Some(op) = DevOp::from_name(op_str) else {
         return Err((
             400,
-            format!("unsupported dev op '{op_str}' (expected one of the 11 structured dev ops)"),
+            join3(
+                "unsupported dev op '",
+                op_str,
+                "' (expected one of the 11 structured dev ops)",
+            ),
         ));
     };
 
@@ -1412,7 +1404,11 @@ fn handle_source_patch(
         } else {
             return Err((
                 400,
-                format!("source.patch file '{path}' value must be a string or null"),
+                join3(
+                    "source.patch file '",
+                    path,
+                    "' value must be a string or null",
+                ),
             ));
         }
     }
@@ -1509,7 +1505,11 @@ fn handle_build_submit(
         Some(other) => {
             return Err((
                 400,
-                format!("unsupported build backend '{other}' (expected 'native_process' or 'linux_guest')"),
+                join3(
+                    "unsupported build backend '",
+                    other,
+                    "' (expected 'native_process' or 'linux_guest')",
+                ),
             ));
         }
     };
@@ -1520,7 +1520,11 @@ fn handle_build_submit(
         Some(other) => {
             return Err((
                 400,
-                format!("unsupported build layout '{other}' (expected 'standalone', 'sandbox', or 'kernel')"),
+                join3(
+                    "unsupported build layout '",
+                    other,
+                    "' (expected 'standalone', 'sandbox', or 'kernel')",
+                ),
             ));
         }
     };
@@ -1601,7 +1605,7 @@ fn handle_build_submit(
                                         false,
                                         None,
                                         None,
-                                        Some(format!("build produced no published ELF artifact: {err}")),
+                                        Some(join2("build produced no published ELF artifact: ", &err)),
                                     ),
                                 },
                             };
@@ -1690,7 +1694,7 @@ fn handle_build_status(
     }
     let st = DEV_STATE.lock();
     let Some(rep) = st.builds.get(&id) else {
-        return Err((404, format!("unknown build_id {id}")));
+        return Err((404, format_unknown_build_id_err(id)));
     };
     let mut out = String::with_capacity(
         420 + rep.metrics.len()
@@ -1736,7 +1740,11 @@ fn handle_test_run(
         other => {
             return Err((
                 400,
-                format!("unsupported test.run kind '{other}' (expected 'worker' or 'kernel_guest')"),
+                join3(
+                    "unsupported test.run kind '",
+                    other,
+                    "' (expected 'worker' or 'kernel_guest')",
+                ),
             ));
         }
     };
@@ -1779,7 +1787,7 @@ fn handle_test_run(
         }
         (None, Some(esp_name)) => {
             if !cranos_runtime::service::valid_filename(esp_name) {
-                return Err((400, format!("invalid ESP test ELF name '{esp_name}'")));
+                return Err((400, join3("invalid ESP test ELF name '", esp_name, "'")));
             }
             let mut path = String::new();
             write_esp_cranos_path_into(&mut path, esp_name);
@@ -1909,12 +1917,8 @@ fn handle_test_run(
                                     receipt_error: None,
                                     stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                                     stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                                    error: (!ok).then(|| {
-                                        format!(
-                                            "worker exited code={} fault={:?}",
-                                            out.exit_code, out.fault_vector
-                                        )
-                                    }),
+                                    error: (!ok)
+                                        .then(|| format_worker_exited_err(out.exit_code, out.fault_vector)),
                                 }
                             }
                             Err(err) => DevTestReport {
@@ -2076,9 +2080,7 @@ fn handle_driver_trial(
             body_bytes.push(b',');
         }
         body_bytes.extend_from_slice(b"\"source_sha256\":\"");
-        let mut hex_buf = String::with_capacity(64);
-        write_hex32_lower_into(&mut hex_buf, &src);
-        body_bytes.extend_from_slice(hex_buf.as_bytes());
+        push_hex32_lower_bytes(&mut body_bytes, &src);
         body_bytes.push(b'"');
     }
     body_bytes.push(b'}');
@@ -2132,9 +2134,9 @@ fn handle_driver_install(
     let flush_res = flush_pending_driver_trial(true);
     let name = opt_str(obj, "name")?
         .ok_or_else(|| (400, String::from("driver.install requires string field 'name'")))?;
-    let _rev_check = opt_u64_id(obj, "revision")?;
-    let _src_check = opt_hash32(obj, "source_sha256")?;
-    let _elf_check = opt_hash32(obj, "elf_sha256")?;
+    let rev_check = opt_u64_id(obj, "revision")?;
+    let src_check = opt_hash32(obj, "source_sha256")?;
+    let elf_check = opt_hash32(obj, "elf_sha256")?;
 
     // Query kernel-authoritative pending trial state so the caller cannot lie about PCI device
     // class or forge a passing trial receipt.
@@ -2156,28 +2158,22 @@ fn handle_driver_install(
 
     // Tie the install receipt strictly to the exact durable passing trial identity (including
     // revision and digests) rather than scanning older revisions by digest alone.
-    let parent_receipt_id = if let Some((pending_rev, sha, src, _)) = pending_info {
+    let (parent_receipt_id, verified_key) = if let Some((pending_rev, sha, src, _)) = pending_info {
         let key = (String::from(name), pending_rev, sha, src);
         let Some(trial_rec_id) = DEV_STATE.lock().verified_trial_receipts.get(&key).copied() else {
             return Err((
                 422,
-                format!(
-                    "driver '{name}' rev {pending_rev} has no durable passing driver.trial receipt"
-                ),
+                format_no_passing_driver_trial_receipt_err(name, pending_rev),
             ));
         };
-        Some(trial_rec_id)
+        (Some(trial_rec_id), Some(key))
     } else {
-        None
+        (None, None)
     };
-    let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
-    match driver_host::install_json(&body) {
+    match driver_host::install_from_dev_op(name, rev_check, elf_check, src_check) {
         Ok(resp) => {
-            if let Some((pending_rev, sha, src, _)) = pending_info {
-                DEV_STATE
-                    .lock()
-                    .verified_trial_receipts
-                    .remove(&(String::from(name), pending_rev, sha, src));
+            if let Some(ref key) = verified_key {
+                DEV_STATE.lock().verified_trial_receipts.remove(key);
             }
             match commit_new_receipt(NewReceipt {
                 timestamp_ns: cpu::now_nanos(),
@@ -2191,11 +2187,13 @@ fn handle_driver_install(
                 parent_receipt_id,
                 detail: "driver installed persistently from verified trial",
             }) {
-                Ok(receipt_id) => Ok(inject_receipt_id(&resp, receipt_id)),
-                Err((code, err)) => Err((
-                    code,
-                    format!("side_effect_applied=true (driver '{name}' installed); durable receipt commit failed: {err}"),
-                )),
+                Ok(receipt_id) => Ok(inject_receipt_id_owned(resp, receipt_id)),
+                Err((code, err)) => {
+                    let action = join3("driver '", name, "' installed");
+                    let mut msg = String::new();
+                    write_dev_side_effect_receipt_err_into(&mut msg, &action, &err);
+                    Err((code, msg))
+                }
             }
         }
         Err(err) => match commit_new_receipt(NewReceipt {
@@ -2242,7 +2240,7 @@ fn finish_kernel_trial_receipt(
                 parent_receipt_id: verified_guest,
                 detail: &detail,
             }) {
-                Ok(receipt_id) => Ok(inject_receipt_id(&resp, receipt_id)),
+                Ok(receipt_id) => Ok(inject_receipt_id_owned(resp, receipt_id)),
                 Err((code, err)) => {
                     let mut msg = String::new();
                     write_dev_side_effect_receipt_err_into(&mut msg, "kernel slot_b armed", &err);
@@ -2395,7 +2393,7 @@ fn finish_kernel_promote_receipt(
                 parent_receipt_id: None,
                 detail: "promoted verified healthy trial kernel to Stable",
             }) {
-                Ok(receipt_id) => Ok(inject_receipt_id(&resp, receipt_id)),
+                Ok(receipt_id) => Ok(inject_receipt_id_owned(resp, receipt_id)),
                 Err((code, err)) => {
                     let mut msg = String::new();
                     write_dev_side_effect_receipt_err_into(
@@ -2483,7 +2481,7 @@ fn finish_rollback_receipt(
                 parent_receipt_id: None,
                 detail: &detail,
             }) {
-                Ok(receipt_id) => Ok(inject_receipt_id(&resp, receipt_id)),
+                Ok(receipt_id) => Ok(inject_receipt_id_owned(resp, receipt_id)),
                 Err((code, err)) => {
                     let mut msg = String::new();
                     write_dev_side_effect_receipt_err_into(&mut msg, &detail, &err);
@@ -2526,35 +2524,24 @@ fn handle_rollback(
         other => {
             return Err((
                 400,
-                format!("unsupported rollback target '{other}' (expected 'driver' or 'kernel')"),
+                join3(
+                    "unsupported rollback target '",
+                    other,
+                    "' (expected 'driver' or 'kernel')",
+                ),
             ));
         }
     };
     check_policy_or_record_denial(caller, DevOp::Rollback, false, subject, None, None)?;
     let res = match target {
-        "driver" => {
-            let body = serde_json::to_string(obj).map_err(|_| (400, String::from("encode error")))?;
-            driver_host::rollback_json(&body)
-        }
+        "driver" => driver_host::rollback_by_name(subject),
         "kernel" => boot_slots::clear_slot_b(),
         _ => unreachable!(),
     };
     finish_rollback_receipt(caller, target, subject, res)
 }
 
-fn inject_receipt_id(resp: &str, receipt_id: u64) -> String {
-    let trimmed = resp.trim();
-    if let Some(prefix) = trimmed.strip_suffix('}') {
-        let mut out = String::with_capacity(prefix.len() + 64);
-        out.push_str(prefix);
-        out.push_str(",\"receipt_id\":");
-        push_u64_dec(&mut out, receipt_id);
-        out.push_str(",\"receipt_persisted\":true}\n");
-        out
-    } else {
-        let mut out = String::with_capacity(trimmed.len() + 1);
-        out.push_str(trimmed);
-        out.push('\n');
-        out
-    }
+fn inject_receipt_id_owned(mut resp: String, receipt_id: u64) -> String {
+    inject_receipt_id_in_place(&mut resp, receipt_id);
+    resp
 }

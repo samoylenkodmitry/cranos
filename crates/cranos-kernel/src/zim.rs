@@ -7,7 +7,9 @@
 //! and combines embedded Xapian Glass B-tree search with O(log N) title binary search.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
     borrow_or_decode_utf8_lossy, write_zim_ext4_dir_into, write_zim_ext4_file_into,
@@ -41,6 +43,7 @@ use crate::cpu;
 use crate::ext4;
 use crate::kprintln;
 use crate::ntfs;
+use crate::sync::SpinMutex;
 use crate::xapian::GlassIndex;
 
 const MAX_COMPRESSED_CLUSTER: usize = 16 * 1024 * 1024;
@@ -689,7 +692,12 @@ impl OpenZim {
         Err(String::from("ZIM redirect loop"))
     }
 
-    fn search_title_prefix_into(&mut self, query: &str, limit: usize, hits: &mut Vec<ZimSearchHit>) {
+    fn search_title_prefix_into(
+        &mut self,
+        query: &str,
+        limit: usize,
+        hits: &mut Vec<ZimSearchHit>,
+    ) {
         let q = query.trim();
         if q.is_empty() || limit == 0 {
             return;
@@ -1072,9 +1080,11 @@ impl OpenZim {
     }
 }
 
-static mut ZIM_CATALOG: Vec<ZimArchiveInfo> = Vec::new();
-static mut ZIM_SCANNED: bool = false;
-static mut ZIM_ACTIVE: Vec<OpenZim> = Vec::new(); // up to 3 kept open (cached extent + Xapian + clusters)
+static ZIM_CATALOG: SpinMutex<Option<Arc<[ZimArchiveInfo]>>> = SpinMutex::new(None);
+static ZIM_SCANNED: AtomicBool = AtomicBool::new(false);
+static ZIM_ARCHIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+// Up to 3 kept open (cached extent + Xapian + clusters).
+static ZIM_ACTIVE: SpinMutex<Vec<OpenZim>> = SpinMutex::new(Vec::new());
 
 fn scan_ext4_dir_for_zim(
     vol_idx: usize,
@@ -1136,7 +1146,13 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
                 if u.is_dir && !u.name.starts_with('.') {
                     for sub in ["/kiwix", "/zim", "/Downloads"] {
                         write_zim_home_sub_into(&mut sub_buf, &u.name, sub);
-                        scan_ext4_dir_for_zim(vi, &sub_buf, &mut dir_buf, &mut path_buf, &mut found);
+                        scan_ext4_dir_for_zim(
+                            vi,
+                            &sub_buf,
+                            &mut dir_buf,
+                            &mut path_buf,
+                            &mut found,
+                        );
                     }
                 }
             }
@@ -1165,8 +1181,19 @@ fn scan_catalog() -> Vec<ZimArchiveInfo> {
             }
         }
     }
-    found.sort_unstable_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    found.sort_unstable_by_key(|z| core::cmp::Reverse(z.size_bytes));
     found
+}
+
+fn catalog_snapshot() -> Option<Arc<[ZimArchiveInfo]>> {
+    ZIM_CATALOG.lock().as_ref().map(Arc::clone)
+}
+
+fn catalog_clone_vec() -> Vec<ZimArchiveInfo> {
+    ZIM_CATALOG
+        .lock()
+        .as_deref()
+        .map_or_else(Vec::new, <[ZimArchiveInfo]>::to_vec)
 }
 
 fn store_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) {
@@ -1180,20 +1207,18 @@ fn store_catalog(found: Vec<ZimArchiveInfo>, force: bool, t0: u64) {
             ms
         );
     }
-    unsafe {
-        *(&raw mut ZIM_CATALOG) = found;
-        *(&raw mut ZIM_SCANNED) = true;
-        if force {
-            (*(&raw mut ZIM_ACTIVE)).clear();
-        }
+    let count = found.len();
+    *ZIM_CATALOG.lock() = Some(Arc::from(found));
+    ZIM_ARCHIVE_COUNT.store(count, Ordering::Release);
+    ZIM_SCANNED.store(true, Ordering::Release);
+    if force {
+        ZIM_ACTIVE.lock().clear();
     }
 }
 
 fn ensure_catalog_ready() {
-    unsafe {
-        if *(&raw const ZIM_SCANNED) {
-            return;
-        }
+    if ZIM_SCANNED.load(Ordering::Acquire) {
+        return;
     }
     let t0 = cpu::now_nanos();
     let found = scan_catalog();
@@ -1202,22 +1227,18 @@ fn ensure_catalog_ready() {
 
 /// Discovers all `.zim` Kiwix archives across mounted `ext4` (NVMe + SATA AHCI) and `ntfs` volumes.
 pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
-    unsafe {
-        if *(&raw const ZIM_SCANNED) && !force {
-            return (*(&raw const ZIM_CATALOG)).clone();
-        }
+    if ZIM_SCANNED.load(Ordering::Acquire) && !force {
+        return catalog_clone_vec();
     }
     let t0 = cpu::now_nanos();
     let found = scan_catalog();
     store_catalog(found, force, t0);
-    unsafe { (*(&raw const ZIM_CATALOG)).clone() }
+    catalog_clone_vec()
 }
 
 async fn ensure_catalog_later() {
-    unsafe {
-        if *(&raw const ZIM_SCANNED) {
-            return;
-        }
+    if ZIM_SCANNED.load(Ordering::Acquire) {
+        return;
     }
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
@@ -1228,16 +1249,16 @@ async fn ensure_catalog_later() {
 pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
     if !force {
         ensure_catalog_later().await;
-        return unsafe { (*(&raw const ZIM_CATALOG)).clone() };
+        return catalog_clone_vec();
     }
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
     store_catalog(found, true, t0);
-    unsafe { (*(&raw const ZIM_CATALOG)).clone() }
+    catalog_clone_vec()
 }
 
 pub fn archive_count() -> usize {
-    unsafe { (*(&raw const ZIM_CATALOG)).len() }
+    ZIM_ARCHIVE_COUNT.load(Ordering::Acquire)
 }
 
 #[inline]
@@ -1278,23 +1299,28 @@ fn with_open_zim<T>(
         let mut oz = OpenZim::open(&info.path, &info.filename)?;
         return f(&mut oz);
     }
-    unsafe {
-        let pool = &mut *(&raw mut ZIM_ACTIVE);
-        if let Some(pos) = pool.iter().position(|z| z.path == info.path) {
-            if pos + 1 < pool.len() {
-                pool[pos..].rotate_left(1);
-            }
-            let last = pool.len() - 1;
-            return f(&mut pool[last]);
+    let cached = {
+        let mut pool = ZIM_ACTIVE.lock();
+        pool.iter()
+            .position(|z| z.path == info.path)
+            .map(|pos| pool.remove(pos))
+    };
+    let mut oz = match cached {
+        Some(oz) => oz,
+        None => OpenZim::open(&info.path, &info.filename)?,
+    };
+    let res = f(&mut oz);
+    {
+        let mut pool = ZIM_ACTIVE.lock();
+        if let Some(pos) = pool.iter().position(|z| z.path == oz.path) {
+            pool.remove(pos);
         }
-        let oz = OpenZim::open(&info.path, &info.filename)?;
         if pool.len() >= 3 {
             pool.remove(0);
         }
         pool.push(oz);
-        let last = pool.len() - 1;
-        f(&mut pool[last])
     }
+    res
 }
 
 fn search_in_catalog(
@@ -1352,8 +1378,15 @@ pub fn search(
 ) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
     let t0 = cpu::now_nanos();
     ensure_catalog_ready();
-    let cat = unsafe { &*(&raw const ZIM_CATALOG) };
-    search_in_catalog(cat, query, archive, mode, limit, t0)
+    let cat = catalog_snapshot();
+    search_in_catalog(
+        cat.as_deref().unwrap_or(&[]),
+        query,
+        archive,
+        mode,
+        limit,
+        t0,
+    )
 }
 
 /// Cooperative zero-clone variant of [`search`] borrowing caller query and selector slices.
@@ -1366,8 +1399,15 @@ pub async fn search_later_borrowed(
     ensure_catalog_later().await;
     let t0 = cpu::now_nanos();
     crate::read_later::read_later(|| {
-        let cat = unsafe { &*(&raw const ZIM_CATALOG) };
-        search_in_catalog(cat, query, archive, mode, limit, t0)
+        let cat = catalog_snapshot();
+        search_in_catalog(
+            cat.as_deref().unwrap_or(&[]),
+            query,
+            archive,
+            mode,
+            limit,
+            t0,
+        )
     })
     .await
 }
@@ -1406,8 +1446,16 @@ pub fn read_article(
 ) -> Result<(ZimArticle, u64), String> {
     let t0 = cpu::now_nanos();
     ensure_catalog_ready();
-    let cat = unsafe { &*(&raw const ZIM_CATALOG) };
-    read_article_in_catalog(cat, archive, path, max_chars, offset, raw, t0)
+    let cat = catalog_snapshot();
+    read_article_in_catalog(
+        cat.as_deref().unwrap_or(&[]),
+        archive,
+        path,
+        max_chars,
+        offset,
+        raw,
+        t0,
+    )
 }
 
 /// Cooperative variant of [`read_article`] that keeps the desktop responsive while reading ZIM clusters.
@@ -1421,8 +1469,16 @@ pub async fn read_article_later(
     ensure_catalog_later().await;
     let t0 = cpu::now_nanos();
     crate::read_later::read_later(|| {
-        let cat = unsafe { &*(&raw const ZIM_CATALOG) };
-        read_article_in_catalog(cat, &archive, &path, max_chars, offset, raw, t0)
+        let cat = catalog_snapshot();
+        read_article_in_catalog(
+            cat.as_deref().unwrap_or(&[]),
+            &archive,
+            &path,
+            max_chars,
+            offset,
+            raw,
+            t0,
+        )
     })
     .await
 }

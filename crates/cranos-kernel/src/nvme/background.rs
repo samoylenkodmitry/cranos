@@ -22,22 +22,16 @@ const PAGE: usize = 4096;
 pub const WAIT: u64 = 5_000_000_000;
 pub(super) const COMMAND_LIMIT: u64 = 5_000_000_000;
 pub(super) const ADMIN_LIMIT: u64 = 2_000_000_000;
-/// Do not start a new admin command while an I/O command has waited longer than usual,
-/// so a slow or lost admin command cannot delay I/O recovery.
 const SLOW_IO_LIMIT: u64 = 500_000_000;
 const MAX_ADMIN_BYTES: usize = PAGE;
-/// A drive with a full write cache can need several seconds.
 const FLUSH_LIMIT: u64 = 10_000_000_000;
 static BUSY: AtomicBool = AtomicBool::new(false);
-/// The time of the next look at an idle controller or of the next recovery step.
 static NEXT_STEP: AtomicU64 = AtomicU64::new(0);
 
-/// A command failed outside of `poll`. The recovery starts in the next pass.
 pub(super) fn wake() {
     NEXT_STEP.store(0, Ordering::Release);
 }
 
-/// A command is on its way outside of the first queue.
 pub(super) fn set_busy() {
     BUSY.store(true, Ordering::Release);
 }
@@ -78,10 +72,16 @@ struct AdminCommand {
     reply: Reply,
 }
 
-/// The offset and the length cover whole sectors. The length fits into one command.
 pub(super) enum Request<'a> {
-    Read { offset: u64, len: usize },
-    Write { offset: u64, data: &'a [u8], flush: bool },
+    Read {
+        offset: u64,
+        len: usize,
+    },
+    Write {
+        offset: u64,
+        data: &'a [u8],
+        flush: bool,
+    },
     Flush,
 }
 
@@ -115,7 +115,11 @@ impl NvmeController {
                 let cmd = self.transfer_command(nsid, sector, lba(offset), len / sector, false)?;
                 (cmd, Operation::Read(len), COMMAND_LIMIT)
             }
-            Request::Write { offset, data, flush } => {
+            Request::Write {
+                offset,
+                data,
+                flush,
+            } => {
                 let count = data.len() / sector;
                 let cmd = self.transfer_command(nsid, sector, lba(offset), count, true)?;
                 unsafe {
@@ -166,10 +170,6 @@ impl NvmeController {
         Ok(())
     }
 
-    /// Existing synchronous clients can use the same controller. Finish
-    /// the outstanding command before they reuse the queue or DMA buffer.
-    /// Progress only owns a reply slot. It never reenters the application.
-    /// The desktop core waits here, so a slow flush of another user gives an error. It goes on.
     pub(super) fn prepare_sync(&mut self) -> Result<()> {
         let _wait = pass_time::disk_wait();
         while self.progress_io() {
@@ -198,8 +198,6 @@ impl NvmeController {
         self.recover()
     }
 
-    /// Waits bounded for any in-flight cooperative admin command before a synchronous caller
-    /// touches the admin queue or `admin_buf_phys`.
     #[allow(dead_code)] // Used by synchronous kernel admin callers outside host unit tests.
     pub(super) fn prepare_sync_admin(&mut self) -> Result<()> {
         let _wait = pass_time::disk_wait();
@@ -299,9 +297,6 @@ impl NvmeController {
     }
 }
 
-/// Only the desktop core calls this function. A cancelled recipient cannot
-/// delay later users of this controller. The driver still reaps its command.
-/// The recovery of a controller also advances here.
 pub(crate) fn poll() -> bool {
     let now = cpu::now_nanos();
     if !BUSY.load(Ordering::Acquire) && now < NEXT_STEP.load(Ordering::Acquire) {
@@ -310,7 +305,8 @@ pub(crate) fn poll() -> bool {
     let mut busy = false;
     let mut completed = false;
     let mut next = u64::MAX;
-    for controller in unsafe { &mut *(&raw mut NVME_CTRLS) } {
+    let ctrls = &raw mut NVME_CTRLS;
+    for controller in unsafe { &mut *ctrls } {
         completed |= controller.reap();
         busy |= controller.bulk.is_busy();
         let submitted_io = controller.background.command.is_some();
@@ -330,20 +326,20 @@ pub(crate) fn poll() -> bool {
     completed
 }
 
-/// A disk works on a command of this queue.
 pub(crate) fn is_busy() -> bool {
     BUSY.load(Ordering::Acquire)
 }
 
-/// The controller has no completion interrupt. Check fast transfers before
-/// sleeping for a full 4 ms timer interval. A slow device gets at most 50 us
-/// of idle polling per turn. A ready reply returns to the normal scheduler.
 pub(crate) fn ready_before_idle() -> bool {
     if !BUSY.load(Ordering::Acquire) {
         return false;
     }
     // A load of saved memory sends its next requests in the next pass.
-    if unsafe { &*(&raw const NVME_CTRLS) }.iter().any(|controller| controller.bulk.is_busy()) {
+    let ctrls = &raw const NVME_CTRLS;
+    if unsafe { &*ctrls }
+        .iter()
+        .any(|controller| controller.bulk.is_busy())
+    {
         return true;
     }
     let start = cpu::now_nanos();
@@ -359,8 +355,6 @@ pub(crate) fn ready_before_idle() -> bool {
     false
 }
 
-/// Runs one command and returns the data of a read. No poll waits on the device.
-/// A request waits for a short recovery. Each command and each wait has a bound.
 pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result<Vec<u8>> {
     let mut reply = Reply::default();
     let mut submitted = false;
@@ -386,7 +380,11 @@ pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result
                 let now = cpu::now_nanos();
                 let wait = controller.recovery.health() == Health::Recovering
                     && now < *limit.get_or_insert(now + WAIT);
-                return if wait { Poll::Pending } else { Poll::Ready(Err(error)) };
+                return if wait {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Err(error))
+                };
             }
             disk.check_at(controller.epoch())?;
             controller.begin_io(nsid, sector, &request, Arc::clone(&reply))?;
@@ -404,8 +402,6 @@ pub(super) async fn command(disk: &mut OpenDisk, request: Request<'_>) -> Result
     .await
 }
 
-/// The caller supplies page-aligned ranges on a dedicated volume. A flush follows each write.
-/// An async task may issue at most one command per poll.
 pub(crate) async fn transfer(
     disk: &OpenDisk,
     offset: usize,
@@ -418,28 +414,37 @@ pub(crate) async fn transfer(
     for (i, part) in data.chunks_mut(chunk).enumerate() {
         let offset = (offset + i * chunk) as u64;
         if write {
-            let request = Request::Write { offset, data: part, flush: true };
+            let request = Request::Write {
+                offset,
+                data: part,
+                flush: true,
+            };
             command(&mut disk, request).await?;
         } else {
-            let request = Request::Read { offset, len: part.len() };
+            let request = Request::Read {
+                offset,
+                len: part.len(),
+            };
             part.copy_from_slice(&command(&mut disk, request).await?);
         }
     }
     Ok(())
 }
 
-/// Runs one controller-level NVMe Admin `Get Log Page` command without blocking the desktop core.
 #[allow(dead_code)] // Used by kernel health queries and host driver tests.
 pub(super) async fn admin_log(ctrl_idx: usize, lid: u8, len: usize) -> Result<Vec<u8>> {
     let mut reply = Reply::default();
     let mut submitted = false;
     poll_fn(|_| {
         if !submitted {
-            let ctrls = unsafe { &mut *(&raw mut NVME_CTRLS) };
+            let ptr = &raw mut NVME_CTRLS;
+            let ctrls = unsafe { &mut *ptr };
             let Some(controller) = ctrls.get_mut(ctrl_idx) else {
                 return Poll::Ready(Err("invalid NVMe controller"));
             };
-            if controller.background.has_admin() || controller.background.io_is_slow(cpu::now_nanos()) {
+            if controller.background.has_admin()
+                || controller.background.io_is_slow(cpu::now_nanos())
+            {
                 return Poll::Pending;
             }
             if let Err(error) = controller.begin_admin_log(lid, len, Arc::clone(&reply)) {

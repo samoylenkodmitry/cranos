@@ -19,7 +19,6 @@ struct Frame {
     // VFS2 has no request ID. After a timeout the worker still owes one
     // SEND for its last RECV. No later RECV may overtake that reply.
     discard_reply: bool,
-    /// The service ended after its last reply. This happens right after an eject.
     ended: bool,
 }
 
@@ -54,7 +53,6 @@ impl RpcMailbox {
         self.state.store(RPC_STATE_IDLE, Ordering::Release);
     }
 
-    /// The service has ended. The caller still gets a reply that is here.
     pub(super) fn abort(&self, generation: u64) {
         let mut frame = self.frame.lock();
         if frame.generation != generation {
@@ -72,7 +70,11 @@ impl RpcMailbox {
 
     pub(super) fn submit(&self, generation: u64, op: u16, data: VfsMessage) -> Result<(), i16> {
         let mut frame = self.frame.lock();
-        if !rpc_can_submit(frame.generation, generation, self.state.load(Ordering::Relaxed)) {
+        if !rpc_can_submit(
+            frame.generation,
+            generation,
+            self.state.load(Ordering::Relaxed),
+        ) {
             return Err(STATUS_EIO);
         }
         frame.op = op;
@@ -80,13 +82,10 @@ impl RpcMailbox {
         // The sender checks SERVICE_POLLING next. The sleeping vCPU clears
         // that flag before its final pending() check. Order both pairs so
         // at least one CPU observes the other CPU's store.
-        self.state
-            .store(RPC_STATE_REQUEST_READY, Ordering::SeqCst);
+        self.state.store(RPC_STATE_REQUEST_READY, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Hands the waiting request to `deliver`. A failed delivery leaves the request in place, so the
-    /// worker gets it again at its next receive.
     pub(super) fn receive<T, E>(
         &self,
         deliver: impl FnOnce(u16, &VfsMessage) -> Result<T, E>,
@@ -107,8 +106,6 @@ impl RpcMailbox {
         Ok(Some(delivered))
     }
 
-    /// The service advances to its next receive after a SEND without a usable
-    /// reply. Such a SEND consumes the outstanding reply too.
     pub(super) fn complete(&self, reply: Option<(u16, VfsMessage)>) -> bool {
         let mut frame = self.frame.lock();
         if core::mem::take(&mut frame.discard_reply) {
@@ -122,8 +119,6 @@ impl RpcMailbox {
         frame.data.is_some()
     }
 
-    /// A published reply wins a concurrent timeout. A stopped session stays
-    /// aborted until a new storage VM starts.
     pub(super) fn poll(&self, generation: u64, expired: bool) -> Option<Result<VfsMessage, i16>> {
         let state = self.state.load(Ordering::Acquire);
         if rpc_poll_should_wait(state, expired) {

@@ -12,35 +12,33 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use cranos_runtime::app_config_bridge_hotpath::is_ignored_program_files_dir;
-use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
-    extract_steam_acf_fields_into, native_builtin_app_id,
-};
-use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{
-    CopyInlineList, str_equals_joined2,
-};
-use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
-    parse_steam_manifest_app_id, pick_best_program_files_exe, pick_best_steam_exe,
-    probe_windows_vm_images, push_unique_str, write_dedicated_windows_label_into,
-    write_discovered_container_label_into,
-};
-use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
-    StackOrSpillList, normalize_win_image_path_into, resolve_sorted_image_program_labels,
-    trim_string_in_place,
-};
-use cranos_runtime::ui_apps_drvhost_hotpath::{
-    write_friendly_program_label_into, write_joined2_into, write_launching_in_profile_into,
-    write_minimal_steam_launch_env_into, write_ntfs_subpath_into, write_prefixed_str_into,
-    write_prefixed_u64_into, write_steam_game_dir_into, write_suffixed_str_into,
-    write_wrapped_str_into,
-};
 use cranos_runtime::app_model::{
     AppBackend, AppRecord, AppSource, ContainerProfile, ContainerTarget, DEFAULT_WIN11_IMAGE_PATH,
     LinuxIds, ResolvedLinuxPlacement, apply_saved_app_overrides, install_target,
     is_windows_vm_profile, matches_linux_install, resolve_linux_placement,
     resolve_windows_placement, resolve_wine_placement, sanitize_id, synthesize_linux_catalog,
 };
+use cranos_runtime::kernel_app_reg_launch_zim_dev_hotpath::{
+    extract_steam_acf_fields_into, native_builtin_app_id,
+};
+use cranos_runtime::kernel_desktop_reg_wififw_hotpath::{
+    parse_steam_manifest_app_id, pick_best_program_files_exe, pick_best_steam_exe,
+    probe_windows_vm_images, push_unique_str, write_dedicated_windows_label_into,
+    write_discovered_container_label_into,
+};
+use cranos_runtime::kernel_pass4_reg_inst_zim_host_hotpath::{CopyInlineList, str_equals_joined2};
+use cranos_runtime::kernel_ui_registry_launcher_hotpath::{
+    StackOrSpillList, normalize_win_image_path_into, resolve_sorted_image_program_labels,
+    trim_string_in_place,
+};
 use cranos_runtime::program_types::ProgramTypes;
 use cranos_runtime::system_config::BuiltinBootApp;
+use cranos_runtime::ui_apps_drvhost_hotpath::{
+    write_friendly_program_label_into, write_joined2_into, write_launching_in_profile_into,
+    write_minimal_steam_launch_env_into, write_ntfs_subpath_into, write_prefixed_str_into,
+    write_prefixed_u64_into, write_steam_game_dir_into, write_suffixed_str_into,
+    write_wrapped_str_into,
+};
 use cranos_runtime::win_lifecycle::{WindowsReuseDecision, check_running_windows_reuse};
 
 use crate::desktop::AppId;
@@ -51,12 +49,9 @@ use crate::{ext4, live_window, ntfs, system_config, tools, vr_games};
 /// What the disks have for the list of programs.
 #[derive(Clone, Debug)]
 pub struct Found {
-    /// The images that a person copied to the disk.
     images: Vec<ext4::DiscoveredContainerImage>,
-    /// The other images of the catalog. The App Installer has its own folder.
     installed: Vec<ext4::DiscoveredContainerImage>,
     windows_apps: Vec<AppRecord>,
-    /// Images of a managed Windows that CranOS can read.
     windows_images: Vec<String>,
     has_firmware: bool,
 }
@@ -134,7 +129,10 @@ fn has_ovmf_firmware() -> bool {
     crate::svm_uefi::resolve_default_firmware_path().is_some()
 }
 
-fn has_any_managed_windows_image(profiles: &[ContainerProfile], readable: &mut dyn FnMut(&str) -> bool) -> bool {
+fn has_any_managed_windows_image(
+    profiles: &[ContainerProfile],
+    readable: &mut dyn FnMut(&str) -> bool,
+) -> bool {
     let mut path = String::with_capacity(48);
     for prof in profiles {
         if is_windows_vm_profile(prof) {
@@ -168,11 +166,6 @@ fn is_readable(image: &str) -> bool {
     ext4::OpenFile::open(image).is_ok()
 }
 
-/// Resolves a compatible **shared** managed Windows 11 profile for default guest apps:
-/// 1. First existing saved `shared && is_windows_vm_profile` whose image is readable.
-/// 2. Otherwise the default `vol0:/cranos/win11.img` under a fresh, non-colliding shared profile ID
-///    (never reusing a stale or non-Windows `"win11_shared"` entry).
-/// Never probes physical host NVMe disks and never binds shared default apps to a dedicated image.
 fn managed_shared_windows_profile_source(
     profiles: &[ContainerProfile],
     readable: &mut dyn FnMut(&str) -> bool,
@@ -245,7 +238,10 @@ fn discover_windows_apps() -> Vec<AppRecord> {
             let Some(app_id) = parse_steam_manifest_app_id(&ent.name) else {
                 continue;
             };
-            if apps.iter().any(|a| a.steam_app_id.as_deref() == Some(app_id)) {
+            if apps
+                .iter()
+                .any(|a| a.steam_app_id.as_deref() == Some(app_id))
+            {
                 continue;
             }
             write_joined2_into(&mut path_buf, &steamapps, "/", &ent.name);
@@ -355,9 +351,24 @@ fn is_internal_container_program(prog: &str) -> bool {
         .any(|app| app.id.eq_ignore_ascii_case(prog))
 }
 
+fn discover_container_pairs(target: &ContainerTarget) -> Vec<(String, Vec<String>)> {
+    if matches!(target, ContainerTarget::Assigned(_)) {
+        return Vec::new();
+    }
+    let found = ext4::discover_container_images();
+    let mut out = Vec::with_capacity(found.len());
+    for img in found {
+        out.push((img.image, img.programs));
+    }
+    out
+}
+
 impl Found {
     pub fn all_images(&self) -> Vec<ext4::DiscoveredContainerImage> {
-        self.images.iter().chain(&self.installed).cloned().collect()
+        let mut out = Vec::with_capacity(self.images.len() + self.installed.len());
+        out.extend_from_slice(&self.images);
+        out.extend_from_slice(&self.installed);
+        out
     }
 }
 
@@ -368,9 +379,7 @@ pub fn find() -> Found {
     let mut installed_names = CopyInlineList::<&str, 16>::new("");
     for entry in catalog.iter() {
         let img = entry.image();
-        if images.iter().all(|found| found.image != img)
-            && !installed_names.iter().any(|&seen| seen == img)
-        {
+        if images.iter().all(|found| found.image != img) && !installed_names.contains(&img) {
             installed_names.push(img);
         }
     }
@@ -418,8 +427,6 @@ pub fn refresh() {
     crate::disk_look::start();
 }
 
-/// Merges the programs of CranOS, of the catalog, of the images and of Windows with the saved choices
-/// of the person.
 fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache {
     let catalog = live_window::catalog();
     let cfg = system_config::snapshot();
@@ -437,8 +444,16 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
 
     // Auto-discover real programs inside configured or user-installed (`pkg_*`) `vol0:/cranos/*.img`
     // images while skipping unconfigured historical/test images and already-configured duplicates.
-    let pt_cap = found.images.iter().map(|i| i.program_types.len()).sum::<usize>()
-        + found.installed.iter().map(|i| i.program_types.len()).sum::<usize>();
+    let pt_cap = found
+        .images
+        .iter()
+        .map(|i| i.program_types.len())
+        .sum::<usize>()
+        + found
+            .installed
+            .iter()
+            .map(|i| i.program_types.len())
+            .sum::<usize>();
     let mut program_types = Vec::with_capacity(pt_cap);
     let mut prof_scratch = String::with_capacity(48);
     for img in &found.images {
@@ -454,11 +469,8 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
                 let default_prof_id = sanitize_id(&prof_scratch);
                 let mut label = String::with_capacity(img.image.len().max(13) + 10);
                 write_discovered_container_label_into(&mut label, &img.image);
-                let mut prof = ContainerProfile::new_default(
-                    default_prof_id,
-                    label,
-                    img.image.clone(),
-                );
+                let mut prof =
+                    ContainerProfile::new_default(default_prof_id, label, img.image.clone());
                 prof.audio = img.has_audio;
                 prof.vfs_ro = img.has_vfs_ro;
                 prof.render = if img.has_venus_core {
@@ -513,7 +525,9 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
     // Register explicit shared managed Windows 11 profile + built-in guest programs ONLY when a
     // compatible shared managed Windows image exists on storage (never physical host disks, and
     // never binding both default guest programs onto a dedicated profile or stale profile ID).
-    if let Some((prof_id, img_path, needs_insert)) = managed_shared_windows_profile_source(&profiles, readable) {
+    if let Some((prof_id, img_path, needs_insert)) =
+        managed_shared_windows_profile_source(&profiles, readable)
+    {
         if needs_insert {
             let mut prof = ContainerProfile::new_default(
                 prof_id.clone(),
@@ -561,13 +575,23 @@ fn list(found: &Found, readable: &mut dyn FnMut(&str) -> bool) -> RegistryCache 
 
     apply_saved_app_overrides(&mut merged_apps, cfg.apps);
 
-    let win11_vm_available = found.has_firmware && has_any_managed_windows_image(&profiles, readable);
-    program_types.extend(found.installed.iter().flat_map(|img| img.program_types.iter().cloned()));
-    RegistryCache { found: None, profiles, apps: merged_apps, win11_vm_available, program_types }
+    let win11_vm_available =
+        found.has_firmware && has_any_managed_windows_image(&profiles, readable);
+    program_types.extend(
+        found
+            .installed
+            .iter()
+            .flat_map(|img| img.program_types.iter().cloned()),
+    );
+    RegistryCache {
+        found: None,
+        profiles,
+        apps: merged_apps,
+        win11_vm_available,
+        program_types,
+    }
 }
 
-/// The desktop looks at the disks after its start. A use before the end of this look reads the disks at
-/// once. A reader beside the desktop has no answers for this scan and gets an empty list.
 fn look_first() {
     if CACHE.lock().found.is_none() && !crate::read_later::is_reading() {
         show(find());
@@ -599,7 +623,11 @@ pub fn find_linux_install_app(image: &str, program: &str) -> Option<AppRecord> {
 
 /// Tells whether the last look found a program that does not belong to CranOS.
 pub fn has_installed_programs() -> bool {
-    CACHE.lock().apps.iter().any(|app| app.backend != AppBackend::Native)
+    CACHE
+        .lock()
+        .apps
+        .iter()
+        .any(|app| app.backend != AppBackend::Native)
 }
 
 /// Returns what the packages say about the files of the installed programs. The last look at the
@@ -679,7 +707,11 @@ fn launch_error(label: &str, stage: &str, raw: &str) -> String {
     cranos_runtime::user_message::app_launch_failure(label, raw)
 }
 
-fn resolve_windows_label(app_label: &str, placement: &cranos_runtime::app_model::ResolvedWindowsPlacement, profiles: &[ContainerProfile]) -> String {
+fn resolve_windows_label(
+    app_label: &str,
+    placement: &cranos_runtime::app_model::ResolvedWindowsPlacement,
+    profiles: &[ContainerProfile],
+) -> String {
     if placement.shared {
         profiles
             .iter()
@@ -688,7 +720,8 @@ fn resolve_windows_label(app_label: &str, placement: &cranos_runtime::app_model:
             .filter(|label| !label.trim().is_empty())
             .unwrap_or_else(|| String::from("Shared Windows"))
     } else {
-        let sanitized = cranos_runtime::win_lifecycle::sanitize_host_label(app_label, 14, "Windows");
+        let sanitized =
+            cranos_runtime::win_lifecycle::sanitize_host_label(app_label, 14, "Windows");
         let mut out = String::with_capacity(10 + sanitized.len());
         write_dedicated_windows_label_into(&mut out, &sanitized);
         out
@@ -738,7 +771,11 @@ pub fn first_windows_container() -> Option<crate::svm_uefi::UefiVmLaunchConfig> 
         if !c.win11_vm_available {
             return None;
         }
-        for app in c.apps.iter().filter(|app| app.backend == AppBackend::Windows11Vm) {
+        for app in c
+            .apps
+            .iter()
+            .filter(|app| app.backend == AppBackend::Windows11Vm)
+        {
             let Ok(placement) = resolve_windows_placement(app, &c.profiles) else {
                 continue;
             };
@@ -789,7 +826,8 @@ pub fn launch_app(
         Win11 {
             label: String,
             command: String,
-            placement: Result<(cranos_runtime::app_model::ResolvedWindowsPlacement, String), String>,
+            placement:
+                Result<(cranos_runtime::app_model::ResolvedWindowsPlacement, String), String>,
         },
         Linux {
             app: AppRecord,
@@ -858,16 +896,26 @@ pub fn launch_app(
             let (resolved, host_label) = placement?;
             let container = windows_launch_config(&label, resolved, host_label)?;
             // The Windows of a preparation takes no program. Its copy does.
-            let active = (!crate::svm_uefi::is_preparing()).then(crate::svm_uefi::active_backing_mode).flatten();
-            let requested = container.backing_override.as_ref().ok_or("the program has no Windows")?;
+            let active = (!crate::svm_uefi::is_preparing())
+                .then(crate::svm_uefi::active_backing_mode)
+                .flatten();
+            let requested = container
+                .backing_override
+                .as_ref()
+                .ok_or("the program has no Windows")?;
             let mut exe_path = command;
             trim_string_in_place(&mut exe_path);
             let running = check_running_windows_reuse(active.as_ref(), requested)?;
             if running == WindowsReuseDecision::ColdStart {
                 if !detect_win11_vm_available() {
-                    return Err(launch_error(&label, "blocked", "OVMF.fd not found in /cranos/OVMF.fd"));
+                    return Err(launch_error(
+                        &label,
+                        "blocked",
+                        "OVMF.fd not found in /cranos/OVMF.fd",
+                    ));
                 }
-                live_window::place_for_guest().map_err(|why| launch_error(&label, "blocked", why))?;
+                live_window::place_for_guest()
+                    .map_err(|why| launch_error(&label, "blocked", why))?;
             }
             crate::svm_uefi::windows_base::open(container)?;
             let mut msg = String::with_capacity(8 + label.len());
@@ -891,15 +939,7 @@ pub fn launch_app(
                 return vr_games::launch_vr_game(sid, false);
             }
             let catalog = live_window::catalog();
-            let discovered: Vec<(String, Vec<String>)> =
-                if matches!(app.container_target, ContainerTarget::Assigned(_)) {
-                    Vec::new()
-                } else {
-                    ext4::discover_container_images()
-                        .into_iter()
-                        .map(|img| (img.image, img.programs))
-                        .collect()
-                };
+            let discovered = discover_container_pairs(&app.container_target);
             let placement = resolve_wine_placement(&app, &profiles, &catalog, &discovered)?;
             let payload = if app.steam_app_id.is_some() {
                 open_file.or_else(|| {
@@ -955,15 +995,7 @@ pub fn launch_app(
         }
         LaunchPlan::Linux { app, profiles } => {
             let catalog = live_window::catalog();
-            let discovered: Vec<(String, Vec<String>)> =
-                if matches!(app.container_target, ContainerTarget::Assigned(_)) {
-                    Vec::new()
-                } else {
-                    ext4::discover_container_images()
-                        .into_iter()
-                        .map(|img| (img.image, img.programs))
-                        .collect()
-                };
+            let discovered = discover_container_pairs(&app.container_target);
             let placement = resolve_linux_placement(&app, &profiles, &catalog, &discovered)?;
             match placement {
                 ResolvedLinuxPlacement::CatalogEntry {
@@ -994,7 +1026,9 @@ pub fn launch_app(
                         )
                         .or_else(|| {
                             saved
-                                .then(|| crate::zygote_bridge::find_home_host(&catalog[catalog_index]))
+                                .then(|| {
+                                    crate::zygote_bridge::find_home_host(&catalog[catalog_index])
+                                })
                                 .flatten()
                                 .filter(|&(_, running)| running)
                                 .map(|(host, _)| host)

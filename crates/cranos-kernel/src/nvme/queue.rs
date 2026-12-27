@@ -47,20 +47,18 @@ impl NvmeCmd {
 
 type NvmeCqe = [u32; 4];
 
-/// One answer of the drive. The memory of its command has no other owner after it.
 pub(super) struct Completion {
     pub(super) cid: u16,
-    /// The number of the submission queue.
     pub(super) queue: u16,
     pub(super) result: Result<u32, &'static str>,
 }
 
-/// The controller has no namespace with the number of the command.
 pub(super) const NO_NAMESPACE: &str = NVME_NO_NAMESPACE_ERR;
 
-/// The controller publishes an entry with its phase bit. A volatile read of
-/// the whole entry can fetch an old result before it sees the new phase.
-pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -> Option<Completion> {
+pub(super) fn read_completion(
+    phase: bool,
+    mut word: impl FnMut(usize) -> u32,
+) -> Option<Completion> {
     let status = word(3);
     if !nvme_cqe_phase_matches(status, phase) {
         return None;
@@ -78,7 +76,6 @@ pub(super) fn read_completion(phase: bool, mut word: impl FnMut(usize) -> u32) -
 }
 
 pub(super) struct NvmeQueue {
-    /// The queue accepts no new command while this field has a value.
     fault: Option<Fault>,
     ids: CommandIds,
     sq_phys: u64,
@@ -105,18 +102,14 @@ impl NvmeQueue {
         }
     }
 
-    /// The caller stops its wait. The controller can still use the DMA memory.
-    /// The late reply never reaches a new caller.
     pub(super) fn abandon(&mut self, cid: u16) {
         self.fault = Some(Fault::Timeout(cid));
     }
 
-    /// Only a controller reset brings this queue back.
     pub(super) fn retire(&mut self) {
         self.fault = Some(Fault::Broken);
     }
 
-    /// The drive has answered all commands, also the lost one.
     pub(super) fn settle(&mut self) {
         if matches!(self.fault, Some(Fault::Timeout(_))) {
             self.fault = None;
@@ -147,8 +140,6 @@ impl NvmeQueue {
         }
     }
 
-    /// The controller must be unable to read or write memory at this point.
-    /// Command identifiers continue. An old completion matches no new command.
     pub(super) fn reset(&mut self) {
         unsafe {
             core::ptr::write_bytes(self.sq_phys as *mut NvmeCmd, 0, Q_DEPTH);
@@ -164,8 +155,11 @@ impl NvmeQueue {
         self.submit_beside(cmd, |_| false)
     }
 
-    /// Like [`Self::submit`], for a queue with several commands. `is_taken` names the numbers in use.
-    pub(super) fn submit_beside(&mut self, mut cmd: NvmeCmd, is_taken: impl Fn(u16) -> bool) -> u16 {
+    pub(super) fn submit_beside(
+        &mut self,
+        mut cmd: NvmeCmd,
+        is_taken: impl Fn(u16) -> bool,
+    ) -> u16 {
         debug_assert!(self.fault.is_none());
         let mut cid = self.ids.next();
         while is_taken(cid) {
@@ -186,7 +180,6 @@ impl NvmeQueue {
         cid
     }
 
-    /// The only outstanding command must have this number.
     pub(super) fn completion(&mut self, cid: u16) -> Option<Result<u32, &'static str>> {
         let done = self.next_completion()?;
         if done.cid != cid {

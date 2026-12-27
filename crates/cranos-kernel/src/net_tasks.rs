@@ -75,7 +75,6 @@ pub struct NetTasks {
     sntp: NetTaskSlot<SntpOutcome>,
     sntp_schedule: SntpSchedule,
     sntp_cfg_loaded: bool,
-    /// The time servers from `net.cfg`. An empty list means that the person wants none.
     sntp_cfg: Option<Vec<NtpTarget>>,
 }
 
@@ -125,7 +124,7 @@ impl NetTasks {
             Ok(Some((search_gen, query))) => {
                 shared.borrow_mut().notify();
                 self.installer_search.start(async move {
-                    let (hits, errors) = app_installer::fetch_packages_async(query.clone()).await;
+                    let (hits, errors) = app_installer::fetch_packages_async(&query).await;
                     InstallerSearchOutcome {
                         search_gen,
                         query,
@@ -256,7 +255,7 @@ impl NetTasks {
         }
         let query = raw_query;
         let spawned = self.http_jobs.spawn((conn_idx, token), async move {
-            let (hits, errors) = app_installer::fetch_packages_async(query.clone()).await;
+            let (hits, errors) = app_installer::fetch_packages_async(&query).await;
             HttpJobOutcome::AppSearch {
                 query,
                 hits,
@@ -508,7 +507,6 @@ fn format_ntp_host(host: &str, port: u16) -> String {
     out
 }
 
-/// The server of the local network, then the public ones.
 fn default_time_servers() -> Vec<NtpTarget> {
     let local = net::dhcp_ntp_server();
     let mut out = Vec::with_capacity(usize::from(local.is_some()) + sntp::DEFAULT_SERVERS.len());
@@ -521,7 +519,6 @@ fn default_time_servers() -> Vec<NtpTarget> {
     out
 }
 
-/// Asks the servers in their order until an answer counts. [`Judge`] says when.
 async fn run_sntp_sync_async(servers: Vec<NtpTarget>, mut judge: Judge) -> SntpOutcome {
     let mut last_err = String::new();
     for i in 0..servers.len() {

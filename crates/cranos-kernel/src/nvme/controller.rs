@@ -1,6 +1,6 @@
 //! One controller: its registers, its DMA memory and the hardware steps of its recovery.
-use super::queue::{NO_NAMESPACE, NvmeCmd, NvmeQueue, Q_DEPTH};
 use super::bulk::{self, Bulk};
+use super::queue::{NO_NAMESPACE, NvmeCmd, NvmeQueue, Q_DEPTH};
 use super::{background, cpu, kprintln, log, pci_read32, pci_write32, rd32, wr32, wr64};
 use cranos_runtime::kernel_policy_endpoints_hotpath::{
     nvme_identity_matches, nvme_identity_slices, nvme_namespace_geometry,
@@ -34,27 +34,20 @@ pub(super) struct NvmeController {
     pub(super) bulk: Bulk,
     pub(super) prp_list_phys: u64,
     pub(super) bounce_phys: u64,
-    /// Identifier, sector size and number of sectors.
     pub(super) namespaces: Vec<(u32, usize, u64)>,
     pub(super) recovery: Recovery,
     ready_limit_ms: u64,
     pci: PciState,
     setup: SetupProgress,
-    /// The time of the next look at the status register.
     next_check: u64,
-    /// The time of the last command in the first queue.
     used: u64,
-    /// The first queue waits for an answer since this time. A lost command counts until the controller works
-    /// again.
     waits_since: Option<u64>,
 }
 
-/// Values of the firmware. A device that comes back has lost them.
 struct PciState {
     id: u32,
     command: u32,
     bar: [u32; 2],
-    /// Offset and value of the PCIe device control register. It holds the payload size limits.
     device_control: Option<(u8, u32)>,
 }
 
@@ -62,7 +55,11 @@ impl PciState {
     fn read((bus, dev, func): (u8, u8, u8)) -> Self {
         let read = |at| pci_read32(bus, dev, func, at);
         let mut device_control = None;
-        let mut at = if read(COMMAND) & (1 << 20) != 0 { read(0x34) as u8 & !3 } else { 0 };
+        let mut at = if read(COMMAND) & (1 << 20) != 0 {
+            read(0x34) as u8 & !3
+        } else {
+            0
+        };
         for _ in 0..48 {
             if at < 0x40 {
                 break;
@@ -89,7 +86,6 @@ struct SetupProgress {
     cid: Option<u16>,
 }
 
-/// The steps before the first namespace.
 pub(super) const IDENTIFY: usize = 0;
 pub(super) const QUEUE_COUNT: usize = 1;
 pub(super) const COMPLETION_QUEUE: usize = 2;
@@ -98,28 +94,29 @@ pub(super) const BULK_COMPLETIONS: usize = 4;
 pub(super) const BULK_SUBMISSIONS: usize = 5;
 const NAMESPACES: usize = 6;
 
-/// Serial number and model from an Identify Controller reply.
 pub(super) fn identity(reply: &[u8]) -> (String, String) {
     let (serial, model) = nvme_identity_slices(reply);
     (String::from(serial), String::from(model))
 }
 
-/// Sector size and number of sectors from an Identify Namespace reply.
 pub(super) fn geometry(reply: &[u8]) -> Option<(usize, u64)> {
     nvme_namespace_geometry(reply)
 }
 
-/// Reads the answer to an Identify Namespace command at the power-on. `None`: no namespace has this number.
 pub(super) fn namespace(answer: Result<u32>, reply: &[u8]) -> Result<Option<(usize, u64)>> {
     match answer {
         Err(NO_NAMESPACE) => Ok(None),
         Err(why) => Err(why),
         Ok(_) if reply[..8] == [0; 8] => Ok(None),
-        Ok(_) => geometry(reply).map(Some).ok_or("a namespace has a sector size without support"),
+        Ok(_) => geometry(reply)
+            .map(Some)
+            .ok_or("a namespace has a sector size without support"),
     }
 }
 
 impl NvmeController {
+    // Caller in `nvme.rs` passes the 8 hardware init arguments directly.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         pci_loc: (u8, u8, u8),
         bar0: u64,
@@ -190,7 +187,6 @@ impl NvmeController {
         cmd
     }
 
-    /// Looks at the answer to a step for the second queue. A controller can work without this queue.
     pub(super) fn check_second_queue(&mut self, step: usize, result: Result<u32>) {
         // Each half of the answer holds the last number of its queues, from zero.
         let granted = match step {
@@ -199,12 +195,13 @@ impl NvmeController {
         };
         if self.bulk.works && !granted {
             let (bus, dev, func) = self.pci_loc;
-            kprintln!("[nvme] {bus:02x}:{dev:02x}.{func} has no second queue, so the store reads one piece at a time");
+            kprintln!(
+                "[nvme] {bus:02x}:{dev:02x}.{func} has no second queue, so the store reads one piece at a time"
+            );
             self.bulk.works = false;
         }
     }
 
-    /// The disk in the slot must be the known one.
     fn check_setup(&mut self, step: usize, result: Result<u32>) -> Result<()> {
         match step {
             QUEUE_COUNT | BULK_COMPLETIONS | BULK_SUBMISSIONS => {
@@ -221,15 +218,17 @@ impl NvmeController {
                 geometry(self.admin_reply()) == Some((sector, count))
             }
         };
-        if same { Ok(()) } else { Err("another disk is in the slot") }
+        if same {
+            Ok(())
+        } else {
+            Err("another disk is in the slot")
+        }
     }
 
-    /// The controller accepts commands and reports no fatal error.
     pub(super) fn is_working(&mut self) -> bool {
         matches!(self.status(), Some(status) if status & (READY | FATAL) == READY)
     }
 
-    /// Admin commands change no recovery state. They wait for a working controller.
     pub(super) fn admin_ready(&mut self) -> bool {
         self.recovery.is_ready()
             && !self.is_recovering()
@@ -241,8 +240,6 @@ impl NvmeController {
         self.recovery.epoch()
     }
 
-    /// Checks the status register while a command is in flight. The caller asks in each poll. Most
-    /// calls read no register.
     pub(super) fn stopped_during_command(&mut self, now: u64) -> bool {
         if now < self.next_check {
             return false;
@@ -257,28 +254,24 @@ impl NvmeController {
         self.waits_since.get_or_insert(now);
     }
 
-    /// The first queue got an answer.
     pub(super) fn answered(&mut self) {
         self.recovery.answered();
         self.waits_since = None;
     }
 
-    /// The disk gives no answer for a longer time than a slow one needs.
     pub(super) fn is_silent(&self) -> bool {
-        self.waits_since.is_some_and(|since| cpu::now_nanos() >= since + SILENCE)
+        self.waits_since
+            .is_some_and(|since| cpu::now_nanos() >= since + SILENCE)
     }
 
-    /// The first queue got a command in this time, or it still works on one.
     pub(super) fn others_work(&self, time: u64) -> bool {
         self.background.has_command() || self.used != 0 && cpu::now_nanos() < self.used + time
     }
 
-    /// The same for a command in another queue. It does not delay the check for the first queue.
     pub(super) fn command_started_beside(&mut self, now: u64) {
         self.next_check = self.next_check.min(now + SECOND / 100);
     }
 
-    /// Resets software recovery state after a synchronous S3 resume brought the controller back up.
     pub(super) fn mark_resumed(&mut self, ready_limit_ms: u64) {
         self.recovery = Recovery::new(ready_limit_ms);
         self.waits_since = None;
@@ -290,12 +283,10 @@ impl NvmeController {
         self.ready_limit_ms
     }
 
-    /// Forces the next `recover()` step to re-check controller status immediately.
     pub(super) fn check_now(&mut self) {
         self.next_check = 0;
     }
 
-    /// A queue lost a command or got a wrong answer. The recovery has not started yet.
     pub(super) fn has_fault(&self) -> bool {
         self.io_q.fault().or(self.bulk.queue.fault()).is_some()
     }
@@ -309,7 +300,6 @@ impl NvmeController {
         }
     }
 
-    /// The controller takes a command for the second queue now.
     pub(super) fn accepts(&self) -> Result<()> {
         self.state()?;
         match self.recovery.is_ready() && !self.has_fault() {
@@ -318,7 +308,6 @@ impl NvmeController {
         }
     }
 
-    /// Advances the recovery by one step. No call waits. The first queue may have no command in flight.
     pub(super) fn recover(&mut self) -> Result<()> {
         let now = cpu::now_nanos();
         let mut recovery = core::mem::take(&mut self.recovery);
@@ -329,7 +318,11 @@ impl NvmeController {
             fault.and_then(|fault| recovery.fault(now, fault, self))
         } else if now >= self.next_check {
             self.next_check = now + SECOND;
-            if self.is_working() { None } else { recovery.fault(now, Fault::Broken, self) }
+            if self.is_working() {
+                None
+            } else {
+                recovery.fault(now, Fault::Broken, self)
+            }
         } else {
             None
         };
@@ -357,7 +350,6 @@ impl NvmeController {
         }
     }
 
-    /// The time of the next useful call to `recover`.
     pub(super) fn next_step(&self, now: u64) -> u64 {
         if self.recovery.is_ready() {
             self.next_check
@@ -396,7 +388,11 @@ impl Controller for NvmeController {
             return false;
         }
         let mut cmd = NvmeCmd::ZERO;
-        let queue = if self.io_q.fault().is_some() { 1 } else { bulk::QUEUE as u32 };
+        let queue = if self.io_q.fault().is_some() {
+            1
+        } else {
+            bulk::QUEUE as u32
+        };
         (cmd.cdw0, cmd.cdw10) = (0x08, (cid as u32) << 16 | queue);
         // Nobody waits for the reply. The queue drops it.
         let abort = self.admin_q.submit(cmd);
@@ -431,7 +427,10 @@ impl Controller for NvmeController {
         self.setup = SetupProgress::default();
         self.set_config(COMMAND, self.pci.command | BUS_MASTER);
         let (submissions, completions) = self.admin_q.rings();
-        wr32(self.bar0 + 0x24, (((Q_DEPTH - 1) as u32) << 16) | (Q_DEPTH - 1) as u32);
+        wr32(
+            self.bar0 + 0x24,
+            (((Q_DEPTH - 1) as u32) << 16) | (Q_DEPTH - 1) as u32,
+        );
         wr64(self.bar0 + 0x28, submissions);
         wr64(self.bar0 + 0x30, completions);
         // Pages of 4 KiB, submission entries of 64 bytes, completion entries of 16 bytes.

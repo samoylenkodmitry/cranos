@@ -129,21 +129,18 @@ impl FakeStorage {
                     fs: FsKind::Ext4,
                     access: Access::Write,
                     mounted: true,
-                    hiberfile: Hiberfile::Missing,
                 },
                 Volume {
                     name: String::from("vol1"),
                     fs: FsKind::Ext4,
                     access: Access::Write,
                     mounted: true,
-                    hiberfile: Hiberfile::Missing,
                 },
                 Volume {
                     name: String::from("exfat0"),
                     fs: FsKind::Exfat,
                     access: Access::Write,
                     mounted: true,
-                    hiberfile: Hiberfile::Missing,
                 },
             ],
             claims: Mutex::new(Vec::new()),
@@ -336,6 +333,10 @@ impl Storage for FakeStorage {
 
     fn volumes(&self) -> Vec<Volume> {
         self.volumes.clone()
+    }
+
+    async fn hiberfile(&self, _: &str) -> Hiberfile {
+        Hiberfile::Missing
     }
 
     fn claims(&self) -> Vec<Claim> {

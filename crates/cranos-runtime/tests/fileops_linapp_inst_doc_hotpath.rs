@@ -135,6 +135,10 @@ impl Storage for MockSurveyStorage {
         self.volumes.clone()
     }
 
+    async fn hiberfile(&self, _: &str) -> Hiberfile {
+        Hiberfile::Missing
+    }
+
     fn claims(&self) -> Vec<Claim> {
         self.claims.clone()
     }
@@ -161,14 +165,12 @@ fn make_survey() -> (Survey, Vec<Claim>) {
                 fs: FsKind::Ext4,
                 access: Access::Write,
                 mounted: true,
-                hiberfile: Hiberfile::Missing,
             },
             Volume {
                 name: String::from("vol0"),
                 fs: FsKind::Ext4,
                 access: Access::Write,
                 mounted: true,
-                hiberfile: Hiberfile::Missing,
             },
         ],
         claims: claims.clone(),

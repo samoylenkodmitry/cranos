@@ -6,9 +6,14 @@
 //! cache, streams uncompressed blobs directly off disk (for multi-GB Xapian indices),
 //! and combines embedded Xapian Glass B-tree search with O(log N) title binary search.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    ZimClusterSpanError, parse_zim_cluster_header, validate_zim_cluster_span, visit_zim_mime_list,
+    write_prefixed_debug_err_into, write_zim_cluster_too_large_into,
+    write_zim_unsupported_comp_into,
+};
 
 use cranos_runtime::kernel_tools_devloop_zim_hotpath::{
     ZimArticleJsonView, ZimCatalogJsonView, ZimHitJsonView, decode_trimmed_utf8_lossy_into,
@@ -205,8 +210,11 @@ fn decompress_zstd_into(src: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result
     }
     let mut dec = ruzstd::decoding::FrameDecoder::new();
     let mut cursor = src;
-    dec.reset(&mut cursor)
-        .map_err(|e| format!("zstd reset: {:?}", e))?;
+    dec.reset(&mut cursor).map_err(|e| {
+        let mut msg = String::with_capacity(48);
+        write_prefixed_debug_err_into("zstd reset: ", &e, &mut msg);
+        msg
+    })?;
     let mut tmp = [0u8; 16384];
     while !dec.is_finished() || dec.can_collect() > 0 {
         if dec.can_collect() == 0 && !dec.is_finished() {
@@ -214,7 +222,11 @@ fn decompress_zstd_into(src: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result
                 &mut cursor,
                 ruzstd::decoding::BlockDecodingStrategy::UptoBytes(65536),
             )
-            .map_err(|e| format!("zstd decode: {:?}", e))?;
+            .map_err(|e| {
+                let mut msg = String::with_capacity(48);
+                write_prefixed_debug_err_into("zstd decode: ", &e, &mut msg);
+                msg
+            })?;
         }
         let avail = dec.can_collect();
         if avail == 0 {
@@ -224,8 +236,11 @@ fn decompress_zstd_into(src: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result
             continue;
         }
         let want = avail.min(tmp.len());
-        let got = ruzstd::io_nostd::Read::read(&mut dec, &mut tmp[..want])
-            .map_err(|e| format!("zstd read: {:?}", e))?;
+        let got = ruzstd::io_nostd::Read::read(&mut dec, &mut tmp[..want]).map_err(|e| {
+            let mut msg = String::with_capacity(48);
+            write_prefixed_debug_err_into("zstd read: ", &e, &mut msg);
+            msg
+        })?;
         if got == 0 {
             break;
         }
@@ -249,8 +264,11 @@ fn decompress_xz_into(src: &[u8], max_out: usize, out: &mut Vec<u8>) -> Result<(
     let mut reader = lzma_rust2::XzReader::new(src, false);
     let mut tmp = [0u8; 16384];
     loop {
-        let got = lzma_rust2::Read::read(&mut reader, &mut tmp)
-            .map_err(|e| format!("xz decode: {:?}", e))?;
+        let got = lzma_rust2::Read::read(&mut reader, &mut tmp).map_err(|e| {
+            let mut msg = String::with_capacity(48);
+            write_prefixed_debug_err_into("xz decode: ", &e, &mut msg);
+            msg
+        })?;
         if got == 0 {
             break;
         }
@@ -290,23 +308,7 @@ impl OpenZim {
             file.read_exact_at(hdr.mime_list_pos, mime_buf)?;
         }
         let mut mimes = Vec::with_capacity(16);
-        let mut p = 0usize;
-        while p < mime_buf.len() {
-            let rel = mime_buf[p..]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(mime_buf.len() - p);
-            if rel == 0 {
-                break;
-            }
-            mimes.push(String::from(
-                core::str::from_utf8(&mime_buf[p..p + rel]).unwrap_or("application/octet-stream"),
-            ));
-            p += rel + 1;
-            if mimes.len() >= 1024 {
-                break;
-            }
-        }
+        visit_zim_mime_list(mime_buf, 1024, |mime| mimes.push(String::from(mime)));
 
         let content_ns = zim_core::content_ns(hdr.major, hdr.minor);
         let mut zim = Self {
@@ -508,10 +510,18 @@ impl OpenZim {
         span: u64,
         co: u64,
     ) -> Result<usize, String> {
-        let comp_len = (span - 1) as usize;
-        if comp_len > MAX_COMPRESSED_CLUSTER {
-            return Err(format!("compressed cluster too large ({} B)", comp_len));
-        }
+        let comp_len =
+            validate_zim_cluster_span(co, co.saturating_add(span), MAX_COMPRESSED_CLUSTER)
+                .map_err(|err| match err {
+                    ZimClusterSpanError::Empty | ZimClusterSpanError::Inverted => {
+                        String::from("empty ZIM cluster")
+                    }
+                    ZimClusterSpanError::TooLarge(len) => {
+                        let mut msg = String::with_capacity(48);
+                        write_zim_cluster_too_large_into(len, &mut msg);
+                        msg
+                    }
+                })?;
         self.comp_scratch.resize(comp_len, 0);
         self.file.read_exact_at(co + 1, &mut self.comp_scratch)?;
 
@@ -523,7 +533,11 @@ impl OpenZim {
         match comp {
             5 => decompress_zstd_into(&self.comp_scratch, MAX_DECOMPRESSED_CLUSTER, &mut decomp)?,
             4 => decompress_xz_into(&self.comp_scratch, MAX_DECOMPRESSED_CLUSTER, &mut decomp)?,
-            other => return Err(format!("unsupported ZIM cluster compression {}", other)),
+            other => {
+                let mut msg = String::with_capacity(40);
+                write_zim_unsupported_comp_into(other, &mut msg);
+                return Err(msg);
+            }
         }
         self.cluster_cache.push(CachedCluster {
             cluster_idx,
@@ -562,8 +576,13 @@ impl OpenZim {
         }
         let mut info = [0u8; 1];
         self.file.read_exact_at(co, &mut info)?;
-        let comp = info[0] & 0x0F;
-        let extended = (info[0] & 0x10) != 0;
+        let header = parse_zim_cluster_header(info[0]).map_err(|other| {
+            let mut msg = String::with_capacity(40);
+            write_zim_unsupported_comp_into(other, &mut msg);
+            msg
+        })?;
+        let comp = header.comp;
+        let extended = header.extended;
 
         if comp == 0 || comp == 1 {
             let (boff, blen) = self
@@ -1182,16 +1201,26 @@ pub fn discover(force: bool) -> Vec<ZimArchiveInfo> {
     unsafe { (*(&raw const ZIM_CATALOG)).clone() }
 }
 
-/// Cooperative variant of [`discover`] that keeps the desktop responsive on slow NVMe disks.
-pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
+async fn ensure_catalog_later() {
     unsafe {
-        if *(&raw const ZIM_SCANNED) && !force {
-            return (*(&raw const ZIM_CATALOG)).clone();
+        if *(&raw const ZIM_SCANNED) {
+            return;
         }
     }
     let t0 = cpu::now_nanos();
     let found = crate::read_later::read_later(scan_catalog).await;
-    store_catalog(found, force, t0);
+    store_catalog(found, false, t0);
+}
+
+/// Cooperative variant of [`discover`] that keeps the desktop responsive on slow NVMe disks.
+pub async fn discover_later(force: bool) -> Vec<ZimArchiveInfo> {
+    if !force {
+        ensure_catalog_later().await;
+        return unsafe { (*(&raw const ZIM_CATALOG)).clone() };
+    }
+    let t0 = cpu::now_nanos();
+    let found = crate::read_later::read_later(scan_catalog).await;
+    store_catalog(found, true, t0);
     unsafe { (*(&raw const ZIM_CATALOG)).clone() }
 }
 
@@ -1314,6 +1343,22 @@ pub fn search(
     search_in_catalog(cat, query, archive, mode, limit, t0)
 }
 
+/// Cooperative zero-clone variant of [`search`] borrowing caller query and selector slices.
+pub async fn search_later_borrowed(
+    query: &str,
+    archive: Option<&str>,
+    mode: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
+    ensure_catalog_later().await;
+    let t0 = cpu::now_nanos();
+    crate::read_later::read_later(|| {
+        let cat = unsafe { &*(&raw const ZIM_CATALOG) };
+        search_in_catalog(cat, query, archive, mode, limit, t0)
+    })
+    .await
+}
+
 /// Cooperative variant of [`search`] that keeps the desktop responsive while reading ZIM indices.
 pub async fn search_later(
     query: String,
@@ -1321,12 +1366,7 @@ pub async fn search_later(
     mode: Option<String>,
     limit: usize,
 ) -> Result<(Vec<ZimSearchHit>, String, u64), String> {
-    let cat = discover_later(false).await;
-    let t0 = cpu::now_nanos();
-    crate::read_later::read_later(|| {
-        search_in_catalog(&cat, &query, archive.as_deref(), mode.as_deref(), limit, t0)
-    })
-    .await
+    search_later_borrowed(&query, archive.as_deref(), mode.as_deref(), limit).await
 }
 
 fn read_article_in_catalog(
@@ -1365,10 +1405,11 @@ pub async fn read_article_later(
     offset: usize,
     raw: bool,
 ) -> Result<(ZimArticle, u64), String> {
-    let cat = discover_later(false).await;
+    ensure_catalog_later().await;
     let t0 = cpu::now_nanos();
     crate::read_later::read_later(|| {
-        read_article_in_catalog(&cat, &archive, &path, max_chars, offset, raw, t0)
+        let cat = unsafe { &*(&raw const ZIM_CATALOG) };
+        read_article_in_catalog(cat, &archive, &path, max_chars, offset, raw, t0)
     })
     .await
 }

@@ -4,15 +4,17 @@
 //! Ventoy data partitions) so `.gguf` models, Kiwix `.zim` archives, `cranos.iso`, hardware
 //! ID tables, and user files can be read directly without modifying host media.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
-use core::fmt::Write;
 use cranos_runtime::fs_hotpath::{
     ExfatDirScanner, ExfatDirSearch, ExfatRawEntry, exfat_find_volume_label,
     push_coalesced_disk_extent,
+};
+use cranos_runtime::kernel_storage_nvme_zim_elf_hotpath::{
+    ExfatSummaryEntry, parse_exfat_vbr, write_exfat_summary_line_into, write_fs_joined_path_into,
+    write_vol_joined_path_into,
 };
 use cranos_runtime::kernel_sysui_fs_intents_hotpath::{
     ExfatDirListScanner, ends_with_ascii_case, format_vol_prefixed, is_cranos_iso_filename,
@@ -355,33 +357,17 @@ fn probe_volume(
 ) -> Option<ExfatVolume> {
     let mut vbr = [0u8; 512];
     block::read_bytes(disk_idx, part_byte_start, &mut vbr).ok()?;
-    if &vbr[3..11] != b"EXFAT   " || vbr[510] != 0x55 || vbr[511] != 0xAA {
-        return None;
-    }
-    let bps_shift = vbr[108];
-    let spc_shift = vbr[109];
-    if !(9..=12).contains(&bps_shift) || (bps_shift as u32 + spc_shift as u32) > 25 {
-        return None;
-    }
-    let fat_offset = le32(&vbr, 80) as u64;
-    let heap_offset = le32(&vbr, 88) as u64;
-    let cluster_count = le32(&vbr, 92);
-    let root_cluster = le32(&vbr, 96);
-    if cluster_count < 2 || root_cluster < 2 || heap_offset <= fat_offset {
-        return None;
-    }
-    let sector_size = 1u64 << bps_shift;
-    let cluster_size = 1u64 << (bps_shift + spc_shift);
+    let info = parse_exfat_vbr(&vbr, part_byte_start)?;
     let mut vol = ExfatVolume {
         vol_idx,
         disk_idx,
         disk_name: String::from(disk_name),
         part_num,
-        fat_byte_start: part_byte_start + fat_offset.saturating_mul(sector_size),
-        heap_byte_start: part_byte_start + heap_offset.saturating_mul(sector_size),
-        cluster_size,
-        cluster_count,
-        root_cluster,
+        fat_byte_start: info.fat_byte_start,
+        heap_byte_start: info.heap_byte_start,
+        cluster_size: info.cluster_size,
+        cluster_count: info.cluster_count,
+        root_cluster: info.root_cluster,
         label: String::new(),
     };
     if let Some(label) = vol.find_volume_label() {
@@ -393,7 +379,7 @@ fn probe_volume(
         disk_name,
         part_num,
         part_bytes / (1024 * 1024 * 1024),
-        cluster_size / 1024,
+        info.cluster_size / 1024,
         vol.label
     );
     Some(vol)
@@ -433,14 +419,16 @@ pub fn volume_count() -> usize {
 
 pub fn summary_line() -> String {
     let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
-    if vols.is_empty() {
-        return String::from("0 exFAT vol(s)");
-    }
     let mut out = String::with_capacity(24 + vols.len() * 32);
-    let _ = write!(out, "{} exFAT vol(s):", vols.len());
-    for v in vols {
-        let _ = write!(out, " exfat{}('{}',{}p{})", v.vol_idx, v.label, v.disk_name, v.part_num);
-    }
+    write_exfat_summary_line_into(
+        vols.iter().map(|v| ExfatSummaryEntry {
+            vol_idx: v.vol_idx,
+            label: &v.label,
+            disk_name: &v.disk_name,
+            part_num: v.part_num,
+        }),
+        &mut out,
+    );
     out
 }
 
@@ -642,6 +630,7 @@ pub(crate) fn format_text_slice(
 pub fn discover_models() -> Vec<DiscoveredModel> {
     let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
     let mut out = Vec::new();
+    let mut hdr = Vec::new();
     for vol in vols {
         for base in ["/cranos", "/models", "/llm", "/gguf", "/"] {
             let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, base) else {
@@ -651,18 +640,14 @@ pub fn discover_models() -> Vec<DiscoveredModel> {
                 if e.is_dir || e.size < 1024 * 1024 || e.name.len() <= 5 || !ends_with_ascii_case(&e.name, b".gguf") {
                     continue;
                 }
-                let rel = if base == "/" {
-                    format!("/{}", e.name)
-                } else {
-                    format!("{}/{}", base, e.name)
-                };
+                let mut rel = String::with_capacity(base.len() + 1 + e.name.len());
+                write_fs_joined_path_into(base, &e.name, &mut rel);
                 let (title, arch) = open_on_volume(vol.vol_idx, &rel)
                     .and_then(|f| {
                         let want = (32 * 1024).min(f.size as usize);
-                        let mut hdr = vec![0u8; want];
-                        let n = f.read_at(0, &mut hdr)?;
-                        hdr.truncate(n);
-                        Ok(ext4::peek_gguf_metadata_bytes(&hdr))
+                        hdr.resize(want, 0);
+                        let n = f.read_at(0, &mut hdr[..want])?;
+                        Ok(ext4::peek_gguf_metadata_bytes(&hdr[..n]))
                     })
                     .unwrap_or_default();
                 out.push(DiscoveredModel {
@@ -693,11 +678,8 @@ pub fn discover_zims() -> Vec<(String, String)> {
                 if e.is_dir || e.name.len() <= 4 || !ends_with_ascii_case(&e.name, b".zim") {
                     continue;
                 }
-                let full = if base == "/" {
-                    format!("/exfat{}/{}", vol.vol_idx, e.name)
-                } else {
-                    format!("/exfat{}{}/{}", vol.vol_idx, base, e.name)
-                };
+                let mut full = String::with_capacity(10 + base.len() + e.name.len());
+                write_vol_joined_path_into("exfat", vol.vol_idx, base, &e.name, &mut full);
                 out.push((full, e.name));
             }
         }
@@ -709,15 +691,17 @@ pub fn discover_zims() -> Vec<(String, String)> {
 pub fn find_cranos_isos() -> Vec<(String, ExfatFile)> {
     let vols = unsafe { &*(&raw const EXFAT_VOLUMES) };
     let mut out = Vec::new();
+    let mut rel_buf = String::with_capacity(64);
     for vol in vols {
         let Ok(entries) = list_dir_in_vol(vols, vol.vol_idx, "/") else {
             continue;
         };
         for e in entries {
             if !e.is_dir && e.size >= 65536 && is_cranos_iso_filename(&e.name) {
-                let rel = format!("/{}", e.name);
-                if let Ok(f) = open_on_volume(vol.vol_idx, &rel) {
-                    let full = format!("/exfat{}{}", vol.vol_idx, rel);
+                write_fs_joined_path_into("/", &e.name, &mut rel_buf);
+                if let Ok(f) = open_on_volume(vol.vol_idx, &rel_buf) {
+                    let mut full = String::with_capacity(10 + e.name.len());
+                    write_vol_joined_path_into("exfat", vol.vol_idx, "/", &e.name, &mut full);
                     out.push((full, f));
                 }
             }

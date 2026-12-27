@@ -159,6 +159,7 @@ pub mod vtx_ipc_build_budget;
 pub mod vtx_linux_zygote;
 pub mod vtx_media_balloon;
 pub mod vtx_mmio;
+pub mod vtx_multidisplay_vfs_bootgate;
 pub mod vtx_multiwindow_clipboard_intent_audio;
 pub mod vtx_net_fb;
 pub mod vtx_ovmf_platform;

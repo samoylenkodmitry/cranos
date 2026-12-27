@@ -1902,6 +1902,90 @@ def run_test(
                     flush=True,
                 )
 
+            # 30. Intel VT-x Phase 31: Multi-Display Independent EDID Modeset, Multi-FS Direct-Bind
+            #     VFS Router & Container Boot-Exit / Post-Fork Secret Gate (CRNVTX31)!
+            p31_code, raw_p31 = client.post_json("/vm/vtx_multidisplay_vfs_bootgate_probe", {})
+            p31_resp = json.loads(raw_p31)
+            print(
+                f"POST /vm/vtx_multidisplay_vfs_bootgate_probe -> HTTP {p31_code}: {json.dumps(p31_resp, sort_keys=True)}",
+                flush=True,
+            )
+            if vtx_supported:
+                assert p31_code == 200, (p31_code, p31_resp)
+                assert p31_resp["supported"] is True, p31_resp
+                assert p31_resp["ok"] is True, p31_resp
+                assert p31_resp["error"] is None, p31_resp
+                assert p31_resp["arena_bytes_mid"] == 0, p31_resp
+                assert p31_resp["all_4_simultaneous"] is True, p31_resp
+                p31_apics = [
+                    p31_resp["interactive_host_apic"],
+                    p31_resp["ovmf_host_apic"],
+                    p31_resp["vfs_host_apic"],
+                    p31_resp["bootgate_host_apic"],
+                ]
+                assert len(set(p31_apics)) == 4, p31_resp
+                assert p31_resp["interactive_vpid"] > 0, p31_resp
+                assert p31_resp["ovmf_vpid"] > 0, p31_resp
+                assert p31_resp["interactive_vpid"] != p31_resp["ovmf_vpid"], p31_resp
+                assert p31_resp["interactive_ok"] is True, p31_resp
+                assert p31_resp["ovmf_ok"] is True, p31_resp
+                assert p31_resp["ovmf_pid"] == 4001, p31_resp
+                assert 0 < p31_resp["interactive_p99_us"] < 8_333, p31_resp
+                assert p31_resp["interactive_budget_violations"] == 0, p31_resp
+                assert p31_resp["edp_refresh_hz"] >= 144, p31_resp
+                assert p31_resp["hdmi_width"] >= 3840, p31_resp
+                assert p31_resp["hdmi_refresh_hz"] >= 60, p31_resp
+                assert p31_resp["clone_downgrade_rejected"] is True, p31_resp
+                assert p31_resp["hotplug_cycles_ok"] >= 100, p31_resp
+                assert p31_resp["modeset_rollbacks_ok"] >= 10, p31_resp
+                assert p31_resp["display_prefix_json_ok"] is True, p31_resp
+                assert p31_resp["leaked_scanouts"] == 0, p31_resp
+                assert p31_resp["staging_copy_bytes"] == 0, p31_resp
+                assert p31_resp["mount_cycles_ok"] >= 100, p31_resp
+                assert p31_resp["direct_io_ops_ok"] >= 100, p31_resp
+                assert p31_resp["byte_lock_conflicts_rejected"] >= 10, p31_resp
+                assert p31_resp["vfs_invalid_probes_rejected"] >= 1000, p31_resp
+                assert p31_resp["vfs_unauthorized_accesses"] == 0, p31_resp
+                assert p31_resp["dot_and_regular_entries_ok"] is True, p31_resp
+                assert p31_resp["leaked_vfs_handles"] == 0, p31_resp
+                assert p31_resp["leaked_vfs_locks"] == 0, p31_resp
+                assert p31_resp["fork_secret_cycles_ok"] >= 100, p31_resp
+                assert p31_resp["secret_collisions"] == 0, p31_resp
+                assert p31_resp["stale_cookie_replays_rejected"] >= 100, p31_resp
+                assert 0 < p31_resp["max_helper_spawns"] <= 4, p31_resp
+                assert 0 < p31_resp["max_cpuid_exits"] < 1500, p31_resp
+                assert p31_resp["serial_io_exits"] == 0, p31_resp
+                assert p31_resp["leaked_secret_slots"] == 0, p31_resp
+                assert p31_resp["crnvtx31_receipt_ok"] is True, p31_resp
+                assert p31_resp["crnvtx31_tamper_rejected"] is True, p31_resp
+                assert p31_resp["arena_bytes_after"] == 0, p31_resp
+                print(
+                    f"PASS Intel VT-x Phase 31 Multi-Display EDID + Direct-Bind VFS + Boot/Secret Gate (CRNVTX31): "
+                    f"real_linux={p31_resp['real_linux_present']} ovmf={p31_resp['ovmf_present']} "
+                    f"4x_sim=(apics:{p31_apics}) p99={p31_resp['interactive_p99_us']}us(<8.33ms) "
+                    f"disp=(edp:{p31_resp['edp_refresh_hz']}Hz,hdmi:{p31_resp['hdmi_width']}@{p31_resp['hdmi_refresh_hz']}Hz,"
+                    f"hp:{p31_resp['hotplug_cycles_ok']},rb:{p31_resp['modeset_rollbacks_ok']},leaks:0) "
+                    f"vfs=(stage:0B,mnt:{p31_resp['mount_cycles_ok']},io:{p31_resp['direct_io_ops_ok']},"
+                    f"lk_rej:{p31_resp['byte_lock_conflicts_rejected']},rej:{p31_resp['vfs_invalid_probes_rejected']},"
+                    f"dots:True,leaks:0/0,rcpt:True) "
+                    f"gate=(forks:{p31_resp['fork_secret_cycles_ok']},col:0,stale_rej:{p31_resp['stale_cookie_replays_rejected']},"
+                    f"helpers:{p31_resp['max_helper_spawns']},cpuid:{p31_resp['max_cpuid_exits']},ser:0,leaks:0) "
+                    f"arena=(mid:{p31_resp['arena_bytes_mid']},after:{p31_resp['arena_bytes_after']})",
+                    flush=True,
+                )
+            else:
+                assert p31_code == 501, (p31_code, p31_resp)
+                assert p31_resp["supported"] is False, p31_resp
+                assert p31_resp["ok"] is False, p31_resp
+                assert isinstance(p31_resp["error"], str) and p31_resp["error"].startswith(
+                    "Intel VT-x unavailable:"
+                ), p31_resp
+                print(
+                    f"PASS Intel VT-x Phase 31 Multi-Display/VFS/BootGate probe non-VMX graceful fallback (HTTP 501): "
+                    f"{p31_resp['error']}",
+                    flush=True,
+                )
+
             # Confirm kernel stayed completely healthy with zero #GP/fault side effects.
             health1 = wait_http_json(client, "/health", timeout=15.0)
             assert health1.get("status") == "ok", health1

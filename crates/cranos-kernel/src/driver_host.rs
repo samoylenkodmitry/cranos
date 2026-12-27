@@ -1180,7 +1180,11 @@ pub fn handle_syscall(
             }
             let mut scratch = [0u8; MAX_DRIVER_GRANTS * GRANT_INFO_WIRE_LEN];
             let len = grants.encode_active_grants_into(&mut scratch).unwrap_or(0);
-            crate::worker::write_sized_reply(space, &scratch[..len], arg0, arg1)
+            let reply = crate::worker::write_sized_reply(space, &scratch[..len], arg0, arg1);
+            if reply == EFAULT {
+                grants.record_unauthorized();
+            }
+            reply
         }
         DRV_OP_REG_READ => {
             let Ok(reg) = u16::try_from(arg0) else {
@@ -1215,6 +1219,11 @@ pub fn handle_syscall(
             match host.sim_devices.get_mut(&dev_id) {
                 Some(dev) => match dev.write_reg(reg, val) {
                     Ok(()) => 0,
+                    Err(EACCES) => {
+                        grants.granted_ops = grants.granted_ops.saturating_sub(1);
+                        grants.record_unauthorized();
+                        EACCES
+                    }
                     Err(e) => e,
                 },
                 None => ENOENT,
@@ -1316,6 +1325,7 @@ pub fn handle_syscall(
             let Some(req_len) =
                 driver_usb_validate_control_req(arg1, USB_CONTROL_HDR_LEN, USB_MAX_CONTROL_LEN)
             else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let mut rx = SyscallRxScratch::take();
@@ -1324,10 +1334,12 @@ pub fn handle_syscall(
                 return EFAULT;
             }
             let Some(hdr) = UsbControlReqHeader::decode(&rx.0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let w_len = usize::from(hdr.w_length());
             if w_len > USB_MAX_CONTROL_LEN || req_len != USB_CONTROL_HDR_LEN + w_len {
+                grants.record_unauthorized();
                 return EINVAL;
             }
             let Some(data_va) = arg0.checked_add(USB_CONTROL_HDR_LEN as u64) else {
@@ -1393,6 +1405,7 @@ pub fn handle_syscall(
             let Some(payload_len) =
                 driver_usb_validate_bulk_out_req(arg1, USB_BULK_HDR_LEN, USB_MAX_BULK_LEN)
             else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let mut rx = SyscallRxScratch::take();
@@ -1401,6 +1414,7 @@ pub fn handle_syscall(
                 return EFAULT;
             }
             let Some(hdr) = UsbBulkReqHeader::decode(&rx.0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let Some(data_va) = arg0.checked_add(USB_BULK_HDR_LEN as u64) else {
@@ -1441,6 +1455,7 @@ pub fn handle_syscall(
             let Some(payload_len) =
                 driver_usb_validate_bulk_in_req(arg1, USB_BULK_HDR_LEN, USB_MAX_BULK_LEN)
             else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let mut rx = SyscallRxScratch::take();
@@ -1449,6 +1464,7 @@ pub fn handle_syscall(
                 return EFAULT;
             }
             let Some(hdr) = UsbBulkReqHeader::decode(&rx.0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             drop(rx);
@@ -1490,9 +1506,11 @@ pub fn handle_syscall(
                     Err(e) => return e,
                 };
             let Ok(ep_addr) = u8::try_from(arg0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             if arg1 != 0 {
+                grants.record_unauthorized();
                 return EINVAL;
             }
             let Some(instance_id) = instance_id else {
@@ -1512,9 +1530,11 @@ pub fn handle_syscall(
         }
         DRV_OP_PCI_CFG_READ => {
             if arg1 != 0 {
+                grants.record_unauthorized();
                 return EINVAL;
             }
             let Ok(offset) = u32::try_from(arg0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let (bus, dev, func) = match grants.check_pci_cfg_read(GrantHandle(handle_raw), offset)
@@ -1541,6 +1561,7 @@ pub fn handle_syscall(
         }
         DRV_OP_PCI_MMIO_READ => {
             if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
+                grants.record_unauthorized();
                 return EINVAL;
             }
             let mut rx = SyscallRxScratch::take();
@@ -1549,6 +1570,7 @@ pub fn handle_syscall(
                 return EFAULT;
             }
             let Some(mut req) = PciMmioReq::decode(&rx.0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             drop(rx);
@@ -1580,6 +1602,7 @@ pub fn handle_syscall(
         }
         DRV_OP_PCI_MMIO_WRITE => {
             if arg1 != PCI_MMIO_REQ_WIRE_LEN as u64 {
+                grants.record_unauthorized();
                 return EINVAL;
             }
             let mut rx = SyscallRxScratch::take();
@@ -1588,6 +1611,7 @@ pub fn handle_syscall(
                 return EFAULT;
             }
             let Some(req) = PciMmioReq::decode(&rx.0) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             drop(rx);
@@ -1646,6 +1670,7 @@ pub fn handle_syscall(
         }
         DRV_OP_PCI_DMA_WRITE => {
             let Ok(req_len) = usize::try_from(arg1) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let mut rx = SyscallRxScratch::take();
@@ -1656,6 +1681,7 @@ pub fn handle_syscall(
             let Some((dma_offset, payload_len)) =
                 PciDmaBufHeader::validate_copy_request(req_len, &rx.0)
             else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let active_bdf = pci_binding
@@ -1697,6 +1723,7 @@ pub fn handle_syscall(
         }
         DRV_OP_PCI_DMA_READ => {
             let Ok(req_len) = usize::try_from(arg1) else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             let mut rx = SyscallRxScratch::take();
@@ -1707,6 +1734,7 @@ pub fn handle_syscall(
             let Some((dma_offset, payload_len)) =
                 PciDmaBufHeader::validate_copy_request(req_len, &rx.0)
             else {
+                grants.record_unauthorized();
                 return EINVAL;
             };
             drop(rx);
@@ -2247,7 +2275,7 @@ async fn run_fault_recovery_trial(
     custom_fault_args: Option<Vec<String>>,
     time_budget_ns: u64,
 ) -> DriverJobReport {
-    let iommu_ok = iommu_driver_domain_active();
+    let iommu_ok = iommu_pci_isolatable();
     let DeviceMatch::Sim { device_id } = manifest.device else {
         return DriverJobReport::failed(
             manifest.name,

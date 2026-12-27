@@ -795,40 +795,48 @@ pub(crate) async fn load_warm_handoff_target_later(
                 }
             }
 
-            // 2. Armed Slot B trial (tries > 0 and not already committed as newest Stable).
+            // 2. Armed Slot B trial (tries > 0 and not superseded by an intact newest Stable bank
+            //    matching the same image, mirroring `cranos-boot/src/slot_ab.rs`).
             if let Some((meta, raw)) = candidate
                 && meta.image.size > 0
                 && meta.tries > 0
-                && !current.is_some_and(|s| s.image == meta.image)
                 && let Some(generation) = current.map_or(0, |s| s.generation).checked_add(1)
             {
-                require_optional_digest(expected_sha256, meta.image.hash)?;
-                let (data, image) = read_image_later(TRIAL_IMAGE).await?;
-                if image != meta.image {
-                    return Err(String::from(
-                        "CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET",
-                    ));
-                }
-                let (update, pending) = if consume_try {
-                    (
-                        BootUpdate::trial(generation, meta.image.hash, &raw),
-                        Some(PendingTrialDebit {
-                            meta,
-                            raw,
-                            generation,
-                        }),
-                    )
-                } else {
-                    (BootUpdate::verified(generation, meta.image.hash), None)
+                let superseded_by_intact_stable = match current {
+                    Some(s) if s.image == meta.image => read_image_later(BANKS[order[0]].1)
+                        .await
+                        .is_ok_and(|(_, img)| img == s.image),
+                    _ => false,
                 };
-                return Ok(WarmBootSelection {
-                    target_label: "B",
-                    active_slot: CANDIDATE,
-                    elf_bytes: data,
-                    expected_sha256: meta.image.hash,
-                    update,
-                    pending_trial_debit: pending,
-                });
+                if !superseded_by_intact_stable {
+                    require_optional_digest(expected_sha256, meta.image.hash)?;
+                    let (data, image) = read_image_later(TRIAL_IMAGE).await?;
+                    if image != meta.image {
+                        return Err(String::from(
+                            "CRANOS_B.ELF size or SHA-256 does not match SLOTB.MET",
+                        ));
+                    }
+                    let (update, pending) = if consume_try {
+                        (
+                            BootUpdate::trial(generation, meta.image.hash, &raw),
+                            Some(PendingTrialDebit {
+                                meta,
+                                raw,
+                                generation,
+                            }),
+                        )
+                    } else {
+                        (BootUpdate::verified(generation, meta.image.hash), None)
+                    };
+                    return Ok(WarmBootSelection {
+                        target_label: "B",
+                        active_slot: CANDIDATE,
+                        elf_bytes: data,
+                        expected_sha256: meta.image.hash,
+                        update,
+                        pending_trial_debit: pending,
+                    });
+                }
             }
 
             // 3. Newest verified Stable bank.

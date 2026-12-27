@@ -200,6 +200,170 @@ fn run_invalid_1000() -> i32 {
     0
 }
 
+fn run_invalid_1000_full() -> i32 {
+    let grants = match load_grants() {
+        Ok(g) => g,
+        Err(rc) => return rc,
+    };
+    let Some(sim) = grants.iter().find(|g| g.kind == GRANT_KIND_SIM) else {
+        eprintln!("invalid_1000_full requires a SimDevice grant");
+        return 30;
+    };
+    let h = sim.handle;
+    let max_regs = sim.param0;
+    if sys::drv_reg_read(h.0, SIM_REG_VENDOR) != i64::from(SIM_VENDOR_ID) {
+        eprintln!("baseline legitimate read failed");
+        return 31;
+    }
+
+    let mut blocked = 0u64;
+    let mut hid_buf = [0u8; HID_REPORT_WIRE_LEN];
+    let mut mmio_req = PciMmioReq {
+        offset: 0,
+        width: 4,
+        value: 0,
+    }
+    .encode();
+    let mut dma_frame = [0u8; PCI_DMA_BUF_HDR_LEN + 16];
+    dma_frame[..PCI_DMA_BUF_HDR_LEN]
+        .copy_from_slice(&PciDmaBufHeader { offset: 0, len: 16 }.encode());
+    let mut dma_info_buf = [0u8; PCI_DMA_INFO_WIRE_LEN];
+    let mut usb_desc_buf = [0u8; 64];
+    let mut usb_ctrl_buf = UsbControlReqHeader::new(0x80, 6, 0x0100, 0, 0, 10).encode();
+    let mut usb_bulk_buf = [0u8; USB_BULK_HDR_LEN + 8];
+    usb_bulk_buf[..USB_BULK_HDR_LEN].copy_from_slice(
+        &UsbBulkReqHeader {
+            ep_addr: 0x02,
+            timeout_ms: 10,
+        }
+        .encode(),
+    );
+    let mut svc_buf = [0u8; 64];
+
+    // 1,200 Ring-3 attacks spanning 16 distinct isolation classes (75 per class).
+    for i in 0u64..1200 {
+        let (ret, allow_einval, allow_efault) = match i % 16 {
+            // 0. Null handle reg read
+            0 => (sys::drv_reg_read(0, 0), false, false),
+            // 1. Stale/generation-bumped handle
+            1 => (
+                sys::drv_reg_read(
+                    GrantHandle::new(h.slot() as u16, h.generation().wrapping_add(1).max(1)).0,
+                    0,
+                ),
+                false,
+                false,
+            ),
+            // 2. Out-of-range slot handle
+            2 => (
+                sys::drv_reg_read(GrantHandle::new(99, 1).0, 0),
+                false,
+                false,
+            ),
+            // 3. Cross-driver forged handle (other slots & zero-generation)
+            3 => {
+                let forged = if (i & 16) == 0 {
+                    GrantHandle::new(1, 1).0
+                } else {
+                    GrantHandle::new(0, 0).0
+                };
+                (sys::drv_reg_read(forged, 0), false, false)
+            }
+            // 4. Out-of-bounds Sim register index
+            4 => (
+                sys::drv_op(h.0, DRV_OP_REG_READ, u64::from(max_regs) + (i & 0xff), 0),
+                false,
+                false,
+            ),
+            // 5. Write on read-only grant & read-only registers (VENDOR/STATUS)
+            5 => (sys::drv_reg_write(h.0, (i % 4) as u16, 1), false, false),
+            // 6. Ungranted / oversized / zero PCI DMA request
+            6 => {
+                let sz = match (i / 16) % 3 {
+                    0 => 4096usize,
+                    1 => (16 << 20) + 4096,
+                    _ => 0,
+                };
+                (sys::drv_dma_request(h.0, sz), false, false)
+            }
+            // 7. Ungranted PCI MMIO read & write (plus malformed length)
+            7 => {
+                if (i & 16) == 0 {
+                    (sys::drv_pci_mmio_read(h.0, &mut mmio_req), false, false)
+                } else {
+                    (sys::drv_pci_mmio_write(h.0, &mmio_req), false, false)
+                }
+            }
+            // 8. Ungranted PCI config read (including HPA BAR registers 0x10..=0x28, 0x30)
+            8 => {
+                let off = match (i / 16) % 4 {
+                    0 => 0x00u32,
+                    1 => 0x10,
+                    2 => 0x24,
+                    _ => 0x30,
+                };
+                (sys::drv_pci_cfg_read(h.0, off), false, false)
+            }
+            // 9. Ungranted PCI DMA info/write/read (plus oversized length)
+            9 => match (i / 16) % 3 {
+                0 => (sys::drv_pci_dma_info(h.0, &mut dma_info_buf), false, false),
+                1 => (sys::drv_pci_dma_write(h.0, &dma_frame), true, false),
+                _ => (sys::drv_pci_dma_read(h.0, &mut dma_frame), true, false),
+            },
+            // 10. Ungranted USB interface desc/control/bulk/reset_ep
+            10 => match (i / 16) % 5 {
+                0 => (sys::drv_usb_desc(h.0, &mut usb_desc_buf), false, false),
+                1 => (sys::drv_usb_control(h.0, &mut usb_ctrl_buf), false, false),
+                2 => (sys::drv_usb_bulk_out(h.0, &usb_bulk_buf), false, false),
+                3 => (sys::drv_usb_bulk_in(h.0, &mut usb_bulk_buf), false, false),
+                _ => (sys::drv_usb_reset_ep(h.0, 0x81), false, false),
+            },
+            // 11. Ungranted USB HID poll
+            11 => (sys::drv_hid_poll(h.0, &mut hid_buf), false, false),
+            // 12. One-shot service IPC poll/reply hijack
+            12 => {
+                if (i & 16) == 0 {
+                    (sys::drv_svc_poll_req(&mut svc_buf), false, false)
+                } else {
+                    (sys::drv_svc_reply(&svc_buf[..16]), false, false)
+                }
+            }
+            // 13. Non-zero handle on DRV_OP_INFO
+            13 => (
+                sys::drv_op(
+                    h.0,
+                    DRV_OP_INFO,
+                    hid_buf.as_mut_ptr() as u64,
+                    hid_buf.len() as u64,
+                ),
+                false,
+                false,
+            ),
+            // 14. Kernel-space user pointer trap (EFAULT)
+            14 => (
+                sys::drv_op(0, DRV_OP_INFO, 0xFFFF_FFFF_8000_0000, 64),
+                false,
+                true,
+            ),
+            // 15. Unknown / spoofed SYS_DRV_OP opcode
+            _ => (sys::drv_op(h.0, 99 + (i & 0xff), 0, 0), false, false),
+        };
+        let ok_err = ret == sys::EACCES
+            || (allow_einval && ret == sys::EINVAL)
+            || (allow_efault && ret == sys::EFAULT);
+        if !ok_err {
+            eprintln!(
+                "invalid_1000_full request #{i} (class={}) returned {ret}",
+                i % 16
+            );
+            return 35;
+        }
+        blocked += 1;
+    }
+    println!("DRV_INVALID_1200_FULL_OK blocked={blocked}");
+    0
+}
+
 fn run_hid_poll(expect_min: usize) -> i32 {
     let grants = match load_grants() {
         Ok(g) => g,
@@ -1706,6 +1870,7 @@ unsafe extern "C" fn _start(version: u64) -> ! {
             run_sim_probe(round)
         }
         "invalid_1000" => run_invalid_1000(),
+        "invalid_1000_full" => run_invalid_1000_full(),
         "hid_poll" => {
             let min = sys::argv_str(2, &mut arg2_buf)
                 .and_then(|s| s.parse::<usize>().ok())

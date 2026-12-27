@@ -4,6 +4,7 @@
 QEMU presses the keys, because the lock screen takes no key from the network. No program needs KVM
 here."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -334,6 +335,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
+        # Keep the pause-checked single-CPU key derivation sequence strictly solo.
         image = image_with(tmp, "own", token)
         boot(tmp, image, token, lambda d: (set_password(d), lock_and_open(d)))
         boot(tmp, image, token, guess)
@@ -341,18 +343,38 @@ def main():
         good = key_file(PASSWORD)
         broken = bytearray(good)
         broken[20] ^= 1
-        boot(tmp, image_with(tmp, "open", None, ("LOCK.KEY", good)), None, without_token)
-        boot(tmp, image_with(tmp, "copy", token, ("LOCK.KEY", bytes(broken)),
-                             ("LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
-        print("PASS the copy opens a computer with a damaged password file", flush=True)
-        # The second start has no write from its first moment.
-        disk = FaultDisk(image_with(tmp, "refuses", token, ("LOCK.KEY", good)), tmp / "disk")
-        for _ in range(2):
-            boot(tmp, disk.uri, token, lambda d: without_a_count(d, disk))
-        disk.close()
-        boot(tmp, image_with(tmp, "unused", token, ("LOCK.KEY", good),
-                             ("/CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
-        boot(tmp, image_with(tmp, "broken", token, ("LOCK.KEY", bytes(broken))), token, damaged)
+
+        def sub(name):
+            path = tmp / name
+            path.mkdir()
+            return path
+
+        def run_refuses():
+            sub_tmp = sub("refuses")
+            # The second start has no write from its first moment.
+            disk = FaultDisk(image_with(sub_tmp, "refuses", token, ("LOCK.KEY", good)), sub_tmp / "disk")
+            try:
+                for _ in range(2):
+                    boot(sub_tmp, disk.uri, token, lambda d: without_a_count(d, disk))
+            finally:
+                disk.close()
+
+        def run_unused():
+            sub_tmp = sub("unused")
+            boot(sub_tmp, image_with(sub_tmp, "unused", token, ("LOCK.KEY", good),
+                                     ("/CRANCFG.DAT", settings("idle.display_min=1\n"))), token, unused)
+
+        def run_short():
+            sub_tmp = sub("short")
+            boot(sub_tmp, image_with(sub_tmp, "open", None, ("LOCK.KEY", good)), None, without_token)
+            boot(sub_tmp, image_with(sub_tmp, "copy", token, ("LOCK.KEY", bytes(broken)),
+                                     ("LOCK.BAK", good)), token, lambda d: (d.type(PASSWORD + "\n"), d.opened()))
+            print("PASS the copy opens a computer with a damaged password file", flush=True)
+            boot(sub_tmp, image_with(sub_tmp, "broken", token, ("LOCK.KEY", bytes(broken))), token, damaged)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for fut in [pool.submit(fn) for fn in (run_refuses, run_unused, run_short)]:
+                fut.result()
 
 
 if __name__ == "__main__":

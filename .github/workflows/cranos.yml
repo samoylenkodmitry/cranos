@@ -84,8 +84,12 @@ jobs:
           store="$RUNNER_TEMP/source-store"
           python3 -B scripts/test_freeze_build.py
           pin=$(python3 -B scripts/pack_source_store.py "$store" --toolchain "$CRANOS_BUILD_TOOLCHAIN")
-          cargo "+$CRANOS_BUILD_TOOLCHAIN" run --locked -p cranos-runtime --example unpack_source_store -- \
-            "$store" "$pin" "$store/tree"
+          # Compile cranos-runtime once at -O0/-g0 with panic=unwind so both the unpacker example
+          # and the frozen integration test reuse the exact same rlib (sha2/lz4_flex keep -O3).
+          CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_PANIC=unwind \
+            cargo "+$CRANOS_BUILD_TOOLCHAIN" build --locked -p cranos-runtime \
+            --example unpack_source_store --test frozen
+          target/debug/examples/unpack_source_store "$store" "$pin" "$store/tree"
           # Exercise the real Cargo unit graph with a fixture compiler identity.
           for mode in eager scoped; do
             flags=()
@@ -96,6 +100,7 @@ jobs:
               --snapshot "$pin" --compiler "$(printf '%064d' 1)" \
               --package cranos-boot-info --example sha256)
             CRANOS_TEST_VOLUME="$store/$mode.img" CRANOS_TEST_PIN="$frozen" CRANOS_TEST_MODE="$mode" \
+              CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_PANIC=unwind \
               cargo "+$CRANOS_BUILD_TOOLCHAIN" test --locked -p cranos-runtime --test frozen -- --ignored
           done
           # Hash every unpacked vendored file, directory and rust-src.lock on disk so any missing
@@ -440,13 +445,23 @@ jobs:
         with:
           key: ${{ steps.deps.outputs.cache-primary-key }}
           path: ${{ runner.temp }}/host-tests/debug/build
-      - run: python3 scripts/test_source_store.py
+      # Reuse the already-compiled cranos-runtime rlib from host-tests (after cache save).
+      - env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/host-tests
+          CARGO_PROFILE_DEV_PANIC: unwind
+          CARGO_UNSTABLE_CHECKSUM_FRESHNESS: "true"
+          CARGO_BUILD_FINGERPRINT: content
+        run: python3 scripts/test_source_store.py
       - name: Link generated button code at the sandbox address
         run: |
           mkdir -p "$RUNNER_TEMP/buttons/out"
-          cargo +nightly run -p cranos-runtime --example buttons > "$RUNNER_TEMP/buttons/app.rs"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/host-tests" CARGO_PROFILE_DEV_PANIC=unwind \
+            CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true CARGO_BUILD_FINGERPRINT=content \
+            cargo +nightly run -p cranos-runtime --example buttons > "$RUNNER_TEMP/buttons/app.rs"
           mkdir -p "$RUNNER_TEMP/field/out"
-          cargo +nightly run -p cranos-runtime --example field > "$RUNNER_TEMP/field/app.rs"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/host-tests" CARGO_PROFILE_DEV_PANIC=unwind \
+            CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true CARGO_BUILD_FINGERPRINT=content \
+            cargo +nightly run -p cranos-runtime --example field > "$RUNNER_TEMP/field/app.rs"
           cd "$RUNNER_TEMP/buttons"
           cp "$GITHUB_WORKSPACE/scripts/sandbox.ld" app.ld
           export RUSTUP_TOOLCHAIN=nightly APP_LINKER_SCRIPT=app.ld
@@ -653,9 +668,10 @@ jobs:
     strategy:
       fail-fast: false
       # The account has about 20 machines for all its repositories, and GitHub serves them in order.
+      # Order longest shards first (LPT) so wave 2 finishes without a single long tail.
       max-parallel: 4
       matrix:
-        suite: [desktop, updates, storage, workers, devices, programs, toolchain]
+        suite: [storage, updates, workers, toolchain, devices, desktop, programs]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -676,23 +692,39 @@ jobs:
       - name: Verify task windows, inference and process recovery
         if: matrix.suite == 'desktop'
         run: |
+          set -euo pipefail
           # The SMP probe can run without these payloads, but CI requires both paths.
           test -s dist/worker.elf
           test -s dist/stalled.elf
-          # Keep explicit TCG coverage for AMD SVM (absent on Intel KVM runners) and single-core icount.
-          python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf \
-            --stalled dist/stalled.elf --cpus 2 --min-cores 2 --tcg --require-svm
-          python3 scripts/test_task_boot.py
+          # Keep both boot-timing measurements strictly solo so host contention never skews clock/phase readings.
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf
           python3 scripts/test_boot_timing.py --efi dist/cranos.efi --app dist/cadence.elf --tcg --cpus 1
-          python3 scripts/test_pci_boot.py --efi dist/cranos.efi
-          python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf
-          python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
-            --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"
-          python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf \
-            --capture "$RUNNER_TEMP/shell"
-          python3 scripts/test_dock_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/dock"
-          python3 scripts/test_battery_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/battery"
+          # Run the remaining independent functional scripts two-way in parallel with non-interleaved logs.
+          run_pair() {
+            local dir p1 p2 c1=0 c2=0
+            dir=$(mktemp -d "$RUNNER_TEMP/desk-pair.XXXXXX")
+            bash -euo pipefail -c "$1" >"$dir/1.log" 2>&1 & p1=$!
+            bash -euo pipefail -c "$2" >"$dir/2.log" 2>&1 & p2=$!
+            wait "$p1" || c1=$?
+            wait "$p2" || c2=$?
+            cat "$dir/1.log"
+            cat "$dir/2.log"
+            rm -rf "$dir"
+            (( c1 == 0 && c2 == 0 ))
+          }
+          run_pair \
+            'python3 scripts/test_task_boot.py' \
+            'python3 scripts/test_shell_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf --capture "$RUNNER_TEMP/shell"'
+          run_pair \
+            'python3 scripts/test_battery_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/battery"' \
+            'python3 scripts/test_iommu_boot.py --efi dist/cranos.efi --driver dist/driver-probe.elf'
+          run_pair \
+            'python3 scripts/test_dock_boot.py --efi dist/cranos.efi --capture "$RUNNER_TEMP/dock"' \
+            'python3 scripts/test_process_boot.py --efi dist/cranos.efi --app dist/cranos-user.elf --stalled dist/stalled.elf --capture "$RUNNER_TEMP/process"'
+          # Keep explicit TCG coverage for AMD SVM (absent on Intel KVM runners) and single-core icount.
+          run_pair \
+            'python3 scripts/test_pci_boot.py --efi dist/cranos.efi' \
+            'python3 scripts/test_smp_sync_boot.py --efi dist/cranos.efi --worker dist/worker.elf --stalled dist/stalled.elf --cpus 2 --min-cores 2 --tcg --require-svm'
       - name: Verify the lock screen
         if: matrix.suite == 'programs'
         run: |
@@ -700,10 +732,19 @@ jobs:
       - name: Exercise private files with disposable NVMe storage
         if: matrix.suite == 'storage'
         run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/stor-pair.XXXXXX")
           python3 scripts/test_storage_boot.py --efi dist/cranos.efi --app dist/private.elf \
-            --capture "$RUNNER_TEMP/private"
+            --capture "$RUNNER_TEMP/private" >"$dir/storage.log" 2>&1 & p1=$!
           python3 scripts/test_shared_boot.py --efi dist/cranos.efi --app dist/private.elf \
-            --reader dist/selected.elf --capture "$RUNNER_TEMP/shared"
+            --reader dist/selected.elf --capture "$RUNNER_TEMP/shared" >"$dir/shared.log" 2>&1 & p2=$!
+          c1=0; c2=0
+          wait "$p1" || c1=$?
+          wait "$p2" || c2=$?
+          cat "$dir/storage.log"
+          cat "$dir/shared.log"
+          rm -rf "$dir"
+          (( c1 == 0 && c2 == 0 ))
       - name: Keep the test dialog on a shared storage timeout
         if: failure() && matrix.suite == 'storage'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

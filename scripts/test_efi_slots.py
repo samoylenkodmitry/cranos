@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Boot a trial kernel and verify rollback after an incomplete update."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import mmap
 import os
@@ -599,11 +600,16 @@ if __name__ == "__main__":
         ten_consecutive_generations(args.efi, args.kernel)
     else:
         if args.group in ("all", "updates"):
-            for truncated in (False, True):
-                run(args.efi, args.kernel, args.app, truncated)
-            watchdog_rollback(args.efi, args.kernel)
-            watchdog_explicit_policy(args.efi, args.kernel)
-            transactions(args.efi, args.kernel)
+            update_tasks = (
+                lambda: transactions(args.efi, args.kernel),
+                lambda: watchdog_rollback(args.efi, args.kernel),
+                lambda: watchdog_explicit_policy(args.efi, args.kernel),
+                lambda: run(args.efi, args.kernel, args.app, False),
+                lambda: run(args.efi, args.kernel, args.app, True),
+            )
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                for fut in [pool.submit(fn) for fn in update_tasks]:
+                    fut.result()
         if args.group in ("all", "compatibility"):
             compatibility(args.efi, args.kernel)
         if args.ten_gen:

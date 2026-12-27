@@ -6,6 +6,9 @@ Parses actual leading x86-64 legacy prefix bytes (so displacement bytes such as
 prefix lines like `66 f0 lock` and GNU single-line `lock cmpxchg` are handled).
 """
 import argparse
+from bisect import bisect_left
+from concurrent.futures import ProcessPoolExecutor
+import os
 from pathlib import Path
 import re
 import shutil
@@ -45,6 +48,16 @@ RING3_WINDOW_SYMBOLS = (
 FN_RE = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 INSN_RE = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s+(.+)$")
 ATOMIC_MNEM_RE = re.compile(r"\b(cmpxchg\w*|xadd\w*)\b")
+NEG_OFF_RE = re.compile(r"-0x([0-9a-f]+)\(")
+
+LEGACY_PREFIX_BYTES_B = frozenset(b.encode("ascii") for b in LEGACY_PREFIX_BYTES)
+PREFIX_ONLY_MNEMONICS_B = frozenset(m.encode("ascii") for m in PREFIX_ONLY_MNEMONICS)
+FN_RE_B = re.compile(rb"^[0-9a-f]+ <(.+)>:$")
+INSN_RE_B = re.compile(rb"^\s*([0-9a-f]+):\s+([0-9a-f]{2}(?:\s+[0-9a-f]{2})*)\s+(.+)$")
+ATOMIC_MNEM_RE_B = re.compile(rb"\b(cmpxchg\w*|xadd\w*)\b")
+NEG_OFF_RE_B = re.compile(rb"-0x([0-9a-f]+)\(")
+SHF_EXECINSTR = 0x4
+STT_FUNC = 2
 
 
 def align_up(val: int, align: int) -> int:
@@ -72,7 +85,7 @@ def is_prefix_only_line(raw_hex: list[str], asm_text: str) -> tuple[bool, bool]:
     return True, ("f0" in raw_hex)
 
 
-def parse_elf(elf_path: Path):
+def parse_elf_details(elf_path: Path):
     data = elf_path.read_bytes()
     if data[:4] != b"\x7fELF" or data[4] != 2:
         raise AssertionError(f"{elf_path} is not a 64-bit ELF")
@@ -114,11 +127,14 @@ def parse_elf(elf_path: Path):
 
     symtab = None
     strtab_off = None
+    exec_ranges = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        _sh_name, sh_type, _flags, _addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = (
+        _sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = (
             struct.unpack_from("<IIQQQQIIQQ", data, off)
         )
+        if (sh_flags & SHF_EXECINSTR) and sh_size > 0:
+            exec_ranges.append((sh_addr, sh_addr + sh_size))
         if sh_type == 2:
             symtab = (sh_offset, sh_size, sh_entsize)
             strtab_off = struct.unpack_from("<Q", data, e_shoff + sh_link * e_shentsize + 24)[0]
@@ -127,11 +143,14 @@ def parse_elf(elf_path: Path):
         raise AssertionError("ELF has no .symtab")
 
     syms = {}
+    func_starts_set = set()
     soff, ssz, sentsz = symtab
     for pos in range(soff, soff + ssz, sentsz):
-        st_name, _info, _other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, pos)
+        st_name, st_info, _other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, pos)
         if st_shndx != 0:
             syms[cstr(strtab_off + st_name)] = (st_value, st_size)
+            if (st_info & 0xF) == STT_FUNC and st_size > 0:
+                func_starts_set.add(st_value)
 
     for req in REQUIRED_PAL_SYMBOLS:
         if req not in syms:
@@ -151,7 +170,213 @@ def parse_elf(elf_path: Path):
     if meta != pt_tls:
         raise AssertionError(f"__cranos_tls_meta {meta} != PT_TLS {pt_tls}")
 
+    return pt_tls, syms, exec_ranges, sorted(func_starts_set)
+
+
+def parse_elf(elf_path: Path):
+    pt_tls, syms, _exec_ranges, _func_starts = parse_elf_details(elf_path)
     return pt_tls, syms
+
+
+def split_exec_ranges(
+    exec_ranges: list[tuple[int, int]],
+    func_starts: list[int],
+    workers: int,
+) -> list[tuple[int | None, int | None]]:
+    """Partition a single large executable section along exact function boundaries."""
+    if workers <= 1 or len(exec_ranges) != 1 or not func_starts:
+        return [(None, None)]
+    base, end = exec_ranges[0]
+    size = end - base
+    if size < (1 << 20):
+        return [(None, None)]
+    cuts = [base]
+    for idx in range(1, workers):
+        target = base + (size * idx) // workers
+        pos = bisect_left(func_starts, target)
+        if pos < len(func_starts):
+            cand = func_starts[pos]
+            if cuts[-1] < cand < end:
+                cuts.append(cand)
+    cuts.append(end)
+    return list(zip(cuts, cuts[1:]))
+
+
+def analyze_bytes_stream(
+    byte_lines,
+    pt_tls: tuple[int, int, int, int],
+    required_patterns=REQUIRED_ATOMIC_PATTERNS,
+    *,
+    collect_stub: bool = True,
+):
+    tcb_offset = align_up(pt_tls[2], pt_tls[3])
+    tcb_limit = tcb_offset + 0x1000
+
+    cur_fn = ""
+    cur_is_lapic_eoi = False
+    cur_matched_labels: tuple[str, ...] = ()
+    in_stub = False
+    stub_lines: list[str] = []
+    carried_lock_prefix = False
+    total_locked = 0
+    total_unlocked = 0
+    matched_atomic_fns = {label: [0, 0] for label, _ in required_patterns}
+    fs_self_loads = 0
+    max_tls_neg_off = 0
+    lapic_eoi_fs_refs = 0
+    fs_lookahead = 0
+
+    for raw_line in byte_lines:
+        line = raw_line.rstrip(b"\r\n")
+        if fs_lookahead:
+            fs_lookahead -= 1
+            if b"-0x" in line:
+                for om in NEG_OFF_RE_B.finditer(line):
+                    off_val = int(om.group(1), 16)
+                    if off_val <= tcb_limit and off_val > max_tls_neg_off:
+                        max_tls_neg_off = off_val
+
+        if line.endswith(b">:") and (m_fn := FN_RE_B.match(line)):
+            cur_fn_b = m_fn.group(1)
+            cur_fn = cur_fn_b.decode("utf-8", "replace")
+            cur_is_lapic_eoi = cur_fn == "lapic_eoi" or cur_fn.endswith("::lapic_eoi")
+            cur_matched_labels = tuple(label for label, pat in required_patterns if pat.search(cur_fn))
+            carried_lock_prefix = False
+            in_stub = collect_stub and (b"common_exception_stub" in cur_fn_b)
+            if in_stub:
+                stub_lines.append(line.decode("utf-8", "replace"))
+            continue
+
+        if in_stub:
+            stub_lines.append(line.decode("utf-8", "replace"))
+
+        if (
+            not carried_lock_prefix
+            and b"f0" not in line
+            and b"cmpxchg" not in line
+            and b"xadd" not in line
+            and b"fs:" not in line
+        ):
+            continue
+
+        m_in = INSN_RE_B.match(line)
+        if not m_in:
+            carried_lock_prefix = False
+            continue
+        raw_hex = m_in.group(2).lower().split()
+        asm_text = m_in.group(3).strip()
+
+        if raw_hex and all(b in LEGACY_PREFIX_BYTES_B for b in raw_hex):
+            tokens = asm_text.split()
+            if tokens and all(tok in PREFIX_ONLY_MNEMONICS_B for tok in tokens):
+                carried_lock_prefix = carried_lock_prefix or (b"f0" in raw_hex)
+                continue
+
+        has_leading_f0 = False
+        for b in raw_hex:
+            if b in LEGACY_PREFIX_BYTES_B:
+                if b == b"f0":
+                    has_leading_f0 = True
+            else:
+                break
+        is_locked = carried_lock_prefix or has_leading_f0
+        carried_lock_prefix = False
+
+        if b"%fs:" in asm_text or b"fs:" in asm_text:
+            if cur_is_lapic_eoi:
+                lapic_eoi_fs_refs += 1
+            if b"%fs:0x0" in asm_text or b"fs:0x0" in asm_text:
+                fs_self_loads += 1
+                fs_lookahead = 3
+
+        if ATOMIC_MNEM_RE_B.search(asm_text):
+            if is_locked:
+                total_locked += 1
+            else:
+                total_unlocked += 1
+            slot = 0 if is_locked else 1
+            for label in cur_matched_labels:
+                matched_atomic_fns[label][slot] += 1
+
+    return (
+        {
+            "tcb_offset": tcb_offset,
+            "total_locked": total_locked,
+            "total_unlocked": total_unlocked,
+            "matched_atomic_fns": matched_atomic_fns,
+            "fs_self_loads": fs_self_loads,
+            "max_tls_neg_off": max_tls_neg_off,
+            "lapic_eoi_fs_refs": lapic_eoi_fs_refs,
+        },
+        "\n".join(stub_lines),
+    )
+
+
+def _disassemble_chunk(
+    tool: str,
+    elf_path: Path,
+    pt_tls: tuple[int, int, int, int],
+    bounds: tuple[int | None, int | None],
+    required_patterns=REQUIRED_ATOMIC_PATTERNS,
+):
+    start, stop = bounds
+    range_args = []
+    if start is not None and stop is not None:
+        range_args = [f"--start-address={start:#x}", f"--stop-address={stop:#x}"]
+    for extra in (["--demangle"], []):
+        cmd = [tool, "-d", *extra, *range_args, str(elf_path)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert proc.stdout is not None and proc.stderr is not None
+        res, stub = analyze_bytes_stream(proc.stdout, pt_tls, required_patterns)
+        err = proc.stderr.read()
+        proc.stdout.close()
+        proc.stderr.close()
+        if proc.wait() == 0:
+            return res, stub
+        if not extra:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=err)
+    raise AssertionError("unreachable")
+
+
+def _disassemble_chunk_worker(args):
+    tool, elf_path, pt_tls, bounds = args
+    return _disassemble_chunk(tool, elf_path, pt_tls, bounds, REQUIRED_ATOMIC_PATTERNS)
+
+
+def analyze_elf_parallel(
+    elf_path: Path,
+    pt_tls: tuple[int, int, int, int],
+    exec_ranges: list[tuple[int, int]],
+    func_starts: list[int],
+    required_patterns=REQUIRED_ATOMIC_PATTERNS,
+):
+    tool = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if not tool:
+        raise AssertionError("neither llvm-objdump nor objdump found")
+    workers = min(4, max(1, os.cpu_count() or 1))
+    chunks = split_exec_ranges(exec_ranges, func_starts, workers)
+    if len(chunks) == 1 or required_patterns is not REQUIRED_ATOMIC_PATTERNS:
+        return _disassemble_chunk(tool, elf_path, pt_tls, chunks[0], required_patterns)
+    work = [(tool, elf_path, pt_tls, bounds) for bounds in chunks]
+    with ProcessPoolExecutor(max_workers=len(chunks)) as pool:
+        parts = list(pool.map(_disassemble_chunk_worker, work))
+    merged = {
+        "tcb_offset": parts[0][0]["tcb_offset"],
+        "total_locked": sum(r["total_locked"] for r, _ in parts),
+        "total_unlocked": sum(r["total_unlocked"] for r, _ in parts),
+        "matched_atomic_fns": {
+            label: [
+                sum(r["matched_atomic_fns"][label][0] for r, _ in parts),
+                sum(r["matched_atomic_fns"][label][1] for r, _ in parts),
+            ]
+            for label, _ in required_patterns
+        },
+        "fs_self_loads": sum(r["fs_self_loads"] for r, _ in parts),
+        "max_tls_neg_off": max(r["max_tls_neg_off"] for r, _ in parts),
+        "lapic_eoi_fs_refs": sum(r["lapic_eoi_fs_refs"] for r, _ in parts),
+    }
+    stub_dis = "\n".join(stub for _, stub in parts if stub)
+    return merged, stub_dis
 
 
 def run_objdump(elf_path: Path) -> str:
@@ -236,8 +461,7 @@ def analyze_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_pa
     }
 
 
-def verify_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_patterns=REQUIRED_ATOMIC_PATTERNS):
-    res = analyze_disassembly(dis, pt_tls, required_patterns)
+def verify_disassembly_result(res):
     if res["lapic_eoi_fs_refs"] != 0:
         raise AssertionError(f"lapic_eoi must not touch %fs: TLS (found {res['lapic_eoi_fs_refs']} refs)")
     if res["fs_self_loads"] == 0:
@@ -255,6 +479,10 @@ def verify_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_pat
         if locked_cnt == 0:
             raise AssertionError(f"named atomic function {label!r} had 0 locked cmpxchg/xadd instructions")
     return res
+
+
+def verify_disassembly(dis: str, pt_tls: tuple[int, int, int, int], required_patterns=REQUIRED_ATOMIC_PATTERNS):
+    return verify_disassembly_result(analyze_disassembly(dis, pt_tls, required_patterns))
 
 
 def _sim_ring3_dispatch(
@@ -564,6 +792,27 @@ ffffffff80016746: 4c 89 e0                      movq %r12, %rax
     fixed_stub = buggy_stub.replace("73 00                         jae 0xffffffff80016729", "72 1d                         jb 0xffffffff80016746")
     verify_ring3_fs_windows(fixed_stub, stub_syms)
 
+    # 5. Streaming byte analyzer and symbol-aligned chunk splitter stay exact.
+    stream_res, stream_stub = analyze_bytes_stream(
+        (dis_multi + "\n" + split_lock + "\n" + fixed_stub).encode("utf-8").splitlines(keepends=True),
+        dummy_tls,
+        alloc_only,
+    )
+    str_res = analyze_disassembly(dis_multi + "\n" + split_lock + "\n" + fixed_stub, dummy_tls, alloc_only)
+    assert stream_res == str_res, (stream_res, str_res)
+    verify_ring3_fs_windows(stream_stub, stub_syms)
+    chunks = split_exec_ranges(
+        [(0x1000_0000, 0x1040_0000)],
+        [0x1000_0000, 0x1010_0080, 0x1020_0100, 0x1030_0040],
+        4,
+    )
+    assert chunks == [
+        (0x1000_0000, 0x1010_0080),
+        (0x1010_0080, 0x1020_0100),
+        (0x1020_0100, 0x1030_0040),
+        (0x1030_0040, 0x1040_0000),
+    ], chunks
+
     print("PASS check_kernel_atomics.py --self-test (displacement, multi-line 66 f0 lock, GNU single-line, alloc/dealloc separation, ring3 FS-window dispatch)")
     return 0
 
@@ -575,10 +824,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         return run_self_test()
-    pt_tls, syms = parse_elf(args.elf)
-    dis = run_objdump(args.elf)
-    res = verify_disassembly(dis, pt_tls)
-    win = verify_ring3_fs_windows(dis, syms)
+    pt_tls, syms, exec_ranges, func_starts = parse_elf_details(args.elf)
+    res, stub_dis = analyze_elf_parallel(args.elf, pt_tls, exec_ranges, func_starts)
+    res = verify_disassembly_result(res)
+    win = verify_ring3_fs_windows(stub_dis, syms)
     print(
         f"PASS ELF atomics & TLS check: "
         f"PT_TLS(filesz={pt_tls[1]}, memsz={pt_tls[2]}, align={pt_tls[3]}, tcb_offset={res['tcb_offset']:#x}), "

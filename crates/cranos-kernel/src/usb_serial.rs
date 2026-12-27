@@ -5,13 +5,15 @@
 //! leases with zero-leak detach cleanup, and serves `/drivers/serial/status` and
 //! `/drivers/serial/selftest`.
 
-use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
+use alloc::{string::String, vec::Vec};
 
 use cranos_runtime::driver_sdk::{USB_MAX_CONTROL_LEN, UsbInterfaceDesc};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::{
+    StackU64Set, write_json_error_debug_strict_into,
+};
 use cranos_runtime::kernel_io_drivers_hotpath::{
     UsbSerialDeviceView, UsbSerialLeasePoolView, UsbSerialLeaseView,
-    write_usb_serial_error_json_into, write_usb_serial_selftest_json_into,
-    write_usb_serial_status_json_into,
+    write_usb_serial_selftest_json_into, write_usb_serial_status_json_into,
 };
 use cranos_runtime::usb_serial::{
     LineCoding, SERIAL_DEFAULT_LEASE_SLOTS, SERIAL_DEFAULT_RING_BYTES, SERIAL_DESC_CONFIG,
@@ -99,13 +101,11 @@ pub fn sync_from_xhci() {
         if st.bindings.is_empty() && st.inspected_instances.is_empty() {
             return;
         }
-        let mut detached = Vec::new();
+        let mut detached = StackU64Set::<32>::new();
         for b in st.bindings.drain(..) {
-            if !detached.contains(&b.instance_id) {
-                detached.push(b.instance_id);
-            }
+            detached.insert_unique(b.instance_id);
         }
-        for id in detached {
+        for id in detached.iter() {
             let revoked = st.leases.revoke_instance(id);
             kprintln!(
                 "[usb-serial] Detached instance={} revoked_leases={}",
@@ -117,12 +117,10 @@ pub fn sync_from_xhci() {
         return;
     }
 
-    let mut grouped: BTreeMap<u64, (u16, u16, u8, Vec<UsbInterfaceDesc>)> = BTreeMap::new();
+    let mut grouped: Vec<(u64, u16, u16, u8, Vec<UsbInterfaceDesc>)> =
+        Vec::with_capacity(generic.len().min(8));
     for g in generic {
-        let entry = grouped
-            .entry(g.instance_id)
-            .or_insert_with(|| (g.vendor_id, g.product_id, g.speed, Vec::new()));
-        entry.3.push(UsbInterfaceDesc {
+        let desc = UsbInterfaceDesc {
             vendor_id: g.vendor_id,
             product_id: g.product_id,
             interface: g.interface,
@@ -132,7 +130,17 @@ pub fn sync_from_xhci() {
             speed: g.speed,
             device_interface_count: g.device_interface_count,
             endpoints: g.endpoints,
-        });
+        };
+        if let Some(entry) = grouped.iter_mut().find(|e| e.0 == g.instance_id) {
+            entry.4.push(desc);
+        } else {
+            let mut ifaces = Vec::with_capacity(2);
+            ifaces.push(desc);
+            grouped.push((g.instance_id, g.vendor_id, g.product_id, g.speed, ifaces));
+        }
+    }
+    if grouped.len() > 1 {
+        grouped.sort_unstable_by_key(|e| e.0);
     }
 
     let candidate_ids: Vec<(u64, u16, u16, u8, Vec<UsbInterfaceDesc>)> = {
@@ -140,15 +148,15 @@ pub fn sync_from_xhci() {
         let st = guard.get_or_insert_with(SerialKernelState::new);
 
         // Unconditionally revoke leases and drop bindings for detached USB instances first.
-        let mut detached = Vec::new();
+        let mut detached = StackU64Set::<32>::new();
         st.bindings.retain(|b| {
-            let alive = grouped.contains_key(&b.instance_id);
-            if !alive && !detached.contains(&b.instance_id) {
-                detached.push(b.instance_id);
+            let alive = grouped.iter().any(|e| e.0 == b.instance_id);
+            if !alive {
+                detached.insert_unique(b.instance_id);
             }
             alive
         });
-        for id in detached {
+        for id in detached.iter() {
             let revoked = st.leases.revoke_instance(id);
             kprintln!(
                 "[usb-serial] Detached instance={} revoked_leases={}",
@@ -156,13 +164,11 @@ pub fn sync_from_xhci() {
                 revoked
             );
         }
-        st.inspected_instances.retain(|id| grouped.contains_key(id));
+        st.inspected_instances
+            .retain(|id| grouped.iter().any(|e| e.0 == *id));
 
+        grouped.retain(|(id, ..)| !st.inspected_instances.contains(id));
         grouped
-            .into_iter()
-            .filter(|(id, _)| !st.inspected_instances.contains(id))
-            .map(|(id, (vid, pid, speed, ifaces))| (id, vid, pid, speed, ifaces))
-            .collect()
     };
 
     let mut cfg_buf = [0u8; SERIAL_CONFIG_STACK_CAP];
@@ -304,9 +310,8 @@ pub fn selftest_json() -> String {
             out
         }
         Err(err) => {
-            let msg = format!("{err:?}");
-            let mut out = String::with_capacity(32 + msg.len());
-            write_usb_serial_error_json_into(&mut out, &msg);
+            let mut out = String::with_capacity(64);
+            write_json_error_debug_strict_into(&mut out, &err);
             out
         }
     }

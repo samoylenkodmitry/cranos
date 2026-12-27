@@ -96,6 +96,7 @@ pub mod kept_close;
 pub mod kernel_policy_endpoints_hotpath;
 pub mod kernel_apps_bridge_hotpath;
 pub mod kernel_compose_vfs_nvqwen_hotpath;
+pub mod kernel_client_tasks_tray_hotpath;
 pub mod kernel_core_loop_hotpath;
 pub mod kernel_desktop_reg_wififw_hotpath;
 pub mod kernel_hda_i2c_pci_boot_hotpath;

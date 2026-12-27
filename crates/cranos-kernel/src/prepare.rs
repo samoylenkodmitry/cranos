@@ -21,12 +21,13 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 use cranos_runtime::close_wait::{CloseWait, Step};
+use cranos_runtime::kernel_client_tasks_tray_hotpath::select_first_prepare_candidate;
 use cranos_runtime::kernel_zim_config_hotpath::{
     PrepareJobView, prepare_entry_settings_hash, write_prepare_now_prefix,
     write_prepare_tried_suffix,
 };
 use cranos_runtime::linux_app::Entry;
-use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs, order};
+use cranos_runtime::prepare::{Computer, Look, Pictures, START_PLACES, Signs};
 use cranos_runtime::program_note::{ProgramNote, change, use_now};
 use cranos_runtime::render::Backend;
 use cranos_runtime::vm_snapshot::{SnapshotImage, cache_name};
@@ -154,6 +155,9 @@ pub fn status_json() -> String {
 /// A person starts this program and nothing else. Returns its surface when it already starts or waits.
 /// It then has its window. A program that shares its container also takes the guest of another one.
 pub fn click(index: usize, entry: &Entry) -> Option<u64> {
+    if !is_running() {
+        return None;
+    }
     let group = crate::app_registry::shares_home(entry).then(|| memory_name(entry));
     let mut slot = JOB.lock();
     let job = slot.take_if(|job| {
@@ -189,11 +193,14 @@ fn settings(entry: &Entry) -> u32 {
 
 /// A prepared copy runs with the settings of its own start. After a change of the settings it is worthless.
 fn drop_changed(key: &str) {
+    if !copies::is_prepared(key) {
+        return;
+    }
     let Some(now) = catalog().iter().find(|entry| memory_name(entry) == key).map(settings) else {
         return;
     };
     let changed = |note: &ProgramNote| note.key == key && note.settings != 0 && note.settings != now;
-    if copies::is_prepared(key) && store::notes().iter().any(changed) {
+    if store::notes().iter().any(changed) {
         crate::session_end::delete_memory(key);
     }
 }
@@ -357,8 +364,12 @@ async fn next_program() -> Option<Candidate> {
         found.push(Candidate { entry: entry.clone(), index, key, own, version });
         cranos_runtime::checkpoint().await;
     }
-    let programs: Vec<_> = found.iter().map(|one| (one.own.clone(), one.version)).collect();
-    let first = *order(&programs, &store::notes(), BUILD).first()?;
+    let notes = store::notes();
+    let first = select_first_prepare_candidate(
+        found.iter().map(|one| (one.own.as_str(), one.version)),
+        &notes,
+        BUILD,
+    )?;
     Some(found.swap_remove(first))
 }
 

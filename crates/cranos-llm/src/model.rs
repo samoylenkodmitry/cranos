@@ -427,7 +427,7 @@ impl InferenceState {
                 logits: vec![0.0; ink.config.vocab_size_unpadded],
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
-                inkling2: Some(Inkling2State::new(&ink.config)),
+                inkling2: Some(Inkling2State::new_for_model(ink)),
                 qwen4exp: None,
                 vocab_size: ink.config.vocab_size_unpadded,
             },
@@ -439,7 +439,7 @@ impl InferenceState {
                 quant_in: QuantInput::with_max_dim(0),
                 dense_batch: None,
                 inkling2: None,
-                qwen4exp: Some(Qwen4ExpState::new(&q4.config)),
+                qwen4exp: Some(Qwen4ExpState::new_for_model(q4)),
                 vocab_size: q4.config.vocab_size,
             },
         }
@@ -584,7 +584,7 @@ fn load_optional_layer_f32_vec(
 
 impl<'a> Model<'a> {
     pub fn load(gguf_bytes: &'a [u8], max_seq_len: usize) -> Result<Self, &'static str> {
-        let gguf = GgufFile::parse(gguf_bytes)?;
+        let gguf = GgufFile::parse_without_tokenizer(gguf_bytes)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
 
         let arch = String::from(gguf.get_str("general.architecture").unwrap_or("qwen3"));
@@ -2475,42 +2475,25 @@ fn argmax_logits(logits: &[f32]) -> u32 {
     if logits.is_empty() {
         return 0;
     }
-    let mut b0 = f32::NEG_INFINITY;
-    let mut b1 = f32::NEG_INFINITY;
-    let mut b2 = f32::NEG_INFINITY;
-    let mut b3 = f32::NEG_INFINITY;
-    let mut i0 = 0usize;
-    let mut i1 = 0usize;
-    let mut i2 = 0usize;
-    let mut i3 = 0usize;
-    let (chunks, rem) = logits.as_chunks::<4>();
-    let mut base = 0usize;
-    for c in chunks {
-        if c[0] > b0 {
-            b0 = c[0];
-            i0 = base;
-        }
-        if c[1] > b1 {
-            b1 = c[1];
-            i1 = base + 1;
-        }
-        if c[2] > b2 {
-            b2 = c[2];
-            i2 = base + 2;
-        }
-        if c[3] > b3 {
-            b3 = c[3];
-            i3 = base + 3;
-        }
-        base += 4;
-    }
     let mut best_val = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
-    for (v, idx) in [(b0, i0), (b1, i1), (b2, i2), (b3, i3)] {
-        if v > best_val || (v == best_val && v > f32::NEG_INFINITY && idx < best_idx) {
-            best_val = v;
-            best_idx = idx;
+    let (chunks, rem) = logits.as_chunks::<16>();
+    let mut base = 0usize;
+    for c in chunks {
+        let m0 = c[0].max(c[1]).max(c[2].max(c[3]));
+        let m1 = c[4].max(c[5]).max(c[6].max(c[7]));
+        let m2 = c[8].max(c[9]).max(c[10].max(c[11]));
+        let m3 = c[12].max(c[13]).max(c[14].max(c[15]));
+        let cmax = m0.max(m1).max(m2.max(m3));
+        if cmax > best_val {
+            for (lane, &v) in c.iter().enumerate() {
+                if v > best_val {
+                    best_val = v;
+                    best_idx = base + lane;
+                }
+            }
         }
+        base += 16;
     }
     for (lane, &v) in rem.iter().enumerate() {
         if v > best_val {

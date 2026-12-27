@@ -150,19 +150,18 @@ pub fn f32_exp(x: f32) -> f32 {
 }
 
 // Branchless auto-vectorizable exp(x) for `x <= 0.0` (used in softmax after subtracting max).
-// Eliminates upper-bound and NaN branches inside the inner loop so LLVM emits full NEON/SIMD.
+// Uses Estrin's scheme and a +126.5 bias to eliminate floor branches and halve polynomial depth.
 #[inline(always)]
 fn f32_exp_nonpos_fast(x: f32) -> f32 {
-    let xc = if x < EXP_MIN_NORMAL_X {
-        EXP_MIN_NORMAL_X
-    } else {
-        x
-    };
-    let kp126 = (xc * EXP_LOG2E + 126.5) as i32;
-    let k = (kp126 - 126) as f32;
-    let r = (xc - k * EXP_LN2_HI) - k * EXP_LN2_LO;
-    let poly = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * 0.008333334))));
-    let pow2 = f32::from_bits(((kp126 + 1) as u32) << 23);
+    let kp126 = (x * EXP_LOG2E + 126.5) as i32;
+    let k = kp126.wrapping_sub(126) as f32;
+    let r = (x - k * EXP_LN2_HI) - k * EXP_LN2_LO;
+    let r2 = r * r;
+    let p01 = 1.0 + r;
+    let p23 = 0.5 + r * 0.16666667;
+    let p45 = 0.041666668 + r * 0.008333334;
+    let poly = p01 + r2 * (p23 + r2 * p45);
+    let pow2 = f32::from_bits((kp126.wrapping_add(1) as u32) << 23);
     let res = poly * pow2;
     if x <= EXP_MIN_NORMAL_X { 0.0 } else { res }
 }
@@ -171,20 +170,22 @@ fn f32_exp_nonpos_fast(x: f32) -> f32 {
 // and returning 0.0 below `EXP_MIN_NORMAL_X` / +inf above `EXP_MAX_FINITE_X` / NaN on NaN.
 #[inline(always)]
 fn f32_exp_branchless(x: f32) -> f32 {
-    let xc = x.clamp(EXP_MIN_NORMAL_X, EXP_MAX_FINITE_X);
-    // Shift by +126.5 so truncation `as i32` is exact `floor` without any branch.
-    let kp126 = (xc * EXP_LOG2E + 126.5) as i32;
-    let k = (kp126 - 126) as f32;
-    let r = (xc - k * EXP_LN2_HI) - k * EXP_LN2_LO;
-    let poly = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666667 + r * (0.041666668 + r * 0.008333334))));
-    let pow2 = f32::from_bits(((kp126 + 1) as u32) << 23);
+    // Shift by +126.5 so truncation `as i32` is exact `floor` across `(-87.33654, 88.0]`
+    // with no clamp or floor branch; out-of-range lanes are masked below.
+    let kp126 = (x * EXP_LOG2E + 126.5) as i32;
+    let k = kp126.wrapping_sub(126) as f32;
+    let r = (x - k * EXP_LN2_HI) - k * EXP_LN2_LO;
+    let r2 = r * r;
+    let p01 = 1.0 + r;
+    let p23 = 0.5 + r * 0.16666667;
+    let p45 = 0.041666668 + r * 0.008333334;
+    let poly = p01 + r2 * (p23 + r2 * p45);
+    let pow2 = f32::from_bits((kp126.wrapping_add(1) as u32) << 23);
     let res = poly * pow2;
     if x <= EXP_MIN_NORMAL_X {
         0.0
     } else if x > EXP_MAX_FINITE_X {
         f32::INFINITY
-    } else if x.is_nan() {
-        x
     } else {
         res
     }
@@ -465,9 +466,24 @@ pub fn build_rope_tables_recurrence(
     }
 }
 
+#[inline(always)]
+fn silu_branchless_fast(x: f32) -> f32 {
+    x / (1.0 + f32_exp_branchless(-x))
+}
+
+#[inline(always)]
+fn sigmoid_branchless_fast(x: f32) -> f32 {
+    1.0 / (1.0 + f32_exp_branchless(-x))
+}
+
 #[inline]
 pub fn silu(x: f32) -> f32 {
     x / (1.0 + f32_exp(-x))
+}
+
+#[inline(always)]
+pub(crate) fn silu_fast(x: f32) -> f32 {
+    silu_branchless_fast(x)
 }
 
 #[inline]
@@ -1342,6 +1358,14 @@ pub fn softmax_with_sink_in_place(scores: &mut [f32], sink: Option<f32>, caps: S
     }
 }
 
+/// Computes SiLU `x[i] = x[i] / (1 + exp(-x[i]))` in place using branchless SIMD-friendly arithmetic.
+#[inline]
+pub fn silu_in_place(x: &mut [f32], _caps: SimdCaps) {
+    for v in x.iter_mut() {
+        *v = silu_branchless_fast(*v);
+    }
+}
+
 /// Computes SwiGLU `gate[i] = silu(gate[i]) * up[i]` in place.
 #[inline]
 pub fn silu_mul_in_place(gate: &mut [f32], up: &[f32], caps: SimdCaps) {
@@ -1352,18 +1376,8 @@ pub fn silu_mul_in_place(gate: &mut [f32], up: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = gate.len().min(up.len());
-    let (gc, gr) = gate[..len].as_chunks_mut::<4>();
-    let (uc, ur) = up[..len].as_chunks::<4>();
-    for (g, u) in gc.iter_mut().zip(uc) {
-        let (g0, g1, g2, g3) = (g[0], g[1], g[2], g[3]);
-        g[0] = (g0 / (1.0 + f32_exp_branchless(-g0))) * u[0];
-        g[1] = (g1 / (1.0 + f32_exp_branchless(-g1))) * u[1];
-        g[2] = (g2 / (1.0 + f32_exp_branchless(-g2))) * u[2];
-        g[3] = (g3 / (1.0 + f32_exp_branchless(-g3))) * u[3];
-    }
-    for (g, &u) in gr.iter_mut().zip(ur) {
-        let gv = *g;
-        *g = (gv / (1.0 + f32_exp_branchless(-gv))) * u;
+    for (g, &u) in gate[..len].iter_mut().zip(&up[..len]) {
+        *g = silu_branchless_fast(*g) * u;
     }
 }
 
@@ -1377,16 +1391,8 @@ pub fn sigmoid_mul_in_place(dst: &mut [f32], gate: &[f32], caps: SimdCaps) {
     }
     let _ = caps;
     let len = dst.len().min(gate.len());
-    let (dc, dr) = dst[..len].as_chunks_mut::<4>();
-    let (gc, gr) = gate[..len].as_chunks::<4>();
-    for (d, g) in dc.iter_mut().zip(gc) {
-        d[0] *= 1.0 / (1.0 + f32_exp_branchless(-g[0]));
-        d[1] *= 1.0 / (1.0 + f32_exp_branchless(-g[1]));
-        d[2] *= 1.0 / (1.0 + f32_exp_branchless(-g[2]));
-        d[3] *= 1.0 / (1.0 + f32_exp_branchless(-g[3]));
-    }
-    for (d, &g) in dr.iter_mut().zip(gr) {
-        *d *= 1.0 / (1.0 + f32_exp_branchless(-g));
+    for (d, &g) in dst[..len].iter_mut().zip(&gate[..len]) {
+        *d *= sigmoid_branchless_fast(g);
     }
 }
 

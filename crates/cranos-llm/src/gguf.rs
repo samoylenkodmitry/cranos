@@ -380,17 +380,67 @@ pub struct TensorInfo {
     pub byte_len: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GgufRawArray<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) count: usize,
+}
+
+#[inline(always)]
+pub(crate) fn for_each_raw_bytes<'a>(arr: GgufRawArray<'a>, mut f: impl FnMut(usize, &'a [u8])) {
+    let mut rem = arr.bytes;
+    for idx in 0..arr.count {
+        let Some((len_bytes, rest)) = rem.split_at_checked(8) else {
+            break;
+        };
+        let len_u64 = u64::from_le_bytes([
+            len_bytes[0],
+            len_bytes[1],
+            len_bytes[2],
+            len_bytes[3],
+            len_bytes[4],
+            len_bytes[5],
+            len_bytes[6],
+            len_bytes[7],
+        ]);
+        let Ok(len) = usize::try_from(len_u64) else {
+            break;
+        };
+        let Some((str_bytes, next)) = rest.split_at_checked(len) else {
+            break;
+        };
+        rem = next;
+        f(idx, str_bytes);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn for_each_raw_str<'a>(arr: GgufRawArray<'a>, mut f: impl FnMut(usize, &'a str)) {
+    for_each_raw_bytes(arr, |idx, bytes| {
+        f(idx, core::str::from_utf8(bytes).unwrap_or(""));
+    });
+}
+
 pub struct GgufFile<'a> {
     pub data: &'a [u8],
     pub version: u32,
     pub kv: GgufMap<'a, GgufValue<'a>>,
     pub tensors: GgufMap<'a, TensorInfo>,
     pub data_base: usize,
+    raw_tokens: Option<GgufRawArray<'a>>,
+    raw_merges: Option<GgufRawArray<'a>>,
+    raw_token_types: Option<GgufRawArray<'a>>,
 }
 
 struct Cursor<'a> {
     data: &'a [u8],
     pos: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SkippedGgufArray<'a> {
+    elem_ty: u32,
+    raw: GgufRawArray<'a>,
 }
 
 impl<'a> Cursor<'a> {
@@ -453,20 +503,24 @@ impl<'a> Cursor<'a> {
         Ok(core::str::from_utf8(bytes).unwrap_or(""))
     }
 
-    fn read_value(&mut self, ty: u32, keep_arrays: bool) -> Result<GgufValue<'a>, &'static str> {
+    fn read_value(
+        &mut self,
+        ty: u32,
+        keep_arrays: bool,
+    ) -> Result<(GgufValue<'a>, Option<SkippedGgufArray<'a>>), &'static str> {
         match ty {
-            0 => Ok(GgufValue::U8(self.u8()?)),
-            1 => Ok(GgufValue::I8(self.u8()? as i8)),
-            2 => Ok(GgufValue::U16(self.u16()?)),
-            3 => Ok(GgufValue::I16(self.u16()? as i16)),
-            4 => Ok(GgufValue::U32(self.u32()?)),
-            5 => Ok(GgufValue::I32(self.u32()? as i32)),
-            6 => Ok(GgufValue::F32(f32::from_bits(self.u32()?))),
-            7 => Ok(GgufValue::Bool(self.u8()? != 0)),
-            8 => Ok(GgufValue::Str(self.str()?)),
-            10 => Ok(GgufValue::U64(self.u64()?)),
-            11 => Ok(GgufValue::I64(self.u64()? as i64)),
-            12 => Ok(GgufValue::F64(f64::from_bits(self.u64()?))),
+            0 => Ok((GgufValue::U8(self.u8()?), None)),
+            1 => Ok((GgufValue::I8(self.u8()? as i8), None)),
+            2 => Ok((GgufValue::U16(self.u16()?), None)),
+            3 => Ok((GgufValue::I16(self.u16()? as i16), None)),
+            4 => Ok((GgufValue::U32(self.u32()?), None)),
+            5 => Ok((GgufValue::I32(self.u32()? as i32), None)),
+            6 => Ok((GgufValue::F32(f32::from_bits(self.u32()?)), None)),
+            7 => Ok((GgufValue::Bool(self.u8()? != 0), None)),
+            8 => Ok((GgufValue::Str(self.str()?), None)),
+            10 => Ok((GgufValue::U64(self.u64()?), None)),
+            11 => Ok((GgufValue::I64(self.u64()? as i64), None)),
+            12 => Ok((GgufValue::F64(f64::from_bits(self.u64()?)), None)),
             9 => {
                 let elem_ty = self.u32()?;
                 let count = self.usize_u64()?;
@@ -500,7 +554,7 @@ impl<'a> Cursor<'a> {
                             v.push(core::str::from_utf8(str_bytes).unwrap_or(""));
                         }
                         self.pos = self.data.len() - rem.len();
-                        Ok(GgufValue::StrArray(v))
+                        Ok((GgufValue::StrArray(v), None))
                     }
                     5 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
@@ -511,7 +565,7 @@ impl<'a> Cursor<'a> {
                             .iter()
                             .map(|c| i32::from_le_bytes(*c))
                             .collect();
-                        Ok(GgufValue::I32Array(v))
+                        Ok((GgufValue::I32Array(v), None))
                     }
                     4 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
@@ -522,7 +576,7 @@ impl<'a> Cursor<'a> {
                             .iter()
                             .map(|c| u32::from_le_bytes(*c))
                             .collect();
-                        Ok(GgufValue::U32Array(v))
+                        Ok((GgufValue::U32Array(v), None))
                     }
                     6 if keep => {
                         let byte_len = count.checked_mul(4).ok_or("gguf array overflow")?;
@@ -533,12 +587,12 @@ impl<'a> Cursor<'a> {
                             .iter()
                             .map(|c| f32::from_le_bytes(*c))
                             .collect();
-                        Ok(GgufValue::F32Array(v))
+                        Ok((GgufValue::F32Array(v), None))
                     }
                     7 if keep => {
                         let raw = self.take(count)?;
                         let v: Vec<bool> = raw.iter().map(|&b| b != 0).collect();
-                        Ok(GgufValue::BoolArray(v))
+                        Ok((GgufValue::BoolArray(v), None))
                     }
                     10 if keep => {
                         let byte_len = count.checked_mul(8).ok_or("gguf array overflow")?;
@@ -549,7 +603,7 @@ impl<'a> Cursor<'a> {
                             .iter()
                             .map(|c| u64::from_le_bytes(*c))
                             .collect();
-                        Ok(GgufValue::U64Array(v))
+                        Ok((GgufValue::U64Array(v), None))
                     }
                     11 if keep => {
                         let byte_len = count.checked_mul(8).ok_or("gguf array overflow")?;
@@ -560,11 +614,17 @@ impl<'a> Cursor<'a> {
                             .iter()
                             .map(|c| i64::from_le_bytes(*c))
                             .collect();
-                        Ok(GgufValue::I64Array(v))
+                        Ok((GgufValue::I64Array(v), None))
                     }
                     _ => {
-                        self.skip_array_elements(elem_ty, count)?;
-                        Ok(GgufValue::SkippedArray)
+                        let bytes = self.skip_array_elements(elem_ty, count)?;
+                        Ok((
+                            GgufValue::SkippedArray,
+                            Some(SkippedGgufArray {
+                                elem_ty,
+                                raw: GgufRawArray { bytes, count },
+                            }),
+                        ))
                     }
                 }
             }
@@ -572,7 +632,12 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn skip_array_elements(&mut self, elem_ty: u32, count: usize) -> Result<(), &'static str> {
+    fn skip_array_elements(
+        &mut self,
+        elem_ty: u32,
+        count: usize,
+    ) -> Result<&'a [u8], &'static str> {
+        let start = self.pos;
         match elem_ty {
             0 | 1 | 7 => {
                 let _ = self.take(count)?;
@@ -616,7 +681,7 @@ impl<'a> Cursor<'a> {
             }
             _ => return Err("unsupported GGUF nested array type"),
         }
-        Ok(())
+        Ok(&self.data[start..self.pos])
     }
 }
 
@@ -649,6 +714,9 @@ impl<'a> GgufFile<'a> {
             return Err("unexpected EOF in GGUF");
         }
         let mut kv = GgufMap::with_capacity(kv_count);
+        let mut raw_tokens = None;
+        let mut raw_merges = None;
+        let mut raw_token_types = None;
         for _ in 0..kv_count {
             let key = c.str()?;
             let ty = c.u32()?;
@@ -657,7 +725,19 @@ impl<'a> GgufFile<'a> {
                     key,
                     "tokenizer.ggml.tokens" | "tokenizer.ggml.merges" | "tokenizer.ggml.token_type"
                 );
-            let val = c.read_value(ty, keep)?;
+            let (val, skipped) = c.read_value(ty, keep)?;
+            match key {
+                "tokenizer.ggml.tokens" => {
+                    raw_tokens = skipped.and_then(|s| (s.elem_ty == 8).then_some(s.raw));
+                }
+                "tokenizer.ggml.merges" => {
+                    raw_merges = skipped.and_then(|s| (s.elem_ty == 8).then_some(s.raw));
+                }
+                "tokenizer.ggml.token_type" => {
+                    raw_token_types = skipped.and_then(|s| (s.elem_ty == 5).then_some(s.raw));
+                }
+                _ => {}
+            }
             kv.insert(key, val);
         }
 
@@ -737,7 +817,25 @@ impl<'a> GgufFile<'a> {
             kv,
             tensors,
             data_base,
+            raw_tokens,
+            raw_merges,
+            raw_token_types,
         })
+    }
+
+    #[inline]
+    pub(crate) fn raw_tokens(&self) -> Option<GgufRawArray<'a>> {
+        self.raw_tokens
+    }
+
+    #[inline]
+    pub(crate) fn raw_merges(&self) -> Option<GgufRawArray<'a>> {
+        self.raw_merges
+    }
+
+    #[inline]
+    pub(crate) fn raw_token_types(&self) -> Option<GgufRawArray<'a>> {
+        self.raw_token_types
     }
 
     #[inline]

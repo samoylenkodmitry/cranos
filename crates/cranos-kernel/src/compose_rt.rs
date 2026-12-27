@@ -10,6 +10,7 @@
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
@@ -27,10 +28,7 @@ use cranpose::{
 use crate::app_window::{AppWindow, first_place};
 use crate::applications::Entry;
 use crate::cpu;
-use crate::cranscript::{
-    self, ScriptClosure, ScriptHost, ScriptProgram, Val, exec_program_hosted,
-    invoke_closure_hosted, parse_program,
-};
+use crate::cranscript;
 use cranos_runtime::compose_shell_files_hotpath::{
     ComposeEasingKind, ComposeResizeDir, parse_compose_easing, parse_compose_resize_dir,
     parse_compose_sensor_key, push_compose_action_line, write_compose_cell_key_into,
@@ -40,12 +38,18 @@ use cranos_runtime::compose_shell_files_hotpath::{
     write_compose_spawn_json_into, write_compose_undo_ok_into, write_prefixed_str_into,
     write_quoted_field_error_into,
 };
-use cranos_runtime::generated_app::{
-    AppEvaluator, AppHost, AppRegistry, AppRights, AppStateSnapshot, CandidateSpec, EvaluatedFrame,
-    FakeClock, InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic, PreviewInteraction,
-    PreviewServices, RecordedTelemetry, StateValue, authorize_intrinsic,
+use cranos_runtime::cranscript::{
+    COMPOSE_CONTROL_CONSTRUCTORS, EffectDispatch, HostedEffectProvider, ResourceBudget,
+    ResourceLimits, RevisionProgramCache, ScriptClosure, ScriptProgram, Val, exec_function_hosted,
+    exec_program_hosted, format_cell_slot_key_stack, format_hosted_denial, invoke_closure_hosted,
+    read_shared_state, write_shared_state,
 };
-use cranos_runtime::kernel_60hz_pass3_compose_vr_livewin_hotpath::format_compose_cell_key_stack;
+use cranos_runtime::generated_app::{
+    ActionDispatchResult, ActionInvokeEnv, AppActionTarget, AppEvaluator, AppHost, AppId,
+    AppRegistry, AppRights, AppStateSnapshot, CandidateSpec, EvaluatedFrame, FakeClock,
+    InstanceControlInvoke, LiveTelemetry, PreviewDiagnostic, PreviewInteraction, PreviewServices,
+    RecordedTelemetry, RevisionId, StateValue,
+};
 use cranos_runtime::kernel_compose_vfs_nvqwen_hotpath::{
     ComposeSlotIndex, compose_eval_easing, compose_hsv_to_rgba, compose_ink_is_dark,
     compose_next_node_key, parse_compose_hex_color, push_i64_dec, validate_compose_app_name,
@@ -78,9 +82,6 @@ use cranpose::rememberWindowStateAt;
 
 const APP_DIR_PREFIX: &str = "/ram/apps/";
 const APP_EXT: &str = ".cp.cs";
-const FRAME_STEP_LIMIT: usize = 100_000;
-const EVENT_STEP_LIMIT: usize = 50_000;
-const DRAW_STEP_LIMIT: usize = 40_000;
 
 const NS_MODIFIER: u32 = 0xFFFF_0001;
 const NS_COLOR: u32 = 0xFFFF_0002;
@@ -118,9 +119,9 @@ fn rect_xywh(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_origin_size(Point::new(x, y), Size::new(w, h))
 }
 
-#[derive(Clone, Default)]
 struct ComposeManager {
     registry: AppRegistry,
+    program_cache: RevisionProgramCache,
     active_name: Option<String>,
     state_gen: u64,
     last_evals: Vec<(String, EvaluatedFrame)>,
@@ -129,6 +130,7 @@ struct ComposeManager {
 
 static MANAGER: Mutex<ComposeManager> = Mutex::new(ComposeManager {
     registry: AppRegistry::new(),
+    program_cache: RevisionProgramCache::new(),
     active_name: None,
     state_gen: 1,
     last_evals: Vec::new(),
@@ -214,33 +216,11 @@ pub fn list_saved_apps() -> Vec<String> {
     names
 }
 
-fn parse_app(code: &str) -> Result<Rc<ScriptProgram>, String> {
-    let program = parse_program(code)?;
-    program.check_constructors(&[
-        "Modifier",
-        "TextStyle",
-        "Column",
-        "Row",
-        "Box",
-        "Card",
-        "Surface",
-        "Spacer",
-        "Divider",
-        "Text",
-        "Button",
-        "TextField",
-        "ProgressBar",
-        "Slider",
-        "Switch",
-        "Checkbox",
-        "Canvas",
-        "LazyColumn",
-    ])?;
-    Ok(program)
-}
-
 fn format_preview_err(err: String) -> PreviewDiagnostic {
-    if err.contains("[preview:rights]") || err.contains("permission denied:") {
+    if err.contains("[preview:rights]")
+        || err.contains("[hosted:effect]")
+        || err.contains("permission denied:")
+    {
         PreviewDiagnostic::rights(err)
     } else if err.contains("unknown control") {
         PreviewDiagnostic::controls(err)
@@ -265,29 +245,34 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
             })?;
             (raw, true)
         };
-    let mut evaluator = KernelComposeEvaluator::default();
     let mut services = PreviewServices::new(
         AppRights::standard_ui(),
         FakeClock::new(now_ms()),
         RecordedTelemetry::default(),
     );
-    let verified = mgr
+    let (verified, frame, last_prog) = {
+        let mut evaluator = KernelComposeEvaluator::for_preview(&mut mgr.program_cache);
+        let verified = mgr
+            .registry
+            .stage_candidate(
+                CandidateSpec {
+                    name: &clean,
+                    title: &clean,
+                    code: &code,
+                    schema_version: 1,
+                    rights: AppRights::standard_ui(),
+                    interaction: PreviewInteraction::AutoFirst,
+                },
+                &mut evaluator,
+                &mut services,
+            )
+            .map_err(|d| preview_diagnostic_string(&d))?;
+        let frame = core::mem::take(&mut evaluator.last_frame);
+        let last_prog = evaluator.last_program.take();
+        (verified, frame, last_prog)
+    };
+    let receipt = mgr
         .registry
-        .stage_candidate(
-            CandidateSpec {
-                name: &clean,
-                title: &clean,
-                code: &code,
-                schema_version: 1,
-                rights: AppRights::standard_ui(),
-                interaction: PreviewInteraction::AutoFirst,
-            },
-            &mut evaluator,
-            &mut services,
-        )
-        .map_err(|d| preview_diagnostic_string(&d))?;
-    let frame = core::mem::take(&mut evaluator.last_frame);
-    mgr.registry
         .commit_candidate(
             verified,
             if persist_ram {
@@ -297,6 +282,10 @@ fn ensure_app_registered(mgr: &mut ComposeManager, target: &str) -> Result<Strin
             },
         )
         .map_err(|d| preview_diagnostic_string(&d))?;
+    if let Some(prog) = last_prog {
+        mgr.program_cache
+            .promote_revision(receipt.app_id, receipt.revision_id, prog, true);
+    }
     mgr.set_last_eval(&clean, frame);
     Ok(clean)
 }
@@ -412,13 +401,14 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 return (Err(String::from("missing 'code'")), false);
             };
             let target = name.unwrap_or("app");
-            let mut evaluator = KernelComposeEvaluator::default();
             let mut services = PreviewServices::new(
                 AppRights::standard_ui(),
                 FakeClock::new(now_ms()),
                 RecordedTelemetry::default(),
             );
-            let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let mgr = &mut *mgr_guard;
+            let mut evaluator = KernelComposeEvaluator::for_preview(&mut mgr.program_cache);
             let res = mgr
                 .registry
                 .stage_candidate(
@@ -477,7 +467,11 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             };
             let removed_ram = cranscript::ram_remove(&app_ram_path(&clean));
             let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let removed_id = mgr.registry.app(&clean).map(|a| a.id);
             let removed_reg = mgr.registry.remove_app(&clean);
+            if let Some(app_id) = removed_id {
+                mgr.program_cache.invalidate_app(app_id);
+            }
             if removed_ram || removed_reg {
                 if mgr.active_name.as_deref() == Some(clean.as_str()) {
                     mgr.active_name = None;
@@ -503,32 +497,42 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 Ok(c) => c,
                 Err(e) => return (Err(e), false),
             };
-            let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-            let mut evaluator = KernelComposeEvaluator::default();
+            let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let mgr = &mut *mgr_guard;
             let mut services = PreviewServices::new(
                 AppRights::standard_ui(),
                 FakeClock::new(now_ms()),
                 RecordedTelemetry::default(),
             );
-            let verified = match mgr.registry.stage_candidate(
-                CandidateSpec {
-                    name: &clean,
-                    title: title.unwrap_or(&clean),
-                    code: src,
-                    schema_version: 1,
-                    rights: AppRights::standard_ui(),
-                    interaction: PreviewInteraction::AutoFirst,
-                },
-                &mut evaluator,
-                &mut services,
-            ) {
-                Ok(v) => v,
+            let (verified, stmts, frame, last_prog) = {
+                let mut evaluator = KernelComposeEvaluator::for_preview(&mut mgr.program_cache);
+                let verified = match mgr.registry.stage_candidate(
+                    CandidateSpec {
+                        name: &clean,
+                        title: title.unwrap_or(&clean),
+                        code: src,
+                        schema_version: 1,
+                        rights: AppRights::standard_ui(),
+                        interaction: PreviewInteraction::AutoFirst,
+                    },
+                    &mut evaluator,
+                    &mut services,
+                ) {
+                    Ok(v) => v,
+                    Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
+                };
+                let stmts = evaluator.last_stmt_count;
+                let frame = core::mem::take(&mut evaluator.last_frame);
+                let last_prog = evaluator.last_program.take();
+                (verified, stmts, frame, last_prog)
+            };
+            let receipt = match mgr.registry.commit_candidate(verified, persist_to_ram) {
+                Ok(r) => r,
                 Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
             };
-            let stmts = evaluator.last_stmt_count;
-            let frame = core::mem::take(&mut evaluator.last_frame);
-            if let Err(diag) = mgr.registry.commit_candidate(verified, persist_to_ram) {
-                return (Err(preview_diagnostic_string(&diag)), false);
+            if let Some(prog) = last_prog {
+                mgr.program_cache
+                    .promote_revision(receipt.app_id, receipt.revision_id, prog, true);
             }
             let path = app_ram_path(&clean);
             mgr.set_last_eval(&clean, frame);
@@ -595,9 +599,10 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             let Some(ctrl) = control else {
                 return (Err(String::from("missing 'control'")), false);
             };
-            let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-            let mut evaluator = KernelComposeEvaluator::default();
+            let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+            let mgr = &mut *mgr_guard;
             if let (Some(inst), Some(surf)) = (instance, surface) {
+                let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
                 match mgr.registry.invoke_instance(
                     InstanceControlInvoke {
                         instance: cranos_runtime::lifecycle::InstanceId(inst),
@@ -627,12 +632,14 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                 }
             } else {
                 let target = name.map(String::from).unwrap_or_else(active_app_name);
-                if let Err(e) = ensure_app_registered(&mut mgr, &target) {
+                if let Err(e) = ensure_app_registered(mgr, &target) {
                     return (Err(e), false);
                 }
-                let (code, mut state, rights) = {
+                let (app_id, rev_id, code, mut state, rights) = {
                     let app = mgr.registry.app(&target).unwrap();
                     (
+                        app.id,
+                        app.current.id,
                         app.current.code.clone(),
                         app.live_state.clone(),
                         app.rights.clone(),
@@ -643,11 +650,17 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
                     FakeClock::new(now_ms()),
                     RecordedTelemetry::default(),
                 );
-                let frame =
-                    match evaluator.invoke_control(&code, ctrl, input, &mut state, &mut services) {
+                let frame = {
+                    let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+                    evaluator.bind_revision(app_id, rev_id);
+                    let res =
+                        evaluator.invoke_control(&code, ctrl, input, &mut state, &mut services);
+                    evaluator.unbind_revision();
+                    match res {
                         Ok(f) => f,
                         Err(diag) => return (Err(preview_diagnostic_string(&diag)), false),
-                    };
+                    }
+                };
                 let _ = mgr.registry.update_live_state(&target, state);
                 let mut out = String::with_capacity(96 + target.len() + frame.texts.len() * 24);
                 write_compose_invoke_app_json_into(
@@ -679,7 +692,101 @@ pub fn handle_tool(call: ToolCall<'_>) -> (Result<String, String>, bool) {
             let Some(raw_id) = action_id else {
                 return (Err(String::from("missing 'action_id'")), false);
             };
-            match crate::tasks::invoke_action(ActionId(raw_id), ActionCaller::Chat, false) {
+            let id = ActionId(raw_id);
+            let is_non_task_app_action = {
+                let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                mgr.registry
+                    .actions()
+                    .iter()
+                    .any(|a| a.id == id && !matches!(a.target, AppActionTarget::TaskSampler { .. }))
+            };
+            if is_non_task_app_action {
+                let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                let mgr = &mut *mgr_guard;
+                let mut scratch_tasks = cranos_runtime::tasks::Registry::new();
+                let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
+                let res = mgr
+                    .registry
+                    .invoke_action(
+                        id,
+                        ActionCaller::Chat,
+                        ActionInvokeEnv {
+                            tasks: &mut scratch_tasks,
+                            evaluator: &mut evaluator,
+                            now_ms: now_ms(),
+                            telemetry: &KernelTelemetry,
+                        },
+                        |_| Ok(()),
+                    )
+                    .map(|dispatch| match dispatch {
+                        ActionDispatchResult::Task(launch) => {
+                            let mut out = String::new();
+                            write_compose_invoke_action_result_into(
+                                launch.action_id.0,
+                                &launch.task_name,
+                                launch.instance.0,
+                                launch.reused_sampler,
+                                &mut out,
+                            );
+                            out
+                        }
+                        ActionDispatchResult::AppInstance {
+                            handle,
+                            instance,
+                            surface,
+                            ..
+                        } => {
+                            let mut out = String::new();
+                            write_compose_spawn_json_into(
+                                handle,
+                                instance.0,
+                                surface.map_or(0, |s| s.0),
+                                "action",
+                                "action",
+                                &mut out,
+                            );
+                            out
+                        }
+                        ActionDispatchResult::AppControl {
+                            instance,
+                            surface,
+                            frame,
+                            ..
+                        } => {
+                            let mut out = String::new();
+                            write_compose_invoke_instance_json_into(
+                                instance.0,
+                                surface.0,
+                                frame.node_count,
+                                &frame.texts,
+                                &mut out,
+                            );
+                            out
+                        }
+                        ActionDispatchResult::ScriptAction {
+                            instance, frame, ..
+                        } => {
+                            let mut out = String::new();
+                            write_compose_invoke_instance_json_into(
+                                instance.0,
+                                0,
+                                frame.node_count,
+                                &frame.texts,
+                                &mut out,
+                            );
+                            out
+                        }
+                    })
+                    .map_err(|d| preview_diagnostic_string(&d));
+                if res.is_ok() {
+                    mgr.state_gen = mgr.state_gen.saturating_add(1);
+                    SOURCE_REV.fetch_add(1, Ordering::AcqRel);
+                    WINDOW_REV.fetch_add(1, Ordering::AcqRel);
+                    NEEDS_RECOMPOSE.store(true, Ordering::Release);
+                }
+                return (res, false);
+            }
+            match crate::tasks::invoke_action(id, ActionCaller::Chat, false) {
                 Ok(launch) => {
                     let mut out = String::new();
                     write_compose_invoke_action_result_into(
@@ -718,7 +825,8 @@ pub fn entries() -> Vec<Entry> {
 }
 
 pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> {
-    let mut mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+    let mgr = &mut *mgr_guard;
     mgr.registry.instance_by_handle(handle)?;
     if let Command::Invoke {
         run,
@@ -727,7 +835,7 @@ pub fn dispatch(handle: u64, cmd: Command<'_>) -> Option<Result<Entry, String>> 
         input,
     } = cmd
     {
-        let mut evaluator = KernelComposeEvaluator::default();
+        let mut evaluator = KernelComposeEvaluator::for_live(&mut mgr.program_cache);
         let res = mgr
             .registry
             .invoke_instance(
@@ -947,7 +1055,7 @@ struct PersistentStore {
     bound_name: String,
     revision: u64,
     state_gen: u64,
-    program: Option<Rc<ScriptProgram>>,
+    program: Option<Arc<ScriptProgram>>,
     last_error: Option<String>,
     start_ns: u64,
     last_frame_ns: u64,
@@ -1118,7 +1226,7 @@ impl PersistentStore {
         name: &str,
         rev: u64,
         state_gen: u64,
-        code: &str,
+        program: Result<Arc<ScriptProgram>, String>,
         snap: &AppStateSnapshot,
     ) {
         self.bound_name.clear();
@@ -1170,7 +1278,7 @@ impl PersistentStore {
             self.push_remember_indexed(key.clone(), tag_id(TAG_SCROLL, idx));
         }
 
-        match parse_app(code) {
+        match program {
             Ok(prog) => {
                 self.program = Some(prog);
                 self.last_error = None;
@@ -1618,7 +1726,8 @@ struct LiveBackendMeta {
     sync_name: String,
     sync_instance: Option<u64>,
     cb_arena: Rc<RefCell<FrameArena>>,
-    cb_steps: Rc<Cell<usize>>,
+    cb_event_budget: Rc<ResourceBudget>,
+    cb_draw_budget: Rc<ResourceBudget>,
     cb_in_use: Cell<bool>,
     draw_ops_scratch: Rc<RefCell<Vec<ScriptDrawOp>>>,
 }
@@ -1630,7 +1739,8 @@ impl LiveBackendMeta {
             sync_name,
             sync_instance,
             cb_arena: Rc::new(RefCell::new(FrameArena::default())),
-            cb_steps: Rc::new(Cell::new(0)),
+            cb_event_budget: Rc::new(ResourceBudget::new(ResourceLimits::hosted_event())),
+            cb_draw_budget: Rc::new(ResourceBudget::new(ResourceLimits::hosted_draw())),
             cb_in_use: Cell::new(false),
             draw_ops_scratch: Rc::new(RefCell::new(Vec::new())),
         }
@@ -1674,7 +1784,7 @@ enum HostBackend<'h> {
 struct ComposeHost<'h> {
     backend: HostBackend<'h>,
     arena: Rc<RefCell<FrameArena>>,
-    steps: Rc<Cell<usize>>,
+    budget: Rc<ResourceBudget>,
     phase: EvalPhase,
 }
 
@@ -1692,7 +1802,7 @@ impl<'h> ComposeHost<'h> {
             HostBackend::Live(live) => ComposeHost {
                 backend: HostBackend::Live(live.clone()),
                 arena: Rc::clone(&self.arena),
-                steps: Rc::clone(&self.steps),
+                budget: Rc::clone(&self.budget),
                 phase: self.phase,
             },
             HostBackend::Headless(_) => unreachable!("live_child called on headless host"),
@@ -1717,32 +1827,30 @@ impl<'h> ComposeHost<'h> {
         };
         let live = live.clone();
         Rc::new(move |args: Vec<Val>| {
-            let (_lease, arena, steps) = if !live.meta.cb_in_use.replace(true) {
+            let (_lease, arena, budget) = if !live.meta.cb_in_use.replace(true) {
                 (
                     Some(CallbackArenaLease(&live.meta.cb_in_use)),
                     Rc::clone(&live.meta.cb_arena),
-                    Rc::clone(&live.meta.cb_steps),
+                    Rc::clone(&live.meta.cb_event_budget),
                 )
             } else {
                 (
                     None,
                     Rc::new(RefCell::new(FrameArena::default())),
-                    Rc::new(Cell::new(0)),
+                    Rc::new(ResourceBudget::new(ResourceLimits::hosted_event())),
                 )
             };
             arena.borrow_mut().reset_for_frame(Size::ZERO);
-            steps.set(0);
+            budget.reset();
             let rev_state = live.rev_state;
             let store = Rc::clone(&live.store);
             let mut host = ComposeHost {
                 backend: HostBackend::Live(live.clone()),
                 arena: Rc::clone(&arena),
-                steps: Rc::clone(&steps),
+                budget: Rc::clone(&budget),
                 phase: EvalPhase::Event,
             };
-            if let Err(err) =
-                invoke_closure_hosted(&cl, args, EVENT_STEP_LIMIT, Rc::clone(&steps), &mut host)
-            {
+            if let Err(err) = invoke_closure_hosted(&cl, args, Rc::clone(&budget), &mut host) {
                 store.borrow_mut().last_error = Some(err);
                 rev_state.set(rev_state.get().wrapping_add(1));
                 NEEDS_RECOMPOSE.store(true, Ordering::Release);
@@ -1758,34 +1866,33 @@ impl<'h> ComposeHost<'h> {
         };
         let live = live.clone();
         Rc::new(move |scope: &mut dyn DrawScope| {
-            let (_lease, arena, steps, replay_ops) = if !live.meta.cb_in_use.replace(true) {
+            let (_lease, arena, budget, replay_ops) = if !live.meta.cb_in_use.replace(true) {
                 (
                     Some(CallbackArenaLease(&live.meta.cb_in_use)),
                     Rc::clone(&live.meta.cb_arena),
-                    Rc::clone(&live.meta.cb_steps),
+                    Rc::clone(&live.meta.cb_draw_budget),
                     Rc::clone(&live.meta.draw_ops_scratch),
                 )
             } else {
                 (
                     None,
                     Rc::new(RefCell::new(FrameArena::default())),
-                    Rc::new(Cell::new(0)),
+                    Rc::new(ResourceBudget::new(ResourceLimits::hosted_draw())),
                     Rc::new(RefCell::new(Vec::new())),
                 )
             };
             arena.borrow_mut().reset_for_frame(scope.size());
-            steps.set(0);
+            budget.reset();
             let mut host = ComposeHost {
                 backend: HostBackend::Live(live.clone()),
                 arena: Rc::clone(&arena),
-                steps: Rc::clone(&steps),
+                budget: Rc::clone(&budget),
                 phase: EvalPhase::Draw,
             };
             let _ = invoke_closure_hosted(
                 &cl,
                 vec![tag_id(TAG_DRAW, 0)],
-                DRAW_STEP_LIMIT,
-                Rc::clone(&steps),
+                Rc::clone(&budget),
                 &mut host,
             );
             let mut ops = replay_ops.borrow_mut();
@@ -1798,24 +1905,76 @@ impl<'h> ComposeHost<'h> {
 
     fn invoke_content_closure(&self, cl: ScriptClosure) {
         let mut child = self.live_child();
-        if let Err(err) = invoke_closure_hosted(
-            &cl,
-            Vec::new(),
-            FRAME_STEP_LIMIT,
-            Rc::clone(&self.steps),
-            &mut child,
-        ) {
+        if let Err(err) =
+            invoke_closure_hosted(&cl, Vec::new(), Rc::clone(&self.budget), &mut child)
+        {
             self.arena.borrow_mut().record_error(err);
         }
     }
 
-    fn run_headless_closure(
-        &mut self,
-        cl: &ScriptClosure,
-        args: Vec<Val>,
-        limit: usize,
-    ) -> Result<Val, String> {
-        invoke_closure_hosted(cl, args, limit, Rc::clone(&self.steps), self)
+    fn run_headless_closure(&mut self, cl: &ScriptClosure, args: Vec<Val>) -> Result<Val, String> {
+        invoke_closure_hosted(cl, args, Rc::clone(&self.budget), self)
+    }
+
+    fn read_shared_slot(&self, key: &str, default: Val) -> Val {
+        match &self.backend {
+            HostBackend::Live(live) => {
+                let st = live.store.borrow();
+                match st.find_remember(key) {
+                    Some(Val::Opaque(id)) if (id & TAG_MASK) == TAG_STATE => st
+                        .states
+                        .get((id & IDX_MASK) as usize)
+                        .cloned()
+                        .unwrap_or(default),
+                    Some(other) => other,
+                    None => default,
+                }
+            }
+            HostBackend::Headless(h) => read_shared_state(h.snap, key)
+                .map(state_to_val)
+                .unwrap_or(default),
+        }
+    }
+
+    fn write_shared_slot(&mut self, key: &str, val: Val) {
+        match &mut self.backend {
+            HostBackend::Live(live) => {
+                let mut st = live.store.borrow_mut();
+                match st.find_remember(key) {
+                    Some(Val::Opaque(id)) if (id & TAG_MASK) == TAG_STATE => {
+                        let idx = (id & IDX_MASK) as usize;
+                        if let Some(slot) = st.states.get_mut(idx) {
+                            *slot = val;
+                        }
+                    }
+                    Some(_) => {
+                        st.put_remember(String::from(key), val);
+                    }
+                    None => {
+                        let idx = st.states.len();
+                        st.states.push(val);
+                        st.put_remember(String::from(key), tag_id(TAG_STATE, idx));
+                    }
+                }
+            }
+            HostBackend::Headless(h) => {
+                let sv = val_to_state(&val).unwrap_or(StateValue::Null);
+                let mut cell_k = String::with_capacity(7 + key.len());
+                write_compose_cell_key_into(key, &mut cell_k);
+                for (ck, cell_val) in &mut h.cells {
+                    if ck == &cell_k || ck == key {
+                        *cell_val = sv.clone();
+                    }
+                }
+                write_shared_state(h.snap, key, sv);
+                if h.snap.slot(&cell_k).is_none()
+                    && let Some((_, slot)) = h.remembers.iter_mut().find(|(k, _)| k == key)
+                {
+                    *slot = val;
+                }
+            }
+        }
+        self.bump_reactive_state();
     }
 
     fn frame_time_s(&self) -> f32 {
@@ -2046,8 +2205,7 @@ impl<'h> ComposeHost<'h> {
                 }
                 let mut stack_buf = [0u8; 96];
                 let mut heap_buf = String::new();
-                let cell_key_str = if let Some(s) = format_compose_cell_key_stack(k, &mut stack_buf)
-                {
+                let cell_key_str = if let Some(s) = format_cell_slot_key_stack(k, &mut stack_buf) {
                     s
                 } else {
                     write_compose_cell_key_into(k, &mut heap_buf);
@@ -2832,13 +2990,13 @@ impl<'h> ComposeHost<'h> {
     }
 }
 
-impl ScriptHost for ComposeHost<'_> {
-    fn allow_intrinsic(&self, name: &str) -> Result<(), String> {
+impl HostedEffectProvider for ComposeHost<'_> {
+    fn deny_unhandled(&self, name: &str) -> String {
         let rights = match &self.backend {
             HostBackend::Live(live) => &live.meta.rights,
             HostBackend::Headless(h) => h.host.rights(),
         };
-        authorize_intrinsic(name, rights).map_err(|d| preview_diagnostic_string(&d))
+        format_hosted_denial(name, rights)
     }
 
     fn resolve_global(&mut self, name: &str) -> Option<Val> {
@@ -2852,7 +3010,7 @@ impl ScriptHost for ComposeHost<'_> {
         }
     }
 
-    fn field(&mut self, recv: Val, name: &str) -> Result<Val, String> {
+    fn read_field(&mut self, recv: Val, name: &str) -> Result<Val, String> {
         let id = recv.as_opaque().ok_or_else(|| {
             let mut err = String::with_capacity(28 + name.len());
             write_compose_cannot_read_field_into(&mut err, name);
@@ -2959,7 +3117,7 @@ impl ScriptHost for ComposeHost<'_> {
         }
     }
 
-    fn method(&mut self, recv: Val, name: &str, args: Vec<Val>) -> Result<Val, String> {
+    fn call_method(&mut self, recv: Val, name: &str, args: Vec<Val>) -> Result<Val, String> {
         let id = recv.as_opaque().ok_or_else(|| {
             let mut err = String::with_capacity(28 + name.len());
             write_compose_cannot_call_method_into(&mut err, name);
@@ -3088,7 +3246,16 @@ impl ScriptHost for ComposeHost<'_> {
         }
     }
 
-    fn call(&mut self, name: &str, mut args: Vec<Val>) -> Option<Result<Val, String>> {
+    fn call_effect(&mut self, name: &str, args: &mut Vec<Val>) -> EffectDispatch {
+        match self.eval_effect(name, args) {
+            Some(res) => EffectDispatch::Handled(res),
+            None => EffectDispatch::NotAnEffect,
+        }
+    }
+}
+
+impl ComposeHost<'_> {
+    fn eval_effect(&mut self, name: &str, args: &mut Vec<Val>) -> Option<Result<Val, String>> {
         let res = match name {
             "Modifier" => Ok(self.arena.borrow_mut().push_mod(Modifier::empty())),
             "TextStyle" => {
@@ -3115,6 +3282,23 @@ impl ScriptHost for ComposeHost<'_> {
             "frame_time_secs" => Ok(Val::Float(self.frame_time_s() as f64)),
             "now_ms" => Ok(Val::Int(self.now_ms_host())),
             "now_us" => Ok(Val::Int(self.now_ms_host().saturating_mul(1000))),
+            "state_get" => match args.first() {
+                Some(k) => {
+                    let key = k.as_str_cow();
+                    let default = args.get(1).cloned().unwrap_or(Val::Null);
+                    Ok(self.read_shared_slot(&key, default))
+                }
+                None => Err(String::from("state_get(key[, default])")),
+            },
+            "state_set" => match (args.first(), args.get(1)) {
+                (Some(k), Some(v)) => {
+                    let key = String::from(k.as_str_cow().as_ref());
+                    let val = v.clone();
+                    self.write_shared_slot(&key, val);
+                    Ok(Val::Null)
+                }
+                _ => Err(String::from("state_set(key, value)")),
+            },
             "task_value" => match (args.first(), args.get(1)) {
                 (Some(n_val), Some(f_val)) => {
                     let mut n_buf = String::new();
@@ -3188,7 +3372,7 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "query_set" => {
-                let key = take_arg_display(&mut args, 0).unwrap_or_default();
+                let key = take_arg_display(args, 0).unwrap_or_default();
                 let val = args
                     .get(1)
                     .and_then(val_to_state)
@@ -3229,7 +3413,10 @@ impl ScriptHost for ComposeHost<'_> {
                 }))
             }
             "mutable_state" => {
-                let init = args.into_iter().next().unwrap_or(Val::Null);
+                let init = args
+                    .first_mut()
+                    .map(|v| core::mem::replace(v, Val::Null))
+                    .unwrap_or(Val::Null);
                 let handle = match &mut self.backend {
                     HostBackend::Live(live) => {
                         let mut st = live.store.borrow_mut();
@@ -3266,7 +3453,7 @@ impl ScriptHost for ComposeHost<'_> {
                 Ok(handle)
             }
             "remember" => {
-                let (k_buf, rest) = self.key_and_rest_scratch("rem", &args, 1);
+                let (k_buf, rest) = self.key_and_rest_scratch("rem", args, 1);
                 if let Some(existing) = self.lookup_remember(&k_buf) {
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
                     Ok(existing)
@@ -3275,14 +3462,13 @@ impl ScriptHost for ComposeHost<'_> {
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
                     if let Some(cl) = rest.first().and_then(Val::as_closure) {
                         let res = if self.is_headless() {
-                            self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                            self.run_headless_closure(&cl, Vec::new())
                         } else {
                             let mut child = self.live_child();
                             invoke_closure_hosted(
                                 &cl,
                                 Vec::new(),
-                                FRAME_STEP_LIMIT,
-                                Rc::clone(&self.steps),
+                                Rc::clone(&self.budget),
                                 &mut child,
                             )
                         };
@@ -3297,20 +3483,14 @@ impl ScriptHost for ComposeHost<'_> {
                 }
             }
             "derived_state" => {
-                let (k_buf, rest) = self.key_and_rest_scratch("drv", &args, 1);
+                let (k_buf, rest) = self.key_and_rest_scratch("drv", args, 1);
                 self.arena.borrow_mut().restore_key_scratch(k_buf);
                 if let Some(cl) = rest.first().and_then(Val::as_closure) {
                     if self.is_headless() {
-                        self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                        self.run_headless_closure(&cl, Vec::new())
                     } else {
                         let mut child = self.live_child();
-                        invoke_closure_hosted(
-                            &cl,
-                            Vec::new(),
-                            FRAME_STEP_LIMIT,
-                            Rc::clone(&self.steps),
-                            &mut child,
-                        )
+                        invoke_closure_hosted(&cl, Vec::new(), Rc::clone(&self.budget), &mut child)
                     }
                 } else {
                     Ok(rest.first().cloned().unwrap_or(Val::Null))
@@ -3385,16 +3565,10 @@ impl ScriptHost for ComposeHost<'_> {
                 self.arena.borrow_mut().restore_dep_scratch(dep_buf);
                 if changed && let Some(cl) = cl_opt {
                     if self.is_headless() {
-                        self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                        self.run_headless_closure(&cl, Vec::new())
                     } else {
                         let mut child = self.live_child();
-                        invoke_closure_hosted(
-                            &cl,
-                            Vec::new(),
-                            FRAME_STEP_LIMIT,
-                            Rc::clone(&self.steps),
-                            &mut child,
-                        )
+                        invoke_closure_hosted(&cl, Vec::new(), Rc::clone(&self.budget), &mut child)
                     }
                 } else {
                     Ok(Val::Null)
@@ -3458,8 +3632,8 @@ impl ScriptHost for ComposeHost<'_> {
                 } else {
                     let k = String::from(k_buf.as_str());
                     self.arena.borrow_mut().restore_key_scratch(k_buf);
-                    let initial = take_arg_display(&mut args, usize::from(has_explicit_key))
-                        .unwrap_or_default();
+                    let initial =
+                        take_arg_display(args, usize::from(has_explicit_key)).unwrap_or_default();
                     let handle = match &mut self.backend {
                         HostBackend::Live(live) => {
                             let ts = TextFieldState::new(initial);
@@ -3678,7 +3852,7 @@ impl ScriptHost for ComposeHost<'_> {
                     None => self.arena.borrow_mut().push_key_str(""),
                 }
                 let out = if self.is_headless() {
-                    self.run_headless_closure(&cl, Vec::new(), FRAME_STEP_LIMIT)
+                    self.run_headless_closure(&cl, Vec::new())
                         .map(|_| Val::Null)
                 } else {
                     let nk = self.arena.borrow_mut().next_node_key();
@@ -3695,12 +3869,11 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Column") {
                     return Some(Err(e));
                 }
-                let (modifier, arr, align, content) = self.parse_container_args(&args);
+                let (modifier, arr, align, content) = self.parse_container_args(args);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
-                            .map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3725,12 +3898,11 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Row") {
                     return Some(Err(e));
                 }
-                let (modifier, arr, align, content) = self.parse_container_args(&args);
+                let (modifier, arr, align, content) = self.parse_container_args(args);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
-                            .map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3755,12 +3927,11 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Box") {
                     return Some(Err(e));
                 }
-                let (modifier, _, align, content) = self.parse_container_args(&args);
+                let (modifier, _, align, content) = self.parse_container_args(args);
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
-                            .map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3792,7 +3963,7 @@ impl ScriptHost for ComposeHost<'_> {
                     let mut second_col = None;
                     let mut rad = 12.0f32;
                     let mut cl = None;
-                    for v in &args {
+                    for v in args.iter() {
                         if let Some(mv) = a.get_mod(v) {
                             m = mv;
                         } else if let Some(c) = a.get_color(v) {
@@ -3814,8 +3985,7 @@ impl ScriptHost for ComposeHost<'_> {
                 if let HostBackend::Headless(h) = &mut self.backend {
                     h.node_count += 1;
                     if let Some(ref cl) = content {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
-                            .map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -3873,7 +4043,7 @@ impl ScriptHost for ComposeHost<'_> {
                     let mut m = Modifier::empty().fill_max_width();
                     let mut col = palette().separator;
                     let mut t = 1.0f32;
-                    for v in &args {
+                    for v in args.iter() {
                         if let Some(mv) = a.get_mod(v) {
                             m = mv;
                         } else if let Some(c) = a.get_color(v) {
@@ -3899,7 +4069,7 @@ impl ScriptHost for ComposeHost<'_> {
                 if let Err(e) = self.require_compose("Text") {
                     return Some(Err(e));
                 }
-                let Some(text) = take_arg_display(&mut args, 0) else {
+                let Some(text) = take_arg_display(args, 0) else {
                     return Some(Err(String::from("Text(str, ...)")));
                 };
                 let (modifier, style) = {
@@ -3944,7 +4114,7 @@ impl ScriptHost for ComposeHost<'_> {
                 let mut radius = 8.0f32;
                 {
                     let a = self.arena.borrow();
-                    for v in &mut args {
+                    for v in args.iter_mut() {
                         if let Some(c) = v.as_closure() {
                             if on_click_cl.is_none() {
                                 on_click_cl = Some(c);
@@ -3979,8 +4149,7 @@ impl ScriptHost for ComposeHost<'_> {
                         });
                     }
                     if let Some(ref cl) = content_cl {
-                        self.run_headless_closure(cl, Vec::new(), FRAME_STEP_LIMIT)
-                            .map(|_| Val::Null)
+                        self.run_headless_closure(cl, Vec::new()).map(|_| Val::Null)
                     } else {
                         Ok(Val::Null)
                     }
@@ -4479,11 +4648,7 @@ impl ScriptHost for ComposeHost<'_> {
                     let mut loop_res = Ok(Val::Null);
                     for i in 0..count.min(8) {
                         self.arena.borrow_mut().push_key_index(i);
-                        let res = self.run_headless_closure(
-                            &cl,
-                            vec![Val::Int(i as i64)],
-                            FRAME_STEP_LIMIT,
-                        );
+                        let res = self.run_headless_closure(&cl, vec![Val::Int(i as i64)]);
                         self.arena.borrow_mut().pop_key_seg();
                         if let Err(err) = res {
                             loop_res = Err(err);
@@ -4528,8 +4693,7 @@ impl ScriptHost for ComposeHost<'_> {
                                         if let Err(err) = invoke_closure_hosted(
                                             &cl_i,
                                             vec![Val::Int(i as i64)],
-                                            FRAME_STEP_LIMIT,
-                                            Rc::clone(&hi.steps),
+                                            Rc::clone(&hi.budget),
                                             &mut hi,
                                         ) {
                                             hi.arena.borrow_mut().record_error(err);
@@ -4549,47 +4713,76 @@ impl ScriptHost for ComposeHost<'_> {
     }
 }
 
-struct KernelComposeEvaluator {
+struct KernelComposeEvaluator<'c> {
+    cache: &'c mut RevisionProgramCache,
+    frame_limits: ResourceLimits,
+    event_limits: ResourceLimits,
+    draw_limits: ResourceLimits,
+    bound_revision: Option<(AppId, RevisionId)>,
     last_frame: EvaluatedFrame,
+    last_program: Option<Arc<ScriptProgram>>,
     arena: Rc<RefCell<FrameArena>>,
-    steps: Rc<Cell<usize>>,
-    cached_code: String,
-    cached_prog: Option<Rc<ScriptProgram>>,
     last_stmt_count: usize,
 }
 
-impl Default for KernelComposeEvaluator {
-    fn default() -> Self {
+impl<'c> KernelComposeEvaluator<'c> {
+    fn for_preview(cache: &'c mut RevisionProgramCache) -> Self {
         Self {
+            cache,
+            frame_limits: ResourceLimits::preview(),
+            event_limits: ResourceLimits::preview(),
+            draw_limits: ResourceLimits::hosted_draw(),
+            bound_revision: None,
             last_frame: EvaluatedFrame::default(),
+            last_program: None,
             arena: Rc::new(RefCell::new(FrameArena::default())),
-            steps: Rc::new(Cell::new(0)),
-            cached_code: String::new(),
-            cached_prog: None,
             last_stmt_count: 0,
         }
     }
-}
 
-impl KernelComposeEvaluator {
-    fn parse_cached(&mut self, code: &str) -> Result<Rc<ScriptProgram>, String> {
-        if let Some(ref prog) = self.cached_prog
-            && self.cached_code == code
-        {
-            return Ok(Rc::clone(prog));
+    fn for_live(cache: &'c mut RevisionProgramCache) -> Self {
+        Self {
+            cache,
+            frame_limits: ResourceLimits::hosted_frame(),
+            event_limits: ResourceLimits::hosted_event(),
+            draw_limits: ResourceLimits::hosted_draw(),
+            bound_revision: None,
+            last_frame: EvaluatedFrame::default(),
+            last_program: None,
+            arena: Rc::new(RefCell::new(FrameArena::default())),
+            last_stmt_count: 0,
         }
-        let prog = parse_app(code)?;
-        self.cached_code.clear();
-        self.cached_code.push_str(code);
+    }
+
+    fn resolve_program(&mut self, code: &str) -> Result<Arc<ScriptProgram>, String> {
+        let prog = match self.bound_revision {
+            Some((app_id, revision)) => self.cache.get_or_parse_revision(
+                app_id,
+                revision,
+                code,
+                Some(COMPOSE_CONTROL_CONSTRUCTORS),
+            )?,
+            None => self
+                .cache
+                .get_or_parse_staged(code, Some(COMPOSE_CONTROL_CONSTRUCTORS))?,
+        };
         self.last_stmt_count = prog.stmt_count();
-        self.cached_prog = Some(Rc::clone(&prog));
+        self.last_program = Some(Arc::clone(&prog));
         Ok(prog)
     }
 }
 
-impl AppEvaluator for KernelComposeEvaluator {
+impl AppEvaluator for KernelComposeEvaluator<'_> {
+    fn bind_revision(&mut self, app_id: AppId, revision: RevisionId) {
+        self.bound_revision = Some((app_id, revision));
+    }
+
+    fn unbind_revision(&mut self) {
+        self.bound_revision = None;
+    }
+
     fn parse_and_check_controls(&mut self, code: &str) -> Result<(), PreviewDiagnostic> {
-        self.parse_cached(code).map(|_| ()).map_err(|msg| {
+        self.resolve_program(code).map(|_| ()).map_err(|msg| {
             if msg.contains("unknown control") {
                 PreviewDiagnostic::controls(msg)
             } else {
@@ -4604,24 +4797,18 @@ impl AppEvaluator for KernelComposeEvaluator {
         state: &mut AppStateSnapshot,
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
-        let prog = self.parse_cached(code).map_err(format_preview_err)?;
+        let prog = self.resolve_program(code).map_err(format_preview_err)?;
         self.arena.borrow_mut().reset_for_frame(Size::ZERO);
-        self.steps.set(0);
         let arena = Rc::clone(&self.arena);
-        let steps = Rc::clone(&self.steps);
+        let budget = Rc::new(ResourceBudget::new(self.frame_limits));
         let mut compose_host = ComposeHost {
             backend: HostBackend::Headless(Box::new(HeadlessSession::new(state, host))),
             arena: Rc::clone(&arena),
-            steps: Rc::clone(&steps),
+            budget: Rc::clone(&budget),
             phase: EvalPhase::Compose,
         };
-        exec_program_hosted(
-            &prog,
-            FRAME_STEP_LIMIT,
-            Rc::clone(&steps),
-            &mut compose_host,
-        )
-        .map_err(format_preview_err)?;
+        exec_program_hosted(&prog, Rc::clone(&budget), &mut compose_host)
+            .map_err(format_preview_err)?;
 
         if let Some(err) = arena.borrow_mut().first_error.take() {
             return Err(format_preview_err(err));
@@ -4632,16 +4819,16 @@ impl AppEvaluator for KernelComposeEvaluator {
             HostBackend::Live(_) => Vec::new(),
         };
         compose_host.phase = EvalPhase::Draw;
+        let draw_budget = Rc::new(ResourceBudget::new(self.draw_limits));
         for (sz, draw_cl) in draws {
             arena.borrow_mut().draw_size = sz;
             arena.borrow_mut().draw_ops.clear();
-            steps.set(0);
-            compose_host.steps = Rc::clone(&steps);
+            draw_budget.reset();
+            compose_host.budget = Rc::clone(&draw_budget);
             invoke_closure_hosted(
                 &draw_cl,
                 vec![tag_id(TAG_DRAW, 0)],
-                DRAW_STEP_LIMIT,
-                Rc::clone(&steps),
+                Rc::clone(&draw_budget),
                 &mut compose_host,
             )
             .map_err(format_preview_err)?;
@@ -4668,24 +4855,18 @@ impl AppEvaluator for KernelComposeEvaluator {
         state: &mut AppStateSnapshot,
         host: &mut dyn AppHost,
     ) -> Result<EvaluatedFrame, PreviewDiagnostic> {
-        let prog = self.parse_cached(code).map_err(format_preview_err)?;
+        let prog = self.resolve_program(code).map_err(format_preview_err)?;
         self.arena.borrow_mut().reset_for_frame(Size::ZERO);
-        self.steps.set(0);
         let arena = Rc::clone(&self.arena);
-        let steps = Rc::clone(&self.steps);
+        let budget = Rc::new(ResourceBudget::new(self.frame_limits));
         let mut compose_host = ComposeHost {
             backend: HostBackend::Headless(Box::new(HeadlessSession::new(state, host))),
             arena: Rc::clone(&arena),
-            steps: Rc::clone(&steps),
+            budget: Rc::clone(&budget),
             phase: EvalPhase::Compose,
         };
-        exec_program_hosted(
-            &prog,
-            FRAME_STEP_LIMIT,
-            Rc::clone(&steps),
-            &mut compose_host,
-        )
-        .map_err(format_preview_err)?;
+        exec_program_hosted(&prog, Rc::clone(&budget), &mut compose_host)
+            .map_err(format_preview_err)?;
 
         let controls = match &mut compose_host.backend {
             HostBackend::Headless(h) => core::mem::take(&mut h.controls),
@@ -4701,30 +4882,23 @@ impl AppEvaluator for KernelComposeEvaluator {
             })?;
 
         compose_host.phase = EvalPhase::Event;
-        steps.set(0);
-        compose_host.steps = Rc::clone(&steps);
+        let event_budget = Rc::new(ResourceBudget::new(self.event_limits));
+        compose_host.budget = Rc::clone(&event_budget);
         match found.kind {
             HeadlessControlKind::Button(cl) | HeadlessControlKind::Clickable(cl) => {
-                invoke_closure_hosted(&cl, Vec::new(), EVENT_STEP_LIMIT, steps, &mut compose_host)
+                invoke_closure_hosted(&cl, Vec::new(), event_budget, &mut compose_host)
                     .map_err(|e| map_interaction_err(control, e))?;
             }
             HeadlessControlKind::Toggle { cl, next } => {
-                invoke_closure_hosted(
-                    &cl,
-                    vec![Val::Bool(next)],
-                    EVENT_STEP_LIMIT,
-                    steps,
-                    &mut compose_host,
-                )
-                .map_err(|e| map_interaction_err(control, e))?;
+                invoke_closure_hosted(&cl, vec![Val::Bool(next)], event_budget, &mut compose_host)
+                    .map_err(|e| map_interaction_err(control, e))?;
             }
             HeadlessControlKind::Slider { cl, value } => {
                 let parsed = input.and_then(|s| s.parse::<f64>().ok()).unwrap_or(value);
                 invoke_closure_hosted(
                     &cl,
                     vec![Val::Float(parsed)],
-                    EVENT_STEP_LIMIT,
-                    steps,
+                    event_budget,
                     &mut compose_host,
                 )
                 .map_err(|e| map_interaction_err(control, e))?;
@@ -4746,6 +4920,33 @@ impl AppEvaluator for KernelComposeEvaluator {
             HostBackend::Live(_) => EvaluatedFrame::default(),
         };
         Ok(frame)
+    }
+
+    fn invoke_action_handler(
+        &mut self,
+        code: &str,
+        handler: &str,
+        arg: Option<&str>,
+        state: &mut AppStateSnapshot,
+        host: &mut dyn AppHost,
+    ) -> Result<StateValue, PreviewDiagnostic> {
+        let prog = self.resolve_program(code).map_err(format_preview_err)?;
+        self.arena.borrow_mut().reset_for_frame(Size::ZERO);
+        let arena = Rc::clone(&self.arena);
+        let event_budget = Rc::new(ResourceBudget::new(self.event_limits));
+        let mut compose_host = ComposeHost {
+            backend: HostBackend::Headless(Box::new(HeadlessSession::new(state, host))),
+            arena,
+            budget: Rc::clone(&event_budget),
+            phase: EvalPhase::Event,
+        };
+        let call_args = match arg {
+            Some(a) => vec![Val::Str(String::from(a))],
+            None => Vec::new(),
+        };
+        let ret = exec_function_hosted(&prog, handler, call_args, event_budget, &mut compose_host)
+            .map_err(|e| map_interaction_err(handler, e))?;
+        Ok(val_to_state(&ret).unwrap_or(StateValue::Null))
     }
 
     fn query_output(
@@ -4776,7 +4977,10 @@ impl AppEvaluator for KernelComposeEvaluator {
 }
 
 fn map_interaction_err(control: &str, err: String) -> PreviewDiagnostic {
-    if err.contains("[preview:rights]") || err.contains("permission denied:") {
+    if err.contains("[preview:rights]")
+        || err.contains("[hosted:effect]")
+        || err.contains("permission denied:")
+    {
         PreviewDiagnostic::rights(err).with_control(control)
     } else {
         PreviewDiagnostic::interaction(Some(String::from(control)), err)
@@ -4847,14 +5051,34 @@ pub fn ComposeAppsView(host_rev: u64) {
             state_gen,
         );
         if hydrate {
-            let (active_code, snap) = {
-                let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-                match mgr.registry.app(active_name) {
-                    Some(app) => (app.current.code.clone(), app.live_state.clone()),
-                    None => (String::from(STARTER_SHOWCASE), AppStateSnapshot::new(1)),
+            let (program_res, snap) = {
+                let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                let mgr = &mut *mgr_guard;
+                if let Some((app_id, rev_id, code, snap)) =
+                    mgr.registry.app(active_name).map(|app| {
+                        (
+                            app.id,
+                            app.current.id,
+                            app.current.code.clone(),
+                            app.live_state.clone(),
+                        )
+                    })
+                {
+                    let prog = mgr.program_cache.get_or_parse_revision(
+                        app_id,
+                        rev_id,
+                        &code,
+                        Some(COMPOSE_CONTROL_CONSTRUCTORS),
+                    );
+                    (prog, snap)
+                } else {
+                    let prog = mgr
+                        .program_cache
+                        .get_or_parse_staged(STARTER_SHOWCASE, Some(COMPOSE_CONTROL_CONSTRUCTORS));
+                    (prog, AppStateSnapshot::new(1))
                 }
             };
-            st.hydrate_from(active_name, active_rev, state_gen, &active_code, &snap);
+            st.hydrate_from(active_name, active_rev, state_gen, program_res, &snap);
         }
         let running = st.advance_clock();
         HAS_ACTIVE_ANIMS.store(running, Ordering::Release);
@@ -4884,7 +5108,8 @@ pub fn ComposeAppsView(host_rev: u64) {
         }
         Rc::clone(published)
     };
-    let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
+    let eval_budget = remember(|| Rc::new(ResourceBudget::new(ResourceLimits::hosted_frame())))
+        .with(|r| Rc::clone(r));
     let top_err_cell = remember(|| Rc::new(RefCell::new(None::<String>))).with(|r| Rc::clone(r));
     let parse_err: Option<Rc<str>> = parse_err.map(Rc::<str>::from);
 
@@ -4972,7 +5197,7 @@ pub fn ComposeAppsView(host_rev: u64) {
             let prog_box = program.clone();
             let store_box = Rc::clone(&store);
             let arena_box = Rc::clone(&frame_arena);
-            let steps_box = Rc::clone(&eval_steps);
+            let budget_box = Rc::clone(&eval_budget);
             let err_box = Rc::clone(&top_err_cell);
             let perr_box = parse_err.clone();
             let meta_box = Rc::clone(&meta_rc);
@@ -4990,9 +5215,9 @@ pub fn ComposeAppsView(host_rev: u64) {
                     arena_box.borrow_mut().reset_for_frame(Size::ZERO);
                     let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
-                        steps_box.set(0);
-                        let steps = Rc::clone(&steps_box);
-                        let prog_c = Rc::clone(prog);
+                        budget_box.reset();
+                        let budget = Rc::clone(&budget_box);
+                        let prog_c = Arc::clone(prog);
                         let store_c = Rc::clone(&store_box);
                         let arena_c = Rc::clone(&arena);
                         let meta_c = Rc::clone(&meta_box);
@@ -5006,16 +5231,11 @@ pub fn ComposeAppsView(host_rev: u64) {
                                     meta: Rc::clone(&meta_c),
                                 }),
                                 arena: Rc::clone(&arena_c),
-                                steps: Rc::clone(&steps),
+                                budget: Rc::clone(&budget),
                                 phase: EvalPhase::Compose,
                             };
-                            let err = exec_program_hosted(
-                                &prog_c,
-                                FRAME_STEP_LIMIT,
-                                Rc::clone(&steps),
-                                &mut host,
-                            )
-                            .err();
+                            let err =
+                                exec_program_hosted(&prog_c, Rc::clone(&budget), &mut host).err();
                             *tec.borrow_mut() = err;
                         });
                         if !needs_hydrate
@@ -5124,7 +5344,9 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
             let meta_cache =
                 remember(|| Rc::new(RefCell::new(None::<(u64, u64, Rc<LiveBackendMeta>)>)))
                     .with(|r| Rc::clone(r));
-            let eval_steps = remember(|| Rc::new(Cell::new(0))).with(|r| Rc::clone(r));
+            let eval_budget =
+                remember(|| Rc::new(ResourceBudget::new(ResourceLimits::hosted_frame())))
+                    .with(|r| Rc::clone(r));
             let rev_tick = rememberMutableStateOf(|| 0u64);
             let _t = rev_tick.get();
             let ((program, parse_err), meta_box) = {
@@ -5137,22 +5359,35 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                         .is_none_or(|(r, g, _)| *r != rev_id || *g != run);
                 if need_fetch {
                     let fetched = {
-                        let mgr = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
-                        mgr.registry
+                        let mut mgr_guard = MANAGER.lock().unwrap_or_else(|e| e.into_inner());
+                        let mgr = &mut *mgr_guard;
+                        let found = mgr
+                            .registry
                             .instances()
                             .iter()
                             .find(|inst| inst.status().run == Some(run))
                             .map(|inst| {
                                 (
+                                    inst.app_id,
+                                    inst.current_revision.id,
                                     inst.current_revision.code.clone(),
                                     inst.state.clone(),
                                     inst.rights.clone(),
                                 )
-                            })
+                            });
+                        found.map(|(app_id, revision, code, snap, rights)| {
+                            let prog = mgr.program_cache.get_or_parse_revision(
+                                app_id,
+                                revision,
+                                &code,
+                                Some(COMPOSE_CONTROL_CONSTRUCTORS),
+                            );
+                            (prog, snap, rights)
+                        })
                     };
-                    if let Some((code, snap, rights)) = fetched {
+                    if let Some((prog_res, snap, rights)) = fetched {
                         if st.revision != rev_id || st.state_gen != run {
-                            st.hydrate_from(&title, rev_id, run, &code, &snap);
+                            st.hydrate_from(&title, rev_id, run, prog_res, &snap);
                         }
                         *meta_slot = Some((
                             rev_id,
@@ -5214,8 +5449,8 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                     arena_box.borrow_mut().reset_for_frame(Size::ZERO);
                     let arena = Rc::clone(&arena_box);
                     let runtime_err = if let Some(ref prog) = prog_box {
-                        eval_steps.set(0);
-                        let steps = Rc::clone(&eval_steps);
+                        eval_budget.reset();
+                        let budget = Rc::clone(&eval_budget);
                         let mut host = ComposeHost {
                             backend: HostBackend::Live(LiveBackend {
                                 store: Rc::clone(&store_box),
@@ -5223,16 +5458,10 @@ pub fn ComposeWindows(revision: u64, front: Option<WindowState>) {
                                 meta: Rc::clone(&meta_box),
                             }),
                             arena: Rc::clone(&arena),
-                            steps: Rc::clone(&steps),
+                            budget: Rc::clone(&budget),
                             phase: EvalPhase::Compose,
                         };
-                        let top = exec_program_hosted(
-                            prog,
-                            FRAME_STEP_LIMIT,
-                            Rc::clone(&steps),
-                            &mut host,
-                        )
-                        .err();
+                        let top = exec_program_hosted(prog, Rc::clone(&budget), &mut host).err();
                         if let Some(snap) = store_box.borrow_mut().export_snapshot_if_dirty(1) {
                             sync_instance_snapshot(run, snap);
                         }
@@ -5383,6 +5612,7 @@ Define `fn App() { ... }` using Jetpack-Compose-style declarative CranScript (su
 State & Lifecycle (keys are optional; positional Compose slot keys are assigned automatically):
 - remember(|| init) / remember("key", || init)
 - mutable_state(init) -> `.get()`, `.set(val)`, `.value`
+- state_get("key", default?) / state_set("key", value)  // shared between generated actions and thin views
 - derived_state(|| expr)
 - launched_effect(dep, || { ... }) / launched_effect("key", dep, || { ... })
 - remember_scroll_state() / remember_scroll_state("key") -> `.value()`, `.scroll_to(px)`

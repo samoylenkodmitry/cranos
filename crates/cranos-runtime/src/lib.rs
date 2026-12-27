@@ -46,6 +46,7 @@ pub mod core_idle;
 pub mod cow_snapshot_pool;
 pub mod cpu_topology_policy;
 pub mod crandesk_wire;
+pub mod cranscript;
 pub mod ddc_bootstrap;
 pub mod desktop_look;
 pub mod desktop_host_openai_hotpath;

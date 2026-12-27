@@ -459,6 +459,8 @@ fn open_action(path: String, is_dir: bool) -> UiAction {
 #[derive(Clone, Copy, PartialEq)]
 pub struct Disks {
     inside: [usize; 4],
+    exfat: usize,
+    iso: usize,
     sticks: u32,
 }
 
@@ -471,6 +473,8 @@ pub fn disks(s: &UiShared) -> Disks {
             crate::fat32::data_count(),
             s.esp_count.min(1),
         ],
+        exfat: crate::exfat::volume_count(),
+        iso: crate::iso9660::volume_count(),
         sticks: sticks::revision(),
     }
 }
@@ -489,11 +493,17 @@ pub fn volume_name(root: &str) -> &'static str {
 
 fn volumes(disks: Disks, sticks: Vec<StickRow>) -> Vec<Volume> {
     let [linux, windows, data, boot] = disks.inside;
-    let mut out = Vec::with_capacity(files_ui_total_volume_slots(disks.inside, sticks.len()));
+    let mut out = Vec::with_capacity(
+        files_ui_total_volume_slots(disks.inside, sticks.len())
+            .saturating_add(disks.exfat)
+            .saturating_add(disks.iso),
+    );
     for (count, kind, symbol) in [
         (linux, "vol", Symbol::Drive),
         (windows, "ntfs", Symbol::Windows),
         (data, "data", Symbol::Box),
+        (disks.exfat, "exfat", Symbol::Drive),
+        (disks.iso, "iso", Symbol::Box),
         (boot, "esp", Symbol::Bolt),
     ] {
         let base = volume_name(kind);

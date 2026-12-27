@@ -894,20 +894,22 @@ pub fn write_volume_numbered_name_into(base: &str, count: usize, index: usize, o
     }
 }
 
-/// Static display label for a volume prefix (`"vol"`, `"ntfs"`, `"data"`, `"esp"`, `"usb"`).
+/// Static display label for a volume prefix (`"vol"`, `"ntfs"`, `"data"`, `"exfat"`, `"iso"`, `"esp"`, `"usb"`).
 pub fn volume_display_name(root: &str) -> &'static str {
     match root.trim_end_matches(|c: char| c.is_ascii_digit()) {
         "vol" => "Linux Disk",
         "ntfs" => "Windows Disk",
         "data" => "CranOS Storage",
+        "exfat" => "exFAT Disk",
+        "iso" => "ISO Image",
         "esp" => "Boot Volume",
         "usb" => "USB Stick",
         _ => "Disk",
     }
 }
 
-/// Formats a sidebar volume root path (`"vol{i}:/"`, `"/ntfs{i}/"`, `"/data{i}/"`, `"/esp0/"`,
-/// `"/{vol}/"`) into `out`.
+/// Formats a sidebar volume root path (`"vol{i}:/"`, `"/ntfs{i}/"`, `"/data{i}/"`, `"/exfat{i}/"`,
+/// `"/iso{i}/"`, `"/esp0/"`, `"/{vol}/"`) into `out`.
 pub fn write_volume_root_into(kind: &str, index: usize, out: &mut String) {
     out.clear();
     match kind {
@@ -926,6 +928,18 @@ pub fn write_volume_root_into(kind: &str, index: usize, out: &mut String) {
         "data" => {
             ensure_spare(out, 26);
             out.push_str("/data");
+            push_u64_dec(out, index as u64);
+            out.push('/');
+        }
+        "exfat" => {
+            ensure_spare(out, 27);
+            out.push_str("/exfat");
+            push_u64_dec(out, index as u64);
+            out.push('/');
+        }
+        "iso" => {
+            ensure_spare(out, 25);
+            out.push_str("/iso");
             push_u64_dec(out, index as u64);
             out.push('/');
         }

@@ -176,6 +176,7 @@ storage() {
   boot disk_faults "${efi[@]}" --app dist/private.elf --capture "$tmp/disk-faults"
   boot nvme_namespace "${efi[@]}" --app dist/private.elf
   boot personal_volume_quota "${efi[@]}"
+  boot unified_vfs "${efi[@]}"
   boot settings_save "${efi[@]}"
   boot diagnostics_slow_disk "${efi[@]}"
   timed stored_memory "${efi[@]}"

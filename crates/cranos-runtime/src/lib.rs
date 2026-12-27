@@ -164,6 +164,7 @@ pub mod vtx_uefi_ovmf;
 pub mod vtx_venus_v2_nested;
 pub mod vtx_virtio;
 pub mod vtx_virtio_dual_os;
+pub mod vtx_vr_zygote_dual_workload;
 pub mod vtx_vtd_pci_lifecycle;
 pub mod vtx_zygote;
 #[forbid(unsafe_code)]

@@ -45,7 +45,9 @@ pub fn poll(shared: &Shared) -> bool {
                 let name = live_window::trusted_label(message.guest, message.launch_id);
                 let cfg = cfg_cache.get_or_insert_with(system_config::snapshot);
                 let quiet = !cfg.muted.is_empty()
-                    && live_window::containers_of(message.guest, message.launch_id).iter().any(|key| cfg.is_muted(key));
+                    && live_window::containers_of(message.guest, message.launch_id)
+                        .iter()
+                        .any(|key| cfg.is_muted(key));
                 notices.list.add(message, name, quiet, now_nanos());
             }
             Request::TakeBack { guest, number } => notices.list.take_back(guest, number),
@@ -69,14 +71,26 @@ pub fn toggle(d: &mut DesktopState, was_open: bool) {
 
 fn open(shared: &Shared, id: u64) {
     let mut s = shared.borrow_mut();
-    let Some(notice) = s.desktop.notices.list.find(id).filter(|n| n.takes_click(now_nanos())) else { return };
+    let Some(notice) = s
+        .desktop
+        .notices
+        .list
+        .find(id)
+        .filter(|n| n.takes_click(now_nanos()))
+    else {
+        return;
+    };
     let (source, setting) = (notice.source, notice.setting);
     s.desktop.close_popovers();
     s.desktop.notices.list.end_banner(id);
     if let Some(setting) = setting {
         system_ui::show_setting(&mut s, setting);
     }
-    if let Source::Program { guest, launch_id, number } = source
+    if let Source::Program {
+        guest,
+        launch_id,
+        number,
+    } = source
         && live_window::open_notice(guest, launch_id, number)
     {
         s.desktop.open_or_focus(AppId::Guest);
@@ -108,7 +122,8 @@ struct NoticePanelCache {
 }
 
 fn notice_projection_key(notice: &Notice, now_ns: u64) -> NoticeProjectionKey {
-    let running = matches!(notice.source, Source::Program { guest, .. } if live_window::is_running(guest));
+    let running =
+        matches!(notice.source, Source::Program { guest, .. } if live_window::is_running(guest));
     let (has_picture, picture_w, picture_h) = match notice.picture.as_ref() {
         Some(p) => (true, p.width, p.height),
         None => (false, 0, 0),
@@ -188,9 +203,12 @@ fn build_notice_entry(
 /// The banners of new messages below the other banners. `y` is the first free place.
 #[composable(no_skip)]
 pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
-    let cache =
-        remember(|| Rc::new(RefCell::new([const { None::<Rc<CachedNotice>> }; MAX_BANNERS])))
-            .with(Rc::clone);
+    let cache = remember(|| {
+        Rc::new(RefCell::new(
+            [const { None::<Rc<CachedNotice>> }; MAX_BANNERS],
+        ))
+    })
+    .with(Rc::clone);
     let now_ns = now_nanos();
     let mut prev_slots = [const { None::<Rc<CachedNotice>> }; MAX_BANNERS];
     {
@@ -200,15 +218,21 @@ pub fn Banners(shared: &Shared, d: &DesktopState, mut y: f32) {
         }
     }
     let mut next_slots = [const { None::<Rc<CachedNotice>> }; MAX_BANNERS];
-    for (slot_idx, (name, notice)) in BANNERS.into_iter().zip(d.notices.list.banners()).enumerate() {
-        let prev = prev_slots
-            .iter()
-            .flatten()
-            .find(|c| c.key.id == notice.id);
+    for (slot_idx, (name, notice)) in BANNERS
+        .into_iter()
+        .zip(d.notices.list.banners())
+        .enumerate()
+    {
+        let prev = prev_slots.iter().flatten().find(|c| c.key.id == notice.id);
         let projected = build_notice_entry(shared, notice, now_ns, prev, true);
         let height = projected.height;
         next_slots[slot_idx] = Some(Rc::clone(&projected));
-        let place = Rect { x: d.screen_w - WIDTH - 2.0 * GAP, y, width: WIDTH, height };
+        let place = Rect {
+            x: d.screen_w - WIDTH - 2.0 * GAP,
+            y,
+            width: WIDTH,
+            height,
+        };
         y += height + 2.0 * GAP;
         if y > d.screen_h - DOCK_AREA_H {
             break;
@@ -240,7 +264,12 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
         gap: GAP,
         panel_max_h: PANEL_HEIGHT,
     });
-    let place = Rect { x: px, y: py, width: pw, height: ph };
+    let place = Rect {
+        x: px,
+        y: py,
+        width: pw,
+        height: ph,
+    };
     let cache = remember(|| Rc::new(RefCell::new(NoticePanelCache::default()))).with(Rc::clone);
     let now_ns = now_nanos();
     let notices = {
@@ -270,7 +299,9 @@ pub fn Panel(shared: &Shared, d: &DesktopState) {
         d.notices.list.clear();
         d.notices.open = true;
     }));
-    Popover("__notices", place, move || NoticePanel((*notices).clone(), clear.clone()));
+    Popover("__notices", place, move || {
+        NoticePanel((*notices).clone(), clear.clone())
+    });
 }
 
 /// The number of new messages for the menu bar.

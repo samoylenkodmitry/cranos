@@ -1,6 +1,7 @@
 //! Brings the files of a program to the disk when it ends. The rules are in the runtime.
 
 use alloc::{string::String, vec::Vec};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cranos_runtime::kernel_queues_rpc_svc_hotpath::{
     classify_last_save_reply, write_last_save_late_body_into, write_last_save_late_title_into,
@@ -16,9 +17,8 @@ use crate::shell_ui::Shared;
 use crate::sync::SpinMutex;
 use crate::{disk_space, live_window, storage_bridge, unsaved_files, zygote_bridge};
 
-/// The desktop core holds this lock while it takes the lock of the storage requests. The holder of that
-/// lock never takes this one.
 static SAVES: SpinMutex<LastSaves<RpcTicket>> = SpinMutex::new(LastSaves::new());
+static IS_BUSY: AtomicBool = AtomicBool::new(false);
 
 struct Disks;
 
@@ -47,14 +47,18 @@ impl Service for Disks {
 pub fn changed(guest: Binding, vol: &str) {
     let mut saves = SAVES.lock();
     saves.changed(guest, vol, now_nanos());
+    IS_BUSY.store(saves.is_busy(), Ordering::Release);
 }
 
 /// One program of a shared guest ended. Every core can call it.
 pub fn launch_ended(guest: Binding, launch: u32) {
-    let Some(program) = zygote_bridge::app_label_for_launch(guest, launch) else { return };
+    let Some(program) = zygote_bridge::app_label_for_launch(guest, launch) else {
+        return;
+    };
     let hidden = live_window::is_hidden(guest.surface);
     let mut saves = SAVES.lock();
     saves.program_ended(guest, &program, hidden, now_nanos());
+    IS_BUSY.store(saves.is_busy(), Ordering::Release);
 }
 
 /// The guest ended, also after an error or a stop by CranOS. It sends no more requests.
@@ -70,25 +74,43 @@ pub fn guest_ended(guest: Binding) {
     }
     let mut saves = SAVES.lock();
     saves.guest_ended(guest, &programs, hidden, now_nanos());
+    IS_BUSY.store(saves.is_busy(), Ordering::Release);
 }
 
 /// True until the disk has the files of an ended program.
 pub fn is_saving(program: &str) -> bool {
+    if !IS_BUSY.load(Ordering::Acquire) {
+        return false;
+    }
     SAVES.lock().is_saving(program)
 }
 
 /// The names of the ended programs with files on their way to the disk.
 pub fn programs() -> Vec<String> {
-    SAVES.lock().programs().into_iter().map(String::from).collect()
+    if !IS_BUSY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let saves = SAVES.lock();
+    let names = saves.programs();
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        out.push(String::from(name));
+    }
+    out
 }
 
 /// Returns `true` when the desktop shows something new.
 pub fn poll(shared: &Shared) -> bool {
+    if !IS_BUSY.load(Ordering::Acquire) {
+        return false;
+    }
     let mut saves = SAVES.lock();
     if !saves.is_busy() {
+        IS_BUSY.store(false, Ordering::Release);
         return false;
     }
     let done = saves.poll(now_nanos(), &mut Disks);
+    IS_BUSY.store(saves.is_busy(), Ordering::Release);
     drop(saves);
     for saved in &done {
         report(shared, saved);
@@ -100,7 +122,14 @@ pub fn poll(shared: &Shared) -> bool {
 }
 
 fn report(shared: &Shared, saved: &Saved) {
-    let Saved { program, vol, hidden, took_ns, began_ns, outcome } = saved;
+    let Saved {
+        program,
+        vol,
+        hidden,
+        took_ns,
+        began_ns,
+        outcome,
+    } = saved;
     let ms = took_ns / 1_000_000;
     let (title, text): (String, fn(&str) -> String) = match outcome {
         Outcome::Saved => {
@@ -109,16 +138,22 @@ fn report(shared: &Shared, saved: &Saved) {
             return;
         }
         Outcome::Crashed | Outcome::Unknown => {
-            let why = if *outcome == Outcome::Crashed { "the storage service ended" } else { "STORAGE.CPO is too old" };
-            crate::kprintln!("[last-save] '{program}': no proof that {vol} has its files, because {why}");
+            let why = if *outcome == Outcome::Crashed {
+                "the storage service ended"
+            } else {
+                "STORAGE.CPO is too old"
+            };
+            crate::kprintln!(
+                "[last-save] '{program}': no proof that {vol} has its files, because {why}"
+            );
             return;
         }
         Outcome::Refused(status) => {
             crate::kprintln!("[last-save] '{program}': {vol} refused changes with status {status}");
-            let mut title = String::new();
+            let mut title = String::with_capacity(program.len() + 32);
             write_last_save_refused_title_into(&mut title, program);
             let text = |disk: &str| {
-                let mut body = String::new();
+                let mut body = String::with_capacity(disk.len() + 64);
                 write_last_save_refused_body_into(&mut body, disk);
                 body
             };
@@ -126,10 +161,10 @@ fn report(shared: &Shared, saved: &Saved) {
         }
         Outcome::Late => {
             crate::kprintln!("[last-save] '{program}': {vol} still writes after {ms} ms");
-            let mut title = String::new();
+            let mut title = String::with_capacity(program.len() + 32);
             write_last_save_late_title_into(&mut title, program);
             let text = |disk: &str| {
-                let mut body = String::new();
+                let mut body = String::with_capacity(disk.len() + 64);
                 write_last_save_late_body_into(&mut body, disk);
                 body
             };

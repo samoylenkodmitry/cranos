@@ -35,14 +35,23 @@ pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     cranos_runtime::block_volume::crc32_ieee(data)
 }
 
+type DecodedState = (Vec<(String, String)>, Vec<CustomTool>);
+
 fn format_decode_error(err: PersistDecodeError) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(64);
     write_persist_error_into(err, &mut out);
     out
 }
 
 fn encode(files: &[(String, String)], tools: &[CustomTool]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let mut est = 64usize;
+    for (p, b) in files {
+        est = est.saturating_add(8 + p.len() + b.len());
+    }
+    for t in tools {
+        est = est.saturating_add(12 + t.name.len() + t.description.len() + t.script.len());
+    }
+    let mut out = Vec::with_capacity(est.min(MAX_STORE_BYTES));
     encode_persist_blob_into(
         files.iter().map(|(p, b)| (p.as_str(), b.as_str())),
         tools
@@ -54,7 +63,7 @@ fn encode(files: &[(String, String)], tools: &[CustomTool]) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-fn decode(raw: &[u8]) -> Result<(Vec<(String, String)>, Vec<CustomTool>), String> {
+fn decode(raw: &[u8]) -> Result<DecodedState, String> {
     let (payload, n_files, n_tools) = validate_persist_header(raw).map_err(format_decode_error)?;
     let mut files = Vec::with_capacity(n_files);
     let mut tools = Vec::with_capacity(n_tools);
@@ -136,7 +145,7 @@ pub fn status_json() -> String {
         },
         Err(_) => PersistStatusKind::Missing,
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(256);
     write_persist_status_json_into(
         STORE_PATH,
         kind,

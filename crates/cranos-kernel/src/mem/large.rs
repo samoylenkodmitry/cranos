@@ -26,8 +26,6 @@ impl FreeList {
         self.free_bytes
     }
 
-    /// The caller returns a page-aligned allocation of `size` bytes.
-    /// The allocation spans whole pages. Keep address order to join either or both neighbors.
     pub(crate) unsafe fn release(&mut self, ptr: *mut u8, size: usize) {
         self.free_bytes = self.free_bytes.saturating_add(size);
         let addr = ptr as usize;
@@ -55,8 +53,6 @@ impl FreeList {
         }
     }
 
-    /// Size must be a positive page multiple. Alignment must be a power of two
-    /// at least as large as a page. Both fragments can then hold a header.
     pub(crate) unsafe fn take(&mut self, size: usize, align: usize) -> *mut u8 {
         let mut link = &mut self.head as *mut *mut Block;
         unsafe {
@@ -93,10 +89,12 @@ impl FreeList {
         null_mut()
     }
 
-    /// The first free part of at least `least` bytes in `start..end`. The first page of a range holds
-    /// its header, so it never belongs to a part. Call [`Self::take`] only after the user of the part
-    /// has ended, because a header can move into it.
-    pub(crate) unsafe fn part(&self, start: usize, end: usize, least: usize) -> Option<(usize, usize)> {
+    pub(crate) unsafe fn part(
+        &self,
+        start: usize,
+        end: usize,
+        least: usize,
+    ) -> Option<(usize, usize)> {
         let mut block = self.head;
         unsafe {
             while !block.is_null() && (block as usize) < end {
@@ -111,7 +109,6 @@ impl FreeList {
         None
     }
 
-    /// Takes the page at `page` out of use. Returns `false` when the page is not free.
     pub(crate) unsafe fn cut(&mut self, page: usize) -> bool {
         let mut link = &mut self.head as *mut *mut Block;
         unsafe {
@@ -125,7 +122,10 @@ impl FreeList {
                 let mut next = (*block).next;
                 if page + PAGE < end {
                     let tail = (page + PAGE) as *mut Block;
-                    tail.write(Block { size: end - page - PAGE, next });
+                    tail.write(Block {
+                        size: end - page - PAGE,
+                        next,
+                    });
                     next = tail;
                 }
                 if block as usize == page {

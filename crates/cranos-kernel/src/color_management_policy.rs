@@ -107,7 +107,7 @@ pub fn policy_json() -> String {
         ..DisplayColorConfig::default()
     };
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(512 + evals_len * 256);
     write_color_policy_status_json(
         &mut out,
         &ColorPolicyKernelView {
@@ -130,7 +130,7 @@ pub fn policy_json() -> String {
 /// and `CRNCLR01` verification (`POST /desktop/color/selftest`).
 pub fn selftest_json() -> String {
     let report = run_selftest();
-    let mut out = String::new();
+    let mut out = String::with_capacity(384);
     write_color_policy_selftest_json(&mut out, &report);
     let mut guard = COLOR_POLICY_STATE.lock();
     guard.selftest_runs = guard.selftest_runs.saturating_add(1);
